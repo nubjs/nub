@@ -54,7 +54,7 @@ const getBuiltin = typeof compileBootstrap?.getBuiltin === "function"
 const module_ = getBuiltin("node:module");
 const { readdirSync, existsSync } = getBuiltin("node:fs");
 const { fileURLToPath, pathToFileURL } = getBuiltin("node:url");
-const { join, dirname, basename, extname: pathExtname, resolve: pathResolve } = getBuiltin("node:path");
+const { join, dirname, extname: pathExtname, resolve: pathResolve } = getBuiltin("node:path");
 
 // Hide nub's ARGV-only V8 flags from `process.execArgv`, FIRST — before any user
 // code, and before anything here can hand the array out.
@@ -672,34 +672,33 @@ function resolveViaParentRequire(specifier, parentURL) {
   }
 }
 
-// Nub's additive answer for a CommonJS request. A tsconfig alias belongs to the real
-// importer, whatever `paths` says. A bare subpath is probed in the directories Node
-// searches: the parent's `module.paths`, or the roots of a `paths` option. A relative
-// request under `paths` resolves in each root in turn, as Node resolves it, and stops
-// at the first root Node answers from itself, with a file or with an error that ends
-// its lookup. A caller inside `node_modules` gets Node's answer alone.
-function cjsAdditiveResolve(core, request, parent, parentPath, isMain, options) {
+// The directories to search when the caller chose them, or null when Node's defaults
+// stand: the roots of a `require.resolve` `paths` option, or a `module.paths` other
+// than the one Node built for the file. A chosen lookup is Node's to answer first, and
+// Nub adds to it only after Node finds nothing. Nub's own walk from the importer would
+// answer from the wrong place, and running ahead of Node it would hide what Node finds
+// in a later directory.
+function cjsChosenLookup(core, request, parent, options) {
   const roots = options != null && ArrayIsArray(options.paths) ? options.paths : null;
-  if (roots === null || !(request.startsWith("./") || request.startsWith("../"))) {
-    const lookup = core.isBareSubpath(request)
-      ? cjsLookupPaths(request, parent, options)
-      : undefined;
-    return core.resolveCjsPath(request, parentPath, lookup);
+  if (StringPrototypeStartsWith(request, "./") || StringPrototypeStartsWith(request, "../")) {
+    if (roots === null) return null;
+    const dirs = [];
+    for (let i = 0; i < roots.length; i++) {
+      if (typeof roots[i] === "string") ArrayPrototypePush(dirs, pathResolve(roots[i]));
+    }
+    return dirs;
   }
-  if (parentPath !== null && core.isNodeModules(parentPath)) return null;
-  const name = parentPath === null ? "index.js" : basename(parentPath);
-  for (let i = 0; i < roots.length; i++) {
-    if (typeof roots[i] !== "string") return null;
-    const root = pathResolve(roots[i]);
-    const hit = core.resolveCjsPath(request, join(root, name));
-    if (typeof hit === "string") return core.cjsRealPath(hit);
-    try {
-      if (module_._findPath(request, [root], isMain)) return null;
-    } catch {
-      return null;
+  if (!core.isBareSubpath(request)) return null;
+  if (roots === null) {
+    if (parent == null || !ArrayIsArray(parent.paths)) return null;
+    if (typeof parent.filename === "string") {
+      const built = module_._nodeModulePaths(dirname(parent.filename));
+      let same = built.length === parent.paths.length;
+      for (let i = 0; same && i < built.length; i++) same = built[i] === parent.paths[i];
+      if (same) return null;
     }
   }
-  return null;
+  return cjsLookupPaths(request, parent, options);
 }
 
 // The `node_modules` directories Node's CommonJS resolver searched for a bare
@@ -1371,10 +1370,8 @@ function installCjsRequireHooks(core, withClassicTranspile) {
       }
     }
   };
-  const isDepAddedExtHit = (filename) =>
-    typeof filename === "string" &&
-    nubOwnsExt(pathExtname(filename)) &&
-    core.isDependency(pathToFileURL(filename).href);
+  const isAddedExtHit = (filename) =>
+    typeof filename === "string" && nubOwnsExt(pathExtname(filename));
 
   const checkedTsTarget = (resolved) => {
     // This pre-check stays at RESOLVE time even though `_resolveFilename` also
@@ -1399,9 +1396,14 @@ function installCjsRequireHooks(core, withClassicTranspile) {
 
   module_._resolveFilename = function (request, parent, isMain, options) {
     let resolved = null;
+    // The directories the caller chose, or null. A tsconfig alias belongs to the real
+    // importer and applies either way; the empty list leaves the rest until Node has
+    // answered.
+    let chosen = null;
+    const parentPath = parent && typeof parent.filename === "string" ? parent.filename : null;
     try {
-      const parentPath = parent && typeof parent.filename === "string" ? parent.filename : null;
-      resolved = cjsAdditiveResolve(core, request, parent, parentPath, isMain, options);
+      chosen = cjsChosenLookup(core, request, parent, options);
+      resolved = core.resolveCjsPath(request, parentPath, chosen === null ? undefined : []);
     } catch { /* fall through to Node */ }
     if (resolved !== null && typeof resolved === "object") {
       // A `paths` redirect (see transform-core `resolveRedirect`). Node's CommonJS
@@ -1424,7 +1426,10 @@ function installCjsRequireHooks(core, withClassicTranspile) {
           paths: module_._nodeModulePaths(dirname(p.packageJson)),
         };
         try {
-          return ReflectApply(origResolveFilename, this, [p.specifier, anchor, false, options]);
+          // Node caches a self-reference under the lookup it was given, and a later
+          // request from the caller's `paths` would read it back.
+          return ReflectApply(origResolveFilename, this,
+            [p.specifier, anchor, false, options && { ...options, paths: undefined }]);
         } catch (err) {
           if (!core.isPackageRefusal(err)) throw err;
           if (p.file) {
@@ -1455,9 +1460,15 @@ function installCjsRequireHooks(core, withClassicTranspile) {
       options = { ...options };
       delete options.conditions;
     }
+    // What Node found only through an extension Nub registered, in a lookup the caller
+    // chose. Node's own answer, from any of those directories, comes first.
+    let widened = null;
     try {
       const byNode = ReflectApply(origResolveFilename, this, [request, parent, isMain, options]);
-      if (withClassicTranspile && isDepAddedExtHit(byNode)) {
+      const inDep = withClassicTranspile && isAddedExtHit(byNode) &&
+        core.isDependency(pathToFileURL(byNode).href);
+      if (inDep || (withClassicTranspile && chosen !== null && isAddedExtHit(byNode))) {
+        if (!inDep) widened = byNode;
         // `_findPath` memoizes into `Module._pathCache` and returns that entry before
         // it ever consults the extension list, so the retry would be handed the same
         // TS hit and the removal below would look like a no-op. Drop the memo first.
@@ -1484,16 +1495,23 @@ function installCjsRequireHooks(core, withClassicTranspile) {
         const found = module_._findPath(request, lookupPaths, isMain);
         if (found) return found;
       }
+      // Node sets `requireStack` when its whole lookup found nothing. A package whose
+      // `exports`, `imports` or `main` target is missing ends the lookup without it.
+      if (chosen !== null && e && e.code === "MODULE_NOT_FOUND" && e.requireStack) {
+        let hit = core.resolveCjsPath(request, parentPath, chosen);
+        if (hit !== null && typeof hit === "object") hit = hit.otherwise;
+        if (hit) return checkedTsTarget(core.cjsRealPath(hit));
+        if (widened !== null) return widened;
+      }
       if (e && e.code === "MODULE_NOT_FOUND") {
-        const fromPath = parent && typeof parent.filename === "string" ? parent.filename : null;
-        const source = core.outDirSource(e, request, fromPath, !!isMain,
+        const source = core.outDirSource(e, request, parentPath, !!isMain,
           () => cjsLookupPaths(request, parent, options));
         if (source) {
           let byNode;
           try { byNode = ReflectApply(origResolveFilename, this, [source, parent, isMain, options]); } catch { throw e; }
           return checkedTsTarget(byNode);
         }
-        const hint = phantomDepHint(request, fromPath);
+        const hint = phantomDepHint(request, parentPath);
         if (hint) annotateError(e, hint);
       }
       throw e;

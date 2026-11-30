@@ -54,6 +54,15 @@ This is the smallest departure from Node semantics that still makes TS work, and
 
 The gate is on the **parent URL's extension**, not the specifier. `./util` from `app.ts` is probed; `./util` from `app.js` (ESM) is not.
 
+### Where a CommonJS caller chose the lookup
+
+`require.resolve(request, { paths })` and an edited `module.paths` tell Node which directories to search. Node answers first there, and Nub adds only after Node finds nothing.
+
+- **The directories are data, separate from the importer.** [[crates/nub-native/src/resolve.rs#resolve_ts]] receives them as a list and joins the request onto each. The importer stays the real file, which decides the probe order and the tsconfig.
+- **A tsconfig alias belongs to the importer**, so it applies whatever directories were chosen.
+- **Finding nothing differs from an ended lookup.** A package whose `exports`, `imports` or `main` target is missing ends Node's lookup, and its error carries no `requireStack`. Nub adds nothing after one.
+- **An unchosen lookup keeps Nub's probe ahead of Node**, starting from where the importer really lives, as `import` does.
+
 ## Candidate probing: dynamic ordering by parent
 
 Both tsx and Bun use a fixed candidate order regardless of the parent file's extension (Bun: `[.tsx, .ts, .jsx, .cts, .cjs, .js, .mjs, .mts, .json]` for local CJS; tsx: `[.ts, .tsx, .jsx, .js, .json]` for local).
@@ -241,3 +250,4 @@ Every revision to this document, with the date and what changed.
 
 - 2026-07-30 — Initial publication.
 - 2026-08-28 — Trimmed to the measured findings and current behavior.
+- 2026-11-29 — Added the rule for a CommonJS lookup the caller chose.

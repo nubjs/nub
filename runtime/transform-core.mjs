@@ -786,9 +786,8 @@ export function resolveCjsPath(request, parentPath, lookupPaths) {
   return resolveTs(request, parentPath || "", lookupPaths);
 }
 
-// A file found by joining a request onto a `require.resolve` `paths` root, keyed as
-// Node keys it. Node joins lexically, so `..` steps out of the root as spelled, and
-// then realpaths the file unless symlinks are preserved.
+// A file found in a directory the caller chose, keyed as Node keys it: joined as
+// spelled, then realpathed unless symlinks are preserved.
 export function cjsRealPath(file) {
   if (PRESERVE_SYMLINKS) return file;
   try {

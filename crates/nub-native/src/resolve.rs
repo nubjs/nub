@@ -36,8 +36,10 @@ const TS_PARENT_EXTS: [&str; 4] = [".ts", ".tsx", ".mts", ".cts"];
 /// `preserve_symlinks` mirrors Node's flag of the same name. The caller passes it
 /// because the flag reaches a process two ways — argv and `NODE_OPTIONS` — and only
 /// the JS side sees both.
-/// `lookup_paths` are the `node_modules` directories CommonJS searches for a bare
-/// subpath, in order, when the caller has them (see [`resolve_bare_subpath`]).
+/// `lookup_paths` are the directories a CommonJS caller chose to search, in order:
+/// the roots a relative request joins onto, or the `node_modules` directories a bare
+/// one is looked up in. They are separate from the importer on purpose. An importer
+/// made up to sit in a root gets realpathed and classified as if it were a file.
 #[napi(catch_unwind)]
 pub fn resolve_ts(
     specifier: String,
@@ -102,10 +104,16 @@ pub fn resolve_ts(
     // Extensionless / emit-swap branch — only when the importer is itself a TS
     // file and the specifier is relative.
     if is_ts_parent(&parent_ext) && is_relative && !names_a_directory(&specifier) {
-        let target = path_join_resolve(&parent_dir, &specifier);
-        if let Some(resolved) = try_resolve_file(&target, true, probe_order(&parent_ext)) {
-            return Some(Either::A(resolved));
-        }
+        let dirs = match &lookup_paths {
+            None => std::slice::from_ref(&parent_dir),
+            // A dependency resolving into someone else's directory is Node's alone.
+            Some(_) if is_node_modules(&parent_path) => &[],
+            Some(dirs) => dirs.as_slice(),
+        };
+        return dirs.iter().find_map(|dir| {
+            let target = path_join_resolve(dir, &specifier);
+            try_resolve_file(&target, true, probe_order(&parent_ext)).map(Either::A)
+        });
     }
 
     None
@@ -217,10 +225,8 @@ fn package_target(candidate: &str) -> Option<PackageTarget> {
 /// the same graph as its `.ts` files and import the same package subpaths, so
 /// gating would split resolution down the middle of one project.
 ///
-/// The package is the first `<dir>/<pkg>` among `lookup_paths` when the caller
-/// passes them: CommonJS searches `module.paths`, or the roots of a
-/// `require.resolve` `paths` option, which need not lie above the importer. Without
-/// them, the nearest `node_modules/<pkg>` up from the importer, as ESM searches.
+/// With `lookup_paths`, every `<dir>/<pkg>` in order, as CommonJS searches them.
+/// Without, the nearest `node_modules/<pkg>` up from the importer.
 fn resolve_bare_subpath(
     specifier: &str,
     parent_dir: &str,
@@ -261,16 +267,21 @@ fn resolve_bare_subpath(
         return None;
     }
 
-    let pkg_dir = match lookup_paths {
+    match lookup_paths {
         Some(dirs) => dirs.iter().find_map(|dir| {
-            let candidate = Path::new(dir).join(&pkg);
-            candidate
-                .is_dir()
-                .then(|| candidate.to_string_lossy().into_owned())
-        })?,
-        None => tsconfig::find_up_dir(parent_dir, &format!("node_modules/{pkg}"))?,
-    };
-    let pkg_json = Path::new(&pkg_dir).join("package.json");
+            let pkg_dir = Path::new(dir).join(&pkg).to_string_lossy().into_owned();
+            probe_package(&pkg_dir, &subpath, preserve_symlinks)
+        }),
+        None => {
+            let pkg_dir = tsconfig::find_up_dir(parent_dir, &format!("node_modules/{pkg}"))?;
+            probe_package(&pkg_dir, &subpath, preserve_symlinks)
+        }
+    }
+}
+
+/// [`resolve_bare_subpath`] in one installed package.
+fn probe_package(pkg_dir: &str, subpath: &str, preserve_symlinks: bool) -> Option<String> {
+    let pkg_json = Path::new(pkg_dir).join("package.json");
     let text = std::fs::read_to_string(&pkg_json).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
     // The mere PRESENCE of the key hands the package its own subpath map. Note
@@ -280,7 +291,7 @@ fn resolve_bare_subpath(
         return None;
     }
 
-    let target = path_join_resolve(&pkg_dir, &subpath);
+    let target = path_join_resolve(pkg_dir, subpath);
     // An exact-extension hit is not an additive case — Node resolves `pkg/dist/foo.js`
     // in an `exports`-less package identically, down to its own symlink decision. Leave
     // it to Node so this function owns only what genuinely needed probing.
