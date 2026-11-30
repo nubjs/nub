@@ -3347,11 +3347,13 @@ fn a_workspace_member_provides_a_peer_from_a_yarn_lockfile() {
     }
 }
 
-/// An upgrade leaves `yarn.lock` alone, so a tree an older version linked
+/// An upgrade leaves the lockfile alone, so a tree an older version linked
 /// without its peers looks up to date. The next install links it again, once;
-/// until then `prune`, which can't match its directories, leaves it alone.
+/// until then `prune`, which can't match its directories, leaves it alone. A
+/// pnpm lockfile records which copy of each peer a package gets, so its tree
+/// didn't change.
 #[test]
-fn a_yarn_tree_linked_by_an_older_version_is_linked_again() {
+fn a_tree_linked_by_an_older_version_is_linked_again() {
     use aube_lockfile::LockfileKind;
     let Some(registry) = test_registry() else {
         eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
@@ -3360,7 +3362,9 @@ fn a_yarn_tree_linked_by_an_older_version_is_linked_again() {
     for (kind, relinks) in [
         (LockfileKind::Yarn, true),
         (LockfileKind::YarnBerry, true),
-        (LockfileKind::Npm, false),
+        (LockfileKind::Npm, true),
+        (LockfileKind::Bun, true),
+        (LockfileKind::Pnpm, false),
     ] {
         let (file, lock) = peer_lockfile(kind);
         let dir = pm_tmpdir("peer-upgrade");

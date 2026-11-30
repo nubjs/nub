@@ -438,6 +438,28 @@ pub(crate) fn parse_installed_graph(
         Some((root, importer)) => parse_member_lockfile_with_kind(root, &importer, manifest)?,
         None => aube_lockfile::parse_lockfile_with_kind(project_dir, manifest)?,
     };
+    // At the root of a workspace with per-project lockfiles the install linked
+    // every member's lockfile, into one store and one placement record.
+    if unshared_root.is_none()
+        && !crate::commands::with_settings_ctx(
+            project_dir,
+            aube_settings::resolved::shared_workspace_lockfile,
+        )
+    {
+        let members: Vec<(String, aube_manifest::PackageJson)> =
+            aube_workspace::find_workspace_packages(project_dir)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|dir| {
+                    let importer =
+                        crate::commands::workspace_importer_path(project_dir, &dir).ok()?;
+                    let manifest =
+                        aube_manifest::PackageJson::from_path(&dir.join("package.json")).ok()?;
+                    Some((importer, manifest))
+                })
+                .collect();
+        let _ = merge_member_lockfile_graphs(project_dir, &mut graph, &members);
+    }
     if host_only
         && !kind.records_peer_contexts()
         && unshared_root.is_none()

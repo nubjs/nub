@@ -782,4 +782,55 @@ fn a_member_package_under_per_project_lockfiles_is_found_where_it_was_placed() {
         licenses.contains("packages/app/node_modules/built"),
         "licenses must report where it is:\n{licenses}"
     );
+    // The root's lockfile doesn't name the member's dependencies.
+    project.nub(&["prune"]);
+    assert!(
+        built.join("package.json").exists(),
+        "prune at the root must keep it"
+    );
+}
+
+/// Under per-project lockfiles the root's lockfile doesn't name a member's
+/// dependencies, while the root's store holds them.
+#[test]
+fn a_root_prune_under_per_project_lockfiles_keeps_the_members_packages() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "consumer@1.0.0",
+            peers: &["provider@^1.0.0"],
+            source: "module.exports = 'consumer ' + require('provider');",
+            ..Default::default()
+        },
+        Package {
+            spec: "provider@1.0.0",
+            source: "module.exports = 'provider';",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}sharedWorkspaceLockfile=false\n"));
+    project.write(
+        "package.json",
+        &json!({ "name": "root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] })
+            .to_string(),
+    );
+    std::fs::create_dir_all(project.dir.join("packages/app")).unwrap();
+    project.write(
+        "packages/app/package.json",
+        &json!({
+            "name": "app", "version": "1.0.0",
+            "dependencies": { "consumer": "1.0.0", "provider": "1.0.0" },
+        })
+        .to_string(),
+    );
+    project.nub(&["install"]);
+    let member = Project {
+        dir: project.dir.join("packages/app"),
+        home: project.home.clone(),
+    };
+    assert_eq!(member.load("consumer"), "consumer provider");
+
+    project.nub(&["prune"]);
+    assert_eq!(member.load("consumer"), "consumer provider");
 }

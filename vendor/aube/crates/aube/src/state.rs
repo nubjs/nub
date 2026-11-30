@@ -452,25 +452,33 @@ pub(crate) fn install_settings_changed_since_last_run(
 const LINKS_REVISION: u32 = 1;
 
 /// The oldest [`LINKS_REVISION`] whose tree is still right for a lockfile.
-fn required_links_revision(lockfile_name: &str) -> u32 {
-    match lockfile_name {
-        // 1: peers, transitive optional dependencies and aliases are linked.
-        "yarn.lock" => 1,
-        _ => 0,
-    }
+fn required_links_revision(kind: aube_lockfile::LockfileKind) -> u32 {
+    // 1: every format that leaves out peer contexts goes through one peer
+    // pass, which links peers named only in `peerDependenciesMeta`, and
+    // yarn's transitive optional dependencies and aliases.
+    if kind.records_peer_contexts() { 0 } else { 1 }
 }
 
-fn links_outdated(lockfile_name: &str, layout: Option<&InstallLayoutState>) -> bool {
-    layout.is_some_and(|layout| layout.links_revision < required_links_revision(lockfile_name))
+fn links_outdated(kind: aube_lockfile::LockfileKind, layout: Option<&InstallLayoutState>) -> bool {
+    layout.is_some_and(|layout| layout.links_revision < required_links_revision(kind))
+}
+
+/// The lockfile an older version linked the tree from, when this version
+/// would link a different tree from it.
+fn outdated_links_lockfile(
+    project_dir: &Path,
+    layout: Option<&InstallLayoutState>,
+) -> Option<String> {
+    let (path, kind) = aube_lockfile::lockfile_to_read(project_dir)?;
+    links_outdated(kind, layout).then(|| lockfile_name(&path))
 }
 
 /// Whether the last install linked a tree this version would link differently
 /// from the same lockfile, so nothing can match its packages to the graph.
 pub fn installed_links_outdated(project_dir: &Path) -> bool {
     let (_, state_path) = resolve_paths(project_dir);
-    let (lockfile_name, _) = active_lockfile(project_dir);
     read_or_migrate_fresh_state(&state_path)
-        .is_some_and(|state| links_outdated(&lockfile_name, state.layout.as_ref()))
+        .is_some_and(|state| outdated_links_lockfile(project_dir, state.layout.as_ref()).is_some())
 }
 
 fn check_needs_install_inner(
@@ -537,12 +545,12 @@ fn check_needs_install_compute(
     // "no lockfile found" — see `active_lockfile` for the full resolution
     // order.
     let _diag_lock = aube_util::diag::Span::new(aube_util::diag::Category::Frozen, "lockfile_hash");
-    let (lockfile_name, lockfile_path) = active_lockfile(project_dir);
-    if links_outdated(&lockfile_name, state.layout.as_ref()) {
+    if let Some(linked_from) = outdated_links_lockfile(project_dir, state.layout.as_ref()) {
         return Some(format!(
-            "node_modules was linked from {lockfile_name} by an older version"
+            "node_modules was linked from {linked_from} by an older version"
         ));
     }
+    let (lockfile_name, lockfile_path) = active_lockfile(project_dir);
     let mut lockfile_missing = false;
     let mut refreshed_lockfile_meta = false;
     if let Some(path) = lockfile_path {
@@ -2921,18 +2929,26 @@ mod tests {
         assert_eq!(verify_install_layout(&project_dir, Some(&state)), None);
     }
 
-    /// A yarn tree linked before peers were must be linked again; a tree from
-    /// a format whose links didn't change must not be.
+    /// A tree linked before the peer pass from a format without peer contexts
+    /// must be linked again; one from a format that records them must not be.
     #[test]
-    fn a_yarn_tree_from_before_the_links_revision_is_outdated() {
+    fn a_tree_from_before_the_links_revision_is_outdated() {
+        use aube_lockfile::LockfileKind;
         let mut layout: InstallLayoutState =
             serde_json::from_str(r#"{"linker":"isolated","direct_entries":{},"packages":{}}"#)
                 .expect("a state from before the field");
-        assert!(links_outdated("yarn.lock", Some(&layout)));
-        assert!(!links_outdated("package-lock.json", Some(&layout)));
+        for kind in [
+            LockfileKind::Yarn,
+            LockfileKind::YarnBerry,
+            LockfileKind::Npm,
+            LockfileKind::Bun,
+        ] {
+            assert!(links_outdated(kind, Some(&layout)), "{kind:?}");
+        }
+        assert!(!links_outdated(LockfileKind::Pnpm, Some(&layout)));
 
         layout.links_revision = LINKS_REVISION;
-        assert!(!links_outdated("yarn.lock", Some(&layout)));
+        assert!(!links_outdated(LockfileKind::Yarn, Some(&layout)));
     }
 
     /// If the link symlink itself is gone (not merely its target), the
