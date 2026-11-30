@@ -56,12 +56,13 @@ The gate is on the **parent URL's extension**, not the specifier. `./util` from 
 
 ### Where a CommonJS caller chose the lookup
 
-`require.resolve(request, { paths })` and an edited `module.paths` tell Node which directories to search. Node answers first there, and Nub adds only after Node finds nothing.
+`require.resolve(request, { paths })` and an edited `module.paths` tell Node which directories to search. From Node 22.15, Node answers first there, and Nub adds only after Node finds nothing.
 
 - **The directories are data, separate from the importer.** [[crates/nub-native/src/resolve.rs#resolve_ts]] receives them as a list and joins the request onto each. The importer stays the real file, which decides the probe order and the tsconfig.
 - **A tsconfig alias belongs to the importer**, so it applies whatever directories were chosen.
 - **Finding nothing differs from an ended lookup.** A package whose `exports`, `imports` or `main` target is missing ends Node's lookup, and its error carries no `requireStack`. Nub's probe runs only after a lookup that found nothing.
-- **The classic loader's extensions come last.** Below Node 22.15 Nub registers `.ts` and its siblings in `Module._extensions`, whose enumerable keys are the extensions Node searches with. Node answers a chosen lookup with those keys non-enumerable and the path memo set aside, and both are put back in place before anything else runs. Deleting the keys and adding them again would reorder them for the rest of the process. The search with Nub's extensions is tried last.
+- **Older Nodes keep Nub's probe ahead of Node's, from the importer.** Below 22.15 Nub registers `.ts` and its siblings in `Module._extensions`, whose enumerable keys are the extensions Node searches with. Node's answer there is not plain Node's, and no parameter carries another list. Taking the keys out for one lookup changes the order and the memo that later lookups read, so the rule needs `module.registerHooks` (`nodeFirst` in `preload-common.cjs`).
+- **The hook leaves a `require()` to the resolver patch only where that patch is installed.** The runner's `/esm` entry hooks modules without patching `Module._resolveFilename`, so its hook answers.
 - **An unchosen lookup keeps Nub's probe ahead of Node**, starting from where the importer really lives, as `import` does.
 
 ## Candidate probing: dynamic ordering by parent

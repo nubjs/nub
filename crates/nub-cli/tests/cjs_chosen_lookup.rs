@@ -1,6 +1,10 @@
 //! A CommonJS caller that chooses where Node looks, with a `require.resolve` `paths`
 //! option or an edited `module.paths`, gets Node's answer wherever Node has one. Nub
-//! adds its own only after Node finds nothing. Unix-only: the fixtures use symlinks.
+//! adds its own only after Node finds nothing. Where Nub registers extensions in
+//! `Module._extensions` (Nodes without `module.registerHooks`), that can't hold, and it
+//! looks from the importer first, as it did before it looked in those directories at
+//! all. Every answer expected here is plain Node's or that older Nub's. Unix-only: the
+//! fixtures use symlinks.
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
@@ -108,6 +112,16 @@ fn answers(runtime: &Runtime, root: &Path, entry: &str, node_options: &str) -> A
     found
 }
 
+/// Whether the Node these tests run on has `module.registerHooks`.
+fn has_register_hooks() -> bool {
+    let out = Command::new("node")
+        .args(["-p", "typeof require('node:module').registerHooks"])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim() == "function"
+}
+
 fn is_path(answer: &str) -> bool {
     answer.contains('/')
 }
@@ -155,10 +169,11 @@ const KINDS: [&str; 4] = ["link-same", "link-none", "plain-same", "plain-none"];
 
 /// Every root kind, with and without a file named like the caller, for `./`, `../` and
 /// the TypeScript swap, from each caller extension, with symlinks preserved and not.
-/// `inswap.js` and `upswap.js` exist only as `.ts`, so Node errors and a TypeScript
-/// caller gets the source beside where Node finds `in.js` and `up.js`.
+/// `inswap.js` and `upswap.js` exist only as `.ts`, so Node errors, and a TypeScript
+/// caller gets the source beside where Node finds `in.js` and `up.js` if Nub looks there.
 #[test]
 fn relative_requests_stand_in_the_root_whatever_the_root_contains() {
+    let in_roots = has_register_hooks();
     let root = fixture("matrix");
     for dir in ["roots", "workspace"] {
         module(&root, &format!("{dir}/up.js"));
@@ -206,7 +221,7 @@ fn relative_requests_stand_in_the_root_whatever_the_root_contains() {
             let nub = answers(&NUB, &root, &entry, options);
             assert_matches_node(&node, &nub, &format!("nub {context}"));
             for (key, _) in node.iter().filter(|(_, a)| !is_path(a)) {
-                let expected = if ext == "cjs" {
+                let expected = if ext == "cjs" || !in_roots {
                     "MODULE_NOT_FOUND".to_string()
                 } else {
                     node[&key.replace("swap", "")]
@@ -232,7 +247,8 @@ fn relative_requests_stand_in_the_root_whatever_the_root_contains() {
 
 /// `one` has only TypeScript and `two` has the built file, in relative roots, in
 /// `node_modules` and in the global directories, plus a package that names itself. Nub
-/// resolving ahead of Node would answer from `one`.
+/// resolving ahead of Node would answer from `one`. `bad` has a missing `main`, which
+/// ends Node's lookup in `one`.
 fn competing(name: &str) -> PathBuf {
     let root = fixture(name);
     for (dir, ext) in [("one", "ts"), ("two", "js")] {
@@ -257,6 +273,9 @@ fn competing(name: &str) -> PathBuf {
             link(&root, &format!("{up}{home}"), &linked);
         }
     }
+    write(&root, "roots/one/bad/package.json", r#"{"main":"./entry"}"#);
+    module(&root, "roots/one/bad/entry.ts");
+    module(&root, "roots/two/bad/index.js");
     module(&root, "packages/lib-one/tsonly.ts");
     module(&root, "roots/one/both.ts");
     module(&root, "roots/one/both.js");
@@ -271,29 +290,29 @@ fn competing(name: &str) -> PathBuf {
 
 #[test]
 fn node_answers_first_when_the_caller_chose_the_lookup() {
+    if !has_register_hooks() {
+        return;
+    }
     let root = competing("competing");
     let app = format!(
         r#"{PRELUDE}const one = at("roots/one"), two = at("roots/two");
-for (const q of ["./y.js", "./y", "./d", "lib/sub", "lib"]) show(q, () => resolve(q, {{ paths: [one, two] }}));
-// Node 18 has no answer for a dot under `paths`.
-if (!process.version.startsWith("v18.")) show(".", () => resolve(".", {{ paths: [path.join(one, "d"), path.join(two, "d")] }}));
+for (const q of ["./y.js", "./y", "./d", "./bad", "lib/sub", "lib"]) show(q, () => resolve(q, {{ paths: [one, two] }}));
+show(".", () => resolve(".", {{ paths: [path.join(one, "d"), path.join(two, "d")] }}));
 show("./both", () => resolve("./both", {{ paths: [one] }}));
 show("g/sub with paths", () => resolve("g/sub", {{ paths: [one] }}));
 show("self", () => Module.createRequire(at("selfy/index.cts")).resolve("selfy/sub", {{ paths: [one] }}));
 module.paths.unshift(at("roots/one/node_modules"), at("roots/two/node_modules"));
 show("module.paths", () => require.resolve("lib/sub"));
 show("module.paths, by name", () => require.resolve("lib"));
-if (Module.registerHooks) show("g/sub", () => Module.createRequire(__filename).resolve("g/sub"));
+show("g/sub", () => Module.createRequire(__filename).resolve("g/sub"));
 "#
     );
     for ext in ["cjs", "cts", "ts"] {
         let entry = format!("app/app.{ext}");
         write(&root, &entry, &app);
         let node = answers(&NODE, &root, &entry, "");
-        assert!(
-            node.len() >= 8 && node.values().all(|a| is_path(a)),
-            "{node:?}"
-        );
+        assert_eq!(node["./bad"], "MODULE_NOT_FOUND");
+        assert_eq!(node.values().filter(|a| is_path(a)).count(), 12, "{node:?}");
         for runtime in [NUB].iter().chain(&LOADERS) {
             let found = answers(runtime, &root, &entry, "");
             assert_eq!(found, node, "{} app.{ext}", runtime.name);
@@ -347,6 +366,9 @@ show("resolve", () => resolve("lib/sub"));"#
 /// must not be among them.
 #[test]
 fn an_alias_under_paths_does_not_answer_a_later_require_from_that_root() {
+    if !has_register_hooks() {
+        return;
+    }
     let root = fixture("alias");
     for dir in ["app", "root"] {
         let pkg = format!("{dir}/node_modules/exp");
@@ -378,12 +400,13 @@ show("require", () => Module.createRequire(at("root/x.cjs"))("exp/f").id);"#
     assert_eq!(found["require"], "root/node_modules/exp/f.js");
 }
 
-/// Node's search takes no extension list, so on the classic tier Nub hides its own
-/// extensions while Node answers. However that ends, the next lookup answers as it does
-/// in a fresh process, and the extension table is the one the program had, with another
-/// loader's handlers, the key order and every flag in place.
+/// What a chosen lookup finds, or throws, is not left behind for the ones after it. With
+/// `module.registerHooks` every answer after it is plain Node's. Without, Nub's loader
+/// answers as it did before it looked in `paths`: `.tsx` ahead of `.cts`, and its own
+/// extensions ahead of a directory. (`nub` there loads a polyfill through the loader
+/// first, when one is installed, which puts `.cts` first.)
 #[test]
-fn a_lookup_leaves_the_loader_as_it_found_it() {
+fn a_chosen_lookup_does_not_change_the_ones_after_it() {
     let root = competing("sequence");
     for file in [
         "after.cts",
@@ -394,96 +417,86 @@ fn a_lookup_leaves_the_loader_as_it_found_it() {
     ] {
         module(&root, &format!("app/{file}"));
     }
-    let dep = "app/node_modules/dep";
-    write(
-        &root,
-        &format!("{dep}/package.json"),
-        r#"{"name":"dep","main":"main.cjs"}"#,
-    );
-    for file in ["main.cjs", "sub.ts", "sub/index.js"] {
-        module(&root, &format!("{dep}/{file}"));
-    }
-    write(
-        &root,
-        "app/tsconfig.json",
-        r#"{"compilerOptions":{"paths":{"alias/*":["./node_modules/dep/*"]}}}"#,
-    );
-    // Another loader, registered before Nub, whose resolver runs inside Nub's.
-    write(
-        &root,
-        "loader.cjs",
-        r#"const Module = require("node:module"), inner = Module._resolveFilename;
-Module._extensions[".vue"] = function vue() {};
-Module._resolveFilename = function (request, parent, isMain, options) {
-  const run = globalThis.inside;
-  if (run && options && options.paths) { globalThis.inside = null; run(); }
-  return inner.apply(this, arguments);
-};"#,
-    );
-    let here = "{ paths: [__dirname] }";
-    let lookups = [
-        ("nothing", String::new()),
-        (
-            "a TypeScript file",
-            format!(r#"resolve("./ts.ts", {here})"#),
-        ),
-        ("a miss", format!(r#"resolve("./gone", {here})"#)),
-        ("a shared memo key", format!(r#"resolve("./both", {here})"#)),
-        ("a shared package", format!(r#"resolve("dep/sub", {here})"#)),
-        ("a dependency", r#"require("dep")"#.to_string()),
-        ("its subpath", r#"resolve("dep/sub")"#.to_string()),
-        ("an alias", r#"resolve("alias/sub")"#.to_string()),
-        (
-            "a throw inside",
-            format!(
-                r#"globalThis.inside = () => {{ throw new Error("inside"); }}; resolve("lib/sub", {here})"#
-            ),
-        ),
-        (
-            "a lookup inside",
-            format!(
-                r#"globalThis.inside = () => show("inside", after); resolve("lib/sub", {here})"#
-            ),
-        ),
-        (
-            "a throwing lookup inside",
-            format!(
-                r#"globalThis.inside = () => resolve("./gone", {here}); resolve("lib/sub", {here})"#
-            ),
-        ),
-    ];
-    let run = |runtime: &Runtime, lookup: &str| {
-        let body = format!(
-            r#"const after = () => resolve("./after");
-Module._extensions[".late"] = function late() {{}};
-const extensions = Module._extensions, memo = Module._pathCache, seen = new Map();
-const table = () => Reflect.ownKeys(extensions).map((key) => {{
-  const d = Object.getOwnPropertyDescriptor(extensions, key);
-  if (!seen.has(d.value)) seen.set(d.value, seen.size);
-  return [key, seen.get(d.value), d.enumerable, d.configurable, d.writable].join(" ");
-}}).join("; ");
-const before = table();
-try {{ {lookup}; }} catch {{}}
-show("table", () => table() === before ? "as it was" : before + " -> " + table());
-show("objects", () => Module._extensions === extensions && Module._pathCache === memo ? "as they were" : "replaced");
-show("after", after);
-for (const q of ["./both", "./ts", "dep/sub", "dep", "lib/sub", "./gone"]) show(q, () => resolve(q));
+    let run = |runtime: &Runtime, chosen: &str| {
+        write(
+            &root,
+            "app/app.cjs",
+            &format!(
+                r#"{PRELUDE}const one = at("roots/one"), two = at("roots/two"), here = __dirname;
+try {{ {chosen}; }} catch {{}}
+for (const q of ["./after", "./both", "./ts", "./gone", "lib/sub", "g/sub"]) show(q, () => resolve(q));
+show("./y in two", () => Module.createRequire(path.join(two, "x.cjs")).resolve("./y"));
+show("lib/sub in two", () => Module.createRequire(path.join(two, "x.cjs")).resolve("lib/sub"));
 "#
+            ),
         );
-        write(&root, "app/app.cjs", &format!("{PRELUDE}{body}"));
-        let preload = format!("--require={}", root.join("loader.cjs").display());
-        answers(runtime, &root, "app/app.cjs", &preload)
+        answers(runtime, &root, "app/app.cjs", "")
     };
-    for runtime in [NUB].iter().chain(&LOADERS) {
-        let fresh = run(runtime, "");
-        assert_eq!(fresh["table"], "as it was");
-        assert_eq!(fresh["objects"], "as they were");
-        for (name, lookup) in &lookups {
-            let mut found = run(runtime, lookup);
-            if let Some(inside) = found.remove("inside") {
-                assert_eq!(inside, fresh["after"], "{} inside", runtime.name);
-            }
-            assert_eq!(found, fresh, "{} after {name}", runtime.name);
+    let mut runtimes = vec![&LOADERS[0]];
+    let expected = if has_register_hooks() {
+        runtimes.extend([&NUB, &LOADERS[1]]);
+        run(&NODE, "")
+    } else {
+        Answers::from(
+            [
+                ("./after", "app/after.tsx"),
+                ("./both", "app/both.ts"),
+                ("./ts", "app/ts.ts"),
+                ("./gone", "MODULE_NOT_FOUND"),
+                ("lib/sub", "MODULE_NOT_FOUND"),
+                ("g/sub", "packages/g-one/sub.ts"),
+                ("./y in two", "roots/two/y.js"),
+                ("lib/sub in two", "packages/lib-two/sub.js"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+        )
+    };
+    for runtime in runtimes {
+        for chosen in [
+            "",
+            r#"resolve("./ts.ts", { paths: [here] })"#,
+            r#"resolve("./after", { paths: [here] })"#,
+            r#"resolve("./both", { paths: [here] })"#,
+            r#"resolve("./gone", { paths: [here] })"#,
+            r#"resolve("./bad", { paths: [one, two] })"#,
+            r#"resolve("./y", { paths: [one, two] })"#,
+            r#"resolve("./y", { paths: [two] })"#,
+            r#"resolve("lib/sub", { paths: [one, two] })"#,
+            r#"resolve("lib/tsonly", { paths: [two, one] })"#,
+            r#"resolve("g/sub", { paths: [one] })"#,
+            r#"module.paths.unshift(path.join(one, "node_modules")); require.resolve("lib/sub")"#,
+        ] {
+            let found = run(runtime, chosen);
+            assert_eq!(found, expected, "{} after {chosen:?}", runtime.name);
         }
     }
+}
+
+/// The runner's `/esm` entry hooks modules and leaves `Module._resolveFilename` alone, so
+/// nothing but the hook can answer a `require()` there.
+#[test]
+fn the_hook_answers_a_require_where_no_resolver_patch_is_installed() {
+    let root = fixture("esm-entry");
+    module(&root, "a/x.js");
+    write(
+        &root,
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"alias/*":["./a/*"]}}}"#,
+    );
+    write(
+        &root,
+        "app.cjs",
+        &format!(r#"{PRELUDE}show("alias", () => require("alias/x").id);"#),
+    );
+    let esm = Runtime {
+        name: "node --import, the /esm entry",
+        program: "node",
+        preload: Some("--import=loader-esm.mjs"),
+    };
+    let expected = if has_register_hooks() {
+        "a/x.js"
+    } else {
+        "MODULE_NOT_FOUND"
+    };
+    assert_eq!(answers(&esm, &root, "app.cjs", "")["alias"], expected);
 }

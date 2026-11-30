@@ -797,17 +797,14 @@ export function cjsRealPath(file) {
   }
 }
 
-// A specifier looked up by package. A `:` is a URL scheme or a Windows drive.
-export function isBarePackage(specifier) {
-  const c = specifier[0];
-  return c !== "." && c !== "/" && c !== "\\" && c !== "#" && !specifier.includes(":");
-}
-
 // A bare specifier with a subpath (`pkg/sub`, `@scope/pkg/sub`): the one shape whose
 // native answer depends on which `node_modules` directories are searched.
 export function isBareSubpath(specifier) {
-  if (!isBarePackage(specifier)) return false;
   const c = specifier[0];
+  // A `:` is a URL scheme or a Windows drive.
+  if (c === "." || c === "/" || c === "\\" || c === "#" || specifier.includes(":")) {
+    return false;
+  }
   const slash = specifier.indexOf("/");
   if (slash < 0) return false;
   return c !== "@" || specifier.indexOf("/", slash + 1) > slash + 1;

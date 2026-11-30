@@ -28,7 +28,6 @@ const {
   ObjectCreate,
   ObjectDefineProperty,
   ObjectFreeze,
-  ObjectGetOwnPropertyDescriptor,
   ObjectGetOwnPropertyNames,
   ObjectGetOwnPropertySymbols,
   ObjectHasOwn,
@@ -673,17 +672,23 @@ function resolveViaParentRequire(specifier, parentURL) {
   }
 }
 
+// Whether the `_resolveFilename` patch lets Node answer first when the caller chose
+// the lookup (`cjsChosenLookup`). Only with `module.registerHooks` and no handler of
+// Nub's in `Module._extensions`: Node's search reads that table and takes no list in
+// its place, so with Nub's keys there Node's answer isn't plain Node's, and setting
+// them aside for one lookup changes what the next one finds. Older Nodes keep Nub's
+// own lookup, ahead of Node's and from the importer.
+let nodeFirst = false;
+
 // The directories to search when the caller chose them, or null when Node's defaults
 // stand: the roots of a `require.resolve` `paths` option, or a `module.paths` other
 // than the one Node built for the file. A chosen lookup is Node's to answer first, and
 // Nub adds to it only after Node finds nothing. Nub's own walk from the importer would
 // answer from the wrong place, and running ahead of Node it would hide what Node finds
-// in a later directory. A bare package name has no probe of Nub's, but the extensions
-// Nub registers on the classic tier widen Node's lookup of one too.
-function cjsChosenLookup(core, request, parent, options, classic) {
+// in a later directory.
+function cjsChosenLookup(core, request, parent, options) {
   const roots = options != null && ArrayIsArray(options.paths) ? options.paths : null;
-  if (request === "." || request === ".." ||
-      StringPrototypeStartsWith(request, "./") || StringPrototypeStartsWith(request, "../")) {
+  if (StringPrototypeStartsWith(request, "./") || StringPrototypeStartsWith(request, "../")) {
     if (roots === null) return null;
     const dirs = [];
     for (let i = 0; i < roots.length; i++) {
@@ -691,7 +696,7 @@ function cjsChosenLookup(core, request, parent, options, classic) {
     }
     return dirs;
   }
-  if (!core.isBareSubpath(request) && !(classic && core.isBarePackage(request))) return null;
+  if (!core.isBareSubpath(request)) return null;
   if (roots === null) {
     if (parent == null || !ArrayIsArray(parent.paths)) return null;
     if (typeof parent.filename === "string") {
@@ -884,9 +889,10 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     const fromRequire = context.importAttributes === undefined;
     // A `require()` gets Nub's additive answer from the `_resolveFilename` patch inside
     // Node's default step, with the parent module and any `require.resolve` options;
-    // this hook sees only the parent's URL. Under PnP the hook keeps it, as before.
+    // this hook sees only the parent's URL. The hook keeps it under PnP, and where no
+    // such patch is installed (the runner's `/esm` entry).
     const r = core.resolveSpec(specifier, context.parentURL, fromRequire,
-      fromRequire && !process.versions.pnp);
+      fromRequire && nodeFirst && !process.versions.pnp);
     if (r && !r.redirect) return r;
     const nextContext = core.nextResolveContext(context);
     // Yarn PnP (ESM): PnP doesn't patch the ESM loader, so `import` of a PnP dep must
@@ -1307,6 +1313,7 @@ function requireEsmError(filename) {
 // already cover resolution + transpile.
 function installCjsRequireHooks(core, withClassicTranspile) {
   const origResolveFilename = nameInternalFrame(module_._resolveFilename, "_resolveFilename");
+  nodeFirst = !withClassicTranspile && typeof module_.registerHooks === "function";
 
   // The classic transpile handlers registered below put `.ts`/`.cts`/`.mts`/`.tsx`/
   // `.jsx` into `Module._extensions`, and Node's `_findPath` runs `tryExtensions` over
@@ -1328,8 +1335,6 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // lets `require("dep/x/sub")` find a dependency's `sub.cjs` that plain Node reports
   // missing. An explicit `require("dep/x/sub.cjs")` is unaffected either way — an
   // exact path is found by stat, without consulting the extension list at all.
-  //
-  // Registered in this order, which is the order Node probes them in.
   const NUB_ADDED_EXTS = [".ts", ".cts", ".mts", ".tsx", ".jsx", ".cjs"];
   // A `require.extensions` handler that is ALREADY registered for one of these
   // when this runs belongs to a transpiler the user chose, and it stays in charge
@@ -1357,37 +1362,23 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // (`nubHandlers`). Anything else is not nub's to strip, nor to pre-judge.
   const nubHandlers = new Set();
   const nubOwnsExt = (ext) => !SetPrototypeHas(foreignExts, ext) && SetPrototypeHas(nubHandlers, module_._extensions[ext]);
-  // Node's answer as if Nub had registered nothing. Node's search takes no extension
-  // list, so Nub's keys are made non-enumerable while it runs, which keeps every key's
-  // place, handler and flags. The memo is set aside too, because an ordinary lookup of
-  // the same key can have a different answer. A lookup made from inside the search, by
-  // another loader's wrapper, is an ordinary one.
-  let search = null;
-  const beginSearch = () => {
-    const open = { extensions: module_._extensions, memo: module_._pathCache, hidden: [] };
+  const withoutNubAddedExtensions = (fn) => {
+    const saved = [];
     for (let i = 0; i < NUB_ADDED_EXTS.length; i++) {
       const ext = NUB_ADDED_EXTS[i];
-      const key = ObjectGetOwnPropertyDescriptor(open.extensions, ext);
-      if (key === undefined || !key.enumerable || !key.configurable || !nubOwnsExt(ext)) continue;
-      ObjectDefineProperty(open.extensions, ext, { __proto__: null, enumerable: false });
-      ArrayPrototypePush(open.hidden, ext);
+      if (nubOwnsExt(ext)) {
+        ArrayPrototypePush(saved, [ext, module_._extensions[ext]]);
+        delete module_._extensions[ext];
+      }
     }
-    module_._pathCache = { __proto__: null };
-    search = open;
-  };
-  const endSearch = () => {
-    const open = search;
-    search = null;
-    module_._pathCache = open.memo;
-    for (let i = 0; i < open.hidden.length; i++) {
-      const key = ObjectGetOwnPropertyDescriptor(open.extensions, open.hidden[i]);
-      if (key === undefined || !key.configurable) continue;
-      ObjectDefineProperty(open.extensions, open.hidden[i], { __proto__: null, enumerable: true });
+    try {
+      return fn();
+    } finally {
+      for (let i = 0; i < saved.length; i++) {
+        const pair = saved[i];
+        module_._extensions[pair[0]] = pair[1];
+      }
     }
-  };
-  const asPlainNode = (self, args) => {
-    beginSearch();
-    try { return ReflectApply(origResolveFilename, self, args); } finally { endSearch(); }
   };
   const isDepAddedExtHit = (filename) =>
     typeof filename === "string" &&
@@ -1415,15 +1406,7 @@ function installCjsRequireHooks(core, withClassicTranspile) {
     return resolved;
   };
 
-  const resolveFilename = function (request, parent, isMain, options) {
-    if (search !== null) {
-      endSearch();
-      try {
-        return ReflectApply(resolveFilename, this, [request, parent, isMain, options]);
-      } finally {
-        beginSearch();
-      }
-    }
+  module_._resolveFilename = function (request, parent, isMain, options) {
     let resolved = null;
     // The directories the caller chose, or null. A tsconfig alias belongs to the real
     // importer and applies either way; the empty list leaves the rest until Node has
@@ -1431,7 +1414,7 @@ function installCjsRequireHooks(core, withClassicTranspile) {
     let chosen = null;
     const parentPath = parent && typeof parent.filename === "string" ? parent.filename : null;
     try {
-      chosen = cjsChosenLookup(core, request, parent, options, withClassicTranspile);
+      if (nodeFirst) chosen = cjsChosenLookup(core, request, parent, options);
       resolved = core.resolveCjsPath(request, parentPath, chosen === null ? undefined : []);
     } catch { /* fall through to Node */ }
     if (resolved !== null && typeof resolved === "object") {
@@ -1455,16 +1438,10 @@ function installCjsRequireHooks(core, withClassicTranspile) {
           paths: module_._nodeModulePaths(dirname(p.packageJson)),
         };
         try {
-          // This parent is made up, so what Node caches for it must not answer anyone
-          // else, and the caller's `paths` are not its lookup.
-          const memo = module_._pathCache;
-          module_._pathCache = { __proto__: null };
-          try {
-            return ReflectApply(origResolveFilename, this,
-              [p.specifier, anchor, false, options && { ...options, paths: undefined }]);
-          } finally {
-            module_._pathCache = memo;
-          }
+          // Node caches a self-reference under the lookup it was given, and a later
+          // request from the caller's `paths` would read it back.
+          return ReflectApply(origResolveFilename, this,
+            [p.specifier, anchor, false, nodeFirst && options ? { ...options, paths: undefined } : options]);
         } catch (err) {
           if (!core.isPackageRefusal(err)) throw err;
           if (p.file) {
@@ -1495,25 +1472,31 @@ function installCjsRequireHooks(core, withClassicTranspile) {
       options = { ...options };
       delete options.conditions;
     }
-    const args = [request, parent, isMain, options];
     try {
-      if (withClassicTranspile && chosen !== null) return asPlainNode(this, args);
-      const byNode = ReflectApply(origResolveFilename, this, args);
-      return withClassicTranspile && isDepAddedExtHit(byNode) ? asPlainNode(this, args) : byNode;
+      const byNode = ReflectApply(origResolveFilename, this, [request, parent, isMain, options]);
+      if (withClassicTranspile && isDepAddedExtHit(byNode)) {
+        // `_findPath` memoizes into `Module._pathCache` and returns that entry before
+        // it ever consults the extension list, so the retry would be handed the same
+        // TS hit and the removal below would look like a no-op. Drop the memo first.
+        // Purging by VALUE rather than rebuilding the cache key keeps this off Node's
+        // internal key format, which differs across the supported range.
+        const keys = ObjectKeys(module_._pathCache);
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
+          if (module_._pathCache[key] === byNode) delete module_._pathCache[key];
+        }
+        return withoutNubAddedExtensions(() =>
+          ReflectApply(origResolveFilename, this, [request, parent, isMain, options]),
+        );
+      }
+      return byNode;
     } catch (e) {
-      if (chosen !== null && e && e.code === "MODULE_NOT_FOUND") {
-        // Node sets `requireStack` when its whole lookup found nothing. A package whose
-        // `exports`, `imports` or `main` target is missing ends the lookup without it.
-        let hit = e.requireStack ? core.resolveCjsPath(request, parentPath, chosen) : null;
+      // Node sets `requireStack` when its whole lookup found nothing. A package whose
+      // `exports`, `imports` or `main` target is missing ends the lookup without it.
+      if (chosen !== null && e && e.code === "MODULE_NOT_FOUND" && e.requireStack) {
+        let hit = core.resolveCjsPath(request, parentPath, chosen);
         if (hit !== null && typeof hit === "object") hit = hit.otherwise;
         if (hit) return checkedTsTarget(core.cjsRealPath(hit));
-        if (withClassicTranspile) {
-          let widened = null;
-          try {
-            widened = ReflectApply(origResolveFilename, this, args);
-          } catch { /* Node's own error stands */ }
-          if (widened !== null && !isDepAddedExtHit(widened)) return widened;
-        }
       }
       // Under PnP, an in-tree issuer requiring a dep NOT in its manifest makes PnP
       // throw. That is nub's OWN transpile helpers (e.g. `@oxc-project/runtime`),
@@ -1526,20 +1509,20 @@ function installCjsRequireHooks(core, withClassicTranspile) {
         if (found) return found;
       }
       if (e && e.code === "MODULE_NOT_FOUND") {
-        const source = core.outDirSource(e, request, parentPath, !!isMain,
+        const fromPath = parent && typeof parent.filename === "string" ? parent.filename : null;
+        const source = core.outDirSource(e, request, fromPath, !!isMain,
           () => cjsLookupPaths(request, parent, options));
         if (source) {
           let byNode;
           try { byNode = ReflectApply(origResolveFilename, this, [source, parent, isMain, options]); } catch { throw e; }
           return checkedTsTarget(byNode);
         }
-        const hint = phantomDepHint(request, parentPath);
+        const hint = phantomDepHint(request, fromPath);
         if (hint) annotateError(e, hint);
       }
       throw e;
     }
   };
-  module_._resolveFilename = resolveFilename;
 
   if (!withClassicTranspile) return;
 
@@ -1624,10 +1607,9 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // (`findLongestRegisteredExtension`, `Module.prototype.load`), so hiding it
   // from `ObjectKeys` serves an explicit `require("./x.yaml")` while leaving
   // resolution identical across tiers.
-  const CODE_EXTS = new Set(NUB_ADDED_EXTS.filter((ext) => ext !== ".cjs"));
-  const claimed = new Set([...core.TRANSPILE_EXTS, ...core.allDataExts()]);
-  for (const ext of new Set([...CODE_EXTS, ...claimed])) {
-    if (!SetPrototypeHas(claimed, ext) || ext === ".js" || ext === ".json" || ext === ".node" || SetPrototypeHas(foreignExts, ext)) continue;
+  const CODE_EXTS = new Set([".ts", ".cts", ".mts", ".tsx", ".jsx"]);
+  for (const ext of new Set([...core.TRANSPILE_EXTS, ...core.allDataExts()])) {
+    if (ext === ".js" || ext === ".json" || ext === ".node" || SetPrototypeHas(foreignExts, ext)) continue;
     ObjectDefineProperty(module_._extensions, ext, {
       value: nubExtension,
       enumerable: SetPrototypeHas(CODE_EXTS, ext),
