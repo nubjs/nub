@@ -1,9 +1,10 @@
 {
   "appliesWhen": "The running Node is a different build from the snapshot's nodeVersion — i.e. the scheduled nightly/RC jobs only. The per-PR snapshot-check job installs the pinned version and ignores this file entirely, exemptions included.",
-  "scope": "Only the exact flags named here are excused, and only in the listed direction. A `changed` entry excuses only its exact `from` -> `to` shapes. Any other added, removed or changed flag still fails the job loudly.",
+  "scope": "Only the exact flags named here are excused, and only in the listed direction. An `added` entry excuses only its exact `shape`, and a `changed` entry only its exact `from` -> `to`. Any other added, removed or changed flag still fails the job loudly.",
   "whyNotJustRefreshTheSnapshot": "snapshot-check feeds snapshot.nodeVersion straight into setup-node, so absorbing a nightly's flag set would re-pin that deterministic gate to a nightly build. The snapshot stays pinned to a released Node; pre-release deltas live here until they ship.",
   "added": {
     "--experimental-strip-private-modules": {
+      "shape": "kBoolean, env=0, default=off",
       "firstSeen": "v27.0.0-nightly20261020531d28fc36",
       "vetted": "2026-11-04",
       "why": "New experimental flag on the dev line (nodejs/node#63869): lets Node's own type stripping run on TypeScript inside node_modules for packages marked private. Off by default, and crates/nub-core/src/node/feature_matrix.rs carries no band for it, so nub never injects it.",

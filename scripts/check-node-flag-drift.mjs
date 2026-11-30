@@ -86,7 +86,7 @@ function captureCurrentInventory() {
   const res = spawnSync(
     process.execPath,
     ["--no-warnings", "--expose-internals", tool],
-    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, env: { ...process.env, NODE_OPTIONS: "" } },
   );
   if (res.status !== 0) {
     process.stderr.write(
@@ -127,21 +127,22 @@ const snap = snapshot.flags;
 const added = Object.keys(cur).filter((k) => !(k in snap)).sort();
 const removed = Object.keys(snap).filter((k) => !(k in cur)).sort();
 const changed = Object.keys(cur)
-  .filter((k) => k in snap && shape(cur[k]) !== shape(snap[k]))
+  .filter((k) => k in snap && JSON.stringify(cur[k]) !== JSON.stringify(snap[k]))
   .sort();
 
 // Acknowledgements are directional and exact: an excused ADD never excuses a REMOVE, no name is
-// wildcarded, and a type/env/default CHANGE is excused only for the exact `from` -> `to` shapes
-// recorded, because the danger is in the shape (kBoolean -> kString turns a bare injected flag
-// into a startup error). Anything unlisted, or a change to any other shape, still fails.
+// wildcarded, an ADD is excused only in the exact shape recorded, and a type/env/default CHANGE
+// only for the exact `from` -> `to`, because the danger is in the shape (kBoolean -> kString
+// turns a bare injected flag into a startup error). Anything unlisted, or a change to any other shape, still fails.
 const ack =
   current.nodeVersion === snapshot.nodeVersion ? { added: {}, removed: {}, changed: {} } : readAcknowledged();
+const addAcked = (k) => k in ack.added && ack.added[k]?.shape === shape(cur[k]);
 const changeAcked = (k) =>
   k in ack.changed && ack.changed[k]?.from === shape(snap[k]) && ack.changed[k]?.to === shape(cur[k]);
-const okAdded = added.filter((k) => k in ack.added);
+const okAdded = added.filter(addAcked);
 const okRemoved = removed.filter((k) => k in ack.removed);
 const okChanged = changed.filter(changeAcked);
-const liveAdded = added.filter((k) => !(k in ack.added));
+const liveAdded = added.filter((k) => !addAcked(k));
 const liveRemoved = removed.filter((k) => !(k in ack.removed));
 const liveChanged = changed.filter((k) => !changeAcked(k));
 const why = (entry) => entry?.why ?? "no justification recorded";

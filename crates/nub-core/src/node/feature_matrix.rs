@@ -325,9 +325,9 @@ static FEATURES: &[Feature] = &[
     // "addon" for a `.node` URL, so `import x from './foo.node'` loads the native
     // addon directly. Flag added on the 23.x line at 23.6.0 and backported to the
     // 22.x LTS line at 22.20.0 (the same dual-line split as node:sqlite). It is
-    // Stability 1.0 (Early development) and NEVER default-on through Node 27
-    // nightly, so the Unflag bands are open-ended on the high side — there is no
-    // native cutover. The flag does not exist below 22.20.0 or on [23.0, 23.6)
+    // Stability 1.0 (Early development). Node turned it on by default in 24.19.0 on 24.x and
+    // 26.5.0 on 26.x and still accepts it there, so the Unflag bands stay open-ended on
+    // the high side and are redundant past those floors. The flag does not exist below 22.20.0 or on [23.0, 23.6)
     // (the 23.x line before the backport landed), where injecting it is a "bad
     // option" startup abort. Injection set: [22.20.0, 23.0.0) ∪ [23.6.0, ∞).
     Feature {
@@ -342,7 +342,7 @@ static FEATURES: &[Feature] = &[
                 Mitigation::Unflag("--experimental-addon-modules"),
             ),
         ],
-        evidence: "flag added 23.6.0 (23.x) / 22.20.0 (22.x backport); Stability 1.0; never default-on through Node 27",
+        evidence: "flag added 23.6.0 (23.x) / 22.20.0 (22.x backport); Stability 1.0; on by default from 24.19.0 and 26.5.0, still off on 25.x",
     },
     // ── import-text (importing source as text via import attributes) ─────────
     // `import txt from './x.txt' with { type: 'text' }` — the module's default export

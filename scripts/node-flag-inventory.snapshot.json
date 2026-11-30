@@ -23,7 +23,7 @@
     "--experimental-addon-modules": [
       2,
       0,
-      false
+      true
     ],
     "--experimental-bench": [
       2,
