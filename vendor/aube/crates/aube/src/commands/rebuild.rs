@@ -144,8 +144,8 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                     "node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`"
                 ));
             }
-            aube_settings::resolved::NodeLinker::Hoisted => {
-                Some(match crate::state::read_hoisted_placements(&cwd) {
+            aube_settings::resolved::NodeLinker::Hoisted => Some(
+                match crate::state::read_hoisted_placements(&cwd, &graph, &modules_dir_name) {
                     Some(placements) => placements,
                     None => aube_linker::HoistedPlacements::from_graph(
                         &cwd,
@@ -153,8 +153,8 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                         &modules_dir_name,
                         hoisting_limits,
                     )?,
-                })
-            }
+                },
+            ),
             aube_settings::resolved::NodeLinker::Isolated => None,
         };
 

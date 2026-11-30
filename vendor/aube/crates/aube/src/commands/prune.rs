@@ -97,7 +97,8 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     //
     // A filtered install (`--prod`) writes no state, but it does record where a
     // hoisted link put each package, which an isolated one doesn't.
-    let placements = crate::state::read_hoisted_placements(&cwd);
+    let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&cwd);
+    let placements = crate::state::read_hoisted_placements(&cwd, &graph, &modules_dir_name);
     let linker = match crate::state::read_state_layout_linker(&cwd) {
         None if placements.is_some() => Some(crate::state::InstallLayoutMode::Hoisted),
         linker => linker,
@@ -145,7 +146,6 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     // `resolve_virtual_store_dir_for_cwd` honors the setting (or falls
     // back to `<modulesDir>/.aube` when unset) so prune lands on the
     // same directory the linker wrote to.
-    let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&cwd);
     let aube_dir = super::resolve_virtual_store_dir_for_cwd(&cwd);
     if aube_dir.is_dir() {
         prune_aube_store(&aube_dir, &allowed_dep_paths, &mut stats)?;

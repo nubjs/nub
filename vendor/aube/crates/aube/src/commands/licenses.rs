@@ -179,18 +179,20 @@ pub(super) fn collect_installed_metadata<'a>(
         // Prefer the exact linker-produced map. Replanning the full graph can
         // change which conflicting version owns a root placement after a
         // filtered install.
-        Some(match crate::state::read_hoisted_placements(cwd) {
-            Some(placements) => placements,
-            None => match recorded_hoisting_limits {
-                Some(limits) => aube_linker::HoistedPlacements::from_graph(
-                    cwd,
-                    graph,
-                    &modules_dir_name,
-                    limits,
-                )?,
-                None => legacy_hoisted_placements(cwd, graph, &modules_dir_name)?,
+        Some(
+            match crate::state::read_hoisted_placements(cwd, graph, &modules_dir_name) {
+                Some(placements) => placements,
+                None => match recorded_hoisting_limits {
+                    Some(limits) => aube_linker::HoistedPlacements::from_graph(
+                        cwd,
+                        graph,
+                        &modules_dir_name,
+                        limits,
+                    )?,
+                    None => legacy_hoisted_placements(cwd, graph, &modules_dir_name)?,
+                },
             },
-        })
+        )
     } else {
         None
     };

@@ -109,6 +109,7 @@ fn reusable_hoisted_placements(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     patch_hashes: &BTreeMap<String, String>,
+    modules_dir_name: &str,
 ) -> aube_linker::ReusableHoisted {
     use crate::state::InstallLayoutMode;
 
@@ -125,7 +126,8 @@ fn reusable_hoisted_placements(
     let Some(prior) = crate::state::read_state_package_content_hashes(cwd) else {
         return Default::default();
     };
-    let Some(placements) = crate::state::read_hoisted_placements(cwd) else {
+    let Some(placements) = crate::state::read_hoisted_placements(cwd, graph, modules_dir_name)
+    else {
         return Default::default();
     };
     let (current, _) = super::delta::compute_leaf_and_subtree_hashes(graph, patch_hashes, cwd);
@@ -451,7 +453,8 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     //
     // Only computed for hoisted, so the isolated default pays nothing.
     if matches!(node_linker, aube_linker::NodeLinker::Hoisted) {
-        let reusable = reusable_hoisted_placements(cwd, graph_for_link, &patch_hashes);
+        let reusable =
+            reusable_hoisted_placements(cwd, graph_for_link, &patch_hashes, modules_dir_name);
         linker = linker.with_reusable_hoisted(reusable);
     }
 

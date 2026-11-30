@@ -1395,36 +1395,48 @@ pub fn read_dep_selection(project_dir: &Path) -> DepSelection {
 /// Read the exact linker-produced hoisted placement map. `None` means the
 /// install predates the sidecar (or it is unreadable), so callers may use the
 /// legacy planner-based reconstruction as a compatibility fallback.
-pub fn read_hoisted_placements(project_dir: &Path) -> Option<aube_linker::HoistedPlacements> {
+///
+/// `prune` deletes these paths and `rebuild` runs scripts in them, so one is
+/// kept only where the linker puts packages: inside the `modules_dir_name`
+/// of one of `graph`'s importers, a member outside the project's directory
+/// included, and not reached through a symlink that leads out of it.
+pub fn read_hoisted_placements(
+    project_dir: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+    modules_dir_name: &str,
+) -> Option<aube_linker::HoistedPlacements> {
     let path = state_dir(project_dir).join(HOISTED_PLACEMENTS_FILE_NAME);
     let recorded: BTreeMap<String, Vec<String>> =
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    // `prune` deletes these, so a path has to name a directory inside the
-    // project, not reach out of it with `..`, an absolute path or a symlinked
-    // parent, whatever wrote the file.
-    let root = project_dir.canonicalize().ok()?;
+    let roots: Vec<PathBuf> = graph
+        .importers
+        .keys()
+        .filter_map(|importer| {
+            project_dir
+                .join(importer)
+                .join(modules_dir_name)
+                .canonicalize()
+                .ok()
+        })
+        .collect();
     let mut parents: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
-    let mut inside = |relative: &str| -> Option<PathBuf> {
-        let relative = Path::new(relative);
-        let normal = relative
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)));
-        if !normal || relative.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+    let mut managed = |relative: &str| -> Option<PathBuf> {
+        if Path::new(relative).has_root() {
             return None;
         }
         let path = project_dir.join(relative);
         let parent = path.parent()?.to_path_buf();
-        let contained = *parents.entry(parent).or_insert_with_key(|parent| {
+        let inside = *parents.entry(parent).or_insert_with_key(|parent| {
             parent
                 .canonicalize()
-                .is_ok_and(|parent| parent.starts_with(&root))
+                .is_ok_and(|parent| roots.iter().any(|root| parent.starts_with(root)))
         });
-        (contained && path.exists()).then_some(path)
+        (inside && path.exists()).then_some(path)
     };
     let by_dep_path = recorded
         .into_iter()
         .map(|(dep_path, paths)| {
-            let paths = paths.iter().filter_map(|path| inside(path)).collect();
+            let paths = paths.iter().filter_map(|path| managed(path)).collect();
             (dep_path, paths)
         })
         .collect();
@@ -2754,8 +2766,12 @@ mod tests {
 
         write_hoisted_placements(&project_dir, Some(&placements))
             .expect("placement sidecar should write");
-        let restored =
-            read_hoisted_placements(&project_dir).expect("placement sidecar should read");
+        let graph = aube_lockfile::LockfileGraph {
+            importers: BTreeMap::from([(".".to_string(), Vec::new())]),
+            ..Default::default()
+        };
+        let restored = read_hoisted_placements(&project_dir, &graph, "node_modules")
+            .expect("placement sidecar should read");
 
         assert_eq!(restored.package_dir("foo@1.0.0"), Some(nested_v1.as_path()));
         assert_eq!(restored.package_dir("foo@2.0.0"), Some(root_v2.as_path()));
@@ -2763,19 +2779,26 @@ mod tests {
     }
 
     #[test]
-    fn hoisted_placements_outside_the_project_are_not_read() {
-        let project_dir = temp_project_dir("placements-outside");
-        let outside = temp_project_dir("placements-outside-target");
-        std::fs::create_dir_all(project_dir.join("node_modules/kept")).unwrap();
-        std::fs::create_dir_all(outside.join("pkg")).unwrap();
+    fn hoisted_placements_are_read_only_inside_an_importers_modules() {
+        let parent = temp_project_dir("placements-managed");
+        let project_dir = parent.join("app");
+        let sibling = parent.join("shared");
+        let outside = parent.join("elsewhere");
+        for dir in [
+            project_dir.join("node_modules/kept"),
+            project_dir.join("src"),
+            sibling.join("node_modules/nested"),
+            outside.join("pkg"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside, project_dir.join("node_modules/escape")).unwrap();
         let recorded = serde_json::json!({
             "kept@1.0.0": ["node_modules/kept"],
-            "parent@1.0.0": [format!(
-                "node_modules/../../{}/pkg",
-                outside.file_name().unwrap().to_string_lossy()
-            )],
+            "nested@1.0.0": ["../shared/node_modules/nested"],
+            "source@1.0.0": ["src"],
+            "parent@1.0.0": ["node_modules/../../elsewhere/pkg"],
             "absolute@1.0.0": [outside.join("pkg")],
             "symlinked@1.0.0": ["node_modules/escape/pkg"],
         });
@@ -2786,11 +2809,19 @@ mod tests {
             recorded.to_string(),
         )
         .unwrap();
+        let graph = aube_lockfile::LockfileGraph {
+            importers: BTreeMap::from([
+                (".".to_string(), Vec::new()),
+                ("../shared".to_string(), Vec::new()),
+            ]),
+            ..Default::default()
+        };
 
-        let restored = read_hoisted_placements(&project_dir).expect("placements should read");
+        let restored = read_hoisted_placements(&project_dir, &graph, "node_modules")
+            .expect("placements should read");
         let read: Vec<&str> = restored.iter().map(|(dep_path, _)| dep_path).collect();
-        assert_eq!(read, ["kept@1.0.0"]);
-        remove_state(&project_dir).expect("state directory should remove");
+        assert_eq!(read, ["kept@1.0.0", "nested@1.0.0"]);
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     #[test]
