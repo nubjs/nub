@@ -32,7 +32,7 @@ pub use disk_materialize::{
     set_disk_materialize_expand_hook,
 };
 pub use error::Error;
-pub use hoisted::HoistedPlacements;
+pub use hoisted::{HoistedPlacements, ReusableHoisted};
 pub use link::build_nested_link_targets;
 pub(crate) use materialize::{
     invalidate_stale_index_for_package, validate_index_key, validate_package_link_name,
@@ -288,16 +288,16 @@ pub struct Linker {
     /// `.aube/node_modules/`, a blanket alias for every graph package. That
     /// replaced the former per-importer phantom-target hoist.
     disk_materialize: PackageNameMatcher,
-    /// Dep paths the CALLER vouches are already correctly placed on disk, so
-    /// the hoisted pass may leave their directories alone instead of wiping
-    /// and refilling them.
+    /// Placements the CALLER vouches are already correct on disk, so the
+    /// hoisted pass may leave their directories alone instead of wiping and
+    /// refilling them.
     ///
     /// The vouch has to come from the driver, not from this crate: the only
     /// trustworthy answer combines the package's content fingerprint against
     /// the last install's with proof that the last link ran to completion,
     /// and the linker sees neither. Empty for standalone callers and every
     /// existing test → the hoisted pass is byte-for-byte unchanged.
-    reusable_hoisted: std::collections::HashSet<String>,
+    reusable_hoisted: ReusableHoisted,
 }
 
 /// Strategy for linking files from the store to node_modules.
@@ -345,4 +345,7 @@ pub struct LinkStats {
     /// `None` means "isolated layout — use the `.aube/<dep_path>`
     /// convention".
     pub hoisted_placements: Option<HoistedPlacements>,
+    /// Hoisted mode's dep paths with a directory this link filled rather than
+    /// left alone, so whatever a build left there has to be made again.
+    pub hoisted_refilled: std::collections::BTreeSet<String>,
 }

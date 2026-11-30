@@ -99,17 +99,17 @@ pub(super) struct LinkPhaseOutput {
     pub(super) managed_bin_links: ManagedBinLinks,
 }
 
-/// Dep paths whose hoisted placement can be left in place rather than wiped
-/// and refilled. See the call site for why each condition is load-bearing.
+/// Hoisted placements that can be left as they are rather than wiped and
+/// refilled. See the call site for why each condition is load-bearing.
 ///
 /// Returns empty on any doubt — a missing state file, a layout switch, an
 /// interrupted previous link — which degrades exactly to the unconditional
 /// wipe this replaces.
-fn reusable_hoisted_dep_paths(
+fn reusable_hoisted_placements(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     patch_hashes: &BTreeMap<String, String>,
-) -> std::collections::HashSet<String> {
+) -> aube_linker::ReusableHoisted {
     use crate::state::InstallLayoutMode;
 
     if !crate::state::link_completed_cleanly(cwd) {
@@ -125,12 +125,21 @@ fn reusable_hoisted_dep_paths(
     let Some(prior) = crate::state::read_state_package_content_hashes(cwd) else {
         return Default::default();
     };
+    let Some(placements) = crate::state::read_hoisted_placements(cwd) else {
+        return Default::default();
+    };
     let (current, _) = super::delta::compute_leaf_and_subtree_hashes(graph, patch_hashes, cwd);
-    current
+    let unchanged: std::collections::HashSet<String> = current
         .into_iter()
         .filter(|(dep_path, hash)| prior.get(dep_path) == Some(hash))
         .map(|(dep_path, _)| dep_path)
-        .collect()
+        .collect();
+    tracing::debug!(
+        "hoisted: {} of {} packages unchanged (rest wiped + refilled)",
+        unchanged.len(),
+        graph.packages.len()
+    );
+    aube_linker::ReusableHoisted::new(unchanged, &placements)
 }
 
 pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPhaseOutput> {
@@ -427,25 +436,22 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // need touching so the linker can leave them alone, matching what npm and
     // pnpm already do.
     //
-    // Three conditions, and all three are needed:
+    // Four conditions, and all four are needed:
     //   * the last link ran to COMPLETION — the install state is written at
     //     the end of a successful install but survives a later one that died
     //     partway, so state alone would happily vouch for a half-written tree;
     //   * the last install used the SAME layout, since an isolated tree's
     //     directories are not where the hoisted pass expects them;
     //   * the package's content fingerprint is UNCHANGED, so the bytes a
-    //     refill would write are the bytes already there.
+    //     refill would write are the bytes already there;
+    //   * it was placed in that same directory, which a version move elsewhere
+    //     in the tree can hand to another package.
     // Any doubt and the dep path is simply left out, which is exactly today's
     // wipe-and-refill.
     //
     // Only computed for hoisted, so the isolated default pays nothing.
     if matches!(node_linker, aube_linker::NodeLinker::Hoisted) {
-        let reusable = reusable_hoisted_dep_paths(cwd, graph_for_link, &patch_hashes);
-        tracing::debug!(
-            "hoisted: reusing {} of {} placements (rest wiped + refilled)",
-            reusable.len(),
-            graph_for_link.packages.len()
-        );
+        let reusable = reusable_hoisted_placements(cwd, graph_for_link, &patch_hashes);
         linker = linker.with_reusable_hoisted(reusable);
     }
 

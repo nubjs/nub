@@ -33,14 +33,13 @@ pub use package_ext::is_deprecation_allowed;
 pub use peer_context::{
     AutoInstalledPeers, PeerContextOptions, UnmetPeer, apply_peer_contexts, detect_unmet_peers,
     hoist_auto_installed_peers, hoist_missing_peers, peer_pass_for_import,
-    remove_auto_installed_peers,
+    remove_auto_installed_peers, resolve_lockfile_peers,
 };
 pub use platform::{SupportedArchitectures, is_supported};
 pub use primer::{
     PruneStats as PrimerPruneStats, popular_package_names, popular_package_names_are_ranked,
     prune_cache as prune_primer_cache,
 };
-pub use resolve::{MemberLinks, link_lockfile_members};
 pub use semver_util::{AgeGateCause, PickResult, pick_version_for_add};
 pub use trust::{
     MissingTimeDetails as MissingTrustTimeDetails, PriorTrustEvidence, TrustCheckError,

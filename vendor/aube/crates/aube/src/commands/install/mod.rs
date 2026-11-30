@@ -1495,9 +1495,9 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             if !shared_workspace_lockfile && has_workspace {
                 let _ = merge_member_lockfile_graphs(&cwd, &mut graph, &manifests);
             }
-            let mut prefetched = 0;
+            let mut missing = std::collections::BTreeSet::new();
             if !kind.records_package_metadata() {
-                let missing = resolve::fill_package_metadata_before_fetch(
+                missing = resolve::fill_package_metadata_before_fetch(
                     &mut graph,
                     &make_client(&cwd).with_network_mode(opts.network_mode),
                     &packument_cache_dir,
@@ -1523,69 +1523,76 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                         },
                     );
                 }
-                // The peers, and so the layout, aren't known until the
-                // manifests are. Download the packages the store lacks now;
-                // the fetch below then finds every one of them there.
-                let mut wanted = graph.clone();
-                resolve::drop_unsupported_optionals(
-                    &mut wanted,
-                    &manifest,
-                    &ws_config_shared,
-                    &settings_ctx,
-                );
-                let mut wanted = filter_graph_for_install(
+            }
+            // A package's peers aren't known until its manifest is, and they
+            // decide the layout and what else is selected. Download the
+            // selected packages the store lacks and resolve again, until the
+            // selection adds none; the fetch below then finds them all there.
+            let mut prefetched = 0;
+            let graph = loop {
+                let resolve_graph = |graph| {
+                    resolve::apply_lockfile_graph_platform_rules(
+                        graph,
+                        kind,
+                        &cwd,
+                        &manifest,
+                        &ws_config_shared,
+                        &settings_ctx,
+                    )
+                };
+                if missing.is_empty() {
+                    break resolve_graph(graph)?;
+                }
+                let resolved = resolve_graph(graph.clone())?;
+                let selected = filter_graph_for_install(
                     &cwd,
                     &workspace_packages,
-                    &wanted,
+                    &resolved,
                     &opts,
                     has_workspace && !link_all_workspace_importers,
                     false,
                 )?;
-                wanted.packages.retain(|key, _| missing.contains(key));
-                if !wanted.packages.is_empty() {
-                    control::check_cancelled()?;
-                    if let Some(p) = prog_ref {
-                        p.set_total(wanted.packages.len());
-                        p.set_phase("fetching");
-                    }
-                    crate::dep_chain::set_active(&graph);
-                    (_, _, prefetched, _) = fetch_packages_with_root(
-                        &wanted.packages,
-                        &store,
-                        || {
-                            std::sync::Arc::new(
-                                make_client(&cwd).with_network_mode(opts.network_mode),
-                            )
-                        },
-                        prog_ref,
-                        &cwd,
-                        &aube_dir,
-                        &packument_cache_dir,
-                        /*materialize_tx=*/ None,
-                        /*already_linked_shortcut=*/ None,
-                        /*force_index_dep_paths=*/ &Default::default(),
-                        virtual_store_dir_max_length,
-                        opts.ignore_scripts,
-                        network_concurrency_setting,
-                        verify_store_integrity_setting,
-                        strict_store_integrity_setting,
-                        strict_store_pkg_content_check_setting,
-                        opts.git_prepare_depth,
-                        inherited_build_policy_for_git_prepare.clone(),
-                        resolve_git_shallow_hosts(&settings_ctx),
-                    )
-                    .await?;
-                    resolve::fill_package_metadata_from_disk(&mut graph, &store, &cwd);
+                let wanted: BTreeMap<String, aube_lockfile::LockedPackage> = selected
+                    .packages
+                    .keys()
+                    .map(|key| key.split('(').next().unwrap_or(key))
+                    .filter(|key| missing.remove(*key))
+                    .filter_map(|key| Some((key.to_string(), graph.packages.get(key)?.clone())))
+                    .collect();
+                if wanted.is_empty() {
+                    break resolved;
                 }
-            }
-            let graph = resolve::apply_lockfile_graph_platform_rules(
-                graph,
-                kind,
-                &cwd,
-                &manifest,
-                &ws_config_shared,
-                &settings_ctx,
-            )?;
+                control::check_cancelled()?;
+                if let Some(p) = prog_ref {
+                    p.set_total(prefetched + wanted.len());
+                    p.set_phase("fetching");
+                }
+                crate::dep_chain::set_active(&graph);
+                let (_, _, fetched, _) = fetch_packages_with_root(
+                    &wanted,
+                    &store,
+                    || std::sync::Arc::new(make_client(&cwd).with_network_mode(opts.network_mode)),
+                    prog_ref,
+                    &cwd,
+                    &aube_dir,
+                    &packument_cache_dir,
+                    /*materialize_tx=*/ None,
+                    /*already_linked_shortcut=*/ None,
+                    /*force_index_dep_paths=*/ &Default::default(),
+                    virtual_store_dir_max_length,
+                    opts.ignore_scripts,
+                    network_concurrency_setting,
+                    verify_store_integrity_setting,
+                    strict_store_integrity_setting,
+                    strict_store_pkg_content_check_setting,
+                    opts.git_prepare_depth,
+                    inherited_build_policy_for_git_prepare.clone(),
+                    resolve_git_shallow_hosts(&settings_ctx),
+                )
+                .await?;
+                prefetched += fetched;
+                resolve::fill_package_metadata_from_disk(&mut graph, &store, &cwd);
+            };
             // The lockfile is the trust boundary: trustPolicy is enforced when
             // a version is selected, then the recorded version is trusted on
             // frozen and reused-lockfile installs. Re-fetching publishing
@@ -3288,6 +3295,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     if let Some(reset) = pending_mode_reset {
         reset.reset(&[store.store_v1_dir(), store.virtual_store_dir()])?;
     }
+    crate::state::remove_linked_graph(&cwd);
     let link::LinkPhaseOutput {
         stats,
         node_linker,
@@ -3391,9 +3399,9 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     })
     .await;
     // Finalize writes state before it can still fail on build policy, so
-    // drop it on either outcome.
+    // drop it on either outcome. What it linked is still what is installed.
     if offline_skipped_optional {
-        let _ = crate::state::remove_state(&cwd);
+        let _ = crate::state::invalidate_state(&cwd);
     }
     finalized
 }

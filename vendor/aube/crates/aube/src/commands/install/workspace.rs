@@ -422,8 +422,9 @@ pub(crate) fn parse_project_lockfile(
 /// its `node_modules` entry is named for. Anything that looks an installed
 /// package up, or reports its peers, reads this; the raw graph of a format
 /// without peer contexts names no entry for a package that has peers.
-/// `host_only` also drops the optional packages this host can't install.
-/// Never touches the network.
+/// `host_only` is for a command that acts on what is installed: it gets the
+/// graph the last install recorded, or failing that one without the optional
+/// packages this host can't install. Never touches the network.
 pub(crate) fn parse_installed_graph(
     project_dir: &Path,
     manifest: &aube_manifest::PackageJson,
@@ -437,6 +438,13 @@ pub(crate) fn parse_installed_graph(
         Some((root, importer)) => parse_member_lockfile_with_kind(root, &importer, manifest)?,
         None => aube_lockfile::parse_lockfile_with_kind(project_dir, manifest)?,
     };
+    if host_only
+        && !kind.records_peer_contexts()
+        && unshared_root.is_none()
+        && let Some(linked) = crate::state::linked_graph(project_dir, graph.clone())
+    {
+        return Ok(linked);
+    }
     // Install ran at that root, with its settings and its store.
     let root = unshared_root.as_deref().unwrap_or(project_dir);
     let ws_config = aube_manifest::WorkspaceConfig::load(root).unwrap_or_default();
@@ -444,14 +452,7 @@ pub(crate) fn parse_installed_graph(
         if !kind.records_package_metadata()
             && let Ok(store) = crate::commands::open_store_for_maintenance(root)
         {
-            let missing = super::resolve::fill_package_metadata_from_disk(&mut graph, &store, root);
-            super::resolve::fill_package_metadata_from_install(
-                &mut graph,
-                missing,
-                &root.join(aube_settings::resolved::modules_dir(ctx)),
-                &crate::commands::resolve_virtual_store_dir(ctx, root),
-                crate::commands::resolve_virtual_store_dir_max_length(ctx),
-            );
+            super::resolve::fill_package_metadata_from_disk(&mut graph, &store, root);
         }
         super::resolve::resolve_lockfile_graph(graph, kind, root, ctx, |graph| {
             if host_only {

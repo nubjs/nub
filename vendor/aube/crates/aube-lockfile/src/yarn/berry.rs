@@ -73,6 +73,32 @@ pub(super) fn parse_berry_str(
     // pass are the raw header specs (e.g. `"foo@npm:^2.0.0"`); the
     // second pass collapses them down to dep_paths.
 
+    // Discover the workspace members from disk, mirroring the classic reader
+    // (#154). Berry DOES record a `@name@workspace:<path>` block per member, but
+    // it merges each member's `dependencies` + `devDependencies` into one block
+    // field — so the dev/prod split is unrecoverable from the lockfile. Reading
+    // the member manifests instead keeps the split exact and reuses the same
+    // resolution path as the root importer. `member_versions` (name → on-disk
+    // version) keys every member's dep_path.
+    let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
+    if let Some(workspaces) = &manifest.workspaces {
+        for member_dir in super::discover_workspace_members(project_dir, workspaces.patterns()) {
+            let member_pj_path = project_dir.join(&member_dir).join("package.json");
+            let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
+                continue;
+            };
+            if let Some(name) = &member_pj.name {
+                member_versions.insert(
+                    name.clone(),
+                    member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
+                );
+            }
+            member_manifests.push((member_dir, member_pj));
+        }
+    }
+
     for (key, value) in map {
         let Some(key_str) = key.as_str() else {
             continue;
@@ -136,6 +162,10 @@ pub(super) fn parse_berry_str(
                 // `@x/a@workspace:*` and `@x/a@workspace:packages/a` from a
                 // multi-spec header) is what lets an inter-member `workspace:*`
                 // dep resolve to its sibling's dep_path.
+                // Every workspace block's `version` is `0.0.0-use.local`;
+                // the member's own manifest has the one its importers and
+                // the sibling fallback below key on.
+                let version = member_versions.get(res_name).unwrap_or(&version);
                 for spec in &specs {
                     spec_to_dep_path.insert(spec.clone(), format!("{res_name}@{version}"));
                 }
@@ -501,32 +531,6 @@ pub(super) fn parse_berry_str(
         alias.name = alias_name;
         alias.dep_path = alias_key.clone();
         packages.insert(alias_key, alias);
-    }
-
-    // Discover the workspace members from disk, mirroring the classic reader
-    // (#154). Berry DOES record a `@name@workspace:<path>` block per member, but
-    // it merges each member's `dependencies` + `devDependencies` into one block
-    // field — so the dev/prod split is unrecoverable from the lockfile. Reading
-    // the member manifests instead keeps the split exact and reuses the same
-    // resolution path as the root importer. `member_versions` (name → on-disk
-    // version) backs the workspace-sibling link fallback below.
-    let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
-    let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
-    if let Some(workspaces) = &manifest.workspaces {
-        for member_dir in super::discover_workspace_members(project_dir, workspaces.patterns()) {
-            let member_pj_path = project_dir.join(&member_dir).join("package.json");
-            let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
-                continue;
-            };
-            if let Some(name) = &member_pj.name {
-                member_versions.insert(
-                    name.clone(),
-                    member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
-                );
-            }
-            member_manifests.push((member_dir, member_pj));
-        }
     }
 
     // A dep on a workspace SIBLING binds to the local member. Berry usually

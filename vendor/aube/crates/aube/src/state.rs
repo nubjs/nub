@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_STATE_DIR: &str = "node_modules";
 const INSTALL_STATE_FILE_NAME: &str = "state.json";
 const FRESH_STATE_FILE_NAME: &str = "fresh.json";
+const LINKED_GRAPH_FILE_NAME: &str = "linked-graph.json";
 const LICENSE_STATE_FILE_NAME: &str = "licenses.json";
 const HOISTED_PLACEMENTS_FILE_NAME: &str = "hoisted-placements.json";
 const DEP_SELECTION_FILE_NAME: &str = "dep-selection.json";
@@ -1154,6 +1155,17 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         workspace_selection_recorded: true,
     };
 
+    // A filtered install leaves the rest of the workspace as it was, so its
+    // graph isn't the whole tree.
+    if state.workspace_selection.is_none() {
+        write_linked_graph(
+            &state_path,
+            &active_lockfile(project_dir).0,
+            &state.lockfile_hash,
+            layout.graph,
+        )?;
+    }
+
     let fresh_state = FreshnessState::from(&state);
     if read_package_licenses(&state_path)
         .as_ref()
@@ -1584,6 +1596,164 @@ pub fn remove_state(project_dir: &Path) -> Result<(), std::io::Error> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+/// Make the next install run in full, keeping the record of what this one
+/// linked.
+pub fn invalidate_state(project_dir: &Path) -> Result<(), std::io::Error> {
+    let state_path = state_dir(project_dir);
+    let linked = std::fs::read(state_path.join(LINKED_GRAPH_FILE_NAME)).ok();
+    remove_state(project_dir)?;
+    if let Some(linked) = linked {
+        std::fs::create_dir_all(&state_path)?;
+        aube_util::fs_atomic::atomic_write(&state_path.join(LINKED_GRAPH_FILE_NAME), &linked)?;
+    }
+    Ok(())
+}
+
+/// The graph an install linked, for a lockfile that doesn't record it: one
+/// without peer contexts, whose directories are named for peers the install
+/// resolved. Resolving them again can land elsewhere, when the store is gone
+/// or the install skipped something, and `prune` would then delete what is
+/// installed. pnpm keeps the same record in `node_modules/.pnpm/lock.yaml`.
+///
+/// Holds what the lockfile lacks, the importers and edges by linked key. The
+/// rest of each package is read from the lockfile.
+#[derive(Debug, Serialize, Deserialize)]
+struct LinkedGraph {
+    lockfile_hash: String,
+    importers: BTreeMap<String, Vec<LinkedDep>>,
+    packages: BTreeMap<String, LinkedPackage>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LinkedDep {
+    name: String,
+    dep_path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dev: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    optional: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LinkedPackage {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dependencies: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    optional_dependencies: BTreeMap<String, String>,
+    /// The name and path of a linked directory, which the lockfile may hold no
+    /// package for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<(String, String)>,
+}
+
+fn write_linked_graph(
+    state_path: &Path,
+    lockfile_name: &str,
+    lockfile_hash: &str,
+    graph: &aube_lockfile::LockfileGraph,
+) -> Result<(), std::io::Error> {
+    let records_peer_contexts = aube_lockfile::LockfileKind::ALL
+        .iter()
+        .any(|kind| kind.records_peer_contexts() && kind.filename() == lockfile_name);
+    if records_peer_contexts || lockfile_hash.is_empty() {
+        return Ok(());
+    }
+    let linked = LinkedGraph {
+        lockfile_hash: lockfile_hash.to_string(),
+        importers: graph
+            .importers
+            .iter()
+            .map(|(importer, deps)| {
+                let deps = deps.iter().map(|dep| LinkedDep {
+                    name: dep.name.clone(),
+                    dep_path: dep.dep_path.clone(),
+                    dev: dep.dep_type == aube_lockfile::DepType::Dev,
+                    optional: dep.dep_type == aube_lockfile::DepType::Optional,
+                });
+                (importer.clone(), deps.collect())
+            })
+            .collect(),
+        packages: graph
+            .packages
+            .iter()
+            .map(|(key, pkg)| {
+                let link = match &pkg.local_source {
+                    Some(local @ aube_lockfile::LocalSource::Link(_)) => {
+                        Some((pkg.name.clone(), local.path_posix()))
+                    }
+                    _ => None,
+                };
+                let linked = LinkedPackage {
+                    dependencies: pkg.dependencies.clone(),
+                    optional_dependencies: pkg.optional_dependencies.clone(),
+                    link,
+                };
+                (key.clone(), linked)
+            })
+            .collect(),
+    };
+    let json = serde_json::to_vec(&linked)?;
+    aube_util::fs_atomic::atomic_write(&state_path.join(LINKED_GRAPH_FILE_NAME), &json)
+}
+
+/// Forget what the last install linked, before anything is linked over it.
+pub fn remove_linked_graph(project_dir: &Path) {
+    let _ = std::fs::remove_file(state_dir(project_dir).join(LINKED_GRAPH_FILE_NAME));
+}
+
+/// `graph`, as the last install of this same lockfile linked it. `None` when
+/// that isn't recorded.
+pub fn linked_graph(
+    project_dir: &Path,
+    mut graph: aube_lockfile::LockfileGraph,
+) -> Option<aube_lockfile::LockfileGraph> {
+    let json = std::fs::read(state_dir(project_dir).join(LINKED_GRAPH_FILE_NAME)).ok()?;
+    let linked: LinkedGraph = serde_json::from_slice(&json).ok()?;
+    let lockfile_path = active_lockfile(project_dir).1?;
+    if hash_file(&lockfile_path) != linked.lockfile_hash {
+        return None;
+    }
+    let mut packages = BTreeMap::new();
+    for (key, linked) in linked.packages {
+        let canonical = key.split('(').next().unwrap_or(&key);
+        let mut pkg = match graph.packages.get(canonical) {
+            Some(pkg) => pkg.clone(),
+            None => {
+                let (name, path) = linked.link?;
+                aube_lockfile::LockedPackage {
+                    name,
+                    version: "0.0.0".to_string(),
+                    local_source: Some(aube_lockfile::LocalSource::Link(path.into())),
+                    ..Default::default()
+                }
+            }
+        };
+        pkg.dep_path.clone_from(&key);
+        pkg.dependencies = linked.dependencies;
+        pkg.optional_dependencies = linked.optional_dependencies;
+        packages.insert(key, pkg);
+    }
+    graph.packages = packages;
+    graph.importers = linked
+        .importers
+        .into_iter()
+        .map(|(importer, deps)| {
+            let deps = deps.into_iter().map(|dep| aube_lockfile::DirectDep {
+                name: dep.name,
+                dep_path: dep.dep_path,
+                dep_type: match (dep.dev, dep.optional) {
+                    (true, _) => aube_lockfile::DepType::Dev,
+                    (_, true) => aube_lockfile::DepType::Optional,
+                    _ => aube_lockfile::DepType::Production,
+                },
+                specifier: None,
+            });
+            (importer, deps.collect())
+        })
+        .collect();
+    Some(graph)
 }
 
 /// Pick the lockfile path that an install in `project_dir` will actually

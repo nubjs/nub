@@ -3346,3 +3346,116 @@ fn a_workspace_member_provides_a_peer_from_a_yarn_lockfile() {
         }
     }
 }
+
+/// An upgrade leaves `yarn.lock` alone, so a tree an older version linked
+/// without its peers looks up to date. The next install links it again, once;
+/// until then `prune`, which can't match its directories, leaves it alone.
+#[test]
+fn a_yarn_tree_linked_by_an_older_version_is_linked_again() {
+    use aube_lockfile::LockfileKind;
+    let Some(registry) = test_registry() else {
+        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+        return;
+    };
+    for (kind, relinks) in [
+        (LockfileKind::Yarn, true),
+        (LockfileKind::YarnBerry, true),
+        (LockfileKind::Npm, false),
+    ] {
+        let (file, lock) = peer_lockfile(kind);
+        let dir = pm_tmpdir("peer-upgrade");
+        let (data, cache) = (pm_tmpdir("xdg-data"), pm_tmpdir("xdg-cache"));
+        let run = |args: &[&str]| run_install_in_store(&dir, &data, &cache, args);
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"root","version":"1.0.0","private":true,"dependencies":{"react":"18.3.1","react-dom":"18.3.1"}}"#,
+        )
+        .unwrap();
+        if kind == LockfileKind::YarnBerry {
+            std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+        }
+        let lock = lock
+            .replace("https://registry.npmjs.org", &registry)
+            .replace("https://registry.yarnpkg.com", &registry);
+        std::fs::write(dir.join(file), lock).unwrap();
+        // Not `--ignore-scripts`, which records no build state, so the
+        // next install always runs.
+        let install = ["install"];
+        let (stderr, code) = run(&install);
+        assert_eq!(code, 0, "{kind:?} install failed: {stderr}");
+
+        // The state an older version wrote has no revision.
+        let revised = || {
+            let mut files = Vec::new();
+            for entry in std::fs::read_dir(dir.join("node_modules/.store/.nub-state"))
+                .unwrap()
+                .flatten()
+            {
+                if let Ok(text) = std::fs::read_to_string(entry.path())
+                    && text.contains(r#""links_revision":1"#)
+                {
+                    files.push((entry.path(), text));
+                }
+            }
+            files
+        };
+        let states = revised();
+        assert!(
+            !states.is_empty(),
+            "{kind:?}: the state must record the revision"
+        );
+        for (path, text) in states {
+            std::fs::write(path, text.replace(r#""links_revision":1,"#, "")).unwrap();
+        }
+        assert!(revised().is_empty(), "{kind:?}: the revision must be gone");
+
+        let (stderr, code) = run(&["prune"]);
+        assert_eq!(
+            code != 0,
+            relinks,
+            "{kind:?} prune of the older tree: {stderr}"
+        );
+        assert!(
+            dir.join("node_modules/.store/react-dom@18.3.1_react@18.3.1/node_modules/react-dom/package.json")
+                .exists(),
+            "{kind:?}: prune must not remove react-dom: {stderr}"
+        );
+        // Only an install that linked writes the state.
+        let (stderr, code) = run(&install);
+        assert_eq!(
+            code, 0,
+            "{kind:?} install over the older tree failed: {stderr}"
+        );
+        let relinked = revised();
+        assert_eq!(
+            !relinked.is_empty(),
+            relinks,
+            "{kind:?} install over the older tree: {stderr}"
+        );
+        // The warm path names what it found changed; a hit says nothing.
+        let settled = |after: &str| {
+            let mut cmd = Command::new(nub_binary());
+            cmd.args(install)
+                .current_dir(&dir)
+                .env("XDG_DATA_HOME", &data)
+                .env("XDG_CACHE_HOME", &cache)
+                .env("RUST_LOG", "debug");
+            apply_test_registry(&mut cmd, &dir);
+            let out = cmd.output().expect("failed to spawn nub");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let miss = stderr.lines().find(|line| line.contains("warm path miss"));
+            assert!(
+                out.status.success() && miss.is_none(),
+                "{kind:?}: an install after {after} must have nothing to do: {}",
+                miss.unwrap_or(&stderr)
+            );
+        };
+        settled("the relink");
+        let (stderr, code) = run(&["prune"]);
+        assert_eq!(
+            code, 0,
+            "{kind:?} prune of the relinked tree failed: {stderr}"
+        );
+        settled("a prune");
+    }
+}

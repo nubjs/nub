@@ -93,6 +93,21 @@ impl LockfileKind {
             | LockfileKind::Bun => true,
         }
     }
+
+    /// Whether the format records the integrity of a package's tarball. Yarn
+    /// 2+ records a checksum of the zip it repacks the tarball into, which
+    /// says nothing about the tarball.
+    pub fn records_integrity(self) -> bool {
+        match self {
+            LockfileKind::YarnBerry => false,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn
+            | LockfileKind::Bun => true,
+        }
+    }
 }
 
 /// Atomic lockfile write. Tempfile in the same dir, fsync, rename

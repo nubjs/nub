@@ -94,7 +94,15 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     // here would miss it). The state does not record `shamefully-hoist`,
     // so resolve that from settings. Fall back to full settings resolution
     // when there is no state (a tree installed by another tool).
-    let flattens_transitives = match crate::state::read_state_layout_linker(&cwd) {
+    //
+    // A filtered install (`--prod`) writes no state, but it does record where a
+    // hoisted link put each package, which an isolated one doesn't.
+    let placements = crate::state::read_hoisted_placements(&cwd);
+    let linker = match crate::state::read_state_layout_linker(&cwd) {
+        None if placements.is_some() => Some(crate::state::InstallLayoutMode::Hoisted),
+        linker => linker,
+    };
+    let flattens_transitives = match linker {
         Some(crate::state::InstallLayoutMode::Hoisted) => true,
         Some(crate::state::InstallLayoutMode::Isolated) => {
             super::with_settings_ctx(&cwd, aube_settings::resolved::shamefully_hoist)
@@ -141,6 +149,20 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     let aube_dir = super::resolve_virtual_store_dir_for_cwd(&cwd);
     if aube_dir.is_dir() {
         prune_aube_store(&aube_dir, &allowed_dep_paths, &mut stats)?;
+    }
+
+    // A hoisted tree nests a package wherever its version conflicts with the
+    // one above, so a keep-set of names can't find it. The install recorded
+    // every place it put each package.
+    if matches!(linker, Some(crate::state::InstallLayoutMode::Hoisted))
+        && let Some(placements) = &placements
+    {
+        for (dep_path, dir) in placements.iter() {
+            if !filtered.packages.contains_key(dep_path) && dir.symlink_metadata().is_ok() {
+                super::remove_existing(dir)?;
+                stats.top_level += 1;
+            }
+        }
     }
 
     // Walk each importer's top-level node_modules/ and remove stale direct

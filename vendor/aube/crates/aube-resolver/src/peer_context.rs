@@ -959,10 +959,31 @@ pub fn peer_pass_for_import(
         return Ok(graph);
     }
     let options = PeerContextOptions::default();
-    let (hoisted, mut auto_installed) = hoist_auto_installed_peers(graph);
-    let mut hoisted = hoist_missing_peers(hoisted, &mut auto_installed, &options, true);
-    let members = crate::resolve::link_lockfile_members(&mut hoisted, project_dir);
-    let mut graph = apply_peer_contexts(hoisted, &options)?;
+    resolve_lockfile_peers(graph, project_dir, &options, true, |_| {})
+}
+
+/// Resolve the peers of a graph read from a lockfile that records no peer
+/// contexts, the way a fresh resolve does on its way out. `filter` drops what
+/// isn't wanted: after the hoist, because bun keeps a peer nothing else depends
+/// on reachable only through it, and before the rest, so that nothing dropped
+/// can be what a peer resolves to.
+pub fn resolve_lockfile_peers(
+    mut graph: LockfileGraph,
+    project_dir: &std::path::Path,
+    options: &PeerContextOptions,
+    auto_install_peers: bool,
+    filter: impl FnOnce(&mut LockfileGraph),
+) -> Result<LockfileGraph, crate::Error> {
+    for pkg in graph.packages.values_mut() {
+        pkg.peer_dependencies = pkg.peer_dependencies_with_meta_defaults();
+    }
+    let (mut graph, mut auto_installed) = hoist_auto_installed_peers(graph);
+    filter(&mut graph);
+    let mut graph = hoist_missing_peers(graph, &mut auto_installed, options, auto_install_peers);
+    let members = crate::resolve::link_lockfile_members(&mut graph, project_dir);
+    let mut graph = apply_peer_contexts(graph, options)?;
+    // The hoisted importer entries were scaffolding for the passes above; pnpm
+    // never surfaces auto-installed peers as importer deps.
     remove_auto_installed_peers(&mut graph, &auto_installed);
     members.unlink(&mut graph);
     Ok(graph)
