@@ -325,11 +325,11 @@ static FEATURES: &[Feature] = &[
     // "addon" for a `.node` URL, so `import x from './foo.node'` loads the native
     // addon directly. Flag added on the 23.x line at 23.6.0 and backported to the
     // 22.x LTS line at 22.20.0 (the same dual-line split as node:sqlite). It is
-    // Stability 1.0 (Early development). Node turned it on by default in 24.19.0 on 24.x and
-    // 26.5.0 on 26.x and still accepts it there, so the Unflag bands stay open-ended on
-    // the high side and are redundant past those floors. The flag does not exist below 22.20.0 or on [23.0, 23.6)
-    // (the 23.x line before the backport landed), where injecting it is a "bad
-    // option" startup abort. Injection set: [22.20.0, 23.0.0) ∪ [23.6.0, ∞).
+    // Stability 1.0 (Early development). Node turned it on by default in 24.19.0 and
+    // 26.5.0 and still accepts it there, so the Unflag bands stay open-ended on the
+    // high side and are redundant past those floors. The flag does not exist below
+    // 22.20.0 or on [23.0, 23.6) (the 23.x line before the backport landed), where
+    // injecting it is a "bad option" startup abort. Injection set: [22.20.0, 23.0.0) ∪ [23.6.0, ∞).
     Feature {
         name: "addon-modules",
         mitigations: &[
