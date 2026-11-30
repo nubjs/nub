@@ -495,10 +495,16 @@ pub fn write_linked_importers(
 
 /// The importers the last install linked when it was a `--filter` install,
 /// and `None` when it covered the workspace or nothing recorded it. Members
-/// it left out may still hold what an earlier install linked.
+/// it left out may still hold what an earlier install linked. An install from
+/// before the record kept its selection in the install state alone.
 pub fn filtered_workspace_selection(project_dir: &Path) -> Option<BTreeSet<String>> {
-    let bytes = std::fs::read(state_dir(project_dir).join(LINKED_IMPORTERS_FILE_NAME)).ok()?;
-    serde_json::from_slice::<Option<BTreeSet<String>>>(&bytes).ok()?
+    match std::fs::read(state_dir(project_dir).join(LINKED_IMPORTERS_FILE_NAME)) {
+        Ok(bytes) => serde_json::from_slice::<Option<BTreeSet<String>>>(&bytes).ok()?,
+        Err(_) => {
+            let (_, state_path) = resolve_paths(project_dir);
+            read_or_migrate_fresh_state(&state_path)?.workspace_selection
+        }
+    }
 }
 
 /// Whether the last install linked a tree this version would link differently

@@ -935,5 +935,18 @@ fn a_root_prune_after_a_filtered_install_passes_a_member_it_left_out() {
         project.nub(&["prune"]);
         assert_eq!(app.load("dep"), "dep", "{filter:?}");
         project.nub(&["rebuild"]);
+
+        // An older version recorded a filtered selection in the install state.
+        std::fs::remove_file(
+            project
+                .dir
+                .join("node_modules/.store/.nub-state/linked-importers.json"),
+        )
+        .unwrap();
+        if !filter.contains(&"--prod") {
+            project.nub(&["prune"]);
+            project.nub(&["rebuild"]);
+            assert_eq!(app.load("dep"), "dep");
+        }
     }
 }
