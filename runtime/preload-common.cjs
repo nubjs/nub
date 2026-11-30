@@ -1437,9 +1437,12 @@ function installCjsRequireHooks(core, withClassicTranspile) {
           filename: p.packageJson,
           paths: module_._nodeModulePaths(dirname(p.packageJson)),
         };
+        // The parent is made up. Node caches a self-reference under the parent's
+        // lookup, which a later `paths` root inside this package shares, so that entry
+        // is kept out of Node's cache. Nor are the caller's `paths` this lookup.
+        const memo = nodeFirst ? module_._pathCache : null;
+        if (memo !== null) module_._pathCache = { __proto__: null };
         try {
-          // Node caches a self-reference under the lookup it was given, and a later
-          // request from the caller's `paths` would read it back.
           return ReflectApply(origResolveFilename, this,
             [p.specifier, anchor, false, nodeFirst && options ? { ...options, paths: undefined } : options]);
         } catch (err) {
@@ -1448,6 +1451,8 @@ function installCjsRequireHooks(core, withClassicTranspile) {
             resolved = p.file;
             break;
           }
+        } finally {
+          if (memo !== null) module_._pathCache = memo;
         }
       }
     }

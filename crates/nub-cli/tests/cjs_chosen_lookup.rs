@@ -112,14 +112,19 @@ fn answers(runtime: &Runtime, root: &Path, entry: &str, node_options: &str) -> A
     found
 }
 
-/// Whether the Node these tests run on has `module.registerHooks`.
-fn has_register_hooks() -> bool {
+/// What the Node these tests run on prints for `expr`.
+fn node_prints(expr: &str) -> String {
     let out = Command::new("node")
-        .args(["-p", "typeof require('node:module').registerHooks"])
+        .args(["-p", expr])
         .env_remove("NODE_OPTIONS")
         .output()
         .unwrap();
-    String::from_utf8_lossy(&out.stdout).trim() == "function"
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Whether the Node these tests run on has `module.registerHooks`.
+fn has_register_hooks() -> bool {
+    node_prints("typeof require('node:module').registerHooks") == "function"
 }
 
 fn is_path(answer: &str) -> bool {
@@ -398,6 +403,55 @@ show("require", () => Module.createRequire(at("root/x.cjs"))("exp/f").id);"#
     assert_eq!(found["alias"], "app/node_modules/exp/f.js");
     assert_eq!(found["resolve"], "root/node_modules/exp/f.js");
     assert_eq!(found["require"], "root/node_modules/exp/f.js");
+}
+
+/// A lookup rooted in the package an alias names searches that package's own
+/// `node_modules` first, where a second copy sits. Answering the alias first doesn't
+/// change that.
+#[test]
+fn an_alias_to_a_package_does_not_answer_a_later_lookup_rooted_in_it() {
+    let root = fixture("alias-nested");
+    for pkg in [
+        "app/node_modules/exp",
+        "app/node_modules/exp/node_modules/exp",
+    ] {
+        write(
+            &root,
+            &format!("{pkg}/package.json"),
+            r#"{"name":"exp","exports":{"./f":"./f.js"}}"#,
+        );
+        module(&root, &format!("{pkg}/f.js"));
+    }
+    write(
+        &root,
+        "app/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"alias/*":["./node_modules/exp/*"]}}}"#,
+    );
+    let run = |runtime: &Runtime, first: &str| {
+        write(
+            &root,
+            "app/app.cjs",
+            &format!(
+                r#"{PRELUDE}{first}
+show("in exp", () => resolve("exp/f", {{ paths: [at("app/node_modules/exp")] }}));"#
+            ),
+        );
+        answers(runtime, &root, "app/app.cjs", "")
+    };
+    let nested = "app/node_modules/exp/node_modules/exp/f.js";
+    assert_eq!(run(&NODE, "")["in exp"], nested);
+    let mut runtimes = vec![&NUB, &LOADERS[0]];
+    // Without `require(esm)`, `node --require` arms only the ES module hooks.
+    if node_prints("process.features.require_module") == "true" {
+        runtimes.push(&LOADERS[1]);
+    }
+    for runtime in runtimes {
+        assert_eq!(run(runtime, "")["in exp"], nested, "{}", runtime.name);
+        let found = run(runtime, r#"show("alias", () => resolve("alias/f"));"#);
+        let context = format!("{} after the alias", runtime.name);
+        assert_eq!(found["alias"], "app/node_modules/exp/f.js", "{context}");
+        assert_eq!(found["in exp"], nested, "{context}");
+    }
 }
 
 /// What a chosen lookup finds, or throws, is not left behind for the ones after it. With
