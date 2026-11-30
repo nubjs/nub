@@ -8,7 +8,8 @@ name: Node flag drift
 #     it only fails if the snapshot or the inventory tool was edited wrong. This is the
 #     stable gate; it never depends on Node nightly moving.
 #   • nightly-drift — scheduled, Node NIGHTLY (and RC when one exists). A diff means Node
-#     added or removed an experimental flag since the snapshot; the job fails loudly so a
+#     added, removed, retyped or changed the default of an experimental flag since the
+#     snapshot; the job fails loudly so a
 #     human vets the change and, if nub should support it, hand-adds a band to the matrix.
 #     Deliberately NOT a per-PR gate — a Node-nightly change must never block unrelated PRs.
 

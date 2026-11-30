@@ -17,179 +17,223 @@
   "flags": {
     "--experimental-abortcontroller": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-addon-modules": [
       2,
-      0
+      0,
+      false
     ],
     "--experimental-bench": [
       2,
-      0
+      0,
+      false
     ],
     "--experimental-detect-module": [
       2,
-      0
+      0,
+      true
     ],
     "--experimental-dtls": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-eventsource": [
       2,
-      0
+      0,
+      false
     ],
     "--experimental-fetch": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-ffi": [
       2,
-      0
+      0,
+      true
     ],
     "--experimental-global-customevent": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-global-navigator": [
       2,
-      0
+      0,
+      true
     ],
     "--experimental-global-webcrypto": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-import-meta-resolve": [
       2,
-      0
+      0,
+      false
     ],
     "--experimental-import-text": [
       2,
-      0
+      0,
+      false
     ],
     "--experimental-inspector-network-resource": [
       2,
-      1
+      1,
+      false
     ],
     "--experimental-json-modules": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-loader": [
       7,
-      0
+      0,
+      false
     ],
     "--experimental-modules": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-network-inspection": [
       2,
-      1
+      1,
+      false
     ],
     "--experimental-package-map": [
       5,
-      0
+      0,
+      false
     ],
     "--experimental-print-required-tla": [
       2,
-      0
+      0,
+      false
     ],
     "--experimental-quic": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-repl-await": [
       2,
-      0
+      0,
+      true
     ],
     "--experimental-report": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-require-module": [
       2,
-      0
+      0,
+      true
     ],
     "--experimental-sea-config": [
       5,
-      1
+      1,
+      false
     ],
     "--experimental-shadow-realm": [
       2,
-      0
+      0,
+      false
     ],
     "--experimental-specifier-resolution": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-sqlite": [
       2,
-      0
+      0,
+      true
     ],
     "--experimental-storage-inspection": [
       2,
-      1
+      1,
+      false
     ],
     "--experimental-stream-iter": [
       2,
-      0
+      0,
+      false
     ],
     "--experimental-test-coverage": [
       2,
-      1
+      1,
+      false
     ],
     "--experimental-test-module-mocks": [
       2,
-      1
+      1,
+      false
     ],
     "--experimental-test-snapshots": [
       0,
-      1
+      1,
+      false
     ],
     "--experimental-test-tag-filter": [
       7,
-      1
+      1,
+      false
     ],
     "--experimental-top-level-await": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-vfs": [
       2,
-      0
+      0,
+      false
     ],
     "--experimental-vm-modules": [
       2,
-      0
+      0,
+      false
     ],
     "--experimental-wasi-unstable-preview1": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-wasm-modules": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-web-worker": [
       2,
-      0
+      0,
+      false
     ],
     "--experimental-websocket": [
       2,
-      0
+      0,
+      true
     ],
     "--experimental-webstorage": [
       2,
-      0
+      0,
+      true
     ],
     "--experimental-worker": [
       0,
-      0
+      0,
+      false
     ],
     "--experimental-worker-inspection": [
       2,
-      1
+      1,
+      false
     ]
   }
 }

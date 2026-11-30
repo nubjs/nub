@@ -16,24 +16,54 @@
       "vetted": "2026-11-15",
       "why": "Node removed module.register(), --experimental-loader and its --loader alias for 28 only (nodejs/node#67090, marked dont-land on 22, 24 and 26). feature_matrix.rs never injects the flag and the spawn path emits neither form; the runtime only scans for it in a user's own flags, and on 28 Node itself rejects it as a bad option.",
       "removeWhen": "The snapshot moves to a released Node 28; the snapshot then simply lacks the flag and this entry is inert."
+    },
+    "--experimental-shadow-realm": {
+      "firstSeen": "v28.0.0-nightly202611301726c3bd19",
+      "vetted": "2026-11-30",
+      "why": "Node removed its experimental ShadowRealm integration and the flag (nodejs/node#65650, marked dont-land on 22 and 24). feature_matrix.rs never injects it, so nothing nub passes changes; the runtime only strips it from a worker's execArgv, and a user passing it on 28 gets Node's own bad-option error.",
+      "removeWhen": "The snapshot moves to a released Node without the flag; the snapshot then simply lacks it and this entry is inert."
     }
   },
   "changed": {
     "--experimental-repl-await": {
-      "from": "kBoolean, env=0",
-      "to": "kNoOp, env=0",
+      "from": "kBoolean, env=0, default=on",
+      "to": "kNoOp, env=0, default=off",
       "firstSeen": "v27.0.0-nightly20260816d099639740",
       "vetted": "2026-11-04",
       "why": "Node made the flag an accepted no-op once the REPL moved onto the inspector, where top-level await is always on (nodejs/node#64986). It still parses, and feature_matrix.rs never injects it.",
       "removeWhen": "The snapshot moves to a released Node where the flag is a no-op."
     },
     "--experimental-websocket": {
-      "from": "kBoolean, env=0",
-      "to": "kNoOp, env=0",
+      "from": "kBoolean, env=0, default=on",
+      "to": "kNoOp, env=0, default=off",
       "firstSeen": "v27.0.0-nightly202608242dbf9d733e",
       "vetted": "2026-11-04",
       "why": "Node dropped the --no-experimental-websocket opt-out and left the flag as an accepted no-op (nodejs/node#65284). feature_matrix.rs injects it only on [20.10.0, 22.0.0), never on this Node, and the no-op still parses.",
       "removeWhen": "The snapshot moves to a released Node where the flag is a no-op."
+    },
+    "--experimental-import-text": {
+      "from": "kBoolean, env=0, default=off",
+      "to": "kBoolean, env=0, default=on",
+      "firstSeen": "v28.0.0-nightly202611301726c3bd19",
+      "vetted": "2026-11-30",
+      "why": "Node unflagged text imports (nodejs/node#67778). feature_matrix.rs still injects the flag there, which is now redundant and still accepted, and the load hook already steps aside wherever the binary knows the flag.",
+      "removeWhen": "The snapshot moves to a released Node where the flag defaults to on."
+    },
+    "--experimental-vfs": {
+      "from": "kBoolean, env=0, default=off",
+      "to": "kBoolean, env=0, default=on",
+      "firstSeen": "v28.0.0-nightly202611301726c3bd19",
+      "vetted": "2026-11-30",
+      "why": "Node unflagged node:vfs (nodejs/node#66318). feature_matrix.rs still injects the flag there, which is now redundant and still accepted.",
+      "removeWhen": "The snapshot moves to a released Node where the flag defaults to on."
+    },
+    "--experimental-web-worker": {
+      "from": "kBoolean, env=0, default=off",
+      "to": "kBoolean, env=0, default=on",
+      "firstSeen": "v28.0.0-nightly202611301726c3bd19",
+      "vetted": "2026-11-30",
+      "why": "Node enabled its Web Worker by default (nodejs/node#65323, semver-major). feature_matrix.rs never injects the flag. The runtime preserves an existing constructor, so on 28 the native Worker replaces nub's, and Node reads a worker's entry file without nub's transpiler (see wiki/design/architecture.md).",
+      "removeWhen": "The snapshot moves to a released Node where the flag defaults to on."
     }
   }
 }

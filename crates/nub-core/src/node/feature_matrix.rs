@@ -248,8 +248,8 @@ static FEATURES: &[Feature] = &[
     // runtime/worker-polyfill.mjs already strips it for the same harmony reason.
     // Only snapshot-NEUTRAL Node feature flags (vm-modules, eventsource, sqlite, …)
     // are safe to auto-unflag. The cost of NOT injecting: `globalThis.ShadowRealm`
-    // (TC39 Stage 3) is no longer auto-provided — deferred until Node ships it
-    // default-on, at which point no flag is needed and the snapshot hazard is gone.
+    // is not auto-provided. Node 28 drops the flag and its ShadowRealm integration
+    // altogether (nodejs/node#65650).
     // Full rationale + evidence: internal/runtime/harmony-flag-policy.md.
     //
     // ── EventSource global ──────────────────────────────────────────────────
@@ -1171,6 +1171,7 @@ static FEATURES: &[Feature] = &[
     // `--experimental-web-worker` (26.9+), which nub does not inject, so nub polyfills
     // it across the floor, wrapping `worker_threads.Worker` with EventTarget. With
     // that flag set, the polyfill finds a constructor already there and stands aside.
+    // Node 28 nightlies default the flag on (nodejs/node#65323), so it stands aside there.
     Feature {
         name: "Worker",
         mitigations: &[(
