@@ -26,7 +26,9 @@ pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails, UndatedDetails,
     WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails,
 };
-pub use local_source::{read_tarball_package_json, resolve_exec_script_path};
+pub use local_source::{
+    LocalManifest, read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
+};
 pub use package_ext::is_deprecation_allowed;
 pub use peer_context::{
     AutoInstalledPeers, PeerContextOptions, UnmetPeer, apply_peer_contexts, detect_unmet_peers,
@@ -38,6 +40,7 @@ pub use primer::{
     PruneStats as PrimerPruneStats, popular_package_names, popular_package_names_are_ranked,
     prune_cache as prune_primer_cache,
 };
+pub use resolve::{MemberLinks, link_lockfile_members};
 pub use semver_util::{AgeGateCause, PickResult, pick_version_for_add};
 pub use trust::{
     MissingTimeDetails as MissingTrustTimeDetails, PriorTrustEvidence, TrustCheckError,

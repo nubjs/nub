@@ -348,11 +348,19 @@ pub(crate) fn parse_member_lockfile(
     importer_path: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<aube_lockfile::LockfileGraph, aube_lockfile::Error> {
+    parse_member_lockfile_with_kind(workspace_root, importer_path, manifest).map(|(graph, _)| graph)
+}
+
+fn parse_member_lockfile_with_kind(
+    workspace_root: &Path,
+    importer_path: &str,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<(aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind), aube_lockfile::Error> {
     use aube_util::path::normalize_lexical;
     let member_dir = importer_project_dir(workspace_root, importer_path);
-    let mut graph = aube_lockfile::parse_lockfile(&member_dir, manifest)?;
+    let (mut graph, kind) = aube_lockfile::parse_lockfile_with_kind(&member_dir, manifest)?;
     if importer_path == "." {
-        return Ok(graph);
+        return Ok((graph, kind));
     }
     let root_frame = graph.importers.values().flatten().any(|dep| {
         let Some(spec) = dep.specifier.as_deref().and_then(|spec| {
@@ -376,7 +384,7 @@ pub(crate) fn parse_member_lockfile(
     if !root_frame {
         graph.rebase_local_paths(|path| member_to_root(workspace_root, importer_path, path));
     }
-    Ok(graph)
+    Ok((graph, kind))
 }
 
 /// The workspace root when `project_dir` is a member of a workspace that
@@ -407,6 +415,51 @@ pub(crate) fn parse_project_lockfile(
         return parse_member_lockfile(&root, &importer_path, manifest);
     }
     aube_lockfile::parse_lockfile(project_dir, manifest)
+}
+
+/// [`parse_project_lockfile`], as the graph an install links from it: with
+/// the peers its format leaves to resolve, so each package is under the key
+/// its `node_modules` entry is named for. Anything that looks an installed
+/// package up, or reports its peers, reads this; the raw graph of a format
+/// without peer contexts names no entry for a package that has peers.
+/// `host_only` also drops the optional packages this host can't install.
+/// Never touches the network.
+pub(crate) fn parse_installed_graph(
+    project_dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+    host_only: bool,
+) -> Result<aube_lockfile::LockfileGraph, aube_lockfile::Error> {
+    let unshared_root = unshared_lockfile_workspace_root(project_dir);
+    let (mut graph, kind) = match unshared_root
+        .as_ref()
+        .and_then(|root| Some((root, workspace_importer_path(root, project_dir).ok()?)))
+    {
+        Some((root, importer)) => parse_member_lockfile_with_kind(root, &importer, manifest)?,
+        None => aube_lockfile::parse_lockfile_with_kind(project_dir, manifest)?,
+    };
+    // Install ran at that root, with its settings and its store.
+    let root = unshared_root.as_deref().unwrap_or(project_dir);
+    let ws_config = aube_manifest::WorkspaceConfig::load(root).unwrap_or_default();
+    crate::commands::with_settings_ctx(root, |ctx| {
+        if !kind.records_package_metadata()
+            && let Ok(store) = crate::commands::open_store_for_maintenance(root)
+        {
+            let missing = super::resolve::fill_package_metadata_from_disk(&mut graph, &store, root);
+            super::resolve::fill_package_metadata_from_install(
+                &mut graph,
+                missing,
+                &root.join(aube_settings::resolved::modules_dir(ctx)),
+                &crate::commands::resolve_virtual_store_dir(ctx, root),
+                crate::commands::resolve_virtual_store_dir_max_length(ctx),
+            );
+        }
+        super::resolve::resolve_lockfile_graph(graph, kind, root, ctx, |graph| {
+            if host_only {
+                super::resolve::drop_unsupported_optionals(graph, manifest, &ws_config, ctx);
+            }
+        })
+    })
+    .map_err(|e| aube_lockfile::Error::parse(project_dir, format!("{e:#}")))
 }
 
 /// Reconstruct missing workspace-member importer entries from each

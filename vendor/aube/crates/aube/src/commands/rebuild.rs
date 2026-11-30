@@ -72,7 +72,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
     let settings_ctx = files.ctx(&raw_workspace, &env_snapshot, &[]);
     super::configure_script_settings(&cwd, &settings_ctx, Some("rebuild"));
 
-    let graph = match super::install::parse_project_lockfile(&project_dir, &project_manifest) {
+    let graph = match super::install::parse_installed_graph(&project_dir, &project_manifest, true) {
         Ok(graph) => Some(graph),
         Err(aube_lockfile::Error::NotFound(_)) => None,
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),

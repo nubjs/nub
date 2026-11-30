@@ -80,7 +80,7 @@ pub async fn run(
     // a default manifest so the lockfile parser sees the same shape.
     let manifest = super::load_manifest_or_default(&cwd)?;
 
-    let graph = match aube_lockfile::parse_lockfile(&cwd, &manifest) {
+    let graph = match super::install::parse_installed_graph(&cwd, &manifest, false) {
         Ok(g) => g,
         Err(aube_lockfile::Error::NotFound(_)) => {
             eprintln!(
@@ -130,7 +130,7 @@ fn run_filtered(
 
     let manifest = super::load_manifest_or_default(&workspace_root)?;
 
-    let graph = match aube_lockfile::parse_lockfile(&workspace_root, &manifest) {
+    let graph = match super::install::parse_installed_graph(&workspace_root, &manifest, false) {
         Ok(g) => g,
         Err(aube_lockfile::Error::NotFound(_)) => {
             eprintln!(

@@ -929,7 +929,7 @@ pub fn apply_peer_contexts(
 /// before writing the converted one. A no-op for source formats that already
 /// carry peer context.
 ///
-/// npm/bun lockfiles serialize a flat, pre-hoisted tree with no peer-context
+/// npm, yarn and bun lockfiles serialize a flat, pre-hoisted tree with no peer-context
 /// suffixes and no mirrored peer edges — while install deliberately SKIPS its
 /// own peer pass for pnpm/aube incumbents, on the assumption that such a
 /// lockfile is already peer-resolved. An import that writes a suffix-less
@@ -941,9 +941,8 @@ pub fn apply_peer_contexts(
 ///
 /// * [`platform::filter_graph`](crate::platform::filter_graph) is NOT run — an
 ///   imported lockfile stays cross-platform, so no host pruning.
-/// * Yarn is excluded because real `yarn.lock` files record no per-entry
-///   `peerDependencies`; the pass would be a no-op without a packument fetch,
-///   which is a separate, deeper change.
+/// * A yarn v1 graph has to have its `peerDependencies` filled in first (the
+///   format records none), or the pass has nothing to resolve.
 /// * [`PeerContextOptions::default()`] is used because import threads no
 ///   settings context. Those defaults match aube's own settings defaults, so a
 ///   project with no peer-knob overrides gets install-identical suffixes; one
@@ -954,18 +953,18 @@ pub fn apply_peer_contexts(
 pub fn peer_pass_for_import(
     graph: LockfileGraph,
     kind: LockfileKind,
+    project_dir: &std::path::Path,
 ) -> Result<LockfileGraph, crate::Error> {
-    if !matches!(
-        kind,
-        LockfileKind::Npm | LockfileKind::NpmShrinkwrap | LockfileKind::Bun
-    ) {
+    if kind.records_peer_contexts() {
         return Ok(graph);
     }
     let options = PeerContextOptions::default();
     let (hoisted, mut auto_installed) = hoist_auto_installed_peers(graph);
-    let hoisted = hoist_missing_peers(hoisted, &mut auto_installed, &options, true);
+    let mut hoisted = hoist_missing_peers(hoisted, &mut auto_installed, &options, true);
+    let members = crate::resolve::link_lockfile_members(&mut hoisted, project_dir);
     let mut graph = apply_peer_contexts(hoisted, &options)?;
     remove_auto_installed_peers(&mut graph, &auto_installed);
+    members.unlink(&mut graph);
     Ok(graph)
 }
 

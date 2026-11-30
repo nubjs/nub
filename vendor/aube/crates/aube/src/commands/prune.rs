@@ -14,9 +14,7 @@
 //! anything outside that set.
 
 use aube_lockfile::DepType;
-use aube_lockfile::dep_path_filename::{
-    DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH, dep_path_to_filename,
-};
+use aube_lockfile::dep_path_filename::dep_path_to_filename;
 use miette::{Context, IntoDiagnostic};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -42,7 +40,7 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
 
     let manifest = super::load_manifest(&cwd.join("package.json"))?;
 
-    let graph = aube_lockfile::parse_lockfile(&cwd, &manifest)
+    let graph = super::install::parse_installed_graph(&cwd, &manifest, true)
         .map_err(miette::Report::new)
         .wrap_err(format!(
             "failed to read lockfile — run `{}` first",
@@ -64,10 +62,11 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     // routing each reachable dep_path through the same filename
     // encoder the linker uses, so the directory names on disk match
     // what we're comparing against here.
+    let max_length = super::resolve_virtual_store_dir_max_length_for_cwd(&cwd);
     let allowed_dep_paths: HashSet<String> = filtered
         .packages
         .keys()
-        .map(|dp| dep_path_to_filename(dp, DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH))
+        .map(|dp| dep_path_to_filename(dp, max_length))
         .collect();
 
     // Whether the layout on disk flattens transitive deps into the

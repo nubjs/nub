@@ -3180,9 +3180,169 @@ fn retarget_cached_os(dir: &Path, name: &str) -> usize {
         };
         let n = walk(&mut doc, name);
         if n > 0 {
+            // A manifest linked out of the store shares the store's inode.
+            std::fs::remove_file(&path).unwrap();
             std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
             changed += n;
         }
     }
     changed
+}
+
+/// The file a lockfile of `kind` lives in, and the one the kind's own package
+/// manager wrote for `peer-lockfiles/package.json`. Exhaustive, so a new kind
+/// has to bring its lockfile to the test below.
+fn peer_lockfile(kind: aube_lockfile::LockfileKind) -> (&'static str, &'static str) {
+    use aube_lockfile::LockfileKind;
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!("../../../tests/fixtures/peer-lockfiles/", $name))
+        };
+    }
+    match kind {
+        LockfileKind::Aube => ("nub.lock", fixture!("pnpm-lock.yaml")),
+        LockfileKind::Pnpm => ("pnpm-lock.yaml", fixture!("pnpm-lock.yaml")),
+        LockfileKind::Npm => ("package-lock.json", fixture!("package-lock.json")),
+        LockfileKind::NpmShrinkwrap => ("npm-shrinkwrap.json", fixture!("package-lock.json")),
+        LockfileKind::Yarn => ("yarn.lock", fixture!("yarn-classic.lock")),
+        LockfileKind::YarnBerry => ("yarn.lock", fixture!("yarn-berry.lock")),
+        LockfileKind::Bun => ("bun.lock", fixture!("bun.lock")),
+    }
+}
+
+/// `react-dom` finds its peer `react` whatever lockfile the project has,
+/// under both layouts, after a `prune`, and after a conversion to
+/// `pnpm-lock.yaml`. Each format records peers differently (yarn v1 not at
+/// all), and a format left out of the peer pass installs cleanly and fails at
+/// `require`.
+#[test]
+fn every_lockfile_kind_links_peers_under_every_layout_and_after_import() {
+    use aube_lockfile::LockfileKind;
+    let Some(registry) = test_registry() else {
+        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+        return;
+    };
+    let loads_peer = |dir: &Path, what: &str| {
+        let out = Command::new("node")
+            .args(["-e", "require('react-dom/server')"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{what}: react-dom must find react: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    for kind in LockfileKind::ALL {
+        let (file, lock) = peer_lockfile(kind);
+        let lock = lock
+            .replace("https://registry.npmjs.org", &registry)
+            .replace("https://registry.yarnpkg.com", &registry);
+        let project = |tag: &str| {
+            let dir = pm_tmpdir(tag);
+            std::fs::write(
+                dir.join("package.json"),
+                r#"{"name":"root","version":"1.0.0","private":true,"dependencies":{"react":"18.3.1","react-dom":"18.3.1"}}"#,
+            )
+            .unwrap();
+            if kind == LockfileKind::YarnBerry {
+                std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+            }
+            std::fs::write(dir.join(file), &lock).unwrap();
+            dir
+        };
+        let install = ["install", "--ignore-scripts", "--frozen-lockfile"];
+        for layout in ["isolated", "hoisted"] {
+            let dir = project("peer-layout");
+            let args = [&install[..], &["--node-linker", layout]].concat();
+            let (_, stderr, code) = run_install(&dir, &args);
+            assert_eq!(code, 0, "{kind:?} {layout} install failed: {stderr}");
+            loads_peer(&dir, &format!("{kind:?} under {layout}"));
+            let (_, stderr, code) = run_install(&dir, &["prune"]);
+            assert_eq!(code, 0, "{kind:?} {layout} prune failed: {stderr}");
+            loads_peer(&dir, &format!("{kind:?} under {layout} after a prune"));
+        }
+        if matches!(kind, LockfileKind::Aube | LockfileKind::Pnpm) {
+            continue;
+        }
+        let dir = project("peer-import");
+        let (_, stderr, code) = run_install(&dir, &["import"]);
+        assert_eq!(code, 0, "{kind:?} import failed: {stderr}");
+        std::fs::remove_file(dir.join(file)).unwrap();
+        let (_, stderr, code) = run_install(&dir, &install);
+        assert_eq!(code, 0, "{kind:?} imported install failed: {stderr}");
+        loads_peer(&dir, &format!("{kind:?} imported to pnpm-lock.yaml"));
+    }
+}
+
+/// A workspace member can be what a dependency's peer resolves to. A yarn
+/// lockfile holds no package for the member, only the member's own manifest
+/// does, so `react-dom` has to be linked to its directory.
+#[test]
+fn a_workspace_member_provides_a_peer_from_a_yarn_lockfile() {
+    use aube_lockfile::LockfileKind;
+    let Some(registry) = test_registry() else {
+        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+        return;
+    };
+    for kind in [LockfileKind::Yarn, LockfileKind::YarnBerry] {
+        let (file, lock) = peer_lockfile(kind);
+        // The member stands in for the registry's react.
+        let lock = lock
+            .split("\n\n")
+            .filter(|block| {
+                !block
+                    .trim_start()
+                    .trim_start_matches('"')
+                    .starts_with("react@")
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            .replace("https://registry.yarnpkg.com", &registry);
+        for layout in ["isolated", "hoisted"] {
+            let dir = pm_tmpdir("peer-member");
+            let write = |path: &str, text: &str| {
+                let path = dir.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            write(
+                "package.json",
+                r#"{"name":"root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+            );
+            write(
+                "packages/react/package.json",
+                r#"{"name":"react","version":"18.3.1","main":"index.js"}"#,
+            );
+            write("packages/react/index.js", "module.exports = 'member';");
+            write(
+                "packages/app/package.json",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"react":"18.3.1","react-dom":"18.3.1"}}"#,
+            );
+            write(file, &lock);
+            if kind == LockfileKind::YarnBerry {
+                write(".yarnrc.yml", "nodeLinker: node-modules\n");
+            }
+            let (_, stderr, code) = run_install(
+                &dir,
+                &["install", "--ignore-scripts", "--node-linker", layout],
+            );
+            assert_eq!(code, 0, "{kind:?} {layout} install failed: {stderr}");
+            let out = Command::new("node")
+                .args([
+                    "-p",
+                    "require(require.resolve('react', { paths: [require.resolve('react-dom')] }))",
+                ])
+                .current_dir(dir.join("packages/app"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "member",
+                "{kind:?} {layout}: react-dom must load the member: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }

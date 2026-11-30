@@ -67,8 +67,10 @@ use lifecycle::{
     resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script,
     validate_required_scripts,
 };
+pub use resolve::backfill_imported_graph;
 pub(crate) use workspace::{
-    order_lifecycle_manifests, parse_project_lockfile, unshared_lockfile_workspace_root,
+    order_lifecycle_manifests, parse_installed_graph, parse_project_lockfile,
+    unshared_lockfile_workspace_root,
 };
 
 /// Record the project's pnpm pin in `pnpm-lock.yaml`'s env document after
@@ -1493,31 +1495,93 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             if !shared_workspace_lockfile && has_workspace {
                 let _ = merge_member_lockfile_graphs(&cwd, &mut graph, &manifests);
             }
-            if matches!(kind, aube_lockfile::LockfileKind::Yarn) {
-                let (os, cpu, libc) = settings::effective_supported_architectures(
-                    &manifest,
-                    &ws_config_shared,
-                    &settings_ctx,
-                );
-                offline_skipped_optional = resolve::backfill_yarn_classic_platforms(
+            let mut prefetched = 0;
+            if !kind.records_package_metadata() {
+                let missing = resolve::fill_package_metadata_before_fetch(
                     &mut graph,
                     &make_client(&cwd).with_network_mode(opts.network_mode),
                     &packument_cache_dir,
                     &store,
                     &cwd,
-                    &aube_resolver::SupportedArchitectures {
-                        os,
-                        cpu,
-                        libc,
-                        ..Default::default()
-                    },
-                    opts.network_mode == aube_registry::NetworkMode::Offline,
                 )
                 .await;
+                if opts.network_mode == aube_registry::NetworkMode::Offline {
+                    let (os, cpu, libc) = settings::effective_supported_architectures(
+                        &manifest,
+                        &ws_config_shared,
+                        &settings_ctx,
+                    );
+                    offline_skipped_optional = resolve::drop_unavailable_optionals(
+                        &mut graph,
+                        &store,
+                        &cwd,
+                        &aube_resolver::SupportedArchitectures {
+                            os,
+                            cpu,
+                            libc,
+                            ..Default::default()
+                        },
+                    );
+                }
+                // The peers, and so the layout, aren't known until the
+                // manifests are. Download the packages the store lacks now;
+                // the fetch below then finds every one of them there.
+                let mut wanted = graph.clone();
+                resolve::drop_unsupported_optionals(
+                    &mut wanted,
+                    &manifest,
+                    &ws_config_shared,
+                    &settings_ctx,
+                );
+                let mut wanted = filter_graph_for_install(
+                    &cwd,
+                    &workspace_packages,
+                    &wanted,
+                    &opts,
+                    has_workspace && !link_all_workspace_importers,
+                    false,
+                )?;
+                wanted.packages.retain(|key, _| missing.contains(key));
+                if !wanted.packages.is_empty() {
+                    control::check_cancelled()?;
+                    if let Some(p) = prog_ref {
+                        p.set_total(wanted.packages.len());
+                        p.set_phase("fetching");
+                    }
+                    crate::dep_chain::set_active(&graph);
+                    (_, _, prefetched, _) = fetch_packages_with_root(
+                        &wanted.packages,
+                        &store,
+                        || {
+                            std::sync::Arc::new(
+                                make_client(&cwd).with_network_mode(opts.network_mode),
+                            )
+                        },
+                        prog_ref,
+                        &cwd,
+                        &aube_dir,
+                        &packument_cache_dir,
+                        /*materialize_tx=*/ None,
+                        /*already_linked_shortcut=*/ None,
+                        /*force_index_dep_paths=*/ &Default::default(),
+                        virtual_store_dir_max_length,
+                        opts.ignore_scripts,
+                        network_concurrency_setting,
+                        verify_store_integrity_setting,
+                        strict_store_integrity_setting,
+                        strict_store_pkg_content_check_setting,
+                        opts.git_prepare_depth,
+                        inherited_build_policy_for_git_prepare.clone(),
+                        resolve_git_shallow_hosts(&settings_ctx),
+                    )
+                    .await?;
+                    resolve::fill_package_metadata_from_disk(&mut graph, &store, &cwd);
+                }
             }
             let graph = resolve::apply_lockfile_graph_platform_rules(
                 graph,
                 kind,
+                &cwd,
                 &manifest,
                 &ws_config_shared,
                 &settings_ctx,
@@ -1557,7 +1621,8 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             // bar with the package count and enter the fetch phase.
             control::check_cancelled()?;
             if let Some(p) = prog_ref {
-                p.set_total(lock_install_graph.packages.len());
+                // A prefetched package is counted again, as reused.
+                p.set_total(lock_install_graph.packages.len() + prefetched);
                 p.set_phase("fetching");
             }
             // Seed the chain index for diagnostic enrichment on the
@@ -1753,6 +1818,12 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     return Err(combine_install_pipeline_errors(lock_materialize_handle, e).await);
                 }
             };
+            let (cached, fetched) = (cached.saturating_sub(prefetched), fetched + prefetched);
+            if prefetched > 0
+                && let Some(p) = prog_ref
+            {
+                p.set_total(lock_install_graph.packages.len());
+            }
             // Materializer stats roll into link via GVS-already-linked
             // fast path. Errors abort install.
             let _ = lock_materialize_handle.await.into_diagnostic()??;

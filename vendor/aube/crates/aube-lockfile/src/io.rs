@@ -42,6 +42,17 @@ impl Default for ParseOptions {
 }
 
 impl LockfileKind {
+    /// Every kind, for a test that has to cover them all.
+    pub const ALL: [LockfileKind; 7] = [
+        LockfileKind::Aube,
+        LockfileKind::Pnpm,
+        LockfileKind::Npm,
+        LockfileKind::NpmShrinkwrap,
+        LockfileKind::Yarn,
+        LockfileKind::YarnBerry,
+        LockfileKind::Bun,
+    ];
+
     pub fn filename(self) -> &'static str {
         match self {
             LockfileKind::Aube => aube_util::embedder().lockfile_basename,
@@ -50,6 +61,36 @@ impl LockfileKind {
             LockfileKind::Yarn | LockfileKind::YarnBerry => "yarn.lock",
             LockfileKind::NpmShrinkwrap => "npm-shrinkwrap.json",
             LockfileKind::Bun => "bun.lock",
+        }
+    }
+
+    /// Whether the format records which copy of each peer every package was
+    /// resolved against. A graph read from any other format needs the
+    /// peer-context pass before it is linked or written as one that does.
+    /// Exhaustive, so a new kind has to answer.
+    pub fn records_peer_contexts(self) -> bool {
+        match self {
+            LockfileKind::Aube | LockfileKind::Pnpm => true,
+            LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => false,
+        }
+    }
+
+    /// Whether the format records each package's own manifest fields: its
+    /// `peerDependencies` and its `os`/`cpu`. Without them they have to come
+    /// from the packages themselves.
+    pub fn records_package_metadata(self) -> bool {
+        match self {
+            LockfileKind::Yarn => false,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => true,
         }
     }
 }
