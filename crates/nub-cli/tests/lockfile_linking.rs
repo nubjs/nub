@@ -321,7 +321,7 @@ impl Project {
         std::fs::write(self.dir.join(file), text).unwrap();
     }
 
-    fn nub(&self, args: &[&str]) {
+    fn nub(&self, args: &[&str]) -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_nub"))
             .args(args)
             .current_dir(&self.dir)
@@ -342,6 +342,7 @@ impl Project {
             "nub {args:?} failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
+        String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
     fn load(&self, name: &str) -> String {
@@ -727,4 +728,58 @@ fn a_hoisted_prod_prune_removes_every_development_version() {
     );
     assert!(tree.keys().all(|at| !at.starts_with("/dev-")), "{tree:?}");
     assert_eq!(project.load("prod"), "1.0.0");
+}
+
+/// Under per-project lockfiles a member's lockfile names only itself, and
+/// `hoistingLimits: workspaces` keeps the member's packages in its own
+/// `node_modules`.
+#[test]
+fn a_member_package_under_per_project_lockfiles_is_found_where_it_was_placed() {
+    let registry = Registry::start(&[Package {
+        spec: "built@1.0.0",
+        builds: true,
+        ..Default::default()
+    }]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}node-linker=hoisted\nhoisting-limits=workspaces\nsharedWorkspaceLockfile=false\n"),
+    );
+    project.write(
+        "package.json",
+        &json!({
+            "name": "root", "version": "1.0.0", "private": true,
+            "workspaces": ["packages/*"], "allowScripts": { "built": true },
+        })
+        .to_string(),
+    );
+    std::fs::create_dir_all(project.dir.join("packages/app")).unwrap();
+    project.write(
+        "packages/app/package.json",
+        &json!({ "name": "app", "version": "1.0.0", "dependencies": { "built": "1.0.0" } })
+            .to_string(),
+    );
+    project.nub(&["install"]);
+    let built = project.dir.join("packages/app/node_modules/built");
+    assert!(
+        built.join("built").exists(),
+        "the build must run on install"
+    );
+
+    let member = Project {
+        dir: project.dir.join("packages/app"),
+        home: project.home.clone(),
+    };
+    std::fs::remove_file(built.join("built")).unwrap();
+    member.nub(&["rebuild"]);
+    assert!(
+        built.join("built").exists(),
+        "rebuild must build it where it is"
+    );
+    let licenses = member.nub(&["licenses", "list", "--long"]);
+    assert!(
+        licenses.contains("packages/app/node_modules/built"),
+        "licenses must report where it is:\n{licenses}"
+    );
 }

@@ -145,7 +145,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                 ));
             }
             aube_settings::resolved::NodeLinker::Hoisted => Some(
-                match crate::state::read_hoisted_placements(&cwd, &graph, &modules_dir_name) {
+                match crate::state::read_hoisted_placements(&cwd, &modules_dir_name) {
                     Some(placements) => placements,
                     None => aube_linker::HoistedPlacements::from_graph(
                         &cwd,

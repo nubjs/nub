@@ -180,7 +180,7 @@ pub(super) fn collect_installed_metadata<'a>(
         // change which conflicting version owns a root placement after a
         // filtered install.
         Some(
-            match crate::state::read_hoisted_placements(cwd, graph, &modules_dir_name) {
+            match crate::state::read_hoisted_placements(cwd, &modules_dir_name) {
                 Some(placements) => placements,
                 None => match recorded_hoisting_limits {
                     Some(limits) => aube_linker::HoistedPlacements::from_graph(

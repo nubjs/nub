@@ -126,8 +126,7 @@ fn reusable_hoisted_placements(
     let Some(prior) = crate::state::read_state_package_content_hashes(cwd) else {
         return Default::default();
     };
-    let Some(placements) = crate::state::read_hoisted_placements(cwd, graph, modules_dir_name)
-    else {
+    let Some(placements) = crate::state::read_hoisted_placements(cwd, modules_dir_name) else {
         return Default::default();
     };
     let (current, _) = super::delta::compute_leaf_and_subtree_hashes(graph, patch_hashes, cwd);

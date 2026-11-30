@@ -1397,23 +1397,24 @@ pub fn read_dep_selection(project_dir: &Path) -> DepSelection {
 /// legacy planner-based reconstruction as a compatibility fallback.
 ///
 /// `prune` deletes these paths and `rebuild` runs scripts in them, so one is
-/// kept only where the linker puts packages: inside the `modules_dir_name`
-/// of one of `graph`'s importers, a member outside the project's directory
-/// included, and not reached through a symlink that leads out of it.
+/// kept only where the linker puts packages: inside the `modules_dir_name` of
+/// the project or one of its workspace members, a member outside the project's
+/// directory included, and not reached through a symlink that leads out of it.
+/// The members come from the workspace, not a lockfile, which under
+/// per-project lockfiles names only its own project.
 pub fn read_hoisted_placements(
     project_dir: &Path,
-    graph: &aube_lockfile::LockfileGraph,
     modules_dir_name: &str,
 ) -> Option<aube_linker::HoistedPlacements> {
     let path = state_dir(project_dir).join(HOISTED_PLACEMENTS_FILE_NAME);
     let recorded: BTreeMap<String, Vec<String>> =
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    let roots: Vec<PathBuf> = graph
-        .importers
-        .keys()
-        .filter_map(|importer| {
+    let members = aube_workspace::find_workspace_packages(project_dir).unwrap_or_default();
+    let roots: Vec<PathBuf> = std::iter::once(project_dir.to_path_buf())
+        .chain(members)
+        .filter_map(|dir| {
             project_dir
-                .join(importer)
+                .join(dir)
                 .join(modules_dir_name)
                 .canonicalize()
                 .ok()
@@ -2766,11 +2767,7 @@ mod tests {
 
         write_hoisted_placements(&project_dir, Some(&placements))
             .expect("placement sidecar should write");
-        let graph = aube_lockfile::LockfileGraph {
-            importers: BTreeMap::from([(".".to_string(), Vec::new())]),
-            ..Default::default()
-        };
-        let restored = read_hoisted_placements(&project_dir, &graph, "node_modules")
+        let restored = read_hoisted_placements(&project_dir, "node_modules")
             .expect("placement sidecar should read");
 
         assert_eq!(restored.package_dir("foo@1.0.0"), Some(nested_v1.as_path()));
@@ -2809,16 +2806,16 @@ mod tests {
             recorded.to_string(),
         )
         .unwrap();
-        let graph = aube_lockfile::LockfileGraph {
-            importers: BTreeMap::from([
-                (".".to_string(), Vec::new()),
-                ("../shared".to_string(), Vec::new()),
-            ]),
-            ..Default::default()
-        };
+        std::fs::write(
+            project_dir.join("pnpm-workspace.yaml"),
+            "packages:\n  - ../shared\n",
+        )
+        .unwrap();
+        std::fs::write(project_dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(sibling.join("package.json"), r#"{"name":"shared"}"#).unwrap();
 
-        let restored = read_hoisted_placements(&project_dir, &graph, "node_modules")
-            .expect("placements should read");
+        let restored =
+            read_hoisted_placements(&project_dir, "node_modules").expect("placements should read");
         let read: Vec<&str> = restored.iter().map(|(dep_path, _)| dep_path).collect();
         assert_eq!(read, ["kept@1.0.0", "nested@1.0.0"]);
         let _ = std::fs::remove_dir_all(&parent);
