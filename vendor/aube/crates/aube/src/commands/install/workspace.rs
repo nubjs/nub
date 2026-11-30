@@ -574,8 +574,10 @@ fn fold_member_graph(
 
 /// [`merge_member_lockfile_graphs`] for a command that acts on what the last
 /// install linked: every member's lockfile is folded in as it is, and a
-/// member whose packages it can't establish is an error. A member that
-/// declares no dependencies may have no lockfile.
+/// member whose packages it can't establish is an error. A member may have no
+/// lockfile when it declares no dependencies, or when a `--filter` install
+/// left it out and it has no `node_modules` of its own, so nothing was linked
+/// for it.
 fn merge_installed_member_graphs(
     workspace_root: &Path,
     graph: &mut aube_lockfile::LockfileGraph,
@@ -583,6 +585,8 @@ fn merge_installed_member_graphs(
     let fail = |detail: String| aube_lockfile::Error::parse(workspace_root, detail);
     let members = aube_workspace::find_workspace_packages(workspace_root)
         .map_err(|e| fail(format!("failed to find workspace members: {e}")))?;
+    let filtered = crate::state::filtered_workspace_selection(workspace_root);
+    let modules_dir_name = crate::commands::resolve_modules_dir_name_for_cwd(workspace_root);
     for dir in members {
         let importer_path = crate::commands::workspace_importer_path(workspace_root, &dir)
             .map_err(|e| fail(format!("{}: {e}", dir.display())))?;
@@ -597,6 +601,11 @@ fn merge_installed_member_graphs(
                 if manifest.dependencies.is_empty()
                     && manifest.dev_dependencies.is_empty()
                     && manifest.optional_dependencies.is_empty() => {}
+            Err(aube_lockfile::Error::NotFound(_))
+                if filtered
+                    .as_ref()
+                    .is_some_and(|linked| !linked.contains(&importer_path))
+                    && dir.join(&modules_dir_name).symlink_metadata().is_err() => {}
             Err(e) => return Err(fail(format!("{importer_path}: {e}"))),
         }
     }

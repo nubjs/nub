@@ -477,6 +477,14 @@ fn outdated_links_lockfile(
     links_outdated(kind, layout).then(|| lockfile_name(&path))
 }
 
+/// The importers the last install linked when it was a `--filter` install,
+/// and `None` when it covered the workspace or nothing recorded it. Members
+/// it left out may still hold what an earlier install linked.
+pub fn filtered_workspace_selection(project_dir: &Path) -> Option<BTreeSet<String>> {
+    let (_, state_path) = resolve_paths(project_dir);
+    read_or_migrate_fresh_state(&state_path)?.workspace_selection
+}
+
 /// Whether the last install linked a tree this version would link differently
 /// from the same lockfile, so nothing can match its packages to the graph.
 pub fn installed_links_outdated(project_dir: &Path) -> bool {
