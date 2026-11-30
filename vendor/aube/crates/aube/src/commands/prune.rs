@@ -15,7 +15,7 @@
 
 use aube_lockfile::DepType;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use miette::{Context, IntoDiagnostic};
+use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -39,6 +39,14 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     let _lock = super::take_project_lock(&cwd)?;
 
     let manifest = super::load_manifest(&cwd.join("package.json"))?;
+
+    if crate::state::installed_links_outdated(&cwd) {
+        return Err(miette!(
+            "node_modules was linked by an older version\nhelp: run `{}` before `{}`",
+            aube_util::cmd("install"),
+            aube_util::cmd("prune")
+        ));
+    }
 
     let graph = super::install::parse_installed_graph(&cwd, &manifest, true)
         .map_err(miette::Report::new)

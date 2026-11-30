@@ -343,6 +343,9 @@ impl From<&InstallState> for FreshnessState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallLayoutState {
     pub linker: InstallLayoutMode,
+    /// The [`LINKS_REVISION`] that linked the tree. Zero in older state.
+    #[serde(default)]
+    pub links_revision: u32,
     /// Tree-shaping settings captured from the successful install. Commands
     /// that inspect the materialized tree must not reconstruct it from current
     /// settings because `.npmrc` may have changed since installation.
@@ -442,6 +445,33 @@ pub(crate) fn install_settings_changed_since_last_run(
     hash_settings(project_dir, cli_flags) != state.settings_hash
 }
 
+/// Raised when a change to how a lockfile is read links a different tree from
+/// the same bytes. [`required_links_revision`] then says which formats it
+/// changed, and their installed trees are linked again.
+const LINKS_REVISION: u32 = 1;
+
+/// The oldest [`LINKS_REVISION`] whose tree is still right for a lockfile.
+fn required_links_revision(lockfile_name: &str) -> u32 {
+    match lockfile_name {
+        // 1: peers, transitive optional dependencies and aliases are linked.
+        "yarn.lock" => 1,
+        _ => 0,
+    }
+}
+
+fn links_outdated(lockfile_name: &str, layout: Option<&InstallLayoutState>) -> bool {
+    layout.is_some_and(|layout| layout.links_revision < required_links_revision(lockfile_name))
+}
+
+/// Whether the last install linked a tree this version would link differently
+/// from the same lockfile, so nothing can match its packages to the graph.
+pub fn installed_links_outdated(project_dir: &Path) -> bool {
+    let (_, state_path) = resolve_paths(project_dir);
+    let (lockfile_name, _) = active_lockfile(project_dir);
+    read_or_migrate_fresh_state(&state_path)
+        .is_some_and(|state| links_outdated(&lockfile_name, state.layout.as_ref()))
+}
+
 fn check_needs_install_inner(
     project_dir: &Path,
     cli_flags: Option<&[(String, String)]>,
@@ -507,6 +537,11 @@ fn check_needs_install_compute(
     // order.
     let _diag_lock = aube_util::diag::Span::new(aube_util::diag::Category::Frozen, "lockfile_hash");
     let (lockfile_name, lockfile_path) = active_lockfile(project_dir);
+    if links_outdated(&lockfile_name, state.layout.as_ref()) {
+        return Some(format!(
+            "node_modules was linked from {lockfile_name} by an older version"
+        ));
+    }
     let mut lockfile_missing = false;
     let mut refreshed_lockfile_meta = false;
     if let Some(path) = lockfile_path {
@@ -1916,6 +1951,7 @@ impl InstallLayoutState {
 
         Ok(Self {
             linker,
+            links_revision: LINKS_REVISION,
             modules_dir_name: layout.modules_dir_name.to_string(),
             hoisting_limits,
             virtual_store_dir_max_length: Some(layout.virtual_store_dir_max_length),
@@ -2483,13 +2519,13 @@ fn empty_blake3_hash() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        InstallLayoutMode, InstallLayoutState, InstallState, InstalledPackageState,
+        InstallLayoutMode, InstallLayoutState, InstallState, InstalledPackageState, LINKS_REVISION,
         WriteStateInput, WriteStateLayout, collect_package_json_hashes_from_manifests,
         deferred_dep_builds_stale, empty_blake3_hash, fresh_state_file,
         gvs_nested_links_are_current, hash_file, hash_release_age_settings, hash_release_policy,
-        hash_settings, install_state_file, member_lockfiles_stale, new_workspace_member,
-        preview_list, read_hoisted_placements, read_or_migrate_fresh_state, read_state,
-        read_state_startup_snapshot, relative_path_or_original,
+        hash_settings, install_state_file, links_outdated, member_lockfiles_stale,
+        new_workspace_member, preview_list, read_hoisted_placements, read_or_migrate_fresh_state,
+        read_state, read_state_startup_snapshot, relative_path_or_original,
         release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
         write_hoisted_placements, write_state,
     };
@@ -2552,6 +2588,7 @@ mod tests {
             package_json_shape_digests: BTreeMap::new(),
             layout: Some(InstallLayoutState {
                 linker: InstallLayoutMode::Isolated,
+                links_revision: LINKS_REVISION,
                 modules_dir_name: String::new(),
                 hoisting_limits: None,
                 virtual_store_dir_max_length: None,
@@ -2604,6 +2641,7 @@ mod tests {
 
         let state = InstallLayoutState {
             linker: InstallLayoutMode::Isolated,
+            links_revision: LINKS_REVISION,
             modules_dir_name: String::new(),
             hoisting_limits: None,
             virtual_store_dir_max_length: None,
@@ -2627,6 +2665,20 @@ mod tests {
         assert_eq!(verify_install_layout(&project_dir, Some(&state)), None);
     }
 
+    /// A yarn tree linked before peers were must be linked again; a tree from
+    /// a format whose links didn't change must not be.
+    #[test]
+    fn a_yarn_tree_from_before_the_links_revision_is_outdated() {
+        let mut layout: InstallLayoutState =
+            serde_json::from_str(r#"{"linker":"isolated","direct_entries":{},"packages":{}}"#)
+                .expect("a state from before the field");
+        assert!(links_outdated("yarn.lock", Some(&layout)));
+        assert!(!links_outdated("package-lock.json", Some(&layout)));
+
+        layout.links_revision = LINKS_REVISION;
+        assert!(!links_outdated("yarn.lock", Some(&layout)));
+    }
+
     /// If the link symlink itself is gone (not merely its target), the
     /// dep genuinely isn't installed and the warm path must bust.
     #[test]
@@ -2637,6 +2689,7 @@ mod tests {
 
         let state = InstallLayoutState {
             linker: InstallLayoutMode::Isolated,
+            links_revision: LINKS_REVISION,
             modules_dir_name: String::new(),
             hoisting_limits: None,
             virtual_store_dir_max_length: None,
@@ -2665,6 +2718,7 @@ mod tests {
             .expect("nested link should write");
         let state = InstallLayoutState {
             linker: InstallLayoutMode::Isolated,
+            links_revision: LINKS_REVISION,
             modules_dir_name: "node_modules".to_string(),
             hoisting_limits: None,
             virtual_store_dir_max_length: Some(120),
@@ -3078,6 +3132,7 @@ mod tests {
             package_json_shape_digests: BTreeMap::from([(".".to_string(), "shape".to_string())]),
             layout: Some(InstallLayoutState {
                 linker: InstallLayoutMode::Isolated,
+                links_revision: LINKS_REVISION,
                 modules_dir_name: String::new(),
                 hoisting_limits: None,
                 virtual_store_dir_max_length: None,
