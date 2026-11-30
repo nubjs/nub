@@ -252,6 +252,7 @@ fn competing(name: &str) -> PathBuf {
                 &format!(r#"{{"name":"{pkg}"}}"#),
             );
             module(&root, &format!("{home}/sub.{ext}"));
+            module(&root, &format!("{home}/index.{ext}"));
             let up = "../".repeat(linked.matches('/').count());
             link(&root, &format!("{up}{home}"), &linked);
         }
@@ -273,12 +274,15 @@ fn node_answers_first_when_the_caller_chose_the_lookup() {
     let root = competing("competing");
     let app = format!(
         r#"{PRELUDE}const one = at("roots/one"), two = at("roots/two");
-for (const q of ["./y.js", "./y", "./d", "lib/sub"]) show(q, () => resolve(q, {{ paths: [one, two] }}));
+for (const q of ["./y.js", "./y", "./d", "lib/sub", "lib"]) show(q, () => resolve(q, {{ paths: [one, two] }}));
+// Node 18 has no answer for a dot under `paths`.
+if (!process.version.startsWith("v18.")) show(".", () => resolve(".", {{ paths: [path.join(one, "d"), path.join(two, "d")] }}));
 show("./both", () => resolve("./both", {{ paths: [one] }}));
 show("g/sub with paths", () => resolve("g/sub", {{ paths: [one] }}));
 show("self", () => Module.createRequire(at("selfy/index.cts")).resolve("selfy/sub", {{ paths: [one] }}));
 module.paths.unshift(at("roots/one/node_modules"), at("roots/two/node_modules"));
 show("module.paths", () => require.resolve("lib/sub"));
+show("module.paths, by name", () => require.resolve("lib"));
 if (Module.registerHooks) show("g/sub", () => Module.createRequire(__filename).resolve("g/sub"));
 "#
     );
@@ -372,4 +376,114 @@ show("require", () => Module.createRequire(at("root/x.cjs"))("exp/f").id);"#
     assert_eq!(found["alias"], "app/node_modules/exp/f.js");
     assert_eq!(found["resolve"], "root/node_modules/exp/f.js");
     assert_eq!(found["require"], "root/node_modules/exp/f.js");
+}
+
+/// Node's search takes no extension list, so on the classic tier Nub hides its own
+/// extensions while Node answers. However that ends, the next lookup answers as it does
+/// in a fresh process, and the extension table is the one the program had, with another
+/// loader's handlers, the key order and every flag in place.
+#[test]
+fn a_lookup_leaves_the_loader_as_it_found_it() {
+    let root = competing("sequence");
+    for file in [
+        "after.cts",
+        "after.tsx",
+        "both.ts",
+        "both/index.js",
+        "ts.ts",
+    ] {
+        module(&root, &format!("app/{file}"));
+    }
+    let dep = "app/node_modules/dep";
+    write(
+        &root,
+        &format!("{dep}/package.json"),
+        r#"{"name":"dep","main":"main.cjs"}"#,
+    );
+    for file in ["main.cjs", "sub.ts", "sub/index.js"] {
+        module(&root, &format!("{dep}/{file}"));
+    }
+    write(
+        &root,
+        "app/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"alias/*":["./node_modules/dep/*"]}}}"#,
+    );
+    // Another loader, registered before Nub, whose resolver runs inside Nub's.
+    write(
+        &root,
+        "loader.cjs",
+        r#"const Module = require("node:module"), inner = Module._resolveFilename;
+Module._extensions[".vue"] = function vue() {};
+Module._resolveFilename = function (request, parent, isMain, options) {
+  const run = globalThis.inside;
+  if (run && options && options.paths) { globalThis.inside = null; run(); }
+  return inner.apply(this, arguments);
+};"#,
+    );
+    let here = "{ paths: [__dirname] }";
+    let lookups = [
+        ("nothing", String::new()),
+        (
+            "a TypeScript file",
+            format!(r#"resolve("./ts.ts", {here})"#),
+        ),
+        ("a miss", format!(r#"resolve("./gone", {here})"#)),
+        ("a shared memo key", format!(r#"resolve("./both", {here})"#)),
+        ("a shared package", format!(r#"resolve("dep/sub", {here})"#)),
+        ("a dependency", r#"require("dep")"#.to_string()),
+        ("its subpath", r#"resolve("dep/sub")"#.to_string()),
+        ("an alias", r#"resolve("alias/sub")"#.to_string()),
+        (
+            "a throw inside",
+            format!(
+                r#"globalThis.inside = () => {{ throw new Error("inside"); }}; resolve("lib/sub", {here})"#
+            ),
+        ),
+        (
+            "a lookup inside",
+            format!(
+                r#"globalThis.inside = () => show("inside", after); resolve("lib/sub", {here})"#
+            ),
+        ),
+        (
+            "a throwing lookup inside",
+            format!(
+                r#"globalThis.inside = () => resolve("./gone", {here}); resolve("lib/sub", {here})"#
+            ),
+        ),
+    ];
+    let run = |runtime: &Runtime, lookup: &str| {
+        let body = format!(
+            r#"const after = () => resolve("./after");
+Module._extensions[".late"] = function late() {{}};
+const extensions = Module._extensions, memo = Module._pathCache, seen = new Map();
+const table = () => Reflect.ownKeys(extensions).map((key) => {{
+  const d = Object.getOwnPropertyDescriptor(extensions, key);
+  if (!seen.has(d.value)) seen.set(d.value, seen.size);
+  return [key, seen.get(d.value), d.enumerable, d.configurable, d.writable].join(" ");
+}}).join("; ");
+const before = table();
+try {{ {lookup}; }} catch {{}}
+show("table", () => table() === before ? "as it was" : before + " -> " + table());
+show("objects", () => Module._extensions === extensions && Module._pathCache === memo ? "as they were" : "replaced");
+show("after", after);
+for (const q of ["./both", "./ts", "dep/sub", "dep", "lib/sub", "./gone"]) show(q, () => resolve(q));
+"#
+        );
+        write(&root, "app/app.cjs", &format!("{PRELUDE}{body}"));
+        let preload = format!("--require={}", root.join("loader.cjs").display());
+        answers(runtime, &root, "app/app.cjs", &preload)
+    };
+    for runtime in [NUB].iter().chain(&LOADERS) {
+        let fresh = run(runtime, "");
+        assert_eq!(fresh["table"], "as it was");
+        assert_eq!(fresh["objects"], "as they were");
+        for (name, lookup) in &lookups {
+            let mut found = run(runtime, lookup);
+            if let Some(inside) = found.remove("inside") {
+                assert_eq!(inside, fresh["after"], "{} inside", runtime.name);
+            }
+            assert_eq!(found, fresh, "{} after {name}", runtime.name);
+        }
+    }
 }

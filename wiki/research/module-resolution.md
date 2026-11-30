@@ -60,7 +60,8 @@ The gate is on the **parent URL's extension**, not the specifier. `./util` from 
 
 - **The directories are data, separate from the importer.** [[crates/nub-native/src/resolve.rs#resolve_ts]] receives them as a list and joins the request onto each. The importer stays the real file, which decides the probe order and the tsconfig.
 - **A tsconfig alias belongs to the importer**, so it applies whatever directories were chosen.
-- **Finding nothing differs from an ended lookup.** A package whose `exports`, `imports` or `main` target is missing ends Node's lookup, and its error carries no `requireStack`. Nub adds nothing after one.
+- **Finding nothing differs from an ended lookup.** A package whose `exports`, `imports` or `main` target is missing ends Node's lookup, and its error carries no `requireStack`. Nub's probe runs only after a lookup that found nothing.
+- **The classic loader's extensions come last.** Below Node 22.15 Nub registers `.ts` and its siblings in `Module._extensions`, whose enumerable keys are the extensions Node searches with. Node answers a chosen lookup with those keys non-enumerable and the path memo set aside, and both are put back in place before anything else runs. Deleting the keys and adding them again would reorder them for the rest of the process. The search with Nub's extensions is tried last.
 - **An unchosen lookup keeps Nub's probe ahead of Node**, starting from where the importer really lives, as `import` does.
 
 ## Candidate probing: dynamic ordering by parent
