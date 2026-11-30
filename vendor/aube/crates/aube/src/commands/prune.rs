@@ -168,6 +168,7 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     // Walk each importer's top-level node_modules/ and remove stale direct
     // entries. `filtered.importers` has `"."` for the root; workspace entries
     // are relative paths like `"packages/app"`.
+    let managed = crate::state::managed_modules_dirs(&cwd, &modules_dir_name);
     for (importer_path, allowed) in &allowed_top_level {
         let importer_dir = if importer_path == "." {
             cwd.clone()
@@ -175,7 +176,7 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
             cwd.join(importer_path)
         };
         let nm = importer_dir.join(&modules_dir_name);
-        if !nm.is_dir() {
+        if !nm.is_dir() || !nm.canonicalize().is_ok_and(|nm| managed.contains(&nm)) {
             continue;
         }
         // When `virtualStoreDir` lives directly under this importer's

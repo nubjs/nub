@@ -322,7 +322,25 @@ impl Project {
     }
 
     fn nub(&self, args: &[&str]) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_nub"))
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "nub {args:?} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The stderr of a `nub` command that must fail.
+    fn nub_fails(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "nub {args:?} must fail:\n{stderr}");
+        stderr
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_nub"))
             .args(args)
             .current_dir(&self.dir)
             // Turns the global virtual store off, so `node_modules` holds its
@@ -336,13 +354,7 @@ impl Project {
             .env("XDG_CACHE_HOME", self.home.join("cache"))
             .env("NUB_SELF_SHIM", "0")
             .output()
-            .expect("spawn nub");
-        assert!(
-            out.status.success(),
-            "nub {args:?} failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
+            .expect("spawn nub")
     }
 
     fn load(&self, name: &str) -> String {
@@ -833,4 +845,51 @@ fn a_root_prune_under_per_project_lockfiles_keeps_the_members_packages() {
 
     project.nub(&["prune"]);
     assert_eq!(member.load("consumer"), "consumer provider");
+
+    let lockfile = std::fs::read_dir(&member.dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "yaml" || ext == "json" || ext == "lock")
+                && path.file_name().is_some_and(|name| name != "package.json")
+        })
+        .expect("the member's lockfile");
+    std::fs::remove_file(&lockfile).unwrap();
+    let stderr = project.nub_fails(&["prune"]);
+    assert!(
+        stderr.contains("packages/app"),
+        "prune must name the member:\n{stderr}"
+    );
+    assert_eq!(member.load("consumer"), "consumer provider");
+}
+
+/// A lockfile can name an importer anywhere, and `prune` only sweeps the
+/// `node_modules` of the project and its workspace members.
+#[test]
+fn prune_leaves_a_lockfile_importer_outside_the_workspace_alone() {
+    let registry = Registry::start(&[]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        &json!({ "name": "root", "version": "1.0.0" }).to_string(),
+    );
+    project.write(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  ../outside: {}\n",
+    );
+    std::fs::create_dir_all(project.dir.join("node_modules")).unwrap();
+    let stray = project.dir.join("../outside/node_modules/stray");
+    std::fs::create_dir_all(&stray).unwrap();
+    std::fs::write(
+        stray.join("package.json"),
+        r#"{"name":"stray","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    project.nub(&["prune"]);
+    assert!(
+        stray.join("package.json").exists(),
+        "prune must not sweep ../outside"
+    );
 }

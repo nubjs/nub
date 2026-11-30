@@ -469,6 +469,10 @@ fn outdated_links_lockfile(
     project_dir: &Path,
     layout: Option<&InstallLayoutState>,
 ) -> Option<String> {
+    // No format requires a revision past the current one.
+    if layout?.links_revision >= LINKS_REVISION {
+        return None;
+    }
     let (path, kind) = aube_lockfile::lockfile_to_read(project_dir)?;
     links_outdated(kind, layout).then(|| lockfile_name(&path))
 }
@@ -1400,25 +1404,15 @@ pub fn read_dep_selection(project_dir: &Path) -> DepSelection {
         .unwrap_or_default()
 }
 
-/// Read the exact linker-produced hoisted placement map. `None` means the
-/// install predates the sidecar (or it is unreadable), so callers may use the
-/// legacy planner-based reconstruction as a compatibility fallback.
-///
-/// `prune` deletes these paths and `rebuild` runs scripts in them, so one is
-/// kept only where the linker puts packages: inside the `modules_dir_name` of
-/// the project or one of its workspace members, a member outside the project's
-/// directory included, and not reached through a symlink that leads out of it.
-/// The members come from the workspace, not a lockfile, which under
-/// per-project lockfiles names only its own project.
-pub fn read_hoisted_placements(
-    project_dir: &Path,
-    modules_dir_name: &str,
-) -> Option<aube_linker::HoistedPlacements> {
-    let path = state_dir(project_dir).join(HOISTED_PLACEMENTS_FILE_NAME);
-    let recorded: BTreeMap<String, Vec<String>> =
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+/// The `modules_dir_name` directories an install of `project_dir` links
+/// into, resolved: the project's own and each workspace member's, a member
+/// outside the project's directory included. `prune` deletes and `rebuild`
+/// runs scripts only inside these. The members come from the workspace, not a
+/// lockfile, which can name any path, and under per-project lockfiles names
+/// only its own project.
+pub fn managed_modules_dirs(project_dir: &Path, modules_dir_name: &str) -> Vec<PathBuf> {
     let members = aube_workspace::find_workspace_packages(project_dir).unwrap_or_default();
-    let roots: Vec<PathBuf> = std::iter::once(project_dir.to_path_buf())
+    std::iter::once(project_dir.to_path_buf())
         .chain(members)
         .filter_map(|dir| {
             project_dir
@@ -1427,7 +1421,23 @@ pub fn read_hoisted_placements(
                 .canonicalize()
                 .ok()
         })
-        .collect();
+        .collect()
+}
+
+/// Read the exact linker-produced hoisted placement map. `None` means the
+/// install predates the sidecar (or it is unreadable), so callers may use the
+/// legacy planner-based reconstruction as a compatibility fallback.
+///
+/// A placement is kept only inside one of the [`managed_modules_dirs`], and
+/// not reached through a symlink that leads out of it.
+pub fn read_hoisted_placements(
+    project_dir: &Path,
+    modules_dir_name: &str,
+) -> Option<aube_linker::HoistedPlacements> {
+    let path = state_dir(project_dir).join(HOISTED_PLACEMENTS_FILE_NAME);
+    let recorded: BTreeMap<String, Vec<String>> =
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let roots = managed_modules_dirs(project_dir, modules_dir_name);
     let mut parents: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
     let mut managed = |relative: &str| -> Option<PathBuf> {
         if Path::new(relative).has_root() {

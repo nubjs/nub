@@ -446,19 +446,26 @@ pub(crate) fn parse_installed_graph(
             aube_settings::resolved::shared_workspace_lockfile,
         )
     {
-        let members: Vec<(String, aube_manifest::PackageJson)> =
-            aube_workspace::find_workspace_packages(project_dir)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|dir| {
-                    let importer =
-                        crate::commands::workspace_importer_path(project_dir, &dir).ok()?;
-                    let manifest =
-                        aube_manifest::PackageJson::from_path(&dir.join("package.json")).ok()?;
-                    Some((importer, manifest))
-                })
-                .collect();
-        let _ = merge_member_lockfile_graphs(project_dir, &mut graph, &members);
+        if host_only {
+            // Prune deletes, and rebuild runs scripts in, whatever this graph
+            // leaves out, so a member it can't account for is an error.
+            merge_installed_member_graphs(project_dir, &mut graph)?;
+        } else {
+            let members: Vec<(String, aube_manifest::PackageJson)> =
+                aube_workspace::find_workspace_packages(project_dir)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|dir| {
+                        let importer =
+                            crate::commands::workspace_importer_path(project_dir, &dir).ok()?;
+                        let manifest =
+                            aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+                                .ok()?;
+                        Some((importer, manifest))
+                    })
+                    .collect();
+            let _ = merge_member_lockfile_graphs(project_dir, &mut graph, &members);
+        }
     }
     if host_only
         && !kind.records_peer_contexts()
@@ -539,20 +546,61 @@ pub(super) fn merge_member_lockfile_graphs(
             mismatch.get_or_insert(format!("{importer_path}: {reason}"));
             continue;
         }
-        for (catalog, entries) in member_graph.catalogs {
-            let merged = graph.catalogs.entry(catalog).or_default();
-            for (name, entry) in entries {
-                merged.entry(name).or_insert(entry);
-            }
-        }
-        if let Some(deps) = member_graph.importers.get(".") {
-            graph.importers.insert(importer_path.clone(), deps.clone());
-        }
-        for (dep_path, pkg) in member_graph.packages {
-            graph.packages.entry(dep_path).or_insert(pkg);
-        }
+        fold_member_graph(graph, importer_path, member_graph);
     }
     mismatch
+}
+
+fn fold_member_graph(
+    graph: &mut aube_lockfile::LockfileGraph,
+    importer_path: &str,
+    member_graph: aube_lockfile::LockfileGraph,
+) {
+    for (catalog, entries) in member_graph.catalogs {
+        let merged = graph.catalogs.entry(catalog).or_default();
+        for (name, entry) in entries {
+            merged.entry(name).or_insert(entry);
+        }
+    }
+    if let Some(deps) = member_graph.importers.get(".") {
+        graph
+            .importers
+            .insert(importer_path.to_string(), deps.clone());
+    }
+    for (dep_path, pkg) in member_graph.packages {
+        graph.packages.entry(dep_path).or_insert(pkg);
+    }
+}
+
+/// [`merge_member_lockfile_graphs`] for a command that acts on what the last
+/// install linked: every member's lockfile is folded in as it is, and a
+/// member whose packages it can't establish is an error. A member that
+/// declares no dependencies may have no lockfile.
+fn merge_installed_member_graphs(
+    workspace_root: &Path,
+    graph: &mut aube_lockfile::LockfileGraph,
+) -> Result<(), aube_lockfile::Error> {
+    let fail = |detail: String| aube_lockfile::Error::parse(workspace_root, detail);
+    let members = aube_workspace::find_workspace_packages(workspace_root)
+        .map_err(|e| fail(format!("failed to find workspace members: {e}")))?;
+    for dir in members {
+        let importer_path = crate::commands::workspace_importer_path(workspace_root, &dir)
+            .map_err(|e| fail(format!("{}: {e}", dir.display())))?;
+        if importer_path == "." || graph.importers.contains_key(&importer_path) {
+            continue;
+        }
+        let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+            .map_err(|e| fail(format!("{importer_path}: {e}")))?;
+        match parse_member_lockfile(workspace_root, &importer_path, &manifest) {
+            Ok(member_graph) => fold_member_graph(graph, &importer_path, member_graph),
+            Err(aube_lockfile::Error::NotFound(_))
+                if manifest.dependencies.is_empty()
+                    && manifest.dev_dependencies.is_empty()
+                    && manifest.optional_dependencies.is_empty() => {}
+            Err(e) => return Err(fail(format!("{importer_path}: {e}"))),
+        }
+    }
+    Ok(())
 }
 
 /// Why a member lockfile's recorded config no longer holds, if it doesn't.
