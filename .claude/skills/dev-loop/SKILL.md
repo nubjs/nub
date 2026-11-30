@@ -27,7 +27,7 @@ metadata:
 
 # Building & testing nub
 
-**Before you build anything here: does this belong on the local box at all?** The default home for a build, a gate, or a test run is off-host — a committed test that CI runs, or an ephemeral spot VM via the `remote-build` skill (`--job clippy|test|adhoc --detach`, collected with `--attach`). What stays local is the ~5s warm incremental rebuild you are actively iterating against, and macOS-native behavior. A cold build, `clippy --all-targets --all-features`, a full `cargo test`, a `release` build or a multi-fixture sweep goes remote unless you have a stated reason. See `AGENTS.md` → "Builds and tests go REMOTE by default".
+**Before you build anything here: does this belong on the local box at all?** The default home for a build, a gate, or a test run is off-host — a committed test that CI runs, or an ephemeral spot VM via the `remote-build` skill (`--job clippy|test|adhoc --detach`, collected with `--attach`). What stays local is a rebuild of what this worktree has already built, while `scripts/build-status.sh` shows no other build compiling or queued, and macOS-native behavior. A cold build, `clippy --all-targets --all-features`, a full `cargo test`, a `release` build or a multi-fixture sweep goes remote unless you have a stated reason. See `AGENTS.md` → "Builds and tests go REMOTE by default".
 
 nub is a Rust workspace — `nub-cli`, `nub-core`, `nub-native` plus the vendored aube PM engine (`vendor/aube`, plain in-tree files, its own Cargo workspace, linked in-process as a library).
 
@@ -49,8 +49,8 @@ Two sharing worktrees serialize on cargo's build lock — a latency cost, never 
 ## Step 2 — Build the dev binary (the `fast` profile)
 
 ```bash
-# The dev CLI binary -> target/fast/nub. This is the iteration build.
-cargo build -p nub-cli --profile fast
+# The dev CLI binary -> $(scripts/rust-build.sh --print-target)/fast/nub. This is the iteration build.
+scripts/rust-build.sh build -p nub-cli --profile fast
 
 # Full dev binary + N-API addon, symlinked on PATH as nub-dev / nubx-dev:
 make install-dev        # addon-fast, then `scripts/rust-build.sh build --profile fast`, then symlinks
