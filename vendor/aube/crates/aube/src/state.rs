@@ -1155,17 +1155,6 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         workspace_selection_recorded: true,
     };
 
-    // A filtered install leaves the rest of the workspace as it was, so its
-    // graph isn't the whole tree.
-    if state.workspace_selection.is_none() {
-        write_linked_graph(
-            &state_path,
-            &active_lockfile(project_dir).0,
-            &state.lockfile_hash,
-            layout.graph,
-        )?;
-    }
-
     let fresh_state = FreshnessState::from(&state);
     if read_package_licenses(&state_path)
         .as_ref()
@@ -1410,14 +1399,32 @@ pub fn read_hoisted_placements(project_dir: &Path) -> Option<aube_linker::Hoiste
     let path = state_dir(project_dir).join(HOISTED_PLACEMENTS_FILE_NAME);
     let recorded: BTreeMap<String, Vec<String>> =
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    // `prune` deletes these, so a path has to name a directory inside the
+    // project, not reach out of it with `..`, an absolute path or a symlinked
+    // parent, whatever wrote the file.
+    let root = project_dir.canonicalize().ok()?;
+    let mut parents: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
+    let mut inside = |relative: &str| -> Option<PathBuf> {
+        let relative = Path::new(relative);
+        let normal = relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if !normal || relative.parent().is_none_or(|p| p.as_os_str().is_empty()) {
+            return None;
+        }
+        let path = project_dir.join(relative);
+        let parent = path.parent()?.to_path_buf();
+        let contained = *parents.entry(parent).or_insert_with_key(|parent| {
+            parent
+                .canonicalize()
+                .is_ok_and(|parent| parent.starts_with(&root))
+        });
+        (contained && path.exists()).then_some(path)
+    };
     let by_dep_path = recorded
         .into_iter()
         .map(|(dep_path, paths)| {
-            let paths = paths
-                .into_iter()
-                .map(|path| project_dir.join(path))
-                .filter(|path| path.exists())
-                .collect();
+            let paths = paths.iter().filter_map(|path| inside(path)).collect();
             (dep_path, paths)
         })
         .collect();
@@ -1621,6 +1628,9 @@ pub fn invalidate_state(project_dir: &Path) -> Result<(), std::io::Error> {
 /// rest of each package is read from the lockfile.
 #[derive(Debug, Serialize, Deserialize)]
 struct LinkedGraph {
+    /// The lockfile the install read, which a project can hold beside
+    /// another tool's.
+    lockfile: String,
     lockfile_hash: String,
     importers: BTreeMap<String, Vec<LinkedDep>>,
     packages: BTreeMap<String, LinkedPackage>,
@@ -1648,20 +1658,23 @@ struct LinkedPackage {
     link: Option<(String, String)>,
 }
 
-fn write_linked_graph(
-    state_path: &Path,
-    lockfile_name: &str,
-    lockfile_hash: &str,
+/// Record `graph` as what this install linked. A `--prod`, `--dev` or
+/// `--no-optional` install records its own selection, which is what its tree
+/// holds; a `--filter` install isn't the whole tree and records nothing.
+pub fn write_linked_graph(
+    project_dir: &Path,
     graph: &aube_lockfile::LockfileGraph,
 ) -> Result<(), std::io::Error> {
-    let records_peer_contexts = aube_lockfile::LockfileKind::ALL
-        .iter()
-        .any(|kind| kind.records_peer_contexts() && kind.filename() == lockfile_name);
-    if records_peer_contexts || lockfile_hash.is_empty() {
+    remove_linked_graph(project_dir);
+    let Some((lockfile_path, kind)) = aube_lockfile::lockfile_to_read(project_dir) else {
+        return Ok(());
+    };
+    if kind.records_peer_contexts() {
         return Ok(());
     }
     let linked = LinkedGraph {
-        lockfile_hash: lockfile_hash.to_string(),
+        lockfile: lockfile_name(&lockfile_path),
+        lockfile_hash: hash_file(&lockfile_path),
         importers: graph
             .importers
             .iter()
@@ -1694,8 +1707,17 @@ fn write_linked_graph(
             })
             .collect(),
     };
+    let state_path = state_dir(project_dir);
+    remove_legacy_state_file(&state_path)?;
+    std::fs::create_dir_all(&state_path)?;
     let json = serde_json::to_vec(&linked)?;
     aube_util::fs_atomic::atomic_write(&state_path.join(LINKED_GRAPH_FILE_NAME), &json)
+}
+
+fn lockfile_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Forget what the last install linked, before anything is linked over it.
@@ -1711,8 +1733,10 @@ pub fn linked_graph(
 ) -> Option<aube_lockfile::LockfileGraph> {
     let json = std::fs::read(state_dir(project_dir).join(LINKED_GRAPH_FILE_NAME)).ok()?;
     let linked: LinkedGraph = serde_json::from_slice(&json).ok()?;
-    let lockfile_path = active_lockfile(project_dir).1?;
-    if hash_file(&lockfile_path) != linked.lockfile_hash {
+    let (lockfile_path, _) = aube_lockfile::lockfile_to_read(project_dir)?;
+    if lockfile_name(&lockfile_path) != linked.lockfile
+        || hash_file(&lockfile_path) != linked.lockfile_hash
+    {
         return None;
     }
     let mut packages = BTreeMap::new();
@@ -1736,9 +1760,12 @@ pub fn linked_graph(
         packages.insert(key, pkg);
     }
     graph.packages = packages;
+    // Only the importers the lockfile names: `prune` sweeps each one's
+    // directory.
     graph.importers = linked
         .importers
         .into_iter()
+        .filter(|(importer, _)| graph.importers.contains_key(importer))
         .map(|(importer, deps)| {
             let deps = deps.into_iter().map(|dep| aube_lockfile::DirectDep {
                 name: dep.name,
@@ -2732,6 +2759,37 @@ mod tests {
 
         assert_eq!(restored.package_dir("foo@1.0.0"), Some(nested_v1.as_path()));
         assert_eq!(restored.package_dir("foo@2.0.0"), Some(root_v2.as_path()));
+        remove_state(&project_dir).expect("state directory should remove");
+    }
+
+    #[test]
+    fn hoisted_placements_outside_the_project_are_not_read() {
+        let project_dir = temp_project_dir("placements-outside");
+        let outside = temp_project_dir("placements-outside-target");
+        std::fs::create_dir_all(project_dir.join("node_modules/kept")).unwrap();
+        std::fs::create_dir_all(outside.join("pkg")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, project_dir.join("node_modules/escape")).unwrap();
+        let recorded = serde_json::json!({
+            "kept@1.0.0": ["node_modules/kept"],
+            "parent@1.0.0": [format!(
+                "node_modules/../../{}/pkg",
+                outside.file_name().unwrap().to_string_lossy()
+            )],
+            "absolute@1.0.0": [outside.join("pkg")],
+            "symlinked@1.0.0": ["node_modules/escape/pkg"],
+        });
+        let state_path = state_dir(&project_dir);
+        std::fs::create_dir_all(&state_path).unwrap();
+        std::fs::write(
+            state_path.join(super::HOISTED_PLACEMENTS_FILE_NAME),
+            recorded.to_string(),
+        )
+        .unwrap();
+
+        let restored = read_hoisted_placements(&project_dir).expect("placements should read");
+        let read: Vec<&str> = restored.iter().map(|(dep_path, _)| dep_path).collect();
+        assert_eq!(read, ["kept@1.0.0"]);
         remove_state(&project_dir).expect("state directory should remove");
     }
 

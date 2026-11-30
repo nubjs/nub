@@ -613,15 +613,21 @@ pub fn parse_lockfile_with_kind_and_options(
     options: ParseOptions,
 ) -> Result<(LockfileGraph, LockfileKind), Error> {
     reject_bun_binary(project_dir)?;
-    for (path, kind) in read_candidates(project_dir, /*include_aube=*/ true) {
-        if !path.exists() {
-            continue;
-        }
-        let kind = refine_yarn_kind(&path, kind);
-        let graph = parse_one(&path, kind, manifest, options)?;
-        return Ok((graph, kind));
-    }
-    Err(Error::NotFound(project_dir.to_path_buf()))
+    let (path, kind) =
+        lockfile_to_read(project_dir).ok_or_else(|| Error::NotFound(project_dir.to_path_buf()))?;
+    let graph = parse_one(&path, kind, manifest, options)?;
+    Ok((graph, kind))
+}
+
+/// The lockfile [`parse_lockfile_with_kind`] reads, and its format.
+pub fn lockfile_to_read(project_dir: &Path) -> Option<(PathBuf, LockfileKind)> {
+    read_candidates(project_dir, /*include_aube=*/ true)
+        .into_iter()
+        .find(|(path, _)| path.exists())
+        .map(|(path, kind)| {
+            let kind = refine_yarn_kind(&path, kind);
+            (path, kind)
+        })
 }
 
 /// Variant of [`parse_lockfile_with_kind`] used by `aube import`.

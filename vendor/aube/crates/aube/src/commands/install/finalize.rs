@@ -582,6 +582,12 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     deferred_dep_builds.sort();
     deferred_dep_builds.dedup();
 
+    if !virtual_store_only && workspace_selection.is_none() {
+        state::write_linked_graph(cwd, graph_for_link)
+            .into_diagnostic()
+            .wrap_err("failed to record the linked graph")?;
+    }
+
     // A `--prod`/`--dev`/`--no-optional` install writes no state, so the
     // next install rebuilds the full graph. A `--filter` install writes
     // one that records its selection (`workspace_selection`), which is

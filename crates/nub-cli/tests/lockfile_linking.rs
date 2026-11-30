@@ -383,7 +383,7 @@ impl Project {
 
 /// `first` has the devDependency `second` as a peer, and `second` has the
 /// devDependency `third`, so each one's tarball is what brings the next into a
-/// `--prod` selection.
+/// `--prod` selection. The tree then loses its store, as a copied one does.
 #[test]
 fn a_cold_prod_install_follows_a_chain_of_peers() {
     let registry = Registry::start(&[
@@ -415,12 +415,14 @@ fn a_cold_prod_install_follows_a_chain_of_peers() {
     );
     project.nub(&["install", "--prod", "--frozen-lockfile"]);
     assert_eq!(project.load("first"), "first second third");
+    std::fs::remove_dir_all(&project.home).unwrap();
     project.nub(&["prune", "--prod"]);
     assert_eq!(project.load("first"), "first second third");
 }
 
 /// A Docker stage that copies `node_modules` without the store has no manifest
-/// to read peers from, and the directory's name doesn't carry them either.
+/// to read peers from, and the directory's name doesn't carry them either. The
+/// project declares Yarn beside another tool's lockfile.
 #[test]
 fn prune_without_a_store_keeps_a_package_in_a_hashed_directory() {
     const LONG: &str = "a-transitive-package-whose-name-is-so-long-that-the-directory-it-is-linked-into-has-to-be-truncated-and-hashed@1.0.0";
@@ -446,10 +448,12 @@ fn prune_without_a_store_keeps_a_package_in_a_hashed_directory() {
     let project = registry.yarn_project(
         json!({
             "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "yarn@1.22.22",
             "dependencies": { "parent": "1.0.0", "provider": "1.0.0" },
         }),
         &[LONG, "parent@1.0.0", "provider@1.0.0"],
     );
+    project.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
     project.nub(&["install", "--frozen-lockfile"]);
     assert_eq!(project.load("parent"), "parent long provider");
     assert!(
