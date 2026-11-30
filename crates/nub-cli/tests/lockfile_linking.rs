@@ -895,7 +895,8 @@ fn prune_leaves_a_lockfile_importer_outside_the_workspace_alone() {
 }
 
 /// A `--filter` install under per-project lockfiles writes no lockfile for a
-/// member it leaves out, and links nothing for it.
+/// member it leaves out, and links nothing for it. A `--prod` one writes no
+/// install state either.
 #[test]
 fn a_root_prune_after_a_filtered_install_passes_a_member_it_left_out() {
     let registry = Registry::start(&[Package {
@@ -903,30 +904,36 @@ fn a_root_prune_after_a_filtered_install_passes_a_member_it_left_out() {
         source: "module.exports = 'dep';",
         ..Default::default()
     }]);
-    let project = registry.project();
-    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
-    project.write(".npmrc", &format!("{npmrc}sharedWorkspaceLockfile=false\n"));
-    project.write(
+    for filter in [
+        &["--filter", "root", "--filter", "app"][..],
+        &["--prod", "--filter", "root", "--filter", "app"],
+    ] {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}sharedWorkspaceLockfile=false\n"));
+        project.write(
         "package.json",
         &json!({ "name": "root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] })
             .to_string(),
     );
-    for member in ["app", "other"] {
-        std::fs::create_dir_all(project.dir.join("packages").join(member)).unwrap();
-        project.write(
-            &format!("packages/{member}/package.json"),
-            &json!({ "name": member, "version": "1.0.0", "dependencies": { "dep": "1.0.0" } })
-                .to_string(),
-        );
-    }
-    project.nub(&["install", "--filter", "root", "--filter", "app"]);
-    assert!(!project.dir.join("packages/other/node_modules").exists());
-    let app = Project {
-        dir: project.dir.join("packages/app"),
-        home: project.home.clone(),
-    };
-    assert_eq!(app.load("dep"), "dep");
+        for member in ["app", "other"] {
+            std::fs::create_dir_all(project.dir.join("packages").join(member)).unwrap();
+            project.write(
+                &format!("packages/{member}/package.json"),
+                &json!({ "name": member, "version": "1.0.0", "dependencies": { "dep": "1.0.0" } })
+                    .to_string(),
+            );
+        }
+        project.nub(&[&["install"][..], filter].concat());
+        assert!(!project.dir.join("packages/other/node_modules").exists());
+        let app = Project {
+            dir: project.dir.join("packages/app"),
+            home: project.home.clone(),
+        };
+        assert_eq!(app.load("dep"), "dep");
 
-    project.nub(&["prune"]);
-    assert_eq!(app.load("dep"), "dep");
+        project.nub(&["prune"]);
+        assert_eq!(app.load("dep"), "dep", "{filter:?}");
+        project.nub(&["rebuild"]);
+    }
 }

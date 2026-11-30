@@ -11,6 +11,7 @@ const LINKED_GRAPH_FILE_NAME: &str = "linked-graph.json";
 const LICENSE_STATE_FILE_NAME: &str = "licenses.json";
 const HOISTED_PLACEMENTS_FILE_NAME: &str = "hoisted-placements.json";
 const DEP_SELECTION_FILE_NAME: &str = "dep-selection.json";
+const LINKED_IMPORTERS_FILE_NAME: &str = "linked-importers.json";
 
 /// The install-state directory name, `.<name>-state`. Standalone aube:
 /// `.aube-state`.
@@ -477,12 +478,27 @@ fn outdated_links_lockfile(
     links_outdated(kind, layout).then(|| lockfile_name(&path))
 }
 
+/// Record the importers an install linked: `.` and the selection for a
+/// `--filter` install, `None` for one that linked the whole workspace.
+/// Written by every install that links, a `--prod` one included, which
+/// writes no install state.
+pub fn write_linked_importers(
+    project_dir: &Path,
+    selection: Option<&BTreeSet<String>>,
+) -> Result<(), std::io::Error> {
+    let state_path = state_dir(project_dir);
+    remove_legacy_state_file(&state_path)?;
+    std::fs::create_dir_all(&state_path)?;
+    let json = serde_json::to_vec(&selection)?;
+    aube_util::fs_atomic::atomic_write(&state_path.join(LINKED_IMPORTERS_FILE_NAME), &json)
+}
+
 /// The importers the last install linked when it was a `--filter` install,
 /// and `None` when it covered the workspace or nothing recorded it. Members
 /// it left out may still hold what an earlier install linked.
 pub fn filtered_workspace_selection(project_dir: &Path) -> Option<BTreeSet<String>> {
-    let (_, state_path) = resolve_paths(project_dir);
-    read_or_migrate_fresh_state(&state_path)?.workspace_selection
+    let bytes = std::fs::read(state_dir(project_dir).join(LINKED_IMPORTERS_FILE_NAME)).ok()?;
+    serde_json::from_slice::<Option<BTreeSet<String>>>(&bytes).ok()?
 }
 
 /// Whether the last install linked a tree this version would link differently
@@ -1648,11 +1664,14 @@ pub fn remove_state(project_dir: &Path) -> Result<(), std::io::Error> {
 /// linked.
 pub fn invalidate_state(project_dir: &Path) -> Result<(), std::io::Error> {
     let state_path = state_dir(project_dir);
-    let linked = std::fs::read(state_path.join(LINKED_GRAPH_FILE_NAME)).ok();
+    let kept: Vec<(&str, Vec<u8>)> = [LINKED_GRAPH_FILE_NAME, LINKED_IMPORTERS_FILE_NAME]
+        .into_iter()
+        .filter_map(|name| Some((name, std::fs::read(state_path.join(name)).ok()?)))
+        .collect();
     remove_state(project_dir)?;
-    if let Some(linked) = linked {
+    for (name, bytes) in kept {
         std::fs::create_dir_all(&state_path)?;
-        aube_util::fs_atomic::atomic_write(&state_path.join(LINKED_GRAPH_FILE_NAME), &linked)?;
+        aube_util::fs_atomic::atomic_write(&state_path.join(name), &bytes)?;
     }
     Ok(())
 }
