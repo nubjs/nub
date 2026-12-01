@@ -493,18 +493,25 @@ pub fn write_linked_importers(
     aube_util::fs_atomic::atomic_write(&state_path.join(LINKED_IMPORTERS_FILE_NAME), &json)
 }
 
-/// The importers the last install linked when it was a `--filter` install,
-/// and `None` when it covered the workspace or nothing recorded it. Members
-/// it left out may still hold what an earlier install linked. An install from
+/// The importers the last install linked: `Some(None)` when it linked the
+/// whole workspace, the root and its selection when it was a `--filter`
+/// install, and `None` when no install linked this tree. An install from
 /// before the record kept its selection in the install state alone.
-pub fn filtered_workspace_selection(project_dir: &Path) -> Option<BTreeSet<String>> {
+pub fn last_linked_importers(project_dir: &Path) -> Option<Option<BTreeSet<String>>> {
     match std::fs::read(state_dir(project_dir).join(LINKED_IMPORTERS_FILE_NAME)) {
-        Ok(bytes) => serde_json::from_slice::<Option<BTreeSet<String>>>(&bytes).ok()?,
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
         Err(_) => {
             let (_, state_path) = resolve_paths(project_dir);
-            read_or_migrate_fresh_state(&state_path)?.workspace_selection
+            Some(read_or_migrate_fresh_state(&state_path)?.workspace_selection)
         }
     }
+}
+
+/// The importers the last install linked when it was a `--filter` install,
+/// and `None` when it covered the workspace or nothing recorded it. Members
+/// it left out may still hold what an earlier install linked.
+pub fn filtered_workspace_selection(project_dir: &Path) -> Option<BTreeSet<String>> {
+    last_linked_importers(project_dir).flatten()
 }
 
 /// Whether the last install linked a tree this version would link differently

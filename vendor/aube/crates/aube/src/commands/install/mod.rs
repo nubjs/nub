@@ -1269,6 +1269,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     // transition and wipe `node_modules` (issue #71). `resolve_node_linker`
     // is the same resolver the link phase uses, so the two stay in lockstep.
     let resolved_node_linker = link::resolve_node_linker(&settings_ctx)?;
+    let relinked_importers = workspace::relinked_importers(&cwd, resolved_node_linker, &manifests);
     let resolved_hoist = aube_settings::resolved::hoist(&settings_ctx);
     // `hoist_explicit` is `Some` only when hoist was set at some tier above the
     // built-in default (embedder defaults COUNT); under the
@@ -1550,6 +1551,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     &resolved,
                     &opts,
                     has_workspace && !link_all_workspace_importers,
+                    &relinked_importers,
                     false,
                 )?;
                 let wanted: BTreeMap<String, aube_lockfile::LockedPackage> = selected
@@ -1621,6 +1623,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 &graph,
                 &opts,
                 has_workspace && !link_all_workspace_importers,
+                &relinked_importers,
                 false,
             )?);
 
@@ -2693,6 +2696,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 &graph,
                 &opts,
                 has_workspace && !link_all_workspace_importers,
+                &relinked_importers,
                 false,
             )?);
             let materialize_strategy = resolve_link_strategy(&cwd, &settings_ctx, planned_gvs)?;
@@ -2998,6 +3002,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     &graph,
                     &opts,
                     has_workspace && !link_all_workspace_importers,
+                    &relinked_importers,
                     false,
                 )?)
             } else {
@@ -3216,6 +3221,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         &graph,
         &opts,
         has_workspace && !link_all_workspace_importers,
+        &relinked_importers,
         true,
     )?;
 
@@ -3388,6 +3394,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         workspace_selection: workspace::linked_workspace_selection(
             per_project_write_selection.as_ref(),
             !has_workspace || link_all_workspace_importers,
+            &relinked_importers,
         ),
         dep_selection: opts.dep_selection,
         cli_flags: &opts.cli_flags,
@@ -3593,6 +3600,7 @@ fn filter_graph_for_install(
     graph: &aube_lockfile::LockfileGraph,
     opts: &InstallOptions,
     filter_to_root_importer: bool,
+    relinked_importers: &std::collections::BTreeSet<String>,
     log_dropped_packages: bool,
 ) -> miette::Result<aube_lockfile::LockfileGraph> {
     let mut filtered = if opts.dep_selection.is_filtered() {
@@ -3630,9 +3638,12 @@ fn filter_graph_for_install(
             workspace_packages,
             &filtered,
             &opts.workspace_filter,
+            relinked_importers,
         )?;
     } else if filter_to_root_importer {
-        filtered = filter_graph_to_importers(&filtered, ["."]);
+        let mut keep = relinked_importers.clone();
+        keep.insert(".".to_string());
+        filtered = filter_graph_to_importers(&filtered, &keep);
     }
 
     Ok(filtered)

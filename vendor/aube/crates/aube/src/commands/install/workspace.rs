@@ -118,6 +118,7 @@ pub(super) fn filter_graph_to_workspace_selection(
     workspace_packages: &[std::path::PathBuf],
     graph: &aube_lockfile::LockfileGraph,
     filters: &aube_workspace::selector::EffectiveFilter,
+    relinked: &std::collections::BTreeSet<String>,
 ) -> miette::Result<aube_lockfile::LockfileGraph> {
     let selected =
         crate::commands::select_projects(workspace_root, workspace_packages, filters, "install")?;
@@ -134,17 +135,31 @@ pub(super) fn filter_graph_to_workspace_selection(
     for pkg in selected {
         keep_importers.insert(workspace_importer_path(workspace_root, &pkg.dir)?);
     }
-    let importers: std::collections::BTreeMap<String, Vec<aube_lockfile::DirectDep>> = graph
-        .importers
-        .iter()
-        .filter(|(importer, _)| keep_importers.contains(*importer))
-        .map(|(importer, deps)| (importer.clone(), deps.clone()))
-        .collect();
-    let filtered = aube_lockfile::LockfileGraph {
-        importers,
-        ..graph.clone()
-    };
-    Ok(filtered.filter_deps(|_| true))
+    keep_importers.extend(relinked.iter().cloned());
+    Ok(filter_graph_to_importers(graph, &keep_importers))
+}
+
+/// The importers an install that links part of the workspace links besides
+/// the ones it was asked for. Under the hoisted linker every member's
+/// packages share the root `node_modules`, and the link removes whatever its
+/// graph leaves out, so it also links each importer the last install linked,
+/// as pnpm does. A member no install linked stays out.
+pub(super) fn relinked_importers(
+    workspace_root: &Path,
+    node_linker: aube_linker::NodeLinker,
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> std::collections::BTreeSet<String> {
+    if node_linker != aube_linker::NodeLinker::Hoisted {
+        return std::collections::BTreeSet::new();
+    }
+    match crate::state::last_linked_importers(workspace_root) {
+        Some(Some(linked)) => linked,
+        Some(None) => manifests
+            .iter()
+            .map(|(importer, _)| importer.clone())
+            .collect(),
+        None => std::collections::BTreeSet::new(),
+    }
 }
 
 /// The set of importer keys whose per-project lockfiles a filtered
@@ -187,21 +202,21 @@ pub(super) fn per_project_write_selection(
 /// [`crate::state::InstallState::workspace_selection`]: the root and the
 /// selection for a `--filter` install
 /// ([`filter_graph_to_workspace_selection`]), the root alone for an
-/// unfiltered one under `recursiveInstall=false`, and `None` when it
-/// links every importer.
+/// unfiltered one under `recursiveInstall=false`, each with the
+/// [`relinked_importers`], and `None` when it links every importer.
 pub(super) fn linked_workspace_selection(
     per_project_write_selection: Option<&std::collections::BTreeSet<String>>,
     links_every_importer: bool,
+    relinked: &std::collections::BTreeSet<String>,
 ) -> Option<std::collections::BTreeSet<String>> {
-    match per_project_write_selection {
-        Some(selected) => {
-            let mut linked = selected.clone();
-            linked.insert(".".to_string());
-            Some(linked)
-        }
-        None if links_every_importer => None,
-        None => Some(std::collections::BTreeSet::from([".".to_string()])),
-    }
+    let mut linked = match per_project_write_selection {
+        Some(selected) => selected.clone(),
+        None if links_every_importer => return None,
+        None => std::collections::BTreeSet::new(),
+    };
+    linked.insert(".".to_string());
+    linked.extend(relinked.iter().cloned());
+    Some(linked)
 }
 
 /// The importers whose own lifecycle hooks this install runs, in
@@ -866,15 +881,14 @@ pub(super) fn write_per_project_lockfiles_with(
     Ok(())
 }
 
-pub(super) fn filter_graph_to_importers<const N: usize>(
+pub(super) fn filter_graph_to_importers(
     graph: &aube_lockfile::LockfileGraph,
-    keep_importers: [&str; N],
+    keep_importers: &std::collections::BTreeSet<String>,
 ) -> aube_lockfile::LockfileGraph {
-    let keep_importers: std::collections::BTreeSet<&str> = keep_importers.into_iter().collect();
     let importers: std::collections::BTreeMap<String, Vec<aube_lockfile::DirectDep>> = graph
         .importers
         .iter()
-        .filter(|(importer, _)| keep_importers.contains(importer.as_str()))
+        .filter(|(importer, _)| keep_importers.contains(*importer))
         .map(|(importer, deps)| (importer.clone(), deps.clone()))
         .collect();
     let filtered = aube_lockfile::LockfileGraph {

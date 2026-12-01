@@ -950,3 +950,101 @@ fn a_root_prune_after_a_filtered_install_passes_a_member_it_left_out() {
         }
     }
 }
+
+/// A hoisted tree puts every member's packages in the root `node_modules`, so
+/// an install that links part of the workspace hoists every member the last
+/// install linked, as pnpm does, and a member it leaves out keeps its packages.
+/// An isolated install links only what it was asked for.
+#[test]
+fn a_filtered_hoisted_install_keeps_the_packages_of_a_member_it_left_out() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "odd@1.0.0",
+            source: "module.exports = 'odd';",
+            ..Default::default()
+        },
+        Package {
+            spec: "even@1.0.0",
+            source: "module.exports = 'even';",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            source: "module.exports = 'extra';",
+            ..Default::default()
+        },
+    ]);
+    for (linker, shared) in [
+        ("hoisted", true),
+        ("hoisted", false),
+        ("isolated", true),
+        ("isolated", false),
+    ] {
+        let case = format!("{linker}, sharedWorkspaceLockfile={shared}");
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        let settings = format!("{npmrc}node-linker={linker}\nsharedWorkspaceLockfile={shared}\n");
+        project.write(".npmrc", &settings);
+        project.write(
+            "package.json",
+            &json!({ "name": "root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] })
+                .to_string(),
+        );
+        for (member, dep) in [("a", "odd"), ("b", "even")] {
+            std::fs::create_dir_all(project.dir.join("packages").join(member)).unwrap();
+            project.write(
+                &format!("packages/{member}/package.json"),
+                &json!({ "name": member, "version": "1.0.0", "dependencies": { dep: "1.0.0" } })
+                    .to_string(),
+            );
+        }
+        project.nub(&["install"]);
+        let b = Project {
+            dir: project.dir.join("packages/b"),
+            home: project.home.clone(),
+        };
+        assert_eq!(b.load("even"), "even", "{case}");
+        // An isolated install leaves a member it didn't select alone.
+        let b_modules = b.dir.join("node_modules");
+        if linker == "isolated" {
+            std::fs::remove_dir_all(&b_modules).unwrap();
+        }
+
+        project.write(
+            "packages/a/package.json",
+            &json!({ "name": "a", "version": "1.0.0", "dependencies": { "odd": "1.0.0", "extra": "1.0.0" } })
+                .to_string(),
+        );
+        project.nub(&[
+            "install",
+            "--no-frozen-lockfile",
+            "--filter",
+            "a",
+            "--filter",
+            "root",
+        ]);
+        let a = Project {
+            dir: project.dir.join("packages/a"),
+            home: project.home.clone(),
+        };
+        assert_eq!(a.load("extra"), "extra", "{case}");
+        if linker == "hoisted" {
+            assert_eq!(b.load("even"), "even", "{case}: b must keep its package");
+        }
+
+        // An install of the root alone links the members the same way.
+        project.write(".npmrc", &format!("{settings}recursive-install=false\n"));
+        project.write(
+            "package.json",
+            &json!({ "name": "root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"], "dependencies": { "extra": "1.0.0" } })
+                .to_string(),
+        );
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("extra"), "extra", "{case}");
+        if linker == "hoisted" {
+            assert_eq!(b.load("even"), "even", "{case}: b must keep its package");
+        } else {
+            assert!(!b_modules.exists(), "{case}: b must be left alone");
+        }
+    }
+}
