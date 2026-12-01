@@ -378,21 +378,14 @@ fn legs(path_node: bool) -> Vec<(String, Option<PathBuf>, bool)> {
     legs
 }
 
-/// A dynamic `import()` takes what the real `import()` loads: its attributes, the
-/// package's `import` target, and an ES module's own namespace, here one that
-/// default-exports the CommonJS module its package's `require` target names, even
-/// beside an export of its own under a name that module also exports, and an ES module
-/// that `require()` has already loaded under its `module.exports` export. JSON that
-/// both conditions name, through a package's `exports` or the project's `imports`,
-/// comes back as `require()` returns it, but an ES module target that imports the
-/// `require` target's JSON without an attribute still fails as it does under Node. A
-/// CommonJS module, an extensionless one in a `"type": "commonjs"` package included,
-/// comes back with the values it has now, not the ones Node copied on the first import, and without a second request a hook could send elsewhere:
-/// `redirect.cjs` points only `dep.cjs`'s absolute URL at a module that announces
-/// itself. Where it can, it uses
-/// `registerHooks`, and a file with `export` under one still compiles to CommonJS:
-/// where Node strips types by default it used to run nothing and exit 0. On the
-/// pinned Nodes only, since Node 18 reads no `with` attributes.
+/// A dynamic `import()` is a real `import()`: it keeps its attributes, and a CommonJS
+/// module comes back as its namespace, with the values Node copied on the first
+/// import. From a compiled file it resolves a package's `require` target, which the
+/// file's static imports load, so a dual package loads once, and it falls back to
+/// the `import` target where there is none. JSON the real import refuses without an
+/// attribute comes back as `require()` returns it, but an ES module that imports
+/// JSON without one still fails as it does under Node. On the pinned Nodes only,
+/// since Node 18 reads no `with` attributes.
 #[test]
 fn dynamic_import_follows_what_import_loads() {
     let dir = tempfile::tempdir().unwrap();
@@ -408,107 +401,55 @@ fn dynamic_import_follows_what_import_loads() {
         r#"{"compilerOptions":{"module":"commonjs","esModuleInterop":true}}"#,
     );
     write(root, "data.json", r#"{"a":1}"#);
-    write(
-        root,
-        "node_modules/split/package.json",
-        r#"{"name":"split","exports":{"import":"./index.mjs","require":"./data.json"}}"#,
+    let package = |name: &str, exports: &str, files: &[(&str, &str)]| {
+        write(
+            root,
+            &format!("node_modules/{name}/package.json"),
+            &format!(r#"{{"name":"{name}","exports":{exports}}}"#),
+        );
+        for (file, body) in files {
+            write(root, &format!("node_modules/{name}/{file}"), body);
+        }
+    };
+    package(
+        "split",
+        r#"{"import":"./index.mjs","require":"./data.json"}"#,
+        &[
+            ("index.mjs", "export const from = 'index.mjs';\n"),
+            ("data.json", r#"{"from":"data.json"}"#),
+        ],
     );
-    write(
-        root,
-        "node_modules/split/index.mjs",
-        "export const from = 'index.mjs';
-",
+    package(
+        "dual",
+        r#"{"import":"./index.mjs","require":"./index.cjs"}"#,
+        &[
+            ("index.cjs", "exports.cjs = 'cjs';\n"),
+            (
+                "index.mjs",
+                "import wrapped from './index.cjs';\nexport default wrapped;\nexport const named = 'esm';\n",
+            ),
+        ],
     );
-    write(
-        root,
-        "node_modules/split/data.json",
-        r#"{"from":"data.json"}"#,
+    package(
+        "dataset",
+        r#""./data.json""#,
+        &[("data.json", r#"{"from":"dataset"}"#)],
     );
-    write(
-        root,
-        "node_modules/dual/package.json",
-        r#"{"name":"dual","exports":{"import":"./index.mjs","require":"./index.cjs"}}"#,
+    package(
+        "importonly",
+        r#"{"import":"./index.mjs"}"#,
+        &[("index.mjs", "export const from = 'importonly';\n")],
     );
-    write(
-        root,
-        "node_modules/dual/index.cjs",
-        "exports.cjs = 'cjs';
-",
-    );
-    write(
-        root,
-        "node_modules/dual/index.mjs",
-        "import wrapped from './index.cjs';
-export default wrapped;
-export const named = 'esm';
-",
-    );
-    write(
-        root,
-        "node_modules/dataset/package.json",
-        r#"{"name":"dataset","exports":"./data.json"}"#,
-    );
-    write(
-        root,
-        "node_modules/dataset/data.json",
-        r#"{"from":"dataset"}"#,
-    );
-    write(
-        root,
-        "main.ts",
-        r##"async function main() {
-  const text: any = await import("./data.json", { with: { type: "text" } });
-  const split: any = await import("split");
-  const dual: any = await import("dual");
-  const dataset: any = await import("dataset");
-  const alias: any = await import("#data");
-  const counter: any = await import("./counter.cjs");
-  counter.bump();
-  const again: any = await import("./counter.cjs");
-  const typeless: any = await import("./cjs/counter");
-  typeless.bump();
-  const typelessAgain: any = await import("./cjs/counter");
-  const clash: any = await import("clash");
-  require("./override.mjs");
-  const override: any = await import("./override.mjs");
-  require("./cjs/node_modules/loose/entry");
-  const loose: any = await import("./cjs/node_modules/loose/entry");
-  const jsondep = await import("jsondep").then(() => "loaded", (e: any) => e.code);
-  console.log(typeof text.default, split.from, dual.named, dual.default.cjs, dataset.from, alias.a, again.value, typelessAgain.value, clash.value, override.named, loose.named, jsondep);
-}
-main();
-"##,
-    );
-    write(
-        root,
-        "node_modules/clash/package.json",
-        r#"{"name":"clash","exports":{"import":"./wrapper.mjs","require":"./index.cjs"}}"#,
-    );
-    write(root, "node_modules/clash/index.cjs", "exports.value = 1;\n");
-    write(
-        root,
-        "node_modules/clash/wrapper.mjs",
-        "import cjs from './index.cjs';\nexport default cjs;\nexport const value = 42;\n",
-    );
-    write(
-        root,
-        "override.mjs",
-        "const x = { named: 'require override' };\nexport default x;\nexport const named = 'namespace';\nexport { x as 'module.exports' };\n",
-    );
-    write(
-        root,
-        "node_modules/jsondep/package.json",
-        r#"{"name":"jsondep","exports":{"import":"./index.mjs","require":"./data.json"}}"#,
-    );
-    write(
-        root,
-        "node_modules/jsondep/index.mjs",
-        "import data from './data.json';\nexport default data;\n",
-    );
-    write(
-        root,
-        "node_modules/jsondep/data.json",
-        r#"{"from":"jsondep"}"#,
+    package(
+        "jsondep",
+        r#"{"import":"./index.mjs"}"#,
+        &[
+            (
+                "index.mjs",
+                "import data from './data.json';\nexport default data;\n",
+            ),
+            ("data.json", r#"{"from":"jsondep"}"#),
+        ],
     );
     write(root, "cjs/package.json", r#"{"type":"commonjs"}"#);
     // No package.json of its own, and Node's package scope stops at `node_modules`, so
@@ -518,65 +459,48 @@ main();
         "cjs/node_modules/loose/entry",
         "const x = { named: 'override' };\nexport const named = 'namespace';\nexport { x as 'module.exports' };\n",
     );
+    let counter = "exports.value = 1;\nexports.bump = function () { exports.value = 2; };\n";
+    write(root, "cjs/counter", counter);
+    write(root, "counter.cjs", counter);
     write(
         root,
-        "cjs/counter",
-        "exports.value = 1;\nexports.bump = function () { exports.value = 2; };\n",
+        "override.mjs",
+        "const x = { named: 'require override' };\nexport default x;\nexport const named = 'namespace';\nexport { x as 'module.exports' };\n",
     );
     write(
         root,
-        "counter.cjs",
-        "exports.value = 1;\nexports.bump = function () { exports.value = 2; };\n",
-    );
-    write(
-        root,
-        "dep.cjs",
-        "module.exports = { extra: 1 };\nObject.defineProperty(module.exports, 'hidden', { value: 2 });\n",
-    );
-    write(
-        root,
-        "elsewhere.mjs",
-        "console.log('elsewhere ran');\nexport default 0;\n",
-    );
-    write(
-        root,
-        "redirect.cjs",
-        r#"const { pathToFileURL } = require("node:url");
-const mod = require("node:module");
-const from = pathToFileURL(require.resolve("./dep.cjs")).href;
-const to = pathToFileURL(require.resolve("./elsewhere.mjs")).href;
-if (mod.registerHooks) {
-  mod.registerHooks({ resolve: (s, c, next) => next(s === from ? to : s, c) });
-} else {
-  const hook = `export async function resolve(s, c, next) { return next(s === ${JSON.stringify(from)} ? ${JSON.stringify(to)} : s, c); }`;
-  mod.register("data:text/javascript," + encodeURIComponent(hook));
+        "main.ts",
+        r##"async function main() {
+  const text: any = await import("./data.json", { with: { type: "text" } });
+  const split: any = await import("split");
+  const dual: any = await import("dual");
+  const dualRequired = require("dual");
+  const dataset: any = await import("dataset");
+  const alias: any = await import("#data");
+  const importOnly: any = await import("importonly");
+  const counter: any = await import("./counter.cjs");
+  counter.bump();
+  const again: any = await import("./counter.cjs");
+  const typeless: any = await import("./cjs/counter");
+  typeless.bump();
+  const typelessAgain: any = await import("./cjs/counter");
+  require("./override.mjs");
+  const override: any = await import("./override.mjs");
+  require("./cjs/node_modules/loose/entry");
+  const loose: any = await import("./cjs/node_modules/loose/entry");
+  const jsondep = await import("jsondep").then(() => "loaded", (e: any) => e.code);
+  console.log(typeof text.default, split.from, dual.default === dualRequired, dataset.from, alias.a, importOnly.from, again.value, typelessAgain.value, override.named, loose.named, jsondep);
 }
-"#,
-    );
-    write(
-        root,
-        "hooked.ts",
-        "export async function main() {\n  const dep: any = await import(\"./dep.cjs\");\n  console.log(dep.extra, dep.hidden);\n}\nmain();\n",
+main();
+"##,
     );
     for (what, node_dir, standalone) in legs(false) {
         let out = run(root, node_dir.as_deref(), standalone, "main.ts");
         assert_eq!(
             stdout(&out, &what),
-            "string index.mjs esm cjs dataset 1 2 2 42 namespace namespace ERR_IMPORT_ATTRIBUTE_MISSING",
+            "string data.json true dataset 1 importonly 1 1 namespace namespace ERR_IMPORT_ATTRIBUTE_MISSING",
             "{what}"
         );
-        // Under a user hook the standalone runner hands a TypeScript entry a `require`
-        // with no cache on 22.15+, so there is no CommonJS module to unwrap there.
-        if !standalone {
-            let out = run_with(
-                root,
-                node_dir.as_deref(),
-                false,
-                "hooked.ts",
-                Some("--require=./redirect.cjs"),
-            );
-            assert_eq!(stdout(&out, &what), "1 2", "{what}");
-        }
     }
 }
 
@@ -623,51 +547,6 @@ console.log(\"body\");
             stdout(&out, &what),
             "project copy\nbody\ndisposed",
             "{what}"
-        );
-    }
-}
-
-/// Neither has a CommonJS form, so the run stops on the file instead of loading it as an
-/// ES module. Under `"type": "module"` the same file stays an ES module and runs.
-#[test]
-fn module_commonjs_refuses_import_meta_and_top_level_await() {
-    for (source, needle) in [
-        (
-            "console.log(import.meta.url);\n",
-            "`import.meta` is not available",
-        ),
-        (
-            "await Promise.resolve();\nconsole.log('ran');\n",
-            "Top-level `await` is not available",
-        ),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        write(root, "package.json", "{}");
-        write(
-            root,
-            "tsconfig.json",
-            r#"{"compilerOptions":{"module":"commonjs"}}"#,
-        );
-        write(root, "main.ts", source);
-        let out = run(root, None, false, "main.ts");
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success(),
-            "{needle}: the run must stop: {stderr}"
-        );
-        assert!(stderr.contains(needle), "{needle}: {stderr}");
-        assert!(
-            stderr.contains("main.ts"),
-            "the error names the file: {stderr}"
-        );
-
-        write(root, "package.json", r#"{"type":"module"}"#);
-        let out = run(root, None, false, "main.ts");
-        assert!(
-            out.status.success(),
-            "{needle}, type module: {}",
-            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

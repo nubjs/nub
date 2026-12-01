@@ -29,9 +29,8 @@
 import "./floor-builtin.mjs";
 import {
   TRANSPILE_EXTS, PLAIN_JS_EXTS, CLOBBER_MAP, dataExtsFor,
-  extname, isFileUrl, resolveSpec, nextResolveContext, resolveRedirectAsync, outDirSourceURL, loadTranspile, maybeTranspilePlainJs, loadData, loadTextImport, isDependency,
-  noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension,
-  importTargetQuestion, importTargetAnswer,
+  extname, isFileUrl, resolveSpec, nextResolveContext, nextResolveRequireSideAsync, resolveRedirectAsync, outDirSourceURL, loadTranspile, maybeTranspilePlainJs, loadData, loadTextImport, isDependency,
+  noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension, forImport,
 } from "./transform-core.mjs";
 import { createRequire, isBuiltin } from "node:module";
 import { existsSync } from "node:fs";
@@ -84,13 +83,17 @@ const __pnp = (() => {
 let entryLoad = null;
 let utilRateShimsEnabled = true;
 
-// `{ classicCjs: true }` says the main thread installed the `require.extensions`
-// transpile shim. Then a CommonJS entry Nub transpiled goes back to Node with no
-// source, and Node loads it through its own CommonJS loader, where that shim
-// compiles it from the same transform. With the source attached, Node runs the
-// entry in the ESM loader's wrapper for imported CommonJS, whose `require()` fails
-// for a file this hook hands back without source on 20.6-20.10 and for an ES
-// module on 20.19-22.14 (`cjsCache.get(job.url)` is undefined).
+// `{ entryHandoff: true }` says the main thread installed the `require.extensions`
+// transpile shim and no loader of the user's runs beside this one. Then a CommonJS
+// entry Nub transpiled goes back to Node with no source, and Node loads it through
+// its own CommonJS loader, where that shim compiles it from the same transform.
+// With the source attached, Node runs the entry in the ESM loader's wrapper for
+// imported CommonJS, whose `require()` fails for a file this hook hands back
+// without source on 20.6-20.10 and for an ES module on 20.19-22.14
+// (`cjsCache.get(job.url)` is undefined). A user's loader keeps the source: it is
+// what that loader reads and may rewrite, as it does under plain Node. A file
+// compiled to CommonJS never needs this; its import is a facade
+// (transform-core `forImport`).
 // `mainEntryUrl` is undefined until Node resolves the entry, then null once handled.
 let cjsEntryHandoff = false;
 let mainEntryUrl;
@@ -100,7 +103,7 @@ const { resolveUtilRateFacade } = createRequire(import.meta.url)("./util/rate.cj
 export async function initialize(data) {
   if (data && data.standaloneLoader) CLOBBER_MAP.clear();
   if (data && data.standaloneLoader) utilRateShimsEnabled = false;
-  if (data && data.classicCjs) cjsEntryHandoff = true;
+  if (data && data.entryHandoff) cjsEntryHandoff = true;
   if (data && data.entryLoad) {
     entryLoad = {
       port: data.entryLoad.port,
@@ -121,11 +124,6 @@ function withoutQuery(url) {
 
 // ── Resolve hook ────────────────────────────────────────────────────
 export async function resolve(specifier, context, nextResolve) {
-  const asked = importTargetQuestion(specifier);
-  if (asked !== null) {
-    const target = await resolve(asked[0], { ...context, parentURL: asked[1] }, nextResolve);
-    return { url: importTargetAnswer(target.url), shortCircuit: true };
-  }
   const result = await resolveInner(specifier, context, nextResolve);
   if (cjsEntryHandoff && mainEntryUrl === undefined && context.parentURL === undefined) {
     mainEntryUrl = result?.url ?? null;
@@ -164,7 +162,7 @@ async function resolveInner(specifier, context, nextResolve) {
       const hit = await resolveRedirectAsync(r.redirect, nextContext, nextResolve);
       if (hit) return hit;
     }
-    return await nextResolve(specifier, nextContext);
+    return await nextResolveRequireSideAsync(specifier, nextContext, nextResolve);
   } catch (err) {
     const parent = context.parentURL;
     const parentPath = typeof parent === "string" && parent.startsWith("file:") ? fileURLToPath(parent) : "";
@@ -221,8 +219,9 @@ async function loadInner(url, context, nextLoad) {
     // Module-format + decorator detection inside loadTranspile is a synchronous
     // native call (nub's addon), available on every supported Node — no parser
     // warm-up needed (the old `await ensureParser()` for the ESM-only oxc-parser
-    // is gone with the package).
-    return loadTranspile(url, ext);
+    // is gone with the package). Every load here is the ES module loader's, so a file
+    // compiled to CommonJS gets its facade.
+    return forImport(url, loadTranspile(url, ext));
   }
   // Project-source plain JS: transpile ONLY when it carries transformable syntax. A
   // no-op plain-JS file returns null and falls through to `nextLoad` — Node's own

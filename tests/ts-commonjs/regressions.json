@@ -1,0 +1,422 @@
+{
+  "cases": [
+    {
+      "name": "exported arrows and classes keep their names",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "lib.ts": "export const h = async () => {};\nexport const K = class {};\nclass E0 extends Error {}\nexport const E = class extends E0 {};\n",
+        "main.ts": "import { h, K, E } from \"./lib\";\nconsole.log([h.name, K.name, E.name], new K());\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "[ 'h', 'K', 'E' ] K {}"
+    },
+    {
+      "name": "an arrow body that updates an exported local returns its value",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "main.ts": "let n = 0;\nconst next = () => n++;\nconst set = (o: any) => ({ n } = o);\nconsole.log(next(), next(), next(), JSON.stringify(set({ n: 5, k: 1 })));\nexport { n };\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "0 1 2 {\"n\":5,\"k\":1}"
+    },
+    {
+      "name": "a text import attribute reads the file instead of running it",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "data.json": "{\"a\":1}",
+        "tpl.ts": "console.log(\"RAN\");\nexport {};\n",
+        "doc.md": "# hi there",
+        "x.js": "globalThis.RAN = 1; module.exports = 1;",
+        "main.ts": "import a from \"./data.json\" with { type: \"text\" };\nimport b from \"./tpl.ts\" with { type: \"text\" };\nimport c from \"./doc.md\" with { type: \"text\" };\nimport d from \"./x.js\" with { type: \"text\" };\nconsole.log(typeof a, typeof b, c, typeof d, (globalThis as any).RAN);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "string string # hi there string undefined",
+      "since": "20.10.0"
+    },
+    {
+      "name": "a re-export with a text attribute, required from compiled code",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "d.txt": "hello\n",
+        "lib.ts": "export { default as t } from \"./d.txt\" with { type: \"text\" };\nexport const n: number = 1;\n",
+        "main.ts": "import { t, n } from \"./lib\";\nconsole.log(JSON.stringify(t), n);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "\"hello\\n\" 1",
+      "since": "20.10.0"
+    },
+    {
+      "name": "a polyfill Nub answers with a global is that global",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "main.ts": "import { AbortController as AC } from \"abort-controller\";\nimport(\"abort-controller\").then((m: any) => console.log(AC === globalThis.AbortController, m.AbortController === AC));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "true true",
+      "standalone": false
+    },
+    {
+      "name": "a file reached through a symlinked directory loads once",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "real/b.cjs": "globalThis.n = (globalThis.n || 0) + 1; module.exports = __filename.split(\"/\").slice(-2).join(\"/\");",
+        "main.ts": "import a from \"./ln/b.cjs\";\nimport b from \"./real/b.cjs\";\nconsole.log(a, b, \"instances\", (globalThis as any).n);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "real/b.cjs real/b.cjs instances 1",
+      "links": {
+        "ln": "real"
+      }
+    },
+    {
+      "name": "a CommonJS TypeScript entry with no tsconfig requires through a symlink once",
+      "files": {
+        "package.json": "{}",
+        "real/b.ts": "(globalThis as any).n = ((globalThis as any).n || 0) + 1; module.exports = __filename.split(\"/\").slice(-2).join(\"/\");",
+        "main.cts": "const a = require(\"./ln/b.ts\"), b = require(\"./real/b.ts\");\nconsole.log(a, b, \"instances\", (globalThis as any).n);\n"
+      },
+      "args": [
+        "main.cts"
+      ],
+      "stdout": "real/b.ts real/b.ts instances 1",
+      "links": {
+        "ln": "real"
+      }
+    },
+    {
+      "name": "an ES module's import() of a compiled config gets its default",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "app.config.ts": "export default { port: 1 };\n",
+        "tool.mjs": "const m = await import(\"./app.config.ts\");\nconsole.log(JSON.stringify(m.default), Object.keys(m).join());\n"
+      },
+      "args": [
+        "tool.mjs"
+      ],
+      "stdout": "{\"port\":1} default"
+    },
+    {
+      "name": "an ES module imports named and star exports of compiled files",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "dep.ts": "export const w = 2;\n",
+        "lib.ts": "export const v = 1;\nexport * from \"./dep\";\n",
+        "main.mjs": "import { v, w } from \"./lib.ts\";\nconsole.log(v, w);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "1 2"
+    },
+    {
+      "name": "a user loader rewrites a CommonJS TypeScript entry",
+      "files": {
+        "package.json": "{}",
+        "reg.mjs": "import { register } from \"node:module\";\nregister(\"./h.mjs\", import.meta.url);\n",
+        "h.mjs": "export async function load(u, c, n) { const r = await n(u, c); return /main\\.\\w+$/.test(u) && r.source != null ? { ...r, source: String(r.source).replace(\"ORIG\", \"XFORMED\") } : r; }\n",
+        "main.cts": "const s: string = \"ORIG\"; console.log(s); module.exports = {};\n"
+      },
+      "args": [
+        "--import",
+        "./reg.mjs",
+        "main.cts"
+      ],
+      "stdout": "XFORMED",
+      "since": "20.19.0",
+      "before": "24.12.0"
+    },
+    {
+      "name": "an entry exporting a function named fetch runs and exits",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "main.ts": "export function fetch(u: string) { return new Response(u); }\nconsole.log(\"main\");\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "main"
+    },
+    {
+      "name": "a var redeclared after its export, in a block and in a loop head, updates it",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "lib.ts": "var a = 1; var b: any = 1; var q = 0;\nexport { a, b, q };\nvar a = 2; for (var b of [4, 5]) {}\nif (a) { var q = 5; }\n",
+        "main.ts": "import { a, b, q } from \"./lib\";\nconsole.log(a, b, q);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "2 5 5"
+    },
+    {
+      "name": "an exported function named require leaves the imports working",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "main.ts": "import { sep } from \"node:path\";\nexport function require(x: string) { return undefined as any; }\nconsole.log(sep);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "/",
+      "windows": false
+    },
+    {
+      "name": "verbatimModuleSyntax keeps an empty import",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true,\"verbatimModuleSyntax\":true}}",
+        "s.ts": "console.log(\"side effect\");\n",
+        "main.ts": "import {} from \"./s\";\nconsole.log(\"main\");\nexport const x = 1;\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "side effect\nmain"
+    },
+    {
+      "name": "a static import of an .mts with TypeScript imports of its own",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "f.ts": "export const w: string = \"f\";\n",
+        "m.mts": "import { w } from \"./f\";\nexport const v: number = 1;\nexport { w };\n",
+        "main.ts": "import { v, w } from \"./m.mts\";\nconsole.log(v, w);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "1 f"
+    },
+    {
+      "name": "a static import of a .ts under a nested type module package",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "esm/package.json": "{\"type\":\"module\"}",
+        "esm/f.ts": "export const w: string = \"f\";\n",
+        "esm/lib.ts": "import { w } from \"./f.ts\";\nexport const v: number = 1;\nexport { w };\n",
+        "main.ts": "import { v, w } from \"./esm/lib\";\nconsole.log(v, w);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "1 f"
+    },
+    {
+      "name": "an ES-module-only package",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/p/package.json": "{\"name\":\"p\",\"type\":\"module\",\"main\":\"i.js\"}",
+        "node_modules/p/i.js": "export default 1;\n",
+        "node_modules/q/package.json": "{\"name\":\"q\",\"exports\":{\"import\":\"./i.mjs\"}}",
+        "node_modules/q/i.mjs": "export const n = 2;\nexport default \"q\";\n",
+        "main.ts": "import p from \"p\";\nimport q, { n } from \"q\";\nconsole.log(p, q, n);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "1 q 2",
+      "requireEsm": true
+    },
+    {
+      "name": "top-level await and import.meta run the file as an ES module",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "tla.ts": "import { sep } from \"node:path\";\nconst v = await Promise.resolve(1);\nconsole.log(v, sep);\n",
+        "meta.ts": "import { sep } from \"node:path\";\nconsole.log(typeof import.meta.url, sep);\n"
+      },
+      "args": [
+        "tla.ts"
+      ],
+      "stdout": "1 /",
+      "also": [
+        [
+          "meta.ts"
+        ],
+        "string /"
+      ],
+      "windows": false
+    },
+    {
+      "name": "a pass-through hook from --import leaves extensionless imports working",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "lib.ts": "export const v: string = \"lib\";\n",
+        "main.ts": "import { v } from \"./lib\";\nconsole.log(v);\n",
+        "sync.mjs": "import m from \"node:module\";\nm.registerHooks?.({ resolve: (s, c, n) => n(s, c), load: (u, c, n) => n(u, c) });\n",
+        "async.mjs": "import { register } from \"node:module\";\nregister(\"data:text/javascript,export const load=(u,c,n)=>n(u,c)\");\n"
+      },
+      "args": [
+        "--import",
+        "./sync.mjs",
+        "main.ts"
+      ],
+      "stdout": "lib",
+      "also": [
+        [
+          "--import",
+          "./async.mjs",
+          "main.ts"
+        ],
+        "lib"
+      ]
+    },
+    {
+      "name": "a dual package's static import and import() reach one copy",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/p/package.json": "{\"name\":\"p\",\"exports\":{\"import\":\"./i.mjs\",\"require\":\"./r.cjs\"}}",
+        "node_modules/p/i.mjs": "export const reg = new Map(); export const who = \"i.mjs\";\n",
+        "node_modules/p/r.cjs": "exports.reg = new Map(); exports.who = \"r.cjs\";\n",
+        "main.ts": "import { reg, who } from \"p\";\nimport(\"p\").then((m) => console.log(who, m.who, \"same:\", reg === m.reg));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "r.cjs r.cjs same: true"
+    },
+    {
+      "name": "registerHooks from an earlier import reach the program's later imports",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "lib.ts": "export const v: string = \"lib\";\n",
+        "main.ts": "import { v } from \"./lib\";\nconsole.log(v);\n",
+        "boot.ts": "import m from \"node:module\";\nm.registerHooks({ resolve: (s, c, n) => s === \"./lib\" ? { url: \"virtual:lib\", shortCircuit: true } : n(s, c), load: (u, c, n) => u === \"virtual:lib\" ? { format: \"module\", source: \"export const v='mocked'\", shortCircuit: true } : n(u, c) });\nimport(\"./main\");\n"
+      },
+      "args": [
+        "boot.ts"
+      ],
+      "stdout": "mocked",
+      "since": "22.15.0"
+    },
+    {
+      "name": "an instrumentation hook that wraps imported modules leaves required ones alone",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "reg.mjs": "import { register } from \"node:module\";\nregister(\"./wrap.mjs\", import.meta.url);\n",
+        "wrap.mjs": "const here = new URL(\".\", import.meta.url).href;\nexport async function resolve(s, c, n) {\n  const r = await n(s, c);\n  if (!c.parentURL || c.parentURL.includes(\"?wrapped\") || !r.url.startsWith(here) || r.url.endsWith(\"/main.ts\") || r.url.includes(\"?wrapped\")) return r;\n  return { ...r, url: r.url + \"?wrapped\", shortCircuit: true };\n}\nexport async function load(u, c, n) {\n  if (!u.endsWith(\"?wrapped\")) return n(u, c);\n  const real = JSON.stringify(u.slice(0, -\"?wrapped\".length));\n  return { format: \"module\", shortCircuit: true, source: \"import * as ns from \" + real + \"; export * from \" + real + \"; export default ns.default;\" };\n}\n",
+        "lib.ts": "export const n: number = 7;\n",
+        "dep.cjs": "module.exports = function dep() {};\n",
+        "main.ts": "import { n } from \"./lib.ts\";\nimport dep from \"./dep.cjs\";\nconsole.log(\"ok\", n, typeof dep);\n"
+      },
+      "args": [
+        "--import",
+        "./reg.mjs",
+        "main.ts"
+      ],
+      "stdout": "ok 7 function"
+    },
+    {
+      "name": "test coverage counts the lines of a compiled file",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "lib.ts": "export const add = (a: number, b: number): number => {\n  const c = a + b;\n  return c;\n};\n\nexport function used(x: { a: string }): string {\n  if (x.a === \"never\") {\n    return \"branch\";\n  }\n  return x.a;\n}\n\nexport function unused(x: { a: string }): string {\n  return x.a;\n}\n",
+        "x.test.ts": "import { test } from \"node:test\";\nimport { add, used } from \"./lib\";\ntest(\"a\", () => { add(1, 2); used({ a: \"x\" }); });\n"
+      },
+      "args": [
+        "--enable-source-maps",
+        "--test",
+        "--experimental-test-coverage",
+        "x.test.ts"
+      ],
+      "stdout": "lib.ts | 73.33 | 75.00 | 66.67 | 8-9 14-15",
+      "grep": "lib.ts",
+      "since": "22.15.0",
+      "standalone": false
+    },
+    {
+      "name": "--preserve-symlinks and import() of a linked package's TypeScript",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "pkgs/w/package.json": "{\"name\":\"w\",\"exports\":{\".\":\"./src/index.ts\",\"./sub\":\"./src/sub.ts\"}}",
+        "pkgs/w/src/index.ts": "export const who: string = \"index\";\n",
+        "pkgs/w/src/sub.ts": "export const who: string = \"sub\";\n",
+        "main.ts": "Promise.all([import(\"w\"), import(\"w/sub\")]).then(([a, b]) => console.log(a.who, b.who));\n"
+      },
+      "args": [
+        "--preserve-symlinks",
+        "--preserve-symlinks-main",
+        "main.ts"
+      ],
+      "stdout": "index sub",
+      "links": {
+        "node_modules/w": "../pkgs/w"
+      }
+    },
+    {
+      "name": "a user load hook reaches import() of a CommonJS file",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "lib.js": "exports.v = \"real\";\n",
+        "reg.mjs": "import { register } from \"node:module\";\nregister(\"./h.mjs\", import.meta.url);\n",
+        "h.mjs": "export async function load(u, c, n) { if (u.endsWith(\"lib.js\")) return { format: \"module\", source: \"export const v='mocked'\", shortCircuit: true }; return n(u, c); }\n",
+        "main.ts": "import p from \"node:path\";\nimport(\"./lib.js\").then((m) => console.log(m.v, m.default, p.sep));\n"
+      },
+      "args": [
+        "--import",
+        "./reg.mjs",
+        "main.ts"
+      ],
+      "stdout": "mocked undefined /",
+      "windows": false
+    },
+    {
+      "name": "top-level this is undefined",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "d.ts": "export const d = 1;\n",
+        "main.ts": "import { d } from \"./d\";\nconsole.log(typeof this, d);\nexport function f(this: unknown) { return typeof this; }\nconsole.log(f.call({}));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "undefined 1\nobject"
+    },
+    {
+      "name": "import() of a data file",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "d.yaml": "a: 1\n",
+        "main.ts": "import(\"./d.yaml\").then((y: any) => console.log(JSON.stringify(y), y.default.a));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "{\"default\":{\"a\":1}} 1"
+    }
+  ]
+}

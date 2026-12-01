@@ -107,7 +107,7 @@ if (__isFastTier) {
   common.registerLoaderWorker(
     "./preload-async-hooks.mjs",
     import.meta.url,
-    common.loaderWorkerOptions({ classicCjs: !__hasNativeTs }),
+    common.loaderWorkerOptions({ entryHandoff: !__hasNativeTs && !common.foreignLoaderFlagBesides(import.meta.url) }),
   );
   // (The main-thread require() shim's module-format + decorator detection is a
   // synchronous native addon call now — no parser warm-up; the old
@@ -115,13 +115,13 @@ if (__isFastTier) {
   // module.register() is ESM-loader-only; augment CommonJS require() on the main
   // thread too. The compat tier has no sync registerHooks, so require()'d `.ts`
   // MUST be transpiled by the classic require.extensions shim — hence it always
-  // installs (true). KNOWN LIMITATION: on the require(esm)-capable slice of the
-  // compat tier (22.12–22.14) an explicit `require('./esm-module.ts')` still
-  // surfaces ERR_REQUIRE_ESM, because the classic shim shadows native require(esm)
-  // and can't delegate to it from inside `_compile`. ESM `.ts` ENTRIES and `import`
-  // of ESM `.ts` both work (they ride the ESM loader); only require()-of-ESM-`.ts`
-  // is affected — an uncommon pattern. Below 22.12 the error is fully correct
-  // (no require(esm) at all). Fast tier (22.15+) has none of this — see preload.cjs.
+  // installs (true). Here Node's require() of an ES module either does not exist
+  // (below 20.19 and 22.12) or loads that module's own imports without any hook, so
+  // the shim compiles a require()d ES module `.ts` to CommonJS (`ESM_VIA_COMMONJS`
+  // in preload-common.cjs). One with no CommonJS form (top-level await,
+  // import.meta) goes to Node's own require(esm) through `_compile(…, "module")`
+  // where Node has it, and is refused with ERR_REQUIRE_ESM below that. Fast tier
+  // (22.15+) has none of this — see preload.cjs.
   common.installCjsRequireHooks(core, !__hasNativeTs);
 } else {
   process.stderr.write(

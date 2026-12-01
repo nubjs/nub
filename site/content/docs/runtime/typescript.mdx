@@ -117,10 +117,18 @@ These files stay ES modules:
 
 - files under a package.json with `"type": "module"`
 - `.mts` files
-
-Top-level `await` and `import.meta` have no CommonJS form, so a file that uses either stops the run with an error naming it.
+- files that use top-level `await` or `import.meta`
 
 Default imports follow `esModuleInterop`, as in `tsc`. When the tsconfig leaves it unset, Nub uses the installed TypeScript's default, which is off in TypeScript 5 and on from 6.
+
+A dynamic `import()` stays a real import, so it loads what it would load in an ES module.
+
+Some things work as they do in `tsc`'s output, not as in an ES module:
+
+- A default import of a module that sets `__esModule` but exports no `default` is `undefined`.
+- A static import of a package that ships only ES modules needs a Node whose `require()` loads them: 20.19 or later, or 22.12 or later.
+- An import used before its line runs throws, since each `require()` runs where its import was.
+- Hooks registered with `module.register()` don't see static imports, as with any `require()`. Hooks from `module.registerHooks()` do.
 
 ## Choosing a tsconfig
 

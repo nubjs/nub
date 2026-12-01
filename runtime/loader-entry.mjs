@@ -225,8 +225,9 @@ export function arm({ esm = true, cjs = true } = {}) {
       // transform-core instance — the clear() above only reaches this realm's.
       common.installAsyncTierCjsSource();
       common.registerLoaderWorker("./preload-async-hooks.mjs", import.meta.url, {
-        // `classicCjs` matches the shim `wantCjs` installs below.
-        data: { standaloneLoader: true, classicCjs: wantCjs && !process.features?.typescript },
+        // The entry hand-off needs the shim `wantCjs` installs below, and no loader
+        // of the user's that reads the entry's source.
+        data: { standaloneLoader: true, entryHandoff: wantCjs && !foreignLoaderFlagPresent },
       });
       armed.esmMode = "worker";
     }
@@ -236,10 +237,9 @@ export function arm({ esm = true, cjs = true } = {}) {
   if (wantCjs) {
     // Classic require.extensions transpile is needed only where the sync
     // registerHooks load hook does not already transpile require()'d TS: on the
-    // sync tier it does (and the classic shim would shadow native require(esm),
-    // throwing bogus ERR_REQUIRE_ESM on ESM `.ts` — see preload.cjs); elsewhere
-    // install it unless Node has native TypeScript (mirrors preload.mjs).
-    const classic = armed.esmMode === "sync" ? false : !process.features?.typescript;
+    // sync tier it does; elsewhere it installs (mirrors preload.cjs), handing an ES
+    // module `.ts` to Node's own require(esm).
+    const classic = armed.esmMode !== "sync";
     common.installCjsRequireHooks(core, classic);
     armed.cjs = true;
   }

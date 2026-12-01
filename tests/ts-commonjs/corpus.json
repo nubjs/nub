@@ -153,11 +153,11 @@
         "dep.cjs": "Object.defineProperty(exports, \"__esModule\", { value: true });\nexports.default = \"the default\";\nexports.named = \"named\";\nexports.count = 0;\nexports.bump = function () { exports.count++; };\n",
         "lib.ts": "export default \"lib default\";\nexport const named = \"named\";\n",
         "data.json": "{ \"a\": 1 }\n",
-        "main.ts": "const show = require(\"./show.cjs\");\nasync function main() {\n  show(\"json\", await import(\"./data.json\"));\n  show(\"module.exports function\", await import(\"./fn.cjs\"));\n  show(\"__esModule\", await import(\"./dep.cjs\"));\n  show(\"compiled TypeScript\", await import(\"./lib\"));\n  const path = await import(\"node:path\");\n  show(\"builtin\", [typeof path.join, typeof (path as any).default]);\n  const specifier = \"./fn.cjs\";\n  show(\"computed specifier\", await import(specifier));\n  show(\"same object\", (await import(\"./dep.cjs\")) === (await import(\"./dep.cjs\")));\n}\nmain();\n"
+        "main.ts": "const show = require(\"./show.cjs\");\nconst fn = require(\"./fn.cjs\");\nconst dep = require(\"./dep.cjs\");\nasync function main() {\n  show(\"json\", await import(\"./data.json\"));\n  const fnNamespace: any = await import(\"./fn.cjs\");\n  show(\"module.exports function\", [fnNamespace.default === fn, fnNamespace.extra]);\n  const depNamespace: any = await import(\"./dep.cjs\");\n  show(\"__esModule\", [depNamespace.default === dep, depNamespace.named]);\n  const lib = await import(\"./lib\");\n  show(\"compiled TypeScript\", [lib.default, lib.named]);\n  const path = await import(\"node:path\");\n  show(\"builtin\", [typeof path.join, typeof (path as any).default]);\n  const specifier = \"./fn.cjs\";\n  show(\"computed specifier\", (await import(specifier)).default === fn);\n  show(\"same object\", (await import(\"./dep.cjs\")) === (await import(\"./dep.cjs\")));\n}\nmain();\n"
       },
       "expected": {
-        "esModuleInterop": "json = {a: 1, default: {a: 1}}\nmodule.exports function = {length: 0, name: \"fn\", prototype: {}, extra: \"extra\", self: [function anonymous], default: [function fn]{extra: \"extra\", self: [function anonymous]}}\n__esModule = {(__esModule), default: \"the default\", named: \"named\", count: 0, bump: [function anonymous]}\ncompiled TypeScript = {(__esModule), named: \"named\", default: \"lib default\"}\nbuiltin = [\"function\", \"object\"]\ncomputed specifier = {length: 0, name: \"fn\", prototype: {}, extra: \"extra\", self: [function anonymous], default: [function fn]{extra: \"extra\", self: [function anonymous]}}\nsame object = true\n",
-        "noEsModuleInterop": "json = {a: 1}\nmodule.exports function = [function fn]{extra: \"extra\", self: [function anonymous]}\n__esModule = {(__esModule), default: \"the default\", named: \"named\", count: 0, bump: [function anonymous]}\ncompiled TypeScript = {(__esModule), named: \"named\", default: \"lib default\"}\nbuiltin = [\"function\", \"undefined\"]\ncomputed specifier = [function fn]{extra: \"extra\", self: [function anonymous]}\nsame object = true\n"
+        "esModuleInterop": "json = {a: 1, default: {a: 1}}\nmodule.exports function = [true, \"extra\"]\n__esModule = [true, \"named\"]\ncompiled TypeScript = [\"lib default\", \"named\"]\nbuiltin = [\"function\", \"object\"]\ncomputed specifier = true\nsame object = true\n",
+        "noEsModuleInterop": "json = {a: 1}\nmodule.exports function = [true, \"extra\"]\n__esModule = [true, \"named\"]\ncompiled TypeScript = [\"lib default\", \"named\"]\nbuiltin = [\"function\", \"object\"]\ncomputed specifier = true\nsame object = true\n"
       }
     },
     {
@@ -297,8 +297,8 @@
         "main.ts": "import d1 from \"./d1\";\nimport d2 from \"./d2\";\nimport d3 from \"./d3\";\nimport d4 from \"./d4\";\nimport d5, { bump as bump5 } from \"./d5\";\nimport d6, { bump as bump6 } from \"./d6\";\nimport d7 from \"./d7\";\nimport d8 from \"./d8\";\nimport d9 from \"./d9\";\nimport * as ns2 from \"./d2\";\nconst show = require(\"./show.cjs\");\nshow(\"functions\", [d1, d1(), d2, d2(), d7, d7()]);\nshow(\"classes\", [d3, d3.id, d4, d4.id]);\nshow(\"values\", [d8, d9]);\nshow(\"namespace\", ns2);\nbump5();\nbump6();\nshow(\"snapshot and live\", [d5, d6]);\n"
       },
       "expected": {
-        "esModuleInterop": "functions = [[function named], \"named\", [function default_1], \"anonymous\", [function anonymous], \"arrow\"]\nclasses = [[function Named]{id: \"Named\"}, \"Named\", [function default_1]{id: \"anonymous\"}, \"anonymous\"]\nvalues = [42, {a: 1}]\nnamespace = {(__esModule), default: [function default_1]}\nsnapshot and live = [1, 2]\n",
-        "noEsModuleInterop": "functions = [[function named], \"named\", [function default_1], \"anonymous\", [function anonymous], \"arrow\"]\nclasses = [[function Named]{id: \"Named\"}, \"Named\", [function default_1]{id: \"anonymous\"}, \"anonymous\"]\nvalues = [42, {a: 1}]\nnamespace = {(__esModule), default: [function default_1]}\nsnapshot and live = [1, 2]\n"
+        "esModuleInterop": "functions = [[function named], \"named\", [function default], \"anonymous\", [function default], \"arrow\"]\nclasses = [[function Named]{id: \"Named\"}, \"Named\", [function default]{id: \"anonymous\"}, \"anonymous\"]\nvalues = [42, {a: 1}]\nnamespace = {(__esModule), default: [function default]}\nsnapshot and live = [1, 2]\n",
+        "noEsModuleInterop": "functions = [[function named], \"named\", [function default], \"anonymous\", [function default], \"arrow\"]\nclasses = [[function Named]{id: \"Named\"}, \"Named\", [function default]{id: \"anonymous\"}, \"anonymous\"]\nvalues = [42, {a: 1}]\nnamespace = {(__esModule), default: [function default]}\nsnapshot and live = [1, 2]\n"
       }
     },
     {
@@ -383,8 +383,8 @@
         "main.ts": "import { x } from \"./dep.cjs\";\nconst show = require(\"./show.cjs\");\nshow(\"typeof this\", typeof this);\nconst arrowThis = () => this;\nshow(\"arrow this\", typeof arrowThis());\nfunction inner(this: any) { return this; }\nshow(\"function this\", typeof inner());\nshow(\"x\", x);\n"
       },
       "expected": {
-        "esModuleInterop": "typeof this = \"object\"\narrow this = \"object\"\nfunction this = \"undefined\"\nx = \"x\"\n",
-        "noEsModuleInterop": "typeof this = \"object\"\narrow this = \"object\"\nfunction this = \"undefined\"\nx = \"x\"\n"
+        "esModuleInterop": "typeof this = \"undefined\"\narrow this = \"undefined\"\nfunction this = \"undefined\"\nx = \"x\"\n",
+        "noEsModuleInterop": "typeof this = \"undefined\"\narrow this = \"undefined\"\nfunction this = \"undefined\"\nx = \"x\"\n"
       }
     },
     {
@@ -442,7 +442,7 @@
       },
       "expected": {
         "esModuleInterop": "imports = [[function fn]{extra: \"extra\", self: [function anonymous]}, [function fn]{extra: \"extra\", self: [function anonymous]}, \"extra\", \"object\"]\nuser bindings = [\"user importDefault\", \"user importStar\", \"user createBinding\", \"user setModuleDefault\", \"user exportStar\", \"user importDynamic\"]\nexport star = \"fromB\"\ndynamic = \"function\"\n",
-        "noEsModuleInterop": "imports = [undefined, undefined, \"extra\", \"function\"]\nuser bindings = [\"user importDefault\", \"user importStar\", \"user createBinding\", \"user setModuleDefault\", \"user exportStar\", \"user importDynamic\"]\nexport star = \"fromB\"\ndynamic = \"undefined\"\n"
+        "noEsModuleInterop": "imports = [undefined, undefined, \"extra\", \"function\"]\nuser bindings = [\"user importDefault\", \"user importStar\", \"user createBinding\", \"user setModuleDefault\", \"user exportStar\", \"user importDynamic\"]\nexport star = \"fromB\"\ndynamic = \"function\"\n"
       }
     },
     {
@@ -453,8 +453,8 @@
         "main.ts": "import fn from \"./fn.cjs\";\nimport d, { next, count } from \"./lib\";\nconst fn_cjs_1 = \"user fn_cjs_1\";\nconst lib_1 = \"user lib_1\";\nconst show = require(\"./show.cjs\");\nshow(\"imports\", [fn, d, d()]);\nshow(\"next\", next());\nshow(\"count\", count);\nshow(\"user bindings\", [fn_cjs_1, lib_1]);\n"
       },
       "expected": {
-        "esModuleInterop": "imports = [[function fn]{extra: \"extra\", self: [function anonymous]}, [function default_2], \"anonymous\"]\nnext = [0, \"user _a\", \"user default_1\"]\ncount = 1\nuser bindings = [\"user fn_cjs_1\", \"user lib_1\"]\n",
-        "noEsModuleInterop": "imports = [undefined, [function default_2], \"anonymous\"]\nnext = [0, \"user _a\", \"user default_1\"]\ncount = 1\nuser bindings = [\"user fn_cjs_1\", \"user lib_1\"]\n"
+        "esModuleInterop": "imports = [[function fn]{extra: \"extra\", self: [function anonymous]}, [function default], \"anonymous\"]\nnext = [0, \"user _a\", \"user default_1\"]\ncount = 1\nuser bindings = [\"user fn_cjs_1\", \"user lib_1\"]\n",
+        "noEsModuleInterop": "imports = [undefined, [function default], \"anonymous\"]\nnext = [0, \"user _a\", \"user default_1\"]\ncount = 1\nuser bindings = [\"user fn_cjs_1\", \"user lib_1\"]\n"
       }
     }
   ]

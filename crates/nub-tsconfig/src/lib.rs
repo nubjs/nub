@@ -86,6 +86,8 @@ pub struct TsCompilerOptions {
     /// `esModuleInterop` as written; absent stays `None`, because its default moved
     /// between TypeScript 5 and 6 and the runtime resolves it per project.
     pub es_module_interop: Option<bool>,
+    /// `verbatimModuleSyntax`: the CommonJS emit keeps every import as written.
+    pub verbatim_module_syntax: Option<bool>,
 }
 
 /// Result of [`load_tsconfig`]. `path`/`compiler_options` are `None` when no
@@ -1515,6 +1517,7 @@ fn extract_compiler_options(map: &Map<String, Value>) -> TsCompilerOptions {
             .and_then(Value::as_str)
             .map(str::to_string),
         es_module_interop: map.get("esModuleInterop").and_then(Value::as_bool),
+        verbatim_module_syntax: map.get("verbatimModuleSyntax").and_then(Value::as_bool),
     }
 }
 

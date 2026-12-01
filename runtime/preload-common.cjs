@@ -418,6 +418,35 @@ function computeForeignAsyncLoaderFlagPresent() {
   return false;
 }
 
+// Whether a loader flag other than Nub's own rides in this process's startup flags:
+// `own` is the URL of the preload Nub's compat tier delivers as an `--import`, which
+// `foreignAsyncLoaderFlagPresent` would count as foreign. A loader the user started
+// keeps reading the source of the entry it can rewrite (preload-async-hooks.mjs
+// `entryHandoff`).
+function foreignLoaderFlagBesides(own) {
+  let ownPath = null;
+  try { ownPath = own ? fileURLToPath(own) : null; } catch {}
+  const values = [];
+  const argv = ArrayIsArray(process.execArgv) ? process.execArgv : [];
+  for (let i = 0; i < argv.length; i++) {
+    const m = /^--(?:experimental[-_])?(?:import|loader)(?:=(.*))?$/.exec(String(argv[i]));
+    if (m) ArrayPrototypePush(values, m[1] !== undefined ? m[1] : String(argv[++i] ?? ""));
+  }
+  const opts = process.env.NODE_OPTIONS;
+  if (typeof opts === "string") {
+    const re = /(?:^|\s)--(?:experimental[-_])?(?:import|loader)(?:=|\s)("[^"]*"|\S*)/g;
+    for (const match of opts.matchAll(re)) ArrayPrototypePush(values, (match[1] || "").replace(/^"|"$/g, ""));
+  }
+  return ArrayPrototypeSome(values, (value) => {
+    if (NUB_CHAIN_MARKER.test(value) || value === own) return false;
+    try {
+      return ownPath === null || (value.startsWith("file:") ? fileURLToPath(value) : pathResolve(value)) !== ownPath;
+    } catch {
+      return true;
+    }
+  });
+}
+
 // Should nub auto-select its async loader-worker tier at PRELOAD time because a foreign
 // async ESM loader (tsx/ts-node) rides in THIS process's own startup flags, on the
 // broken-compose band? This is the INTRINSIC counterpart to the launcher's predictive argv
@@ -865,11 +894,6 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
   const { resolveUtilRateFacade } = require("./util/rate.cjs");
 
   function resolve(specifier, context, nextResolve) {
-    const asked = core.importTargetQuestion(specifier);
-    if (asked !== null) {
-      const target = resolve(asked[0], { ...context, parentURL: asked[1] }, nextResolve);
-      return { url: core.importTargetAnswer(target.url), shortCircuit: true };
-    }
     // The fetch-handler pass tells the entry's own load from a preload's import of
     // the same file by Node resolving it first as the main, with no parent.
     noteEntryResolve(specifier, context);
@@ -909,7 +933,7 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
         const hit = core.resolveRedirect(r.redirect, nextContext, nextResolve);
         if (hit) return hit;
       }
-      return restoreSchemeOnlyBuiltinURL(nextResolve(specifier, nextContext));
+      return restoreSchemeOnlyBuiltinURL(core.nextResolveRequireSide(specifier, nextContext, nextResolve));
     } catch (err) {
       if (isAsyncLoaderSyncStub(err)) {
         const fallback = resolveViaParentRequire(specifier, context.parentURL);
@@ -939,11 +963,11 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
   // data-extension, through loadData; otherwise hand back raw source with the derived
   // format. Returns null if it cannot (caller re-throws). A CJS result keeps source:null
   // and hands off to the native CommonJS loader, matching the default-load contract.
-  function loadViaDisk(url, ext) {
+  function loadViaDisk(url, ext, context) {
     try {
       const path = fileURLToPath(url);
       if (SetPrototypeHas(core.TRANSPILE_EXTS, ext) && !core.isDependency(url)) {
-        return core.loadTranspile(url, ext);
+        return transpiled(url, ext, context);
       }
       // Plain JS: transpile only when transformable; else fall through to the raw-
       // source path below (which hands CJS back as `source:null` → Node's native
@@ -972,6 +996,15 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     // The fetch-handler pass may be waiting for Node to start loading the entry.
     noteEntryLoad(url);
     return core.noteRuntimeV8FlagSource(loadInner(url, context, nextLoad));
+  }
+
+  // A file compiled to CommonJS is Node's CommonJS loader's to run: a `require()`
+  // (no `importAttributes`, which Node passes for every import) gets the CommonJS
+  // source, and an import gets the facade that loads it there (transform-core
+  // `commonJsFacade`).
+  function transpiled(url, ext, context) {
+    const result = core.loadTranspile(url, ext);
+    return context && context.importAttributes === undefined ? result : core.forImport(url, result);
   }
 
   function loadInner(url, context, nextLoad) {
@@ -1067,7 +1100,7 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     // the resolve hook is intended and stays — only this load-time transpile is
     // gated.)
     if (SetPrototypeHas(core.TRANSPILE_EXTS, ext) && !core.isDependency(url)) {
-      return core.loadTranspile(url, ext);
+      return transpiled(url, ext, context);
     }
     // Project-source plain JS (`.js`/`.mjs`/`.cjs`): transpile ONLY when it carries
     // transformable syntax. A no-op plain-JS file returns null here and falls through
@@ -1125,7 +1158,7 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
           return { format: "builtin", source: null, shortCircuit: true };
         }
         if (url.startsWith("file:")) {
-          const recovered = loadViaDisk(url, ext);
+          const recovered = loadViaDisk(url, ext, context);
           if (recovered) return recovered;
         }
       }
@@ -1278,6 +1311,16 @@ function nameInternalFrame(fn, name) {
 // augmenter rules: exactly what `--require`-installing the ts-node / tsx CJS shim
 // has always done.
 //
+// Whether this Node's `require()` loads an ES module (20.19+, 22.12+, or the flag).
+const REQUIRE_ESM = process.features != null && process.features.require_module === true;
+// Below 22.15 and 23.5 (the Nodes without `module.registerHooks`), Node's
+// `require()` of an ES module loads that module's own imports with its default
+// resolver and loader, never a hook's, so an imported `./lib` naming `lib.ts` is
+// not found. There, and where `require()` cannot load an ES module at all, the
+// classic shim compiles a `require()`d ES module `.ts`/`.mts` to CommonJS instead
+// (transform-core `loadTranspile`'s `commonJsForRequire`).
+const ESM_VIA_COMMONJS = typeof module_.registerHooks !== "function";
+
 // This error is surfaced ONLY on Node versions without native require(esm)
 // (< 20.19 / 22.0–22.11), where require() of an ES module genuinely cannot work.
 // On every require(esm)-capable Node, Node loads the ES module itself and this is
@@ -1304,6 +1347,7 @@ function requireEsmError(filename) {
 // `require("./esm.ts")`), and the resolve shim below plus the tier's load hook
 // already cover resolution + transpile.
 function installCjsRequireHooks(core, withClassicTranspile) {
+  installCommonJsLoader(core);
   const origResolveFilename = nameInternalFrame(module_._resolveFilename, "_resolveFilename");
 
   // The classic transpile handlers registered below put `.ts`/`.cts`/`.mts`/`.tsx`/
@@ -1376,7 +1420,7 @@ function installCjsRequireHooks(core, withClassicTranspile) {
     nubOwnsExt(pathExtname(filename)) &&
     core.isDependency(pathToFileURL(filename).href);
 
-  const checkedTsTarget = (resolved) => {
+  const checkedTsTarget = (resolved, parent) => {
     // This pre-check stays at RESOLVE time even though `_resolveFilename` also
     // answers `require.resolve()`, for which a path lookup is not a load. Below the
     // Node #60380 fix, `require()` of a transpiled ES module dies inside the
@@ -1390,8 +1434,14 @@ function installCjsRequireHooks(core, withClassicTranspile) {
     // and 4 from `require.resolve` up to 22.14, but 22.15 and 22.16 pass 4 for both
     // while still lacking native TS — and the translator crash is present on
     // exactly those versions. A clean error beats an opaque crash, so this stays.
+    //
+    // Only that translator's `require()` needs it where Node can `require()` an ES
+    // module: one from a module in Node's own CommonJS loader (`Module._cache` holds
+    // it) reaches the handler below, which loads the ES module.
     if (withClassicTranspile && nubOwnsExt(pathExtname(resolved)) &&
-        core.requireTargetIsEsm(resolved, pathExtname(resolved))) {
+        !(REQUIRE_ESM && parent != null && typeof parent.filename === "string" &&
+          module_._cache[parent.filename] === parent) &&
+        core.requireTargetIsEsm(resolved, pathExtname(resolved), { commonJsForRequire: ESM_VIA_COMMONJS })) {
       throw requireEsmError(resolved);
     }
     return resolved;
@@ -1434,7 +1484,9 @@ function installCjsRequireHooks(core, withClassicTranspile) {
         }
       }
     }
-    if (resolved) return checkedTsTarget(resolved);
+    // Keyed by the file's real path, as Node keys what it resolves itself, so a file
+    // reached through a symlinked directory and directly is one module.
+    if (resolved) return checkedTsTarget(core.cjsRealPath(resolved, !!isMain), parent);
     // Yarn PnP (CJS): `.pnp.cjs` already patched THIS function (origResolveFilename)
     // to resolve from PnP's manifest, including zip-stored deps — so we just delegate
     // to it. The one snag is that a registered customization hook makes Node thread a
@@ -1491,10 +1543,14 @@ function installCjsRequireHooks(core, withClassicTranspile) {
         if (source) {
           let byNode;
           try { byNode = ReflectApply(origResolveFilename, this, [source, parent, isMain, options]); } catch { throw e; }
-          return checkedTsTarget(byNode);
+          return checkedTsTarget(byNode, parent);
         }
         const hint = phantomDepHint(request, fromPath);
         if (hint) annotateError(e, hint);
+      }
+      if (e && e.code === "ERR_PACKAGE_PATH_NOT_EXPORTED") {
+        const esm = core.importOnlyExport(request, parent && typeof parent.filename === "string" ? parent.filename : null);
+        if (esm) return esm;
       }
       throw e;
     }
@@ -1522,8 +1578,13 @@ function installCjsRequireHooks(core, withClassicTranspile) {
     if (core.isDependency(pathToFileURL(filename).href)) {
       return ReflectApply(nativeJs, module_._extensions, [mod, filename]);
     }
-    const { source, format } = core.loadTranspile(pathToFileURL(filename).href, pathExtname(filename));
-    if (format === "module") throw requireEsmError(filename);
+    const { source, format } = core.loadTranspile(pathToFileURL(filename).href, pathExtname(filename),
+      undefined, { commonJsForRequire: ESM_VIA_COMMONJS });
+    if (format === "module") {
+      // Node's own `require()` of an ES module, from the transpiled source.
+      if (REQUIRE_ESM) return mod._compile(source, filename, "module");
+      throw requireEsmError(filename);
+    }
     // The format is passed, not left for Node to guess: without it, 20.19+ and
     // 22.12–22.14 run their own ES-module syntax detection on a `.ts` it has no rule
     // for, and load `export` in a `"type": "commonjs"` package as an ES module —
@@ -2732,6 +2793,47 @@ function optionName(token) {
   return (equals === -1 ? token : token.slice(0, equals)).replace(/_/g, "-");
 }
 
+// The function the facade of a file compiled to CommonJS calls to run it
+// (transform-core `commonJsFacade`): Node's CommonJS loader, as `tsc`'s output runs
+// under plain Node. The file is the program's main module when it is the entry Node
+// is running and nothing has become the main module yet, so `require.main ===
+// module` holds for an entry Node started through its ES module loader.
+function installCommonJsLoader(core) {
+  const key = SymbolFor(core.COMMONJS_LOADER);
+  if (ObjectHasOwn(globalThis, key)) return;
+  // What the CommonJS emit calls for an import with a `type` attribute other than
+  // `json` (cjs.rs `require_text`): the file as that type, shaped like the ES
+  // module the import would load, `{ default }`.
+  ObjectDefineProperty(globalThis, SymbolFor("nub.requireTyped"), {
+    value: function requireTyped(require, specifier, type) {
+      const filename = require.resolve(specifier);
+      if (type !== "text") {
+        const err = new TypeError(`Import attribute "type" with value "${type}" is not supported`);
+        err.code = "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED";
+        throw err;
+      }
+      if (process.env.WATCH_REPORT_DEPENDENCIES && process.send) {
+        process.send({ "watch:require": [filename] });
+      }
+      return { __esModule: true, default: core.readTextImport(filename) };
+    },
+    configurable: true,
+  });
+  let main;
+  ObjectDefineProperty(globalThis, key, {
+    value: function loadCommonJs(filename) {
+      let isMain = false;
+      if (process.mainModule === undefined && main !== null) {
+        if (main === undefined) main = mainEntryPath();
+        isMain = filename === main;
+        if (isMain) main = null;
+      }
+      return module_._load(filename, null, isMain);
+    },
+    configurable: true,
+  });
+}
+
 // The entry as Node itself resolved it: `resolveMainPath` is `Module._findPath` over
 // the absolute `argv[1]` with `isMain` true, so deferring to the same call inherits
 // every main-specific behavior — extension and index probing, a directory's
@@ -2752,16 +2854,13 @@ function mainEntryPath() {
 }
 
 // The handler object, or null when the default export is not one. A `.ts` or `.js`
-// entry that resolves as CommonJS carries `export default` as
-// `{ __esModule: true, default: … }` after transpilation, and Node's interop hands
-// that whole object over as the namespace `default` — so unwrap exactly one level of
-// it. A CommonJS entry written as `module.exports = { fetch }` needs no unwrapping
-// and is accepted as it stands.
+// entry compiled to CommonJS carries its ES exports on `module.exports` marked
+// `__esModule`, so only its `default` can be the handler, as for an ES module entry:
+// `export function fetch` is a named export, not a handler. A CommonJS entry written
+// as `module.exports = { fetch }` needs no unwrapping and is accepted as it stands.
 function fetchHandler(value) {
   let handler = value;
-  if (isPlainish(handler) && handler.__esModule === true && isPlainish(handler.default)) {
-    handler = handler.default;
-  }
+  if (isPlainish(handler) && handler.__esModule === true) handler = handler.default;
   return isPlainish(handler) && typeof handler.fetch === "function" ? handler : null;
 }
 
@@ -2831,6 +2930,7 @@ module.exports = {
   // loader scan must be value-aware (its own delivery IS an `--import`) and so
   // cannot reuse shouldAutoAsyncTierAtPreload directly.
   nodeHookComposeBroken,
+  foreignLoaderFlagBesides,
   installCjsRequireHooks,
   preloadPolyfillPackages,
   installTemporalGlobal,
