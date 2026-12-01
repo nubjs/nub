@@ -117,11 +117,12 @@ if (__isFastTier) {
   // MUST be transpiled by the classic require.extensions shim — hence it always
   // installs (true). Here Node's require() of an ES module either does not exist
   // (below 20.19 and 22.12) or loads that module's own imports without any hook, so
-  // the shim compiles a require()d ES module `.ts` to CommonJS (`ESM_VIA_COMMONJS`
-  // in preload-common.cjs). One with no CommonJS form (top-level await,
-  // import.meta) goes to Node's own require(esm) through `_compile(…, "module")`
-  // where Node has it, and is refused with ERR_REQUIRE_ESM below that. Fast tier
-  // (22.15+) has none of this — see preload.cjs.
+  // the shim compiles an ES module `.ts` that compiled output imports to CommonJS
+  // (`ESM_VIA_COMMONJS` in preload-common.cjs). One with no CommonJS form
+  // (top-level await, import.meta) goes to Node's own require(esm) through
+  // `_compile(…, "module")` where Node has it. A require() the user wrote of an ES
+  // module `.ts` is refused with ERR_REQUIRE_ESM. Fast tier (22.15+) has none of
+  // this — see preload.cjs.
   common.installCjsRequireHooks(core, !__hasNativeTs);
 } else {
   process.stderr.write(

@@ -128,6 +128,8 @@ Some things work as they do in `tsc`'s output, not as in an ES module:
 - A default import of a module that sets `__esModule` but exports no `default` is `undefined`.
 - A static import of a package that ships only ES modules needs a Node whose `require()` loads them: 20.19 or later, or 22.12 or later.
 - An import used before its line runs throws, since each `require()` runs where its import was.
+- A top-level declaration named `require`, `module` or `exports` is a syntax error.
+- A stack frame for a call to an imported function points at the call's parenthesis.
 - Hooks registered with `module.register()` don't see static imports, as with any `require()`. Hooks from `module.registerHooks()` do.
 
 ## Choosing a tsconfig

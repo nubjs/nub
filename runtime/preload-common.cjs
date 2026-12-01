@@ -1317,8 +1317,10 @@ const REQUIRE_ESM = process.features != null && process.features.require_module 
 // `require()` of an ES module loads that module's own imports with its default
 // resolver and loader, never a hook's, so an imported `./lib` naming `lib.ts` is
 // not found. There, and where `require()` cannot load an ES module at all, the
-// classic shim compiles a `require()`d ES module `.ts`/`.mts` to CommonJS instead
-// (transform-core `loadTranspile`'s `commonJsForRequire`).
+// classic shim compiles an ES module `.ts`/`.mts` that compiled output imports to
+// CommonJS instead (transform-core `loadTranspile`'s `commonJsForRequire`): written
+// as an ES module, that import loaded it. A `require()` the user wrote keeps
+// Node's answer.
 const ESM_VIA_COMMONJS = typeof module_.registerHooks !== "function";
 
 // This error is surfaced ONLY on Node versions without native require(esm)
@@ -1420,6 +1422,19 @@ function installCjsRequireHooks(core, withClassicTranspile) {
     nubOwnsExt(pathExtname(filename)) &&
     core.isDependency(pathToFileURL(filename).href);
 
+  // Files compiled to CommonJS for compiled output's `require()`, whose own static
+  // imports are `require()` calls too.
+  const requiredAsCommonJs = new Set();
+  const fromCompiledOutput = (parent) => ESM_VIA_COMMONJS && parent != null &&
+    typeof parent.filename === "string" &&
+    (SetPrototypeHas(requiredAsCommonJs, parent.filename) ||
+      core.compiledToCommonJs(pathToFileURL(parent.filename).href));
+  // Whether this `require()` of an ES module `.ts` goes to Node's own require(esm)
+  // in the handler below. Without `registerHooks`, only for compiled output, as an
+  // import that loaded the file; a `require()` the user wrote there keeps the clean
+  // ERR_REQUIRE_ESM below.
+  const toNodeRequireEsm = (parent) => REQUIRE_ESM && (!ESM_VIA_COMMONJS || fromCompiledOutput(parent));
+
   const checkedTsTarget = (resolved, parent) => {
     // This pre-check stays at RESOLVE time even though `_resolveFilename` also
     // answers `require.resolve()`, for which a path lookup is not a load. Below the
@@ -1435,13 +1450,13 @@ function installCjsRequireHooks(core, withClassicTranspile) {
     // while still lacking native TS — and the translator crash is present on
     // exactly those versions. A clean error beats an opaque crash, so this stays.
     //
-    // Only that translator's `require()` needs it where Node can `require()` an ES
-    // module: one from a module in Node's own CommonJS loader (`Module._cache` holds
-    // it) reaches the handler below, which loads the ES module.
+    // Only that translator's `require()` needs it where the handler hands the ES
+    // module to Node: one from a module in Node's own CommonJS loader
+    // (`Module._cache` holds it) reaches the handler, which loads it.
     if (withClassicTranspile && nubOwnsExt(pathExtname(resolved)) &&
-        !(REQUIRE_ESM && parent != null && typeof parent.filename === "string" &&
+        !(toNodeRequireEsm(parent) && parent != null && typeof parent.filename === "string" &&
           module_._cache[parent.filename] === parent) &&
-        core.requireTargetIsEsm(resolved, pathExtname(resolved), { commonJsForRequire: ESM_VIA_COMMONJS })) {
+        core.requireTargetIsEsm(resolved, pathExtname(resolved), { commonJsForRequire: fromCompiledOutput(parent) })) {
       throw requireEsmError(resolved);
     }
     return resolved;
@@ -1578,11 +1593,13 @@ function installCjsRequireHooks(core, withClassicTranspile) {
     if (core.isDependency(pathToFileURL(filename).href)) {
       return ReflectApply(nativeJs, module_._extensions, [mod, filename]);
     }
+    const forCompiledOutput = fromCompiledOutput(mod.parent);
     const { source, format } = core.loadTranspile(pathToFileURL(filename).href, pathExtname(filename),
-      undefined, { commonJsForRequire: ESM_VIA_COMMONJS });
+      undefined, { commonJsForRequire: forCompiledOutput });
+    if (forCompiledOutput && format === "commonjs") SetPrototypeAdd(requiredAsCommonJs, filename);
     if (format === "module") {
       // Node's own `require()` of an ES module, from the transpiled source.
-      if (REQUIRE_ESM) return mod._compile(source, filename, "module");
+      if (toNodeRequireEsm(mod.parent)) return mod._compile(source, filename, "module");
       throw requireEsmError(filename);
     }
     // The format is passed, not left for Node to guess: without it, 20.19+ and

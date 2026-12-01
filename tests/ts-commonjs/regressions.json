@@ -211,6 +211,20 @@
       "stdout": "1 f"
     },
     {
+      "name": "a static import of an .mts that reads import.meta",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "m.mts": "export const v: string = typeof import.meta.url;\n",
+        "main.ts": "import { v } from \"./m.mts\";\nconsole.log(v);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "string",
+      "requireEsm": true
+    },
+    {
       "name": "a static import of a .ts under a nested type module package",
       "files": {
         "package.json": "{}",

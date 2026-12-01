@@ -231,7 +231,7 @@ Such a file is written against `tsc`'s CommonJS output, with `__dirname`, `requi
 - **Checked against `tsc`:** [[crates/nub-cli/tests/ts_commonjs_corpus.rs#commonjs_output_observes_what_tsc_emit_observes]] compares what an importer observes for each import and export form with `tsc` 5.9.3's emit, `esModuleInterop` on and off, with the rows above that follow ES modules recorded as an ES module observes them.
 - **Checked against the ES module run:** [[crates/nub-cli/tests/ts_commonjs_regressions.rs#programs_that_ran_before_the_commonjs_emit_still_run]] runs programs that ran when these files loaded as ES modules, and expects the output they printed then, or what plain Node prints where the two differ.
 - **Left as ES modules:** a file that uses top-level `await` or `import.meta`, neither of which has a CommonJS form.
-- **Same as `tsc`:** a default import of a module that sets `__esModule` with no `default` export is `undefined`; an import used before its `require()` line runs throws; a top-level `const` named `require`, `module` or `exports` collides with the CommonJS wrapper's parameter; and a stack frame for a call to an import points at the compiled `(0, lib_1.f)()`.
+- **Same as `tsc`:** a default import of a module that sets `__esModule` with no `default` export is `undefined`; an import used before its `require()` line runs throws; a top-level `const` named `require`, `module` or `exports` is a syntax error, since the CommonJS wrapper declares each; and a stack frame for a call to an imported function points at the call's parenthesis, where the call compiles to `(0, lib_1.f)()`.
 - **Not covered:** `"module": "node16"` and `"nodenext"`, whose files keep the syntax rule.
 
 ## Sources

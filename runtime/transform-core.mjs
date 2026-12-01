@@ -745,7 +745,8 @@ export function nextResolveContext(context) {
 // copy of a dual package. Null when nothing changes. Memoized per importer, since
 // deciding reads the file.
 const commonJsImporters = new Map();
-function compiledToCommonJs(url) {
+export function compiledToCommonJs(url) {
+  __ensureBuiltins();
   let compiled = commonJsImporters.get(url);
   if (compiled === undefined) {
     try { compiled = emitsCommonJs(url); } catch { compiled = false; }
@@ -1611,11 +1612,12 @@ export function noteRuntimeV8FlagSource(result) {
 // from extension alone), so a CommonJS-syntax `.ts` is reported `commonjs` — the
 // fix that makes `require()` of a TS file work on the compat tier, where Node's
 // CJS translator loads it via this hook and keys on the returned format.
-// `commonJsForRequire`: the file is being `require()`d on a Node whose `require()`
-// of an ES module cannot run Nub's hooks for that module's own imports (below
-// 22.15 and 23.5) or cannot load one at all. An ES module file is then compiled to
-// CommonJS, as a `"module": "commonjs"` file is, unless it uses what CommonJS
-// cannot express. An `import` of the same file still loads it as an ES module.
+// `commonJsForRequire`: the file is a static import of compiled output, which the
+// emit made a `require()`, on a Node whose `require()` of an ES module cannot run
+// Nub's hooks for that module's own imports (below 22.15 and 23.5) or cannot load
+// one at all. An ES module file is then compiled to CommonJS, as a
+// `"module": "commonjs"` file is, unless it uses what CommonJS cannot express. An
+// `import` of the same file still loads it as an ES module.
 export function loadTranspile(url, ext, source, { commonJsForRequire = false } = {}) {
   __ensureBuiltins();
   const filePath = fileURLToPath(url);
