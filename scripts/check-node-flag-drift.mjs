@@ -4,9 +4,10 @@
 //
 //   • snapshot-check (per-PR, Node pinned to the snapshot's version) — must be identical;
 //     a diff means the snapshot or the inventory tool was edited wrong. Deterministic.
-//   • nightly-drift (scheduled, Node nightly / RC) — a diff means Node added or removed an
-//     experimental flag since the snapshot; the report tells a human what to vet and,
-//     if it belongs, hand-add to the feature matrix (nub never auto-injects an unvetted flag).
+//   • nightly-drift (scheduled, Node nightly / RC) — a diff means Node added, removed, retyped
+//     or changed the default of an experimental flag since the snapshot; the report tells a
+//     human what to vet and, if it belongs, hand-add to the feature matrix (nub never
+//     auto-injects an unvetted flag).
 //     Once vetted, a pre-release delta is excused via node-flag-drift-acknowledged.json, which
 //     applies ONLY when the running Node differs from the snapshot's pin — so the per-PR gate
 //     above is never exempted, and the snapshot stays pinned to a RELEASED Node.
@@ -85,7 +86,7 @@ function captureCurrentInventory() {
   const res = spawnSync(
     process.execPath,
     ["--no-warnings", "--expose-internals", tool],
-    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, env: { ...process.env, NODE_OPTIONS: "" } },
   );
   if (res.status !== 0) {
     process.stderr.write(
@@ -119,28 +120,29 @@ try {
   process.exit(2);
 }
 
-const shape = ([t, e]) => `${TYPE_NAME[t] ?? t}, env=${e}`;
+const shape = ([t, e, on]) => `${TYPE_NAME[t] ?? t}, env=${e}, default=${on ? "on" : "off"}`;
 const cur = current.flags;
 const snap = snapshot.flags;
 
 const added = Object.keys(cur).filter((k) => !(k in snap)).sort();
 const removed = Object.keys(snap).filter((k) => !(k in cur)).sort();
 const changed = Object.keys(cur)
-  .filter((k) => k in snap && (cur[k][0] !== snap[k][0] || cur[k][1] !== snap[k][1]))
+  .filter((k) => k in snap && JSON.stringify(cur[k]) !== JSON.stringify(snap[k]))
   .sort();
 
 // Acknowledgements are directional and exact: an excused ADD never excuses a REMOVE, no name is
-// wildcarded, and a type/env CHANGE is excused only for the exact `from` -> `to` shapes recorded,
-// because the danger is in the shape (kBoolean -> kString turns a bare injected flag into a
-// startup error). Anything unlisted, or a change to any other shape, still fails.
+// wildcarded, an ADD is excused only in the exact shape recorded, and a type/env/default CHANGE
+// only for the exact `from` -> `to`, because the danger is in the shape (kBoolean -> kString
+// turns a bare injected flag into a startup error). Anything unlisted, or a change to any other shape, still fails.
 const ack =
   current.nodeVersion === snapshot.nodeVersion ? { added: {}, removed: {}, changed: {} } : readAcknowledged();
+const addAcked = (k) => k in ack.added && ack.added[k]?.shape === shape(cur[k]);
 const changeAcked = (k) =>
   k in ack.changed && ack.changed[k]?.from === shape(snap[k]) && ack.changed[k]?.to === shape(cur[k]);
-const okAdded = added.filter((k) => k in ack.added);
+const okAdded = added.filter(addAcked);
 const okRemoved = removed.filter((k) => k in ack.removed);
 const okChanged = changed.filter(changeAcked);
-const liveAdded = added.filter((k) => !(k in ack.added));
+const liveAdded = added.filter((k) => !addAcked(k));
 const liveRemoved = removed.filter((k) => !(k in ack.removed));
 const liveChanged = changed.filter((k) => !changeAcked(k));
 const why = (entry) => entry?.why ?? "no justification recorded";
@@ -190,6 +192,7 @@ lines.push(
   "it, hand-add a band to crates/nub-core/src/node/feature_matrix.rs. A REMOVED flag that",
   "the matrix still injects would crash on this Node — tighten its band. A CHANGED flag",
   "matters if the matrix injects it on this Node: a new type can reject the form nub passes.",
+  "A default that turns ON ships the feature unflagged: check whatever nub does in its absence.",
   "",
   "Once vetted, record it in the right place. Drift against a RELEASED Node means the snapshot",
   "is behind, so move the pin: node scripts/check-node-flag-drift.mjs --snapshot " + snapshotPath + " --update",

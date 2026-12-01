@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 // Dump the running Node's --experimental-* CLI-flag inventory as deterministic JSON.
-// Each flag maps to [OptionType, envVarSettings], read from Node's own option table via
-// internalBinding('options') — the same introspection Node's parser uses, so it is the
-// ground truth for "does this binary accept this flag, and how".
+// Each flag maps to [OptionType, envVarSettings, on by default], read from Node's own
+// option table via internalBinding('options') — the same introspection Node's parser uses, so it is
+// the ground truth for "does this binary accept this flag, and how". The default is recorded
+// because Node unflags a feature by flipping it and changing nothing else, which puts a new
+// global or builtin in front of every polyfill that assumed it was absent. It is the value a
+// flag-free process reads, never the table's `defaultIsTrue`, which is only a help-text hint
+// and disagrees with it (--experimental-addon-modules on 26.13), so run this with no NODE_OPTIONS.
 //
 // MUST be invoked with --expose-internals (internal/test/binding is otherwise unreachable):
 //   node --no-warnings --expose-internals scripts/node-flag-inventory.mjs
@@ -31,6 +35,7 @@ const ENV_VAR_SETTINGS = { 0: "kAllowedInEnvvar", 1: "kDisallowedInEnvvar" };
 function readInventory() {
   const require = createRequire(import.meta.url);
   const { internalBinding } = require("internal/test/binding");
+  const { getOptionValue } = require("internal/options");
   const options = internalBinding("options");
   // Accessor name drifted across releases: getCLIOptionsInfo() is the newer shape,
   // getCLIOptions() the older one. Both return { options: Map, aliases: Map }.
@@ -45,7 +50,8 @@ function readInventory() {
       typeof meta.type === "number" &&
       typeof meta.envVarSettings === "number"
     ) {
-      flags[name] = [meta.type, meta.envVarSettings];
+      const onByDefault = OPTION_TYPE[meta.type] === "kBoolean" && getOptionValue(name) === true;
+      flags[name] = [meta.type, meta.envVarSettings, onByDefault];
     }
   }
   return flags;
