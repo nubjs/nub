@@ -478,39 +478,42 @@ fn outdated_links_lockfile(
     links_outdated(kind, layout).then(|| lockfile_name(&path))
 }
 
-/// Record the importers an install linked: `.` and the selection for a
-/// `--filter` install, `None` for one that linked the whole workspace.
-/// Written by every install that links, a `--prod` one included, which
-/// writes no install state.
+/// Record the importers an install linked. Written by every install that
+/// links, a `--prod` one included, which writes no install state.
 pub fn write_linked_importers(
     project_dir: &Path,
-    selection: Option<&BTreeSet<String>>,
+    linked: &BTreeSet<String>,
 ) -> Result<(), std::io::Error> {
     let state_path = state_dir(project_dir);
     remove_legacy_state_file(&state_path)?;
     std::fs::create_dir_all(&state_path)?;
-    let json = serde_json::to_vec(&selection)?;
+    let json = serde_json::to_vec(linked)?;
     aube_util::fs_atomic::atomic_write(&state_path.join(LINKED_IMPORTERS_FILE_NAME), &json)
 }
 
-/// The importers the last install linked: `Some(None)` when it linked the
-/// whole workspace, the root and its selection when it was a `--filter`
-/// install, and `None` when no install linked this tree. An install from
-/// before the record kept its selection in the install state alone.
+/// The importers the last install linked, and `None` when no install linked
+/// this tree. An install from before the record kept only its selection in
+/// the install state: `Some(None)` when it linked the whole workspace, as it
+/// was then, and the root alone when it recorded no selection at all.
 pub fn last_linked_importers(project_dir: &Path) -> Option<Option<BTreeSet<String>>> {
     match std::fs::read(state_dir(project_dir).join(LINKED_IMPORTERS_FILE_NAME)) {
         Ok(bytes) => serde_json::from_slice(&bytes).ok(),
         Err(_) => {
             let (_, state_path) = resolve_paths(project_dir);
-            Some(read_or_migrate_fresh_state(&state_path)?.workspace_selection)
+            let state = read_or_migrate_fresh_state(&state_path)?;
+            Some(if state.workspace_selection_recorded {
+                state.workspace_selection
+            } else {
+                Some(BTreeSet::from([".".to_string()]))
+            })
         }
     }
 }
 
-/// The importers the last install linked when it was a `--filter` install,
-/// and `None` when it covered the workspace or nothing recorded it. Members
-/// it left out may still hold what an earlier install linked.
-pub fn filtered_workspace_selection(project_dir: &Path) -> Option<BTreeSet<String>> {
+/// The importers the last install is known to have linked, and `None` when
+/// that isn't known. A member outside them may still hold what an earlier
+/// install linked.
+pub fn known_linked_importers(project_dir: &Path) -> Option<BTreeSet<String>> {
     last_linked_importers(project_dir).flatten()
 }
 

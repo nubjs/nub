@@ -383,7 +383,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         state::write_dep_selection(cwd, dep_selection)
             .into_diagnostic()
             .wrap_err("failed to record the installed dependency groups")?;
-        state::write_linked_importers(cwd, workspace_selection.as_ref())
+        state::write_linked_importers(cwd, &graph_for_link.importers.keys().cloned().collect())
             .into_diagnostic()
             .wrap_err("failed to record the linked importers")?;
     }

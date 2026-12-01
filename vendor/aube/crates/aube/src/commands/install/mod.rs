@@ -1270,6 +1270,13 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     // is the same resolver the link phase uses, so the two stay in lockstep.
     let resolved_node_linker = link::resolve_node_linker(&settings_ctx)?;
     let relinked_importers = workspace::relinked_importers(&cwd, resolved_node_linker, &manifests);
+    // A member relinked from this resolution gets its lockfile rewritten to
+    // match, or the next `prune` would read the old one.
+    let lockfile_write_selection = per_project_write_selection.as_ref().map(|selected| {
+        let mut write = selected.clone();
+        write.extend(relinked_importers.iter().filter(|i| *i != ".").cloned());
+        write
+    });
     let resolved_hoist = aube_settings::resolved::hoist(&settings_ctx);
     // `hoist_explicit` is `Some` only when hoist was set at some tier above the
     // built-in default (embedder defaults COUNT); under the
@@ -2937,7 +2944,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                         write_kind,
                         shared_workspace_lockfile,
                         has_workspace,
-                        per_project_write_selection: per_project_write_selection.clone(),
+                        per_project_write_selection: lockfile_write_selection.clone(),
                         rewrite_lockfile: opts.rewrite_lockfile,
                     };
                     lockfile_write_handle = Some(lockfile_write_overlap::spawn(write_inputs));
@@ -2954,7 +2961,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                         write_kind,
                         shared_workspace_lockfile,
                         has_workspace,
-                        per_project_write_selection.as_ref(),
+                        lockfile_write_selection.as_ref(),
                         opts.rewrite_lockfile,
                     )?;
                 }
@@ -3149,7 +3156,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                                 &lock_write_graph,
                                 &manifests,
                                 write_kind,
-                                per_project_write_selection.as_ref(),
+                                lockfile_write_selection.as_ref(),
                             )?;
                         }
                     }

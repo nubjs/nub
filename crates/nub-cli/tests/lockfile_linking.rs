@@ -969,8 +969,18 @@ fn a_filtered_hoisted_install_keeps_the_packages_of_a_member_it_left_out() {
             ..Default::default()
         },
         Package {
+            spec: "even@2.0.0",
+            source: "module.exports = 'even2';",
+            ..Default::default()
+        },
+        Package {
             spec: "extra@1.0.0",
             source: "module.exports = 'extra';",
+            ..Default::default()
+        },
+        Package {
+            spec: "lone@1.0.0",
+            source: "module.exports = 'lone';",
             ..Default::default()
         },
     ]);
@@ -1015,6 +1025,22 @@ fn a_filtered_hoisted_install_keeps_the_packages_of_a_member_it_left_out() {
             &json!({ "name": "a", "version": "1.0.0", "dependencies": { "odd": "1.0.0", "extra": "1.0.0" } })
                 .to_string(),
         );
+        // b moves to a new version, and c joins after the last install.
+        project.write(
+            "packages/b/package.json",
+            &json!({ "name": "b", "version": "1.0.0", "dependencies": { "even": "2.0.0" } })
+                .to_string(),
+        );
+        std::fs::create_dir_all(project.dir.join("packages/c")).unwrap();
+        project.write(
+            "packages/c/package.json",
+            &json!({ "name": "c", "version": "1.0.0", "dependencies": { "lone": "1.0.0" } })
+                .to_string(),
+        );
+        let lone_linked = || {
+            project.dir.join("node_modules/lone").exists()
+                || project.dir.join("packages/c/node_modules/lone").exists()
+        };
         project.nub(&[
             "install",
             "--no-frozen-lockfile",
@@ -1028,8 +1054,16 @@ fn a_filtered_hoisted_install_keeps_the_packages_of_a_member_it_left_out() {
             home: project.home.clone(),
         };
         assert_eq!(a.load("extra"), "extra", "{case}");
+        assert!(!lone_linked(), "{case}: c was never linked");
         if linker == "hoisted" {
-            assert_eq!(b.load("even"), "even", "{case}: b must keep its package");
+            assert_eq!(b.load("even"), "even2", "{case}: b must keep its package");
+            // b's lockfile records the version linked for it.
+            project.nub(&["prune"]);
+            assert_eq!(
+                b.load("even"),
+                "even2",
+                "{case}: prune must keep b's package"
+            );
         }
 
         // An install of the root alone links the members the same way.
@@ -1041,8 +1075,9 @@ fn a_filtered_hoisted_install_keeps_the_packages_of_a_member_it_left_out() {
         );
         project.nub(&["install", "--no-frozen-lockfile"]);
         assert_eq!(project.load("extra"), "extra", "{case}");
+        assert!(!lone_linked(), "{case}: c was never linked");
         if linker == "hoisted" {
-            assert_eq!(b.load("even"), "even", "{case}: b must keep its package");
+            assert_eq!(b.load("even"), "even2", "{case}: b must keep its package");
         } else {
             assert!(!b_modules.exists(), "{case}: b must be left alone");
         }
