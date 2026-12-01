@@ -37,13 +37,14 @@ gh issue view <n> --repo nubjs/nub --comments
 ```
 
 - **Read the COMMENTS and the resolution history, not just the body.** The body says what someone wanted; the thread says what's true. A "feature request" can be a deliberate prior rejection; a "bug" can already be fixed on `main`.
+- **Understand the intent and question the design.** Don't stop at the literal symptom or a proposed workaround. Ask what the reporter or PR author is actually trying to achieve, take that intent through to its logical endpoint, and consider whether an assumption in Nub's system design should be reconsidered. Look for what in the code let the bug exist — duplicated rules, an unconstrained type, divergent sibling paths, a missing invariant, or a deeper structural flaw.
 - **Classify it.** Genuine bug, usage question, feature request, duplicate, or already-fixed? Mechanical fix (land it) or a maintainer-owned surface (propose, get sign-off)?
 - **Reproduce empirically before reading source or deciding.** Build a minimal differential fixture — the behavior under nub vs the reference tool it claims parity with — in a throwaway `/tmp` dir. A divergence IS the finding.
 - **Do the reproduction YOURSELF.** It is a fixture and a couple of commands; a second-hand repro is a lead you then have to re-verify anyway.
 
 ## Step 1b — Size it, and let the size pick the machinery
 
-**Default to the top row and move down only on evidence** — a cause you traced that turns out to be cross-cutting, a fix that touches a maintainer-owned surface. The issue's tone, label, or alarming title are not evidence.
+**Default to the top row and move down only on evidence** — a cause you traced that turns out to be cross-cutting, a deeper structural flaw in the codebase, a design assumption to revisit, or a fix that touches a maintainer-owned surface. The issue's tone, label, or alarming title are not evidence. Never force a structural bug into "Small fix" by patching over the symptom: when an issue indicates a deeper structural issue, eagerly fix the structural cause so the whole class of bug disappears, moving down the table as needed (and pausing for sign-off only if the change alters a default, security posture, public surface, or core design position).
 
 | Class | What it looks like | How you work it |
 | --- | --- | --- |
