@@ -2995,9 +2995,13 @@ function installCommonJsLoader(core) {
         return isResolveRefusal(errorCode(error)) ? specifier : null;
       }
       if (!pathIsAbsolute(file)) return null;
-      // A YAML, TOML, JSON5 or JSONC file's `require()` gives `{ __esModule, default }`;
-      // its import's `default` reaches `__importStar` as JSON's `require()` result does.
-      if (core.parsesAsData(file)) return { url: pathToFileURL(file).href };
+      // A YAML, TOML, JSON5 or JSONC file's module has the parsed value as `default`,
+      // which the emit hands to `__importStar` as it does JSON's `require()` result.
+      // It is the `require()`'s module, the one the file's static imports share, but
+      // where `require` has no `cache`, which loads none.
+      if (core.parsesAsData(file)) {
+        return require.cache === undefined ? { data: true, url: pathToFileURL(file).href } : { data: true };
+      }
       if (require.cache === undefined) {
         const ext = pathExtname(file);
         if (ext === ".json" || ext === ".node") return null;
@@ -3005,12 +3009,11 @@ function installCommonJsLoader(core) {
         return core.importLoadsCommonJs(file) ? { url } : url;
       }
       if (!core.requireLoadsEsModule(file, false)) return null;
-      // Below 22.15, a `require()` compiles an ES module `.ts` to CommonJS where it can
-      // (`ESM_VIA_COMMONJS`). Once one has, an `import()` of it gets that module
-      // rather than running it a second time.
-      if (ESM_VIA_COMMONJS && require.cache[file] !== undefined && !core.requireLoadsEsModule(file, true)) {
-        return null;
-      }
+      // Below 22.15, a `require()` from compiled code compiles an ES module `.ts` to
+      // CommonJS where it can (`ESM_VIA_COMMONJS`). Where it can load the whole graph,
+      // the `import()` is that `require()`, so it shares the module with the file's
+      // static imports in either order.
+      if (ESM_VIA_COMMONJS && !core.requireLoadsEsModule(file, true) && requireLoadsGraph(core, file)) return null;
       return requireRunsLoaderHooks && REQUIRE_ESM && !core.usesModuleOnlySyntax(file) ? null : pathToFileURL(file).href;
     },
     configurable: true,
@@ -3019,6 +3022,43 @@ function installCommonJsLoader(core) {
 
 // A specifier with a scheme of two or more characters, which `require()` can't load.
 const URL_SPECIFIER = /^[a-zA-Z][a-zA-Z\d+.-]+:/;
+
+// Below 22.15, whether a `require()` from compiled code loads this ES module `.ts`
+// and its whole static graph: each ES module `.ts` in it compiles to CommonJS, and a
+// JavaScript ES module goes to Node's own `require(esm)`. Top-level `await` or
+// `import.meta` anywhere in it, a JavaScript ES module where `require()` loads none,
+// or an import `require()` can't resolve, needs a real import.
+const requireGraphVerdicts = new Map();
+function requireLoadsGraph(core, root) {
+  let verdict = MapPrototypeGet(requireGraphVerdicts, root);
+  if (verdict !== undefined) return verdict;
+  verdict = true;
+  const seen = new Set();
+  const queue = [root];
+  for (let i = 0; verdict && i < queue.length; i++) {
+    const file = queue[i];
+    if (SetPrototypeHas(seen, file)) continue;
+    SetPrototypeAdd(seen, file);
+    const imports = core.requiredModuleImports(file, REQUIRE_ESM);
+    if (imports === null) {
+      verdict = false;
+      break;
+    }
+    const resolve = module_.createRequire(file).resolve;
+    for (let j = 0; j < imports.length; j++) {
+      let resolved;
+      try {
+        resolved = resolve(imports[j]);
+      } catch {
+        verdict = false;
+        break;
+      }
+      if (pathIsAbsolute(resolved)) ArrayPrototypePush(queue, resolved);
+    }
+  }
+  MapPrototypeSet(requireGraphVerdicts, root, verdict);
+  return verdict;
+}
 
 function errorCode(error) {
   return error !== null && typeof error === "object" ? error.code : undefined;

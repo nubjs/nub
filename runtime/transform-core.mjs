@@ -850,6 +850,29 @@ export function parsesAsData(file) {
   return loader !== undefined && loader !== "txt";
 }
 
+// One module of the graph a `require()` from compiled code loads below 22.15
+// (preload-common `requireLoadsGraph`): the static value imports of TypeScript or an
+// ES module, none for CommonJS, JSON, data files and addons, and null where that
+// `require()` can't load it: top-level `await`, `import.meta` or an import phase, or
+// a JavaScript ES module on a Node whose `require()` loads none.
+export function requiredModuleImports(file, requireEsm) {
+  __ensureBuiltins();
+  const url = pathToFileURL(file).href;
+  const ext = extname(url);
+  const typescript = TRANSPILE_EXTS.has(ext);
+  if (!typescript) {
+    if (ext in dataExtsFor(url)) return [];
+    const format = nodeFileFormat(url);
+    if (format === "wasm") return null;
+    if (format !== "module") return [];
+    if (!requireEsm) return null;
+  }
+  let source;
+  try { source = readFileSync(file, "utf8"); } catch { return null; }
+  const info = detectModuleInfo(file, source, typescript ? langFor(ext) : undefined);
+  return info.blocksCommonjs ? null : (info.imports ?? []);
+}
+
 export function requireLoadsEsModule(file, commonJsForRequire) {
   __ensureBuiltins();
   if (!isAbsolute(file)) return false;

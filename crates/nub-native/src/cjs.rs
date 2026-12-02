@@ -211,9 +211,13 @@ const IMPORT_DEFAULT: &str = r#"var __importDefault = (this && this.__importDefa
 /// URL, a specifier only an import resolves, and an ES module `require()` can't take.
 /// Where the file runs from source in Node's ES module loader, every target but JSON
 /// and addons is imported; one that loader runs as CommonJS comes back as `{ url }`,
-/// whose namespace's `default` is `module.exports`, wrapped as `tsc` would. `WRAP` is
-/// `__importStar` under `esModuleInterop`, else nothing; `REQUIRE` is the module's
-/// `require`, so the load reaches the hooks a `require()` written in the file reaches.
+/// whose namespace's `default` is `module.exports`, wrapped as `tsc` would. A parsed
+/// data file comes back as `{ data }`, with a `url` where it is imported: the module's
+/// `default` is the parsed value, which `DATA` hands to `__importStar` as JSON's
+/// `require()` result is, or without `esModuleInterop` the module itself, `default`
+/// included. `WRAP` is `__importStar` under `esModuleInterop`, else nothing;
+/// `REQUIRE` is the module's `require`, so the load reaches the hooks a `require()`
+/// written in the file reaches.
 const IMPORT_DYNAMIC: &str = r#"var __importDynamic = function (specifier) {
     var s = `${specifier}`;
     return Promise.resolve().then(function () {
@@ -221,6 +225,10 @@ const IMPORT_DYNAMIC: &str = r#"var __importDynamic = function (specifier) {
         var t = target ? target(REQUIRE, s) : null;
         if (t === null) return WRAP(REQUIRE(s));
         if (typeof t === "string") return import(t);
+        if (t.data) {
+            var data = function (m) { return DATA; };
+            return t.url ? import(t.url).then(data) : data(REQUIRE(s));
+        }
         return import(t.url).then(function (ns) { return WRAP(ns.default); });
     });
 };"#;
@@ -413,8 +421,14 @@ impl<'a> CjsTransform<'a> {
                 } else {
                     ""
                 };
+                let data = if self.interop {
+                    format!("{wrap}(m.default)")
+                } else {
+                    "m".to_string()
+                };
                 text = text
                     .replace("WRAP", wrap)
+                    .replace("DATA", &data)
                     .replace("REQUIRE", self.require_name);
             }
             for (j, &(canonical, _)) in HELPERS.iter().enumerate() {

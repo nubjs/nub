@@ -80,6 +80,11 @@ pub struct ModuleInfo {
     /// import phase (`import defer`, `import source`). Such a file runs as an ES
     /// module even where its tsconfig says `"module": "commonjs"`.
     pub blocks_commonjs: bool,
+
+    /// The specifiers of the file's static value imports and re-exports, in source
+    /// order, without `import type` and `export type … from`. The preload walks them
+    /// to tell whether `require()` can load an ES module's whole graph.
+    pub imports: Vec<String>,
 }
 
 /// Detect a file's module-format and decorator shape. `lang` is `'ts'`, `'tsx'`,
@@ -112,6 +117,7 @@ pub fn detect_module_info(
             has_decorators: false,
             transformable_syntax: false,
             blocks_commonjs: false,
+            imports: Vec::new(),
         };
     }
 
@@ -132,11 +138,29 @@ pub fn detect_module_info(
     };
     finder.visit_program(&ret.program);
 
+    let mut imports: Vec<(u32, String)> = ret
+        .module_record
+        .requested_modules
+        .iter()
+        .filter_map(|(specifier, requests)| {
+            let value = requests.iter().filter(|request| !request.is_type);
+            value
+                .map(|request| request.span.start)
+                .min()
+                .map(|start| (start, specifier.to_string()))
+        })
+        .collect();
+    imports.sort_unstable();
+
     ModuleInfo {
         has_value_esm_syntax,
         has_decorators: finder.decorators,
         transformable_syntax: finder.transformable,
         blocks_commonjs: finder.blocks_commonjs,
+        imports: imports
+            .into_iter()
+            .map(|(_, specifier)| specifier)
+            .collect(),
     }
 }
 
