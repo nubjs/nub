@@ -30,7 +30,7 @@ import "./floor-builtin.mjs";
 import {
   TRANSPILE_EXTS, PLAIN_JS_EXTS, CLOBBER_MAP, dataExtsFor,
   extname, isFileUrl, resolveSpec, nextResolveContext, nextResolveRequireSideAsync, resolveRedirectAsync, outDirSourceURL, loadTranspile, maybeTranspilePlainJs, loadData, loadTextImport, isDependency,
-  noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension, forImport, setCommonJsEmit,
+  noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension, forImport, setCommonJsEmit, MANIFEST_PREFIX,
 } from "./transform-core.mjs";
 import { createRequire, isBuiltin } from "node:module";
 import { existsSync } from "node:fs";
@@ -96,8 +96,13 @@ let utilRateShimsEnabled = true;
 // traces end where `tsc`'s output's do; imported anywhere else it gets a facade
 // (transform-core `forImport`).
 // `mainEntryUrl` is undefined until Node resolves the entry, then null once handled.
+// An import of a compiled entry handed back that way gets the namespace Node's
+// export scanner finds in its TypeScript, which is `default` alone, so it resolves
+// to the entry's URL plus `?nub-main` and gets the facade, which reads the running
+// entry's exports (`handedOffEntry`).
 let cjsEntryHandoff = false;
 let mainEntryUrl;
+let handedOffEntry = null;
 
 const { resolveUtilRateFacade } = createRequire(import.meta.url)("./util/rate.cjs");
 
@@ -131,6 +136,9 @@ export async function resolve(specifier, context, nextResolve) {
   const result = await resolveInner(specifier, context, nextResolve);
   if (cjsEntryHandoff && mainEntryUrl === undefined && context.parentURL === undefined) {
     mainEntryUrl = result?.url ?? null;
+  }
+  if (handedOffEntry !== null && context.parentURL !== undefined && result?.url === handedOffEntry) {
+    return { ...result, url: `${handedOffEntry}${handedOffEntry.includes("?") ? "&" : "?"}nub-main` };
   }
   return result;
 }
@@ -191,6 +199,7 @@ export async function load(url, context, nextLoad) {
   const result = noteRuntimeV8FlagSource(await loadInner(url, context, nextLoad, entry));
   if (entry && result?.format === "commonjs" && result.source != null &&
       TRANSPILE_EXTS.has(extname(url)) && !isDependency(url)) {
+    if (String(result.source).includes(MANIFEST_PREFIX)) handedOffEntry = url;
     return { format: "commonjs", source: null, shortCircuit: true };
   }
   return result;

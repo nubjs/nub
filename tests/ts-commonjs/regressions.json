@@ -563,6 +563,85 @@
       ],
       "stdout": "lib 1",
       "loader": "loader-esm.mjs"
+    },
+    {
+      "name": "import() of a package with a separate ES module build gets its CommonJS copy's exports",
+      "files": {
+        "package.json": "{\"dependencies\":{\"dual\":\"*\",\"cjsonly\":\"*\",\"modexp\":\"*\"}}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/dual/package.json": "{\"name\":\"dual\",\"exports\":{\".\":{\"import\":\"./esm.mjs\",\"require\":\"./cjs.js\"}}}",
+        "node_modules/dual/esm.mjs": "export default function dualDefault() {}\nexport const named = 1;\n",
+        "node_modules/dual/cjs.js": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.named = 1;\nexports.default = function dualDefault() {};\n",
+        "node_modules/cjsonly/package.json": "{\"name\":\"cjsonly\",\"main\":\"index.js\"}",
+        "node_modules/cjsonly/index.js": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.named = 1;\nexports.default = function cjsDefault() {};\n",
+        "node_modules/modexp/package.json": "{\"name\":\"modexp\",\"exports\":{\".\":{\"import\":\"./esm.mjs\",\"require\":\"./cjs.js\"}}}",
+        "node_modules/modexp/esm.mjs": "export function make() { return 1; }\nexport const VERSION = \"1\";\nexport default make;\n",
+        "node_modules/modexp/cjs.js": "function make() { return 1; }\nmake.make = make;\nmake.VERSION = \"1\";\nmodule.exports = make;\n",
+        "main.ts": "export {};\n(async () => {\n  const d: any = await import(\"dual\");\n  const c: any = await import(\"cjsonly\");\n  const m: any = await import(\"modexp\");\n  console.log(typeof d.default, d.default?.name, typeof d.named, typeof c.default, typeof c.named, typeof m.default, typeof m.make, typeof m.VERSION);\n})();\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "function dualDefault number object number function function string"
+    },
+    {
+      "name": "a compiled entry is the main module, with or without an --import",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "pre.mjs": "globalThis.p = 1;\n",
+        "main.ts": "export const x: number = 1;\nconsole.log(\"main\", require.main === module);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "main true",
+      "also": [
+        [
+          "--import",
+          "./pre.mjs",
+          "main.ts"
+        ],
+        "main true"
+      ],
+      "nodes": [
+        "24.2.0",
+        "24.8.0"
+      ]
+    },
+    {
+      "name": "import() of the entry gets its exports",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "main.ts": "export const mainVal: number = 1;\nimport(\"./main\").then((m: any) => console.log(\"self\", Object.keys(m).join(), m.mainVal));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "self mainVal 1"
+    },
+    {
+      "name": "a registerHooks load hook sees each compiled file an ES module imports once",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "lib.ts": "export const v: number = 1;\n",
+        "main.ts": "import { v } from \"./lib\";\nexport const s: string = \"ORIG\" + v;\n",
+        "boot.mjs": "import m from \"node:module\";\nconst seen = [];\nm.registerHooks({ load(u, c, n) { const r = n(u, c); if (!/\\/(main|lib)\\.ts$/.test(u)) return r; seen.push(u.split(\"/\").pop()); return { ...r, source: String(r.source).replace(\"ORIG\", \"XF\") }; } });\nconst ns = await import(\"./main.ts\");\nconsole.log(seen.join(), ns.s);\n",
+        "named.mjs": "import { registerHooks } from \"node:module\";\nconst seen = [];\nregisterHooks({ load(u, c, n) { const r = n(u, c); if (/\\/(main|lib)\\.ts$/.test(u)) seen.push(u.split(\"/\").pop()); return r; } });\nconst ns = await import(\"./main.ts\");\nconsole.log(seen.join(), ns.s);\n"
+      },
+      "args": [
+        "boot.mjs"
+      ],
+      "stdout": "main.ts,lib.ts XF1",
+      "since": "22.15.0",
+      "also": [
+        [
+          "named.mjs"
+        ],
+        "main.ts,lib.ts ORIG1"
+      ]
     }
   ]
 }

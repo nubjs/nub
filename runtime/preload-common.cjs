@@ -24,6 +24,10 @@ const {
   Boolean,
   Date,
   JSONParse,
+  Map,
+  MapPrototypeDelete,
+  MapPrototypeGet,
+  MapPrototypeSet,
   Number,
   ObjectCreate,
   ObjectDefineProperty,
@@ -267,22 +271,69 @@ let __userHooksRegistered = false;
 // what nub hands back. A resolve-only user hook that labels a `.ts` file with a
 // bare `commonjs`/`module` still relies on nub as the transformer.
 let __userLoadHookRegistered = false;
-function installUserHookDetector() {
+function installUserHookDetector(core) {
   if (typeof module_.registerHooks !== "function") return;
   const orig = module_.registerHooks;
   if (orig.__nubWrapped) return;
   let seen = 0;
   const wrapped = function (...args) {
     // Call #1 is nub's own preload registration; #2+ are user hooks.
-    if (seen >= 1) {
+    const user = seen >= 1;
+    if (user) {
       __userHooksRegistered = true;
       if (args[0] && typeof args[0].load === "function") __userLoadHookRegistered = true;
     }
     seen += 1;
-    return ReflectApply(orig, this, args);
+    const handle = ReflectApply(orig, this, args);
+    if (user && core) armFacadeHooks(orig, core);
+    return handle;
   };
   wrapped.__nubWrapped = true;
   try { module_.registerHooks = wrapped; } catch {}
+  // A user's `import { registerHooks } from "node:module"` reads the live binding.
+  try { module_.syncBuiltinESMExports(); } catch {}
+}
+
+// An ES module's import of a file compiled to CommonJS gets a facade, which runs the
+// file through Node's CommonJS loader (transform-core `commonJsFacade`). Under a
+// user's `registerHooks` hooks, the facade is made above them, so they see the file
+// once, as the CommonJS a `require()` of it gets, as under plain Node with `tsc`'s
+// output: nub's load hook hands the import the CommonJS (`facadesPending`), this
+// hook turns what the user's hooks made of it into the facade, and answers the
+// facade's own `require()` of the file with that same source, past their hooks.
+// Re-registered after each user registration, since the last one registered runs
+// first.
+let facadeHooks = null;
+let facadeRequire = null;
+const facadesPending = new Map();
+const requireSources = new Map();
+function armFacadeHooks(register, core) {
+  if (facadeHooks !== null) facadeHooks.deregister();
+  facadeHooks = ReflectApply(register, module_, [{
+    resolve(specifier, context, nextResolve) {
+      if (facadeRequire !== null && specifier === facadeRequire && context.importAttributes === undefined) {
+        return { url: pathToFileURL(specifier).href, format: "commonjs", shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (context.importAttributes === undefined) {
+        const source = MapPrototypeGet(requireSources, url);
+        if (source === undefined) return nextLoad(url, context);
+        MapPrototypeDelete(requireSources, url);
+        return { format: "commonjs", source, shortCircuit: true };
+      }
+      const result = nextLoad(url, context);
+      const compiled = MapPrototypeGet(facadesPending, url);
+      if (compiled === undefined) return result;
+      MapPrototypeDelete(facadesPending, url);
+      if (!result || result.format !== "commonjs" || result.source == null) return result;
+      const facade = core.forImport(url, { format: "commonjs", source: compiled });
+      if (facade.format !== "module") return result;
+      MapPrototypeSet(requireSources, url, result.source);
+      return facade;
+    },
+  }]);
 }
 
 // True once a USER async ESM loader is active — registered via `module.register()`
@@ -896,7 +947,7 @@ function filePathOf(parentURL) {
 }
 
 function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsyncLoaderFlagPresent()) {
-  installUserHookDetector();
+  installUserHookDetector(core);
   installUserAsyncLoaderDetector();
   const { resolveUtilRateFacade } = require("./util/rate.cjs");
 
@@ -1009,10 +1060,16 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
   // A file compiled to CommonJS is Node's CommonJS loader's to run: a `require()`
   // (no `importAttributes`, which Node passes for every import) gets the CommonJS
   // source, and an import gets the facade that loads it there (transform-core
-  // `commonJsFacade`).
+  // `commonJsFacade`), made above a user's hooks where there are any
+  // (`armFacadeHooks`).
   function transpiled(url, ext, context) {
     const result = core.loadTranspile(url, ext);
-    return context && context.importAttributes === undefined ? result : core.forImport(url, result);
+    if (context && context.importAttributes === undefined) return result;
+    if (facadeHooks !== null && result && result.format === "commonjs" && typeof result.source === "string") {
+      MapPrototypeSet(facadesPending, url, result.source);
+      return result;
+    }
+    return core.forImport(url, result);
   }
 
   function loadInner(url, context, nextLoad) {
@@ -1391,11 +1448,14 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // it, and a file tsx would have compiled to CJS (mixed `import` + `require`,
   // the shape its ESM hook hands to the CJS loader) died in nub's handler as
   // "Cannot require() this file — it is an ES module". Node itself registers only
-  // `.js`/`.json`/`.node`, so nothing but a user transpiler holds one of these
-  // keys here.
+  // `.js`/`.json`/`.node`, plus, on 23.6 to 24.2, its type-stripping `loadTS`,
+  // `loadCTS` and `loadMTS`, which nub replaces as it would on any later Node, where
+  // Node strips types inside its `.js` handler instead.
+  const NODE_TS_HANDLERS = { ".ts": "loadTS", ".cts": "loadCTS", ".mts": "loadMTS" };
   const foreignExts = new Set(
     [...core.TRANSPILE_EXTS, ...core.allDataExts(), ...NUB_ADDED_EXTS].filter((ext) =>
-      ext !== ".js" && ext !== ".json" && ext !== ".node" && ObjectHasOwn(module_._extensions, ext)),
+      ext !== ".js" && ext !== ".json" && ext !== ".node" && ObjectHasOwn(module_._extensions, ext) &&
+      !(ObjectHasOwn(NODE_TS_HANDLERS, ext) && module_._extensions[ext]?.name === NODE_TS_HANDLERS[ext])),
   );
   // Ownership of a key is decided per lookup, never frozen at start-up: user code
   // may install or replace a handler after nub's preload (`--import tsx` runs
@@ -2872,12 +2932,56 @@ function installCommonJsLoader(core) {
       if (process.mainModule === undefined && main !== null) {
         if (main === undefined) main = mainEntryPath();
         isMain = filename === main;
-        if (isMain) main = null;
+        if (isMain) {
+          main = null;
+          // Node 24.8 files every module its ES module loader runs under the file's
+          // path in the CommonJS cache, the facade included, and `Module._load` loads
+          // a file into that entry without making it the main module.
+          const cached = module_._cache[filename];
+          if (cached !== undefined && !cached.loaded && cachedByEsmLoader(cached)) delete module_._cache[filename];
+        }
       }
-      return module_._load(filename, null, isMain);
+      facadeRequire = filename;
+      try {
+        return module_._load(filename, null, isMain);
+      } finally {
+        facadeRequire = null;
+      }
     },
     configurable: true,
   });
+  // What the CommonJS emit's `import()` calls first (cjs.rs `__importDynamic`), for a
+  // package whose `import` would load a separate ES module build: the namespace of
+  // the copy the file's `require()` reaches (transform-core `separateImportBuild`).
+  // Null for anything else, which the emit then imports for real. The `require()`
+  // waits a turn, as an `import()`'s load does.
+  ObjectDefineProperty(globalThis, SymbolFor(core.IMPORT_REQUIRED_COPY), {
+    value: function importRequiredCopy(require, filename, specifier) {
+      if (typeof specifier !== "string" || typeof filename !== "string") return null;
+      let target;
+      try {
+        target = require.resolve(specifier);
+        if (typeof target !== "string" || !core.separateImportBuild(specifier, filename, target)) return null;
+      } catch {
+        return null;
+      }
+      return PromisePrototypeThen(PromiseResolve(), () => {
+        const source = core.requiredCopySource(target, require(specifier));
+        return import(`data:text/javascript,${encodeURIComponent(source)}`);
+      });
+    },
+    configurable: true,
+  });
+}
+
+// Node's marker on a CommonJS cache entry its ES module loader made for a module it
+// runs (24.8 only), which `Module._load` treats as not yet loaded.
+function cachedByEsmLoader(mod) {
+  const symbols = ObjectGetOwnPropertySymbols(mod);
+  for (let i = 0; i < symbols.length; i++) {
+    if (symbols[i].description === "kIsCachedByESMLoader") return mod[symbols[i]] === true;
+  }
+  return false;
 }
 
 // The entry as Node itself resolved it: `resolveMainPath` is `Module._findPath` over

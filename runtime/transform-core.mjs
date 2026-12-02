@@ -768,18 +768,26 @@ function requireSideContext(specifier, context) {
 // for a `require()` from a file compiled to CommonJS that Node refused with
 // ERR_PACKAGE_PATH_NOT_EXPORTED: an `import` of a package whose `exports` answers
 // only `import`. Written as an ES module the file resolved it, so its `require()`
-// loads that file, as an ES module where Node can. Null otherwise. Covers the
-// shapes `exports` takes in practice: a string, an array, nested conditions, exact
-// subpaths and one-`*` patterns.
-// The conditions an ES module import resolves with: Node's, the process's
-// `--conditions`, and the importer's tsconfig `customConditions`.
+// loads that file, as an ES module where Node can. Null otherwise.
 export function importOnlyExport(request, parentPath) {
-  if (!parentPath || /^[./#]/.test(request) || module.isBuiltin(request)) return null;
+  if (!parentPath || !compiledToCommonJs(pathToFileURL(parentPath).href)) return null;
+  const file = importSideFile(request, parentPath);
+  try { return file !== null && statSync(file).isFile() ? cjsRealPath(file) : null; } catch { return null; }
+}
+
+// The file an ES module `import` of the bare `request` from `parentPath` reaches
+// through the package's `exports`, under the conditions an ES module import
+// resolves with: Node's, the process's `--conditions`, and the importer's tsconfig
+// `customConditions`. Null for a package without `exports` or with nothing for
+// `import` there. Covers the shapes `exports` takes in practice: a string, an
+// array, nested conditions, exact subpaths and one-`*` patterns.
+function importSideFile(request, parentPath) {
+  if (!parentPath || /^[./#]/.test(request) || /^[a-z][a-z\d+.-]*:/i.test(request) || module.isBuiltin(request)) return null;
   const parentURL = pathToFileURL(parentPath).href;
-  if (!compiledToCommonJs(parentURL)) return null;
   const name = barePkg(request);
   const subpath = `.${request.slice(name.length)}`;
-  const conditions = ["node", "import", "module-sync", ...userConditions(), ...(tsconfigConditionsFor(parentURL) ?? [])];
+  const conditions = ["node", "import", ...(process.features?.require_module ? ["module-sync"] : []),
+    ...userConditions(), ...(tsconfigConditionsFor(parentURL) ?? [])];
   // A package's own name resolves through its own `exports` before `node_modules`.
   const scope = packageScopeDir(dirname(parentPath));
   const self = scope && readPackageJson(scope);
@@ -790,11 +798,54 @@ export function importOnlyExport(request, parentPath) {
     const pkg = pkgDir === scope ? self : readPackageJson(pkgDir);
     if (!pkg) continue;
     const target = exportsTarget(pkg.exports, subpath, conditions);
-    if (!target) return null;
-    const file = join(pkgDir, target);
-    try { return statSync(file).isFile() ? cjsRealPath(file) : null; } catch { return null; }
+    return target ? join(pkgDir, target) : null;
   }
   return null;
+}
+
+// An `import()` of a package from a file compiled to CommonJS reaches the copy the
+// file's `require()` reaches. Where `import` would load a separate ES module build
+// instead, Node's own import of the CommonJS copy names only what its export
+// scanner finds there, and makes `module.exports` the default, which is not the
+// shape that build has: `axios`'s `create` and a compiled build's `default` go
+// missing. Such an `import()` takes its namespace from the copy's `module.exports`
+// (`requiredCopySource`). False for anything else, which stays a real `import()`.
+export function separateImportBuild(request, parentPath, requireTarget) {
+  __ensureBuiltins();
+  const ext = extname(pathToFileURL(requireTarget).href);
+  if (ext !== ".js" && ext !== ".cjs") return false;
+  const file = importSideFile(request, parentPath);
+  if (file === null || cjsRealPath(file) === cjsRealPath(requireTarget)) return false;
+  try {
+    const pkgType = ext === ".cjs" ? undefined : getPackageType(dirname(requireTarget));
+    return moduleFormatFor(ext, pkgType, requireTarget, readFileSync(requireTarget, "utf8")) === "commonjs";
+  } catch {
+    return false;
+  }
+}
+
+// The ES module an `import()` of such a package gets: its required copy's
+// enumerable exports by name, and the default an ES module build of it has, which
+// is `exports.default` for a build compiled from ES modules and `module.exports`
+// for any other.
+export const IMPORT_REQUIRED_COPY = "nub.importRequiredCopy";
+export function requiredCopySource(filePath, exported) {
+  const loadFile = `globalThis[Symbol.for(${JSON.stringify(COMMONJS_LOADER)})](${JSON.stringify(filePath)})`;
+  const lines = [`const m = ${loadFile};`];
+  let names = [];
+  let defaultExport = "m";
+  if (exported !== null && (typeof exported === "object" || typeof exported === "function")) {
+    try {
+      names = Object.keys(exported).filter((name) => name !== "default" && name !== "__esModule");
+      if (exported.__esModule) defaultExport = "default" in exported ? "m.default" : null;
+    } catch {}
+  }
+  if (defaultExport !== null) lines.push(`export default ${defaultExport};`);
+  names.forEach((name, i) => {
+    lines.push(`const e${i} = m[${JSON.stringify(name)}];`);
+    lines.push(`export { e${i} as ${JSON.stringify(name)} };`);
+  });
+  return lines.join("\n");
 }
 
 function readPackageJson(dir) {
@@ -1298,7 +1349,7 @@ export function emitsCommonJs(url) {
 // in place. An ES module star source stays ahead of the load: the file's `require()`
 // of it, inside that graph, would be a cycle Node refuses.
 export const COMMONJS_LOADER = "nub.loadCommonJs";
-const MANIFEST_PREFIX = "//# nubCjsExports=";
+export const MANIFEST_PREFIX = "//# nubCjsExports=";
 export function commonJsFacade(url, code) {
   __ensureBuiltins();
   const at = code.lastIndexOf(MANIFEST_PREFIX);

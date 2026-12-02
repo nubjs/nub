@@ -36,9 +36,10 @@
 //! - A dynamic `import()` stays the real `import()`, so loader hooks see it and an
 //!   ES module loads as one. The loader resolves it with the `require` export
 //!   condition in place of `import` (transform-core `requireSideContext`), so it
-//!   reaches the copy of a dual package the file's `require()` calls reach. Only a
-//!   JSON file imported without its attribute, which `import()` refuses, is
-//!   required, as `tsc`'s `import()` does.
+//!   reaches the copy of a dual package the file's `require()` calls reach. Where
+//!   that copy is CommonJS, its namespace is built from its `module.exports`
+//!   (transform-core `separateImportBuild`). Only a JSON file imported without its
+//!   attribute, which `import()` refuses, is required, as `tsc`'s `import()` does.
 //! - An import attribute `type` other than `json` loads the file as that type
 //!   (preload-common `requireTyped`); `tsc` drops the attribute.
 //! - Top-level `this` is `undefined`, as in the ES module, not `module.exports`.
@@ -207,13 +208,19 @@ const IMPORT_DEFAULT: &str = r#"var __importDefault = (this && this.__importDefa
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };"#;
 
-/// `import(specifier)` stays the real `import()`, except that a JSON file it names
-/// without `with { type: "json" }`, which `import()` refuses and `tsc`'s `require()`
-/// loads, is required. Only when the refused file is the one `require` resolves the
-/// specifier to: an ES module that imports JSON without the attribute still fails as
-/// on Node. `WRAP` is `__importStar` under `esModuleInterop`, else nothing;
-/// `REQUIRE` is the module's `require`.
+/// `import(specifier)` stays the real `import()`, with two exceptions. A package
+/// whose `import` loads a separate ES module build, where `require()` reaches
+/// CommonJS, gets the namespace of that required copy (preload-common
+/// `importRequiredCopy`). And a JSON file it names without `with { type: "json" }`,
+/// which `import()` refuses and `tsc`'s `require()` loads, is required. Only when the
+/// refused file is the one `require` resolves the specifier to: an ES module that
+/// imports JSON without the attribute still fails as on Node. `WRAP` is
+/// `__importStar` under `esModuleInterop`, else nothing; `REQUIRE` is the module's
+/// `require`.
 const IMPORT_DYNAMIC: &str = r#"var __importDynamic = function (specifier) {
+    var copy = globalThis[Symbol.for("nub.importRequiredCopy")];
+    var required = copy && copy(REQUIRE, __filename, specifier);
+    if (required) return required;
     return import(specifier).catch(function (e) {
         if (e && (e.code === "ERR_IMPORT_ATTRIBUTE_MISSING" || e.code === "ERR_IMPORT_ASSERTION_TYPE_MISSING")) {
             var url;

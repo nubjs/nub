@@ -7,8 +7,9 @@
 //! A case may name a Node range (`since`, `before`), need `require()` of an ES module
 //! (`requireEsm`), compare only the lines containing `grep`, carry a second command
 //! line over the same files (`also`), link directories (`links`, Unix only), name
-//! the standalone loader's entry (`loader`), or opt out of the standalone loader or
-//! Windows.
+//! the standalone loader's entry (`loader`), opt out of the standalone loader or
+//! Windows, or name the extra pinned Nodes it also runs on (`nodes`): a release whose
+//! own behavior one case is about runs that case alone.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,6 +24,8 @@ struct Leg {
     dir: Option<PathBuf>,
     version: (u32, u32, u32),
     require_esm: bool,
+    /// Runs only the cases whose `nodes` name it.
+    extra: bool,
 }
 
 fn parse_version(text: &str) -> (u32, u32, u32) {
@@ -45,7 +48,7 @@ fn path_with(dir: Option<&Path>) -> std::ffi::OsString {
     std::env::join_paths(dirs).unwrap()
 }
 
-fn leg(name: &str, dir: Option<PathBuf>) -> Leg {
+fn leg(name: &str, dir: Option<PathBuf>, extra: bool) -> Leg {
     let node = dir
         .as_ref()
         .map_or(PathBuf::from("node"), |d| d.join("node"));
@@ -63,19 +66,22 @@ fn leg(name: &str, dir: Option<PathBuf>) -> Leg {
         dir,
         version: parse_version(version),
         require_esm: require_esm == "true",
+        extra,
     }
 }
 
 fn legs() -> Vec<Leg> {
-    let mut legs = vec![leg("PATH node", None)];
-    for key in [
-        "TEST_NODE_BIN_20_11_0",
-        "TEST_NODE_BIN_22_13_0",
-        "TEST_NODE_BIN_22_15_0",
-        "TEST_NODE_BIN_26_5_0",
+    let mut legs = vec![leg("PATH node", None, false)];
+    for (key, extra) in [
+        ("TEST_NODE_BIN_20_11_0", false),
+        ("TEST_NODE_BIN_22_13_0", false),
+        ("TEST_NODE_BIN_22_15_0", false),
+        ("TEST_NODE_BIN_26_5_0", false),
+        ("TEST_NODE_BIN_24_2_0", true),
+        ("TEST_NODE_BIN_24_8_0", true),
     ] {
         match std::env::var_os(key) {
-            Some(dir) => legs.push(leg(key, Some(PathBuf::from(dir)))),
+            Some(dir) => legs.push(leg(key, Some(PathBuf::from(dir)), extra)),
             None => eprintln!("skipping the {key} leg: it is not set"),
         }
     }
@@ -230,7 +236,16 @@ fn programs_that_ran_before_the_commonjs_emit_still_run() {
             let below = case["before"]
                 .as_str()
                 .is_none_or(|v| leg.version < parse_version(v));
-            if !at_least("since") || !below || (case["requireEsm"] == true && !leg.require_esm) {
+            let named = case["nodes"].as_array().is_some_and(|nodes| {
+                nodes
+                    .iter()
+                    .any(|v| v.as_str().map(parse_version) == Some(leg.version))
+            });
+            if !at_least("since")
+                || !below
+                || (case["requireEsm"] == true && !leg.require_esm)
+                || (leg.extra && !named)
+            {
                 continue;
             }
             let mut runners = vec![false];

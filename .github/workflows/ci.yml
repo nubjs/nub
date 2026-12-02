@@ -1221,7 +1221,9 @@ jobs:
       # import-text flag) and 26.2 (sync loader methods fixed) are here because
       # version_tiers asks for each by exact version and skips, silently and
       # green, when it is absent: without them four tests asserted little or
-      # nothing on CI. actions/setup-node only manages one
+      # nothing on CI. 24.2 (Node's own `.ts` require handlers) and 24.8 (its ES
+      # module loader files every module it runs in the CommonJS cache) run the
+      # ts_commonjs_regressions cases that name them. actions/setup-node only manages one
       # PATH-active Node per job; these go into private dirs and are exposed to
       # the test via TEST_NODE_BIN_<MAJOR>_<MINOR>_<PATCH> — the env-var prefix
       # deliberately avoids `NUB_*` (brand-boundary rule applies even to test-only
@@ -1250,6 +1252,8 @@ jobs:
           dir_22_16=$(install_node 22.16.0)
           dir_24_4=$(install_node 24.4.0)
           dir_26_2=$(install_node 26.2.0)
+          dir_24_2=$(install_node 24.2.0)
+          dir_24_8=$(install_node 24.8.0)
           "$dir_22_13/node" --version
           "$dir_18_18/node" --version
           "$dir_20_11/node" --version
@@ -1259,6 +1263,8 @@ jobs:
           "$dir_22_16/node" --version
           "$dir_24_4/node" --version
           "$dir_26_2/node" --version
+          "$dir_24_2/node" --version
+          "$dir_24_8/node" --version
           {
             echo "TEST_NODE_BIN_22_13_0=$dir_22_13"
             echo "TEST_NODE_BIN_18_18_0=$dir_18_18"
@@ -1269,6 +1275,8 @@ jobs:
             echo "TEST_NODE_BIN_22_16_0=$dir_22_16"
             echo "TEST_NODE_BIN_24_4_0=$dir_24_4"
             echo "TEST_NODE_BIN_26_2_0=$dir_26_2"
+            echo "TEST_NODE_BIN_24_2_0=$dir_24_2"
+            echo "TEST_NODE_BIN_24_8_0=$dir_24_8"
             # version_tiers fails, rather than skips, on a version missing from this list.
             echo "TEST_NODE_BIN_REQUIRED=1"
           } >> "$GITHUB_ENV"
