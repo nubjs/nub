@@ -571,6 +571,24 @@
       ]
     },
     {
+      "name": "import() of an .mts before a static import of it shares one module",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "plugin.mts": "export const state = {};\n(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\n",
+        "consumer.ts": "export { state } from \"./plugin.mts\";\n",
+        "main.ts": "export {};\nimport(\"./plugin.mts\").then((a: any) => import(\"./consumer\").then((b: any) => console.log(a.state === b.state, (globalThis as any).runs)));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "true 1",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
       "name": "import() of a compiled file runs a turn later, as tsc's output does",
       "files": {
         "package.json": "{}",
@@ -604,6 +622,38 @@
         "main.ts"
       ],
       "stdout": "[\"a\",\"default\"] 1 1 [\"a\",\"default\"] 1 1 [\"a\",\"default\"] 1 1"
+    },
+    {
+      "name": "import() of a YAML file and a static import of it share one value",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "config.yaml": "a: 1\n",
+        "consumer.ts": "export { default as cfg } from \"./config.yaml\";\n",
+        "main.ts": "export {};\nPromise.all([import(\"./config.yaml\"), import(\"./consumer\")]).then(([a, b]: any[]) => console.log(a.default === b.cfg, a.a));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "true 1",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of a YAML file without esModuleInterop keeps its default",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":false}}",
+        "config.yaml": "a: 1\n",
+        "d.json": "{\"a\":1}",
+        "main.ts": "export {};\nPromise.all([import(\"./config.yaml\"), import(\"./d.json\")]).then(([m, j]: any[]) => console.log(JSON.stringify(m.default), JSON.stringify(j)));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "{\"a\":1} {\"a\":1}"
     },
     {
       "name": "import() of an ES module and of a CommonJS file that requires it don't race",
