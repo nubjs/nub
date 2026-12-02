@@ -1519,6 +1519,17 @@ fn short_peer_hash(input: &str) -> String {
     out
 }
 
+/// Concatenate `(name@version…)` segments into a peer suffix, in the order
+/// pnpm's `createPeerDepGraphHash` sorts its peer ids: by the whole
+/// `name@version(…)` string, so `(react-dom@19.2.0(react@19.2.0))` comes
+/// before `(react@19.2.0)`. Every segment opens with `(` and names differ,
+/// so sorting the wrapped segments gives the same order.
+fn join_peer_segments(segments: impl Iterator<Item = String>) -> String {
+    let mut segments: Vec<String> = segments.collect();
+    segments.sort_unstable();
+    segments.concat()
+}
+
 /// Final peer-context tail for an already-built `(name@version)…`
 /// `suffix`, mirroring pnpm's `createPeerDepGraphHash`. pnpm derives
 /// `dirName` by joining the sorted peer ids with `)(` — i.e. the suffix
@@ -1635,32 +1646,80 @@ fn peer_name_from_segment(seg: &str) -> Option<&str> {
     head.rfind('@').map(|idx| &head[..idx])
 }
 
-/// Collect every peer name reachable from a set of outer-paren segments,
-/// recursing into nested `(name@version(...))` forms so that a self
-/// segment like `(helper@1.0.0(core@1.0.0))` reports both `helper` and
-/// `core`. Used by `propagate_peer_suffixes_to_ancestors` to suppress
-/// flat-segment additions for peer names already encoded transitively
-/// in a package's own (possibly nested) self-suffix.
-fn peer_names_in_segments_recursive(segments: &[&str]) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    for seg in segments {
-        if let Some(name) = peer_name_from_segment(seg) {
-            names.insert(name.to_string());
-        }
-        // Recurse into the nested portion (everything after the first
-        // inner `(` and before the final `)`).
-        let Some(inner) = seg.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+/// The strongly connected component of every node in `edges`, numbered, by
+/// Kosaraju's two passes. Two nodes share a number exactly when each reaches the
+/// other, and a node on a self-loop shares one with itself.
+fn strongly_connected(
+    nodes: &[String],
+    edges: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, usize> {
+    let mut finished: Vec<&str> = Vec::with_capacity(nodes.len());
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for start in nodes {
+        if !seen.insert(start) {
             continue;
-        };
-        if let Some(open) = inner.find('(') {
-            let nested = &inner[open..];
-            let nested_segments = outer_paren_segments(nested);
-            for nested_name in peer_names_in_segments_recursive(&nested_segments) {
-                names.insert(nested_name);
+        }
+        let mut stack: Vec<(&str, usize)> = vec![(start, 0)];
+        while let Some((node, next)) = stack.pop() {
+            match edges.get(node).and_then(|out| out.get(next)) {
+                Some(target) => {
+                    stack.push((node, next + 1));
+                    if seen.insert(target) {
+                        stack.push((target, 0));
+                    }
+                }
+                None => finished.push(node),
             }
         }
     }
-    names
+    let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (node, out) in edges {
+        for target in out {
+            reverse.entry(target).or_default().push(node);
+        }
+    }
+    let mut component: BTreeMap<String, usize> = BTreeMap::new();
+    for (id, root) in finished.iter().rev().enumerate() {
+        if component.contains_key(*root) {
+            continue;
+        }
+        let mut stack = vec![*root];
+        component.insert(root.to_string(), id);
+        while let Some(node) = stack.pop() {
+            for source in reverse.get(node).into_iter().flatten() {
+                if !component.contains_key(*source) {
+                    component.insert(source.to_string(), id);
+                    stack.push(source);
+                }
+            }
+        }
+    }
+    component
+}
+
+/// One `(name@version…)` segment of a peer suffix, with the key of the package
+/// it names when that is certain: the segment's text is exactly the target of the
+/// owning package's edge for the peer. A `file:` peer shows its manifest version,
+/// which can also be the key of an unrelated registry copy, so its provider stays
+/// unknown and its segment is kept as written.
+#[derive(Clone)]
+struct PeerSegment {
+    text: String,
+    provider: Option<String>,
+}
+
+impl PeerSegment {
+    fn new(text: &str, owner: Option<&LockedPackage>, name: &str) -> Self {
+        let target = text.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+        let provider = owner
+            .and_then(|pkg| pkg.dependencies.get(name))
+            .map(|tail| format!("{name}@{tail}"))
+            .filter(|edge| target == Some(edge.as_str()));
+        Self {
+            text: text.to_string(),
+            provider,
+        }
+    }
 }
 
 /// Walk the resolved graph from each node and accumulate the union of
@@ -1692,7 +1751,7 @@ fn peer_names_in_segments_recursive(segments: &[&str]) -> BTreeSet<String> {
 /// a peer-declarer's key — that diverged from pnpm and churned the
 /// lockfile (different `node_modules/.pnpm` paths). Two observable
 /// shapes the corrected behavior lines up with:
-///   - `@testing-library/react@14.0.0(react@18.2.0)(react-dom@18.2.0(react@18.2.0))`
+///   - `@testing-library/react@14.0.0(react-dom@18.2.0(react@18.2.0))(react@18.2.0)`
 ///     — declares peers; its descendant peers union into the suffix
 ///     too (here `react`/`react-dom` are exactly the declared set, so
 ///     the union adds nothing visible, but a descendant peer the
@@ -1702,7 +1761,11 @@ fn peer_names_in_segments_recursive(segments: &[&str]) -> BTreeSet<String> {
 ///
 /// Algorithm:
 ///  1. Build a forward dep map: `pkg_key → [child_key]` from each
-///     LockedPackage's `dependencies`.
+///     LockedPackage's `dependencies`, leaving out the edges to its own
+///     resolved peers. A peer's own peers resolve where the peer is
+///     installed, in the parent's scope, so they reach the node's key
+///     only nested inside the peer's segment: pnpm's children are real
+///     dependencies, never peers.
 ///  2. Memoized DFS. For each node, compute
 ///     `cumulative_segments = outer_paren_segments(node.key)`, then
 ///     union in `⋃ cumulative(child)` for every node.
@@ -1711,10 +1774,12 @@ fn peer_names_in_segments_recursive(segments: &[&str]) -> BTreeSet<String> {
 ///     through non-cycle paths, so returning the empty set on
 ///     re-entry is safe (the non-cycle entry path computes the full
 ///     set).
-///  4. Dedupe by peer name. Suppressed names: every peer name reachable
-///     transitively in self-segments (so `(helper@1(core@1))` covers
-///     `core` and a flat `(core@1)` from descendants is dropped); the
-///     package's own canonical name (mutual-peer cycle break); and
+///  4. Dedupe by peer name, keeping the node's own segment. A name
+///     nested inside one of its segments is still listed on its own
+///     when a real descendant resolves it, as pnpm writes
+///     `d(@react-router/node@8.5.0(…)(typescript@5.9.3))(typescript@5.9.3)`.
+///     Suppressed names: the package's own canonical name (mutual-peer
+///     cycle break); and
 ///     every direct-child name of the node — pnpm's
 ///     `resolvePeersOfChildren` only bubbles up child-resolved peers
 ///     whose alias is NOT a direct child (`if (!children[alias])`), so
@@ -1731,27 +1796,32 @@ fn propagate_peer_suffixes_to_ancestors(
     // (e.g. an unresolved peer that `detect_unmet_peers` will warn
     // about) are dropped — they can't contribute cumulative peers.
     let mut forward: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut child_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (key, pkg) in &graph.packages {
         let children: Vec<String> = pkg
             .dependencies
             .iter()
+            .filter(|(n, _)| !pkg.peer_dependencies.contains_key(*n))
             .map(|(n, t)| format!("{n}@{t}"))
             .filter(|k| graph.packages.contains_key(k))
             .collect();
         forward.insert(key.clone(), children);
+        child_names.insert(key.clone(), pkg.dependencies.keys().cloned().collect());
     }
 
     // Memoized DFS. `cumulative` stores the by-name segment map per
     // package key; `visiting` is the cycle-break stack.
-    let mut cumulative: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut cumulative: BTreeMap<String, BTreeMap<String, PeerSegment>> = BTreeMap::new();
     let mut visiting: BTreeSet<String> = BTreeSet::new();
 
     fn collect(
         key: &str,
+        packages: &BTreeMap<String, LockedPackage>,
         forward: &BTreeMap<String, Vec<String>>,
-        cumulative: &mut BTreeMap<String, BTreeMap<String, String>>,
+        child_names: &BTreeMap<String, BTreeSet<String>>,
+        cumulative: &mut BTreeMap<String, BTreeMap<String, PeerSegment>>,
         visiting: &mut BTreeSet<String>,
-    ) -> BTreeMap<String, String> {
+    ) -> BTreeMap<String, PeerSegment> {
         if let Some(c) = cumulative.get(key) {
             return c.clone();
         }
@@ -1770,11 +1840,11 @@ fn propagate_peer_suffixes_to_ancestors(
         // entry. Nested segments like `(react-dom@18.2.0(react@18.2.0))`
         // are preserved as a single segment with the nested form intact.
         let self_segments = outer_paren_segments(key);
-        let mut acc: BTreeMap<String, String> = BTreeMap::new();
+        let mut acc: BTreeMap<String, PeerSegment> = BTreeMap::new();
         for seg in &self_segments {
             if let Some(name) = peer_name_from_segment(seg) {
                 acc.entry(name.to_string())
-                    .or_insert_with(|| seg.to_string());
+                    .or_insert_with(|| PeerSegment::new(seg, packages.get(key), name));
             }
         }
 
@@ -1790,12 +1860,7 @@ fn propagate_peer_suffixes_to_ancestors(
         // node key — so the union is self ∪ descendants for every node.)
 
         // Names suppressed when merging child contributions:
-        //   1. Every peer name reachable transitively in self segments —
-        //      e.g. a self segment `(helper@1.0.0(core@1.0.0))` covers
-        //      both `helper` and `core`, so a descendant flat-listing
-        //      `(core@1.0.0)` shouldn't double-emit. Pnpm lists each
-        //      peer name once; we match.
-        //   2. The package's own canonical name — for mutual-peer
+        //   1. The package's own canonical name — for mutual-peer
         //      cycles `a` peers on `b` and `b` peers on `a`, the
         //      descendant set lifts `(a@…)` back up onto `a` itself,
         //      which would write `a@1.0.0(a@…)(b@…)`. Self-listing
@@ -1803,7 +1868,7 @@ fn propagate_peer_suffixes_to_ancestors(
         //      only when this branch handles a node with no declared
         //      peers — but defensive in case future graph shapes
         //      surface a self-cycle through a peer-less node.)
-        //   3. Every DIRECT-child name of this node — pnpm's
+        //   2. Every DIRECT-child name of this node — pnpm's
         //      `resolvePeersOfChildren` builds the set that bubbles up
         //      (`unknownResolvedPeersOfChildren`) by keeping only
         //      child-resolved peers whose alias is NOT itself a direct
@@ -1815,30 +1880,21 @@ fn propagate_peer_suffixes_to_ancestors(
         //      a descendant peer that the node directly depends on
         //      would over-union onto the node's suffix (e.g. emit
         //      `mid@1.0.0(desc-peer@…)` when `desc-peer` is mid's own
-        //      direct dep — pnpm emits `mid@1.0.0`). Child keys are
-        //      `name@version(...)`; strip to the bare name.
+        //      direct dep — pnpm emits `mid@1.0.0`).
         let canonical_name = canonical_tail(key)
             .rsplit_once('@')
             .map(|(name, _ver)| name.to_string())
             .unwrap_or_default();
-        let mut suppressed: BTreeSet<String> = peer_names_in_segments_recursive(&self_segments);
+        let mut suppressed: BTreeSet<String> = child_names.get(key).cloned().unwrap_or_default();
         if !canonical_name.is_empty() {
             suppressed.insert(canonical_name);
-        }
-        if let Some(children) = forward.get(key) {
-            for child in children {
-                if let Some((child_name, _ver)) = canonical_tail(child).rsplit_once('@')
-                    && !child_name.is_empty()
-                {
-                    suppressed.insert(child_name.to_string());
-                }
-            }
         }
 
         // Child contributions.
         if let Some(children) = forward.get(key) {
             for child in children {
-                let child_peers = collect(child, forward, cumulative, visiting);
+                let child_peers =
+                    collect(child, packages, forward, child_names, cumulative, visiting);
                 for (name, seg) in child_peers {
                     if suppressed.contains(&name) {
                         continue;
@@ -1857,20 +1913,33 @@ fn propagate_peer_suffixes_to_ancestors(
     // below is deterministic.
     let pkg_keys: Vec<String> = graph.packages.keys().cloned().collect();
     for key in &pkg_keys {
-        collect(key, &forward, &mut cumulative, &mut visiting);
+        collect(
+            key,
+            &graph.packages,
+            &forward,
+            &child_names,
+            &mut cumulative,
+            &mut visiting,
+        );
     }
     for deps in graph.importers.values() {
         for dep in deps {
-            collect(&dep.dep_path, &forward, &mut cumulative, &mut visiting);
+            collect(
+                &dep.dep_path,
+                &graph.packages,
+                &forward,
+                &child_names,
+                &mut cumulative,
+                &mut visiting,
+            );
         }
     }
 
     // Build rewrite map. A package's new key is its canonical_base
-    // (`name@version`) plus the cumulative segments concatenated in
-    // peer-name lex order — same order `apply_peer_contexts_once`
-    // already produces for self segments, so when a package's
-    // cumulative is identical to its self set the rewrite is a no-op
-    // and we skip it.
+    // (`name@version`) plus the cumulative segments joined by
+    // `join_peer_segments`, as `visit_peer_context` joins self
+    // segments, so when a package's cumulative is identical to its
+    // self set the rewrite is a no-op and we skip it.
     //
     // Hashed-suffix keys (`name@version(<short-hash>)`, produced when a
     // package's own peer suffix exceeded `peersSuffixMaxLength`) are
@@ -1885,44 +1954,87 @@ fn propagate_peer_suffixes_to_ancestors(
     // If the propagated suffix itself exceeds the cap, hash it the
     // same way `visit_peer_context` does for self suffixes — keeps
     // dep_path keys bounded across the whole graph.
-    let mut rewrite: BTreeMap<String, String> = BTreeMap::new();
-    for key in &pkg_keys {
-        let Some(segments) = cumulative.get(key) else {
-            continue;
+    //
+    // A segment naming another package is that package's own propagated
+    // key, as pnpm builds every key bottom-up: `storybook`'s propagated
+    // `(@testing-library/dom@…)(vite@…)` shows inside
+    // `@storybook/builder-vite@9.1.21(storybook@9.1.21(…)(…))(vite@…)`.
+    //
+    // Git / remote-tarball (globally-shareable) packages keep a bare
+    // dep_path keyed solely by their content-pinned URL — pnpm does not
+    // append a descendant's `(peer@ver)` to a non-registry depPath. Every
+    // git/tarball key in a real pnpm-lock.yaml is bare even when its
+    // subtree resolves peers: e.g. `<pkg>@<url>` sits bare above a
+    // registry descendant like `<child>@6.5.1(@types/node@…)`.
+    // Absorbing a descendant's `(@types/node@…)` here would (a) diverge
+    // from the lockfile and (b) give the same content-identical tarball
+    // a different dep_path per consuming subtree, splitting the single
+    // shared global-virtual-store entry into duplicates (so one
+    // content-pinned singleton would load twice → "Cannot find
+    // module"). The descendant peers still propagate onto this node's
+    // *registry* ancestors through `cumulative`, so a registry parent
+    // keeps its own `(@types/node@…)` suffix; only the git/tarball node
+    // itself stays bare.
+    fn propagated_key(
+        key: &str,
+        graph: &LockfileGraph,
+        cumulative: &BTreeMap<String, BTreeMap<String, PeerSegment>>,
+        options: &PeerContextOptions,
+        cycles: &BTreeMap<String, usize>,
+        memo: &mut BTreeMap<String, String>,
+    ) -> String {
+        if let Some(done) = memo.get(key) {
+            return done.clone();
+        }
+        let (Some(pkg), Some(segments)) = (graph.packages.get(key), cumulative.get(key)) else {
+            return key.to_string();
         };
-        // Git / remote-tarball (globally-shareable) packages keep a bare
-        // dep_path keyed solely by their content-pinned URL — pnpm does not
-        // append a descendant's `(peer@ver)` to a non-registry depPath. Every
-        // git/tarball key in a real pnpm-lock.yaml is bare even when its
-        // subtree resolves peers: e.g. `<pkg>@<url>` sits bare above a
-        // registry descendant like `<child>@6.5.1(@types/node@…)`.
-        // Absorbing a descendant's `(@types/node@…)` here would (a) diverge
-        // from the lockfile and (b) give the same content-identical tarball
-        // a different dep_path per consuming subtree, splitting the single
-        // shared global-virtual-store entry into duplicates (so one
-        // content-pinned singleton would load twice → "Cannot find
-        // module"). The descendant peers still propagate onto this node's
-        // *registry* ancestors through `cumulative`, so a registry parent
-        // keeps its own `(@types/node@…)` suffix; only the git/tarball node
-        // itself stays bare.
-        if graph
-            .packages
-            .get(key)
-            .and_then(|p| p.local_source.as_ref())
-            .is_some_and(|s| s.is_globally_shareable())
-        {
-            continue;
-        }
         let canonical = canonical_tail(key);
-        if is_hashed_peer_suffix(&key[canonical.len()..]) {
-            // Original key already carries the hashed suffix `(…)` — see
-            // comment above. Its textual peer set is irrecoverable, so
-            // leave the key untouched.
-            continue;
+        if pkg
+            .local_source
+            .as_ref()
+            .is_some_and(|s| s.is_globally_shareable())
+            || is_hashed_peer_suffix(&key[canonical.len()..])
+        {
+            return key.to_string();
         }
-        let suffix: String = segments.values().cloned().collect();
+        let suffix = join_peer_segments(segments.values().map(|seg| {
+            let Some(provider) = &seg.provider else {
+                return seg.text.clone();
+            };
+            // A peer cycle keeps its providers bare inside the key, as
+            // `visit_peer_context` does and as pnpm writes it. The cycle is
+            // over contextualized keys: two contexts of one `name@version`
+            // on an acyclic chain both expand.
+            if cycles.get(provider) == cycles.get(key) {
+                return seg.text.clone();
+            }
+            format!(
+                "({})",
+                propagated_key(provider, graph, cumulative, options, cycles, memo)
+            )
+        }));
         let effective_suffix = effective_peer_suffix(&suffix, options.peers_suffix_max_length);
         let new_key = format!("{canonical}{effective_suffix}");
+        memo.insert(key.to_string(), new_key.clone());
+        new_key
+    }
+    let providers: BTreeMap<String, Vec<String>> = cumulative
+        .iter()
+        .map(|(key, segments)| {
+            let named = segments
+                .values()
+                .filter_map(|seg| seg.provider.clone())
+                .filter(|provider| graph.packages.contains_key(provider))
+                .collect();
+            (key.clone(), named)
+        })
+        .collect();
+    let cycles = strongly_connected(&pkg_keys, &providers);
+    let mut rewrite: BTreeMap<String, String> = BTreeMap::new();
+    let mut memo: BTreeMap<String, String> = BTreeMap::new();
+    for key in &pkg_keys {
+        let new_key = propagated_key(key, &graph, &cumulative, options, &cycles, &mut memo);
         if new_key != *key {
             rewrite.insert(key.clone(), new_key);
         }
@@ -1951,19 +2063,18 @@ fn propagate_peer_suffixes_to_ancestors(
                 continue;
             }
             let Some(tail) = seg
-                .strip_prefix('(')
-                .and_then(|s| s.strip_suffix(')'))
-                .and_then(|s| s.strip_prefix(name.as_str()))
+                .provider
+                .as_deref()
+                .filter(|provider| graph.packages.contains_key(*provider))
+                .and_then(|provider| provider.strip_prefix(name.as_str()))
                 .and_then(|s| s.strip_prefix('@'))
             else {
                 continue;
             };
-            if graph.packages.contains_key(&format!("{name}@{tail}")) {
-                peer_edges
-                    .entry(key.clone())
-                    .or_default()
-                    .push((name.clone(), tail.to_string()));
-            }
+            peer_edges
+                .entry(key.clone())
+                .or_default()
+                .push((name.clone(), tail.to_string()));
         }
     }
 
@@ -2508,18 +2619,15 @@ fn visit_peer_context<'g>(
     // the same version would false-positive). `dedupe-peers` is
     // applied as a post-pass over the final graph in
     // `dedupe_peer_suffixes` after cycle detection is done.
-    let suffix: String = peer_context
-        .iter()
-        .map(|(n, provider)| {
-            let cycles_back = contains_canonical_back_ref(&provider.context_tail, &canonical_base);
-            let display_v = if cycles_back {
-                canonical_tail(&provider.context_tail).to_string()
-            } else {
-                provider.suffix_tail.clone()
-            };
-            format!("({n}@{display_v})")
-        })
-        .collect();
+    let suffix = join_peer_segments(peer_context.iter().map(|(n, provider)| {
+        let cycles_back = contains_canonical_back_ref(&provider.context_tail, &canonical_base);
+        let display_v = if cycles_back {
+            canonical_tail(&provider.context_tail).to_string()
+        } else {
+            provider.suffix_tail.clone()
+        };
+        format!("({n}@{display_v})")
+    }));
     // pnpm's `peersSuffixMaxLength`: when the suffix body exceeds the
     // cap, `effective_peer_suffix` replaces the whole suffix with a
     // parenthesized short hash `(<hash>)` so the lockfile key stays
@@ -2711,6 +2819,56 @@ mod tests {
                 .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    /// Two contexts of `a@1.0.0` on one acyclic chain, `a(b(a))`, are not a peer
+    /// cycle: the inner `a` is another package, and its own propagated peer
+    /// `(z@…)` shows in the outer key, as pnpm writes it.
+    #[test]
+    fn a_namesake_on_an_acyclic_chain_still_expands() {
+        let with_key = |mut pkg: LockedPackage, key: &str, peers: &[&str]| {
+            pkg.dep_path = key.to_string();
+            for peer in peers {
+                pkg.peer_dependencies
+                    .insert((*peer).to_string(), "*".to_string());
+            }
+            pkg
+        };
+        let mut g = LockfileGraph::default();
+        g.importers.insert(
+            ".".to_string(),
+            vec![DirectDep {
+                name: "a".to_string(),
+                dep_path: "a@1.0.0(b@1.0.0(a@1.0.0))".to_string(),
+                dep_type: DepType::Production,
+                specifier: None,
+            }],
+        );
+        for p in [
+            with_key(
+                locked("a", &[("b", "1.0.0(a@1.0.0)")]),
+                "a@1.0.0(b@1.0.0(a@1.0.0))",
+                &["b"],
+            ),
+            with_key(locked("b", &[("a", "1.0.0")]), "b@1.0.0(a@1.0.0)", &["a"]),
+            locked("a", &[("k", "1.0.0(z@1.0.0)")]),
+            with_key(locked("k", &[("z", "1.0.0")]), "k@1.0.0(z@1.0.0)", &["z"]),
+            locked("z", &[]),
+        ] {
+            g.packages.insert(p.dep_path.clone(), p);
+        }
+        let out = propagate_peer_suffixes_to_ancestors(g, &PeerContextOptions::default());
+        for key in [
+            "a@1.0.0(z@1.0.0)",
+            "b@1.0.0(a@1.0.0(z@1.0.0))",
+            "a@1.0.0(b@1.0.0(a@1.0.0(z@1.0.0)))",
+        ] {
+            assert!(
+                out.packages.contains_key(key),
+                "{key} missing from {:?}",
+                out.packages.keys().collect::<Vec<_>>()
+            );
         }
     }
 
