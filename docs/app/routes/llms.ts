@@ -4,6 +4,7 @@ import { createSource, source } from 'darjeeling/page.server';
 import { pageMarkdown } from 'darjeeling/remark-sections';
 import { guides } from 'collections/server';
 import { ALL_PAGE_GROUPS, ORIGIN } from '@/lib/nav';
+import { substituteVersions } from '@/lib/remark-node-version';
 
 /** `/docs/llms.txt` — every published docs and guides page concatenated as clean Markdown. */
 export async function loader() {
@@ -35,7 +36,7 @@ export async function loader() {
     if (!entry) continue;
     seen.add(url);
     const dir = entry.section === 'docs' ? 'content/docs' : 'content/guides';
-    const raw = await readFile(pageFileFor(entry.slug, process.cwd(), dir), 'utf8');
+    const raw = await substituteVersions(await readFile(pageFileFor(entry.slug, process.cwd(), dir), 'utf8'));
     parts.push(pageMarkdown([raw], { site: ORIGIN, page: url }));
   }
 

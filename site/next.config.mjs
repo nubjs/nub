@@ -3,7 +3,7 @@ import { createMDX } from 'fumadocs-mdx/next';
 const withMDX = createMDX();
 
 const DOCS_ORIGIN = (
-  process.env.DOCS_ORIGIN || 'https://nub-docs-pullfrog.vercel.app'
+  process.env.DOCS_ORIGIN || 'https://nub-docs.vercel.app'
 ).replace(/\/$/, '');
 
 // NOTE: do not pin `outputFileTracingRoot`/`turbopack.root` to this directory to

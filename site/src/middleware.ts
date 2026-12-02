@@ -1,9 +1,33 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { DOCS_ORIGIN } from '@/lib/docs-origin';
 
-// An Accept header that names Markdown ahead of text/html (or with no text/html):
-// Claude Code, Cursor, OpenCode, Copilot, curl -H 'Accept: text/markdown'.
-const WANTS_MARKDOWN = /^(?!.*text\/html.*text\/(?:x-)?markdown).*text\/(?:x-)?markdown.*$/;
+/**
+ * Returns true when the `Accept` header explicitly asks for Markdown (`text/markdown`
+ * or `text/x-markdown`) with a quality value at least as high as `text/html` (RFC 9110).
+ * Clients like Claude Code, Cursor, OpenCode, and `curl -H 'Accept: text/markdown'`
+ * match; browsers sending `Accept: text/html,...` do not.
+ */
+function wantsMarkdown(accept: string): boolean {
+  let mdQ = -1;
+  let htmlQ = -1;
+  for (const part of accept.split(',')) {
+    const segments = part.trim().split(';');
+    const type = (segments[0] ?? '').trim().toLowerCase();
+    if (type !== 'text/markdown' && type !== 'text/x-markdown' && type !== 'text/html') continue;
+    let q = 1;
+    for (let i = 1; i < segments.length; i++) {
+      const m = /^q\s*=\s*([0-9]*\.?[0-9]+)$/i.exec(segments[i].trim());
+      if (m) {
+        q = Number.parseFloat(m[1]);
+        break;
+      }
+    }
+    if (!Number.isFinite(q) || q < 0) q = 0;
+    if (type === 'text/html') htmlQ = Math.max(htmlQ, q);
+    else mdQ = Math.max(mdQ, q);
+  }
+  return mdQ > 0 && mdQ >= htmlQ;
+}
 
 // Static file paths served by the Darjeeling origin (handled by next.config.mjs rewrites).
 const DOCS_FILE_EXT = /\.(?:css|js|json|png|jpg|jpeg|webp|svg|ico|woff2?|xml|txt|md|webmanifest)$/i;
@@ -29,7 +53,7 @@ export function middleware(req: NextRequest) {
     const cleanPath = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
 
     // Content negotiation: agents asking for text/markdown get the page's prerendered `.md`.
-    if (WANTS_MARKDOWN.test(accept)) {
+    if (wantsMarkdown(accept)) {
       const mdPath =
         cleanPath === '/docs'
           ? '/docs/index.md'
@@ -53,7 +77,7 @@ export function middleware(req: NextRequest) {
 
   // Blog content negotiation (`Accept: text/markdown`) and `?hn` alternate titles.
   if (pathname.startsWith('/blog/')) {
-    if (WANTS_MARKDOWN.test(accept)) {
+    if (wantsMarkdown(accept)) {
       const slug = pathname.slice('/blog'.length);
       return NextResponse.rewrite(new URL(`/llms/blog${slug}.mdx`, req.url));
     }

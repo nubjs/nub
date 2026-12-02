@@ -23,20 +23,27 @@ function latestNode(): Promise<NodeVersion> {
   return (cached ??= getLatestNode());
 }
 
+function applyVersionSubstitutions(value: string, full: string, major: string): string {
+  return value
+    .split('{{NODE_VERSION}}').join(full)
+    .split('{{NODE_MAJOR}}').join(major)
+    .split('{{NUB_VERSION}}').join(NUB_VERSION);
+}
+
+/** Resolve `{{NODE_VERSION}}`, `{{NODE_MAJOR}}`, and `{{NUB_VERSION}}` in raw Markdown/MDX text. */
+export async function substituteVersions(source: string): Promise<string> {
+  const { full, major } = await latestNode();
+  return applyVersionSubstitutions(source, full, major);
+}
+
 export function remarkNodeVersion() {
   return async (tree: unknown): Promise<void> => {
     const { full, major } = await latestNode();
-    const substitute = (value: string): string =>
-      value
-        .split('{{NODE_VERSION}}').join(full)
-        .split('{{NODE_MAJOR}}').join(major)
-        .split('{{NUB_VERSION}}').join(NUB_VERSION);
-
     const walk = (node: unknown): void => {
       if (!node || typeof node !== 'object') return;
       const n = node as { type?: string; value?: unknown; children?: unknown[] };
       if ((n.type === 'code' || n.type === 'inlineCode') && typeof n.value === 'string') {
-        n.value = substitute(n.value);
+        n.value = applyVersionSubstitutions(n.value, full, major);
       }
       if (Array.isArray(n.children)) for (const child of n.children) walk(child);
     };
