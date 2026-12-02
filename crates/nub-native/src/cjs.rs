@@ -38,9 +38,9 @@
 //!   condition in place of `import` (transform-core `requireSideContext`), so it
 //!   reaches the copy of a dual package the file's `require()` calls reach. Where
 //!   that copy is CommonJS, its namespace is built from its `module.exports`,
-//!   unless the `import` target wraps it (transform-core `separateImportBuild`).
-//!   Only a JSON file imported without its attribute, which `import()` refuses, is
-//!   required, as `tsc`'s `import()` does.
+//!   unless the `import` target only re-exports it (transform-core
+//!   `separateImportBuild`). Only a JSON file imported without its attribute, which
+//!   `import()` refuses, is required, as `tsc`'s `import()` does.
 //! - An import attribute `type` other than `json` loads the file as that type
 //!   (preload-common `requireTyped`); `tsc` drops the attribute.
 //! - Top-level `this` is `undefined`, as in the ES module, not `module.exports`.

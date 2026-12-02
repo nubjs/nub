@@ -809,10 +809,11 @@ function importSideFile(request, parentPath) {
 // scanner finds there, and makes `module.exports` the default, which is not the
 // shape that build has: `axios`'s `create` and a compiled build's `default` go
 // missing. Such an `import()` takes its namespace from the copy's `module.exports`
-// (`requiredCopySource`): `{ file, wrapper: false }`. An ES module build that
-// imports the package's CommonJS files is a wrapper around that copy (tslib, ws,
-// chai 4), so it loads no second copy and the `import()` gets it as Node would:
-// `{ file, wrapper: true }`. Null for anything else, which stays a real `import()`.
+// (`requiredCopySource`): `{ file, wrapper: false }`. An ES module build that only
+// re-exports the package's CommonJS files is a wrapper around that copy (tslib,
+// ws, chai 4), so it loads no second copy and the `import()` gets it as Node
+// would: `{ file, wrapper: true }`. Null for anything else, which stays a real
+// `import()`.
 const separateBuilds = new Map();
 export function separateImportBuild(request, parentPath, requireTarget) {
   __ensureBuiltins();
@@ -824,7 +825,7 @@ export function separateImportBuild(request, parentPath, requireTarget) {
     const side = ext === ".js" || ext === ".cjs" ? importSideFile(request, parentPath) : null;
     const file = side === null ? null : cjsRealPath(side);
     if (file !== null && file !== cjsRealPath(requireTarget) && isCommonJsFile(requireTarget)) {
-      build = { file, wrapper: importsCommonJs(file) };
+      build = { file, wrapper: wrapsCommonJs(file) };
     }
     separateBuilds.set(key, build);
   }
@@ -842,16 +843,17 @@ function isCommonJsFile(file) {
   }
 }
 
-// Whether the ES module `file` statically imports a CommonJS file by a relative
-// specifier. A scan rather than a parse: a miss leaves the copy's namespace, and a
-// false hit imports the build for real, which is what an `import()` did before.
-function importsCommonJs(file) {
+// Whether the ES module `file` declares no function or class and every relative
+// import in it names a CommonJS file. An ES module build that imports one shared
+// CommonJS helper beside its own code (Rollup's `../native.js`) is not a wrapper.
+// A scan rather than a parse, so it errs toward a miss, which leaves the copy's
+// namespace: a false hit would load a second copy of the package.
+function wrapsCommonJs(file) {
   let source;
   try { source = readFileSync(file, "utf8"); } catch { return false; }
-  for (const match of source.matchAll(/\b(?:from|import)\s*(["'])(\.\.?\/[^"'\n]*)\1/g)) {
-    if (isCommonJsFile(join(dirname(file), match[2]))) return true;
-  }
-  return false;
+  if (/\bfunction\b|\bclass\b|=>/.test(source)) return false;
+  const specifiers = [...source.matchAll(/\b(?:from|import)\s*(["'])(\.\.?\/[^"'\n]*)\1/g)];
+  return specifiers.length > 0 && specifiers.every((match) => isCommonJsFile(join(dirname(file), match[2])));
 }
 
 // The ES module an `import()` of such a package gets: its required copy's

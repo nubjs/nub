@@ -605,6 +605,24 @@
       "stdout": "default,helper true Server,Sock,default true"
     },
     {
+      "name": "import() of a package whose ES module build only shares a CommonJS helper gets the required copy",
+      "files": {
+        "package.json": "{\"dependencies\":{\"shared\":\"*\"}}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/shared/package.json": "{\"name\":\"shared\",\"exports\":{\".\":{\"import\":\"./es/index.js\",\"require\":\"./cjs/index.js\"}}}",
+        "node_modules/shared/native.js": "module.exports = { loads: (globalThis.nativeLoads = (globalThis.nativeLoads || 0) + 1) };\n",
+        "node_modules/shared/cjs/index.js": "require(\"../native.js\");\nexports.make = function make() {};\n",
+        "node_modules/shared/es/package.json": "{\"type\":\"module\"}",
+        "node_modules/shared/es/index.js": "export { make } from \"./impl.js\";\nimport \"../native.js\";\n",
+        "node_modules/shared/es/impl.js": "export function make() {}\n",
+        "main.ts": "import { make } from \"shared\";\nimport(\"shared\").then((m: any) => console.log(make === m.make, (globalThis as any).nativeLoads));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "true 1"
+    },
+    {
       "name": "a compiled entry is the main module, with or without an --import",
       "files": {
         "package.json": "{}",
