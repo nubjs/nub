@@ -121,15 +121,17 @@ These files stay ES modules:
 
 Default imports follow `esModuleInterop`, as in `tsc`. When the tsconfig leaves it unset, Nub uses the installed TypeScript's default, which is off in TypeScript 5 and on from 6.
 
-A dynamic `import()` stays a real import, so it loads what it would load in an ES module.
+A dynamic `import()` stays a real import, and reaches the same copy of a package as a static import.
 
 Some things work as they do in `tsc`'s output, not as in an ES module:
 
+- A package's `exports` and `imports` resolve with the `require` condition, not `import`.
 - A default import of a module that sets `__esModule` but exports no `default` is `undefined`.
+- A JSON import needs no `with { type: "json" }`.
 - A static import of a package that ships only ES modules needs a Node whose `require()` loads them: 20.19 or later, or 22.12 or later.
 - An import used before its line runs throws, since each `require()` runs where its import was.
-- A top-level declaration named `require`, `module` or `exports` is a syntax error.
-- A stack frame for a call to an imported function points at the call's parenthesis.
+- A top-level declaration named `require`, `module`, `exports`, `__filename` or `__dirname` is a syntax error.
+- A stack frame for a call through an import or an exported `const` points at the call's parenthesis.
 - Hooks registered with `module.register()` don't see static imports, as with any `require()`. Hooks from `module.registerHooks()` do.
 
 ## Choosing a tsconfig

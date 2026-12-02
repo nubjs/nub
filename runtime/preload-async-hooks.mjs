@@ -92,7 +92,8 @@ let utilRateShimsEnabled = true;
 // without source on 20.6-20.10 and for an ES module on 20.19-22.14
 // (`cjsCache.get(job.url)` is undefined). A user's loader keeps the source: it is
 // what that loader reads and may rewrite, as it does under plain Node. A file
-// compiled to CommonJS never needs this; its import is a facade
+// compiled to CommonJS goes back the same way when it is the entry, so its stack
+// traces end where `tsc`'s output's do; imported anywhere else it gets a facade
 // (transform-core `forImport`).
 // `mainEntryUrl` is undefined until Node resolves the entry, then null once handled.
 let cjsEntryHandoff = false;
@@ -182,18 +183,17 @@ export async function load(url, context, nextLoad) {
     entryLoad = null;
     port.postMessage(url);
   }
-  const result = noteRuntimeV8FlagSource(await loadInner(url, context, nextLoad));
-  if (url === mainEntryUrl) {
-    mainEntryUrl = null;
-    if (result?.format === "commonjs" && result.source != null &&
-        TRANSPILE_EXTS.has(extname(url)) && !isDependency(url)) {
-      return { format: "commonjs", source: null, shortCircuit: true };
-    }
+  const entry = url === mainEntryUrl;
+  if (entry) mainEntryUrl = null;
+  const result = noteRuntimeV8FlagSource(await loadInner(url, context, nextLoad, entry));
+  if (entry && result?.format === "commonjs" && result.source != null &&
+      TRANSPILE_EXTS.has(extname(url)) && !isDependency(url)) {
+    return { format: "commonjs", source: null, shortCircuit: true };
   }
   return result;
 }
 
-async function loadInner(url, context, nextLoad) {
+async function loadInner(url, context, nextLoad, entry) {
   // Import Text (attribute-keyed): honor `with { type: "text" }` on ANY extension,
   // checked BEFORE extension dispatch so `import s from "./c.yaml" with {type:"text"}`
   // returns the raw text, not parsed YAML. shortCircuits, so Node never runs its own
@@ -220,8 +220,9 @@ async function loadInner(url, context, nextLoad) {
     // native call (nub's addon), available on every supported Node — no parser
     // warm-up needed (the old `await ensureParser()` for the ESM-only oxc-parser
     // is gone with the package). Every load here is the ES module loader's, so a file
-    // compiled to CommonJS gets its facade.
-    return forImport(url, loadTranspile(url, ext));
+    // compiled to CommonJS gets its facade, unless it is the entry handed back above.
+    const transpiled = loadTranspile(url, ext);
+    return entry ? transpiled : forImport(url, transpiled);
   }
   // Project-source plain JS: transpile ONLY when it carries transformable syntax. A
   // no-op plain-JS file returns null and falls through to `nextLoad` — Node's own
