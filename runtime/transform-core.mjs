@@ -983,10 +983,10 @@ export function resolveCjsPath(request, parentPath, lookupPaths) {
   return resolveTs(request, parentPath || "", lookupPaths);
 }
 
-// A file the additive resolution found for a `require()`, keyed as Node keys it:
-// realpathed unless symlinks are preserved (`--preserve-symlinks-main` for the
-// entry). Node joins a request lexically, so `..` steps out of a link as spelled,
-// and only the file it lands on is realpathed.
+// A file Nub found for a `require()`, keyed as Node keys it: joined as spelled,
+// then realpathed unless symlinks are preserved (`--preserve-symlinks-main` for
+// the entry). Node joins a request lexically, so `..` steps out of a link as
+// spelled, and only the file it lands on is realpathed.
 export function cjsRealPath(file, isMain = false) {
   if (isMain ? PRESERVE_SYMLINKS_MAIN : PRESERVE_SYMLINKS) return file;
   try {
