@@ -688,6 +688,36 @@
       "since": "22.12.0"
     },
     {
+      "name": "a static import of an .mts with require(esm) turned off",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "dep.mts": "export const x: number = 3;\n",
+        "main.ts": "import { x } from \"./dep.mts\";\nconsole.log(x);\n"
+      },
+      "args": [
+        "--no-experimental-require-module",
+        "main.ts"
+      ],
+      "stdout": "3",
+      "since": "20.19.0"
+    },
+    {
+      "name": "an export * with an empty attribute clause reaches an ES importer",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "dep.ts": "export const n = 42;\n",
+        "lib.ts": "export * from \"./dep.ts\" with {};\n",
+        "main.mjs": "import { n } from \"./lib.ts\";\nconsole.log(n);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "42",
+      "since": "20.10.0"
+    },
+    {
       "name": "the import-only standalone loader runs the files as ES modules",
       "files": {
         "package.json": "{}",

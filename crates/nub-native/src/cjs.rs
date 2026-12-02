@@ -1329,7 +1329,7 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                     } else {
                         // A JSON or text module has only a default export, which
                         // `export *` leaves out, so an ES importer gets nothing from it.
-                        if decl.with_clause.is_none() {
+                        if attribute_type(decl.with_clause.as_deref()).is_none() {
                             self.star_sources.push(source.to_string());
                         }
                         format!(
