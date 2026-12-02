@@ -718,6 +718,69 @@
       ]
     },
     {
+      "name": "import() of an .mts whose JavaScript ES module dependency imports a package by its main shares it with a static import",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/lod/package.json": "{\"name\":\"lod\",\"main\":\"main\"}",
+        "node_modules/lod/main.js": "exports.value = \"lod\";\n",
+        "bridge.mjs": "export { value } from \"lod\";\n",
+        "outer.mts": "export const state = {};\n(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\nexport { value } from \"./bridge.mjs\";\n",
+        "consumer.ts": "export { state } from \"./outer.mts\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((a: any) => import(\"./consumer\").then((b: any) => console.log(a.state === b.state, (globalThis as any).runs, a.value)));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "true 1 lod",
+      "requireEsm": true,
+      "nodes": [
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of an .mts whose JavaScript ES module dependency imports a default-only export shares it with a static import",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/dflt/package.json": "{\"name\":\"dflt\",\"type\":\"module\",\"exports\":{\".\":{\"default\":\"./x.js\"}}}",
+        "node_modules/dflt/x.js": "export const value = \"dflt\";\n",
+        "bridge.mjs": "export { value } from \"dflt\";\n",
+        "outer.mts": "export const state = {};\n(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\nexport { value } from \"./bridge.mjs\";\n",
+        "consumer.ts": "export { state } from \"./outer.mts\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((a: any) => import(\"./consumer\").then((b: any) => console.log(a.state === b.state, (globalThis as any).runs, a.value)));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "true 1 dflt",
+      "requireEsm": true,
+      "nodes": [
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of an .mts whose JavaScript ES module dependency imports text",
+      "files": {
+        "package.json": "{\"imports\":{\"#leaf\":\"./leaf.mjs\"}}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "leaf.mjs": "export const value = \"leaf\";\n",
+        "bridge.mjs": "export { default as raw } from \"#leaf\" with { type: \"text\" };\n",
+        "outer.mts": "export { raw } from \"./bridge.mjs\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => console.log(JSON.stringify(m.raw)), (e: any) => console.log(e.code));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "\"export const value = \\\"leaf\\\";\\n\"",
+      "since": "20.10.0",
+      "before": "22.15.0",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
       "name": "import() of a compiled file runs a turn later, as tsc's output does",
       "files": {
         "package.json": "{}",
