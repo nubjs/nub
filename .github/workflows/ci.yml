@@ -120,6 +120,7 @@ jobs:
               - 'site/public/skill.md'
             site:
               - 'site/**'
+              - 'docs/**'
             types:
               - 'npm/nub-types/**'
             # Gates the docs-links job's three NON-site steps — `soak`, `tools:check`
@@ -1787,7 +1788,15 @@ jobs:
           # Matches the Vercel project's configured Node major (24.x).
           node-version: "24"
           cache: "pnpm"
-          cache-dependency-path: site/pnpm-lock.yaml
+          cache-dependency-path: |
+            site/pnpm-lock.yaml
+            docs/pnpm-lock.yaml
+      - name: Install docs deps
+        run: pnpm install --frozen-lockfile
+        working-directory: docs
+      - name: docs build
+        run: pnpm run build
+        working-directory: docs
       - name: Install site deps
         run: pnpm install --frozen-lockfile
         working-directory: site

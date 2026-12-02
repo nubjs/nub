@@ -94,7 +94,7 @@ Before pushing, run the pre-push verification loop: incremental build → the ex
 
 ## Step 3b — Update docs if the fix changes user-facing behavior
 
-If a user observes the change — a flag's effect, a default, an error message, a formerly-broken feature that now works — update `site/content/docs/` in the same PR. The fix is not done until docs reflect it.
+If a user observes the change — a flag's effect, a default, an error message, a formerly-broken feature that now works — update `docs/content/docs/` in the same PR. The fix is not done until docs reflect it.
 
 ## Step 4 — Open the PR, referencing the issue
 
@@ -161,7 +161,7 @@ In practice the `release` skill's Step 5 executes this in bulk across the whole 
 | Size | Answer it · Small fix (default — just fix it, no sub-agents) · Real change (≤1 agent + ≤1 reviewer) · Big (full orchestrator shape) |
 | Acknowledge | `gh issue comment <n> --body "Investigating."` — exactly that, nothing more (external only) |
 | Fix | in a worktree off `origin/main`; machinery scaled to the size; pre-push loop green; add a regression test |
-| Docs | Update `site/content/docs/` if behavior changed — same PR as the fix |
+| Docs | Update `docs/content/docs/` if behavior changed — same PR as the fix |
 | PR | `gh pr create` with `Closes #<n>` in the body; report the URL; don't self-merge |
 | On merge | `gh issue comment <n> --body "Fixed in #<pr>…"` (or `gh issue close --comment` if not auto-closed) |
 | On release | `gh issue comment <n> --body "Shipped in v<ver>: <release URL>"` (via the `release` skill) |

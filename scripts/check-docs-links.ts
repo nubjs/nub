@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // check-docs-links — validate every internal docs link + #anchor in
-// site/content/docs/** resolves to a real page and a real heading.
+// docs/content/docs/** resolves to a real page and a real heading.
 //
 // Runs under BOTH plain Node (type-stripping) and nub:
 //   node scripts/check-docs-links.ts
@@ -36,25 +36,24 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
-const DOCS_ROOT = join(REPO_ROOT, "site", "content", "docs");
+const DOCS_ROOT = join(REPO_ROOT, "docs", "content", "docs");
 
 // github-slugger slugifies headings identically to the rendered site (it is
-// fumadocs-core's heading-slug dependency, pinned to the SAME version in
-// site/package.json so anchor matching stays byte-exact). It is an EXPLICIT
-// devDependency of the site workspace, so it links into site/node_modules and
-// resolves with a plain require — no pnpm virtual-store scanning. github-slugger
-// is ESM-only ("type":"module"); Node 22+/24 require(esm) returns its default
-// export. Resolving from site/ keeps it independent of the repo-root install.
+// the heading-slug dependency shared with the docs app and site workspace so
+// anchor matching stays byte-exact). Resolving from docs/ or site/ keeps it
+// independent of the repo-root install.
 function resolveGithubSlugger(): any {
   try {
     return require(
-      require.resolve("github-slugger", { paths: [join(REPO_ROOT, "site")] }),
+      require.resolve("github-slugger", {
+        paths: [join(REPO_ROOT, "docs"), join(REPO_ROOT, "site")],
+      }),
     ).default;
   } catch (err) {
     console.error(
-      "check-docs-links: could not resolve github-slugger from site/node_modules.",
+      "check-docs-links: could not resolve github-slugger from docs/ or site/ node_modules.",
     );
-    console.error("Run `pnpm install` in site/ first.");
+    console.error("Run `pnpm install` in docs/ or site/ first.");
     console.error(String((err as Error)?.message ?? err));
     process.exit(2);
   }

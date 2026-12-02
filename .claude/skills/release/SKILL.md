@@ -48,7 +48,7 @@ git log "$PREV"..HEAD --oneline               # the full changeset since the las
 ```
 
 - Confirm the targeted fixes are all present in `$PREV..HEAD` and each is CI-green on `main`. If one is red or still converging, STOP and slip it to the next patch.
-- **Confirm docs are current** — a shipped feature whose `site/content/docs/` lags is a release blocker.
+- **Confirm docs are current** — a shipped feature whose `docs/content/docs/` lags is a release blocker.
 - **Invoke the `type-declarations` skill and complete its mandatory release audit.** Reconcile every user-visible runtime change in `$PREV..HEAD` with TypeScript / `@types/node` ownership or an updated, fixture-tested, packed `@nubjs/types`. Missing or unverified declarations are a release blocker.
 - Pick the next version: patch-bump `$PREV`, dropping the leading `v`.
 - Keep the `git log` output — raw material for Steps 4 and 5. For `vendor/aube/**` changes, note the user-facing effect, not the diff.
