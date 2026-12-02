@@ -436,12 +436,12 @@
       ]
     },
     {
-      "name": "import() of an ES module from a CommonJS script imports it, with stack traces off",
+      "name": "import() of an ES module from a CommonJS script an ES module imports, with stack traces off",
       "files": {
         "package.json": "{}",
         "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
-        "leaf.mjs": "export const value = 42;\n",
         "pass.mjs": "import { register } from \"node:module\";\nregister(\"data:text/javascript,export async function resolve(s,c,n){return n(s,c)}\");\n",
+        "leaf.mjs": "export const value = 42;\n",
         "script.ts": "Error.stackTraceLimit = 0;\nmodule.exports = import(\"./leaf.mjs\").then((m: any) => m.value);\n",
         "main.mjs": "import p from \"./script.ts\";\nconsole.log(await p);\n"
       },
@@ -459,6 +459,35 @@
       ],
       "nodes": [
         "20.11.0",
+        "22.13.0",
+        "22.22.2"
+      ]
+    },
+    {
+      "name": "import() of a CommonJS file that requires an ES module, from a CommonJS script an ES module imports",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "pass.mjs": "import { register } from \"node:module\";\nregister(\"data:text/javascript,export async function resolve(s,c,n){return n(s,c)}\");\n",
+        "leaf.mjs": "export const value = 42;\n",
+        "bridge.cjs": "exports.value = require(\"./leaf.mjs\").value;\n",
+        "script.ts": "module.exports = import(\"./bridge.cjs\").then((m: any) => m.value);\n",
+        "main.mjs": "import p from \"./script.ts\";\nconsole.log(await p);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "42",
+      "also": [
+        [
+          "--import",
+          "./pass.mjs",
+          "main.mjs"
+        ],
+        "42"
+      ],
+      "requireEsm": true,
+      "nodes": [
         "22.13.0",
         "22.22.2"
       ]

@@ -122,7 +122,7 @@ These files stay ES modules:
 
 Default imports follow `esModuleInterop`, as in `tsc`. When the tsconfig leaves it unset, Nub uses the installed TypeScript's default, which is off in TypeScript 5 and on from 6.
 
-A dynamic `import()` is a `require()` a turn later, as in `tsc`'s output, so it reaches the same copy of a package as a static import. Where `require()` refuses an ES module with `ERR_REQUIRE_ESM` or `ERR_REQUIRE_ASYNC_MODULE`, the `import()` loads that file as an ES module instead. So does an `import()` of a package or `#` specifier whose only target is under `import`. An `import()` of a URL, or with import attributes, is a real import.
+A dynamic `import()` is a `require()` a turn later, as in `tsc`'s output, so it reaches the same copy of a package as a static import. An `import()` of an ES module is a real import, and so is one of a package or `#` specifier whose only target is under `import`, of a URL, or with import attributes.
 
 Some things work as they do in `tsc`'s output, not as in an ES module:
 

@@ -815,9 +815,10 @@ export const IMPORT_TARGET = "nub.importTarget";
 export function requireLoadsEsModule(file, commonJsForRequire) {
   __ensureBuiltins();
   if (!isAbsolute(file)) return false;
-  const ext = extname(file);
+  const url = pathToFileURL(file).href;
+  const ext = extname(url);
   if (TRANSPILE_EXTS.has(ext)) return requireTargetIsEsm(file, ext, { commonJsForRequire });
-  const format = nodeFileFormat(pathToFileURL(file).href);
+  const format = nodeFileFormat(url);
   return format === "module" || format === "wasm";
 }
 

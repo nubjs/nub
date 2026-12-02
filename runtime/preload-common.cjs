@@ -58,7 +58,7 @@ const getBuiltin = typeof compileBootstrap?.getBuiltin === "function"
 const module_ = getBuiltin("node:module");
 const { readdirSync, existsSync } = getBuiltin("node:fs");
 const { fileURLToPath, pathToFileURL } = getBuiltin("node:url");
-const { join, dirname, extname: pathExtname, resolve: pathResolve } = getBuiltin("node:path");
+const { join, dirname, extname: pathExtname, isAbsolute: pathIsAbsolute, resolve: pathResolve } = getBuiltin("node:path");
 
 // Hide nub's ARGV-only V8 flags from `process.execArgv`, FIRST — before any user
 // code, and before anything here can hand the array out.
@@ -2958,6 +2958,16 @@ function installCommonJsLoader(core) {
   // `require()` resolution Node refuses (an `imports` or `exports` entry with no
   // `require` side, or the classic tier's refusal of an ES module `.ts`), get the
   // specifier itself, which Node resolves as an import.
+  //
+  // A `require` with no `cache` is the one Node gives CommonJS that its ES module
+  // loader runs from source (a CommonJS script an ES module imports, before Node 26).
+  // It loads through that loader, which has its own formats (a data file, a linked
+  // package's TypeScript and the compiled file's facade are ES modules there), and
+  // before 22.23 it throws reading `exports` once it has run an ES module, there or
+  // deeper in a CommonJS file's graph. An import goes through the same loader to the
+  // same modules and hooks, so there every file it can import is imported, as it was
+  // before the emit; JSON and addons, which that `require` loads without it, stay
+  // `require()` calls.
   ObjectDefineProperty(globalThis, SymbolFor(core.IMPORT_TARGET), {
     value: function importTarget(require, specifier) {
       if (RegExpPrototypeTest(URL_SPECIFIER, specifier) && !StringPrototypeStartsWith(specifier, "node:")) {
@@ -2968,6 +2978,11 @@ function installCommonJsLoader(core) {
         file = require.resolve(specifier);
       } catch (error) {
         return isResolveRefusal(errorCode(error)) ? specifier : null;
+      }
+      if (!pathIsAbsolute(file)) return null;
+      if (require.cache === undefined) {
+        const ext = pathExtname(file);
+        return ext === ".json" || ext === ".node" ? null : pathToFileURL(file).href;
       }
       return core.requireLoadsEsModule(file, ESM_VIA_COMMONJS) ? pathToFileURL(file).href : null;
     },
