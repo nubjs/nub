@@ -331,11 +331,12 @@ ROOT="$SKILLS_ROOT"
 [ -n "$ROOT" ] || exit 0
 [ -d "$ROOT/site" ] || exit 0
 
-# Decide whether the pushed range touches site/**. FAIL SAFE, matching the
-# matrix-plan job's philosophy in ci.yml: a range we cannot resolve runs the
+# Decide whether the pushed range touches site/** or docs/**. FAIL SAFE, matching
+# the matrix-plan job's philosophy in ci.yml: a range we cannot resolve runs the
 # check rather than skipping it. Skipping costs a broken deployment; running
-# costs 20 seconds.
+# costs ~20 seconds.
 site_touched=0
+docs_touched=0
 undecidable=0
 while read -r _local_ref local_sha _remote_ref remote_sha; do
   # An all-zero local sha is a branch deletion — nothing to build.
@@ -350,18 +351,20 @@ while read -r _local_ref local_sha _remote_ref remote_sha; do
     undecidable=1
     continue
   fi
-  changed=$(git diff --name-only "$base" "$local_sha" -- site/ 2>/dev/null) || undecidable=1
-  [ -n "$changed" ] && site_touched=1
+  changed_site=$(git diff --name-only "$base" "$local_sha" -- site/ 2>/dev/null) || undecidable=1
+  [ -n "$changed_site" ] && site_touched=1
+  changed_docs=$(git diff --name-only "$base" "$local_sha" -- docs/ 2>/dev/null) || undecidable=1
+  [ -n "$changed_docs" ] && docs_touched=1
 done <<PUSHREFS
 $PUSH_REFS
 PUSHREFS
 
-[ "$site_touched" = 1 ] || [ "$undecidable" = 1 ] || exit 0
+[ "$site_touched" = 1 ] || [ "$docs_touched" = 1 ] || [ "$undecidable" = 1 ] || exit 0
 
 # Code-block width, before the build. An over-long fenced line gives the docs a
-# horizontal scrollbar, which `next build` is perfectly happy about — so nothing
-# else catches it. Pure Node with no dependencies, so it runs even in a worktree
-# whose site deps are absent, and it costs milliseconds.
+# horizontal scrollbar, which neither build rejects — so nothing else catches it.
+# Pure Node with no dependencies, so it runs even in a worktree whose deps are
+# absent, and it costs milliseconds.
 if [ -f "$ROOT/site/scripts/lint-code-line-length.mjs" ]; then
   if ! (cd "$ROOT/site" && node scripts/lint-code-line-length.mjs) >&2; then
     cat >&2 <<'MSG'
@@ -374,6 +377,40 @@ MSG
     exit 1
   fi
 fi
+
+if { [ "$docs_touched" = 1 ] || [ "$undecidable" = 1 ]; } && [ -d "$ROOT/docs" ]; then
+  if [ ! -x "$ROOT/docs/node_modules/.bin/vite" ]; then
+    if ! command -v pnpm >/dev/null 2>&1; then
+      echo "pre-push: docs/ changed, but docs deps are absent and pnpm is not on PATH — skipping." >&2
+      echo "          CI's 'Site build' job is the backstop for anything reaching main." >&2
+    else
+      echo "pre-push: docs/ changed — installing docs deps (first run in this worktree)…"
+      if ! (cd "$ROOT/docs" && pnpm install --frozen-lockfile) >/dev/null 2>&1; then
+        echo "pre-push: docs dep install failed — skipping the build rather than blocking the push." >&2
+        echo "          Run it by hand to see why:  (cd docs && pnpm install)" >&2
+      fi
+    fi
+  fi
+  if [ -x "$ROOT/docs/node_modules/.bin/vite" ]; then
+    echo "pre-push: docs/ changed — running \`pnpm run build\` in docs/ (the build Vercel runs)…"
+    LOG=$(mktemp) || exit 0
+    if (cd "$ROOT/docs" && pnpm run build) >"$LOG" 2>&1; then
+      rm -f "$LOG"
+    else
+      echo >&2
+      tail -40 "$LOG" >&2
+      rm -f "$LOG"
+      cat >&2 <<'MSG'
+
+pre-push: DOCS BUILD FAILED — pushing this would break the Vercel docs deployment.
+          Fix it, or bypass with:  git push --no-verify
+MSG
+      exit 1
+    fi
+  fi
+fi
+
+[ "$site_touched" = 1 ] || [ "$undecidable" = 1 ] || exit 0
 
 if [ ! -x "$ROOT/site/node_modules/.bin/next" ]; then
   if ! command -v pnpm >/dev/null 2>&1; then

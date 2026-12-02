@@ -1,0 +1,53 @@
+import { type ReactNode } from 'react';
+/** A page of the list. `code` writes its title as code, as a page named for a file is (`.reylo.yaml`); `chip` shows a right-aligned mono command/file chip beside its title (`nub install`, `nub.jsonc`); `badge` shows a quiet pill beside its name, such as `Preview`; `external` marks a page that leaves the docs, with the links' ↗. */
+export type PageListEntry = {
+    title: string;
+    href: string;
+    code?: boolean;
+    chip?: string;
+    badge?: string;
+    external?: boolean;
+};
+/** A page of a group. `items` are the pages under it, listed after it a level in. */
+export type PageListItem = PageListEntry & {
+    items?: PageListEntry[];
+};
+/** Every page of the list in reading order: each page, then the pages under it. */
+export declare const pagesOf: (groups: PageListGroup[]) => PageListEntry[];
+/** A group of pages, under a label or, with none, the list's main run. */
+export type PageListGroup = {
+    label?: string;
+    items: PageListItem[];
+};
+/** The page list a site with several pages shows in its left column. */
+export type PageList = {
+    groups: PageListGroup[];
+    /** Links away from the docs, under a hairline at the foot of the list. */
+    links?: PageListItem[];
+    /** The label over the links, as a group's label. */
+    linksLabel?: string;
+    /** The address of the page being read, which the list marks. */
+    current: string;
+};
+/**
+ * The left column: the name, the search field on a site with search, then the pages and after them
+ * the links away from the docs, the theme switch and the note under the repository's link, all of
+ * which scroll together, the name with the pages rather than pinned over them, and the foot rather
+ * than pinned to the column's foot.
+ */
+export declare function PageListColumn({ list, brand, github }: {
+    list: PageList;
+    brand: ReactNode;
+    github: string;
+}): import("react").JSX.Element;
+/**
+ * Below 64rem, where the left column is gone: the left end of the sticky strip above the page, the
+ * current page's name, which opens the same list full screen. The strip's other half is the
+ * headings' popover, whose trigger leaves room for this button (style.css).
+ */
+export declare function PageListMenu({ list, brand, github, title }: {
+    list: PageList;
+    brand: ReactNode;
+    github: string;
+    title: string;
+}): import("react").JSX.Element;

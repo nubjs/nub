@@ -58,7 +58,7 @@ Before you push, run `make verify`. It checks formatting and every lockfile, run
 
 ## Docs
 
-- A change that users can see also updates its page in `site/content/docs/`. A new page for a feature that hasn't been released yet needs `unpublished: true` in its frontmatter. For a quick check, run `pnpm run typecheck` in `site/`. The pre-push hook runs the full `next build`.
+- A change that users can see also updates its page in `docs/content/docs/`. A new page for a feature that hasn't been released yet needs `unpublished: true` in its frontmatter. For a quick check, run `pnpm run build` in `docs/` or `pnpm run typecheck` in `site/`. The pre-push hook runs the full build for whichever tree changed.
 - `wiki/` is a [lat.md](https://github.com/1st1/lat.md) graph of design notes and research, and it links into the source code. If you rename something it links to, fix the link in the same commit. `nub run lat:check` lists broken links, and the pre-push hook and CI run it too.
 - Write "Nub" in prose. Lowercase `nub` is only for the command and for file and package names, in backticks.
 

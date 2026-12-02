@@ -1,18 +1,12 @@
 import type { MetadataRoute } from 'next';
-import { source, blog } from '@/lib/source';
+import { blog } from '@/lib/source';
+import { getPublishedDocs, getPublishedGuides } from '@/lib/docs-manifest';
 
 const SITE = 'https://nubjs.com';
 
-// Fully static — the URL set only changes on rebuild.
 export const dynamic = 'force-static';
 export const revalidate = false;
 
-/**
- * XML sitemap covering every indexable HTML route: the marketing home, the blog
- * index, every blog post, and every docs page. The AI-readable `.mdx` / `.txt`
- * routes are intentionally omitted — they are agent endpoints, not pages we want
- * search engines to index as content.
- */
 export default function sitemap(): MetadataRoute.Sitemap {
   const now = new Date();
 
@@ -21,11 +15,18 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { url: `${SITE}/blog`, lastModified: now, changeFrequency: 'weekly', priority: 0.6 },
   ];
 
-  const docsRoutes: MetadataRoute.Sitemap = source.getPages().map((page) => ({
+  const docsRoutes: MetadataRoute.Sitemap = getPublishedDocs().map((page) => ({
     url: `${SITE}${page.url}`,
     lastModified: now,
     changeFrequency: 'weekly',
     priority: page.url === '/docs' ? 0.9 : 0.8,
+  }));
+
+  const guidesRoutes: MetadataRoute.Sitemap = getPublishedGuides().map((page) => ({
+    url: `${SITE}${page.url}`,
+    lastModified: now,
+    changeFrequency: 'weekly',
+    priority: 0.75,
   }));
 
   const blogRoutes: MetadataRoute.Sitemap = blog.getPages().map((page) => ({
@@ -35,5 +36,5 @@ export default function sitemap(): MetadataRoute.Sitemap {
     priority: 0.7,
   }));
 
-  return [...staticRoutes, ...docsRoutes, ...blogRoutes];
+  return [...staticRoutes, ...docsRoutes, ...guidesRoutes, ...blogRoutes];
 }

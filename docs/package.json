@@ -1,0 +1,31 @@
+{
+  "name": "nub-docs",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "node darjeeling/sync.mjs . --check && tsc --noEmit && vite build && npx darjeeling-check-links build/client --ignore /blog --ignore /schema --ignore /install.sh --ignore /install.ps1 --ignore /start.md --ignore /skill.md --ignore /og --ignore /llms --ignore /stars.svg && npx darjeeling-check-routes build/client --lock routes.lock --vercel vercel.json",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "darjeeling": "file:./darjeeling",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "shiki": "4.4.3",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@shikijs/types": "4.4.3",
+    "@tailwindcss/vite": "4.3.3",
+    "@types/hast": "3.0.4",
+    "@types/mdx": "2.0.14",
+    "@types/node": "22.10.0",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.5",
+    "tailwindcss": "4.3.3",
+    "typescript": "5.9.3",
+    "vite": "8.3.4"
+  }
+}
