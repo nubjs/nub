@@ -650,6 +650,74 @@
       ]
     },
     {
+      "name": "import() of an .mts whose JavaScript ES module dependency's package picks an async file by node-addons",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/cond/package.json": "{\"name\":\"cond\",\"exports\":{\"node-addons\":\"./async.mjs\",\"import\":\"./sync.mjs\",\"require\":\"./sync.cjs\"}}",
+        "node_modules/cond/sync.cjs": "exports.value = \"sync\";\n",
+        "node_modules/cond/sync.mjs": "export const value = \"sync\";\n",
+        "node_modules/cond/async.mjs": "export const value = await Promise.resolve(\"addons-async\");\n",
+        "bridge.mjs": "export { value } from \"cond\";\n",
+        "outer.mts": "export { value } from \"./bridge.mjs\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => console.log(m.value), (e: any) => console.log(e.code));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "addons-async",
+      "before": "22.15.0",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of an .mts whose JavaScript ES module dependency is a symlink",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "real/bridge.mjs": "export { value } from \"./sib.mjs\";\n",
+        "real/sib.mjs": "export const value = await Promise.resolve(\"real-async\");\n",
+        "link/sib.mjs": "export const value = \"link-sync\";\n",
+        "bridge0.mjs": "export { value } from \"./link/bridge.mjs\";\n",
+        "outer.mts": "export { value } from \"./bridge0.mjs\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => console.log(m.value), (e: any) => console.log(e.code));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "real-async",
+      "before": "22.15.0",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ],
+      "links": {
+        "link/bridge.mjs": "../real/bridge.mjs"
+      }
+    },
+    {
+      "name": "import() of an .mts whose JavaScript ES module dependency uses a # import shares it with a static import",
+      "files": {
+        "package.json": "{\"imports\":{\"#leaf\":\"./leaf.mjs\"}}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "leaf.mjs": "export const value = \"leaf\";\n",
+        "bridge.mjs": "export { value } from \"#leaf\";\n",
+        "outer.mts": "export const state = {};\n(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\nexport { value } from \"./bridge.mjs\";\n",
+        "consumer.ts": "export { state } from \"./outer.mts\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((a: any) => import(\"./consumer\").then((b: any) => console.log(a.state === b.state, (globalThis as any).runs, a.value)));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "true 1 leaf",
+      "requireEsm": true,
+      "nodes": [
+        "22.13.0"
+      ]
+    },
+    {
       "name": "import() of a compiled file runs a turn later, as tsc's output does",
       "files": {
         "package.json": "{}",

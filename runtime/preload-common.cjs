@@ -3026,9 +3026,10 @@ const URL_SPECIFIER = /^[a-zA-Z][a-zA-Z\d+.-]+:/;
 // Below 22.15, whether a `require()` from compiled code loads this ES module `.ts`
 // and its whole static graph: each `.ts` in it compiles to CommonJS, whose imports
 // are `require()`s, and a JavaScript ES module goes to Node's own `require(esm)`,
-// which links its imports by an import's rules, past Nub's hooks. Top-level `await`
-// or `import.meta` anywhere in it, a JavaScript ES module where `require()` loads
-// none, or an import that can't be followed that way needs a real import.
+// which links its imports by an import's rules, past Nub's hooks; the walk follows
+// those that name one file whatever the conditions (`esmImportFile`). Top-level `await` or
+// `import.meta` anywhere in it, a JavaScript ES module where `require()` loads none,
+// or an import that can't be followed needs a real import.
 const requireGraphVerdicts = new Map();
 function requireLoadsGraph(core, root) {
   let verdict = MapPrototypeGet(requireGraphVerdicts, root);

@@ -877,27 +877,55 @@ export function requiredModuleImports(file, requireEsm) {
 }
 
 // The file Node's own resolver links for a static import in a JavaScript ES module
-// that `require(esm)` loads below 22.15, with an import's conditions and none of
-// Nub's hooks: "" for a builtin, and null where that can't be told or the file needs
-// Nub to load (TypeScript, a data file).
+// that `require(esm)` loads below 22.15, past Nub's hooks, as Node keys it: "" for a
+// builtin. A relative or absolute specifier names its file; a bare or `#` one only
+// where `exports` or `imports` maps it to a plain path, which every set of conditions
+// shares. Null where it turns on conditions or patterns, for a package with no
+// `exports`, and for a file that needs Nub to load (TypeScript, a data file).
 export function esmImportFile(request, parentPath) {
   __ensureBuiltins();
   if (request.startsWith("node:") || module.isBuiltin(request)) return "";
-  let file;
+  let file = null;
   if (/^\.{0,2}\//.test(request)) {
     try { file = fileURLToPath(new URL(request, pathToFileURL(parentPath))); } catch { return null; }
-  } else if (request.startsWith("#") || /^[a-z][a-z\d+.-]*:/i.test(request)) {
-    return null;
-  } else {
-    file = importSideFile(request, parentPath);
-    if (file === null) {
-      try { file = createRequire(parentPath).resolve(request); } catch { return null; }
+  } else if (request.startsWith("#")) {
+    const scope = packageScopeDir(dirname(parentPath));
+    const imports = scope && readPackageJson(scope)?.imports;
+    file = plainTarget(scope, imports && typeof imports === "object" ? imports[request] : undefined);
+  } else if (!/^[a-z][a-z\d+.-]*:/i.test(request)) {
+    const name = barePkg(request);
+    const subpath = `.${request.slice(name.length)}`;
+    const scope = packageScopeDir(dirname(parentPath));
+    const self = scope && readPackageJson(scope);
+    let pkgDir = self && self.name === name && self.exports != null ? scope : null;
+    let pkg = pkgDir ? self : null;
+    for (const dir of pkgDir ? [] : module._nodeModulePaths(dirname(parentPath))) {
+      if (!statSync(join(dir, name), { throwIfNoEntry: false })?.isDirectory()) continue;
+      pkgDir = join(dir, name);
+      pkg = readPackageJson(pkgDir);
+      break;
     }
+    const exports = pkg?.exports;
+    const target = typeof exports === "string" || Array.isArray(exports)
+      ? (subpath === "." ? exports : undefined)
+      : exports && typeof exports === "object" && Object.keys(exports).every((key) => key.startsWith("."))
+        ? exports[subpath]
+        : undefined;
+    file = plainTarget(pkgDir, target);
   }
+  if (file === null) return null;
   try { if (!statSync(file).isFile()) return null; } catch { return null; }
+  file = cjsRealPath(file);
   const url = pathToFileURL(file).href;
   const ext = extname(url);
   return TRANSPILE_EXTS.has(ext) || ext in dataExtsFor(url) ? null : file;
+}
+
+// A package's `exports` or `imports` target that is one plain `./` path, as a file.
+function plainTarget(dir, target) {
+  if (!dir || typeof target !== "string" || !target.startsWith("./")) return null;
+  if (target.includes("*") || /(^|\/)(\.\.?|node_modules)(\/|$)/.test(target.slice(2))) return null;
+  return join(dir, target);
 }
 
 export function requireLoadsEsModule(file, commonJsForRequire) {
