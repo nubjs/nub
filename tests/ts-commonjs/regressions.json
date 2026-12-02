@@ -931,6 +931,31 @@
       ]
     },
     {
+      "name": "import() of an .mts whose installed ES module dependency imports through conditions and patterns shares it with a static import",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/dep/package.json": "{\"name\":\"dep\",\"type\":\"module\",\"exports\":{\".\":\"./index.js\",\"./sub/*\":\"./lib/*.js\"},\"imports\":{\"#lib/*\":\"./lib/*.js\"}}",
+        "node_modules/dep/lib/a.js": "export const a = \"4\";\n",
+        "node_modules/dep/lib/b.js": "export const b = \"17\";\n",
+        "node_modules/dual/package.json": "{\"name\":\"dual\",\"exports\":{\".\":{\"import\":\"./i.mjs\",\"require\":\"./r.cjs\"}}}",
+        "node_modules/dual/i.mjs": "export const c = \"23\";\n",
+        "node_modules/dual/r.cjs": "exports.c = \"cjs\";\n",
+        "node_modules/dep/index.js": "import { a } from \"#lib/a\";\nimport { b } from \"dep/sub/b\";\nimport { c } from \"dual\";\nexport default { VERSION: [a, b, c].join(\".\") };\n",
+        "outer.mts": "import lib from \"dep\";\n(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\nexport const state = { version: lib.VERSION };\n",
+        "consumer.ts": "import { state } from \"./outer.mts\";\nexport { state };\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => import(\"./consumer\").then((c: any) => console.log(m.state === c.state, (globalThis as any).runs, m.state.version)));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "true 1 4.17.23",
+      "requireEsm": true,
+      "nodes": [
+        "22.13.0"
+      ]
+    },
+    {
       "name": "import() of a compiled file runs a turn later, as tsc's output does",
       "files": {
         "package.json": "{}",

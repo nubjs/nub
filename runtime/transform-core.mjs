@@ -892,70 +892,193 @@ export function requiredModuleImports(file, requireEsm) {
 
 // The file Node's own resolver links for a static import in a JavaScript ES module
 // that `require(esm)` loads below 22.15, past Nub's hooks, as Node keys it: "" for a
-// builtin. A relative or absolute specifier names its file. A bare or `#` one does
-// where `exports` or `imports` maps it to one plain path whatever the conditions, and
-// a package with no `exports` through its `main` or `index.js`. Null where it turns
-// on conditions or patterns, for a file Node doesn't load as JavaScript or JSON, and
-// for one a project `loader` gives to Nub.
+// builtin. Null where Node's resolver throws or warns, for a file Node doesn't load as
+// JavaScript or JSON, and for one a project `loader` gives to Nub.
 export function esmImportFile(request, parentPath) {
   __ensureBuiltins();
-  if (request.startsWith("node:") || module.isBuiltin(request)) return "";
-  let file = null;
-  if (/^\.{0,2}\//.test(request)) {
-    try { file = fileURLToPath(new URL(request, pathToFileURL(parentPath))); } catch { return null; }
-  } else if (request.startsWith("#")) {
-    const scope = packageScopeDir(dirname(parentPath));
-    const imports = scope && readPackageJson(scope)?.imports;
-    file = plainTarget(scope, imports && typeof imports === "object" ? imports[request] : undefined);
-  } else if (!/^[a-z][a-z\d+.-]*:/i.test(request)) {
-    const name = barePkg(request);
-    const subpath = `.${request.slice(name.length)}`;
-    const scope = packageScopeDir(dirname(parentPath));
-    const self = scope && readPackageJson(scope);
-    let pkgDir = self && self.name === name && self.exports != null ? scope : null;
-    let pkg = pkgDir ? self : null;
-    for (const dir of pkgDir ? [] : module._nodeModulePaths(dirname(parentPath))) {
-      if (!statSync(join(dir, name), { throwIfNoEntry: false })?.isDirectory()) continue;
-      pkgDir = join(dir, name);
-      pkg = readPackageJson(pkgDir);
-      break;
-    }
-    const exports = pkg?.exports;
-    if (!pkgDir) {
-      file = null;
-    } else if (exports == null) {
-      file = subpath === "." ? legacyMain(pkgDir, pkg) : join(pkgDir, subpath);
-    } else if (typeof exports === "object" && !Array.isArray(exports) && Object.keys(exports).some((key) => key.startsWith("."))) {
-      file = plainTarget(pkgDir, exports[subpath]);
-    } else {
-      file = subpath === "." ? plainTarget(pkgDir, exports) : null;
-    }
+  let url;
+  try {
+    const parentURL = pathToFileURL(parentPath).href;
+    if (request === "." || request === ".." || /^(\/|\.\.?\/)/.test(request)) url = new URL(request, parentURL).href;
+    else if (request.startsWith("#")) url = esmImportsResolve(request, parentURL, esmConditions());
+    else if (URL.canParse(request)) url = request;
+    else url = esmPackageResolve(request, parentURL, esmConditions());
+  } catch {
+    return null;
   }
-  if (file === null) return null;
-  try { if (!statSync(file).isFile()) return null; } catch { return null; }
+  if (url === "" || url.startsWith("node:")) return "";
+  if (!url.startsWith("file:") || /%2F|%5C/i.test(new URL(url).pathname)) return null;
+  let file;
+  try {
+    file = fileURLToPath(url);
+    if (!statSync(file).isFile()) return null;
+  } catch {
+    return null;
+  }
   file = cjsRealPath(file);
-  const url = pathToFileURL(file).href;
+  url = pathToFileURL(file).href;
   const ext = extname(url);
   if (nubCompiles(url) || ext in dataExtsFor(url)) return null;
   return ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".json" ? file : null;
 }
 
-// A package's `exports` or `imports` target as a file, where it is one plain `./`
-// path whatever the conditions: a string, or a conditions object whose every branch
-// names that same string.
-function plainTarget(dir, target) {
-  const targets = new Set();
-  const collect = (value) => {
-    if (typeof value === "string") targets.add(value);
-    else if (value && typeof value === "object" && !Array.isArray(value)) Object.values(value).forEach(collect);
-    else targets.add(null);
-  };
-  collect(target);
-  if (!dir || targets.size !== 1) return null;
-  const [only] = targets;
-  if (typeof only !== "string" || !only.startsWith("./") || only.includes("*")) return null;
-  if (/(^|\/)(\.\.?|node_modules)(\/|$)/.test(only.slice(2))) return null;
-  return join(dir, only);
+// The conditions Node's ES module resolver links with, `require(esm)`'s included:
+// measured the same on 20.19, 22.13 and 22.14.
+let esmConditionList;
+function esmConditions() {
+  if (esmConditionList) return esmConditionList;
+  const args = [...process.execArgv, ...(process.env.NODE_OPTIONS || "").split(/\s+/).filter(Boolean)];
+  esmConditionList = ["node", "import", ...(process.features?.require_module ? ["module-sync"] : []),
+    ...(args.includes("--no-addons") ? [] : ["node-addons"]), ...userConditions()];
+  return esmConditionList;
+}
+
+// Node's ES module package resolution, ported from lib/internal/modules/esm/resolve.js
+// (`packageResolve`, `packageExportsResolve`, `packageImportsResolve`,
+// `resolvePackageTarget`), which is the same from 20.19 through 26. Each returns a URL
+// and throws where Node throws. A target Node calls invalid is INVALID, which an array
+// skips; a target that resolves to nothing is null, and no matching condition is
+// undefined. A target that only resolves with a deprecation warning throws here.
+const INVALID_TARGET = Symbol("invalid package target");
+const INVALID_SEGMENT = /(^|\\|\/)((\.|%2e)(\.|%2e)?|(n|%6e|%4e)(o|%6f|%4f)(d|%64|%44)(e|%65|%45)(_|%5f)(m|%6d|%4d)(o|%6f|%4f)(d|%64|%44)(u|%75|%55)(l|%6c|%4c)(e|%65|%45)(s|%73|%53))?(\\|\/|$)/i;
+
+function esmPackageResolve(specifier, baseURL, conditions) {
+  if (!specifier.startsWith("node:") && module.isBuiltin(specifier)) return "";
+  let sep = specifier.indexOf("/");
+  if (specifier[0] === "@") {
+    if (sep === -1) throw new Error(specifier);
+    sep = specifier.indexOf("/", sep + 1);
+  }
+  const name = sep === -1 ? specifier : specifier.slice(0, sep);
+  if (/^\.|%|\\/.test(name)) throw new Error(specifier);
+  const subpath = `.${sep === -1 ? "" : specifier.slice(sep)}`;
+  const baseDir = dirname(fileURLToPath(baseURL));
+  let pkgDir = null;
+  const scope = packageScopeDir(baseDir);
+  const self = scope && readPackageJson(scope);
+  if (self && self.exports != null && self.name === name) pkgDir = scope;
+  for (const dir of pkgDir ? [] : module._nodeModulePaths(baseDir)) {
+    if (!statSync(join(dir, name), { throwIfNoEntry: false })?.isDirectory()) continue;
+    pkgDir = join(dir, name);
+    break;
+  }
+  if (pkgDir === null) throw new Error(specifier);
+  const pkg = pkgDir === scope ? self : fileExists(join(pkgDir, "package.json")) ? readPackageJson(pkgDir) : {};
+  if (pkg === null) throw new Error(specifier);
+  const pjsonURL = pathToFileURL(join(pkgDir, "package.json")).href;
+  if (pkg.exports != null) return esmExportsResolve(pjsonURL, subpath, pkg.exports, conditions);
+  if (subpath !== ".") return new URL(subpath, pjsonURL).href;
+  const main = legacyMain(pkgDir, pkg);
+  if (main === null) throw new Error(specifier);
+  return pathToFileURL(main).href;
+}
+
+function esmExportsResolve(pjsonURL, subpath, exports, conditions) {
+  if (typeof exports === "string" || Array.isArray(exports)) {
+    exports = { ".": exports };
+  } else if (exports !== null && typeof exports === "object") {
+    const sugar = Object.getOwnPropertyNames(exports).map((key) => key === "" || key[0] !== ".");
+    if (sugar.some((each) => each !== sugar[0])) throw new Error(subpath);
+    if (sugar[0]) exports = { ".": exports };
+  }
+  if (Object.hasOwn(exports, subpath) && !subpath.includes("*") && !subpath.endsWith("/")) {
+    return esmResolved(esmPackageTarget(pjsonURL, exports[subpath], "", false, false, conditions));
+  }
+  if (subpath.endsWith("/")) throw new Error(subpath);
+  const best = esmBestPattern(exports, subpath);
+  if (best === null) throw new Error(subpath);
+  return esmResolved(esmPackageTarget(pjsonURL, exports[best.key], best.match, true, false, conditions));
+}
+
+function esmImportsResolve(name, parentURL, conditions) {
+  if (name === "#" || name.endsWith("/")) throw new Error(name);
+  const scope = packageScopeDir(dirname(fileURLToPath(parentURL)));
+  const pkg = scope && readPackageJson(scope);
+  const imports = pkg?.imports;
+  if (!imports || typeof imports !== "object") throw new Error(name);
+  const pjsonURL = pathToFileURL(join(scope, "package.json")).href;
+  if (Object.hasOwn(imports, name) && !name.includes("*")) {
+    return esmResolved(esmPackageTarget(pjsonURL, imports[name], "", false, true, conditions));
+  }
+  const best = esmBestPattern(imports, name);
+  if (best === null) throw new Error(name);
+  return esmResolved(esmPackageTarget(pjsonURL, imports[best.key], best.match, true, true, conditions));
+}
+
+function esmResolved(result) {
+  if (result == null || result === INVALID_TARGET) throw new Error("not exported");
+  return result;
+}
+
+function esmBestPattern(map, request) {
+  let best = "";
+  let match;
+  for (const key of Object.getOwnPropertyNames(map)) {
+    const star = key.indexOf("*");
+    if (star === -1 || !request.startsWith(key.slice(0, star))) continue;
+    const trailer = key.slice(star + 1);
+    if (request.length >= key.length && request.endsWith(trailer) &&
+        esmPatternKeyCompare(best, key) === 1 && key.lastIndexOf("*") === star) {
+      best = key;
+      match = request.slice(star, request.length - trailer.length);
+    }
+  }
+  return best ? { key: best, match } : null;
+}
+
+function esmPatternKeyCompare(a, b) {
+  const aStar = a.indexOf("*");
+  const bStar = b.indexOf("*");
+  const aBase = aStar === -1 ? a.length : aStar + 1;
+  const bBase = bStar === -1 ? b.length : bStar + 1;
+  if (aBase > bBase) return -1;
+  if (bBase > aBase) return 1;
+  if (aStar === -1) return 1;
+  if (bStar === -1) return -1;
+  if (a.length > b.length) return -1;
+  if (b.length > a.length) return 1;
+  return 0;
+}
+
+function esmPackageTarget(pjsonURL, target, subpath, pattern, internal, conditions) {
+  if (typeof target === "string") return esmTargetString(pjsonURL, target, subpath, pattern, internal, conditions);
+  if (Array.isArray(target)) {
+    if (target.length === 0) return null;
+    let last;
+    for (const item of target) {
+      const result = esmPackageTarget(pjsonURL, item, subpath, pattern, internal, conditions);
+      if (result === INVALID_TARGET || result === null) last = result;
+      else if (result !== undefined) return result;
+    }
+    return last;
+  }
+  if (target !== null && typeof target === "object") {
+    const keys = Object.getOwnPropertyNames(target);
+    if (keys.some((key) => `${+key}` === key && +key >= 0 && +key < 0xFFFF_FFFF)) throw new Error("numeric key");
+    for (const key of keys) {
+      if (key !== "default" && !conditions.includes(key)) continue;
+      const result = esmPackageTarget(pjsonURL, target[key], subpath, pattern, internal, conditions);
+      if (result !== undefined) return result;
+    }
+    return undefined;
+  }
+  return target === null ? null : INVALID_TARGET;
+}
+
+function esmTargetString(pjsonURL, target, subpath, pattern, internal, conditions) {
+  if (subpath !== "" && !pattern && !target.endsWith("/")) return INVALID_TARGET;
+  if (!target.startsWith("./")) {
+    if (internal && target[0] !== "/" && !target.startsWith("../") && !URL.canParse(target)) {
+      return esmPackageResolve(pattern ? target.replace(/\*/g, () => subpath) : target + subpath, pjsonURL, conditions);
+    }
+    return INVALID_TARGET;
+  }
+  if (INVALID_SEGMENT.test(target.slice(2))) throw new Error(target);
+  const resolved = new URL(target, pjsonURL);
+  if (!resolved.pathname.startsWith(new URL(".", pjsonURL).pathname)) return INVALID_TARGET;
+  if (subpath === "") return resolved.href;
+  if (INVALID_SEGMENT.test(subpath)) throw new Error(subpath);
+  return pattern ? new URL(resolved.href.replace(/\*/g, () => subpath)).href : new URL(subpath, resolved).href;
 }
 
 // Node's entry for a package with no `exports`, in the order its ES module resolver
