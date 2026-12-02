@@ -959,7 +959,7 @@ function esmPackageResolve(specifier, baseURL, conditions) {
   // Unlike CommonJS lookup paths, this tries `node_modules/node_modules` too.
   for (let dir = baseDir; pkgDir === null; dir = dirname(dir)) {
     const candidate = join(dir, "node_modules", name);
-    if (statSync(candidate, { throwIfNoEntry: false })?.isDirectory()) pkgDir = candidate;
+    if (probe(candidate)?.isDirectory()) pkgDir = candidate;
     else if (dirname(dir) === dir) break;
   }
   if (pkgDir === null) throw new Error(specifier);
@@ -1089,7 +1089,13 @@ function legacyMain(dir, pkg) {
     ? [main, `${main}.js`, `${main}.json`, `${main}.node`, join(main, "index.js"), join(main, "index.json"), join(main, "index.node")]
     : [];
   tries.push(join(dir, "index.js"), join(dir, "index.json"), join(dir, "index.node"));
-  return tries.find((file) => statSync(file, { throwIfNoEntry: false })?.isFile()) ?? null;
+  return tries.find((file) => probe(file)?.isFile()) ?? null;
+}
+
+// A path's stats, or undefined where Node's own probe fails: missing, or under a
+// file (ENOTDIR).
+function probe(path) {
+  try { return statSync(path, { throwIfNoEntry: false }); } catch { return undefined; }
 }
 
 export function requireLoadsEsModule(file, commonJsForRequire) {
