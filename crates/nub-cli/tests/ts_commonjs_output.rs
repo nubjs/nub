@@ -384,8 +384,9 @@ fn legs(path_node: bool) -> Vec<(String, Option<PathBuf>, bool)> {
 /// with only an `import` target included, gets a real `import()`, so a
 /// `"module.exports"` export doesn't stand in for its namespace, and one that imports
 /// JSON without an attribute fails as it does under Node. An `import()` with
-/// attributes stays a real `import()`. On the pinned Nodes only, since Node 18 reads
-/// no `with` attributes.
+/// attributes stays a real `import()`. The file has an `export`, so it runs in Node's
+/// CommonJS loader on every leg, not from source in its ES module loader (preload-common
+/// `importTarget`). On the pinned Nodes only, since Node 18 reads no `with` attributes.
 #[test]
 fn dynamic_import_follows_tsc_for_commonjs() {
     let dir = tempfile::tempdir().unwrap();
@@ -470,7 +471,8 @@ fn dynamic_import_follows_tsc_for_commonjs() {
     write(
         root,
         "main.ts",
-        r##"async function main() {
+        r##"export {};
+async function main() {
   const text: any = await import("./data.json", { with: { type: "text" } });
   const split: any = await import("split");
   const dual: any = await import("dual");
