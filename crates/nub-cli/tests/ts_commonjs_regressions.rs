@@ -8,7 +8,7 @@
 //! (`requireEsm`), compare only the lines containing `grep`, carry a second command
 //! line over the same files (`also`), link directories (`links`, Unix only), name
 //! the standalone loader's entry (`loader`, preloaded with `--require` when it is a
-//! `.cjs` file), opt out of the standalone loader or
+//! `.cjs` file), set environment variables (`env`), opt out of the standalone loader or
 //! Windows, or name the extra pinned Nodes it also runs on (`nodes`): a release whose
 //! own behavior one case is about runs that case alone.
 
@@ -192,6 +192,11 @@ fn check(job: &Job<'_>) -> Option<String> {
         .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG")
         .env_remove("__NUB_TSCONFIG_REPORTED");
+    if let Some(env) = job.case["env"].as_object() {
+        for (key, value) in env {
+            command.env(key, value.as_str().unwrap());
+        }
+    }
     let (stdout, stderr, code) = run(&mut command);
     let mut got = stdout.trim().replace("\r\n", "\n");
     if let Some(needle) = job.case["grep"].as_str() {

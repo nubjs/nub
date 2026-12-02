@@ -927,9 +927,8 @@ export function esmImportFile(request, parentPath) {
 let esmConditionList;
 function esmConditions() {
   if (esmConditionList) return esmConditionList;
-  const args = [...process.execArgv, ...(process.env.NODE_OPTIONS || "").split(/\s+/).filter(Boolean)];
   esmConditionList = ["node", "import", ...(process.features?.require_module ? ["module-sync"] : []),
-    ...(args.includes("--no-addons") ? [] : ["node-addons"]), ...userConditions()];
+    ...(nodeOptionValue("addons", true) ? ["node-addons"] : []), ...userConditions()];
   return esmConditionList;
 }
 
@@ -957,10 +956,11 @@ function esmPackageResolve(specifier, baseURL, conditions) {
   const scope = packageScopeDir(baseDir);
   const self = scope && readPackageJson(scope);
   if (self && self.exports != null && self.name === name) pkgDir = scope;
-  for (const dir of pkgDir ? [] : module._nodeModulePaths(baseDir)) {
-    if (!statSync(join(dir, name), { throwIfNoEntry: false })?.isDirectory()) continue;
-    pkgDir = join(dir, name);
-    break;
+  // Unlike CommonJS lookup paths, this tries `node_modules/node_modules` too.
+  for (let dir = baseDir; pkgDir === null; dir = dirname(dir)) {
+    const candidate = join(dir, "node_modules", name);
+    if (statSync(candidate, { throwIfNoEntry: false })?.isDirectory()) pkgDir = candidate;
+    else if (dirname(dir) === dir) break;
   }
   if (pkgDir === null) throw new Error(specifier);
   const pkg = pkgDir === scope ? self : fileExists(join(pkgDir, "package.json")) ? readPackageJson(pkgDir) : {};
@@ -1120,7 +1120,7 @@ function packageScopeDir(dir) {
 let userConditionList;
 function userConditions() {
   if (userConditionList) return userConditionList;
-  const args = [...process.execArgv, ...(process.env.NODE_OPTIONS || "").split(/\s+/).filter(Boolean)];
+  const args = [...nodeOptionsArgs(process.env.NODE_OPTIONS || ""), ...process.execArgv];
   userConditionList = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];

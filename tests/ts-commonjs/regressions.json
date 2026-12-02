@@ -956,6 +956,56 @@
       ]
     },
     {
+      "name": "import() of an .mts reaches the package file a quoted NODE_OPTIONS condition picks",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/bridge/package.json": "{\"name\":\"bridge\",\"type\":\"module\",\"exports\":\"./index.js\"}",
+        "node_modules/bridge/index.js": "export { v } from \"leaf\";\n",
+        "node_modules/leaf/package.json": "{\"name\":\"leaf\",\"exports\":{\"development\":\"./async.mjs\",\"default\":\"./sync.mjs\"}}",
+        "node_modules/leaf/async.mjs": "export const v = await Promise.resolve(\"development\");\n",
+        "node_modules/leaf/sync.mjs": "export const v = \"default\";\n",
+        "outer.mts": "export { v } from \"bridge\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => console.log(m.v), (e: any) => console.log(e.code ?? e.name));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "development",
+      "before": "22.15.0",
+      "env": {
+        "NODE_OPTIONS": "--conditions \"development\""
+      },
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of an .mts reaches the copy of a package an installed ES module finds in node_modules/node_modules",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/bridge/package.json": "{\"name\":\"bridge\",\"type\":\"module\",\"exports\":\"./index.js\"}",
+        "node_modules/bridge/index.js": "export { v } from \"leaf\";\n",
+        "node_modules/node_modules/leaf/package.json": "{\"name\":\"leaf\",\"type\":\"module\",\"main\":\"index.js\"}",
+        "node_modules/node_modules/leaf/index.js": "export const v = await Promise.resolve(\"nested\");\n",
+        "node_modules/leaf/package.json": "{\"name\":\"leaf\",\"type\":\"module\",\"main\":\"index.js\"}",
+        "node_modules/leaf/index.js": "export const v = \"outer\";\n",
+        "outer.mts": "export { v } from \"bridge\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => console.log(m.v), (e: any) => console.log(e.code ?? e.name));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "nested",
+      "before": "22.15.0",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
       "name": "import() of a compiled file runs a turn later, as tsc's output does",
       "files": {
         "package.json": "{}",
