@@ -688,24 +688,41 @@ fn an_optional_peer_no_ancestor_provides_is_linked_in_the_shared_store() {
         "dependencies": ranges(&["user@1.0.0", "other@1.0.0"]),
     });
     let lockfile = registry.lockfile(LockfileKind::Pnpm, &["user@1.0.0", "other@1.0.0"], &specs);
-    let project = |store: bool| {
+    let project = |store: bool, settings: &str| {
         let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}{settings}"));
         project.write("package.json", &manifest.to_string());
         project.write("pnpm-lock.yaml", &lockfile);
         let install = ["install", "--frozen-lockfile"];
-        match store {
-            true => project.nub_shared_store(&install),
-            false => {
-                project.nub(&install);
-            }
+        if store {
+            project.nub_shared_store(&install);
+        } else {
+            project.nub(&install);
         }
         project
     };
-    let control = project(false);
-    assert_eq!(control.load("user"), "color", "through the hidden hoist");
+    // The hoist decides, in either layout.
+    for (settings, expected) in [
+        ("", "color"),
+        ("hoist=false\n", "none"),
+        ("hoist-pattern=*,!color\n", "none"),
+    ] {
+        let control = project(false, settings);
+        assert_eq!(
+            control.load("user"),
+            expected,
+            "{settings:?} through the hidden hoist"
+        );
+        let project = project(true, settings);
+        assert_eq!(
+            project.load("user"),
+            expected,
+            "{settings:?} in the shared store"
+        );
+    }
 
-    let project = project(true);
-    assert_eq!(project.load("user"), "color");
+    let project = project(true, "");
     assert_eq!(
         std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap(),
         lockfile,
@@ -713,6 +730,66 @@ fn an_optional_peer_no_ancestor_provides_is_linked_in_the_shared_store() {
     );
     project.nub_shared_store(&["prune"]);
     assert_eq!(project.load("user"), "color", "after prune");
+
+    // A tree an older version linked: its entry for `dbg` has no `color`,
+    // and its state records no links revision. The store's entries are
+    // junctions on Windows.
+    #[cfg(unix)]
+    {
+        // Each entry links its dependencies' entries in the store, so an
+        // older `user` links an older `dbg`.
+        let store = project.dir.join("node_modules/.store");
+        let shared = store.join(std::fs::read_link(store.join("dbg@1.0.0")).unwrap());
+        let old = |name: &str| shared.parent().unwrap().join(format!("{name}-older"));
+        for name in ["user", "dbg"] {
+            let files = old(name).join("node_modules").join(name);
+            std::fs::create_dir_all(&files).unwrap();
+            let entry = store.join(format!("{name}@1.0.0/node_modules/{name}"));
+            for file in std::fs::read_dir(entry).unwrap().flatten() {
+                std::fs::copy(file.path(), files.join(file.file_name())).unwrap();
+            }
+        }
+        std::os::unix::fs::symlink(
+            old("dbg").join("node_modules/dbg"),
+            old("user").join("node_modules/dbg"),
+        )
+        .unwrap();
+        for name in ["user", "dbg"] {
+            let entry = store.join(format!("{name}@1.0.0"));
+            std::fs::remove_file(&entry).unwrap();
+            std::os::unix::fs::symlink(old(name), &entry).unwrap();
+        }
+        assert_eq!(project.load("user"), "none");
+        // The state that older tree's install wrote.
+        fn forget(json: &mut Value, dir: &std::path::Path) {
+            match json {
+                Value::Object(fields) => {
+                    fields.remove("links_revision");
+                    if let Some(Value::Object(links)) = fields.get_mut("gvs_nested_links") {
+                        links.retain(|path, _| !path.ends_with("/color"));
+                        for (path, target) in links.iter_mut() {
+                            let actual = std::fs::read_link(dir.join(path)).unwrap();
+                            *target = Value::from(actual.to_str().unwrap());
+                        }
+                    }
+                    fields.values_mut().for_each(|json| forget(json, dir));
+                }
+                Value::Array(items) => items.iter_mut().for_each(|json| forget(json, dir)),
+                _ => {}
+            }
+        }
+        let state = project.dir.join("node_modules/.store/.nub-state");
+        for file in ["fresh.json", "state.json"] {
+            let Ok(text) = std::fs::read_to_string(state.join(file)) else {
+                continue;
+            };
+            let mut json: Value = serde_json::from_str(&text).unwrap();
+            forget(&mut json, &project.dir);
+            std::fs::write(state.join(file), json.to_string()).unwrap();
+        }
+        project.nub_shared_store(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("user"), "color", "after upgrading");
+    }
 }
 
 /// Yarn 2+ records no tarball integrity, and pnpm refuses an entry without one.

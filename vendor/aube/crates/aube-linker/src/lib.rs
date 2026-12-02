@@ -27,6 +27,7 @@ mod public_hoist_tests;
 #[cfg(test)]
 mod tests;
 
+pub use builder::HiddenHoistNames;
 pub use disk_materialize::{
     DiskMaterializePlan, PackageNameMatcher, expand_disk_materialize, package_name_matches,
     set_disk_materialize_expand_hook,

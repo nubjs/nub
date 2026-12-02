@@ -1307,8 +1307,19 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     let link_scope = LinkScope {
         root_only: has_workspace && !link_all_workspace_importers,
         relinked_importers: relinked_importers.clone(),
-        shared_store: effective_gvs,
     };
+    // A package in the shared store can't see the project's hidden hoist, so
+    // it is linked to what the hoist would have shown it for the optional
+    // peers it declares. Applied to each graph after host filtering, which
+    // decides the hoist's pick: the plan's, the prewarm's and the link's.
+    let optional_peer_hoist = effective_gvs
+        .then(|| {
+            aube_linker::HiddenHoistNames::new(
+                resolved_hoist,
+                &aube_settings::resolved::hoist_pattern(&settings_ctx),
+            )
+        })
+        .flatten();
     // Under the `gvs_over_default_hoist` embedder profile, hand the pre-folded
     // materialization to the link phase so the linker's own
     // `use_global_virtual_store && hoist` fallback is never reached. `None` on
@@ -1751,6 +1762,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 default_trust_enabled,
                 supported_architectures: lock_supported_architectures.clone(),
                 ignored_optional_dependencies: lock_ignored_optional.clone(),
+                optional_peer_hoist: optional_peer_hoist.clone(),
             })
             .await?;
             let lock_prewarm_inputs = GvsPrewarmInputs {
@@ -1766,6 +1778,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 virtual_store_dir: aube_dir.clone(),
                 supported_architectures: lock_supported_architectures,
                 ignored_optional_dependencies: lock_ignored_optional,
+                optional_peer_hoist: optional_peer_hoist.clone(),
             };
             let lock_materialize_handle = spawn_gvs_prewarm_unless_reset_pending(
                 mode_reset_pending,
@@ -2728,6 +2741,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 default_trust_enabled,
                 supported_architectures: prewarm_supported_architectures.clone(),
                 ignored_optional_dependencies: prewarm_ignored_optional.clone(),
+                optional_peer_hoist: optional_peer_hoist.clone(),
             })
             .await?;
             let materialize_inputs = GvsPrewarmInputs {
@@ -2743,6 +2757,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 virtual_store_dir: aube_dir.clone(),
                 supported_architectures: prewarm_supported_architectures,
                 ignored_optional_dependencies: prewarm_ignored_optional,
+                optional_peer_hoist: optional_peer_hoist.clone(),
             };
             aube_util::diag::instant(
                 aube_util::diag::Category::Install,
@@ -3223,14 +3238,11 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     //     only reachable through them. The filtered graph is what gets passed
     //     to the linker, so node_modules won't contain the excluded deps.
     //     The lockfile on disk is untouched.
-    let graph_for_link = filter_graph_for_install(
-        &cwd,
-        &workspace_packages,
-        &graph,
-        &opts,
-        &link_scope,
-        true,
-    )?;
+    let mut graph_for_link =
+        filter_graph_for_install(&cwd, &workspace_packages, &graph, &opts, &link_scope, true)?;
+    if let Some(names) = &optional_peer_hoist {
+        graph_for_link.link_unresolved_optional_peers(&|name| names.admits(name));
+    }
 
     // 5c. Validate root + dependency `engines.node` constraints against
     //     the current Node version. Runs against `graph_for_link` so
@@ -3608,8 +3620,6 @@ struct LinkScope {
     root_only: bool,
     /// See [`workspace::relinked_importers`].
     relinked_importers: std::collections::BTreeSet<String>,
-    /// Packages live in the shared global virtual store.
-    shared_store: bool,
 }
 
 fn filter_graph_for_install(
@@ -3661,13 +3671,6 @@ fn filter_graph_for_install(
         let mut keep = scope.relinked_importers.clone();
         keep.insert(".".to_string());
         filtered = filter_graph_to_importers(&filtered, &keep);
-    }
-    // A package in the shared store can't see the project's hidden hoist, so
-    // it gets an edge to whatever the hoist would have shown it, for the
-    // optional peers it declares. Only the link sees these edges, never the
-    // lockfile.
-    if scope.shared_store {
-        filtered.link_unresolved_optional_peers();
     }
 
     Ok(filtered)

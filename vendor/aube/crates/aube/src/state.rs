@@ -450,10 +450,15 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// Raised when a change to how a lockfile is read links a different tree from
 /// the same bytes. [`required_links_revision`] then says which formats it
 /// changed, and their installed trees are linked again.
-const LINKS_REVISION: u32 = 1;
+const LINKS_REVISION: u32 = 2;
 
 /// The oldest [`LINKS_REVISION`] whose tree is still right for a lockfile.
-fn required_links_revision(kind: aube_lockfile::LockfileKind) -> u32 {
+fn required_links_revision(kind: aube_lockfile::LockfileKind, layout: &InstallLayoutState) -> u32 {
+    // 2: a package in the shared store is linked to the optional peers it
+    // declares that the lockfile leaves unresolved.
+    if layout.gvs_nested_links.is_some() {
+        return 2;
+    }
     // 1: every format that leaves out peer contexts goes through one peer
     // pass, which links peers named only in `peerDependenciesMeta`, and
     // yarn's transitive optional dependencies and aliases.
@@ -461,7 +466,7 @@ fn required_links_revision(kind: aube_lockfile::LockfileKind) -> u32 {
 }
 
 fn links_outdated(kind: aube_lockfile::LockfileKind, layout: Option<&InstallLayoutState>) -> bool {
-    layout.is_some_and(|layout| layout.links_revision < required_links_revision(kind))
+    layout.is_some_and(|layout| layout.links_revision < required_links_revision(kind, layout))
 }
 
 /// The lockfile an older version linked the tree from, when this version
@@ -2996,8 +3001,15 @@ mod tests {
         }
         assert!(!links_outdated(LockfileKind::Pnpm, Some(&layout)));
 
-        layout.links_revision = LINKS_REVISION;
+        // Revision 2 changed only trees in the shared store.
+        layout.links_revision = 1;
         assert!(!links_outdated(LockfileKind::Yarn, Some(&layout)));
+        layout.gvs_nested_links = Some(BTreeMap::new());
+        assert!(links_outdated(LockfileKind::Pnpm, Some(&layout)));
+        assert!(links_outdated(LockfileKind::Yarn, Some(&layout)));
+
+        layout.links_revision = LINKS_REVISION;
+        assert!(!links_outdated(LockfileKind::Pnpm, Some(&layout)));
     }
 
     /// If the link symlink itself is gone (not merely its target), the

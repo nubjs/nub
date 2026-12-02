@@ -3351,7 +3351,8 @@ fn a_workspace_member_provides_a_peer_from_a_yarn_lockfile() {
 /// without its peers looks up to date. The next install links it again, once;
 /// until then `prune`, which can't match its directories, leaves it alone. A
 /// pnpm lockfile records which copy of each peer a package gets, so its tree
-/// didn't change.
+/// changed only in the shared store, where optional peers it leaves unresolved
+/// are now linked.
 #[test]
 fn a_tree_linked_by_an_older_version_is_linked_again() {
     use aube_lockfile::LockfileKind;
@@ -3387,6 +3388,10 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
         let install = ["install"];
         let (stderr, code) = run(&install);
         assert_eq!(code, 0, "{kind:?} install failed: {stderr}");
+        // A package in the shared store gains its unresolved optional peers.
+        let shared_store = std::fs::symlink_metadata(dir.join("node_modules/.store/react@18.3.1"))
+            .is_ok_and(|meta| meta.file_type().is_symlink());
+        let relinks = relinks || shared_store;
 
         // The state an older version wrote has no revision.
         let revised = || {
@@ -3396,7 +3401,7 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
                 .flatten()
             {
                 if let Ok(text) = std::fs::read_to_string(entry.path())
-                    && text.contains(r#""links_revision":1"#)
+                    && text.contains(r#""links_revision":2"#)
                 {
                     files.push((entry.path(), text));
                 }
@@ -3409,7 +3414,7 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
             "{kind:?}: the state must record the revision"
         );
         for (path, text) in states {
-            std::fs::write(path, text.replace(r#""links_revision":1,"#, "")).unwrap();
+            std::fs::write(path, text.replace(r#""links_revision":2,"#, "")).unwrap();
         }
         assert!(revised().is_empty(), "{kind:?}: the revision must be gone");
 

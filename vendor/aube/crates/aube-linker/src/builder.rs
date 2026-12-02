@@ -433,6 +433,33 @@ impl Linker {
     }
 }
 
+/// The names `hoist` and `hoist-pattern` admit to the hidden hoist tree, as
+/// [`Linker::hoist_matches`] tests them.
+#[derive(Debug, Clone)]
+pub struct HiddenHoistNames {
+    positives: Vec<glob::Pattern>,
+    negations: Vec<glob::Pattern>,
+}
+
+impl HiddenHoistNames {
+    /// `None` when `hoist` is off.
+    pub fn new(hoist: bool, patterns: &[String]) -> Option<Self> {
+        if !hoist {
+            return None;
+        }
+        let mut names = Self {
+            positives: Vec::new(),
+            negations: Vec::new(),
+        };
+        push_glob_patterns(patterns, &mut names.positives, &mut names.negations);
+        Some(names)
+    }
+
+    pub fn admits(&self, name: &str) -> bool {
+        matches_with_negations(name, &self.positives, &self.negations)
+    }
+}
+
 fn push_glob_patterns(
     raw: &[String],
     positives: &mut Vec<glob::Pattern>,

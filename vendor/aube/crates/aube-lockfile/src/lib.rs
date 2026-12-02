@@ -1246,9 +1246,11 @@ impl LockfileGraph {
     /// unresolved to the copy a hidden hoist tree would expose to it. pnpm
     /// resolves a peer only from the package's ancestors, and the package then
     /// reaches a copy elsewhere in the tree through the hidden hoist, which a
-    /// package in a shared store can't see. Only packages already in the graph
-    /// are linked, never one restricted to a platform.
-    pub fn link_unresolved_optional_peers(&mut self) {
+    /// package in a shared store can't see. `hoisted` is the names the hoist
+    /// admits. Only packages already in the graph are linked, so the graph has
+    /// to be filtered to the host first, or a copy reached only through another
+    /// platform's package could win.
+    pub fn link_unresolved_optional_peers(&mut self, hoisted: &dyn Fn(&str) -> bool) {
         let wanted: BTreeSet<&str> = self
             .packages
             .values()
@@ -1263,9 +1265,8 @@ impl LockfileGraph {
             return;
         }
         let targets: BTreeMap<String, String> = self
-            .hoist_order(&|name| wanted.contains(name))
+            .hoist_order(&|name| wanted.contains(name) && hoisted(name))
             .into_iter()
-            .filter(|(_, pkg)| pkg.os.is_empty() && pkg.cpu.is_empty() && pkg.libc.is_empty())
             .map(|(dep_path, pkg)| {
                 let edge = dep_path
                     .strip_prefix(&format!("{}@", pkg.name))

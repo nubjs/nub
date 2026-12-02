@@ -28,6 +28,9 @@ pub(super) struct GvsPrewarmInputs {
     /// distinct failures a graph mismatch here causes.
     pub supported_architectures: aube_resolver::SupportedArchitectures,
     pub ignored_optional_dependencies: std::collections::BTreeSet<String>,
+    /// The names the hidden hoist admits, under the shared store; see
+    /// [`aube_lockfile::LockfileGraph::link_unresolved_optional_peers`].
+    pub optional_peer_hoist: Option<aube_linker::HiddenHoistNames>,
 }
 
 /// Where this install materializes package trees, decided before the
@@ -127,6 +130,9 @@ pub(super) struct VirtualStorePlanInputs<'a> {
     /// phase will — see the filter call in [`run_gvs_prewarm_materializer`].
     pub supported_architectures: aube_resolver::SupportedArchitectures,
     pub ignored_optional_dependencies: std::collections::BTreeSet<String>,
+    /// The names the hidden hoist admits, under the shared store; see
+    /// [`aube_lockfile::LockfileGraph::link_unresolved_optional_peers`].
+    pub optional_peer_hoist: Option<aube_linker::HiddenHoistNames>,
 }
 
 /// Decide the virtual-store layout and, under the global virtual
@@ -158,6 +164,7 @@ pub(super) async fn plan_virtual_store(
         default_trust_enabled,
         supported_architectures,
         ignored_optional_dependencies,
+        optional_peer_hoist,
     } = inputs;
 
     // Probe linker built exactly the way the prewarm and link phases
@@ -187,6 +194,9 @@ pub(super) async fn plan_virtual_store(
             &supported_architectures,
             &ignored_optional_dependencies,
         );
+        if let Some(names) = &optional_peer_hoist {
+            host_graph.link_unresolved_optional_peers(&|name| names.admits(name));
+        }
         std::sync::Arc::new(host_graph)
     };
     aube_util::diag::instant(
@@ -335,6 +345,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
         virtual_store_dir,
         supported_architectures,
         ignored_optional_dependencies,
+        optional_peer_hoist,
     } = inputs;
 
     // Host-filter the prewarm's graph to exactly what the link phase will
@@ -379,6 +390,11 @@ pub(super) async fn run_gvs_prewarm_materializer(
             &supported_architectures,
             &ignored_optional_dependencies,
         );
+        if virtual_store_plan.hashes().is_some()
+            && let Some(names) = &optional_peer_hoist
+        {
+            host_graph.link_unresolved_optional_peers(&|name| names.admits(name));
+        }
         std::sync::Arc::new(host_graph)
     };
 
