@@ -204,7 +204,8 @@ export function arm({ esm = true, cjs = true } = {}) {
   // a `require()` that loads ES modules, which `--no-experimental-require-module` turns
   // off. Without either, files run as ES modules (transform-core `setCommonJsEmit`), as
   // under the CLI (preload.cjs `requireEsmDisabled`).
-  core.setCommonJsEmit((cjs || armed.cjs) && !(hasSyncHooks && process.features?.require_module !== true));
+  const commonJsEmit = (cjs || armed.cjs) && !(hasSyncHooks && process.features?.require_module !== true);
+  core.setCommonJsEmit(commonJsEmit);
   // On 22.15.0–24.11.1 and 25.0–25.1 an async `module.register` loader's resolveSync/loadSync
   // are unimplemented stubs, so nub's sync hooks composing with a foreign async
   // loader (tsx, ts-node, an OTel ESM attach) would crash resolution. Register
@@ -235,7 +236,7 @@ export function arm({ esm = true, cjs = true } = {}) {
         data: {
           standaloneLoader: true,
           entryHandoff: wantCjs && !foreignLoaderFlagPresent,
-          commonJs: wantCjs || armed.cjs,
+          commonJs: commonJsEmit,
         },
       });
       armed.esmMode = "worker";

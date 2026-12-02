@@ -7,7 +7,8 @@
 //! A case may name a Node range (`since`, `before`), need `require()` of an ES module
 //! (`requireEsm`), compare only the lines containing `grep`, carry a second command
 //! line over the same files (`also`), link directories (`links`, Unix only), name
-//! the standalone loader's entry (`loader`), opt out of the standalone loader or
+//! the standalone loader's entry (`loader`, preloaded with `--require` when it is a
+//! `.cjs` file), opt out of the standalone loader or
 //! Windows, or name the extra pinned Nodes it also runs on (`nodes`): a release whose
 //! own behavior one case is about runs that case alone.
 
@@ -171,7 +172,12 @@ fn check(job: &Job<'_>) -> Option<String> {
         let mut command = Command::new(node);
         let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
         let loader = job.case["loader"].as_str().unwrap_or("loader-register.mjs");
-        command.arg(format!("--import={}/{loader}", runtime.display()));
+        let flag = if loader.ends_with(".cjs") {
+            "require"
+        } else {
+            "import"
+        };
+        command.arg(format!("--{flag}={}/{loader}", runtime.display()));
         command
     } else {
         Command::new(env!("CARGO_BIN_EXE_nub"))

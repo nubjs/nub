@@ -693,6 +693,45 @@
         "package.json": "{}",
         "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
         "dep.mts": "export const x: number = 3;\n",
+        "main.ts": "import { x } from \"./dep.mts\";\nconsole.log(x);\n",
+        "pass.mjs": "import { register } from \"node:module\";\nregister(\"data:text/javascript,export async function resolve(s, c, n) { return n(s, c); }\");\n"
+      },
+      "args": [
+        "--no-experimental-require-module",
+        "main.ts"
+      ],
+      "stdout": "3",
+      "since": "20.19.0",
+      "also": [
+        [
+          "--no-experimental-require-module",
+          "--import",
+          "./pass.mjs",
+          "main.ts"
+        ],
+        "3"
+      ]
+    },
+    {
+      "name": "the --require loader runs the files an ES module imports",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "lib.ts": "export const n: number = 42;\nexport default \"d\";\n",
+        "main.mjs": "import d, { n } from \"./lib.ts\";\nconsole.log(n, d);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "42 d",
+      "loader": "loader-register.cjs"
+    },
+    {
+      "name": "a static import of an .mts with require(esm) turned off, under the --require loader",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "dep.mts": "export const x: number = 3;\n",
         "main.ts": "import { x } from \"./dep.mts\";\nconsole.log(x);\n"
       },
       "args": [
@@ -700,7 +739,8 @@
         "main.ts"
       ],
       "stdout": "3",
-      "since": "20.19.0"
+      "since": "20.19.0",
+      "loader": "loader-register.cjs"
     },
     {
       "name": "an export * with an empty attribute clause reaches an ES importer",
