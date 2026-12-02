@@ -781,6 +781,68 @@
       ]
     },
     {
+      "name": "import() of an .mts whose JavaScript ES module dependency imports a file a project loader compiles",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "nub.jsonc": "{\"loader\":{\".js\":\"ts\"}}",
+        "snippet/package.json": "{\"type\":\"module\"}",
+        "snippet/entry.js": "export const value: string = \"typed\";\n",
+        "bridge.mjs": "export { value } from \"./snippet/entry.js\";\n",
+        "outer.mts": "export { value } from \"./bridge.mjs\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => console.log(JSON.stringify(m.value)), (e: any) => console.log(e.code ?? e.name));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "\"typed\"",
+      "standalone": false,
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of an .mts whose JavaScript ES module dependency imports a file a project loader reads as text",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "nub.jsonc": "{\"loader\":{\".js\":\"text\"}}",
+        "payload.js": "hello text\n",
+        "bridge.mjs": "export { default as value } from \"./payload.js\";\n",
+        "outer.mts": "export { value } from \"./bridge.mjs\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => console.log(JSON.stringify(m.value)), (e: any) => console.log(e.code ?? e.name));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "\"hello text\\n\"",
+      "standalone": false,
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of an .mts whose JavaScript ES module dependency uses syntax Nub lowers",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "bridge.mjs": "const log = [];\nclass R { [Symbol.dispose]() { log.push(\"disposed\"); } }\n{ using r = new R(); }\nexport const value = log.join();\n",
+        "outer.mts": "export { value } from \"./bridge.mjs\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => console.log(m.value), (e: any) => console.log(e.code ?? e.name));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "disposed",
+      "before": "22.15.0",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
       "name": "import() of a compiled file runs a turn later, as tsc's output does",
       "files": {
         "package.json": "{}",

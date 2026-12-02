@@ -873,9 +873,10 @@ export function requiredModuleImports(file, requireEsm) {
   let source;
   try { source = readFileSync(file, "utf8"); } catch { return null; }
   const info = detectModuleInfo(file, source, typescript ? langFor(ext) : undefined);
-  // An attribute on a JavaScript ES module's import is Nub's loader's to honor (a
-  // `text` import), which `require(esm)` links past.
-  if (info.blocksCommonjs || (!typescript && info.importAttributes)) return null;
+  // What Nub's loader does for a JavaScript ES module, `require(esm)` skips: an
+  // attribute on its import (a `text` import) and syntax Nub lowers.
+  if (info.blocksCommonjs) return null;
+  if (!typescript && (info.importAttributes || info.transformableSyntax || info.hasDecorators)) return null;
   return { esm: !typescript, imports: info.imports ?? [] };
 }
 
@@ -884,7 +885,8 @@ export function requiredModuleImports(file, requireEsm) {
 // builtin. A relative or absolute specifier names its file. A bare or `#` one does
 // where `exports` or `imports` maps it to one plain path whatever the conditions, and
 // a package with no `exports` through its `main` or `index.js`. Null where it turns
-// on conditions or patterns, and for a file Node doesn't load as JavaScript.
+// on conditions or patterns, for a file Node doesn't load as JavaScript, and for one
+// a project `loader` gives to Nub.
 export function esmImportFile(request, parentPath) {
   __ensureBuiltins();
   if (request.startsWith("node:") || module.isBuiltin(request)) return "";
@@ -922,7 +924,9 @@ export function esmImportFile(request, parentPath) {
   if (file === null) return null;
   try { if (!statSync(file).isFile()) return null; } catch { return null; }
   file = cjsRealPath(file);
-  const ext = extname(pathToFileURL(file).href);
+  const url = pathToFileURL(file).href;
+  const ext = extname(url);
+  if (TRANSPILE_EXTS.has(ext) || ext in dataExtsFor(url)) return null;
   return ext === ".js" || ext === ".mjs" || ext === ".cjs" ? file : null;
 }
 
