@@ -8617,6 +8617,97 @@ fn a_peer_segment_carries_the_peers_its_dependencies_resolve() {
     );
 }
 
+// Peers that reach each other only through ordinary dependencies form a cycle:
+// `a → x`, `x` peers on `b`; `b → y`, `y` peers on `a`. pnpm keeps the provider
+// bare inside the cycle, `a@1.0.0(b@1.0.0)`, never `a@1.0.0(b@1.0.0(a@1.0.0))`.
+#[test]
+fn a_peer_cycle_keeps_its_providers_bare() {
+    let a = mk_locked("a", "1.0.0", &[("x", "1.0.0")], &[]);
+    let b = mk_locked("b", "1.0.0", &[("y", "1.0.0")], &[]);
+    let x = mk_locked("x", "1.0.0", &[], &[("b", "^1")]);
+    let y = mk_locked("y", "1.0.0", &[], &[("a", "^1")]);
+    let graph = root_graph(vec![a, b, x, y], &[("a", "1.0.0"), ("b", "1.0.0")]);
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
+        .expect("test graph should converge");
+    assert!(
+        out.packages.contains_key("a@1.0.0(b@1.0.0)")
+            && out.packages.contains_key("b@1.0.0(a@1.0.0)"),
+        "got {:?}",
+        out.packages.keys().collect::<Vec<_>>()
+    );
+}
+
+// A `file:` peer shows its manifest version in a suffix, which is also the key
+// of a registry copy elsewhere in the workspace. Expanding that segment must not
+// look the registry copy up: the local member keeps its own `a` variant, linked
+// to the `file:` copy of `b`.
+#[test]
+fn a_file_peer_segment_is_not_expanded_from_a_registry_namesake() {
+    let a = mk_locked("a", "1.0.0", &[], &[("b", "^1")]);
+    let mut local_b = mk_locked("b", "1.0.0", &[], &[]);
+    local_b.dep_path = "b@file:vendor/b".to_string();
+    local_b.local_source = Some(LocalSource::Directory(std::path::PathBuf::from("vendor/b")));
+    let mut registry_b = mk_locked("b", "1.0.0", &[("x", "1.0.0")], &[("c", "^1")]);
+    registry_b.peer_dependencies_meta.insert(
+        "c".to_string(),
+        aube_lockfile::PeerDepMeta { optional: true },
+    );
+    let x = mk_locked("x", "1.0.0", &[("c", "1.0.0")], &[("c", "^1")]);
+    let c = mk_locked("c", "1.0.0", &[], &[]);
+    let dep = |name: &str, dep_path: &str| DirectDep {
+        name: name.to_string(),
+        dep_path: dep_path.to_string(),
+        dep_type: DepType::Production,
+        specifier: None,
+    };
+    let graph = LockfileGraph {
+        importers: BTreeMap::from([
+            (
+                "local".to_string(),
+                vec![dep("a", "a@1.0.0"), dep("b", "b@file:vendor/b")],
+            ),
+            (
+                "registry".to_string(),
+                vec![
+                    dep("a", "a@1.0.0"),
+                    dep("b", "b@1.0.0"),
+                    dep("c", "c@1.0.0"),
+                ],
+            ),
+            ("alone".to_string(), vec![dep("b", "b@1.0.0")]),
+        ]),
+        packages: [a, local_b, registry_b, x, c]
+            .into_iter()
+            .map(|p| (p.dep_path.clone(), p))
+            .collect(),
+        ..Default::default()
+    };
+    let options = PeerContextOptions {
+        dedupe_peer_dependents: false,
+        ..PeerContextOptions::default()
+    };
+    let out = apply_peer_contexts(graph, &options).expect("test graph should converge");
+    let b_edge_of_a = |importer: &str| {
+        let a_path = &out.importers[importer]
+            .iter()
+            .find(|d| d.name == "a")
+            .expect("importer depends on a")
+            .dep_path;
+        out.packages[a_path].dependencies["b"].clone()
+    };
+    assert_eq!(
+        b_edge_of_a("local"),
+        "file:vendor/b",
+        "got {:?}",
+        out.packages.keys().collect::<Vec<_>>()
+    );
+    assert!(
+        !b_edge_of_a("registry").starts_with("file:"),
+        "got {:?}",
+        out.packages.keys().collect::<Vec<_>>()
+    );
+}
+
 // pnpm's `createPeerDepGraphHash` sorts whole `name@version(…)` ids, so
 // `react-dom@…` comes before `react@…` (`-` sorts before `@`).
 #[test]

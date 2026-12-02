@@ -1646,6 +1646,31 @@ fn peer_name_from_segment(seg: &str) -> Option<&str> {
     head.rfind('@').map(|idx| &head[..idx])
 }
 
+/// One `(name@version…)` segment of a peer suffix, with the key of the package
+/// it names when that is certain: the segment's text is exactly the target of the
+/// owning package's edge for the peer. A `file:` peer shows its manifest version,
+/// which can also be the key of an unrelated registry copy, so its provider stays
+/// unknown and its segment is kept as written.
+#[derive(Clone)]
+struct PeerSegment {
+    text: String,
+    provider: Option<String>,
+}
+
+impl PeerSegment {
+    fn new(text: &str, owner: Option<&LockedPackage>, name: &str) -> Self {
+        let target = text.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+        let provider = owner
+            .and_then(|pkg| pkg.dependencies.get(name))
+            .map(|tail| format!("{name}@{tail}"))
+            .filter(|edge| target == Some(edge.as_str()));
+        Self {
+            text: text.to_string(),
+            provider,
+        }
+    }
+}
+
 /// Walk the resolved graph from each node and accumulate the union of
 /// peer-suffix segments contributed by self + every reachable
 /// descendant — for *every* node, regardless of whether it declares
@@ -1735,16 +1760,17 @@ fn propagate_peer_suffixes_to_ancestors(
 
     // Memoized DFS. `cumulative` stores the by-name segment map per
     // package key; `visiting` is the cycle-break stack.
-    let mut cumulative: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut cumulative: BTreeMap<String, BTreeMap<String, PeerSegment>> = BTreeMap::new();
     let mut visiting: BTreeSet<String> = BTreeSet::new();
 
     fn collect(
         key: &str,
+        packages: &BTreeMap<String, LockedPackage>,
         forward: &BTreeMap<String, Vec<String>>,
         child_names: &BTreeMap<String, BTreeSet<String>>,
-        cumulative: &mut BTreeMap<String, BTreeMap<String, String>>,
+        cumulative: &mut BTreeMap<String, BTreeMap<String, PeerSegment>>,
         visiting: &mut BTreeSet<String>,
-    ) -> BTreeMap<String, String> {
+    ) -> BTreeMap<String, PeerSegment> {
         if let Some(c) = cumulative.get(key) {
             return c.clone();
         }
@@ -1763,11 +1789,11 @@ fn propagate_peer_suffixes_to_ancestors(
         // entry. Nested segments like `(react-dom@18.2.0(react@18.2.0))`
         // are preserved as a single segment with the nested form intact.
         let self_segments = outer_paren_segments(key);
-        let mut acc: BTreeMap<String, String> = BTreeMap::new();
+        let mut acc: BTreeMap<String, PeerSegment> = BTreeMap::new();
         for seg in &self_segments {
             if let Some(name) = peer_name_from_segment(seg) {
                 acc.entry(name.to_string())
-                    .or_insert_with(|| seg.to_string());
+                    .or_insert_with(|| PeerSegment::new(seg, packages.get(key), name));
             }
         }
 
@@ -1816,7 +1842,8 @@ fn propagate_peer_suffixes_to_ancestors(
         // Child contributions.
         if let Some(children) = forward.get(key) {
             for child in children {
-                let child_peers = collect(child, forward, child_names, cumulative, visiting);
+                let child_peers =
+                    collect(child, packages, forward, child_names, cumulative, visiting);
                 for (name, seg) in child_peers {
                     if suppressed.contains(&name) {
                         continue;
@@ -1835,12 +1862,20 @@ fn propagate_peer_suffixes_to_ancestors(
     // below is deterministic.
     let pkg_keys: Vec<String> = graph.packages.keys().cloned().collect();
     for key in &pkg_keys {
-        collect(key, &forward, &child_names, &mut cumulative, &mut visiting);
+        collect(
+            key,
+            &graph.packages,
+            &forward,
+            &child_names,
+            &mut cumulative,
+            &mut visiting,
+        );
     }
     for deps in graph.importers.values() {
         for dep in deps {
             collect(
                 &dep.dep_path,
+                &graph.packages,
                 &forward,
                 &child_names,
                 &mut cumulative,
@@ -1892,7 +1927,7 @@ fn propagate_peer_suffixes_to_ancestors(
     fn propagated_key(
         key: &str,
         graph: &LockfileGraph,
-        cumulative: &BTreeMap<String, BTreeMap<String, String>>,
+        cumulative: &BTreeMap<String, BTreeMap<String, PeerSegment>>,
         options: &PeerContextOptions,
         memo: &mut BTreeMap<String, String>,
         resolving: &mut BTreeSet<String>,
@@ -1914,13 +1949,16 @@ fn propagate_peer_suffixes_to_ancestors(
             return key.to_string();
         }
         let suffix = join_peer_segments(segments.values().map(|seg| {
-            let target = seg.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
-            match target {
-                Some(target) if graph.packages.contains_key(target) => format!(
-                    "({})",
-                    propagated_key(target, graph, cumulative, options, memo, resolving)
-                ),
-                _ => seg.clone(),
+            let Some(provider) = &seg.provider else {
+                return seg.text.clone();
+            };
+            let expanded = propagated_key(provider, graph, cumulative, options, memo, resolving);
+            // A peer cycle keeps the provider bare inside the key, as
+            // `visit_peer_context` does and as pnpm writes it.
+            if contains_canonical_back_ref(&expanded, canonical) {
+                seg.text.clone()
+            } else {
+                format!("({expanded})")
             }
         }));
         let effective_suffix = effective_peer_suffix(&suffix, options.peers_suffix_max_length);
@@ -1962,19 +2000,18 @@ fn propagate_peer_suffixes_to_ancestors(
                 continue;
             }
             let Some(tail) = seg
-                .strip_prefix('(')
-                .and_then(|s| s.strip_suffix(')'))
-                .and_then(|s| s.strip_prefix(name.as_str()))
+                .provider
+                .as_deref()
+                .filter(|provider| graph.packages.contains_key(*provider))
+                .and_then(|provider| provider.strip_prefix(name.as_str()))
                 .and_then(|s| s.strip_prefix('@'))
             else {
                 continue;
             };
-            if graph.packages.contains_key(&format!("{name}@{tail}")) {
-                peer_edges
-                    .entry(key.clone())
-                    .or_default()
-                    .push((name.clone(), tail.to_string()));
-            }
+            peer_edges
+                .entry(key.clone())
+                .or_default()
+                .push((name.clone(), tail.to_string()));
         }
     }
 
