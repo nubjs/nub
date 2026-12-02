@@ -2953,8 +2953,13 @@ function installCommonJsLoader(core) {
   });
   // What the CommonJS emit's `import()` (cjs.rs `__importDynamic`) imports, decided
   // before anything loads. Null, the common case, means `require()` loads it, as in
-  // `tsc`'s output. A file `require()` resolves to that it loads as an ES module gets
-  // its URL, for a real import of the same module. A URL, and a specifier whose
+  // `tsc`'s output, an ES module included where this Node's `require()` takes one: an
+  // async import racing a sync `require()` of the same module is what Node refuses
+  // with ERR_REQUIRE_ESM_RACE_CONDITION. An ES module that uses top-level `await` or
+  // `import.meta` itself, or one on a Node without `require(esm)`, gets its URL, for a
+  // real import of the module `require()` resolved. A top-level `await` deeper in its
+  // graph throws ERR_REQUIRE_ASYNC_MODULE before anything runs, as under `tsc`.
+  // A URL, and a specifier whose
   // `require()` resolution Node refuses (an `imports` or `exports` entry with no
   // `require` side, or the classic tier's refusal of an ES module `.ts`), get the
   // specifier itself, which Node resolves as an import.
@@ -2965,9 +2970,11 @@ function installCommonJsLoader(core) {
   // package's TypeScript and the compiled file's facade are ES modules there), and
   // before 22.23 it throws reading `exports` once it has run an ES module, there or
   // deeper in a CommonJS file's graph. An import goes through the same loader to the
-  // same modules and hooks, so there every file it can import is imported, as it was
-  // before the emit; JSON and addons, which that `require` loads without it, stay
-  // `require()` calls.
+  // same modules and hooks, so there every file it can import is imported; JSON and
+  // addons, which that `require` loads without it, stay `require()` calls. A file the
+  // loader runs as CommonJS comes back as `{ url }`, and the emit hands its
+  // namespace's `default`, which is `module.exports`, to `__importStar`, so its exports
+  // read as under `tsc` rather than as Node's export scanner names them.
   ObjectDefineProperty(globalThis, SymbolFor(core.IMPORT_TARGET), {
     value: function importTarget(require, specifier) {
       if (RegExpPrototypeTest(URL_SPECIFIER, specifier) && !StringPrototypeStartsWith(specifier, "node:")) {
@@ -2982,9 +2989,12 @@ function installCommonJsLoader(core) {
       if (!pathIsAbsolute(file)) return null;
       if (require.cache === undefined) {
         const ext = pathExtname(file);
-        return ext === ".json" || ext === ".node" ? null : pathToFileURL(file).href;
+        if (ext === ".json" || ext === ".node") return null;
+        const url = pathToFileURL(file).href;
+        return core.importLoadsCommonJs(file) ? { url } : url;
       }
-      return core.requireLoadsEsModule(file, ESM_VIA_COMMONJS) ? pathToFileURL(file).href : null;
+      if (!core.requireLoadsEsModule(file, ESM_VIA_COMMONJS)) return null;
+      return REQUIRE_ESM && !core.usesModuleOnlySyntax(file) ? null : pathToFileURL(file).href;
     },
     configurable: true,
   });

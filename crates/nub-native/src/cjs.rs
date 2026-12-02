@@ -207,18 +207,21 @@ const IMPORT_DEFAULT: &str = r#"var __importDefault = (this && this.__importDefa
 /// `import(specifier)` is what `tsc` emits for it under `"module": "commonjs"`: a
 /// `require()` a turn later, through `__importStar` under `esModuleInterop`, so it
 /// reaches the copy of a package the file's static imports reach. Before anything
-/// loads, preload-common `importTarget` picks what `require()` can't load the way an
-/// import does: a URL, a specifier only an import resolves, and an ES module, which
-/// gets a real `import()` of the file `require()` resolved, the module a static
-/// import's `require()` loads. `WRAP` is `__importStar` under `esModuleInterop`,
-/// else nothing; `REQUIRE` is the module's `require`, so the load reaches the hooks
-/// a `require()` written in the file reaches.
+/// loads, preload-common `importTarget` picks what gets a real `import()` instead: a
+/// URL, a specifier only an import resolves, and an ES module `require()` can't take.
+/// Where the file runs from source in Node's ES module loader, every target but JSON
+/// and addons is imported; one that loader runs as CommonJS comes back as `{ url }`,
+/// whose namespace's `default` is `module.exports`, wrapped as `tsc` would. `WRAP` is
+/// `__importStar` under `esModuleInterop`, else nothing; `REQUIRE` is the module's
+/// `require`, so the load reaches the hooks a `require()` written in the file reaches.
 const IMPORT_DYNAMIC: &str = r#"var __importDynamic = function (specifier) {
     var s = `${specifier}`;
     return Promise.resolve().then(function () {
         var target = globalThis[Symbol.for("nub.importTarget")];
-        var url = target ? target(REQUIRE, s) : null;
-        return url ? import(url) : WRAP(REQUIRE(s));
+        var t = target ? target(REQUIRE, s) : null;
+        if (t === null) return WRAP(REQUIRE(s));
+        if (typeof t === "string") return import(t);
+        return import(t.url).then(function (ns) { return WRAP(ns.default); });
     });
 };"#;
 

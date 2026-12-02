@@ -810,8 +810,38 @@ function importSideFile(request, parentPath) {
 // top-level `await` or `import.meta` is an ES module. `commonJsForRequire` is the
 // tier without `registerHooks`, where an ES module `.ts` that a compiled file
 // requires compiles to CommonJS too. A builtin, JSON, an addon and a data file are
-// what `require()` loads.
+// what `require()` loads. `usesModuleOnlySyntax` is the file's own top-level
+// `await`, `import.meta` or import phase, which `require()` of it refuses or CommonJS
+// can't hold; the rest of its graph is Node's to judge.
 export const IMPORT_TARGET = "nub.importTarget";
+export function usesModuleOnlySyntax(file) {
+  __ensureBuiltins();
+  try {
+    return detectModuleInfo(file, readFileSync(file, "utf8"), langFor(extname(pathToFileURL(file).href))).blocksCommonjs === true;
+  } catch {
+    return false;
+  }
+}
+// Whether Node's ES module loader runs `file`, under Nub's hooks, as CommonJS source,
+// so that its namespace's `default` is `module.exports`: JavaScript Node gives the
+// `commonjs` format, and TypeScript compiled to CommonJS with no `import` or
+// `export`. A compiled file with them gets the facade, an ES module, and so does a
+// data file.
+export function importLoadsCommonJs(file) {
+  __ensureBuiltins();
+  const url = pathToFileURL(file).href;
+  const ext = extname(url);
+  if (ext in dataExtsFor(url)) return false;
+  if (!TRANSPILE_EXTS.has(ext)) return nodeFileFormat(url) === "commonjs";
+  try {
+    const source = readFileSync(file, "utf8");
+    const pkgType = ext === ".mts" || ext === ".cts" ? undefined : getPackageType(dirname(file));
+    const { format, info } = moduleFormatWithInfo(ext, pkgType, file, source);
+    return format === "commonjs" && !(info ?? detectModuleInfo(file, source, langFor(ext))).hasValueEsmSyntax;
+  } catch {
+    return false;
+  }
+}
 export function requireLoadsEsModule(file, commonJsForRequire) {
   __ensureBuiltins();
   if (!isAbsolute(file)) return false;

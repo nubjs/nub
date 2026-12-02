@@ -493,6 +493,65 @@
       ]
     },
     {
+      "name": "import() of CommonJS from a CommonJS script an ES module imports reads its exports as tsc does",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/ax/package.json": "{\"name\":\"ax\",\"exports\":{\"import\":\"./index.mjs\",\"require\":\"./index.cjs\"}}",
+        "node_modules/ax/index.cjs": "const ax = function () {};\nax.create = () => \"created\";\nmodule.exports = ax;\n",
+        "node_modules/ax/index.mjs": "import ax from \"./index.cjs\";\nexport const create = ax.create;\nexport default ax;\n",
+        "leaf.cjs": "const key = \"value\";\nmodule.exports = { [key]: 42 };\n",
+        "script.ts": "module.exports = async () => {\n  const leaf: any = await import(\"./leaf.cjs\");\n  const ax: any = await import(\"ax\");\n  return `${leaf.value} ${typeof ax.create}`;\n};\n",
+        "main.mjs": "import f from \"./script.ts\";\nconsole.log(await f());\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "42 function",
+      "nodes": [
+        "20.11.0",
+        "22.13.0",
+        "22.22.2"
+      ]
+    },
+    {
+      "name": "import() of an ES module and of a CommonJS file that requires it don't race",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/eo/package.json": "{\"name\":\"eo\",\"type\":\"module\",\"exports\":\"./index.js\"}",
+        "node_modules/eo/index.js": "export const v = \"eo\";\n",
+        "logger.cjs": "exports.v = require(\"eo\").v;\n",
+        "script.ts": "export const p = Promise.all([import(\"eo\"), import(\"./logger.cjs\")]).then(([a, b]: any[]) => a.v + \" \" + b.v);\n",
+        "main.ts": "import { p } from \"./script\";\np.then(console.log, (e: any) => console.log(e.code || e.message));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "eo eo",
+      "requireEsm": true,
+      "nodes": [
+        "24.22.1",
+        "26.13.0"
+      ]
+    },
+    {
+      "name": "import() of an ES module with top-level await deeper in its graph throws as tsc's output does, before anything runs",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/dt/package.json": "{\"name\":\"dt\",\"type\":\"module\",\"exports\":\"./index.js\"}",
+        "node_modules/dt/index.js": "export { v } from \"./inner.js\";\n",
+        "node_modules/dt/inner.js": "globalThis.innerRuns = (globalThis.innerRuns || 0) + 1;\nawait 0;\nexport const v = \"deep\";\n",
+        "main.ts": "export {};\nimport(\"dt\").then((m: any) => console.log(m.v, (globalThis as any).innerRuns), (e: any) => console.log(e.code, (globalThis as any).innerRuns));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "ERR_REQUIRE_ASYNC_MODULE undefined",
+      "requireEsm": true
+    },
+    {
       "name": "a CommonJS script's module.exports is an ES importer's default",
       "files": {
         "package.json": "{}",
