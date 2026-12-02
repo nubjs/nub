@@ -45,6 +45,9 @@ const {
   SetPrototypeAdd,
   SetPrototypeHas,
   String,
+  StringPrototypeIncludes,
+  StringPrototypeIndexOf,
+  StringPrototypeSlice,
   StringPrototypeSplit,
   StringPrototypeStartsWith,
   SymbolFor,
@@ -2958,20 +2961,24 @@ function installCommonJsLoader(core) {
   // resolver tries on the `require` side first and then on the `import` side, as
   // Node resolves an import. A resolved file that Node refused to load as an ES
   // module (no `require(esm)`, or top-level `await`), which it does before running
-  // any of it, gets that file's URL. Null otherwise, and the emit rethrows: the
-  // error came from a `require()` inside a file that has already run.
+  // any of it, gets that file's URL. So does a file the `require()` of a module
+  // Node's ES module loader ran from a hook's source (no `.cache`) loaded as an ES
+  // module and then failed to return, which it does on 22.15 to 22.22: the module
+  // has run, and an import of it gets its namespace. Null otherwise, and the emit
+  // rethrows: the error came from a `require()` inside a file that has already run.
   ObjectDefineProperty(globalThis, SymbolFor(core.IMPORT_REFUSED), {
     value: function importRefused(require, specifier, error) {
       const code = errorCode(error);
       const refusedLoad = code === "ERR_REQUIRE_ESM" || code === "ERR_REQUIRE_ASYNC_MODULE";
-      if (!refusedLoad && !isResolveRefusal(code)) return null;
+      const ranUnreturned = require.cache === undefined && isTranslatorReturnCrash(error);
+      if (!refusedLoad && !ranUnreturned && !isResolveRefusal(code)) return null;
       let file;
       try {
         file = require.resolve(specifier);
       } catch (resolveError) {
-        return isResolveRefusal(errorCode(resolveError)) ? specifier : null;
+        return !ranUnreturned && isResolveRefusal(errorCode(resolveError)) ? specifier : null;
       }
-      return refusedLoad && core.isEsModuleFile(file) ? pathToFileURL(file).href : null;
+      return ranUnreturned || (refusedLoad && core.isEsModuleFile(file)) ? pathToFileURL(file).href : null;
     },
     configurable: true,
   });
@@ -2979,6 +2986,17 @@ function installCommonJsLoader(core) {
 
 function errorCode(error) {
   return error !== null && typeof error === "object" ? error.code : undefined;
+}
+
+// Node 22.15 to 22.22's `require()` for a module its ES module loader ran from
+// source: after running the required module, it reads `cjsCache.get(job.url).exports`,
+// which is undefined for an ES module.
+function isTranslatorReturnCrash(error) {
+  if (!(error instanceof TypeError)) return false;
+  const stack = String(error.stack);
+  const frame = StringPrototypeIndexOf(stack, "\n    at ");
+  return frame !== -1 && StringPrototypeIncludes(error.message, "reading 'exports'") &&
+    StringPrototypeIncludes(StringPrototypeSlice(stack, frame, frame + 120), "node:internal/modules/esm/translators");
 }
 
 function isResolveRefusal(code) {

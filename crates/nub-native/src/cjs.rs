@@ -209,18 +209,16 @@ const IMPORT_DEFAULT: &str = r#"var __importDefault = (this && this.__importDefa
 /// `require()` a turn later, through `__importStar` under `esModuleInterop`, so it
 /// reaches the copy of a package the file's static imports reach. A URL specifier,
 /// which `require()` cannot load, is imported. Where `require()` refuses an ES
-/// module, the file it resolved is imported (preload-common `importRefused`). A file
-/// Node's ES module loader ran from a hook's source gets that loader's `require()`,
-/// which has no `.cache` and, on 22.15 to 22.22, crashes on a file it loads as an
-/// ES module, so there it loads through `module.require()`. `WRAP` is
-/// `__importStar` under `esModuleInterop`, else nothing; `REQUIRE` is the module's
-/// `require`.
+/// module, the file it resolved is imported (preload-common `importRefused`).
+/// `WRAP` is `__importStar` under `esModuleInterop`, else nothing; `REQUIRE` is the
+/// module's `require`, so the load reaches the hooks a `require()` written in the
+/// file reaches.
 const IMPORT_DYNAMIC: &str = r#"var __importDynamic = function (specifier) {
     var s = `${specifier}`;
     if (/^[a-zA-Z][a-zA-Z\d+.-]+:/.test(s) && s.slice(0, 5) !== "node:") return import(s);
     return Promise.resolve().then(function () {
         try {
-            return WRAP(REQUIRE.cache ? REQUIRE(s) : module.require(s));
+            return WRAP(REQUIRE(s));
         } catch (e) {
             var refused = globalThis[Symbol.for("nub.importRefused")];
             var url = refused && refused(REQUIRE, s, e);

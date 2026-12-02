@@ -407,12 +407,33 @@
         "package.json": "{}",
         "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
         "d.yaml": "a: 1\n",
-        "main.ts": "import(\"./d.yaml\").then((y: any) => console.log(JSON.stringify(y), y.default.a));\n"
+        "main.ts": "import(\"./d.yaml\").then((y: any) => console.log(typeof y, y.default.a));\n"
       },
       "args": [
         "main.ts"
       ],
-      "stdout": "{\"__esModule\":true,\"default\":{\"a\":1}} 1"
+      "stdout": "object 1"
+    },
+    {
+      "name": "an import() sees the load hooks a require() in the same file sees",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "one.cjs": "exports.value = \"disk\";\n",
+        "two.cjs": "exports.value = \"disk\";\n",
+        "reg.mjs": "import { register } from \"node:module\";\nregister(\"data:text/javascript,\" + encodeURIComponent('export async function load(u, c, n) { if (/\\/(one|two)\\.cjs$/.test(u)) return { format: \"commonjs\", source: \"exports.value = 42;\", shortCircuit: true }; return n(u, c); }'));\n",
+        "script.ts": "module.exports = import(\"./one.cjs\").then((m: any) => m.value === require(\"./two.cjs\").value);\n",
+        "main.mjs": "import p from \"./script.ts\";\nconsole.log(await p);\n"
+      },
+      "args": [
+        "--import",
+        "./reg.mjs",
+        "main.mjs"
+      ],
+      "stdout": "true",
+      "nodes": [
+        "20.11.0"
+      ]
     },
     {
       "name": "a CommonJS script's module.exports is an ES importer's default",
