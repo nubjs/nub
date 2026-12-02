@@ -803,19 +803,22 @@ function importSideFile(request, parentPath) {
   return null;
 }
 
-// What the CommonJS emit's `import()` imports instead when its `require()` threw
-// (preload-common `importRefused`): the file the specifier resolves to, where that
-// file is an ES module, whose refusal Node throws before running any of it.
-export const IMPORT_REFUSED = "nub.importRefused";
-export function isEsModuleFile(file) {
+// The CommonJS emit's `import()` (preload-common `importTarget`) decides before
+// loading anything whether the file `require()` resolved to is an ES module, by the
+// rules that `require()` loads it by: Node's for JavaScript (`nodeFileFormat`), and
+// Nub's for TypeScript, where a file compiled to CommonJS is CommonJS and one with
+// top-level `await` or `import.meta` is an ES module. `commonJsForRequire` is the
+// tier without `registerHooks`, where an ES module `.ts` that a compiled file
+// requires compiles to CommonJS too. A builtin, JSON, an addon and a data file are
+// what `require()` loads.
+export const IMPORT_TARGET = "nub.importTarget";
+export function requireLoadsEsModule(file, commonJsForRequire) {
   __ensureBuiltins();
   if (!isAbsolute(file)) return false;
-  try {
-    const ext = extname(pathToFileURL(file).href);
-    return moduleFormatFor(ext, getPackageType(dirname(file)), file, readFileSync(file, "utf8")) === "module";
-  } catch {
-    return false;
-  }
+  const ext = extname(file);
+  if (TRANSPILE_EXTS.has(ext)) return requireTargetIsEsm(file, ext, { commonJsForRequire });
+  const format = nodeFileFormat(pathToFileURL(file).href);
+  return format === "module" || format === "wasm";
 }
 
 function readPackageJson(dir) {

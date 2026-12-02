@@ -45,9 +45,6 @@ const {
   SetPrototypeAdd,
   SetPrototypeHas,
   String,
-  StringPrototypeIncludes,
-  StringPrototypeIndexOf,
-  StringPrototypeSlice,
   StringPrototypeSplit,
   StringPrototypeStartsWith,
   SymbolFor,
@@ -2954,49 +2951,35 @@ function installCommonJsLoader(core) {
     },
     configurable: true,
   });
-  // What the CommonJS emit's `import()` (cjs.rs `__importDynamic`) imports when its
-  // `require()` threw, where nothing of the target ran. Resolution that refuses the
-  // specifier (an `imports` or `exports` entry with no `require` side, or the classic
-  // tier's refusal of an ES module `.ts`) gets the specifier itself, which the ESM
-  // resolver tries on the `require` side first and then on the `import` side, as
-  // Node resolves an import. A resolved file that Node refused to load as an ES
-  // module (no `require(esm)`, or top-level `await`), which it does before running
-  // any of it, gets that file's URL. So does a file the `require()` of a module
-  // Node's ES module loader ran from a hook's source (no `.cache`) loaded as an ES
-  // module and then failed to return, which it does on 22.15 to 22.22: the module
-  // has run, and an import of it gets its namespace. Null otherwise, and the emit
-  // rethrows: the error came from a `require()` inside a file that has already run.
-  ObjectDefineProperty(globalThis, SymbolFor(core.IMPORT_REFUSED), {
-    value: function importRefused(require, specifier, error) {
-      const code = errorCode(error);
-      const refusedLoad = code === "ERR_REQUIRE_ESM" || code === "ERR_REQUIRE_ASYNC_MODULE";
-      const ranUnreturned = require.cache === undefined && isTranslatorReturnCrash(error);
-      if (!refusedLoad && !ranUnreturned && !isResolveRefusal(code)) return null;
+  // What the CommonJS emit's `import()` (cjs.rs `__importDynamic`) imports, decided
+  // before anything loads. Null, the common case, means `require()` loads it, as in
+  // `tsc`'s output. A file `require()` resolves to that it loads as an ES module gets
+  // its URL, for a real import of the same module. A URL, and a specifier whose
+  // `require()` resolution Node refuses (an `imports` or `exports` entry with no
+  // `require` side, or the classic tier's refusal of an ES module `.ts`), get the
+  // specifier itself, which Node resolves as an import.
+  ObjectDefineProperty(globalThis, SymbolFor(core.IMPORT_TARGET), {
+    value: function importTarget(require, specifier) {
+      if (RegExpPrototypeTest(URL_SPECIFIER, specifier) && !StringPrototypeStartsWith(specifier, "node:")) {
+        return specifier;
+      }
       let file;
       try {
         file = require.resolve(specifier);
-      } catch (resolveError) {
-        return !ranUnreturned && isResolveRefusal(errorCode(resolveError)) ? specifier : null;
+      } catch (error) {
+        return isResolveRefusal(errorCode(error)) ? specifier : null;
       }
-      return ranUnreturned || (refusedLoad && core.isEsModuleFile(file)) ? pathToFileURL(file).href : null;
+      return core.requireLoadsEsModule(file, ESM_VIA_COMMONJS) ? pathToFileURL(file).href : null;
     },
     configurable: true,
   });
 }
 
+// A specifier with a scheme of two or more characters, which `require()` can't load.
+const URL_SPECIFIER = /^[a-zA-Z][a-zA-Z\d+.-]+:/;
+
 function errorCode(error) {
   return error !== null && typeof error === "object" ? error.code : undefined;
-}
-
-// Node 22.15 to 22.22's `require()` for a module its ES module loader ran from
-// source: after running the required module, it reads `cjsCache.get(job.url).exports`,
-// which is undefined for an ES module.
-function isTranslatorReturnCrash(error) {
-  if (!(error instanceof TypeError)) return false;
-  const stack = String(error.stack);
-  const frame = StringPrototypeIndexOf(stack, "\n    at ");
-  return frame !== -1 && StringPrototypeIncludes(error.message, "reading 'exports'") &&
-    StringPrototypeIncludes(StringPrototypeSlice(stack, frame, frame + 120), "node:internal/modules/esm/translators");
 }
 
 function isResolveRefusal(code) {

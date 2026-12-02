@@ -33,11 +33,9 @@
 //! - An anonymous function or class keeps the name ESM gives it: a parenthesized
 //!   one in `export const`, one assigned to an exported binding later, and an
 //!   anonymous default export, which is named `default`.
-//! - A dynamic `import()` of an ES module that `require()` refuses (no
-//!   `require(esm)` on this Node, or top-level `await`), or of a specifier it
-//!   refuses to resolve (a target only `import` names), imports it, where `tsc`'s
-//!   `require()` throws, and a URL specifier, which `require()` cannot load, is a
-//!   real `import()`.
+//! - A dynamic `import()` of an ES module, of a specifier `require()` refuses to
+//!   resolve (a target only `import` names), or of a URL is a real `import()`, where
+//!   `tsc`'s `require()` loads the ES module or throws.
 //! - An import attribute `type` other than `json` loads the file as that type
 //!   (preload-common `requireTyped`); `tsc` drops the attribute.
 //! - Top-level `this` is `undefined`, as in the ES module, not `module.exports`.
@@ -208,25 +206,19 @@ const IMPORT_DEFAULT: &str = r#"var __importDefault = (this && this.__importDefa
 
 /// `import(specifier)` is what `tsc` emits for it under `"module": "commonjs"`: a
 /// `require()` a turn later, through `__importStar` under `esModuleInterop`, so it
-/// reaches the copy of a package the file's static imports reach. A URL specifier,
-/// which `require()` cannot load, is imported. Where `require()` refuses an ES
-/// module, the file it resolved is imported, and where it refuses to resolve the
-/// specifier, the specifier is (preload-common `importRefused`).
-/// `WRAP` is `__importStar` under `esModuleInterop`, else nothing; `REQUIRE` is the
-/// module's `require`, so the load reaches the hooks a `require()` written in the
-/// file reaches.
+/// reaches the copy of a package the file's static imports reach. Before anything
+/// loads, preload-common `importTarget` picks what `require()` can't load the way an
+/// import does: a URL, a specifier only an import resolves, and an ES module, which
+/// gets a real `import()` of the file `require()` resolved, the module a static
+/// import's `require()` loads. `WRAP` is `__importStar` under `esModuleInterop`,
+/// else nothing; `REQUIRE` is the module's `require`, so the load reaches the hooks
+/// a `require()` written in the file reaches.
 const IMPORT_DYNAMIC: &str = r#"var __importDynamic = function (specifier) {
     var s = `${specifier}`;
-    if (/^[a-zA-Z][a-zA-Z\d+.-]+:/.test(s) && s.slice(0, 5) !== "node:") return import(s);
     return Promise.resolve().then(function () {
-        try {
-            return WRAP(REQUIRE(s));
-        } catch (e) {
-            var refused = globalThis[Symbol.for("nub.importRefused")];
-            var url = refused && refused(REQUIRE, s, e);
-            if (url) return import(url);
-            throw e;
-        }
+        var target = globalThis[Symbol.for("nub.importTarget")];
+        var url = target ? target(REQUIRE, s) : null;
+        return url ? import(url) : WRAP(REQUIRE(s));
     });
 };"#;
 
