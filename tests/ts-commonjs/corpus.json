@@ -156,8 +156,8 @@
         "main.ts": "const show = require(\"./show.cjs\");\nconst fn = require(\"./fn.cjs\");\nconst dep = require(\"./dep.cjs\");\nasync function main() {\n  show(\"json\", await import(\"./data.json\"));\n  const fnNamespace: any = await import(\"./fn.cjs\");\n  show(\"module.exports function\", [fnNamespace.default === fn, fnNamespace.extra]);\n  const depNamespace: any = await import(\"./dep.cjs\");\n  show(\"__esModule\", [depNamespace.default === dep, depNamespace.named]);\n  const lib = await import(\"./lib\");\n  show(\"compiled TypeScript\", [lib.default, lib.named]);\n  const path = await import(\"node:path\");\n  show(\"builtin\", [typeof path.join, typeof (path as any).default]);\n  const specifier = \"./fn.cjs\";\n  show(\"computed specifier\", (await import(specifier)).default === fn);\n  show(\"same object\", (await import(\"./dep.cjs\")) === (await import(\"./dep.cjs\")));\n}\nmain();\n"
       },
       "expected": {
-        "esModuleInterop": "json = {a: 1, default: {a: 1}}\nmodule.exports function = [true, \"extra\"]\n__esModule = [true, \"named\"]\ncompiled TypeScript = [\"lib default\", \"named\"]\nbuiltin = [\"function\", \"object\"]\ncomputed specifier = true\nsame object = true\n",
-        "noEsModuleInterop": "json = {a: 1}\nmodule.exports function = [true, \"extra\"]\n__esModule = [true, \"named\"]\ncompiled TypeScript = [\"lib default\", \"named\"]\nbuiltin = [\"function\", \"object\"]\ncomputed specifier = true\nsame object = true\n"
+        "esModuleInterop": "json = {a: 1, default: {a: 1}}\nmodule.exports function = [true, \"extra\"]\n__esModule = [false, \"named\"]\ncompiled TypeScript = [\"lib default\", \"named\"]\nbuiltin = [\"function\", \"object\"]\ncomputed specifier = true\nsame object = true\n",
+        "noEsModuleInterop": "json = {a: 1}\nmodule.exports function = [false, \"extra\"]\n__esModule = [false, \"named\"]\ncompiled TypeScript = [\"lib default\", \"named\"]\nbuiltin = [\"function\", \"undefined\"]\ncomputed specifier = false\nsame object = true\n"
       }
     },
     {
@@ -442,7 +442,7 @@
       },
       "expected": {
         "esModuleInterop": "imports = [[function fn]{extra: \"extra\", self: [function anonymous]}, [function fn]{extra: \"extra\", self: [function anonymous]}, \"extra\", \"object\"]\nuser bindings = [\"user importDefault\", \"user importStar\", \"user createBinding\", \"user setModuleDefault\", \"user exportStar\", \"user importDynamic\"]\nexport star = \"fromB\"\ndynamic = \"function\"\n",
-        "noEsModuleInterop": "imports = [undefined, undefined, \"extra\", \"function\"]\nuser bindings = [\"user importDefault\", \"user importStar\", \"user createBinding\", \"user setModuleDefault\", \"user exportStar\", \"user importDynamic\"]\nexport star = \"fromB\"\ndynamic = \"function\"\n"
+        "noEsModuleInterop": "imports = [undefined, undefined, \"extra\", \"function\"]\nuser bindings = [\"user importDefault\", \"user importStar\", \"user createBinding\", \"user setModuleDefault\", \"user exportStar\", \"user importDynamic\"]\nexport star = \"fromB\"\ndynamic = \"undefined\"\n"
       }
     },
     {

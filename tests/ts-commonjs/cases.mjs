@@ -7,8 +7,8 @@
 // binding in the sources TypeScript compiles, for the helper names it reserves and
 // Nub must not: tsc rejects a file that declares one, so its observations come from
 // the renamed file. `esm` replaces the rows where Nub observes what an ES module
-// observes instead: an export tsc leaves stale, top-level `this`, the name of an
-// anonymous default export, and a real `import()`. A row given as
+// observes instead: an export tsc leaves stale, top-level `this`, and the name of
+// an anonymous default export. A row given as
 // `{ esModuleInterop, noEsModuleInterop }` replaces only the modes it names.
 
 export const show = `"use strict";
@@ -302,12 +302,6 @@ show("named", a);
   },
   {
     name: "dynamic import",
-    esm: {
-      "module.exports function": { noEsModuleInterop: 'module.exports function = [true, "extra"]' },
-      __esModule: '__esModule = [true, "named"]',
-      builtin: { noEsModuleInterop: 'builtin = ["function", "object"]' },
-      "computed specifier": { noEsModuleInterop: "computed specifier = true" },
-    },
     files: {
       "fn.cjs": fnCjs,
       "dep.cjs": esModuleCjs,
@@ -756,7 +750,6 @@ show("lib", lib);
   },
   {
     name: "helper name collisions",
-    esm: { dynamic: { noEsModuleInterop: 'dynamic = "function"' } },
     tscRename: {
       __importDefault: "user__importDefault",
       __importStar: "user__importStar",

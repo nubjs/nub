@@ -2951,28 +2951,21 @@ function installCommonJsLoader(core) {
     },
     configurable: true,
   });
-  // What the CommonJS emit's `import()` calls first (cjs.rs `__importDynamic`), for a
-  // package whose `import` would load a separate ES module build: the namespace of
-  // the copy the file's `require()` reaches, or the build itself where it wraps
-  // that copy (transform-core `separateImportBuild`). Null for anything else, which
-  // the emit then imports for real. The `require()` waits a turn, as an
-  // `import()`'s load does.
-  ObjectDefineProperty(globalThis, SymbolFor(core.IMPORT_REQUIRED_COPY), {
-    value: function importRequiredCopy(require, filename, specifier) {
-      if (typeof specifier !== "string" || typeof filename !== "string") return null;
-      let target, build;
+  // What the CommonJS emit's `import()` (cjs.rs `__importDynamic`) imports when its
+  // `require()` threw: the URL the specifier resolves to, where Node refused that
+  // file itself as an ES module (no `require(esm)`, or top-level `await`), which it
+  // does before running any of it. Null otherwise, and the emit rethrows: a
+  // CommonJS file that fails that way has already run part of itself.
+  ObjectDefineProperty(globalThis, SymbolFor(core.IMPORT_REFUSED), {
+    value: function importRefused(require, specifier, error) {
+      const code = error !== null && typeof error === "object" ? error.code : undefined;
+      if (code !== "ERR_REQUIRE_ESM" && code !== "ERR_REQUIRE_ASYNC_MODULE") return null;
       try {
-        target = require.resolve(specifier);
-        build = typeof target === "string" ? core.separateImportBuild(specifier, filename, target) : null;
+        const file = require.resolve(specifier);
+        return core.isEsModuleFile(file) ? pathToFileURL(file).href : null;
       } catch {
         return null;
       }
-      if (build === null) return null;
-      if (build.wrapper) return import(pathToFileURL(build.file).href);
-      return PromisePrototypeThen(ReflectApply(PromiseResolve, Promise, []), () => {
-        const source = core.requiredCopySource(target, require(specifier));
-        return import(`data:text/javascript,${encodeURIComponent(source)}`);
-      });
     },
     configurable: true,
   });

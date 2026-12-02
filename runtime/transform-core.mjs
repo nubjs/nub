@@ -739,11 +739,11 @@ export function nextResolveContext(context) {
   return conditions === context.conditions ? context : { ...context, conditions };
 }
 
-// An import from a file compiled to CommonJS (an `import()` there) of a package or
-// a `#` import resolves with the `require` export condition in place of `import`,
-// the one the file's static imports take as `require()` calls, so both reach one
-// copy of a dual package. Null when nothing changes. Memoized per importer, since
-// deciding reads the file.
+// An import from a file compiled to CommonJS (an `import()` with attributes) of a
+// package or a `#` import resolves with the `require` export condition in place of
+// `import`, the one the file's static imports take as `require()` calls, so both
+// reach one copy of a dual package. Null when nothing changes. Memoized per
+// importer, since deciding reads the file.
 const commonJsImporters = new Map();
 export function compiledToCommonJs(url) {
   __ensureBuiltins();
@@ -803,81 +803,19 @@ function importSideFile(request, parentPath) {
   return null;
 }
 
-// An `import()` of a package from a file compiled to CommonJS reaches the copy the
-// file's `require()` reaches. Where `import` would load a separate ES module build
-// instead, Node's own import of the CommonJS copy names only what its export
-// scanner finds there, and makes `module.exports` the default, which is not the
-// shape that build has: `axios`'s `create` and a compiled build's `default` go
-// missing. Such an `import()` takes its namespace from the copy's `module.exports`
-// (`requiredCopySource`): `{ file, wrapper: false }`. An ES module build that only
-// re-exports the package's CommonJS files is a wrapper around that copy (tslib,
-// ws, chai 4), so it loads no second copy and the `import()` gets it as Node
-// would: `{ file, wrapper: true }`. Null for anything else, which stays a real
-// `import()`.
-const separateBuilds = new Map();
-export function separateImportBuild(request, parentPath, requireTarget) {
+// What the CommonJS emit's `import()` imports instead when its `require()` threw
+// (preload-common `importRefused`): the file the specifier resolves to, where that
+// file is an ES module, whose refusal Node throws before running any of it.
+export const IMPORT_REFUSED = "nub.importRefused";
+export function isEsModuleFile(file) {
   __ensureBuiltins();
-  const key = `${dirname(parentPath)}\0${request}\0${requireTarget}`;
-  let build = separateBuilds.get(key);
-  if (build === undefined) {
-    build = null;
-    const ext = extname(pathToFileURL(requireTarget).href);
-    const side = ext === ".js" || ext === ".cjs" ? importSideFile(request, parentPath) : null;
-    const file = side === null ? null : cjsRealPath(side);
-    if (file !== null && file !== cjsRealPath(requireTarget) && isCommonJsFile(requireTarget)) {
-      build = { file, wrapper: wrapsCommonJs(file) };
-    }
-    separateBuilds.set(key, build);
-  }
-  return build;
-}
-
-function isCommonJsFile(file) {
-  const ext = extname(pathToFileURL(file).href);
-  if (ext !== ".js" && ext !== ".cjs") return false;
+  if (!isAbsolute(file)) return false;
   try {
-    const pkgType = ext === ".cjs" ? undefined : getPackageType(dirname(file));
-    return moduleFormatFor(ext, pkgType, file, readFileSync(file, "utf8")) === "commonjs";
+    const ext = extname(pathToFileURL(file).href);
+    return moduleFormatFor(ext, getPackageType(dirname(file)), file, readFileSync(file, "utf8")) === "module";
   } catch {
     return false;
   }
-}
-
-// Whether the ES module `file` declares no function or class and every relative
-// import in it names a CommonJS file. An ES module build that imports one shared
-// CommonJS helper beside its own code (Rollup's `../native.js`) is not a wrapper.
-// A scan rather than a parse, so it errs toward a miss, which leaves the copy's
-// namespace: a false hit would load a second copy of the package.
-function wrapsCommonJs(file) {
-  let source;
-  try { source = readFileSync(file, "utf8"); } catch { return false; }
-  if (/\bfunction\b|\bclass\b|=>/.test(source)) return false;
-  const specifiers = [...source.matchAll(/\b(?:from|import)\s*(["'])(\.\.?\/[^"'\n]*)\1/g)];
-  return specifiers.length > 0 && specifiers.every((match) => isCommonJsFile(join(dirname(file), match[2])));
-}
-
-// The ES module an `import()` of such a package gets: its required copy's
-// enumerable exports by name, and the default an ES module build of it has, which
-// is `exports.default` for a build compiled from ES modules and `module.exports`
-// for any other.
-export const IMPORT_REQUIRED_COPY = "nub.importRequiredCopy";
-export function requiredCopySource(filePath, exported) {
-  const loadFile = `globalThis[Symbol.for(${JSON.stringify(COMMONJS_LOADER)})](${JSON.stringify(filePath)})`;
-  const lines = [`const m = ${loadFile};`];
-  let names = [];
-  let defaultExport = "m";
-  if (exported !== null && (typeof exported === "object" || typeof exported === "function")) {
-    try {
-      names = Object.keys(exported).filter((name) => name !== "default" && name !== "__esModule");
-      if (exported.__esModule) defaultExport = "default" in exported ? "m.default" : null;
-    } catch {}
-  }
-  if (defaultExport !== null) lines.push(`export default ${defaultExport};`);
-  names.forEach((name, i) => {
-    lines.push(`const e${i} = m[${JSON.stringify(name)}];`);
-    lines.push(`export { e${i} as ${JSON.stringify(name)} };`);
-  });
-  return lines.join("\n");
 }
 
 function readPackageJson(dir) {

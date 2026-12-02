@@ -378,16 +378,15 @@ fn legs(path_node: bool) -> Vec<(String, Option<PathBuf>, bool)> {
     legs
 }
 
-/// A dynamic `import()` is a real `import()`: it keeps its attributes, and a CommonJS
-/// module comes back as its namespace, with the values Node copied on the first
-/// import. From a compiled file it resolves a package's `require` target, which the
-/// file's static imports load, so a dual package loads once, and it falls back to
-/// the `import` target where there is none. JSON the real import refuses without an
-/// attribute comes back as `require()` returns it, but an ES module that imports
-/// JSON without one still fails as it does under Node. On the pinned Nodes only,
-/// since Node 18 reads no `with` attributes.
+/// A dynamic `import()` is what `tsc` emits for it: `__importStar(require(…))` a turn
+/// later, so a dual package loads once, a CommonJS module's namespace reads its
+/// current `exports`, and an ES module with a `"module.exports"` export gives that.
+/// A package with only an `import` target loads it, and an ES module that imports
+/// JSON without an attribute fails as it does under Node. An `import()` with
+/// attributes stays a real `import()`. On the pinned Nodes only, since Node 18 reads
+/// no `with` attributes.
 #[test]
-fn dynamic_import_follows_what_import_loads() {
+fn dynamic_import_follows_tsc() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write(
@@ -498,7 +497,7 @@ main();
         let out = run(root, node_dir.as_deref(), standalone, "main.ts");
         assert_eq!(
             stdout(&out, &what),
-            "string data.json true dataset 1 importonly 1 1 namespace namespace ERR_IMPORT_ATTRIBUTE_MISSING",
+            "string data.json true dataset 1 importonly 2 2 require override override ERR_IMPORT_ATTRIBUTE_MISSING",
             "{what}"
         );
     }

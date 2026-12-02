@@ -33,14 +33,10 @@
 //! - An anonymous function or class keeps the name ESM gives it: a parenthesized
 //!   one in `export const`, one assigned to an exported binding later, and an
 //!   anonymous default export, which is named `default`.
-//! - A dynamic `import()` stays the real `import()`, so loader hooks see it and an
-//!   ES module loads as one. The loader resolves it with the `require` export
-//!   condition in place of `import` (transform-core `requireSideContext`), so it
-//!   reaches the copy of a dual package the file's `require()` calls reach. Where
-//!   that copy is CommonJS, its namespace is built from its `module.exports`,
-//!   unless the `import` target only re-exports it (transform-core
-//!   `separateImportBuild`). Only a JSON file imported without its attribute, which
-//!   `import()` refuses, is required, as `tsc`'s `import()` does.
+//! - A dynamic `import()` of an ES module that `require()` refuses (no
+//!   `require(esm)` on this Node, or top-level `await`) imports it, where `tsc`'s
+//!   `require()` throws, and a URL specifier, which `require()` cannot load, is a
+//!   real `import()`.
 //! - An import attribute `type` other than `json` loads the file as that type
 //!   (preload-common `requireTyped`); `tsc` drops the attribute.
 //! - Top-level `this` is `undefined`, as in the ES module, not `module.exports`.
@@ -209,26 +205,25 @@ const IMPORT_DEFAULT: &str = r#"var __importDefault = (this && this.__importDefa
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };"#;
 
-/// `import(specifier)` stays the real `import()`, with two exceptions. A package
-/// whose `import` loads a separate ES module build, where `require()` reaches
-/// CommonJS, gets the namespace of that required copy, or that build where it
-/// wraps the copy (preload-common `importRequiredCopy`). And a JSON file it names
-/// without `with { type: "json" }`, which `import()` refuses and `tsc`'s
-/// `require()` loads, is required. Only when the refused file is the one `require`
-/// resolves the specifier to: an ES module that imports JSON without the attribute
-/// still fails as on Node. `WRAP` is `__importStar` under `esModuleInterop`, else
-/// nothing; `REQUIRE` is the module's `require`.
+/// `import(specifier)` is what `tsc` emits for it under `"module": "commonjs"`: a
+/// `require()` a turn later, through `__importStar` under `esModuleInterop`, so it
+/// reaches the copy of a package the file's static imports reach. A URL specifier,
+/// which `require()` cannot load, is imported. Where `require()` refuses an ES
+/// module, the file it resolved is imported (preload-common `importRefused`).
+/// `WRAP` is `__importStar` under `esModuleInterop`, else nothing; `REQUIRE` is the
+/// module's `require`.
 const IMPORT_DYNAMIC: &str = r#"var __importDynamic = function (specifier) {
-    var copy = globalThis[Symbol.for("nub.importRequiredCopy")];
-    var required = copy && copy(REQUIRE, __filename, specifier);
-    if (required) return required;
-    return import(specifier).catch(function (e) {
-        if (e && (e.code === "ERR_IMPORT_ATTRIBUTE_MISSING" || e.code === "ERR_IMPORT_ASSERTION_TYPE_MISSING")) {
-            var url;
-            try { url = REQUIRE("node:url").pathToFileURL(REQUIRE.resolve(specifier)).href; } catch (_) {}
-            if (url && String(e.message).indexOf("\"" + url + "\"") !== -1) return WRAP(REQUIRE(specifier));
+    var s = `${specifier}`;
+    if (/^[a-zA-Z][a-zA-Z\d+.-]+:/.test(s) && s.slice(0, 5) !== "node:") return import(s);
+    return Promise.resolve().then(function () {
+        try {
+            return WRAP(REQUIRE(s));
+        } catch (e) {
+            var refused = globalThis[Symbol.for("nub.importRefused")];
+            var url = refused && refused(REQUIRE, s, e);
+            if (url) return import(url);
+            throw e;
         }
-        throw e;
     });
 };"#;
 

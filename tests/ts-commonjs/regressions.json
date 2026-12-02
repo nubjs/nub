@@ -389,24 +389,6 @@
       }
     },
     {
-      "name": "a user load hook reaches import() of a CommonJS file",
-      "files": {
-        "package.json": "{}",
-        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
-        "lib.js": "exports.v = \"real\";\n",
-        "reg.mjs": "import { register } from \"node:module\";\nregister(\"./h.mjs\", import.meta.url);\n",
-        "h.mjs": "export async function load(u, c, n) { if (u.endsWith(\"lib.js\")) return { format: \"module\", source: \"export const v='mocked'\", shortCircuit: true }; return n(u, c); }\n",
-        "main.ts": "import p from \"node:path\";\nimport(\"./lib.js\").then((m) => console.log(m.v, m.default, p.sep));\n"
-      },
-      "args": [
-        "--import",
-        "./reg.mjs",
-        "main.ts"
-      ],
-      "stdout": "mocked undefined /",
-      "windows": false
-    },
-    {
       "name": "top-level this is undefined",
       "files": {
         "package.json": "{}",
@@ -430,7 +412,7 @@
       "args": [
         "main.ts"
       ],
-      "stdout": "{\"default\":{\"a\":1}} 1"
+      "stdout": "{\"a\":1,\"default\":{\"a\":1}} 1"
     },
     {
       "name": "a CommonJS script's module.exports is an ES importer's default",
@@ -565,7 +547,7 @@
       "loader": "loader-esm.mjs"
     },
     {
-      "name": "import() of a package with a separate ES module build gets its CommonJS copy's exports",
+      "name": "import() of a package gets the copy require() loads, as in tsc's output",
       "files": {
         "package.json": "{\"dependencies\":{\"dual\":\"*\",\"cjsonly\":\"*\",\"modexp\":\"*\"}}",
         "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
@@ -582,32 +564,12 @@
       "args": [
         "main.ts"
       ],
-      "stdout": "function dualDefault number object number function function string"
+      "stdout": "function dualDefault number function number function function string"
     },
     {
-      "name": "import() of a package whose ES module build wraps its CommonJS build gets that build",
+      "name": "import() of a dual package reaches the copy its static imports reach",
       "files": {
-        "package.json": "{\"dependencies\":{\"wrapped\":\"*\",\"wsish\":\"*\"}}",
-        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
-        "node_modules/wrapped/package.json": "{\"name\":\"wrapped\",\"exports\":{\".\":{\"import\":\"./wrapper.mjs\",\"require\":\"./index.js\"}}}",
-        "node_modules/wrapped/index.js": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.helper = function helper() {};\nexports.internal = 1;\n",
-        "node_modules/wrapped/wrapper.mjs": "import cjs from \"./index.js\";\nexport const { helper } = cjs;\nexport default cjs;\n",
-        "node_modules/wsish/package.json": "{\"name\":\"wsish\",\"exports\":{\".\":{\"import\":\"./wrapper.mjs\",\"require\":\"./index.js\"}}}",
-        "node_modules/wsish/index.js": "const Sock = require(\"./lib/sock.js\");\nSock.Server = require(\"./lib/server.js\");\nmodule.exports = Sock;\n",
-        "node_modules/wsish/lib/sock.js": "module.exports = class Sock {};\n",
-        "node_modules/wsish/lib/server.js": "module.exports = class Server {};\n",
-        "node_modules/wsish/wrapper.mjs": "import Sock from \"./lib/sock.js\";\nimport Server from \"./lib/server.js\";\nexport { Sock, Server };\nexport default Sock;\n",
-        "main.ts": "import * as w from \"wrapped\";\nexport {};\n(async () => {\n  const a: any = await import(\"wrapped\");\n  const b: any = await import(\"wsish\");\n  console.log(Object.keys(a).join(), a.default === w, Object.keys(b).join(), b.Sock === b.default);\n})();\n"
-      },
-      "args": [
-        "main.ts"
-      ],
-      "stdout": "default,helper true Server,Sock,default true"
-    },
-    {
-      "name": "import() of a package whose ES module build only shares a CommonJS helper gets the required copy",
-      "files": {
-        "package.json": "{\"dependencies\":{\"shared\":\"*\"}}",
+        "package.json": "{\"dependencies\":{\"shared\":\"*\",\"stateful\":\"*\"}}",
         "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
         "node_modules/shared/package.json": "{\"name\":\"shared\",\"exports\":{\".\":{\"import\":\"./es/index.js\",\"require\":\"./cjs/index.js\"}}}",
         "node_modules/shared/native.js": "module.exports = { loads: (globalThis.nativeLoads = (globalThis.nativeLoads || 0) + 1) };\n",
@@ -615,12 +577,32 @@
         "node_modules/shared/es/package.json": "{\"type\":\"module\"}",
         "node_modules/shared/es/index.js": "export { make } from \"./impl.js\";\nimport \"../native.js\";\n",
         "node_modules/shared/es/impl.js": "export function make() {}\n",
-        "main.ts": "import { make } from \"shared\";\nimport(\"shared\").then((m: any) => console.log(make === m.make, (globalThis as any).nativeLoads));\n"
+        "node_modules/stateful/package.json": "{\"name\":\"stateful\",\"exports\":{\".\":{\"import\":\"./es/index.mjs\",\"require\":\"./index.js\"}}}",
+        "node_modules/stateful/helper.js": "module.exports = {};\n",
+        "node_modules/stateful/index.js": "require(\"./helper.js\");\nexports.cache = new Map();\n",
+        "node_modules/stateful/es/index.mjs": "import \"../helper.js\";\nexport const cache = new Map();\n",
+        "main.ts": "import { make } from \"shared\";\nimport { cache } from \"stateful\";\nPromise.all([import(\"shared\"), import(\"stateful\")]).then(([m, s]: any[]) => console.log(make === m.make, cache === s.cache, (globalThis as any).nativeLoads));\n"
       },
       "args": [
         "main.ts"
       ],
-      "stdout": "true 1"
+      "stdout": "true true 1"
+    },
+    {
+      "name": "import() of an ES module require() refuses imports it, and runs nothing twice",
+      "files": {
+        "package.json": "{\"dependencies\":{\"eonly\":\"*\"}}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "tla.mjs": "globalThis.runs = (globalThis.runs || 0) + 1;\nawait 0;\nexport const t = \"tla\";\n",
+        "nest.cjs": "globalThis.nest = (globalThis.nest || 0) + 1;\nrequire(\"./tla.mjs\");\n",
+        "node_modules/eonly/package.json": "{\"name\":\"eonly\",\"exports\":{\"import\":\"./index.mjs\"}}",
+        "node_modules/eonly/index.mjs": "globalThis.eruns = (globalThis.eruns || 0) + 1;\nexport const e = \"esm\";\n",
+        "main.ts": "export {};\n(async () => {\n  const n = await import(\"./nest.cjs\").then(() => \"ok\", (err: any) => err.code);\n  const t: any = await import(\"./tla.mjs\");\n  const e: any = await import(\"eonly\");\n  const u: any = await import(require(\"node:url\").pathToFileURL(__dirname + \"/tla.mjs\").href);\n  const g = globalThis as any;\n  console.log(t.t, e.e, u === t, g.runs, g.eruns, g.nest, /^ERR_REQUIRE_(ESM|ASYNC_MODULE)$/.test(n));\n})();\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "tla esm true 1 1 1 true"
     },
     {
       "name": "a compiled entry is the main module, with or without an --import",
