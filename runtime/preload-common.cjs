@@ -2967,10 +2967,10 @@ function installCommonJsLoader(core) {
   // imports past, gets its URL, for a real import of the module `require()` resolved.
   // A top-level `await` deeper in its graph throws ERR_REQUIRE_ASYNC_MODULE before
   // anything runs, as under `tsc`.
-  // A URL, and a specifier whose
-  // `require()` resolution Node refuses (an `imports` or `exports` entry with no
-  // `require` side, or the classic tier's refusal of an ES module `.ts`), get the
-  // specifier itself, which Node resolves as an import.
+  // A URL, a path with a query or a hash that `require()` can't find (a cache-busting
+  // `./x.mjs?t=1`), and a specifier whose `require()` resolution Node refuses (an
+  // `imports` or `exports` entry with no `require` side, or the classic tier's refusal
+  // of an ES module `.ts`), get the specifier itself, which Node resolves as an import.
   //
   // A `require` with no `cache` is the one Node gives CommonJS that its ES module
   // loader runs from source (a CommonJS script an ES module imports, before Node 26).
@@ -2992,7 +2992,9 @@ function installCommonJsLoader(core) {
       try {
         file = require.resolve(specifier);
       } catch (error) {
-        return isResolveRefusal(errorCode(error)) ? specifier : null;
+        const code = errorCode(error);
+        if (isResolveRefusal(code)) return specifier;
+        return code === "MODULE_NOT_FOUND" && RegExpPrototypeTest(PATH_WITH_QUERY, specifier) ? specifier : null;
       }
       if (!pathIsAbsolute(file)) return null;
       // A YAML, TOML, JSON5 or JSONC file's module has the parsed value as `default`,
@@ -3022,6 +3024,8 @@ function installCommonJsLoader(core) {
 
 // A specifier with a scheme of two or more characters, which `require()` can't load.
 const URL_SPECIFIER = /^[a-zA-Z][a-zA-Z\d+.-]+:/;
+// A relative or absolute path whose `?` or `#` an import reads as a query or a hash.
+const PATH_WITH_QUERY = /^(?:\.{0,2}\/)[^?#]*[?#]/;
 
 // Below 22.15, whether a `require()` from compiled code loads this ES module `.ts`
 // and its whole static graph: each `.ts` in it compiles to CommonJS, whose imports

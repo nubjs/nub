@@ -1029,6 +1029,22 @@
       ]
     },
     {
+      "name": "import() of a path with a query or a hash loads the file, fresh for each query",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "x.mjs": "globalThis.n = (globalThis.n ?? 0) + 1;\nexport const a = \"mjs\";\n",
+        "y.cjs": "exports.b = \"cjs\";\n",
+        "z.ts": "export const c = \"ts\";\n",
+        "main.ts": "export {};\nconst t = Date.now();\nPromise.all([import(`./x.mjs?t=${t}`), import(\"./y.cjs?t=1\"), import(\"./z.ts?t=1\"), import(\"./x.mjs#h\"), import(process.cwd() + \"/x.mjs?abs=1\")])\n  .then((ms: any[]) => console.log(ms[0].a, ms[1].b, ms[2].c, ms[3].a, ms[4].a, (globalThis as any).n), (e: any) => console.log(\"rej\", e.code));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "mjs cjs ts mjs mjs 3",
+      "windows": false
+    },
+    {
       "name": "import() of a compiled file runs a turn later, as tsc's output does",
       "files": {
         "package.json": "{}",

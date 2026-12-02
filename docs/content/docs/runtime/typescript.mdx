@@ -122,7 +122,7 @@ These files stay ES modules:
 
 Default imports follow `esModuleInterop`, as in `tsc`. When the tsconfig leaves it unset, Nub uses the installed TypeScript's default, which is off in TypeScript 5 and on from 6.
 
-A dynamic `import()` follows `tsc` too: it's a `require()` a turn later, so it reaches the same copy of a package as a static import. It's a real import for an ES module that uses top-level `await` or `import.meta`, a package or `#` specifier whose only target is under `import`, a URL, and an `import()` with import attributes. Below Node 22.15, an ES module gets a real import unless it's TypeScript that `require()` can load along with its imports.
+A dynamic `import()` follows `tsc` too: it's a `require()` a turn later, so it reaches the same copy of a package as a static import. It's a real import for an ES module that uses top-level `await` or `import.meta`, a package or `#` specifier whose only target is under `import`, a URL, a path with a query or a hash (`./x.mjs?t=1`), and an `import()` with import attributes. Below Node 22.15, an ES module gets a real import unless it's TypeScript that `require()` can load along with its imports.
 
 Before Node 26, a compiled file with no `import` or `export` that an ES module imports runs in Node's ES module loader. An `import()` in it is a real import, and a CommonJS module still comes back as it does in `tsc`'s output.
 
