@@ -809,25 +809,49 @@ function importSideFile(request, parentPath) {
 // scanner finds there, and makes `module.exports` the default, which is not the
 // shape that build has: `axios`'s `create` and a compiled build's `default` go
 // missing. Such an `import()` takes its namespace from the copy's `module.exports`
-// (`requiredCopySource`). False for anything else, which stays a real `import()`.
+// (`requiredCopySource`): `{ file, wrapper: false }`. An ES module build that
+// imports the package's CommonJS files is a wrapper around that copy (tslib, ws,
+// chai 4), so it loads no second copy and the `import()` gets it as Node would:
+// `{ file, wrapper: true }`. Null for anything else, which stays a real `import()`.
 const separateBuilds = new Map();
 export function separateImportBuild(request, parentPath, requireTarget) {
   __ensureBuiltins();
   const key = `${dirname(parentPath)}\0${request}\0${requireTarget}`;
-  let separate = separateBuilds.get(key);
-  if (separate === undefined) {
-    separate = false;
+  let build = separateBuilds.get(key);
+  if (build === undefined) {
+    build = null;
     const ext = extname(pathToFileURL(requireTarget).href);
-    const file = ext === ".js" || ext === ".cjs" ? importSideFile(request, parentPath) : null;
-    if (file !== null && cjsRealPath(file) !== cjsRealPath(requireTarget)) {
-      try {
-        const pkgType = ext === ".cjs" ? undefined : getPackageType(dirname(requireTarget));
-        separate = moduleFormatFor(ext, pkgType, requireTarget, readFileSync(requireTarget, "utf8")) === "commonjs";
-      } catch {}
+    const side = ext === ".js" || ext === ".cjs" ? importSideFile(request, parentPath) : null;
+    const file = side === null ? null : cjsRealPath(side);
+    if (file !== null && file !== cjsRealPath(requireTarget) && isCommonJsFile(requireTarget)) {
+      build = { file, wrapper: importsCommonJs(file) };
     }
-    separateBuilds.set(key, separate);
+    separateBuilds.set(key, build);
   }
-  return separate;
+  return build;
+}
+
+function isCommonJsFile(file) {
+  const ext = extname(pathToFileURL(file).href);
+  if (ext !== ".js" && ext !== ".cjs") return false;
+  try {
+    const pkgType = ext === ".cjs" ? undefined : getPackageType(dirname(file));
+    return moduleFormatFor(ext, pkgType, file, readFileSync(file, "utf8")) === "commonjs";
+  } catch {
+    return false;
+  }
+}
+
+// Whether the ES module `file` statically imports a CommonJS file by a relative
+// specifier. A scan rather than a parse: a miss leaves the copy's namespace, and a
+// false hit imports the build for real, which is what an `import()` did before.
+function importsCommonJs(file) {
+  let source;
+  try { source = readFileSync(file, "utf8"); } catch { return false; }
+  for (const match of source.matchAll(/\b(?:from|import)\s*(["'])(\.\.?\/[^"'\n]*)\1/g)) {
+    if (isCommonJsFile(join(dirname(file), match[2]))) return true;
+  }
+  return false;
 }
 
 // The ES module an `import()` of such a package gets: its required copy's

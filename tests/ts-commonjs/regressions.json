@@ -585,6 +585,26 @@
       "stdout": "function dualDefault number object number function function string"
     },
     {
+      "name": "import() of a package whose ES module build wraps its CommonJS build gets that build",
+      "files": {
+        "package.json": "{\"dependencies\":{\"wrapped\":\"*\",\"wsish\":\"*\"}}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/wrapped/package.json": "{\"name\":\"wrapped\",\"exports\":{\".\":{\"import\":\"./wrapper.mjs\",\"require\":\"./index.js\"}}}",
+        "node_modules/wrapped/index.js": "\"use strict\";\nObject.defineProperty(exports, \"__esModule\", { value: true });\nexports.helper = function helper() {};\nexports.internal = 1;\n",
+        "node_modules/wrapped/wrapper.mjs": "import cjs from \"./index.js\";\nexport const { helper } = cjs;\nexport default cjs;\n",
+        "node_modules/wsish/package.json": "{\"name\":\"wsish\",\"exports\":{\".\":{\"import\":\"./wrapper.mjs\",\"require\":\"./index.js\"}}}",
+        "node_modules/wsish/index.js": "const Sock = require(\"./lib/sock.js\");\nSock.Server = require(\"./lib/server.js\");\nmodule.exports = Sock;\n",
+        "node_modules/wsish/lib/sock.js": "module.exports = class Sock {};\n",
+        "node_modules/wsish/lib/server.js": "module.exports = class Server {};\n",
+        "node_modules/wsish/wrapper.mjs": "import Sock from \"./lib/sock.js\";\nimport Server from \"./lib/server.js\";\nexport { Sock, Server };\nexport default Sock;\n",
+        "main.ts": "import * as w from \"wrapped\";\nexport {};\n(async () => {\n  const a: any = await import(\"wrapped\");\n  const b: any = await import(\"wsish\");\n  console.log(Object.keys(a).join(), a.default === w, Object.keys(b).join(), b.Sock === b.default);\n})();\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "default,helper true Server,Sock,default true"
+    },
+    {
       "name": "a compiled entry is the main module, with or without an --import",
       "files": {
         "package.json": "{}",

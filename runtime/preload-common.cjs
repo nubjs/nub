@@ -2953,19 +2953,22 @@ function installCommonJsLoader(core) {
   });
   // What the CommonJS emit's `import()` calls first (cjs.rs `__importDynamic`), for a
   // package whose `import` would load a separate ES module build: the namespace of
-  // the copy the file's `require()` reaches (transform-core `separateImportBuild`).
-  // Null for anything else, which the emit then imports for real. The `require()`
-  // waits a turn, as an `import()`'s load does.
+  // the copy the file's `require()` reaches, or the build itself where it wraps
+  // that copy (transform-core `separateImportBuild`). Null for anything else, which
+  // the emit then imports for real. The `require()` waits a turn, as an
+  // `import()`'s load does.
   ObjectDefineProperty(globalThis, SymbolFor(core.IMPORT_REQUIRED_COPY), {
     value: function importRequiredCopy(require, filename, specifier) {
       if (typeof specifier !== "string" || typeof filename !== "string") return null;
-      let target;
+      let target, build;
       try {
         target = require.resolve(specifier);
-        if (typeof target !== "string" || !core.separateImportBuild(specifier, filename, target)) return null;
+        build = typeof target === "string" ? core.separateImportBuild(specifier, filename, target) : null;
       } catch {
         return null;
       }
+      if (build === null) return null;
+      if (build.wrapper) return import(pathToFileURL(build.file).href);
       return PromisePrototypeThen(ReflectApply(PromiseResolve, Promise, []), () => {
         const source = core.requiredCopySource(target, require(specifier));
         return import(`data:text/javascript,${encodeURIComponent(source)}`);
