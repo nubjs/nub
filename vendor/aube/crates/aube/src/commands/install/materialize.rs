@@ -30,7 +30,7 @@ pub(super) struct GvsPrewarmInputs {
     pub ignored_optional_dependencies: std::collections::BTreeSet<String>,
     /// The names the hidden hoist admits, under the shared store; see
     /// [`aube_lockfile::LockfileGraph::link_unresolved_optional_peers`].
-    pub optional_peer_hoist: Option<aube_linker::HiddenHoistNames>,
+    pub optional_peer_hoist: Option<aube_linker::NamePatterns>,
 }
 
 /// Where this install materializes package trees, decided before the
@@ -132,7 +132,7 @@ pub(super) struct VirtualStorePlanInputs<'a> {
     pub ignored_optional_dependencies: std::collections::BTreeSet<String>,
     /// The names the hidden hoist admits, under the shared store; see
     /// [`aube_lockfile::LockfileGraph::link_unresolved_optional_peers`].
-    pub optional_peer_hoist: Option<aube_linker::HiddenHoistNames>,
+    pub optional_peer_hoist: Option<aube_linker::NamePatterns>,
 }
 
 /// Decide the virtual-store layout and, under the global virtual
@@ -195,7 +195,7 @@ pub(super) async fn plan_virtual_store(
             &ignored_optional_dependencies,
         );
         if let Some(names) = &optional_peer_hoist {
-            host_graph.link_unresolved_optional_peers(&|name| names.admits(name));
+            host_graph.link_unresolved_optional_peers(&|name| names.matches(name));
         }
         std::sync::Arc::new(host_graph)
     };
@@ -393,7 +393,7 @@ pub(super) async fn run_gvs_prewarm_materializer(
         if virtual_store_plan.hashes().is_some()
             && let Some(names) = &optional_peer_hoist
         {
-            host_graph.link_unresolved_optional_peers(&|name| names.admits(name));
+            host_graph.link_unresolved_optional_peers(&|name| names.matches(name));
         }
         std::sync::Arc::new(host_graph)
     };

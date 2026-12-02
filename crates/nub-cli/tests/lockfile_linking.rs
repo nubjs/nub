@@ -792,6 +792,52 @@ fn an_optional_peer_no_ancestor_provides_is_linked_in_the_shared_store() {
     }
 }
 
+/// `public-hoist-pattern` links the packages it matches into the root
+/// `node_modules`, and `prune` keeps them there.
+#[test]
+fn prune_keeps_what_public_hoist_pattern_hoists() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child';",
+            ..Default::default()
+        },
+    ]);
+    let specs = ["parent@1.0.0", "child@1.0.0"];
+    let lockfile = registry.lockfile(LockfileKind::Pnpm, &specs[..1], &specs);
+    for store in [false, true] {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}public-hoist-pattern=child\n"));
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(&specs[..1]),
+        });
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-lock.yaml", &lockfile);
+        let run = |args: &[&str]| {
+            if store {
+                project.nub_shared_store(args);
+            } else {
+                project.nub(args);
+            }
+        };
+        run(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("child"), "child", "store: {store}");
+        run(&["prune"]);
+        assert_eq!(
+            project.load("child"),
+            "child",
+            "store: {store}, after prune"
+        );
+    }
+}
+
 /// Yarn 2+ records no tarball integrity, and pnpm refuses an entry without one.
 #[test]
 fn a_converted_berry_lockfile_records_every_integrity() {

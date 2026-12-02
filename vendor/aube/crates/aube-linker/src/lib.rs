@@ -27,7 +27,7 @@ mod public_hoist_tests;
 #[cfg(test)]
 mod tests;
 
-pub use builder::HiddenHoistNames;
+pub use builder::{NamePatterns, hoisted_to_root};
 pub use disk_materialize::{
     DiskMaterializePlan, PackageNameMatcher, expand_disk_materialize, package_name_matches,
     set_disk_materialize_expand_hook,
@@ -156,12 +156,11 @@ pub struct Linker {
     /// disables the feature entirely. Frameworks like Next.js,
     /// Storybook, and Jest rely on this to resolve transitive deps
     /// from the project root.
-    public_hoist_patterns: Vec<glob::Pattern>,
-    public_hoist_negations: Vec<glob::Pattern>,
+    public_hoist: NamePatterns,
     /// pnpm's `hoist`: master switch for the hidden modules directory
     /// at `node_modules/.aube/node_modules/`. When true (the default),
-    /// every non-local package whose name matches `hoist_patterns`
-    /// (and no `hoist_negations`) gets a symlink into that hidden
+    /// every non-local package whose name matches `hoist_pattern`
+    /// gets a symlink into that hidden
     /// directory so Node's parent-directory walk can satisfy
     /// undeclared deps in third-party packages. When false, the
     /// hidden tree is skipped entirely and any existing
@@ -173,8 +172,7 @@ pub struct Linker {
     /// `with_hoist_pattern` replaces both positive and negative
     /// patterns in full, so passing `[]` or only-negation means
     /// "hoist nothing". Only consulted when `hoist == true`.
-    hoist_patterns: Vec<glob::Pattern>,
-    hoist_negations: Vec<glob::Pattern>,
+    hoist_pattern: NamePatterns,
     /// pnpm's `hoist-workspace-packages`: when false, workspace
     /// packages are not symlinked into the root `node_modules/`.
     /// Other workspace packages can still resolve them through the

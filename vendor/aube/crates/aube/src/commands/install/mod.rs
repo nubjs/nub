@@ -1312,14 +1312,9 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     // it is linked to what the hoist would have shown it for the optional
     // peers it declares. Applied to each graph after host filtering, which
     // decides the hoist's pick: the plan's, the prewarm's and the link's.
-    let optional_peer_hoist = effective_gvs
-        .then(|| {
-            aube_linker::HiddenHoistNames::new(
-                resolved_hoist,
-                &aube_settings::resolved::hoist_pattern(&settings_ctx),
-            )
-        })
-        .flatten();
+    let optional_peer_hoist = (effective_gvs && resolved_hoist).then(|| {
+        aube_linker::NamePatterns::new(&aube_settings::resolved::hoist_pattern(&settings_ctx))
+    });
     // Under the `gvs_over_default_hoist` embedder profile, hand the pre-folded
     // materialization to the link phase so the linker's own
     // `use_global_virtual_store && hoist` fallback is never reached. `None` on
@@ -3241,7 +3236,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     let mut graph_for_link =
         filter_graph_for_install(&cwd, &workspace_packages, &graph, &opts, &link_scope, true)?;
     if let Some(names) = &optional_peer_hoist {
-        graph_for_link.link_unresolved_optional_peers(&|name| names.admits(name));
+        graph_for_link.link_unresolved_optional_peers(&|name| names.matches(name));
     }
 
     // 5c. Validate root + dependency `engines.node` constraints against

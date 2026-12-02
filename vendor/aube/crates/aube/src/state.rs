@@ -452,21 +452,45 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// changed, and their installed trees are linked again.
 const LINKS_REVISION: u32 = 2;
 
-/// The oldest [`LINKS_REVISION`] whose tree is still right for a lockfile.
-fn required_links_revision(kind: aube_lockfile::LockfileKind, layout: &InstallLayoutState) -> u32 {
-    // 2: a package in the shared store is linked to the optional peers it
-    // declares that the lockfile leaves unresolved.
-    if layout.gvs_nested_links.is_some() {
-        return 2;
-    }
+/// Whether a tree an older version linked is out of date: `kind` is the root
+/// lockfile's, `None` when only the members have lockfiles.
+fn links_outdated(
+    project_dir: &Path,
+    kind: Option<aube_lockfile::LockfileKind>,
+    layout: &InstallLayoutState,
+) -> bool {
+    let revision = layout.links_revision;
     // 1: every format that leaves out peer contexts goes through one peer
     // pass, which links peers named only in `peerDependenciesMeta`, and
     // yarn's transitive optional dependencies and aliases.
-    if kind.records_peer_contexts() { 0 } else { 1 }
+    if revision < 1 && kind.is_some_and(|kind| !kind.records_peer_contexts()) {
+        return true;
+    }
+    // 2: a package in the shared store is linked to the optional peers it
+    // declares that the lockfile leaves unresolved.
+    revision < 2 && installed_in_shared_store(project_dir, layout)
 }
 
-fn links_outdated(kind: aube_lockfile::LockfileKind, layout: Option<&InstallLayoutState>) -> bool {
-    layout.is_some_and(|layout| layout.links_revision < required_links_revision(kind, layout))
+/// Whether the installed packages live in the shared store. An install that
+/// hoisting kept out of it still records an empty set of shared-store links,
+/// so an empty set is settled by where a package resolves.
+fn installed_in_shared_store(project_dir: &Path, layout: &InstallLayoutState) -> bool {
+    let Some(links) = &layout.gvs_nested_links else {
+        return false;
+    };
+    if !links.is_empty() {
+        return true;
+    }
+    let Some(package) = layout.packages.values().find(|pkg| !pkg.link) else {
+        return false;
+    };
+    let (Ok(project), Ok(package)) = (
+        std::fs::canonicalize(project_dir),
+        std::fs::canonicalize(project_dir.join(&package.package_json_path)),
+    ) else {
+        return false;
+    };
+    !package.starts_with(project)
 }
 
 /// The lockfile an older version linked the tree from, when this version
@@ -475,12 +499,23 @@ fn outdated_links_lockfile(
     project_dir: &Path,
     layout: Option<&InstallLayoutState>,
 ) -> Option<String> {
+    let layout = layout?;
     // No format requires a revision past the current one.
-    if layout?.links_revision >= LINKS_REVISION {
+    if layout.links_revision >= LINKS_REVISION {
         return None;
     }
-    let (path, kind) = aube_lockfile::lockfile_to_read(project_dir)?;
-    links_outdated(kind, layout).then(|| lockfile_name(&path))
+    let lockfile = aube_lockfile::lockfile_to_read(project_dir);
+    links_outdated(
+        project_dir,
+        lockfile.as_ref().map(|(_, kind)| *kind),
+        layout,
+    )
+    .then(|| {
+        lockfile.map_or_else(
+            || "the members' lockfiles".to_string(),
+            |(path, _)| lockfile_name(&path),
+        )
+    })
 }
 
 /// Record the importers an install linked. Written by every install that
@@ -2796,10 +2831,10 @@ mod tests {
         deferred_dep_builds_stale, empty_blake3_hash, fresh_state_file,
         gvs_nested_links_are_current, hash_file, hash_release_age_settings, hash_release_policy,
         hash_settings, install_state_file, links_outdated, member_lockfiles_stale,
-        new_workspace_member, preview_list, read_hoisted_placements, read_or_migrate_fresh_state,
-        read_state, read_state_startup_snapshot, relative_path_or_original,
-        release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
-        write_hoisted_placements, write_state,
+        new_workspace_member, outdated_links_lockfile, preview_list, read_hoisted_placements,
+        read_or_migrate_fresh_state, read_state, read_state_startup_snapshot,
+        relative_path_or_original, release_policy_changed_since_last_run, remove_state, state_dir,
+        verify_install_layout, write_hoisted_placements, write_state,
     };
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -2991,25 +3026,71 @@ mod tests {
         let mut layout: InstallLayoutState =
             serde_json::from_str(r#"{"linker":"isolated","direct_entries":{},"packages":{}}"#)
                 .expect("a state from before the field");
+        let project_dir = temp_project_dir("links-revision");
+        let outdated =
+            |kind, layout: &InstallLayoutState| links_outdated(&project_dir, kind, layout);
         for kind in [
             LockfileKind::Yarn,
             LockfileKind::YarnBerry,
             LockfileKind::Npm,
             LockfileKind::Bun,
         ] {
-            assert!(links_outdated(kind, Some(&layout)), "{kind:?}");
+            assert!(outdated(Some(kind), &layout), "{kind:?}");
         }
-        assert!(!links_outdated(LockfileKind::Pnpm, Some(&layout)));
+        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+        assert!(!outdated(None, &layout));
 
-        // Revision 2 changed only trees in the shared store.
+        // Revision 2 changed only trees in the shared store, members'
+        // lockfiles alone included.
         layout.links_revision = 1;
-        assert!(!links_outdated(LockfileKind::Yarn, Some(&layout)));
-        layout.gvs_nested_links = Some(BTreeMap::new());
-        assert!(links_outdated(LockfileKind::Pnpm, Some(&layout)));
-        assert!(links_outdated(LockfileKind::Yarn, Some(&layout)));
+        assert!(!outdated(Some(LockfileKind::Yarn), &layout));
+        layout.gvs_nested_links = Some(BTreeMap::from([(
+            "node_modules/.aube/a@1.0.0/node_modules/b".to_string(),
+            "../../b@1.0.0/node_modules/b".to_string(),
+        )]));
+        assert!(outdated(Some(LockfileKind::Pnpm), &layout));
+        assert!(outdated(Some(LockfileKind::Yarn), &layout));
+        assert!(outdated(None, &layout));
+        assert_eq!(
+            outdated_links_lockfile(&project_dir, Some(&layout)).as_deref(),
+            Some("the members' lockfiles")
+        );
 
         layout.links_revision = LINKS_REVISION;
-        assert!(!links_outdated(LockfileKind::Pnpm, Some(&layout)));
+        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+    }
+
+    /// An install that hoisting kept out of the shared store records no
+    /// shared-store links, and only one whose packages live there is
+    /// outdated by revision 2.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_set_of_shared_store_links_is_settled_on_disk() {
+        let project_dir = temp_project_dir("links-revision-local");
+        let package_json = "node_modules/.aube/a@1.0.0/node_modules/a/package.json";
+        let entry = project_dir.join("node_modules/.aube/a@1.0.0");
+        std::fs::create_dir_all(entry.join("node_modules/a")).expect("entry should write");
+        std::fs::write(project_dir.join(package_json), "{}").expect("manifest should write");
+        let mut layout: InstallLayoutState = serde_json::from_value(serde_json::json!({
+            "linker": "isolated",
+            "links_revision": 1,
+            "direct_entries": {},
+            "packages": {"a@1.0.0": {"name": "a", "version": "1.0.0", "package_json_path": package_json}},
+            "gvs_nested_links": {},
+        }))
+        .expect("layout");
+        assert!(!links_outdated(&project_dir, None, &layout));
+
+        let shared = temp_project_dir("links-revision-store");
+        std::fs::create_dir_all(shared.join("node_modules")).expect("store entry should write");
+        std::fs::rename(entry.join("node_modules/a"), shared.join("node_modules/a"))
+            .expect("package should move");
+        std::fs::remove_dir_all(&entry).expect("entry should remove");
+        std::os::unix::fs::symlink(&shared, &entry).expect("entry should link");
+        assert!(links_outdated(&project_dir, None, &layout));
+
+        layout.links_revision = LINKS_REVISION;
+        assert!(!links_outdated(&project_dir, None, &layout));
     }
 
     /// If the link symlink itself is gone (not merely its target), the

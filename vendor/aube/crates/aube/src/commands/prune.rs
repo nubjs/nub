@@ -129,12 +129,35 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     } else {
         HashSet::new()
     };
+    // The isolated linker also links into the root what `shamefully-hoist` and
+    // `public-hoist-pattern` hoist there, by the same rule.
+    let hoisted_to_root: Vec<String> =
+        if matches!(linker, Some(crate::state::InstallLayoutMode::Hoisted)) {
+            Vec::new()
+        } else {
+            super::with_settings_ctx(&cwd, |ctx| {
+                let public_hoist = aube_linker::NamePatterns::new(
+                    &aube_settings::resolved::public_hoist_pattern(ctx),
+                );
+                aube_linker::hoisted_to_root(
+                    &filtered,
+                    aube_settings::resolved::shamefully_hoist(ctx),
+                    &public_hoist,
+                )
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+            })
+        };
     let allowed_top_level: BTreeMap<String, HashSet<String>> = filtered
         .importers
         .iter()
         .map(|(path, deps)| {
             let mut names: HashSet<String> = deps.iter().map(|d| d.name.clone()).collect();
             names.extend(closure_names.iter().cloned());
+            if path == "." {
+                names.extend(hoisted_to_root.iter().cloned());
+            }
             (path.clone(), names)
         })
         .collect();

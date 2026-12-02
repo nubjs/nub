@@ -27,11 +27,9 @@ impl Linker {
             hashes: self.hashes.clone(),
             virtual_store_dir_max_length: self.virtual_store_dir_max_length,
             shamefully_hoist: self.shamefully_hoist,
-            public_hoist_patterns: self.public_hoist_patterns.clone(),
-            public_hoist_negations: self.public_hoist_negations.clone(),
+            public_hoist: self.public_hoist.clone(),
             hoist: self.hoist,
-            hoist_patterns: self.hoist_patterns.clone(),
-            hoist_negations: self.hoist_negations.clone(),
+            hoist_pattern: self.hoist_pattern.clone(),
             hoist_workspace_packages: self.hoist_workspace_packages,
             hoisting_limits: self.hoisting_limits,
             dedupe_direct_deps: self.dedupe_direct_deps,
@@ -143,17 +141,11 @@ impl Linker {
         // set of scope prefixes and preserve any entry that matches.
         let mut root_dep_names: std::collections::HashSet<&str> =
             graph.root_deps().iter().map(|d| d.name.as_str()).collect();
-        if self.shamefully_hoist {
-            for pkg in graph.packages.values() {
-                root_dep_names.insert(pkg.name.as_str());
-            }
-        } else if !self.public_hoist_patterns.is_empty() {
-            for pkg in graph.packages.values() {
-                if pkg.local_source.is_none() && self.public_hoist_matches(&pkg.name) {
-                    root_dep_names.insert(pkg.name.as_str());
-                }
-            }
-        }
+        root_dep_names.extend(crate::hoisted_to_root(
+            graph,
+            self.shamefully_hoist,
+            &self.public_hoist,
+        ));
         // Preserve the virtual-store leaf name when `aube_dir` sits
         // directly under `nm`. With the default `.aube` the dotfile
         // check inside the sweep covers it, but a user who sets
@@ -573,7 +565,7 @@ impl Linker {
         // everything else. Both use first-write-wins so direct deps
         // keep their symlinks and the pattern-matched names take
         // precedence over the bulk hoist.
-        if !self.public_hoist_patterns.is_empty() {
+        if !self.public_hoist.is_empty() {
             self.hoist_remaining_into(
                 &nm,
                 &aube_dir,
@@ -1117,17 +1109,11 @@ impl Linker {
             let mut preserve: std::collections::HashSet<&str> =
                 deps.iter().map(|d| d.name.as_str()).collect();
             if importer_path == "." {
-                if self.shamefully_hoist {
-                    for pkg in graph.packages.values() {
-                        preserve.insert(pkg.name.as_str());
-                    }
-                } else if !self.public_hoist_patterns.is_empty() {
-                    for pkg in graph.packages.values() {
-                        if pkg.local_source.is_none() && self.public_hoist_matches(&pkg.name) {
-                            preserve.insert(pkg.name.as_str());
-                        }
-                    }
-                }
+                preserve.extend(crate::hoisted_to_root(
+                    graph,
+                    self.shamefully_hoist,
+                    &self.public_hoist,
+                ));
             }
             let aube_leaf_here = if importer_path == "." {
                 aube_dir_leaf_root.as_deref()
@@ -1300,7 +1286,7 @@ impl Linker {
         // selective public-hoist-pattern first so matched names take
         // precedence, then `shamefully_hoist` sweeps up everything
         // else.
-        if !self.public_hoist_patterns.is_empty() {
+        if !self.public_hoist.is_empty() {
             self.hoist_remaining_into(
                 &root_nm,
                 &aube_dir,
@@ -1619,7 +1605,7 @@ impl Linker {
     /// Populate (or sweep) the project-local hidden modules directory at
     /// `aube_dir/node_modules/<name>`. When `self.hoist` is enabled,
     /// walks every non-local package in the graph and creates a symlink
-    /// for names that match `hoist_patterns` into each corresponding
+    /// for names that match `hoist_pattern` into each corresponding
     /// virtual-store package entry.
     /// When disabled, wipes the directory so previously-hoisted
     /// symlinks don't keep resolving through Node's parent walk.
@@ -1908,7 +1894,7 @@ impl Linker {
         workspace_dirs: &BTreeMap<String, PathBuf>,
         stats: &mut LinkStats,
     ) -> Result<(), Error> {
-        if !self.shamefully_hoist && self.public_hoist_patterns.is_empty() {
+        if !self.shamefully_hoist && self.public_hoist.is_empty() {
             return Ok(());
         }
         let direct_dep_names: std::collections::HashSet<&str> =
