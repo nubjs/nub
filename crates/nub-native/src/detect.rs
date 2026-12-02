@@ -85,6 +85,10 @@ pub struct ModuleInfo {
     /// order, without `import type` and `export type … from`. The preload walks them
     /// to tell whether `require()` can load an ES module's whole graph.
     pub imports: Vec<String>,
+
+    /// True when a static import or re-export carries import attributes, which a
+    /// loader may have to honor.
+    pub import_attributes: bool,
 }
 
 /// Detect a file's module-format and decorator shape. `lang` is `'ts'`, `'tsx'`,
@@ -118,6 +122,7 @@ pub fn detect_module_info(
             transformable_syntax: false,
             blocks_commonjs: false,
             imports: Vec::new(),
+            import_attributes: false,
         };
     }
 
@@ -151,6 +156,15 @@ pub fn detect_module_info(
         })
         .collect();
     imports.sort_unstable();
+    let import_attributes = ret.program.body.iter().any(|statement| {
+        let clause = match statement {
+            Statement::ImportDeclaration(decl) => decl.with_clause.as_deref(),
+            Statement::ExportAllDeclaration(decl) => decl.with_clause.as_deref(),
+            Statement::ExportNamedDeclaration(decl) => decl.with_clause.as_deref(),
+            _ => None,
+        };
+        clause.is_some_and(|clause| !clause.with_entries.is_empty())
+    });
 
     ModuleInfo {
         has_value_esm_syntax,
@@ -161,6 +175,7 @@ pub fn detect_module_info(
             .into_iter()
             .map(|(_, specifier)| specifier)
             .collect(),
+        import_attributes,
     }
 }
 

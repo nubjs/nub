@@ -873,15 +873,18 @@ export function requiredModuleImports(file, requireEsm) {
   let source;
   try { source = readFileSync(file, "utf8"); } catch { return null; }
   const info = detectModuleInfo(file, source, typescript ? langFor(ext) : undefined);
-  return info.blocksCommonjs ? null : { esm: !typescript, imports: info.imports ?? [] };
+  // An attribute on a JavaScript ES module's import is Nub's loader's to honor (a
+  // `text` import), which `require(esm)` links past.
+  if (info.blocksCommonjs || (!typescript && info.importAttributes)) return null;
+  return { esm: !typescript, imports: info.imports ?? [] };
 }
 
 // The file Node's own resolver links for a static import in a JavaScript ES module
 // that `require(esm)` loads below 22.15, past Nub's hooks, as Node keys it: "" for a
-// builtin. A relative or absolute specifier names its file; a bare or `#` one only
-// where `exports` or `imports` maps it to a plain path, which every set of conditions
-// shares. Null where it turns on conditions or patterns, for a package with no
-// `exports`, and for a file that needs Nub to load (TypeScript, a data file).
+// builtin. A relative or absolute specifier names its file. A bare or `#` one does
+// where `exports` or `imports` maps it to one plain path whatever the conditions, and
+// a package with no `exports` through its `main` or `index.js`. Null where it turns
+// on conditions or patterns, and for a file Node doesn't load as JavaScript.
 export function esmImportFile(request, parentPath) {
   __ensureBuiltins();
   if (request.startsWith("node:") || module.isBuiltin(request)) return "";
@@ -906,26 +909,50 @@ export function esmImportFile(request, parentPath) {
       break;
     }
     const exports = pkg?.exports;
-    const target = typeof exports === "string" || Array.isArray(exports)
-      ? (subpath === "." ? exports : undefined)
-      : exports && typeof exports === "object" && Object.keys(exports).every((key) => key.startsWith("."))
-        ? exports[subpath]
-        : undefined;
-    file = plainTarget(pkgDir, target);
+    if (!pkgDir) {
+      file = null;
+    } else if (exports == null) {
+      file = subpath === "." ? legacyMain(pkgDir, pkg) : join(pkgDir, subpath);
+    } else if (typeof exports === "object" && !Array.isArray(exports) && Object.keys(exports).some((key) => key.startsWith("."))) {
+      file = plainTarget(pkgDir, exports[subpath]);
+    } else {
+      file = subpath === "." ? plainTarget(pkgDir, exports) : null;
+    }
   }
   if (file === null) return null;
   try { if (!statSync(file).isFile()) return null; } catch { return null; }
   file = cjsRealPath(file);
-  const url = pathToFileURL(file).href;
-  const ext = extname(url);
-  return TRANSPILE_EXTS.has(ext) || ext in dataExtsFor(url) ? null : file;
+  const ext = extname(pathToFileURL(file).href);
+  return ext === ".js" || ext === ".mjs" || ext === ".cjs" ? file : null;
 }
 
-// A package's `exports` or `imports` target that is one plain `./` path, as a file.
+// A package's `exports` or `imports` target as a file, where it is one plain `./`
+// path whatever the conditions: a string, or a conditions object whose every branch
+// names that same string.
 function plainTarget(dir, target) {
-  if (!dir || typeof target !== "string" || !target.startsWith("./")) return null;
-  if (target.includes("*") || /(^|\/)(\.\.?|node_modules)(\/|$)/.test(target.slice(2))) return null;
-  return join(dir, target);
+  const targets = new Set();
+  const collect = (value) => {
+    if (typeof value === "string") targets.add(value);
+    else if (value && typeof value === "object" && !Array.isArray(value)) Object.values(value).forEach(collect);
+    else targets.add(null);
+  };
+  collect(target);
+  if (!dir || targets.size !== 1) return null;
+  const [only] = targets;
+  if (typeof only !== "string" || !only.startsWith("./") || only.includes("*")) return null;
+  if (/(^|\/)(\.\.?|node_modules)(\/|$)/.test(only.slice(2))) return null;
+  return join(dir, only);
+}
+
+// Node's entry for a package with no `exports`, in the order its ES module resolver
+// tries them.
+function legacyMain(dir, pkg) {
+  const main = typeof pkg?.main === "string" && pkg.main !== "" ? join(dir, pkg.main) : null;
+  const tries = main
+    ? [main, `${main}.js`, `${main}.json`, `${main}.node`, join(main, "index.js"), join(main, "index.json"), join(main, "index.node")]
+    : [];
+  tries.push(join(dir, "index.js"), join(dir, "index.json"), join(dir, "index.node"));
+  return tries.find((file) => statSync(file, { throwIfNoEntry: false })?.isFile()) ?? null;
 }
 
 export function requireLoadsEsModule(file, commonJsForRequire) {
