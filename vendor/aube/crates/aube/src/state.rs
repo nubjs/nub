@@ -493,19 +493,15 @@ pub fn write_linked_importers(
 
 /// The importers the last install linked, and `None` when no install linked
 /// this tree. An install from before the record kept only its selection in
-/// the install state: `Some(None)` when it linked the whole workspace, as it
-/// was then, and the root alone when it recorded no selection at all.
+/// the install state, a `--filter` one's alone: `Some(None)` when the
+/// importers it linked aren't known, which a hoisted install must take to be
+/// the whole workspace.
 pub fn last_linked_importers(project_dir: &Path) -> Option<Option<BTreeSet<String>>> {
     match std::fs::read(state_dir(project_dir).join(LINKED_IMPORTERS_FILE_NAME)) {
         Ok(bytes) => serde_json::from_slice(&bytes).ok(),
         Err(_) => {
             let (_, state_path) = resolve_paths(project_dir);
-            let state = read_or_migrate_fresh_state(&state_path)?;
-            Some(if state.workspace_selection_recorded {
-                state.workspace_selection
-            } else {
-                Some(BTreeSet::from([".".to_string()]))
-            })
+            Some(read_or_migrate_fresh_state(&state_path)?.workspace_selection)
         }
     }
 }

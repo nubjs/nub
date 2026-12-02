@@ -1304,6 +1304,11 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         resolved_node_linker,
     );
     let effective_gvs = materialization.uses_shared_store();
+    let link_scope = LinkScope {
+        root_only: has_workspace && !link_all_workspace_importers,
+        relinked_importers: relinked_importers.clone(),
+        shared_store: effective_gvs,
+    };
     // Under the `gvs_over_default_hoist` embedder profile, hand the pre-folded
     // materialization to the link phase so the linker's own
     // `use_global_virtual_store && hoist` fallback is never reached. `None` on
@@ -1557,8 +1562,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     &workspace_packages,
                     &resolved,
                     &opts,
-                    has_workspace && !link_all_workspace_importers,
-                    &relinked_importers,
+                    &link_scope,
                     false,
                 )?;
                 let wanted: BTreeMap<String, aube_lockfile::LockedPackage> = selected
@@ -1629,8 +1633,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 &workspace_packages,
                 &graph,
                 &opts,
-                has_workspace && !link_all_workspace_importers,
-                &relinked_importers,
+                &link_scope,
                 false,
             )?);
 
@@ -2702,8 +2705,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 &workspace_packages,
                 &graph,
                 &opts,
-                has_workspace && !link_all_workspace_importers,
-                &relinked_importers,
+                &link_scope,
                 false,
             )?);
             let materialize_strategy = resolve_link_strategy(&cwd, &settings_ctx, planned_gvs)?;
@@ -3008,8 +3010,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     &workspace_packages,
                     &graph,
                     &opts,
-                    has_workspace && !link_all_workspace_importers,
-                    &relinked_importers,
+                    &link_scope,
                     false,
                 )?)
             } else {
@@ -3227,8 +3228,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         &workspace_packages,
         &graph,
         &opts,
-        has_workspace && !link_all_workspace_importers,
-        &relinked_importers,
+        &link_scope,
         true,
     )?;
 
@@ -3601,13 +3601,23 @@ mod engine_fold_agreement_tests {
     }
 }
 
+/// What an install links beyond its dependency selection, the same for every
+/// graph it derives for fetching, materializing and linking.
+struct LinkScope {
+    /// Only the root importer, under `recursiveInstall=false`.
+    root_only: bool,
+    /// See [`workspace::relinked_importers`].
+    relinked_importers: std::collections::BTreeSet<String>,
+    /// Packages live in the shared global virtual store.
+    shared_store: bool,
+}
+
 fn filter_graph_for_install(
     cwd: &std::path::Path,
     workspace_packages: &[std::path::PathBuf],
     graph: &aube_lockfile::LockfileGraph,
     opts: &InstallOptions,
-    filter_to_root_importer: bool,
-    relinked_importers: &std::collections::BTreeSet<String>,
+    scope: &LinkScope,
     log_dropped_packages: bool,
 ) -> miette::Result<aube_lockfile::LockfileGraph> {
     let mut filtered = if opts.dep_selection.is_filtered() {
@@ -3645,12 +3655,19 @@ fn filter_graph_for_install(
             workspace_packages,
             &filtered,
             &opts.workspace_filter,
-            relinked_importers,
+            &scope.relinked_importers,
         )?;
-    } else if filter_to_root_importer {
-        let mut keep = relinked_importers.clone();
+    } else if scope.root_only {
+        let mut keep = scope.relinked_importers.clone();
         keep.insert(".".to_string());
         filtered = filter_graph_to_importers(&filtered, &keep);
+    }
+    // A package in the shared store can't see the project's hidden hoist, so
+    // it gets an edge to whatever the hoist would have shown it, for the
+    // optional peers it declares. Only the link sees these edges, never the
+    // lockfile.
+    if scope.shared_store {
+        filtered.link_unresolved_optional_peers();
     }
 
     Ok(filtered)

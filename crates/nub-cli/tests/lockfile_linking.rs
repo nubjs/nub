@@ -228,10 +228,70 @@ impl Registry {
                 json!({ "name": "app", "version": "1.0.0", "lockfileVersion": 3, "packages": packages })
                     .to_string()
             }
-            LockfileKind::Aube
-            | LockfileKind::Pnpm
-            | LockfileKind::NpmShrinkwrap
-            | LockfileKind::Bun => unreachable!("no test locks a project with it"),
+            // As pnpm writes it: a peer none of a package's ancestors provide
+            // gets no edge.
+            LockfileKind::Pnpm => {
+                let locked: Vec<&Package> = locked.collect();
+                let importer: String = direct
+                    .iter()
+                    .map(|spec| {
+                        let (name, version) = split(spec);
+                        format!("      {name}:\n        specifier: {version}\n        version: {version}\n")
+                    })
+                    .collect();
+                let packages: String = locked
+                    .iter()
+                    .map(|pkg| {
+                        let peers: String = pkg
+                            .peers
+                            .iter()
+                            .map(|spec| format!("      {}: '{}'\n", split(spec).0, split(spec).1))
+                            .chain(
+                                pkg.meta_peers
+                                    .iter()
+                                    .map(|name| format!("      {name}: '*'\n")),
+                            )
+                            .collect();
+                        let meta: String = pkg
+                            .meta_peers
+                            .iter()
+                            .map(|name| format!("      {name}:\n        optional: true\n"))
+                            .collect();
+                        format!(
+                            "\n  {}:\n    resolution: {{integrity: {}}}\n{}{}",
+                            pkg.spec,
+                            self.integrity[pkg.spec],
+                            match peers.as_str() {
+                                "" => String::new(),
+                                _ => format!("    peerDependencies:\n{peers}"),
+                            },
+                            match meta.as_str() {
+                                "" => String::new(),
+                                _ => format!("    peerDependenciesMeta:\n{meta}"),
+                            },
+                        )
+                    })
+                    .collect();
+                let snapshots: String = locked
+                    .iter()
+                    .map(|pkg| match pkg.dependencies {
+                        [] => format!("\n  {}: {{}}\n", pkg.spec),
+                        deps => {
+                            let edges: String = deps
+                                .iter()
+                                .map(|spec| format!("      {}: {}\n", split(spec).0, split(spec).1))
+                                .collect();
+                            format!("\n  {}:\n    dependencies:\n{edges}", pkg.spec)
+                        }
+                    })
+                    .collect();
+                format!(
+                    "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n{importer}\npackages:\n{packages}\nsnapshots:\n{snapshots}"
+                )
+            }
+            LockfileKind::Aube | LockfileKind::NpmShrinkwrap | LockfileKind::Bun => {
+                unreachable!("no test locks a project with it")
+            }
         }
     }
 
@@ -340,21 +400,41 @@ impl Project {
     }
 
     fn run(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_nub"))
-            .args(args)
-            .current_dir(&self.dir)
+        self.command(args)
             // Turns the global virtual store off, so `node_modules` holds its
             // own copies and outlives the store.
             .env("CI", "true")
+            .output()
+            .expect("spawn nub")
+    }
+
+    /// [`Self::nub`] with the global virtual store on.
+    fn nub_shared_store(&self, args: &[&str]) {
+        let out = self
+            .command(args)
+            .env_remove("CI")
+            .output()
+            .expect("spawn nub");
+        assert!(
+            out.status.success(),
+            "nub {args:?} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nub"));
+        command
+            .args(args)
+            .current_dir(&self.dir)
             .env_remove("NODE_COMPAT")
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join("config"))
             .env("XDG_DATA_HOME", self.home.join("data"))
             .env("XDG_CACHE_HOME", self.home.join("cache"))
-            .env("NUB_SELF_SHIM", "0")
-            .output()
-            .expect("spawn nub")
+            .env("NUB_SELF_SHIM", "0");
+        command
     }
 
     fn load(&self, name: &str) -> String {
@@ -570,6 +650,69 @@ fn a_peer_named_only_in_peer_dependencies_meta_is_linked() {
             "{kind:?}: the lockfile must not change"
         );
     }
+}
+
+/// A package in the global virtual store can't see the project's hidden
+/// hoist, which is where pnpm leaves it to find an optional peer none of its
+/// ancestors provide, as `debug` finds `supports-color`. It is linked to the
+/// copy the hoist would have shown it, and the lockfile doesn't change.
+#[test]
+fn an_optional_peer_no_ancestor_provides_is_linked_in_the_shared_store() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "user@1.0.0",
+            dependencies: &["dbg@1.0.0"],
+            source: "module.exports = require('dbg');",
+            ..Default::default()
+        },
+        Package {
+            spec: "dbg@1.0.0",
+            meta_peers: &["color"],
+            source: "try { module.exports = require('color'); } catch { module.exports = 'none'; }",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            dependencies: &["color@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "color@1.0.0",
+            source: "module.exports = 'color';",
+            ..Default::default()
+        },
+    ]);
+    let specs = ["user@1.0.0", "dbg@1.0.0", "other@1.0.0", "color@1.0.0"];
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["user@1.0.0", "other@1.0.0"]),
+    });
+    let lockfile = registry.lockfile(LockfileKind::Pnpm, &["user@1.0.0", "other@1.0.0"], &specs);
+    let project = |store: bool| {
+        let project = registry.project();
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-lock.yaml", &lockfile);
+        let install = ["install", "--frozen-lockfile"];
+        match store {
+            true => project.nub_shared_store(&install),
+            false => {
+                project.nub(&install);
+            }
+        }
+        project
+    };
+    let control = project(false);
+    assert_eq!(control.load("user"), "color", "through the hidden hoist");
+
+    let project = project(true);
+    assert_eq!(project.load("user"), "color");
+    assert_eq!(
+        std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap(),
+        lockfile,
+        "the lockfile must not change"
+    );
+    project.nub_shared_store(&["prune"]);
+    assert_eq!(project.load("user"), "color", "after prune");
 }
 
 /// Yarn 2+ records no tarball integrity, and pnpm refuses an entry without one.
@@ -1080,6 +1223,40 @@ fn a_filtered_hoisted_install_keeps_the_packages_of_a_member_it_left_out() {
             assert_eq!(b.load("even"), "even2", "{case}: b must keep its package");
         } else {
             assert!(!b_modules.exists(), "{case}: b must be left alone");
+            continue;
         }
+
+        // A tree an older version linked, which recorded no coverage.
+        project.write(".npmrc", &settings);
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        let state = project.dir.join("node_modules/.store/.nub-state");
+        std::fs::remove_file(state.join("linked-importers.json")).unwrap();
+        for file in ["fresh.json", "state.json"] {
+            let Ok(text) = std::fs::read_to_string(state.join(file)) else {
+                continue;
+            };
+            let mut json: Value = serde_json::from_str(&text).unwrap();
+            let fields = json.as_object_mut().unwrap();
+            fields.retain(|key, _| !key.starts_with("workspace_selection"));
+            std::fs::write(state.join(file), json.to_string()).unwrap();
+        }
+        project.write(
+            "packages/a/package.json",
+            &json!({ "name": "a", "version": "1.0.0", "dependencies": { "odd": "1.0.0" } })
+                .to_string(),
+        );
+        project.nub(&[
+            "install",
+            "--no-frozen-lockfile",
+            "--filter",
+            "a",
+            "--filter",
+            "root",
+        ]);
+        assert_eq!(
+            b.load("even"),
+            "even2",
+            "{case}: b must keep its package after an upgrade"
+        );
     }
 }

@@ -154,8 +154,8 @@ pub(super) fn relinked_importers(
     }
     match crate::state::last_linked_importers(workspace_root) {
         Some(Some(linked)) => linked,
-        // An older version's whole-workspace install, whose members aren't
-        // known: every current one, rather than drop what it linked.
+        // An older version's install whose members aren't known: every
+        // current one, rather than drop what it linked.
         Some(None) => manifests
             .iter()
             .map(|(importer, _)| importer.clone())

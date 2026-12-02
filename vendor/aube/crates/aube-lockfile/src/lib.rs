@@ -1188,6 +1188,104 @@ impl LockfileGraph {
         depths
     }
 
+    /// The package each name resolves to from a hidden hoist tree, one per
+    /// name, in claim order. `select` gates the names.
+    ///
+    /// Claim order mirrors pnpm's hoist sort ("by depth and then
+    /// alphabetically"): root direct dependencies reserve their name first,
+    /// then the SHALLOWEST copy of each remaining name wins, dep_path breaking
+    /// a tie. Sweeping `packages` instead claims in dep_path order, which
+    /// tracks nothing about the graph — `1.0.0` beats `2.0.0` while `10.0.0`
+    /// beats `9.0.0`. Shallowest-wins reproduces what a hoisted npm install
+    /// leaves at top level, which is the resolution a phantom-importing author
+    /// relied on.
+    ///
+    /// Divergence from pnpm: pnpm ranks a candidate by its PARENT's depth and
+    /// ties on the parent's node id; this ranks by the candidate's own depth
+    /// and ties on its own dep_path. Root priority is NOT a divergence — pnpm
+    /// pre-reserves the root importer's aliases the same way.
+    pub fn hoist_order(&self, select: &dyn Fn(&str) -> bool) -> Vec<(&str, &LockedPackage)> {
+        let mut claimed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut packages = Vec::new();
+        for direct in self.root_deps() {
+            let Some((dep_path, pkg)) = self.packages.get_key_value(&direct.dep_path) else {
+                continue;
+            };
+            if pkg.local_source.is_some() || !select(&pkg.name) {
+                continue;
+            }
+            if claimed.insert(pkg.name.as_str()) {
+                packages.push((dep_path.as_str(), pkg));
+            }
+        }
+
+        let depths = self.dependency_depths();
+        let mut candidates: Vec<(&str, &LockedPackage)> = self
+            .packages
+            .iter()
+            .filter(|(_, pkg)| pkg.local_source.is_none() && select(&pkg.name))
+            .map(|(dep_path, pkg)| (dep_path.as_str(), pkg))
+            .collect();
+        // Unreachable sorts last rather than being dropped: it is still a real
+        // package in the graph, and a name nothing else claims should get its
+        // alias rather than none at all.
+        candidates.sort_by(|(a, _), (b, _)| {
+            let a_depth = depths.get(a).copied().unwrap_or(usize::MAX);
+            let b_depth = depths.get(b).copied().unwrap_or(usize::MAX);
+            a_depth.cmp(&b_depth).then_with(|| a.cmp(b))
+        });
+        for (dep_path, pkg) in candidates {
+            if claimed.insert(pkg.name.as_str()) {
+                packages.push((dep_path, pkg));
+            }
+        }
+        packages
+    }
+
+    /// Link each optional peer a package declares but the graph leaves
+    /// unresolved to the copy a hidden hoist tree would expose to it. pnpm
+    /// resolves a peer only from the package's ancestors, and the package then
+    /// reaches a copy elsewhere in the tree through the hidden hoist, which a
+    /// package in a shared store can't see. Only packages already in the graph
+    /// are linked, never one restricted to a platform.
+    pub fn link_unresolved_optional_peers(&mut self) {
+        let wanted: BTreeSet<&str> = self
+            .packages
+            .values()
+            .flat_map(|pkg| {
+                pkg.peer_dependencies_meta
+                    .iter()
+                    .filter(|(name, meta)| meta.optional && !pkg.dependencies.contains_key(*name))
+                    .map(|(name, _)| name.as_str())
+            })
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let targets: BTreeMap<String, String> = self
+            .hoist_order(&|name| wanted.contains(name))
+            .into_iter()
+            .filter(|(_, pkg)| pkg.os.is_empty() && pkg.cpu.is_empty() && pkg.libc.is_empty())
+            .map(|(dep_path, pkg)| {
+                let edge = dep_path
+                    .strip_prefix(&format!("{}@", pkg.name))
+                    .unwrap_or(dep_path);
+                (pkg.name.clone(), edge.to_string())
+            })
+            .collect();
+        for pkg in self.packages.values_mut() {
+            let links: Vec<(String, String)> = pkg
+                .peer_dependencies_meta
+                .iter()
+                .filter(|(name, meta)| {
+                    meta.optional && **name != pkg.name && !pkg.dependencies.contains_key(*name)
+                })
+                .filter_map(|(name, _)| Some((name.clone(), targets.get(name)?.clone())))
+                .collect();
+            pkg.dependencies.extend(links);
+        }
+    }
+
     /// Clone only the `packages` entries whose keys are in `reachable`.
     /// Paired with `transitive_closure` to produce the pruned
     /// `LockfileGraph.packages` for `filter_deps` / `subset_to_importer`.

@@ -1710,63 +1710,15 @@ impl Linker {
     /// deduplicated by name — pnpm's undeclared-import version choice when the
     /// app and a transitive dep bring different versions of the same name.
     /// `select` is the per-name gate: `hoist_matches` for the pattern-driven
-    /// GVS-off tree, `|_| true` for the blanket collective tree.
-    ///
-    /// Claim order mirrors pnpm's hoist sort ("by depth and then
-    /// alphabetically"): root direct dependencies reserve their name first, then
-    /// the SHALLOWEST copy of each remaining name wins, dep_path breaking a tie.
-    /// Sweeping `graph.packages` instead claims in dep_path order, which tracks
-    /// nothing about the graph — `1.0.0` beats `2.0.0` while `10.0.0` beats
-    /// `9.0.0`. Shallowest-wins reproduces what a hoisted npm install leaves at
-    /// top level, which is the resolution a phantom-importing author relied on.
-    ///
-    /// Divergence from pnpm: pnpm ranks a candidate by its PARENT's depth and
-    /// ties on the parent's node id; this ranks by the candidate's own depth and
-    /// ties on its own dep_path. Root priority is NOT a divergence — pnpm
-    /// pre-reserves the root importer's aliases the same way.
+    /// GVS-off tree, `|_| true` for the blanket collective tree. The order is
+    /// [`LockfileGraph::hoist_order`], which also picks the copy an unresolved
+    /// optional peer is linked to.
     fn collect_hidden_hoist_packages<'g>(
         &self,
         graph: &'g LockfileGraph,
         select: &dyn Fn(&str) -> bool,
     ) -> Vec<(&'g str, &'g LockedPackage)> {
-        // FxHashSet over the borrowed name (lives for the lockfile graph
-        // lifetime) drops the SipHash overhead and the per-insert `String`
-        // clone the `HashSet<String>` version forced.
-        let mut claimed: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
-        let mut packages = Vec::new();
-        for direct in graph.root_deps() {
-            let Some(pkg) = graph.packages.get(&direct.dep_path) else {
-                continue;
-            };
-            if pkg.local_source.is_some() || !select(&pkg.name) {
-                continue;
-            }
-            if claimed.insert(pkg.name.as_str()) {
-                packages.push((direct.dep_path.as_str(), pkg));
-            }
-        }
-
-        let depths = graph.dependency_depths();
-        let mut candidates: Vec<(&'g str, &'g LockedPackage)> = graph
-            .packages
-            .iter()
-            .filter(|(_, pkg)| pkg.local_source.is_none() && select(&pkg.name))
-            .map(|(dep_path, pkg)| (dep_path.as_str(), pkg))
-            .collect();
-        // Unreachable sorts last rather than being dropped: it is still a real
-        // package in the graph, and a name nothing else claims should get its
-        // alias rather than none at all.
-        candidates.sort_by(|(a, _), (b, _)| {
-            let a_depth = depths.get(a).copied().unwrap_or(usize::MAX);
-            let b_depth = depths.get(b).copied().unwrap_or(usize::MAX);
-            a_depth.cmp(&b_depth).then_with(|| a.cmp(b))
-        });
-        for (dep_path, pkg) in candidates {
-            if claimed.insert(pkg.name.as_str()) {
-                packages.push((dep_path, pkg));
-            }
-        }
-        packages
+        graph.hoist_order(select)
     }
 
     /// Wipe then repopulate a hidden hoist tree at `hidden_root/node_modules/`
