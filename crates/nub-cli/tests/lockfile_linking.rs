@@ -793,7 +793,8 @@ fn an_optional_peer_no_ancestor_provides_is_linked_in_the_shared_store() {
 }
 
 /// `public-hoist-pattern` links the packages it matches into the root
-/// `node_modules`, and `prune` keeps them there.
+/// `node_modules`, a workspace member nothing depends on included, and
+/// `prune` keeps them there.
 #[test]
 fn prune_keeps_what_public_hoist_pattern_hoists() {
     let registry = Registry::start(&[
@@ -808,18 +809,25 @@ fn prune_keeps_what_public_hoist_pattern_hoists() {
             ..Default::default()
         },
     ]);
-    let specs = ["parent@1.0.0", "child@1.0.0"];
-    let lockfile = registry.lockfile(LockfileKind::Pnpm, &specs[..1], &specs);
     for store in [false, true] {
         let project = registry.project();
         let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
-        project.write(".npmrc", &format!("{npmrc}public-hoist-pattern=child\n"));
+        project.write(
+            ".npmrc",
+            &format!("{npmrc}public-hoist-pattern=child,@app/ui\n"),
+        );
         let manifest = json!({
             "name": "app", "version": "1.0.0", "private": true,
-            "dependencies": ranges(&specs[..1]),
+            "dependencies": ranges(&["parent@1.0.0"]),
         });
         project.write("package.json", &manifest.to_string());
-        project.write("pnpm-lock.yaml", &lockfile);
+        project.write("pnpm-workspace.yaml", "packages:\n  - ui\n");
+        std::fs::create_dir_all(project.dir.join("ui")).unwrap();
+        project.write(
+            "ui/package.json",
+            r#"{"name": "@app/ui", "version": "1.0.0", "main": "index.js"}"#,
+        );
+        project.write("ui/index.js", "module.exports = 'ui';");
         let run = |args: &[&str]| {
             if store {
                 project.nub_shared_store(args);
@@ -827,14 +835,14 @@ fn prune_keeps_what_public_hoist_pattern_hoists() {
                 project.nub(args);
             }
         };
-        run(&["install", "--frozen-lockfile"]);
-        assert_eq!(project.load("child"), "child", "store: {store}");
+        run(&["install", "--no-frozen-lockfile"]);
+        for (name, expected) in [("child", "child"), ("@app/ui", "ui")] {
+            assert_eq!(project.load(name), expected, "store: {store}");
+        }
         run(&["prune"]);
-        assert_eq!(
-            project.load("child"),
-            "child",
-            "store: {store}, after prune"
-        );
+        for (name, expected) in [("child", "child"), ("@app/ui", "ui")] {
+            assert_eq!(project.load(name), expected, "store: {store}, after prune");
+        }
     }
 }
 

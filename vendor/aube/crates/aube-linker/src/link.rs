@@ -1901,7 +1901,7 @@ impl Linker {
             graph.root_deps().iter().map(|d| d.name.as_str()).collect();
 
         for (name, ws_dir) in workspace_dirs {
-            if !self.shamefully_hoist && !self.public_hoist_matches(name) {
+            if !crate::hoists_workspace_member(name, self.shamefully_hoist, &self.public_hoist) {
                 continue;
             }
             // The root importer is not its own dependency, and a direct dep

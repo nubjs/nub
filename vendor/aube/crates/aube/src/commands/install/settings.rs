@@ -224,7 +224,7 @@ mod gvs_trigger_pattern_tests {
 /// consistent tree (every entry the same type — standalone aube's default) the
 /// result is identical to the first-entry classification; only the mixed tree
 /// differs.
-pub(super) fn detect_aube_dir_gvs_mode(aube_dir: &std::path::Path) -> Option<bool> {
+pub(crate) fn detect_aube_dir_gvs_mode(aube_dir: &std::path::Path) -> Option<bool> {
     let entries = std::fs::read_dir(aube_dir).ok()?;
     let mut saw_real_dir = false;
     for entry in entries.flatten() {

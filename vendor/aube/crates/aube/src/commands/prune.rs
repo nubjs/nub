@@ -130,23 +130,42 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
         HashSet::new()
     };
     // The isolated linker also links into the root what `shamefully-hoist` and
-    // `public-hoist-pattern` hoist there, by the same rule.
+    // `public-hoist-pattern` hoist there, workspace members included, by the
+    // same rules.
     let hoisted_to_root: Vec<String> =
         if matches!(linker, Some(crate::state::InstallLayoutMode::Hoisted)) {
             Vec::new()
         } else {
             super::with_settings_ctx(&cwd, |ctx| {
+                let shamefully_hoist = aube_settings::resolved::shamefully_hoist(ctx);
                 let public_hoist = aube_linker::NamePatterns::new(
                     &aube_settings::resolved::public_hoist_pattern(ctx),
                 );
-                aube_linker::hoisted_to_root(
-                    &filtered,
-                    aube_settings::resolved::shamefully_hoist(ctx),
-                    &public_hoist,
-                )
-                .into_iter()
-                .map(str::to_string)
-                .collect()
+                let mut names: Vec<String> =
+                    aube_linker::hoisted_to_root(&filtered, shamefully_hoist, &public_hoist)
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect();
+                if aube_settings::resolved::hoist_workspace_packages(ctx) {
+                    let members = aube_workspace::find_workspace_packages(&cwd).unwrap_or_default();
+                    names.extend(
+                        members
+                            .iter()
+                            .filter_map(|dir| {
+                                aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+                                    .ok()?
+                                    .name
+                            })
+                            .filter(|name| {
+                                aube_linker::hoists_workspace_member(
+                                    name,
+                                    shamefully_hoist,
+                                    &public_hoist,
+                                )
+                            }),
+                    );
+                }
+                names
             })
         };
     let allowed_top_level: BTreeMap<String, HashSet<String>> = filtered

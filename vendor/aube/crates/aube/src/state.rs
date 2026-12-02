@@ -468,29 +468,17 @@ fn links_outdated(
     }
     // 2: a package in the shared store is linked to the optional peers it
     // declares that the lockfile leaves unresolved.
-    revision < 2 && installed_in_shared_store(project_dir, layout)
+    revision < 2 && installed_in_shared_store(project_dir)
 }
 
-/// Whether the installed packages live in the shared store. An install that
-/// hoisting kept out of it still records an empty set of shared-store links,
-/// so an empty set is settled by where a package resolves.
-fn installed_in_shared_store(project_dir: &Path, layout: &InstallLayoutState) -> bool {
-    let Some(links) = &layout.gvs_nested_links else {
-        return false;
-    };
-    if !links.is_empty() {
-        return true;
-    }
-    let Some(package) = layout.packages.values().find(|pkg| !pkg.link) else {
-        return false;
-    };
-    let (Ok(project), Ok(package)) = (
-        std::fs::canonicalize(project_dir),
-        std::fs::canonicalize(project_dir.join(&package.package_json_path)),
-    ) else {
-        return false;
-    };
-    !package.starts_with(project)
+/// Whether the installed packages live in the shared store, read from the
+/// virtual store as the install's warm path reads it. The recorded links can't
+/// say: an install that hoisting kept out of the shared store records an empty
+/// set of them, and so does one whose packages depend on nothing.
+fn installed_in_shared_store(project_dir: &Path) -> bool {
+    crate::commands::install::settings::detect_aube_dir_gvs_mode(
+        &crate::commands::resolve_virtual_store_dir_for_cwd(project_dir),
+    ) == Some(true)
 }
 
 /// The lockfile an older version linked the tree from, when this version
@@ -3019,14 +3007,17 @@ mod tests {
     }
 
     /// A tree linked before the peer pass from a format without peer contexts
-    /// must be linked again; one from a format that records them must not be.
+    /// must be linked again, and one in the shared store before the optional
+    /// peer fallback, with or without a root lockfile; a project-local tree
+    /// from a format that records peer contexts must not be.
+    #[cfg(unix)]
     #[test]
     fn a_tree_from_before_the_links_revision_is_outdated() {
         use aube_lockfile::LockfileKind;
+        let project_dir = temp_project_dir("links-revision");
         let mut layout: InstallLayoutState =
             serde_json::from_str(r#"{"linker":"isolated","direct_entries":{},"packages":{}}"#)
                 .expect("a state from before the field");
-        let project_dir = temp_project_dir("links-revision");
         let outdated =
             |kind, layout: &InstallLayoutState| links_outdated(&project_dir, kind, layout);
         for kind in [
@@ -3040,14 +3031,19 @@ mod tests {
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
 
-        // Revision 2 changed only trees in the shared store, members'
-        // lockfiles alone included.
+        // Revision 2 changed only trees in the shared store, which the
+        // virtual store's entries say.
         layout.links_revision = 1;
+        let virtual_store = crate::commands::resolve_virtual_store_dir_for_cwd(&project_dir);
+        let entry = virtual_store.join("a@1.0.0");
+        std::fs::create_dir_all(&entry).expect("entry should write");
+        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+        assert!(!outdated(None, &layout));
         assert!(!outdated(Some(LockfileKind::Yarn), &layout));
-        layout.gvs_nested_links = Some(BTreeMap::from([(
-            "node_modules/.aube/a@1.0.0/node_modules/b".to_string(),
-            "../../b@1.0.0/node_modules/b".to_string(),
-        )]));
+
+        let shared = temp_project_dir("links-revision-store");
+        std::fs::remove_dir(&entry).expect("entry should remove");
+        std::os::unix::fs::symlink(&shared, &entry).expect("entry should link");
         assert!(outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(outdated(Some(LockfileKind::Yarn), &layout));
         assert!(outdated(None, &layout));
@@ -3058,39 +3054,6 @@ mod tests {
 
         layout.links_revision = LINKS_REVISION;
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
-    }
-
-    /// An install that hoisting kept out of the shared store records no
-    /// shared-store links, and only one whose packages live there is
-    /// outdated by revision 2.
-    #[cfg(unix)]
-    #[test]
-    fn an_empty_set_of_shared_store_links_is_settled_on_disk() {
-        let project_dir = temp_project_dir("links-revision-local");
-        let package_json = "node_modules/.aube/a@1.0.0/node_modules/a/package.json";
-        let entry = project_dir.join("node_modules/.aube/a@1.0.0");
-        std::fs::create_dir_all(entry.join("node_modules/a")).expect("entry should write");
-        std::fs::write(project_dir.join(package_json), "{}").expect("manifest should write");
-        let mut layout: InstallLayoutState = serde_json::from_value(serde_json::json!({
-            "linker": "isolated",
-            "links_revision": 1,
-            "direct_entries": {},
-            "packages": {"a@1.0.0": {"name": "a", "version": "1.0.0", "package_json_path": package_json}},
-            "gvs_nested_links": {},
-        }))
-        .expect("layout");
-        assert!(!links_outdated(&project_dir, None, &layout));
-
-        let shared = temp_project_dir("links-revision-store");
-        std::fs::create_dir_all(shared.join("node_modules")).expect("store entry should write");
-        std::fs::rename(entry.join("node_modules/a"), shared.join("node_modules/a"))
-            .expect("package should move");
-        std::fs::remove_dir_all(&entry).expect("entry should remove");
-        std::os::unix::fs::symlink(&shared, &entry).expect("entry should link");
-        assert!(links_outdated(&project_dir, None, &layout));
-
-        layout.links_revision = LINKS_REVISION;
-        assert!(!links_outdated(&project_dir, None, &layout));
     }
 
     /// If the link symlink itself is gone (not merely its target), the

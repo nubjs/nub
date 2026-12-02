@@ -27,7 +27,7 @@ mod public_hoist_tests;
 #[cfg(test)]
 mod tests;
 
-pub use builder::{NamePatterns, hoisted_to_root};
+pub use builder::{NamePatterns, hoisted_to_root, hoists_workspace_member};
 pub use disk_materialize::{
     DiskMaterializePlan, PackageNameMatcher, expand_disk_materialize, package_name_matches,
     set_disk_materialize_expand_hook,

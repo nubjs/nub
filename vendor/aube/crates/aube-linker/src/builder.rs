@@ -461,6 +461,17 @@ pub fn hoisted_to_root<'g>(
         .collect()
 }
 
+/// Whether `hoist-workspace-packages` links workspace member `name` into the
+/// root `node_modules`: every member under `shamefully-hoist`, otherwise the
+/// ones `public-hoist-pattern` matches. A member needn't be in the graph.
+pub fn hoists_workspace_member(
+    name: &str,
+    shamefully_hoist: bool,
+    public_hoist: &NamePatterns,
+) -> bool {
+    shamefully_hoist || public_hoist.matches(name)
+}
+
 fn push_glob_patterns(
     raw: &[String],
     positives: &mut Vec<glob::Pattern>,
