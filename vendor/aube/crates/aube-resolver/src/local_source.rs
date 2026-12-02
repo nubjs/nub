@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// deps, peers, bundled deps and platform constraints honored exactly
 /// like the registry copy of the same package would.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct LocalManifest {
+pub struct LocalManifest {
     pub version: String,
     pub dependencies: BTreeMap<String, String>,
     pub optional_dependencies: BTreeMap<String, String>,
@@ -24,7 +24,7 @@ pub(crate) struct LocalManifest {
 }
 
 impl LocalManifest {
-    pub(crate) fn from_package_json(pj: aube_manifest::PackageJson) -> Self {
+    pub fn from_package_json(pj: aube_manifest::PackageJson) -> Self {
         // npm accepts `"os": "linux"` as well as an array, and napi-rs
         // writes `"libc": [null]`; keep the string entries only, the
         // same normalization `aube_util::string_or_seq` gives packuments.
@@ -232,7 +232,7 @@ fn read_tarball_package_json_capped(
 /// directly. For `LocalSource::Tarball` we open the `.tgz`, find the
 /// first `*/package.json` entry, and parse its contents without
 /// extracting the rest of the archive.
-pub(crate) fn read_local_manifest(
+pub fn read_local_manifest(
     local: &LocalSource,
     importer_root: &Path,
 ) -> Result<LocalManifest, Error> {

@@ -116,6 +116,7 @@ fn dep_build_policy_hash(
     hasher.finalize().to_hex().to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lifecycle_delta_filter(
     cwd: &std::path::Path,
     graph_for_link: &aube_lockfile::LockfileGraph,
@@ -124,6 +125,7 @@ fn lifecycle_delta_filter(
     default_trust_floor: &super::default_trust::DefaultTrustFloor,
     dep_build_policy_hash: &str,
     virtual_store_only: bool,
+    refilled: &BTreeSet<String>,
 ) -> Option<BTreeSet<String>> {
     if virtual_store_only {
         return None;
@@ -131,11 +133,10 @@ fn lifecycle_delta_filter(
     // The filter's premise is "content hash unchanged ⇒ this package still has
     // whatever its build left behind". That premise is upheld on the linker
     // side: the hoisted pass reuses a placement whenever the driver can prove
-    // the fingerprint is unchanged AND the previous link completed (see
-    // `reusable_hoisted_dep_paths`), and anything it cannot prove gets wiped
-    // and refilled — which also moves that package's fingerprint, so it lands
-    // in `selected` here and is rebuilt. The two halves have to stay in step;
-    // loosening either one silently deletes build output (nubjs/nub#610).
+    // it unchanged (see `reusable_hoisted_placements`), and reports whatever it
+    // wiped and refilled instead, which is `refilled` here and is rebuilt. The
+    // two halves have to stay in step; loosening either one silently deletes
+    // build output (nubjs/nub#610).
     let prior_policy_hash = state::read_state_dep_build_policy_hash(cwd)?;
     if prior_policy_hash != dep_build_policy_hash {
         tracing::debug!("delta: dep build policy changed; running full eligible build scan");
@@ -179,6 +180,7 @@ fn lifecycle_delta_filter(
         delta::compute_leaf_and_subtree_hashes(graph_for_link, patch_hashes, cwd);
     let plan = delta::diff(&prior_leaf_hashes, &current_leaf_hashes);
     let mut selected = plan.touched_set().clone();
+    selected.extend(refilled.iter().cloned());
     selected.extend(delta::changed_subtree_roots(
         &prior_subtree_hashes,
         &current_subtree_hashes,
@@ -371,6 +373,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             default_trust_floor,
             &dep_build_policy_hash,
             virtual_store_only,
+            &stats.hoisted_refilled,
         )
     };
 
@@ -380,6 +383,9 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         state::write_dep_selection(cwd, dep_selection)
             .into_diagnostic()
             .wrap_err("failed to record the installed dependency groups")?;
+        state::write_linked_importers(cwd, &graph_for_link.importers.keys().cloned().collect())
+            .into_diagnostic()
+            .wrap_err("failed to record the linked importers")?;
     }
 
     // 7a. Dependency lifecycle scripts (allowBuilds).
@@ -578,6 +584,12 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     deferred_dep_builds.append(&mut builds_not_attempted);
     deferred_dep_builds.sort();
     deferred_dep_builds.dedup();
+
+    if !virtual_store_only && workspace_selection.is_none() {
+        state::write_linked_graph(cwd, graph_for_link)
+            .into_diagnostic()
+            .wrap_err("failed to record the linked graph")?;
+    }
 
     // A `--prod`/`--dev`/`--no-optional` install writes no state, so the
     // next install rebuilds the full graph. A `--filter` install writes
@@ -1083,6 +1095,7 @@ mod tests {
                 &super::super::default_trust::DefaultTrustFloor::disabled(),
                 HASH,
                 false,
+                &BTreeSet::new(),
             )
         };
 

@@ -51,7 +51,7 @@ pub async fn run(args: ImportArgs) -> miette::Result<()> {
         ));
     }
 
-    let (graph, kind) = match aube_lockfile::parse_for_import(&cwd, &manifest) {
+    let (mut graph, kind) = match aube_lockfile::parse_for_import(&cwd, &manifest) {
         Ok(pair) => pair,
         Err(aube_lockfile::Error::NotFound(_)) => {
             return Err(miette!(
@@ -64,10 +64,12 @@ pub async fn run(args: ImportArgs) -> miette::Result<()> {
         }
     };
 
+    super::install::backfill_imported_graph(&mut graph, kind, &cwd).await?;
+
     // install treats aube-lock.yaml as an already peer-resolved incumbent, so a
     // suffix-less source (npm / bun) has to be contextualized here or the
     // written lockfile is missing peer edges nothing downstream restores (#453).
-    let graph = aube_resolver::peer_pass_for_import(graph, kind)
+    let graph = aube_resolver::peer_pass_for_import(graph, kind, &cwd)
         .map_err(|e| miette!("peer-context pass failed: {e}"))?;
 
     let pkg_count = graph.packages.len();

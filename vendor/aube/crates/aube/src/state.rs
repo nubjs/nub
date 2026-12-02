@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 const DEFAULT_STATE_DIR: &str = "node_modules";
 const INSTALL_STATE_FILE_NAME: &str = "state.json";
 const FRESH_STATE_FILE_NAME: &str = "fresh.json";
+const LINKED_GRAPH_FILE_NAME: &str = "linked-graph.json";
 const LICENSE_STATE_FILE_NAME: &str = "licenses.json";
 const HOISTED_PLACEMENTS_FILE_NAME: &str = "hoisted-placements.json";
 const DEP_SELECTION_FILE_NAME: &str = "dep-selection.json";
+const LINKED_IMPORTERS_FILE_NAME: &str = "linked-importers.json";
 
 /// The install-state directory name, `.<name>-state`. Standalone aube:
 /// `.aube-state`.
@@ -343,6 +345,9 @@ impl From<&InstallState> for FreshnessState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallLayoutState {
     pub linker: InstallLayoutMode,
+    /// The [`LINKS_REVISION`] that linked the tree. Zero in older state.
+    #[serde(default)]
+    pub links_revision: u32,
     /// Tree-shaping settings captured from the successful install. Commands
     /// that inspect the materialized tree must not reconstruct it from current
     /// settings because `.npmrc` may have changed since installation.
@@ -442,6 +447,108 @@ pub(crate) fn install_settings_changed_since_last_run(
     hash_settings(project_dir, cli_flags) != state.settings_hash
 }
 
+/// Raised when a change to how a lockfile is read links a different tree from
+/// the same bytes. [`required_links_revision`] then says which formats it
+/// changed, and their installed trees are linked again.
+const LINKS_REVISION: u32 = 2;
+
+/// Whether a tree an older version linked is out of date: `kind` is the root
+/// lockfile's, `None` when only the members have lockfiles.
+fn links_outdated(
+    project_dir: &Path,
+    kind: Option<aube_lockfile::LockfileKind>,
+    layout: &InstallLayoutState,
+) -> bool {
+    let revision = layout.links_revision;
+    // 1: every format that leaves out peer contexts goes through one peer
+    // pass, which links peers named only in `peerDependenciesMeta`, and
+    // yarn's transitive optional dependencies and aliases.
+    if revision < 1 && kind.is_some_and(|kind| !kind.records_peer_contexts()) {
+        return true;
+    }
+    // 2: a package in the shared store is linked to the optional peers it
+    // declares that the lockfile leaves unresolved.
+    revision < 2 && installed_in_shared_store(project_dir)
+}
+
+/// Whether the installed packages live in the shared store, read from the
+/// virtual store as the install's warm path reads it. The recorded links can't
+/// say: an install that hoisting kept out of the shared store records an empty
+/// set of them, and so does one whose packages depend on nothing.
+fn installed_in_shared_store(project_dir: &Path) -> bool {
+    crate::commands::install::settings::detect_aube_dir_gvs_mode(
+        &crate::commands::resolve_virtual_store_dir_for_cwd(project_dir),
+    ) == Some(true)
+}
+
+/// The lockfile an older version linked the tree from, when this version
+/// would link a different tree from it.
+fn outdated_links_lockfile(
+    project_dir: &Path,
+    layout: Option<&InstallLayoutState>,
+) -> Option<String> {
+    let layout = layout?;
+    // No format requires a revision past the current one.
+    if layout.links_revision >= LINKS_REVISION {
+        return None;
+    }
+    let lockfile = aube_lockfile::lockfile_to_read(project_dir);
+    links_outdated(
+        project_dir,
+        lockfile.as_ref().map(|(_, kind)| *kind),
+        layout,
+    )
+    .then(|| {
+        lockfile.map_or_else(
+            || "the members' lockfiles".to_string(),
+            |(path, _)| lockfile_name(&path),
+        )
+    })
+}
+
+/// Record the importers an install linked. Written by every install that
+/// links, a `--prod` one included, which writes no install state.
+pub fn write_linked_importers(
+    project_dir: &Path,
+    linked: &BTreeSet<String>,
+) -> Result<(), std::io::Error> {
+    let state_path = state_dir(project_dir);
+    remove_legacy_state_file(&state_path)?;
+    std::fs::create_dir_all(&state_path)?;
+    let json = serde_json::to_vec(linked)?;
+    aube_util::fs_atomic::atomic_write(&state_path.join(LINKED_IMPORTERS_FILE_NAME), &json)
+}
+
+/// The importers the last install linked, and `None` when no install linked
+/// this tree. An install from before the record kept only its selection in
+/// the install state, a `--filter` one's alone: `Some(None)` when the
+/// importers it linked aren't known, which a hoisted install must take to be
+/// the whole workspace.
+pub fn last_linked_importers(project_dir: &Path) -> Option<Option<BTreeSet<String>>> {
+    match std::fs::read(state_dir(project_dir).join(LINKED_IMPORTERS_FILE_NAME)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Err(_) => {
+            let (_, state_path) = resolve_paths(project_dir);
+            Some(read_or_migrate_fresh_state(&state_path)?.workspace_selection)
+        }
+    }
+}
+
+/// The importers the last install is known to have linked, and `None` when
+/// that isn't known. A member outside them may still hold what an earlier
+/// install linked.
+pub fn known_linked_importers(project_dir: &Path) -> Option<BTreeSet<String>> {
+    last_linked_importers(project_dir).flatten()
+}
+
+/// Whether the last install linked a tree this version would link differently
+/// from the same lockfile, so nothing can match its packages to the graph.
+pub fn installed_links_outdated(project_dir: &Path) -> bool {
+    let (_, state_path) = resolve_paths(project_dir);
+    read_or_migrate_fresh_state(&state_path)
+        .is_some_and(|state| outdated_links_lockfile(project_dir, state.layout.as_ref()).is_some())
+}
+
 fn check_needs_install_inner(
     project_dir: &Path,
     cli_flags: Option<&[(String, String)]>,
@@ -506,6 +613,11 @@ fn check_needs_install_compute(
     // "no lockfile found" — see `active_lockfile` for the full resolution
     // order.
     let _diag_lock = aube_util::diag::Span::new(aube_util::diag::Category::Frozen, "lockfile_hash");
+    if let Some(linked_from) = outdated_links_lockfile(project_dir, state.layout.as_ref()) {
+        return Some(format!(
+            "node_modules was linked from {linked_from} by an older version"
+        ));
+    }
     let (lockfile_name, lockfile_path) = active_lockfile(project_dir);
     let mut lockfile_missing = false;
     let mut refreshed_lockfile_meta = false;
@@ -1358,21 +1470,58 @@ pub fn read_dep_selection(project_dir: &Path) -> DepSelection {
         .unwrap_or_default()
 }
 
+/// The `modules_dir_name` directories an install of `project_dir` links
+/// into, resolved: the project's own and each workspace member's, a member
+/// outside the project's directory included. `prune` deletes and `rebuild`
+/// runs scripts only inside these. The members come from the workspace, not a
+/// lockfile, which can name any path, and under per-project lockfiles names
+/// only its own project.
+pub fn managed_modules_dirs(project_dir: &Path, modules_dir_name: &str) -> Vec<PathBuf> {
+    let members = aube_workspace::find_workspace_packages(project_dir).unwrap_or_default();
+    std::iter::once(project_dir.to_path_buf())
+        .chain(members)
+        .filter_map(|dir| {
+            project_dir
+                .join(dir)
+                .join(modules_dir_name)
+                .canonicalize()
+                .ok()
+        })
+        .collect()
+}
+
 /// Read the exact linker-produced hoisted placement map. `None` means the
 /// install predates the sidecar (or it is unreadable), so callers may use the
 /// legacy planner-based reconstruction as a compatibility fallback.
-pub fn read_hoisted_placements(project_dir: &Path) -> Option<aube_linker::HoistedPlacements> {
+///
+/// A placement is kept only inside one of the [`managed_modules_dirs`], and
+/// not reached through a symlink that leads out of it.
+pub fn read_hoisted_placements(
+    project_dir: &Path,
+    modules_dir_name: &str,
+) -> Option<aube_linker::HoistedPlacements> {
     let path = state_dir(project_dir).join(HOISTED_PLACEMENTS_FILE_NAME);
     let recorded: BTreeMap<String, Vec<String>> =
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let roots = managed_modules_dirs(project_dir, modules_dir_name);
+    let mut parents: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
+    let mut managed = |relative: &str| -> Option<PathBuf> {
+        if Path::new(relative).has_root() {
+            return None;
+        }
+        let path = project_dir.join(relative);
+        let parent = path.parent()?.to_path_buf();
+        let inside = *parents.entry(parent).or_insert_with_key(|parent| {
+            parent
+                .canonicalize()
+                .is_ok_and(|parent| roots.iter().any(|root| parent.starts_with(root)))
+        });
+        (inside && path.exists()).then_some(path)
+    };
     let by_dep_path = recorded
         .into_iter()
         .map(|(dep_path, paths)| {
-            let paths = paths
-                .into_iter()
-                .map(|path| project_dir.join(path))
-                .filter(|path| path.exists())
-                .collect();
+            let paths = paths.iter().filter_map(|path| managed(path)).collect();
             (dep_path, paths)
         })
         .collect();
@@ -1551,6 +1700,187 @@ pub fn remove_state(project_dir: &Path) -> Result<(), std::io::Error> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+/// Make the next install run in full, keeping the record of what this one
+/// linked.
+pub fn invalidate_state(project_dir: &Path) -> Result<(), std::io::Error> {
+    let state_path = state_dir(project_dir);
+    let kept: Vec<(&str, Vec<u8>)> = [LINKED_GRAPH_FILE_NAME, LINKED_IMPORTERS_FILE_NAME]
+        .into_iter()
+        .filter_map(|name| Some((name, std::fs::read(state_path.join(name)).ok()?)))
+        .collect();
+    remove_state(project_dir)?;
+    for (name, bytes) in kept {
+        std::fs::create_dir_all(&state_path)?;
+        aube_util::fs_atomic::atomic_write(&state_path.join(name), &bytes)?;
+    }
+    Ok(())
+}
+
+/// The graph an install linked, for a lockfile that doesn't record it: one
+/// without peer contexts, whose directories are named for peers the install
+/// resolved. Resolving them again can land elsewhere, when the store is gone
+/// or the install skipped something, and `prune` would then delete what is
+/// installed. pnpm keeps the same record in `node_modules/.pnpm/lock.yaml`.
+///
+/// Holds what the lockfile lacks, the importers and edges by linked key. The
+/// rest of each package is read from the lockfile.
+#[derive(Debug, Serialize, Deserialize)]
+struct LinkedGraph {
+    /// The lockfile the install read, which a project can hold beside
+    /// another tool's.
+    lockfile: String,
+    lockfile_hash: String,
+    importers: BTreeMap<String, Vec<LinkedDep>>,
+    packages: BTreeMap<String, LinkedPackage>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LinkedDep {
+    name: String,
+    dep_path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dev: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    optional: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct LinkedPackage {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dependencies: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    optional_dependencies: BTreeMap<String, String>,
+    /// The name and path of a linked directory, which the lockfile may hold no
+    /// package for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    link: Option<(String, String)>,
+}
+
+/// Record `graph` as what this install linked. A `--prod`, `--dev` or
+/// `--no-optional` install records its own selection, which is what its tree
+/// holds; a `--filter` install isn't the whole tree and records nothing.
+pub fn write_linked_graph(
+    project_dir: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+) -> Result<(), std::io::Error> {
+    remove_linked_graph(project_dir);
+    let Some((lockfile_path, kind)) = aube_lockfile::lockfile_to_read(project_dir) else {
+        return Ok(());
+    };
+    if kind.records_peer_contexts() {
+        return Ok(());
+    }
+    let linked = LinkedGraph {
+        lockfile: lockfile_name(&lockfile_path),
+        lockfile_hash: hash_file(&lockfile_path),
+        importers: graph
+            .importers
+            .iter()
+            .map(|(importer, deps)| {
+                let deps = deps.iter().map(|dep| LinkedDep {
+                    name: dep.name.clone(),
+                    dep_path: dep.dep_path.clone(),
+                    dev: dep.dep_type == aube_lockfile::DepType::Dev,
+                    optional: dep.dep_type == aube_lockfile::DepType::Optional,
+                });
+                (importer.clone(), deps.collect())
+            })
+            .collect(),
+        packages: graph
+            .packages
+            .iter()
+            .map(|(key, pkg)| {
+                let link = match &pkg.local_source {
+                    Some(local @ aube_lockfile::LocalSource::Link(_)) => {
+                        Some((pkg.name.clone(), local.path_posix()))
+                    }
+                    _ => None,
+                };
+                let linked = LinkedPackage {
+                    dependencies: pkg.dependencies.clone(),
+                    optional_dependencies: pkg.optional_dependencies.clone(),
+                    link,
+                };
+                (key.clone(), linked)
+            })
+            .collect(),
+    };
+    let state_path = state_dir(project_dir);
+    remove_legacy_state_file(&state_path)?;
+    std::fs::create_dir_all(&state_path)?;
+    let json = serde_json::to_vec(&linked)?;
+    aube_util::fs_atomic::atomic_write(&state_path.join(LINKED_GRAPH_FILE_NAME), &json)
+}
+
+fn lockfile_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Forget what the last install linked, before anything is linked over it.
+pub fn remove_linked_graph(project_dir: &Path) {
+    let _ = std::fs::remove_file(state_dir(project_dir).join(LINKED_GRAPH_FILE_NAME));
+}
+
+/// `graph`, as the last install of this same lockfile linked it. `None` when
+/// that isn't recorded.
+pub fn linked_graph(
+    project_dir: &Path,
+    mut graph: aube_lockfile::LockfileGraph,
+) -> Option<aube_lockfile::LockfileGraph> {
+    let json = std::fs::read(state_dir(project_dir).join(LINKED_GRAPH_FILE_NAME)).ok()?;
+    let linked: LinkedGraph = serde_json::from_slice(&json).ok()?;
+    let (lockfile_path, _) = aube_lockfile::lockfile_to_read(project_dir)?;
+    if lockfile_name(&lockfile_path) != linked.lockfile
+        || hash_file(&lockfile_path) != linked.lockfile_hash
+    {
+        return None;
+    }
+    let mut packages = BTreeMap::new();
+    for (key, linked) in linked.packages {
+        let canonical = key.split('(').next().unwrap_or(&key);
+        let mut pkg = match graph.packages.get(canonical) {
+            Some(pkg) => pkg.clone(),
+            None => {
+                let (name, path) = linked.link?;
+                aube_lockfile::LockedPackage {
+                    name,
+                    version: "0.0.0".to_string(),
+                    local_source: Some(aube_lockfile::LocalSource::Link(path.into())),
+                    ..Default::default()
+                }
+            }
+        };
+        pkg.dep_path.clone_from(&key);
+        pkg.dependencies = linked.dependencies;
+        pkg.optional_dependencies = linked.optional_dependencies;
+        packages.insert(key, pkg);
+    }
+    graph.packages = packages;
+    // Only the importers the lockfile names: `prune` sweeps each one's
+    // directory.
+    graph.importers = linked
+        .importers
+        .into_iter()
+        .filter(|(importer, _)| graph.importers.contains_key(importer))
+        .map(|(importer, deps)| {
+            let deps = deps.into_iter().map(|dep| aube_lockfile::DirectDep {
+                name: dep.name,
+                dep_path: dep.dep_path,
+                dep_type: match (dep.dev, dep.optional) {
+                    (true, _) => aube_lockfile::DepType::Dev,
+                    (_, true) => aube_lockfile::DepType::Optional,
+                    _ => aube_lockfile::DepType::Production,
+                },
+                specifier: None,
+            });
+            (importer, deps.collect())
+        })
+        .collect();
+    Some(graph)
 }
 
 /// Pick the lockfile path that an install in `project_dir` will actually
@@ -1922,6 +2252,7 @@ impl InstallLayoutState {
 
         Ok(Self {
             linker,
+            links_revision: LINKS_REVISION,
             modules_dir_name: layout.modules_dir_name.to_string(),
             hoisting_limits,
             virtual_store_dir_max_length: Some(layout.virtual_store_dir_max_length),
@@ -2489,15 +2820,15 @@ fn empty_blake3_hash() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{
-        InstallLayoutMode, InstallLayoutState, InstallState, InstalledPackageState,
+        InstallLayoutMode, InstallLayoutState, InstallState, InstalledPackageState, LINKS_REVISION,
         WriteStateInput, WriteStateLayout, collect_package_json_hashes_from_manifests,
         deferred_dep_builds_stale, empty_blake3_hash, fresh_state_file,
         gvs_nested_links_are_current, hash_file, hash_release_age_settings, hash_release_policy,
-        hash_settings, install_state_file, member_lockfiles_stale, new_workspace_member,
-        preview_list, read_hoisted_placements, read_or_migrate_fresh_state, read_state,
-        read_state_startup_snapshot, relative_path_or_original,
-        release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
-        write_hoisted_placements, write_state,
+        hash_settings, install_state_file, links_outdated, member_lockfiles_stale,
+        new_workspace_member, outdated_links_lockfile, preview_list, read_hoisted_placements,
+        read_or_migrate_fresh_state, read_state, read_state_startup_snapshot,
+        relative_path_or_original, release_policy_changed_since_last_run, remove_state, state_dir,
+        verify_install_layout, write_hoisted_placements, write_state,
     };
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -2527,12 +2858,58 @@ mod tests {
 
         write_hoisted_placements(&project_dir, Some(&placements))
             .expect("placement sidecar should write");
-        let restored =
-            read_hoisted_placements(&project_dir).expect("placement sidecar should read");
+        let restored = read_hoisted_placements(&project_dir, "node_modules")
+            .expect("placement sidecar should read");
 
         assert_eq!(restored.package_dir("foo@1.0.0"), Some(nested_v1.as_path()));
         assert_eq!(restored.package_dir("foo@2.0.0"), Some(root_v2.as_path()));
         remove_state(&project_dir).expect("state directory should remove");
+    }
+
+    #[test]
+    fn hoisted_placements_are_read_only_inside_an_importers_modules() {
+        let parent = temp_project_dir("placements-managed");
+        let project_dir = parent.join("app");
+        let sibling = parent.join("shared");
+        let outside = parent.join("elsewhere");
+        for dir in [
+            project_dir.join("node_modules/kept"),
+            project_dir.join("src"),
+            sibling.join("node_modules/nested"),
+            outside.join("pkg"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, project_dir.join("node_modules/escape")).unwrap();
+        let recorded = serde_json::json!({
+            "kept@1.0.0": ["node_modules/kept"],
+            "nested@1.0.0": ["../shared/node_modules/nested"],
+            "source@1.0.0": ["src"],
+            "parent@1.0.0": ["node_modules/../../elsewhere/pkg"],
+            "absolute@1.0.0": [outside.join("pkg")],
+            "symlinked@1.0.0": ["node_modules/escape/pkg"],
+        });
+        let state_path = state_dir(&project_dir);
+        std::fs::create_dir_all(&state_path).unwrap();
+        std::fs::write(
+            state_path.join(super::HOISTED_PLACEMENTS_FILE_NAME),
+            recorded.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join("pnpm-workspace.yaml"),
+            "packages:\n  - ../shared\n",
+        )
+        .unwrap();
+        std::fs::write(project_dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(sibling.join("package.json"), r#"{"name":"shared"}"#).unwrap();
+
+        let restored =
+            read_hoisted_placements(&project_dir, "node_modules").expect("placements should read");
+        let read: Vec<&str> = restored.iter().map(|(dep_path, _)| dep_path).collect();
+        assert_eq!(read, ["kept@1.0.0", "nested@1.0.0"]);
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     #[test]
@@ -2558,6 +2935,7 @@ mod tests {
             package_json_shape_digests: BTreeMap::new(),
             layout: Some(InstallLayoutState {
                 linker: InstallLayoutMode::Isolated,
+                links_revision: LINKS_REVISION,
                 modules_dir_name: String::new(),
                 hoisting_limits: None,
                 virtual_store_dir_max_length: None,
@@ -2610,6 +2988,7 @@ mod tests {
 
         let state = InstallLayoutState {
             linker: InstallLayoutMode::Isolated,
+            links_revision: LINKS_REVISION,
             modules_dir_name: String::new(),
             hoisting_limits: None,
             virtual_store_dir_max_length: None,
@@ -2633,6 +3012,56 @@ mod tests {
         assert_eq!(verify_install_layout(&project_dir, Some(&state)), None);
     }
 
+    /// A tree linked before the peer pass from a format without peer contexts
+    /// must be linked again, and one in the shared store before the optional
+    /// peer fallback, with or without a root lockfile; a project-local tree
+    /// from a format that records peer contexts must not be.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_from_before_the_links_revision_is_outdated() {
+        use aube_lockfile::LockfileKind;
+        let project_dir = temp_project_dir("links-revision");
+        let mut layout: InstallLayoutState =
+            serde_json::from_str(r#"{"linker":"isolated","direct_entries":{},"packages":{}}"#)
+                .expect("a state from before the field");
+        let outdated =
+            |kind, layout: &InstallLayoutState| links_outdated(&project_dir, kind, layout);
+        for kind in [
+            LockfileKind::Yarn,
+            LockfileKind::YarnBerry,
+            LockfileKind::Npm,
+            LockfileKind::Bun,
+        ] {
+            assert!(outdated(Some(kind), &layout), "{kind:?}");
+        }
+        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+        assert!(!outdated(None, &layout));
+
+        // Revision 2 changed only trees in the shared store, which the
+        // virtual store's entries say.
+        layout.links_revision = 1;
+        let virtual_store = crate::commands::resolve_virtual_store_dir_for_cwd(&project_dir);
+        let entry = virtual_store.join("a@1.0.0");
+        std::fs::create_dir_all(&entry).expect("entry should write");
+        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+        assert!(!outdated(None, &layout));
+        assert!(!outdated(Some(LockfileKind::Yarn), &layout));
+
+        let shared = temp_project_dir("links-revision-store");
+        std::fs::remove_dir(&entry).expect("entry should remove");
+        std::os::unix::fs::symlink(&shared, &entry).expect("entry should link");
+        assert!(outdated(Some(LockfileKind::Pnpm), &layout));
+        assert!(outdated(Some(LockfileKind::Yarn), &layout));
+        assert!(outdated(None, &layout));
+        assert_eq!(
+            outdated_links_lockfile(&project_dir, Some(&layout)).as_deref(),
+            Some("the members' lockfiles")
+        );
+
+        layout.links_revision = LINKS_REVISION;
+        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+    }
+
     /// If the link symlink itself is gone (not merely its target), the
     /// dep genuinely isn't installed and the warm path must bust.
     #[test]
@@ -2643,6 +3072,7 @@ mod tests {
 
         let state = InstallLayoutState {
             linker: InstallLayoutMode::Isolated,
+            links_revision: LINKS_REVISION,
             modules_dir_name: String::new(),
             hoisting_limits: None,
             virtual_store_dir_max_length: None,
@@ -2671,6 +3101,7 @@ mod tests {
             .expect("nested link should write");
         let state = InstallLayoutState {
             linker: InstallLayoutMode::Isolated,
+            links_revision: LINKS_REVISION,
             modules_dir_name: "node_modules".to_string(),
             hoisting_limits: None,
             virtual_store_dir_max_length: Some(120),
@@ -3084,6 +3515,7 @@ mod tests {
             package_json_shape_digests: BTreeMap::from([(".".to_string(), "shape".to_string())]),
             layout: Some(InstallLayoutState {
                 linker: InstallLayoutMode::Isolated,
+                links_revision: LINKS_REVISION,
                 modules_dir_name: String::new(),
                 hoisting_limits: None,
                 virtual_store_dir_max_length: None,

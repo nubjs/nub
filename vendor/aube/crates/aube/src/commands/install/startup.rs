@@ -127,7 +127,11 @@ fn install_fast_path_eligible(
     let workspace_selection = if opts.workspace_filter.is_empty() {
         let links_every_importer = recursive_install(cwd, opts)
             || aube_workspace::find_workspace_packages(cwd).is_ok_and(|p| p.is_empty());
-        super::workspace::linked_workspace_selection(None, links_every_importer)
+        super::workspace::linked_workspace_selection(
+            None,
+            links_every_importer,
+            &Default::default(),
+        )
     } else {
         let Ok(packages) = aube_workspace::find_workspace_packages(cwd) else {
             return false;
@@ -140,7 +144,7 @@ fn install_fast_path_eligible(
         if selected.is_empty() {
             return false;
         }
-        super::workspace::linked_workspace_selection(Some(&selected), false)
+        super::workspace::linked_workspace_selection(Some(&selected), false, &Default::default())
     };
     match state::check_needs_install_with_flags(cwd, &opts.cli_flags, workspace_selection.as_ref())
     {

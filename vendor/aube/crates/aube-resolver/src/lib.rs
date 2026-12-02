@@ -26,12 +26,14 @@ pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails, UndatedDetails,
     WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails,
 };
-pub use local_source::{read_tarball_package_json, resolve_exec_script_path};
+pub use local_source::{
+    LocalManifest, read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
+};
 pub use package_ext::is_deprecation_allowed;
 pub use peer_context::{
     AutoInstalledPeers, PeerContextOptions, UnmetPeer, apply_peer_contexts, detect_unmet_peers,
     hoist_auto_installed_peers, hoist_missing_peers, peer_pass_for_import,
-    remove_auto_installed_peers,
+    remove_auto_installed_peers, resolve_lockfile_peers,
 };
 pub use platform::{SupportedArchitectures, is_supported};
 pub use primer::{

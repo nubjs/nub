@@ -72,7 +72,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
     let settings_ctx = files.ctx(&raw_workspace, &env_snapshot, &[]);
     super::configure_script_settings(&cwd, &settings_ctx, Some("rebuild"));
 
-    let graph = match super::install::parse_project_lockfile(&project_dir, &project_manifest) {
+    let graph = match super::install::parse_installed_graph(&project_dir, &project_manifest, true) {
         Ok(graph) => Some(graph),
         Err(aube_lockfile::Error::NotFound(_)) => None,
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
@@ -144,8 +144,8 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                     "node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`"
                 ));
             }
-            aube_settings::resolved::NodeLinker::Hoisted => {
-                Some(match crate::state::read_hoisted_placements(&cwd) {
+            aube_settings::resolved::NodeLinker::Hoisted => Some(
+                match crate::state::read_hoisted_placements(&cwd, &modules_dir_name) {
                     Some(placements) => placements,
                     None => aube_linker::HoistedPlacements::from_graph(
                         &cwd,
@@ -153,8 +153,8 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                         &modules_dir_name,
                         hoisting_limits,
                     )?,
-                })
-            }
+                },
+            ),
             aube_settings::resolved::NodeLinker::Isolated => None,
         };
 

@@ -13,6 +13,7 @@ use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_registry::VersionMetadata;
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 impl Resolver {
     /// Resolve all dependencies from a package.json.
@@ -315,6 +316,52 @@ fn link_workspace_members(
         dep.dep_path = key;
     }
     links
+}
+
+/// [`link_workspace_members`] for a graph read from a lockfile whose reader
+/// leaves an importer's dependency on a member without a package (yarn's). The
+/// members are the graph's own importers, under `project_dir`.
+pub fn link_lockfile_members(graph: &mut LockfileGraph, project_dir: &Path) -> MemberLinks {
+    let mut members: Option<BTreeMap<String, String>> = None;
+    let mut importer_member_links = ImporterMemberLinks::new();
+    for (importer, deps) in &graph.importers {
+        for dep in deps {
+            let Some(version) = dep
+                .dep_path
+                .strip_prefix(dep.name.as_str())
+                .and_then(|rest| rest.strip_prefix('@'))
+                .filter(|_| !graph.packages.contains_key(&dep.dep_path))
+            else {
+                continue;
+            };
+            let members = members.get_or_insert_with(|| {
+                let dirs = graph.importers.keys().filter(|dir| *dir != ".");
+                dirs.filter_map(|dir| {
+                    let path = project_dir.join(dir).join("package.json");
+                    let manifest = aube_manifest::PackageJson::from_path(&path).ok()?;
+                    Some((manifest.name?, dir.replace('\\', "/")))
+                })
+                .collect()
+            });
+            if let Some(dir) = members.get(&dep.name) {
+                importer_member_links
+                    .entry(importer.clone())
+                    .or_default()
+                    .insert(dep.name.clone(), (dir.clone(), version.to_string()));
+            }
+        }
+    }
+    MemberLinks(link_workspace_members(graph, &importer_member_links))
+}
+
+/// What [`link_lockfile_members`] linked.
+pub struct MemberLinks(BTreeMap<String, String>);
+
+impl MemberLinks {
+    /// Undo the links, after the peer-context pass.
+    pub fn unlink(&self, graph: &mut LockfileGraph) {
+        unlink_workspace_members(graph, &self.0);
+    }
 }
 
 /// Undoes [`link_workspace_members`] for the importers, which the workspace

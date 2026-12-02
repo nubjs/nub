@@ -338,14 +338,15 @@ pub(crate) fn convert_lockfile(
     let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
         .map_err(|e| anyhow::anyhow!("{e}"))
         .context("reading package.json for the lockfile conversion")?;
-    let graph = parse_source_graph(from, from_kind, &manifest)?;
+    let mut graph = parse_source_graph(from, from_kind, &manifest)?;
+    super::backfill_imported_graph(&mut graph, from_kind, root)?;
     let to_kind = target_kind(target);
-    // A pnpm-format lockfile is read back as already peer-resolved, so an npm
-    // or bun source (no peer contexts recorded) gets the pass `nub import`
+    // A pnpm-format lockfile is read back as already peer-resolved, so an npm,
+    // yarn or bun source (no peer contexts recorded) gets the pass `nub import`
     // runs; without it the written snapshots lack peer suffixes and the edges
     // of resolved optional peers.
     let graph = if matches!(to_kind, LockfileKind::Pnpm | LockfileKind::Aube) {
-        aube_resolver::peer_pass_for_import(graph, from_kind)
+        aube_resolver::peer_pass_for_import(graph, from_kind, root)
             .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&e.to_string())))
             .context("resolving peers for the lockfile conversion")?
     } else {

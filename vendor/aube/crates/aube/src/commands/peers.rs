@@ -10,6 +10,7 @@
 //! reported, so it's CI-friendly.
 
 use aube_lockfile::LockfileGraph;
+use miette::{Context, miette};
 use std::collections::BTreeMap;
 
 pub const CHECK_AFTER_LONG_HELP: &str = "\
@@ -65,14 +66,16 @@ async fn check(args: PeersCheckArgs) -> miette::Result<Option<i32>> {
 
     let manifest = super::load_manifest(&cwd.join("package.json"))?;
 
-    let graph = super::load_graph(
-        &cwd,
-        &manifest,
-        &format!(
-            "no lockfile found\nhelp: run `{}` first",
-            aube_util::cmd("install")
-        ),
-    )?;
+    let graph = match super::install::parse_installed_graph(&cwd, &manifest, false) {
+        Ok(graph) => graph,
+        Err(aube_lockfile::Error::NotFound(_)) => {
+            return Err(miette!(
+                "no lockfile found\nhelp: run `{}` first",
+                aube_util::cmd("install")
+            ));
+        }
+        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+    };
 
     let issues = collect_issues(&graph, &cwd);
 

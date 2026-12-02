@@ -1170,7 +1170,7 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
         }
     };
 
-    let (graph, kind) = match aube_lockfile::parse_for_import(&root, &manifest) {
+    let (mut graph, kind) = match aube_lockfile::parse_for_import(&root, &manifest) {
         Ok(pair) => pair,
         Err(aube_lockfile::Error::NotFound(_)) => {
             restore(&backup);
@@ -1185,10 +1185,15 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
         }
     };
 
+    if let Err(e) = super::backfill_imported_graph(&mut graph, kind, &root) {
+        restore(&backup);
+        return Err(miette!("{e:#}"));
+    }
+
     // install skips its own peer pass for a pnpm incumbent, assuming a pnpm-lock
-    // is already peer-resolved — so a suffix-less source (npm / bun) has to be
+    // is already peer-resolved — so a suffix-less source (npm / yarn / bun) has to be
     // contextualized here or nothing downstream ever restores the edges (#453).
-    let graph = match aube_resolver::peer_pass_for_import(graph, kind) {
+    let graph = match aube_resolver::peer_pass_for_import(graph, kind, &root) {
         Ok(graph) => graph,
         // Restore a moved-aside pnpm-lock like every other error path here;
         // a bare `?` would orphan the user's original as `.import-backup`.

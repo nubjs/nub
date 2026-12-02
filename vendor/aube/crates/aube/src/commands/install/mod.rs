@@ -67,8 +67,10 @@ use lifecycle::{
     resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script,
     validate_required_scripts,
 };
+pub use resolve::backfill_imported_graph;
 pub(crate) use workspace::{
-    order_lifecycle_manifests, parse_project_lockfile, unshared_lockfile_workspace_root,
+    order_lifecycle_manifests, parse_installed_graph, parse_project_lockfile,
+    unshared_lockfile_workspace_root,
 };
 
 /// Record the project's pnpm pin in `pnpm-lock.yaml`'s env document after
@@ -1267,6 +1269,14 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     // transition and wipe `node_modules` (issue #71). `resolve_node_linker`
     // is the same resolver the link phase uses, so the two stay in lockstep.
     let resolved_node_linker = link::resolve_node_linker(&settings_ctx)?;
+    let relinked_importers = workspace::relinked_importers(&cwd, resolved_node_linker, &manifests);
+    // A member relinked from this resolution gets its lockfile rewritten to
+    // match, or the next `prune` would read the old one.
+    let lockfile_write_selection = per_project_write_selection.as_ref().map(|selected| {
+        let mut write = selected.clone();
+        write.extend(relinked_importers.iter().filter(|i| *i != ".").cloned());
+        write
+    });
     let resolved_hoist = aube_settings::resolved::hoist(&settings_ctx);
     // `hoist_explicit` is `Some` only when hoist was set at some tier above the
     // built-in default (embedder defaults COUNT); under the
@@ -1294,6 +1304,17 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         resolved_node_linker,
     );
     let effective_gvs = materialization.uses_shared_store();
+    let link_scope = LinkScope {
+        root_only: has_workspace && !link_all_workspace_importers,
+        relinked_importers: relinked_importers.clone(),
+    };
+    // A package in the shared store can't see the project's hidden hoist, so
+    // it is linked to what the hoist would have shown it for the optional
+    // peers it declares. Applied to each graph after host filtering, which
+    // decides the hoist's pick: the plan's, the prewarm's and the link's.
+    let optional_peer_hoist = (effective_gvs && resolved_hoist).then(|| {
+        aube_linker::NamePatterns::new(&aube_settings::resolved::hoist_pattern(&settings_ctx))
+    });
     // Under the `gvs_over_default_hoist` embedder profile, hand the pre-folded
     // materialization to the link phase so the linker's own
     // `use_global_virtual_store && hoist` fallback is never reached. `None` on
@@ -1493,35 +1514,104 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             if !shared_workspace_lockfile && has_workspace {
                 let _ = merge_member_lockfile_graphs(&cwd, &mut graph, &manifests);
             }
-            if matches!(kind, aube_lockfile::LockfileKind::Yarn) {
-                let (os, cpu, libc) = settings::effective_supported_architectures(
-                    &manifest,
-                    &ws_config_shared,
-                    &settings_ctx,
-                );
-                offline_skipped_optional = resolve::backfill_yarn_classic_platforms(
+            let mut missing = std::collections::BTreeSet::new();
+            if !kind.records_package_metadata() {
+                missing = resolve::fill_package_metadata_before_fetch(
                     &mut graph,
                     &make_client(&cwd).with_network_mode(opts.network_mode),
                     &packument_cache_dir,
                     &store,
                     &cwd,
-                    &aube_resolver::SupportedArchitectures {
-                        os,
-                        cpu,
-                        libc,
-                        ..Default::default()
-                    },
-                    opts.network_mode == aube_registry::NetworkMode::Offline,
                 )
                 .await;
+                if opts.network_mode == aube_registry::NetworkMode::Offline {
+                    let (os, cpu, libc) = settings::effective_supported_architectures(
+                        &manifest,
+                        &ws_config_shared,
+                        &settings_ctx,
+                    );
+                    offline_skipped_optional = resolve::drop_unavailable_optionals(
+                        &mut graph,
+                        &store,
+                        &cwd,
+                        &aube_resolver::SupportedArchitectures {
+                            os,
+                            cpu,
+                            libc,
+                            ..Default::default()
+                        },
+                    );
+                }
             }
-            let graph = resolve::apply_lockfile_graph_platform_rules(
-                graph,
-                kind,
-                &manifest,
-                &ws_config_shared,
-                &settings_ctx,
-            )?;
+            // A package's peers aren't known until its manifest is, and they
+            // decide the layout and what else is selected. Download the
+            // selected packages the store lacks and resolve again, until the
+            // selection adds none; the fetch below then finds them all there.
+            let mut prefetched = 0;
+            let graph = loop {
+                let resolve_graph = |graph| {
+                    resolve::apply_lockfile_graph_platform_rules(
+                        graph,
+                        kind,
+                        &cwd,
+                        &manifest,
+                        &ws_config_shared,
+                        &settings_ctx,
+                    )
+                };
+                if missing.is_empty() {
+                    break resolve_graph(graph)?;
+                }
+                let resolved = resolve_graph(graph.clone())?;
+                let selected = filter_graph_for_install(
+                    &cwd,
+                    &workspace_packages,
+                    &resolved,
+                    &opts,
+                    &link_scope,
+                    false,
+                )?;
+                let wanted: BTreeMap<String, aube_lockfile::LockedPackage> = selected
+                    .packages
+                    .keys()
+                    .map(|key| key.split('(').next().unwrap_or(key))
+                    .filter(|key| missing.remove(*key))
+                    .filter_map(|key| Some((key.to_string(), graph.packages.get(key)?.clone())))
+                    .collect();
+                if wanted.is_empty() {
+                    break resolved;
+                }
+                control::check_cancelled()?;
+                if let Some(p) = prog_ref {
+                    p.set_total(prefetched + wanted.len());
+                    p.set_phase("fetching");
+                }
+                crate::dep_chain::set_active(&graph);
+                let (_, _, fetched, _) = fetch_packages_with_root(
+                    &wanted,
+                    &store,
+                    || std::sync::Arc::new(make_client(&cwd).with_network_mode(opts.network_mode)),
+                    prog_ref,
+                    &cwd,
+                    &aube_dir,
+                    &packument_cache_dir,
+                    /*materialize_tx=*/ None,
+                    /*already_linked_shortcut=*/ None,
+                    /*force_index_dep_paths=*/ &Default::default(),
+                    virtual_store_dir_max_length,
+                    opts.ignore_scripts,
+                    network_concurrency_setting,
+                    verify_store_integrity_setting,
+                    strict_store_integrity_setting,
+                    strict_store_pkg_content_check_setting,
+                    opts.git_prepare_depth,
+                    inherited_build_policy_for_git_prepare.clone(),
+                    resolve_git_shallow_hosts(&settings_ctx),
+                )
+                .await?;
+                prefetched += fetched;
+                resolve::fill_package_metadata_from_disk(&mut graph, &store, &cwd);
+            };
             // The lockfile is the trust boundary: trustPolicy is enforced when
             // a version is selected, then the recorded version is trusted on
             // frozen and reused-lockfile installs. Re-fetching publishing
@@ -1549,7 +1639,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 &workspace_packages,
                 &graph,
                 &opts,
-                has_workspace && !link_all_workspace_importers,
+                &link_scope,
                 false,
             )?);
 
@@ -1557,7 +1647,8 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             // bar with the package count and enter the fetch phase.
             control::check_cancelled()?;
             if let Some(p) = prog_ref {
-                p.set_total(lock_install_graph.packages.len());
+                // A prefetched package is counted again, as reused.
+                p.set_total(lock_install_graph.packages.len() + prefetched);
                 p.set_phase("fetching");
             }
             // Seed the chain index for diagnostic enrichment on the
@@ -1666,6 +1757,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 default_trust_enabled,
                 supported_architectures: lock_supported_architectures.clone(),
                 ignored_optional_dependencies: lock_ignored_optional.clone(),
+                optional_peer_hoist: optional_peer_hoist.clone(),
             })
             .await?;
             let lock_prewarm_inputs = GvsPrewarmInputs {
@@ -1681,6 +1773,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 virtual_store_dir: aube_dir.clone(),
                 supported_architectures: lock_supported_architectures,
                 ignored_optional_dependencies: lock_ignored_optional,
+                optional_peer_hoist: optional_peer_hoist.clone(),
             };
             let lock_materialize_handle = spawn_gvs_prewarm_unless_reset_pending(
                 mode_reset_pending,
@@ -1753,6 +1846,12 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     return Err(combine_install_pipeline_errors(lock_materialize_handle, e).await);
                 }
             };
+            let (cached, fetched) = (cached.saturating_sub(prefetched), fetched + prefetched);
+            if prefetched > 0
+                && let Some(p) = prog_ref
+            {
+                p.set_total(lock_install_graph.packages.len());
+            }
             // Materializer stats roll into link via GVS-already-linked
             // fast path. Errors abort install.
             let _ = lock_materialize_handle.await.into_diagnostic()??;
@@ -2614,7 +2713,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 &workspace_packages,
                 &graph,
                 &opts,
-                has_workspace && !link_all_workspace_importers,
+                &link_scope,
                 false,
             )?);
             let materialize_strategy = resolve_link_strategy(&cwd, &settings_ctx, planned_gvs)?;
@@ -2637,6 +2736,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 default_trust_enabled,
                 supported_architectures: prewarm_supported_architectures.clone(),
                 ignored_optional_dependencies: prewarm_ignored_optional.clone(),
+                optional_peer_hoist: optional_peer_hoist.clone(),
             })
             .await?;
             let materialize_inputs = GvsPrewarmInputs {
@@ -2652,6 +2752,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 virtual_store_dir: aube_dir.clone(),
                 supported_architectures: prewarm_supported_architectures,
                 ignored_optional_dependencies: prewarm_ignored_optional,
+                optional_peer_hoist: optional_peer_hoist.clone(),
             };
             aube_util::diag::instant(
                 aube_util::diag::Category::Install,
@@ -2855,7 +2956,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                         write_kind,
                         shared_workspace_lockfile,
                         has_workspace,
-                        per_project_write_selection: per_project_write_selection.clone(),
+                        per_project_write_selection: lockfile_write_selection.clone(),
                         rewrite_lockfile: opts.rewrite_lockfile,
                     };
                     lockfile_write_handle = Some(lockfile_write_overlap::spawn(write_inputs));
@@ -2872,7 +2973,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                         write_kind,
                         shared_workspace_lockfile,
                         has_workspace,
-                        per_project_write_selection.as_ref(),
+                        lockfile_write_selection.as_ref(),
                         opts.rewrite_lockfile,
                     )?;
                 }
@@ -2919,7 +3020,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     &workspace_packages,
                     &graph,
                     &opts,
-                    has_workspace && !link_all_workspace_importers,
+                    &link_scope,
                     false,
                 )?)
             } else {
@@ -3066,7 +3167,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                                 &lock_write_graph,
                                 &manifests,
                                 write_kind,
-                                per_project_write_selection.as_ref(),
+                                lockfile_write_selection.as_ref(),
                             )?;
                         }
                     }
@@ -3132,14 +3233,11 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     //     only reachable through them. The filtered graph is what gets passed
     //     to the linker, so node_modules won't contain the excluded deps.
     //     The lockfile on disk is untouched.
-    let graph_for_link = filter_graph_for_install(
-        &cwd,
-        &workspace_packages,
-        &graph,
-        &opts,
-        has_workspace && !link_all_workspace_importers,
-        true,
-    )?;
+    let mut graph_for_link =
+        filter_graph_for_install(&cwd, &workspace_packages, &graph, &opts, &link_scope, true)?;
+    if let Some(names) = &optional_peer_hoist {
+        graph_for_link.link_unresolved_optional_peers(&|name| names.matches(name));
+    }
 
     // 5c. Validate root + dependency `engines.node` constraints against
     //     the current Node version. Runs against `graph_for_link` so
@@ -3217,6 +3315,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     if let Some(reset) = pending_mode_reset {
         reset.reset(&[store.store_v1_dir(), store.virtual_store_dir()])?;
     }
+    crate::state::remove_linked_graph(&cwd);
     let link::LinkPhaseOutput {
         stats,
         node_linker,
@@ -3309,6 +3408,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         workspace_selection: workspace::linked_workspace_selection(
             per_project_write_selection.as_ref(),
             !has_workspace || link_all_workspace_importers,
+            &relinked_importers,
         ),
         dep_selection: opts.dep_selection,
         cli_flags: &opts.cli_flags,
@@ -3320,9 +3420,9 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     })
     .await;
     // Finalize writes state before it can still fail on build policy, so
-    // drop it on either outcome.
+    // drop it on either outcome. What it linked is still what is installed.
     if offline_skipped_optional {
-        let _ = crate::state::remove_state(&cwd);
+        let _ = crate::state::invalidate_state(&cwd);
     }
     finalized
 }
@@ -3508,12 +3608,21 @@ mod engine_fold_agreement_tests {
     }
 }
 
+/// What an install links beyond its dependency selection, the same for every
+/// graph it derives for fetching, materializing and linking.
+struct LinkScope {
+    /// Only the root importer, under `recursiveInstall=false`.
+    root_only: bool,
+    /// See [`workspace::relinked_importers`].
+    relinked_importers: std::collections::BTreeSet<String>,
+}
+
 fn filter_graph_for_install(
     cwd: &std::path::Path,
     workspace_packages: &[std::path::PathBuf],
     graph: &aube_lockfile::LockfileGraph,
     opts: &InstallOptions,
-    filter_to_root_importer: bool,
+    scope: &LinkScope,
     log_dropped_packages: bool,
 ) -> miette::Result<aube_lockfile::LockfileGraph> {
     let mut filtered = if opts.dep_selection.is_filtered() {
@@ -3551,9 +3660,12 @@ fn filter_graph_for_install(
             workspace_packages,
             &filtered,
             &opts.workspace_filter,
+            &scope.relinked_importers,
         )?;
-    } else if filter_to_root_importer {
-        filtered = filter_graph_to_importers(&filtered, ["."]);
+    } else if scope.root_only {
+        let mut keep = scope.relinked_importers.clone();
+        keep.insert(".".to_string());
+        filtered = filter_graph_to_importers(&filtered, &keep);
     }
 
     Ok(filtered)
