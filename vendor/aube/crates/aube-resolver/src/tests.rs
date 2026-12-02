@@ -3835,7 +3835,7 @@ fn apply_peer_contexts_handles_mutual_peer_cycle() {
 // pnpm writes for React ecosystem projects where
 // `@testing-library/react` peers on both `react` and `react-dom`,
 // and `react-dom` itself peers on `react`. The expected snapshot
-// key is `@testing-library/react@14(react@18)(react-dom@18(react@18))`.
+// key is `@testing-library/react@14(react-dom@18(react@18))(react@18)`.
 //
 // This test uses a simplified three-package fixture
 // (consumer → adapter → core) where `core` is only a peer and
@@ -8482,11 +8482,10 @@ fn peer_suffix_propagation_skips_self_in_mutual_cycle() {
     );
 }
 
-// Nested self-suffix: when a package's own peer suffix already encodes
-// a peer name transitively (e.g. `consumer@1(helper@1(core@1))`), the
-// propagation must not double-emit `(core@…)` as a separate flat
-// segment. `peer_names_in_segments_recursive` covers names at any
-// depth in the self set.
+// Nested self-suffix: `consumer` peers on `helper`, whose own peer
+// `core` resolves where `helper` is installed. `core` reaches
+// consumer's key only inside helper's segment, since a peer's peers
+// never bubble up through the peer edge.
 #[test]
 fn peer_suffix_propagation_dedupes_nested_self_segments() {
     // consumer peers on helper. helper peers on core. consumer's
@@ -8535,6 +8534,116 @@ fn peer_suffix_propagation_dedupes_nested_self_segments() {
         !out.packages
             .contains_key("consumer@1.0.0(core@1.0.0)(helper@1.0.0(core@1.0.0))"),
         "propagation must not double-emit a peer name already covered transitively in the self suffix"
+    );
+}
+
+fn root_graph(packages: Vec<LockedPackage>, roots: &[(&str, &str)]) -> LockfileGraph {
+    LockfileGraph {
+        importers: BTreeMap::from([(
+            ".".to_string(),
+            roots
+                .iter()
+                .map(|(name, version)| DirectDep {
+                    name: (*name).to_string(),
+                    dep_path: format!("{name}@{version}"),
+                    dep_type: DepType::Production,
+                    specifier: Some((*version).to_string()),
+                })
+                .collect(),
+        )]),
+        packages: packages
+            .into_iter()
+            .map(|p| (p.dep_path.clone(), p))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+// pnpm writes `d(@react-router/node@8.5.0(…)(typescript@5.9.3))(typescript@5.9.3)`:
+// a peer one of d's own dependencies resolves is listed on d's key even
+// when it also sits nested inside one of d's peer segments.
+#[test]
+fn a_descendant_peer_is_listed_beside_the_same_peer_nested_in_a_segment() {
+    let d = mk_locked(
+        "d",
+        "1.0.0",
+        &[("twoslash", "1.0.0")],
+        &[("router-node", "^1")],
+    );
+    let twoslash = mk_locked("twoslash", "1.0.0", &[], &[("ts", "^1")]);
+    let router_node = mk_locked("router-node", "1.0.0", &[], &[("ts", "^1")]);
+    let ts = mk_locked("ts", "1.0.0", &[], &[]);
+    let graph = root_graph(
+        vec![d, twoslash, router_node, ts],
+        &[("d", "1.0.0"), ("router-node", "1.0.0"), ("ts", "1.0.0")],
+    );
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
+        .expect("test graph should converge");
+    assert!(
+        out.packages
+            .contains_key("d@1.0.0(router-node@1.0.0(ts@1.0.0))(ts@1.0.0)"),
+        "got {:?}",
+        out.packages.keys().collect::<Vec<_>>()
+    );
+}
+
+// pnpm writes `@storybook/csf-plugin@9.1.21(storybook@9.1.21(@testing-library/dom@…)(vite@…))`:
+// a peer's segment carries the peers that reach the peer through its own
+// dependencies, and those peers stay nested rather than listed again.
+#[test]
+fn a_peer_segment_carries_the_peers_its_dependencies_resolve() {
+    let plugin = mk_locked("plugin", "1.0.0", &[], &[("host", "^1")]);
+    let host = mk_locked("host", "1.0.0", &[("child", "1.0.0")], &[]);
+    let child = mk_locked("child", "1.0.0", &[], &[("dom", "^1")]);
+    let dom = mk_locked("dom", "1.0.0", &[], &[]);
+    let graph = root_graph(
+        vec![plugin, host, child, dom],
+        &[("dom", "1.0.0"), ("host", "1.0.0"), ("plugin", "1.0.0")],
+    );
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
+        .expect("test graph should converge");
+    assert!(
+        out.packages.contains_key("host@1.0.0(dom@1.0.0)")
+            && out
+                .packages
+                .contains_key("plugin@1.0.0(host@1.0.0(dom@1.0.0))"),
+        "got {:?}",
+        out.packages.keys().collect::<Vec<_>>()
+    );
+    let plugin = &out.packages["plugin@1.0.0(host@1.0.0(dom@1.0.0))"];
+    assert_eq!(
+        plugin.dependencies.get("host").map(String::as_str),
+        Some("1.0.0(dom@1.0.0)")
+    );
+}
+
+// pnpm's `createPeerDepGraphHash` sorts whole `name@version(…)` ids, so
+// `react-dom@…` comes before `react@…` (`-` sorts before `@`).
+#[test]
+fn peer_segments_are_ordered_as_pnpm_orders_them() {
+    let consumer = mk_locked(
+        "consumer",
+        "1.0.0",
+        &[],
+        &[("react", "^1"), ("react-dom", "^1")],
+    );
+    let react_dom = mk_locked("react-dom", "1.0.0", &[], &[("react", "^1")]);
+    let react = mk_locked("react", "1.0.0", &[], &[]);
+    let graph = root_graph(
+        vec![consumer, react_dom, react],
+        &[
+            ("consumer", "1.0.0"),
+            ("react", "1.0.0"),
+            ("react-dom", "1.0.0"),
+        ],
+    );
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
+        .expect("test graph should converge");
+    assert!(
+        out.packages
+            .contains_key("consumer@1.0.0(react-dom@1.0.0(react@1.0.0))(react@1.0.0)"),
+        "got {:?}",
+        out.packages.keys().collect::<Vec<_>>()
     );
 }
 
