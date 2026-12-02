@@ -16,9 +16,9 @@ function wantsMarkdown(accept: string): boolean {
     if (type !== 'text/markdown' && type !== 'text/x-markdown' && type !== 'text/html') continue;
     let q = 1;
     for (let i = 1; i < segments.length; i++) {
-      const m = /^q\s*=\s*([0-9]*\.?[0-9]+)$/i.exec(segments[i].trim());
+      const m = /^q\s*=\s*([0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/i.exec(segments[i].trim());
       if (m) {
-        q = Number.parseFloat(m[1]);
+        q = Math.min(1, Math.max(0, Number.parseFloat(m[1])));
         break;
       }
     }

@@ -7,8 +7,14 @@ import path from 'node:path';
 import { getLatestNode, type NodeVersion } from './node-version.ts';
 
 function readNubVersion(): string {
-  const pkgPath = path.resolve(import.meta.dirname, '../../npm/nub/package.json');
-  if (existsSync(pkgPath)) {
+  const candidates = [
+    path.resolve(process.cwd(), '../npm/nub/package.json'),
+    path.resolve(process.cwd(), 'npm/nub/package.json'),
+    path.resolve(import.meta.dirname, '../../npm/nub/package.json'),
+    path.resolve(import.meta.dirname, '../../../npm/nub/package.json'),
+  ];
+  for (const pkgPath of candidates) {
+    if (!existsSync(pkgPath)) continue;
     try {
       const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string };
       if (parsed.version) return parsed.version;
