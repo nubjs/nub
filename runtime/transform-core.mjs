@@ -611,6 +611,10 @@ function isNubInternalParent(parentURL) {
 // resolve hooks are synchronous, so a single flag cannot interleave.
 let resolvingInternal = false;
 
+// A relative or absolute path with a `?` or `#`, which an import reads as the start of
+// a URL query or hash and `require()` as part of the file name.
+export const PATH_WITH_SUFFIX = /^\.{0,2}\/[^?#]*[?#]/;
+
 // Resolve a specifier the way both hook tiers do. Returns `{ url, shortCircuit }`
 // to short-circuit Node's resolver, `null` to fall through to `nextResolve`, or
 // `{ redirect }` for Node to answer from installed packages (see `resolveRedirect`).
@@ -693,8 +697,18 @@ export function resolveSpec(specifier, parentURL, fromRequire = false, skipAddit
   // boundary — node_modules, `exports`, bare/scoped specifiers stay Node's).
   const parentPath = parent.startsWith("file:") ? fileURLToPath(parent) : "";
   if (skipAdditive) return null;
-  const resolved = resolveTs(specifier, parentPath);
-  if (typeof resolved === "string") return { url: pathToFileURL(resolved).href, shortCircuit: true };
+  // An import reads a path's `?` or `#` as a URL query or hash, as Node's file URL
+  // resolution does, so only the part before it names the file. A `require()` reads
+  // the whole string as a path.
+  let path = specifier;
+  let suffix = "";
+  if (!fromRequire && PATH_WITH_SUFFIX.test(specifier)) {
+    path = specifier.slice(0, specifier.search(/[?#]/));
+    const url = new URL(specifier, "file:///");
+    suffix = url.href.slice(`file://${url.pathname}`.length);
+  }
+  const resolved = resolveTs(path, parentPath);
+  if (typeof resolved === "string") return { url: pathToFileURL(resolved).href + suffix, shortCircuit: true };
   // `paths` targets inside installed packages that declare `exports`, for Node to
   // answer (`resolveRedirect`).
   if (resolved) {

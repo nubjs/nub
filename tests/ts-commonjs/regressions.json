@@ -1045,6 +1045,23 @@
       "windows": false
     },
     {
+      "name": "import() of a path with a query reads the query as a query, not part of the path",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "x.mjs": "export const a = \"x\";\n",
+        "other.cjs": "exports.a = \"other\";\n",
+        "y.ts": "export const a = \"y\";\n",
+        "w.ts": "export const a = \"w\";\n",
+        "static.mts": "import { a } from \"./x.mjs?source=fixtures/../other.cjs\";\nimport { a as b } from \"./y?source=fixtures/../w\";\nexport const s = a + b;\n",
+        "main.ts": "export {};\nPromise.all([import(\"./x.mjs?source=fixtures/../other.cjs\"), import(\"./y?source=fixtures/../w\"), import(\"./static.mts\")])\n  .then((ms: any[]) => console.log(ms[0].a, ms[1].a, ms[2].s), (e: any) => console.log(\"rej\", e.code));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "x y xy"
+    },
+    {
       "name": "import() of a compiled file runs a turn later, as tsc's output does",
       "files": {
         "package.json": "{}",

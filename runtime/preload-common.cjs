@@ -2967,10 +2967,11 @@ function installCommonJsLoader(core) {
   // imports past, gets its URL, for a real import of the module `require()` resolved.
   // A top-level `await` deeper in its graph throws ERR_REQUIRE_ASYNC_MODULE before
   // anything runs, as under `tsc`.
-  // A URL, a path with a query or a hash that `require()` can't find (a cache-busting
-  // `./x.mjs?t=1`), and a specifier whose `require()` resolution Node refuses (an
-  // `imports` or `exports` entry with no `require` side, or the classic tier's refusal
-  // of an ES module `.ts`), get the specifier itself, which Node resolves as an import.
+  // A URL, a path with a query or a hash (a cache-busting `./x.mjs?t=1`, whose suffix
+  // an import reads as a URL query or hash and `require()` as part of the path), and a
+  // specifier whose `require()` resolution Node refuses (an `imports` or `exports`
+  // entry with no `require` side, or the classic tier's refusal of an ES module `.ts`),
+  // get the specifier itself, which Node resolves as an import.
   //
   // A `require` with no `cache` is the one Node gives CommonJS that its ES module
   // loader runs from source (a CommonJS script an ES module imports, before Node 26).
@@ -2988,13 +2989,12 @@ function installCommonJsLoader(core) {
       if (RegExpPrototypeTest(URL_SPECIFIER, specifier) && !StringPrototypeStartsWith(specifier, "node:")) {
         return specifier;
       }
+      if (RegExpPrototypeTest(core.PATH_WITH_SUFFIX, specifier)) return specifier;
       let file;
       try {
         file = require.resolve(specifier);
       } catch (error) {
-        const code = errorCode(error);
-        if (isResolveRefusal(code)) return specifier;
-        return code === "MODULE_NOT_FOUND" && RegExpPrototypeTest(PATH_WITH_QUERY, specifier) ? specifier : null;
+        return isResolveRefusal(errorCode(error)) ? specifier : null;
       }
       if (!pathIsAbsolute(file)) return null;
       // A YAML, TOML, JSON5 or JSONC file's module has the parsed value as `default`,
@@ -3024,8 +3024,6 @@ function installCommonJsLoader(core) {
 
 // A specifier with a scheme of two or more characters, which `require()` can't load.
 const URL_SPECIFIER = /^[a-zA-Z][a-zA-Z\d+.-]+:/;
-// A relative or absolute path whose `?` or `#` an import reads as a query or a hash.
-const PATH_WITH_QUERY = /^(?:\.{0,2}\/)[^?#]*[?#]/;
 
 // Below 22.15, whether a `require()` from compiled code loads this ES module `.ts`
 // and its whole static graph: each `.ts` in it compiles to CommonJS, whose imports
@@ -3052,6 +3050,12 @@ function requireLoadsGraph(core, root) {
     }
     const resolve = node.esm ? null : module_.createRequire(file).resolve;
     for (let j = 0; j < node.imports.length; j++) {
+      // A `.ts` file's import compiles to a `require()`, which reads a path's `?` or
+      // `#` as part of the file name, where the import reads a URL query or hash.
+      if (resolve !== null && RegExpPrototypeTest(core.PATH_WITH_SUFFIX, node.imports[j])) {
+        verdict = false;
+        break;
+      }
       let resolved = null;
       try {
         resolved = resolve === null ? core.esmImportFile(node.imports[j], file) : resolve(node.imports[j]);
