@@ -760,6 +760,11 @@ function resolveViaParentRequire(specifier, parentURL) {
 // own lookup, ahead of Node's and from the importer.
 let nodeFirst = false;
 
+// Whether Nub's loader hooks are `module.registerHooks` hooks in this process, which a
+// `require()` of an ES module, and every import in its graph, goes through. Elsewhere
+// they run in a loader worker that only an import reaches.
+let requireRunsLoaderHooks = false;
+
 // The directories to search when the caller chose them, or null when Node's defaults
 // stand: the roots of a `require.resolve` `paths` option, or a `module.paths` other
 // than the one Node built for the file. A chosen lookup is Node's to answer first, and
@@ -1416,7 +1421,8 @@ function requireEsmError(filename) {
 function installCjsRequireHooks(core, withClassicTranspile) {
   installCommonJsLoader(core);
   const origResolveFilename = nameInternalFrame(module_._resolveFilename, "_resolveFilename");
-  nodeFirst = !withClassicTranspile && typeof module_.registerHooks === "function";
+  requireRunsLoaderHooks = !withClassicTranspile && typeof module_.registerHooks === "function";
+  nodeFirst = requireRunsLoaderHooks;
 
   // The classic transpile handlers registered below put `.ts`/`.cts`/`.mts`/`.tsx`/
   // `.jsx` into `Module._extensions`, and Node's `_findPath` runs `tryExtensions` over
@@ -2953,12 +2959,14 @@ function installCommonJsLoader(core) {
   });
   // What the CommonJS emit's `import()` (cjs.rs `__importDynamic`) imports, decided
   // before anything loads. Null, the common case, means `require()` loads it, as in
-  // `tsc`'s output, an ES module included where this Node's `require()` takes one: an
-  // async import racing a sync `require()` of the same module is what Node refuses
-  // with ERR_REQUIRE_ESM_RACE_CONDITION. An ES module that uses top-level `await` or
-  // `import.meta` itself, or one on a Node without `require(esm)`, gets its URL, for a
-  // real import of the module `require()` resolved. A top-level `await` deeper in its
-  // graph throws ERR_REQUIRE_ASYNC_MODULE before anything runs, as under `tsc`.
+  // `tsc`'s output, an ES module included where Nub's hooks are `registerHooks` hooks
+  // that its graph's imports go through: an async import racing a sync `require()` of
+  // the same module is what Node refuses with ERR_REQUIRE_ESM_RACE_CONDITION. An ES
+  // module that uses top-level `await` or `import.meta` itself, or any ES module where
+  // Nub's hooks run in a loader worker, which a `require()` of it would load its
+  // imports past, gets its URL, for a real import of the module `require()` resolved.
+  // A top-level `await` deeper in its graph throws ERR_REQUIRE_ASYNC_MODULE before
+  // anything runs, as under `tsc`.
   // A URL, and a specifier whose
   // `require()` resolution Node refuses (an `imports` or `exports` entry with no
   // `require` side, or the classic tier's refusal of an ES module `.ts`), get the
@@ -2994,7 +3002,7 @@ function installCommonJsLoader(core) {
         return core.importLoadsCommonJs(file) ? { url } : url;
       }
       if (!core.requireLoadsEsModule(file, ESM_VIA_COMMONJS)) return null;
-      return REQUIRE_ESM && !core.usesModuleOnlySyntax(file) ? null : pathToFileURL(file).href;
+      return requireRunsLoaderHooks && REQUIRE_ESM && !core.usesModuleOnlySyntax(file) ? null : pathToFileURL(file).href;
     },
     configurable: true,
   });

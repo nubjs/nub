@@ -122,7 +122,7 @@ These files stay ES modules:
 
 Default imports follow `esModuleInterop`, as in `tsc`. When the tsconfig leaves it unset, Nub uses the installed TypeScript's default, which is off in TypeScript 5 and on from 6.
 
-A dynamic `import()` follows `tsc` too: it's a `require()` a turn later, so it reaches the same copy of a package as a static import. It's a real import for an ES module that uses top-level `await` or `import.meta`, a package or `#` specifier whose only target is under `import`, a URL, and an `import()` with import attributes.
+A dynamic `import()` follows `tsc` too: it's a `require()` a turn later, so it reaches the same copy of a package as a static import. It's a real import for an ES module that uses top-level `await` or `import.meta`, a package or `#` specifier whose only target is under `import`, a URL, and an `import()` with import attributes. Below Node 22.15, where Nub's hooks run in a loader thread that `require()` skips, every ES module gets a real import.
 
 Before Node 26, a compiled file with no `import` or `export` that an ES module imports runs in Node's ES module loader. An `import()` in it is a real import, and a CommonJS module still comes back as it does in `tsc`'s output.
 
@@ -133,7 +133,7 @@ Some things work as they do in `tsc`'s output, not as in an ES module:
 - A JSON import needs no `with { type: "json" }`.
 - A static import of a package that ships only ES modules needs a Node whose `require()` loads them: 20.19 or later, or 22.12 or later.
 - A static import of a file that uses top-level `await` throws `ERR_REQUIRE_ASYNC_MODULE`, since `require()` can't wait for it.
-- An `import()` of an ES module with top-level `await` deeper in its graph throws `ERR_REQUIRE_ASYNC_MODULE` on a Node whose `require()` loads ES modules. Remove the `await`, or set `"module"` to `"nodenext"`.
+- An `import()` of an ES module with top-level `await` deeper in its graph throws `ERR_REQUIRE_ASYNC_MODULE` on Node 22.15 and later. Remove the `await`, or set `"module"` to `"nodenext"`.
 - An import cycle between an ES module and a compiled file throws `ERR_REQUIRE_CYCLE_MODULE`.
 - An ES module that imports a compiled file gets its exports as they were when the file finished running, not live bindings.
 - An ES module that imports a file with `export =` gets only its `default`.

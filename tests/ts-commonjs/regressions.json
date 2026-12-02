@@ -515,6 +515,24 @@
       ]
     },
     {
+      "name": "import() of an ES module that imports TypeScript",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "leaf.mjs": "export { n } from \"./dep.ts\";\n",
+        "dep.ts": "export const n: number = 42;\n",
+        "main.ts": "export {};\nimport(\"./leaf.mjs\").then((m: any) => console.log(m.n));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "42",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
       "name": "import() of an ES module and of a CommonJS file that requires it don't race",
       "files": {
         "package.json": "{}",
@@ -549,7 +567,7 @@
         "main.ts"
       ],
       "stdout": "ERR_REQUIRE_ASYNC_MODULE undefined",
-      "requireEsm": true
+      "since": "22.15.0"
     },
     {
       "name": "a CommonJS script's module.exports is an ES importer's default",
