@@ -2941,11 +2941,12 @@ function installCommonJsLoader(core) {
           if (cached !== undefined && !cached.loaded && cachedByEsmLoader(cached)) delete module_._cache[filename];
         }
       }
+      const outer = facadeRequire;
       facadeRequire = filename;
       try {
         return module_._load(filename, null, isMain);
       } finally {
-        facadeRequire = null;
+        facadeRequire = outer;
       }
     },
     configurable: true,

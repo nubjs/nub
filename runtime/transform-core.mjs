@@ -810,18 +810,24 @@ function importSideFile(request, parentPath) {
 // shape that build has: `axios`'s `create` and a compiled build's `default` go
 // missing. Such an `import()` takes its namespace from the copy's `module.exports`
 // (`requiredCopySource`). False for anything else, which stays a real `import()`.
+const separateBuilds = new Map();
 export function separateImportBuild(request, parentPath, requireTarget) {
   __ensureBuiltins();
-  const ext = extname(pathToFileURL(requireTarget).href);
-  if (ext !== ".js" && ext !== ".cjs") return false;
-  const file = importSideFile(request, parentPath);
-  if (file === null || cjsRealPath(file) === cjsRealPath(requireTarget)) return false;
-  try {
-    const pkgType = ext === ".cjs" ? undefined : getPackageType(dirname(requireTarget));
-    return moduleFormatFor(ext, pkgType, requireTarget, readFileSync(requireTarget, "utf8")) === "commonjs";
-  } catch {
-    return false;
+  const key = `${dirname(parentPath)}\0${request}\0${requireTarget}`;
+  let separate = separateBuilds.get(key);
+  if (separate === undefined) {
+    separate = false;
+    const ext = extname(pathToFileURL(requireTarget).href);
+    const file = ext === ".js" || ext === ".cjs" ? importSideFile(request, parentPath) : null;
+    if (file !== null && cjsRealPath(file) !== cjsRealPath(requireTarget)) {
+      try {
+        const pkgType = ext === ".cjs" ? undefined : getPackageType(dirname(requireTarget));
+        separate = moduleFormatFor(ext, pkgType, requireTarget, readFileSync(requireTarget, "utf8")) === "commonjs";
+      } catch {}
+    }
+    separateBuilds.set(key, separate);
   }
+  return separate;
 }
 
 // The ES module an `import()` of such a package gets: its required copy's
