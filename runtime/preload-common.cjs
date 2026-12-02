@@ -54,7 +54,7 @@ const getBuiltin = typeof compileBootstrap?.getBuiltin === "function"
 const module_ = getBuiltin("node:module");
 const { readdirSync, existsSync } = getBuiltin("node:fs");
 const { fileURLToPath, pathToFileURL } = getBuiltin("node:url");
-const { join, dirname, basename, extname: pathExtname, resolve: pathResolve } = getBuiltin("node:path");
+const { join, dirname, extname: pathExtname, resolve: pathResolve } = getBuiltin("node:path");
 
 // Hide nub's ARGV-only V8 flags from `process.execArgv`, FIRST — before any user
 // code, and before anything here can hand the array out.
@@ -672,34 +672,41 @@ function resolveViaParentRequire(specifier, parentURL) {
   }
 }
 
-// Nub's additive answer for a CommonJS request. A tsconfig alias belongs to the real
-// importer, whatever `paths` says. A bare subpath is probed in the directories Node
-// searches: the parent's `module.paths`, or the roots of a `paths` option. A relative
-// request under `paths` resolves in each root in turn, as Node resolves it, and stops
-// at the first root Node answers from itself, with a file or with an error that ends
-// its lookup. A caller inside `node_modules` gets Node's answer alone.
-function cjsAdditiveResolve(core, request, parent, parentPath, isMain, options) {
+// Whether the `_resolveFilename` patch lets Node answer first when the caller chose
+// the lookup (`cjsChosenLookup`). Only with `module.registerHooks` and no handler of
+// Nub's in `Module._extensions`: Node's search reads that table and takes no list in
+// its place, so with Nub's keys there Node's answer isn't plain Node's, and setting
+// them aside for one lookup changes what the next one finds. Older Nodes keep Nub's
+// own lookup, ahead of Node's and from the importer.
+let nodeFirst = false;
+
+// The directories to search when the caller chose them, or null when Node's defaults
+// stand: the roots of a `require.resolve` `paths` option, or a `module.paths` other
+// than the one Node built for the file. A chosen lookup is Node's to answer first, and
+// Nub adds to it only after Node finds nothing. Nub's own walk from the importer would
+// answer from the wrong place, and running ahead of Node it would hide what Node finds
+// in a later directory.
+function cjsChosenLookup(core, request, parent, options) {
   const roots = options != null && ArrayIsArray(options.paths) ? options.paths : null;
-  if (roots === null || !(request.startsWith("./") || request.startsWith("../"))) {
-    const lookup = core.isBareSubpath(request)
-      ? cjsLookupPaths(request, parent, options)
-      : undefined;
-    return core.resolveCjsPath(request, parentPath, lookup);
+  if (StringPrototypeStartsWith(request, "./") || StringPrototypeStartsWith(request, "../")) {
+    if (roots === null) return null;
+    const dirs = [];
+    for (let i = 0; i < roots.length; i++) {
+      if (typeof roots[i] === "string") ArrayPrototypePush(dirs, pathResolve(roots[i]));
+    }
+    return dirs;
   }
-  if (parentPath !== null && core.isNodeModules(parentPath)) return null;
-  const name = parentPath === null ? "index.js" : basename(parentPath);
-  for (let i = 0; i < roots.length; i++) {
-    if (typeof roots[i] !== "string") return null;
-    const root = pathResolve(roots[i]);
-    const hit = core.resolveCjsPath(request, join(root, name));
-    if (typeof hit === "string") return core.cjsRealPath(hit);
-    try {
-      if (module_._findPath(request, [root], isMain)) return null;
-    } catch {
-      return null;
+  if (!core.isBareSubpath(request)) return null;
+  if (roots === null) {
+    if (parent == null || !ArrayIsArray(parent.paths)) return null;
+    if (typeof parent.filename === "string") {
+      const built = module_._nodeModulePaths(dirname(parent.filename));
+      let same = built.length === parent.paths.length;
+      for (let i = 0; same && i < built.length; i++) same = built[i] === parent.paths[i];
+      if (same) return null;
     }
   }
-  return null;
+  return cjsLookupPaths(request, parent, options);
 }
 
 // The `node_modules` directories Node's CommonJS resolver searched for a bare
@@ -882,9 +889,10 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     const fromRequire = context.importAttributes === undefined;
     // A `require()` gets Nub's additive answer from the `_resolveFilename` patch inside
     // Node's default step, with the parent module and any `require.resolve` options;
-    // this hook sees only the parent's URL. Under PnP the hook keeps it, as before.
+    // this hook sees only the parent's URL. The hook keeps it under PnP, and where no
+    // such patch is installed (the runner's `/esm` entry).
     const r = core.resolveSpec(specifier, context.parentURL, fromRequire,
-      fromRequire && !process.versions.pnp);
+      fromRequire && nodeFirst && !process.versions.pnp);
     if (r && !r.redirect) return r;
     const nextContext = core.nextResolveContext(context);
     // Yarn PnP (ESM): PnP doesn't patch the ESM loader, so `import` of a PnP dep must
@@ -1305,6 +1313,7 @@ function requireEsmError(filename) {
 // already cover resolution + transpile.
 function installCjsRequireHooks(core, withClassicTranspile) {
   const origResolveFilename = nameInternalFrame(module_._resolveFilename, "_resolveFilename");
+  nodeFirst = !withClassicTranspile && typeof module_.registerHooks === "function";
 
   // The classic transpile handlers registered below put `.ts`/`.cts`/`.mts`/`.tsx`/
   // `.jsx` into `Module._extensions`, and Node's `_findPath` runs `tryExtensions` over
@@ -1399,9 +1408,14 @@ function installCjsRequireHooks(core, withClassicTranspile) {
 
   module_._resolveFilename = function (request, parent, isMain, options) {
     let resolved = null;
+    // The directories the caller chose, or null. A tsconfig alias belongs to the real
+    // importer and applies either way; the empty list leaves the rest until Node has
+    // answered.
+    let chosen = null;
+    const parentPath = parent && typeof parent.filename === "string" ? parent.filename : null;
     try {
-      const parentPath = parent && typeof parent.filename === "string" ? parent.filename : null;
-      resolved = cjsAdditiveResolve(core, request, parent, parentPath, isMain, options);
+      if (nodeFirst) chosen = cjsChosenLookup(core, request, parent, options);
+      resolved = core.resolveCjsPath(request, parentPath, chosen === null ? undefined : []);
     } catch { /* fall through to Node */ }
     if (resolved !== null && typeof resolved === "object") {
       // A `paths` redirect (see transform-core `resolveRedirect`). Node's CommonJS
@@ -1423,14 +1437,22 @@ function installCjsRequireHooks(core, withClassicTranspile) {
           filename: p.packageJson,
           paths: module_._nodeModulePaths(dirname(p.packageJson)),
         };
+        // The parent is made up. Node caches a self-reference under the parent's
+        // lookup, which a later `paths` root inside this package shares, so that entry
+        // is kept out of Node's cache. Nor are the caller's `paths` this lookup.
+        const memo = nodeFirst ? module_._pathCache : null;
+        if (memo !== null) module_._pathCache = { __proto__: null };
         try {
-          return ReflectApply(origResolveFilename, this, [p.specifier, anchor, false, options]);
+          return ReflectApply(origResolveFilename, this,
+            [p.specifier, anchor, false, nodeFirst && options ? { ...options, paths: undefined } : options]);
         } catch (err) {
           if (!core.isPackageRefusal(err)) throw err;
           if (p.file) {
             resolved = p.file;
             break;
           }
+        } finally {
+          if (memo !== null) module_._pathCache = memo;
         }
       }
     }
@@ -1474,6 +1496,13 @@ function installCjsRequireHooks(core, withClassicTranspile) {
       }
       return byNode;
     } catch (e) {
+      // Node sets `requireStack` when its whole lookup found nothing. A package whose
+      // `exports`, `imports` or `main` target is missing ends the lookup without it.
+      if (chosen !== null && e && e.code === "MODULE_NOT_FOUND" && e.requireStack) {
+        let hit = core.resolveCjsPath(request, parentPath, chosen);
+        if (hit !== null && typeof hit === "object") hit = hit.otherwise;
+        if (hit) return checkedTsTarget(core.cjsRealPath(hit));
+      }
       // Under PnP, an in-tree issuer requiring a dep NOT in its manifest makes PnP
       // throw. That is nub's OWN transpile helpers (e.g. `@oxc-project/runtime`),
       // injected into transpiled user code and resolved via NODE_PATH globalPaths

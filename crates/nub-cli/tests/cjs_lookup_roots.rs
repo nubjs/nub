@@ -1,6 +1,7 @@
 //! Nub's own CommonJS resolution looks where Node looks: in each root of a
 //! `require.resolve` `paths` option in turn, and in the parent's `module.paths`,
-//! which need not lie above the importer. Cases with no TypeScript run under plain
+//! which need not lie above the importer. On a Node without `module.registerHooks` it
+//! still looks from the importer first. Cases with no TypeScript run under plain
 //! `node`, under `nub` and under the standalone loader, and all three must print the
 //! same. Unix-only: the fixture links workspace packages into `node_modules`.
 #![cfg(unix)]
@@ -54,6 +55,16 @@ fn node(cwd: &Path, cache: &Path, preload: Option<&str>, entry: &str) -> String 
     }
     command.arg(entry);
     hermetic(command, cwd, cache)
+}
+
+/// Whether the Node these tests run on has `module.registerHooks`.
+fn has_register_hooks() -> bool {
+    let out = Command::new("node")
+        .args(["-p", "typeof require('node:module').registerHooks"])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim() == "function"
 }
 
 /// `caller` links `lib` to `lib-a`, `other` to `lib-b`, and `first` to a `lib-c`
@@ -129,6 +140,9 @@ console.log(lines.join("\n"));
 
 #[test]
 fn bare_subpaths_resolve_from_the_roots_node_searches() {
+    if !has_register_hooks() {
+        return;
+    }
     let root = fixture("lookups");
     let caller = root.join("caller");
     let cache = root.join(".cache");
@@ -169,6 +183,9 @@ fn bare_subpaths_resolve_from_the_roots_node_searches() {
 /// Node's lookup ends in an error ends it here too.
 #[test]
 fn relative_request_resolves_in_the_paths_root() {
+    if !has_register_hooks() {
+        return;
+    }
     let root = fixture("relative");
     let caller = root.join("caller");
     link("other", &root.join("other-link"));
