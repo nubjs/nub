@@ -421,7 +421,7 @@
         "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
         "one.cjs": "exports.value = \"disk\";\n",
         "two.cjs": "exports.value = \"disk\";\n",
-        "reg.mjs": "import { register } from \"node:module\";\nregister(\"data:text/javascript,\" + encodeURIComponent('export async function load(u, c, n) { if (/\\/(one|two)\\.cjs$/.test(u)) return { format: \"commonjs\", source: \"exports.value = 42;\", shortCircuit: true }; return n(u, c); }'));\n",
+        "reg.mjs": "import { register } from \"node:module\";\nregister(\"data:text/javascript,\" + encodeURIComponent('export async function load(u, c, n) { if (u.endsWith(\"/one.cjs\") || u.endsWith(\"/two.cjs\")) return { format: \"commonjs\", source: \"exports.value = 42;\", shortCircuit: true }; return n(u, c); }'));\n",
         "script.ts": "module.exports = import(\"./one.cjs\").then((m: any) => m.value === require(\"./two.cjs\").value);\n",
         "main.mjs": "import p from \"./script.ts\";\nconsole.log(await p);\n"
       },

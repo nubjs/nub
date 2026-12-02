@@ -34,7 +34,8 @@
 //!   one in `export const`, one assigned to an exported binding later, and an
 //!   anonymous default export, which is named `default`.
 //! - A dynamic `import()` of an ES module that `require()` refuses (no
-//!   `require(esm)` on this Node, or top-level `await`) imports it, where `tsc`'s
+//!   `require(esm)` on this Node, or top-level `await`), or of a specifier it
+//!   refuses to resolve (a target only `import` names), imports it, where `tsc`'s
 //!   `require()` throws, and a URL specifier, which `require()` cannot load, is a
 //!   real `import()`.
 //! - An import attribute `type` other than `json` loads the file as that type
@@ -209,7 +210,8 @@ const IMPORT_DEFAULT: &str = r#"var __importDefault = (this && this.__importDefa
 /// `require()` a turn later, through `__importStar` under `esModuleInterop`, so it
 /// reaches the copy of a package the file's static imports reach. A URL specifier,
 /// which `require()` cannot load, is imported. Where `require()` refuses an ES
-/// module, the file it resolved is imported (preload-common `importRefused`).
+/// module, the file it resolved is imported, and where it refuses to resolve the
+/// specifier, the specifier is (preload-common `importRefused`).
 /// `WRAP` is `__importStar` under `esModuleInterop`, else nothing; `REQUIRE` is the
 /// module's `require`, so the load reaches the hooks a `require()` written in the
 /// file reaches.
