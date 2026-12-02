@@ -1646,6 +1646,57 @@ fn peer_name_from_segment(seg: &str) -> Option<&str> {
     head.rfind('@').map(|idx| &head[..idx])
 }
 
+/// The strongly connected component of every node in `edges`, numbered, by
+/// Kosaraju's two passes. Two nodes share a number exactly when each reaches the
+/// other, and a node on a self-loop shares one with itself.
+fn strongly_connected(
+    nodes: &[String],
+    edges: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, usize> {
+    let mut finished: Vec<&str> = Vec::with_capacity(nodes.len());
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for start in nodes {
+        if !seen.insert(start) {
+            continue;
+        }
+        let mut stack: Vec<(&str, usize)> = vec![(start, 0)];
+        while let Some((node, next)) = stack.pop() {
+            match edges.get(node).and_then(|out| out.get(next)) {
+                Some(target) => {
+                    stack.push((node, next + 1));
+                    if seen.insert(target) {
+                        stack.push((target, 0));
+                    }
+                }
+                None => finished.push(node),
+            }
+        }
+    }
+    let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (node, out) in edges {
+        for target in out {
+            reverse.entry(target).or_default().push(node);
+        }
+    }
+    let mut component: BTreeMap<String, usize> = BTreeMap::new();
+    for (id, root) in finished.iter().rev().enumerate() {
+        if component.contains_key(*root) {
+            continue;
+        }
+        let mut stack = vec![*root];
+        component.insert(root.to_string(), id);
+        while let Some(node) = stack.pop() {
+            for source in reverse.get(node).into_iter().flatten() {
+                if !component.contains_key(*source) {
+                    component.insert(source.to_string(), id);
+                    stack.push(source);
+                }
+            }
+        }
+    }
+    component
+}
+
 /// One `(name@version…)` segment of a peer suffix, with the key of the package
 /// it names when that is certain: the segment's text is exactly the target of the
 /// owning package's edge for the peer. A `file:` peer shows its manifest version,
@@ -1929,8 +1980,8 @@ fn propagate_peer_suffixes_to_ancestors(
         graph: &LockfileGraph,
         cumulative: &BTreeMap<String, BTreeMap<String, PeerSegment>>,
         options: &PeerContextOptions,
+        cycles: &BTreeMap<String, usize>,
         memo: &mut BTreeMap<String, String>,
-        resolving: &mut BTreeSet<String>,
     ) -> String {
         if let Some(done) = memo.get(key) {
             return done.clone();
@@ -1944,7 +1995,6 @@ fn propagate_peer_suffixes_to_ancestors(
             .as_ref()
             .is_some_and(|s| s.is_globally_shareable())
             || is_hashed_peer_suffix(&key[canonical.len()..])
-            || !resolving.insert(key.to_string())
         {
             return key.to_string();
         }
@@ -1952,26 +2002,39 @@ fn propagate_peer_suffixes_to_ancestors(
             let Some(provider) = &seg.provider else {
                 return seg.text.clone();
             };
-            let expanded = propagated_key(provider, graph, cumulative, options, memo, resolving);
-            // A peer cycle keeps the provider bare inside the key, as
-            // `visit_peer_context` does and as pnpm writes it.
-            if contains_canonical_back_ref(&expanded, canonical) {
-                seg.text.clone()
-            } else {
-                format!("({expanded})")
+            // A peer cycle keeps its providers bare inside the key, as
+            // `visit_peer_context` does and as pnpm writes it. The cycle is
+            // over contextualized keys: two contexts of one `name@version`
+            // on an acyclic chain both expand.
+            if cycles.get(provider) == cycles.get(key) {
+                return seg.text.clone();
             }
+            format!(
+                "({})",
+                propagated_key(provider, graph, cumulative, options, cycles, memo)
+            )
         }));
         let effective_suffix = effective_peer_suffix(&suffix, options.peers_suffix_max_length);
         let new_key = format!("{canonical}{effective_suffix}");
-        resolving.remove(key);
         memo.insert(key.to_string(), new_key.clone());
         new_key
     }
+    let providers: BTreeMap<String, Vec<String>> = cumulative
+        .iter()
+        .map(|(key, segments)| {
+            let named = segments
+                .values()
+                .filter_map(|seg| seg.provider.clone())
+                .filter(|provider| graph.packages.contains_key(provider))
+                .collect();
+            (key.clone(), named)
+        })
+        .collect();
+    let cycles = strongly_connected(&pkg_keys, &providers);
     let mut rewrite: BTreeMap<String, String> = BTreeMap::new();
     let mut memo: BTreeMap<String, String> = BTreeMap::new();
-    let mut resolving: BTreeSet<String> = BTreeSet::new();
     for key in &pkg_keys {
-        let new_key = propagated_key(key, &graph, &cumulative, options, &mut memo, &mut resolving);
+        let new_key = propagated_key(key, &graph, &cumulative, options, &cycles, &mut memo);
         if new_key != *key {
             rewrite.insert(key.clone(), new_key);
         }
@@ -2756,6 +2819,56 @@ mod tests {
                 .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    /// Two contexts of `a@1.0.0` on one acyclic chain, `a(b(a))`, are not a peer
+    /// cycle: the inner `a` is another package, and its own propagated peer
+    /// `(z@…)` shows in the outer key, as pnpm writes it.
+    #[test]
+    fn a_namesake_on_an_acyclic_chain_still_expands() {
+        let with_key = |mut pkg: LockedPackage, key: &str, peers: &[&str]| {
+            pkg.dep_path = key.to_string();
+            for peer in peers {
+                pkg.peer_dependencies
+                    .insert((*peer).to_string(), "*".to_string());
+            }
+            pkg
+        };
+        let mut g = LockfileGraph::default();
+        g.importers.insert(
+            ".".to_string(),
+            vec![DirectDep {
+                name: "a".to_string(),
+                dep_path: "a@1.0.0(b@1.0.0(a@1.0.0))".to_string(),
+                dep_type: DepType::Production,
+                specifier: None,
+            }],
+        );
+        for p in [
+            with_key(
+                locked("a", &[("b", "1.0.0(a@1.0.0)")]),
+                "a@1.0.0(b@1.0.0(a@1.0.0))",
+                &["b"],
+            ),
+            with_key(locked("b", &[("a", "1.0.0")]), "b@1.0.0(a@1.0.0)", &["a"]),
+            locked("a", &[("k", "1.0.0(z@1.0.0)")]),
+            with_key(locked("k", &[("z", "1.0.0")]), "k@1.0.0(z@1.0.0)", &["z"]),
+            locked("z", &[]),
+        ] {
+            g.packages.insert(p.dep_path.clone(), p);
+        }
+        let out = propagate_peer_suffixes_to_ancestors(g, &PeerContextOptions::default());
+        for key in [
+            "a@1.0.0(z@1.0.0)",
+            "b@1.0.0(a@1.0.0(z@1.0.0))",
+            "a@1.0.0(b@1.0.0(a@1.0.0(z@1.0.0)))",
+        ] {
+            assert!(
+                out.packages.contains_key(key),
+                "{key} missing from {:?}",
+                out.packages.keys().collect::<Vec<_>>()
+            );
         }
     }
 
