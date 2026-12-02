@@ -86,9 +86,10 @@ pub struct ModuleInfo {
     /// to tell whether `require()` can load an ES module's whole graph.
     pub imports: Vec<String>,
 
-    /// True when a static import or re-export carries import attributes, which a
-    /// loader may have to honor.
-    pub import_attributes: bool,
+    /// True when a static import or re-export carries an attribute other than
+    /// `type: "json"`, which Node's own loader handles. Nub's loader honors the rest
+    /// (a `text` import), and `require(esm)` links past it.
+    pub loader_attributes: bool,
 }
 
 /// Detect a file's module-format and decorator shape. `lang` is `'ts'`, `'tsx'`,
@@ -122,7 +123,7 @@ pub fn detect_module_info(
             transformable_syntax: false,
             blocks_commonjs: false,
             imports: Vec::new(),
-            import_attributes: false,
+            loader_attributes: false,
         };
     }
 
@@ -156,14 +157,18 @@ pub fn detect_module_info(
         })
         .collect();
     imports.sort_unstable();
-    let import_attributes = ret.program.body.iter().any(|statement| {
+    let loader_attributes = ret.program.body.iter().any(|statement| {
         let clause = match statement {
             Statement::ImportDeclaration(decl) => decl.with_clause.as_deref(),
             Statement::ExportAllDeclaration(decl) => decl.with_clause.as_deref(),
             Statement::ExportNamedDeclaration(decl) => decl.with_clause.as_deref(),
             _ => None,
         };
-        clause.is_some_and(|clause| !clause.with_entries.is_empty())
+        clause.is_some_and(|clause| {
+            clause.with_entries.iter().any(|entry| {
+                entry.key.as_arena_str().as_str() != "type" || entry.value.value.as_str() != "json"
+            })
+        })
     });
 
     ModuleInfo {
@@ -175,7 +180,7 @@ pub fn detect_module_info(
             .into_iter()
             .map(|(_, specifier)| specifier)
             .collect(),
-        import_attributes,
+        loader_attributes,
     }
 }
 

@@ -882,10 +882,10 @@ export function requiredModuleImports(file, requireEsm) {
   try { source = readFileSync(file, "utf8"); } catch { return null; }
   const info = detectModuleInfo(file, source, typescript ? langFor(ext) : undefined);
   // What Nub's loader does for a JavaScript ES module, `require(esm)` skips: an
-  // attribute on its import (a `text` import), and syntax Nub lowers outside
-  // node_modules.
+  // attribute on its import other than `type: "json"` (a `text` import), and syntax
+  // Nub lowers outside node_modules.
   if (info.blocksCommonjs) return null;
-  if (!typescript && info.importAttributes) return null;
+  if (!typescript && info.loaderAttributes) return null;
   if (!typescript && (info.transformableSyntax || info.hasDecorators) && !isDependency(url)) return null;
   return { esm: !typescript, imports: info.imports ?? [] };
 }
@@ -895,8 +895,8 @@ export function requiredModuleImports(file, requireEsm) {
 // builtin. A relative or absolute specifier names its file. A bare or `#` one does
 // where `exports` or `imports` maps it to one plain path whatever the conditions, and
 // a package with no `exports` through its `main` or `index.js`. Null where it turns
-// on conditions or patterns, for a file Node doesn't load as JavaScript, and for one
-// a project `loader` gives to Nub.
+// on conditions or patterns, for a file Node doesn't load as JavaScript or JSON, and
+// for one a project `loader` gives to Nub.
 export function esmImportFile(request, parentPath) {
   __ensureBuiltins();
   if (request.startsWith("node:") || module.isBuiltin(request)) return "";
@@ -937,7 +937,7 @@ export function esmImportFile(request, parentPath) {
   const url = pathToFileURL(file).href;
   const ext = extname(url);
   if (nubCompiles(url) || ext in dataExtsFor(url)) return null;
-  return ext === ".js" || ext === ".mjs" || ext === ".cjs" ? file : null;
+  return ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".json" ? file : null;
 }
 
 // A package's `exports` or `imports` target as a file, where it is one plain `./`

@@ -887,6 +887,50 @@
       ]
     },
     {
+      "name": "import() of an .mts whose installed ES module dependency imports JSON shares it with a static import",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/dep/package.json": "{\"name\":\"dep\",\"type\":\"module\",\"exports\":\"./index.js\"}",
+        "node_modules/dep/data.json": "{\"v\":\"4.17.23\"}",
+        "node_modules/dep/index.js": "import data from \"./data.json\" with { type: \"json\" };\nexport default { VERSION: data.v };\n",
+        "outer.mts": "import lib from \"dep\";\n(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\nexport const state = { version: lib.VERSION };\n",
+        "consumer.ts": "import { state } from \"./outer.mts\";\nexport { state };\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => import(\"./consumer\").then((c: any) => console.log(m.state === c.state, (globalThis as any).runs, m.state.version)));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "true 1 4.17.23",
+      "requireEsm": true,
+      "nodes": [
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of an .mts whose installed ES module dependency imports JSON shares it with a static import, with a project loader for .js",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "nub.jsonc": "{\"loader\":{\".js\":\"ts\"}}",
+        "node_modules/dep/package.json": "{\"name\":\"dep\",\"type\":\"module\",\"exports\":\"./index.js\"}",
+        "node_modules/dep/data.json": "{\"v\":\"4.17.23\"}",
+        "node_modules/dep/index.js": "import data from \"./data.json\" with { type: \"json\" };\nexport default { VERSION: data.v };\n",
+        "outer.mts": "import lib from \"dep\";\n(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\nexport const state = { version: lib.VERSION };\n",
+        "consumer.ts": "import { state } from \"./outer.mts\";\nexport { state };\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => import(\"./consumer\").then((c: any) => console.log(m.state === c.state, (globalThis as any).runs, m.state.version)));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "true 1 4.17.23",
+      "standalone": false,
+      "requireEsm": true,
+      "nodes": [
+        "22.13.0"
+      ]
+    },
+    {
       "name": "import() of a compiled file runs a turn later, as tsc's output does",
       "files": {
         "package.json": "{}",
