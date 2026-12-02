@@ -851,26 +851,53 @@ export function parsesAsData(file) {
 }
 
 // One module of the graph a `require()` from compiled code loads below 22.15
-// (preload-common `requireLoadsGraph`): the static value imports of TypeScript or an
-// ES module, none for CommonJS, JSON, data files and addons, and null where that
-// `require()` can't load it: top-level `await`, `import.meta` or an import phase, or
-// a JavaScript ES module on a Node whose `require()` loads none.
+// (preload-common `requireLoadsGraph`): its static value imports, and whether it is a
+// JavaScript ES module, whose imports Node's `require(esm)` links itself, past Nub's
+// hooks (`esmImportFile`). TypeScript compiles to CommonJS, whose imports are the
+// `require()`s it makes. CommonJS, JSON, data files and addons have none to follow.
+// Null where that `require()` can't load the module: top-level `await`,
+// `import.meta` or an import phase, or a JavaScript ES module on a Node whose
+// `require()` loads none.
 export function requiredModuleImports(file, requireEsm) {
   __ensureBuiltins();
   const url = pathToFileURL(file).href;
   const ext = extname(url);
   const typescript = TRANSPILE_EXTS.has(ext);
   if (!typescript) {
-    if (ext in dataExtsFor(url)) return [];
+    if (ext in dataExtsFor(url)) return { esm: false, imports: [] };
     const format = nodeFileFormat(url);
     if (format === "wasm") return null;
-    if (format !== "module") return [];
+    if (format !== "module") return { esm: false, imports: [] };
     if (!requireEsm) return null;
   }
   let source;
   try { source = readFileSync(file, "utf8"); } catch { return null; }
   const info = detectModuleInfo(file, source, typescript ? langFor(ext) : undefined);
-  return info.blocksCommonjs ? null : (info.imports ?? []);
+  return info.blocksCommonjs ? null : { esm: !typescript, imports: info.imports ?? [] };
+}
+
+// The file Node's own resolver links for a static import in a JavaScript ES module
+// that `require(esm)` loads below 22.15, with an import's conditions and none of
+// Nub's hooks: "" for a builtin, and null where that can't be told or the file needs
+// Nub to load (TypeScript, a data file).
+export function esmImportFile(request, parentPath) {
+  __ensureBuiltins();
+  if (request.startsWith("node:") || module.isBuiltin(request)) return "";
+  let file;
+  if (/^\.{0,2}\//.test(request)) {
+    try { file = fileURLToPath(new URL(request, pathToFileURL(parentPath))); } catch { return null; }
+  } else if (request.startsWith("#") || /^[a-z][a-z\d+.-]*:/i.test(request)) {
+    return null;
+  } else {
+    file = importSideFile(request, parentPath);
+    if (file === null) {
+      try { file = createRequire(parentPath).resolve(request); } catch { return null; }
+    }
+  }
+  try { if (!statSync(file).isFile()) return null; } catch { return null; }
+  const url = pathToFileURL(file).href;
+  const ext = extname(url);
+  return TRANSPILE_EXTS.has(ext) || ext in dataExtsFor(url) ? null : file;
 }
 
 export function requireLoadsEsModule(file, commonJsForRequire) {

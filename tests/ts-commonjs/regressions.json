@@ -589,6 +589,67 @@
       ]
     },
     {
+      "name": "import() of an .mts whose JavaScript ES module dependency imports by an import's conditions",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/cond/package.json": "{\"name\":\"cond\",\"exports\":{\"require\":\"./sync.cjs\",\"import\":\"./async.mjs\"}}",
+        "node_modules/cond/sync.cjs": "exports.value = \"require-sync\";\n",
+        "node_modules/cond/async.mjs": "export const value = await Promise.resolve(\"import-async\");\n",
+        "bridge.mjs": "export { value } from \"cond\";\n",
+        "outer.mts": "export { value } from \"./bridge.mjs\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => console.log(m.value), (e: any) => console.log(e.code));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "import-async",
+      "before": "22.15.0",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of an .mts whose JavaScript ES module dependency imports TypeScript",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "bridge.mjs": "export { value } from \"./inner.ts\";\n",
+        "inner.ts": "export const value: string = \"inner\";\n",
+        "outer.mts": "export { value } from \"./bridge.mjs\";\n",
+        "main.ts": "export {};\nimport(\"./outer.mts\").then((m: any) => console.log(m.value), (e: any) => console.log(e.code));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "inner",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of an .mts that imports an ES-module-only package shares it with a static import",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/epkg/package.json": "{\"name\":\"epkg\",\"type\":\"module\",\"exports\":\"./index.js\"}",
+        "node_modules/epkg/index.js": "export const e = \"epkg\";\nglobalThis.eruns = (globalThis.eruns ?? 0) + 1;\n",
+        "y.mts": "import { e } from \"epkg\";\nexport const y = e;\n",
+        "usey.ts": "import * as y from \"./y.mts\";\nexport const same = (a: any) => a.y === y.y;\n",
+        "main.ts": "export {};\nimport(\"./y.mts\").then((a: any) => import(\"./usey\").then((b: any) => console.log(a.y, b.same(a), (globalThis as any).eruns)));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "epkg true 1",
+      "requireEsm": true,
+      "nodes": [
+        "22.13.0"
+      ]
+    },
+    {
       "name": "import() of a compiled file runs a turn later, as tsc's output does",
       "files": {
         "package.json": "{}",

@@ -3024,10 +3024,11 @@ function installCommonJsLoader(core) {
 const URL_SPECIFIER = /^[a-zA-Z][a-zA-Z\d+.-]+:/;
 
 // Below 22.15, whether a `require()` from compiled code loads this ES module `.ts`
-// and its whole static graph: each ES module `.ts` in it compiles to CommonJS, and a
-// JavaScript ES module goes to Node's own `require(esm)`. Top-level `await` or
-// `import.meta` anywhere in it, a JavaScript ES module where `require()` loads none,
-// or an import `require()` can't resolve, needs a real import.
+// and its whole static graph: each `.ts` in it compiles to CommonJS, whose imports
+// are `require()`s, and a JavaScript ES module goes to Node's own `require(esm)`,
+// which links its imports by an import's rules, past Nub's hooks. Top-level `await`
+// or `import.meta` anywhere in it, a JavaScript ES module where `require()` loads
+// none, or an import that can't be followed that way needs a real import.
 const requireGraphVerdicts = new Map();
 function requireLoadsGraph(core, root) {
   let verdict = MapPrototypeGet(requireGraphVerdicts, root);
@@ -3039,17 +3040,18 @@ function requireLoadsGraph(core, root) {
     const file = queue[i];
     if (SetPrototypeHas(seen, file)) continue;
     SetPrototypeAdd(seen, file);
-    const imports = core.requiredModuleImports(file, REQUIRE_ESM);
-    if (imports === null) {
+    const node = core.requiredModuleImports(file, REQUIRE_ESM);
+    if (node === null) {
       verdict = false;
       break;
     }
-    const resolve = module_.createRequire(file).resolve;
-    for (let j = 0; j < imports.length; j++) {
-      let resolved;
+    const resolve = node.esm ? null : module_.createRequire(file).resolve;
+    for (let j = 0; j < node.imports.length; j++) {
+      let resolved = null;
       try {
-        resolved = resolve(imports[j]);
-      } catch {
+        resolved = resolve === null ? core.esmImportFile(node.imports[j], file) : resolve(node.imports[j]);
+      } catch {}
+      if (resolved === null) {
         verdict = false;
         break;
       }
