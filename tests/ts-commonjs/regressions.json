@@ -431,6 +431,138 @@
         "main.ts"
       ],
       "stdout": "{\"default\":{\"a\":1}} 1"
+    },
+    {
+      "name": "a CommonJS script's module.exports is an ES importer's default",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "lib.ts": "const port: number = 1;\nmodule.exports = { port };\n",
+        "main.mjs": "import config from \"./lib.ts\";\nconst m = await import(\"./lib.ts\");\nconsole.log(config.port, m.default.port);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "1 1"
+    },
+    {
+      "name": "a computed class key's this is the module's",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "main.ts": "export class C { [this === undefined ? \"esm\" : \"cjs\"]() {} }\nconsole.log(Object.getOwnPropertyNames(C.prototype).join(\",\"));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "constructor,esm"
+    },
+    {
+      "name": "an ES importer of a re-export with a text attribute does not run the file",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "payload.js": "console.log(\"RAN\");\nmodule.exports = 1;\n",
+        "lib.ts": "export * from \"./payload.js\" with { type: \"text\" };\nexport const n: number = 1;\n",
+        "main.mjs": "import * as ns from \"./lib.ts\";\nconsole.log(Object.keys(ns).join(\",\"));\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "n",
+      "since": "20.10.0"
+    },
+    {
+      "name": "a barrel runs its side-effect import before the module it re-exports",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "setup.ts": "(globalThis as any).order = [\"setup\"];\nexport {};\n",
+        "values.ts": "((globalThis as any).order ??= []).push(\"values\");\nexport const v: number = 1;\n",
+        "lib.ts": "import \"./setup\";\nexport * from \"./values\";\n",
+        "main.mjs": "import { v } from \"./lib.ts\";\nconsole.log(globalThis.order.join(\",\"), v);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "setup,values 1"
+    },
+    {
+      "name": "an ES-module-only package's import target follows --conditions",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/iox/package.json": "{\"name\":\"iox\",\"exports\":{\"import\":{\"development\":\"./dev.mjs\",\"default\":\"./prod.mjs\"}}}",
+        "node_modules/iox/dev.mjs": "export const which = \"dev\";\n",
+        "node_modules/iox/prod.mjs": "export const which = \"prod\";\n",
+        "main.ts": "import { which } from \"iox\";\nconsole.log(which);\n"
+      },
+      "args": [
+        "--conditions=development",
+        "main.ts"
+      ],
+      "stdout": "dev",
+      "requireEsm": true
+    },
+    {
+      "name": "a package's import of its own ES-module-only subpath",
+      "files": {
+        "package.json": "{\"name\":\"app\",\"exports\":{\"./sub\":{\"import\":\"./sub.mjs\"}}}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "sub.mjs": "export const n = 1;\n",
+        "main.ts": "import { n } from \"app/sub\";\nconsole.log(n);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "1",
+      "requireEsm": true
+    },
+    {
+      "name": "an ES importer of a re-export of an ES-module-only package",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "node_modules/q/package.json": "{\"name\":\"q\",\"exports\":{\"import\":\"./q.mjs\"}}",
+        "node_modules/q/q.mjs": "export const n = 1;\n",
+        "lib.ts": "export * from \"q\";\n",
+        "main.mjs": "import { n } from \"./lib.ts\";\nconsole.log(n);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "1",
+      "requireEsm": true
+    },
+    {
+      "name": "imports of compiled files with require(esm) turned off",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "b.ts": "export const b: number = 2;\n",
+        "lib.ts": "import { b } from \"./b\";\nexport const answer: number = 40 + b;\n",
+        "main.mjs": "import { answer } from \"./lib.ts\";\nconsole.log(answer);\n"
+      },
+      "args": [
+        "--no-experimental-require-module",
+        "main.mjs"
+      ],
+      "stdout": "42",
+      "since": "22.12.0"
+    },
+    {
+      "name": "the import-only standalone loader runs the files as ES modules",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "lib.ts": "export const v: number = 1;\n",
+        "main.ts": "import { v } from \"./lib\";\nconsole.log(\"lib\", v);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "lib 1",
+      "loader": "loader-esm.mjs"
     }
   ]
 }

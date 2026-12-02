@@ -771,17 +771,25 @@ function requireSideContext(specifier, context) {
 // loads that file, as an ES module where Node can. Null otherwise. Covers the
 // shapes `exports` takes in practice: a string, an array, nested conditions, exact
 // subpaths and one-`*` patterns.
-const IMPORT_CONDITIONS = ["node", "import", "module-sync"];
+// The conditions an ES module import resolves with: Node's, the process's
+// `--conditions`, and the importer's tsconfig `customConditions`.
 export function importOnlyExport(request, parentPath) {
   if (!parentPath || /^[./#]/.test(request) || module.isBuiltin(request)) return null;
-  if (!compiledToCommonJs(pathToFileURL(parentPath).href)) return null;
+  const parentURL = pathToFileURL(parentPath).href;
+  if (!compiledToCommonJs(parentURL)) return null;
   const name = barePkg(request);
   const subpath = `.${request.slice(name.length)}`;
-  for (const dir of module._nodeModulePaths(dirname(parentPath))) {
-    const pkgDir = join(dir, name);
-    let pkg;
-    try { pkg = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8")); } catch { continue; }
-    const target = exportsTarget(pkg.exports, subpath);
+  const conditions = ["node", "import", "module-sync", ...userConditions(), ...(tsconfigConditionsFor(parentURL) ?? [])];
+  // A package's own name resolves through its own `exports` before `node_modules`.
+  const scope = packageScopeDir(dirname(parentPath));
+  const self = scope && readPackageJson(scope);
+  const dirs = self && self.name === name && self.exports != null
+    ? [scope]
+    : module._nodeModulePaths(dirname(parentPath)).map((dir) => join(dir, name));
+  for (const pkgDir of dirs) {
+    const pkg = pkgDir === scope ? self : readPackageJson(pkgDir);
+    if (!pkg) continue;
+    const target = exportsTarget(pkg.exports, subpath, conditions);
     if (!target) return null;
     const file = join(pkgDir, target);
     try { return statSync(file).isFile() ? cjsRealPath(file) : null; } catch { return null; }
@@ -789,13 +797,41 @@ export function importOnlyExport(request, parentPath) {
   return null;
 }
 
-function exportsTarget(exports, subpath) {
+function readPackageJson(dir) {
+  try { return JSON.parse(readFileSync(join(dir, "package.json"), "utf8")); } catch { return null; }
+}
+
+// The directory of the package.json Node's package scope lookup finds for `dir`.
+function packageScopeDir(dir) {
+  for (let current = dir; ; ) {
+    if (current.slice(Math.max(current.lastIndexOf("/"), current.lastIndexOf("\\")) + 1) === "node_modules") return null;
+    if (fileExists(join(current, "package.json"))) return current;
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+let userConditionList;
+function userConditions() {
+  if (userConditionList) return userConditionList;
+  const args = [...process.execArgv, ...(process.env.NODE_OPTIONS || "").split(/\s+/).filter(Boolean)];
+  userConditionList = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--conditions" || arg === "-C") userConditionList.push(args[++i]);
+    else if (arg.startsWith("--conditions=")) userConditionList.push(arg.slice("--conditions=".length));
+  }
+  return userConditionList;
+}
+
+function exportsTarget(exports, subpath, conditions) {
   if (exports == null) return null;
   const map = typeof exports === "string" || Array.isArray(exports) ||
     !Object.keys(exports).some((key) => key.startsWith("."))
     ? { ".": exports }
     : exports;
-  if (Object.hasOwn(map, subpath) && !subpath.includes("*")) return conditionalTarget(map[subpath], null);
+  if (Object.hasOwn(map, subpath) && !subpath.includes("*")) return conditionalTarget(map[subpath], null, conditions);
   let best = null;
   for (const key of Object.keys(map)) {
     const star = key.indexOf("*");
@@ -807,25 +843,25 @@ function exportsTarget(exports, subpath) {
       best = { key, prefix, match: subpath.slice(prefix.length, subpath.length - suffix.length) };
     }
   }
-  return best ? conditionalTarget(map[best.key], best.match) : null;
+  return best ? conditionalTarget(map[best.key], best.match, conditions) : null;
 }
 
-function conditionalTarget(target, match) {
+function conditionalTarget(target, match, conditions) {
   if (typeof target === "string") {
     if (!target.startsWith("./")) return null;
     return match === null ? target : target.replaceAll("*", match);
   }
   if (Array.isArray(target)) {
     for (const item of target) {
-      const hit = conditionalTarget(item, match);
+      const hit = conditionalTarget(item, match, conditions);
       if (hit) return hit;
     }
     return null;
   }
   if (target !== null && typeof target === "object") {
     for (const key of Object.keys(target)) {
-      if (key !== "default" && !IMPORT_CONDITIONS.includes(key)) continue;
-      const hit = conditionalTarget(target[key], match);
+      if (key !== "default" && !conditions.includes(key)) continue;
+      const hit = conditionalTarget(target[key], match, conditions);
       if (hit) return hit;
     }
   }
@@ -1210,9 +1246,17 @@ function moduleFormatWithInfo(ext, pkgType, filePath, source) {
 // `"type": "commonjs"`, where Node would refuse the `import` outright. `.mts` and
 // `.cts` keep their extension's format, and `node16`/`nodenext` keep Node's rules.
 function tsconfigEmitsCommonJs(ext, pkgType, filePath) {
-  if ((ext !== ".ts" && ext !== ".tsx") || pkgType === "module") return false;
+  if (!commonJsEmit || (ext !== ".ts" && ext !== ".tsx") || pkgType === "module") return false;
   const module_ = getTsconfigForDir(dirname(filePath)).compilerOptions?.module;
   return typeof module_ === "string" && module_.toLowerCase() === "commonjs";
+}
+
+// The emit's `require()` calls need Nub's `require()` side: TypeScript, extension
+// probing, `paths`. Where it is not installed (`@nubjs/runner/esm`, `require(esm)`
+// turned off under the CLI), these files run as ES modules, as before the emit.
+let commonJsEmit = true;
+export function setCommonJsEmit(on) {
+  commonJsEmit = on;
 }
 
 // The same question for a load hook holding only a URL: is this file's output the
@@ -1247,6 +1291,12 @@ export function emitsCommonJs(url) {
 // resolves it so both reach one copy. The bindings are a snapshot taken when the
 // file finishes running, as Node's own import of CommonJS takes them. `export =`
 // replaces `module.exports`, which is then the default and nothing else.
+//
+// An ES module runs what it imports before its own body, so a star source would run
+// before the file and its other imports. Where one is not an ES module, the load
+// sits in a `data:` module imported ahead of it, and the file's `require()` runs it
+// in place. An ES module star source stays ahead of the load: the file's `require()`
+// of it, inside that graph, would be a cycle Node refuses.
 export const COMMONJS_LOADER = "nub.loadCommonJs";
 const MANIFEST_PREFIX = "//# nubCjsExports=";
 export function commonJsFacade(url, code) {
@@ -1261,10 +1311,14 @@ export function commonJsFacade(url, code) {
     return null;
   }
   const filePath = fileURLToPath(url);
-  const lines = [
-    `const load = globalThis[Symbol.for(${JSON.stringify(COMMONJS_LOADER)})];`,
-    `const m = load ? load(${JSON.stringify(filePath)}) : process.getBuiltinModule("module")._load(${JSON.stringify(filePath)}, null, false);`,
-  ];
+  const loadFile = `globalThis[Symbol.for(${JSON.stringify(COMMONJS_LOADER)})](${JSON.stringify(filePath)})`;
+  const stars = manifest.assign ? [] : manifest.stars.map((source) => starTarget(source, filePath)).filter(Boolean);
+  const first = stars.filter(runsAsEsModule);
+  const after = stars.filter((target) => !first.includes(target));
+  const lines = first.map((target) => `export * from ${JSON.stringify(target)};`);
+  lines.push(after.length === 0
+    ? `const m = ${loadFile};`
+    : `import m from ${JSON.stringify(`data:text/javascript,${encodeURIComponent(`export default ${loadFile};`)}`)};`);
   if (manifest.assign) {
     lines.push("export default m;");
     return lines.join("\n");
@@ -1274,10 +1328,7 @@ export function commonJsFacade(url, code) {
     lines.push(`const e${i} = m[${JSON.stringify(name)}];`);
     lines.push(`export { e${i} as ${JSON.stringify(name)} };`);
   });
-  for (const source of manifest.stars) {
-    const target = starTarget(source, filePath);
-    if (target) lines.push(`export * from ${JSON.stringify(target)};`);
-  }
+  for (const target of after) lines.push(`export * from ${JSON.stringify(target)};`);
   return lines.join("\n");
 }
 
@@ -1287,6 +1338,20 @@ export function forImport(url, result) {
   if (!result || result.format !== "commonjs" || typeof result.source !== "string") return result;
   const facade = commonJsFacade(url, result.source);
   return facade === null ? result : { format: "module", source: facade, responseURL: url, shortCircuit: true };
+}
+
+// Whether a star source's URL loads as an ES module rather than through Node's
+// CommonJS loader.
+function runsAsEsModule(url) {
+  if (!isFileUrl(url)) return false;
+  try {
+    const ext = extname(url);
+    const filePath = fileURLToPath(url);
+    const pkgType = ext === ".mts" || ext === ".cts" ? undefined : getPackageType(dirname(filePath));
+    return moduleFormatFor(ext, pkgType, filePath, readFileSync(filePath, "utf8")) === "module";
+  } catch {
+    return false;
+  }
 }
 
 // Where the emit's `require()` of an `export *` source lands, as a URL the facade
@@ -1300,8 +1365,11 @@ function starTarget(source, filePath) {
     const resolved = resolveCjsPath(source, filePath, undefined);
     if (typeof resolved === "string") return pathToFileURL(cjsRealPath(resolved)).href;
     return pathToFileURL(createRequire(filePath).resolve(source)).href;
-  } catch {
-    return null;
+  } catch (err) {
+    // The loader thread's `require` has no `_resolveFilename` patch to fall back
+    // to a package's `import` target, as the emit's `require()` does.
+    const esm = err && err.code === "ERR_PACKAGE_PATH_NOT_EXPORTED" ? importOnlyExport(source, filePath) : null;
+    return esm ? pathToFileURL(esm).href : null;
   }
 }
 

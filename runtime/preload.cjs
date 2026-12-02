@@ -239,7 +239,10 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
       pathToFileURL(__filename).href,
       // The classic shim below installs wherever `core` loaded; a foreign loader
       // (entry 2) keeps the entry's source. See preload-async-hooks.mjs.
-      common.loaderWorkerOptions({ entryHandoff: !!core && !forceAsyncTier && !common.foreignLoaderFlagBesides(null) }),
+      common.loaderWorkerOptions({
+        entryHandoff: !!core && !forceAsyncTier && !common.foreignLoaderFlagBesides(null),
+        commonJs: !!core,
+      }),
     );
   }
 

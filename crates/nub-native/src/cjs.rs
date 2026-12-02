@@ -150,9 +150,16 @@ pub fn to_commonjs<'a>(
         .build(program)
         .semantic
         .into_scoping();
+    // A file with no `import` or `export` is a CommonJS script already: its
+    // importers get `module.exports` as Node gives it, so it carries no manifest.
+    let manifest_wanted = shape.is_module;
     let mut pass = CjsTransform::new(shape, options);
     let scoping = traverse_mut(&mut pass, allocator, program, scoping, ());
-    let manifest = pass.manifest();
+    let manifest = if manifest_wanted {
+        pass.manifest()
+    } else {
+        String::new()
+    };
     (scoping, pass.errors, manifest)
 }
 
@@ -1016,7 +1023,8 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                 );
             }
             // An ES module's top-level `this` is `undefined`; the CommonJS wrapper's
-            // is `module.exports`.
+            // is `module.exports`. A class's computed keys, `extends` and decorators
+            // run in the enclosing scope, so only its member values bind `this`.
             Expression::ThisExpression(this)
                 if self.shape.is_module
                     && !ctx.ancestors().any(|a| {
@@ -1024,7 +1032,9 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                             a,
                             Ancestor::FunctionParams(_)
                                 | Ancestor::FunctionBody(_)
-                                | Ancestor::ClassBody(_)
+                                | Ancestor::PropertyDefinitionValue(_)
+                                | Ancestor::AccessorPropertyValue(_)
+                                | Ancestor::StaticBlockBody(_)
                         )
                     }) =>
             {
@@ -1296,7 +1306,11 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                         };
                         format!("{} = {value};", member_text(exports, name))
                     } else {
-                        self.star_sources.push(source.to_string());
+                        // A JSON or text module has only a default export, which
+                        // `export *` leaves out, so an ES importer gets nothing from it.
+                        if decl.with_clause.is_none() {
+                            self.star_sources.push(source.to_string());
+                        }
                         format!(
                             "{}({required}, {exports});",
                             self.helper(Helper::ExportStar, ast)

@@ -96,6 +96,9 @@ if (__isFastTier) {
   module.registerHooks({ resolve, load });
   common.installCjsRequireHooks(core, false);
 } else if (__isCompatTier) {
+  // With Node's own type stripping on, the `require()` side below is Node's, which
+  // cannot compile a file to CommonJS, so none is.
+  if (__hasNativeTs) core.setCommonJsEmit(false);
   // Compat path: ESM `import` hooks run in a dedicated loader worker thread. That
   // worker resolves PnP deps via pnpapi.resolveRequest itself (preload-async-
   // hooks.mjs), so no Yarn `.pnp.loader.mjs` registration is needed here either.
@@ -107,7 +110,10 @@ if (__isFastTier) {
   common.registerLoaderWorker(
     "./preload-async-hooks.mjs",
     import.meta.url,
-    common.loaderWorkerOptions({ entryHandoff: !__hasNativeTs && !common.foreignLoaderFlagBesides(import.meta.url) }),
+    common.loaderWorkerOptions({
+      entryHandoff: !__hasNativeTs && !common.foreignLoaderFlagBesides(import.meta.url),
+      commonJs: !__hasNativeTs,
+    }),
   );
   // (The main-thread require() shim's module-format + decorator detection is a
   // synchronous native addon call now — no parser warm-up; the old

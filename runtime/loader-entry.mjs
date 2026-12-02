@@ -199,6 +199,10 @@ export function arm({ esm = true, cjs = true } = {}) {
   // the loader runs under it.
   const watchReporting = common.installWatchReporting(core);
 
+  // The CommonJS emit needs the `require()` side; armed for `import` alone, files
+  // run as ES modules (transform-core `setCommonJsEmit`).
+  core.setCommonJsEmit(cjs || armed.cjs);
+
   const hasSyncHooks = typeof module_.registerHooks === "function";
   // On 22.15.0–24.11.1 and 25.0–25.1 an async `module.register` loader's resolveSync/loadSync
   // are unimplemented stubs, so nub's sync hooks composing with a foreign async
@@ -227,7 +231,11 @@ export function arm({ esm = true, cjs = true } = {}) {
       common.registerLoaderWorker("./preload-async-hooks.mjs", import.meta.url, {
         // The entry hand-off needs the shim `wantCjs` installs below, and no loader
         // of the user's that reads the entry's source.
-        data: { standaloneLoader: true, entryHandoff: wantCjs && !foreignLoaderFlagPresent },
+        data: {
+          standaloneLoader: true,
+          entryHandoff: wantCjs && !foreignLoaderFlagPresent,
+          commonJs: wantCjs || armed.cjs,
+        },
       });
       armed.esmMode = "worker";
     }

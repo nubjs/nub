@@ -6,8 +6,9 @@
 //!
 //! A case may name a Node range (`since`, `before`), need `require()` of an ES module
 //! (`requireEsm`), compare only the lines containing `grep`, carry a second command
-//! line over the same files (`also`), link directories (`links`, Unix only), or opt
-//! out of the standalone loader or Windows.
+//! line over the same files (`also`), link directories (`links`, Unix only), name
+//! the standalone loader's entry (`loader`), or opt out of the standalone loader or
+//! Windows.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -163,10 +164,8 @@ fn check(job: &Job<'_>) -> Option<String> {
             .map_or(PathBuf::from("node"), |d| d.join("node"));
         let mut command = Command::new(node);
         let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
-        command.arg(format!(
-            "--import={}/loader-register.mjs",
-            runtime.display()
-        ));
+        let loader = job.case["loader"].as_str().unwrap_or("loader-register.mjs");
+        command.arg(format!("--import={}/{loader}", runtime.display()));
         command
     } else {
         Command::new(env!("CARGO_BIN_EXE_nub"))
