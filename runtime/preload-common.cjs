@@ -2995,13 +2995,22 @@ function installCommonJsLoader(core) {
         return isResolveRefusal(errorCode(error)) ? specifier : null;
       }
       if (!pathIsAbsolute(file)) return null;
+      // A YAML, TOML, JSON5 or JSONC file's `require()` gives `{ __esModule, default }`;
+      // its import's `default` reaches `__importStar` as JSON's `require()` result does.
+      if (core.parsesAsData(file)) return { url: pathToFileURL(file).href };
       if (require.cache === undefined) {
         const ext = pathExtname(file);
         if (ext === ".json" || ext === ".node") return null;
         const url = pathToFileURL(file).href;
         return core.importLoadsCommonJs(file) ? { url } : url;
       }
-      if (!core.requireLoadsEsModule(file, ESM_VIA_COMMONJS)) return null;
+      if (!core.requireLoadsEsModule(file, false)) return null;
+      // Below 22.15, a `require()` compiles an ES module `.ts` to CommonJS where it can
+      // (`ESM_VIA_COMMONJS`). Once one has, an `import()` of it gets that module
+      // rather than running it a second time.
+      if (ESM_VIA_COMMONJS && require.cache[file] !== undefined && !core.requireLoadsEsModule(file, true)) {
+        return null;
+      }
       return requireRunsLoaderHooks && REQUIRE_ESM && !core.usesModuleOnlySyntax(file) ? null : pathToFileURL(file).href;
     },
     configurable: true,

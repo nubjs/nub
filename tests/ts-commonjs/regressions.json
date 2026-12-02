@@ -533,6 +533,79 @@
       ]
     },
     {
+      "name": "import() of an .mts with top-level await deeper in its graph, where Nub's hooks run in a loader thread",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "a.mts": "import \"./b.mts\";\nexport const a = 1;\n",
+        "b.mts": "await Promise.resolve();\nexport const b = 1;\n",
+        "a.mjs": "import \"./b.mjs\";\nexport const a = 1;\n",
+        "b.mjs": "await Promise.resolve();\nexport const b = 1;\n",
+        "main.ts": "export {};\nPromise.all([\"./a.mts\", \"./a.mjs\"].map((f) => import(f).then((m: any) => m.a, (e: any) => e.code))).then((r) => console.log(r.join(\" \")));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "1 1",
+      "before": "22.15.0",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of an .mts a static import already loaded gets the same module",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "x.mts": "export let n: number = 1;\nexport function bump() { n++; }\n(globalThis as any).runs = ((globalThis as any).runs ?? 0) + 1;\n",
+        "main.ts": "import { n, bump } from \"./x.mts\";\nbump();\nimport(\"./x.mts\").then((m: any) => console.log(n, m.n, (globalThis as any).runs));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "2 2 1",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of a compiled file runs a turn later, as tsc's output does",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "pass.mjs": "export {};\n",
+        "a.ts": "(globalThis as any).out.push(\"a ran\");\nexport {};\n",
+        "main.ts": "const out: string[] = ((globalThis as any).out = []);\nprocess.on(\"exit\", () => console.log(out.join(\" \")));\nout.push(\"1\");\nimport(\"./a\").then(() => out.push(\"a then\"));\nPromise.resolve().then(() => out.push(\"micro\"));\nout.push(\"2\");\nprocess.nextTick(() => out.push(\"tick\"));\nexport {};\n"
+      },
+      "args": [
+        "--import",
+        "./pass.mjs",
+        "main.ts"
+      ],
+      "stdout": "1 2 a ran micro a then tick",
+      "nodes": [
+        "20.11.0",
+        "22.13.0"
+      ]
+    },
+    {
+      "name": "import() of a YAML or TOML file reads like JSON",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "d.json": "{\"a\":1}",
+        "d.yaml": "a: 1\n",
+        "d.toml": "a = 1\n",
+        "main.ts": "export {};\nPromise.all([\"./d.json\", \"./d.yaml\", \"./d.toml\"].map((f) => import(f))).then((ms: any[]) => console.log(ms.map((m) => JSON.stringify(Object.keys(m)) + \" \" + m.a + \" \" + m.default.a).join(\" \")));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "[\"a\",\"default\"] 1 1 [\"a\",\"default\"] 1 1 [\"a\",\"default\"] 1 1"
+    },
+    {
       "name": "import() of an ES module and of a CommonJS file that requires it don't race",
       "files": {
         "package.json": "{}",

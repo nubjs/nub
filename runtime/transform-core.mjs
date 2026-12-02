@@ -842,6 +842,14 @@ export function importLoadsCommonJs(file) {
     return false;
   }
 }
+// A data document an import parses (YAML, TOML, JSON5, JSONC), not one read as text.
+export function parsesAsData(file) {
+  __ensureBuiltins();
+  const url = pathToFileURL(file).href;
+  const loader = dataExtsFor(url)[extname(url)];
+  return loader !== undefined && loader !== "txt";
+}
+
 export function requireLoadsEsModule(file, commonJsForRequire) {
   __ensureBuiltins();
   if (!isAbsolute(file)) return false;
