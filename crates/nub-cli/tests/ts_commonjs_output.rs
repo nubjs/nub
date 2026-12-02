@@ -380,7 +380,9 @@ fn legs(path_node: bool) -> Vec<(String, Option<PathBuf>, bool)> {
 
 /// A dynamic `import()` is what `tsc` emits for it: `__importStar(require(…))` a turn
 /// later, so a dual package loads once, a CommonJS module's namespace reads its
-/// current `exports`, and an ES module with a `"module.exports"` export gives that.
+/// current `exports`, and an ES module with a `"module.exports"` export gives that. On
+/// 22.13, where Nub's hooks run in a loader worker a `require()` would load the module's
+/// imports past, an ES module is a real `import()` and gives its namespace.
 /// A package with only an `import` target loads it, and an ES module that imports
 /// JSON without an attribute fails as it does under Node. An `import()` with
 /// attributes stays a real `import()`. The file has an `export`, so it runs in Node's
@@ -496,10 +498,17 @@ main();
 "##,
     );
     for (what, node_dir, standalone) in legs(false) {
+        let es_module = if what.starts_with("TEST_NODE_BIN_22_13_0") {
+            "namespace namespace"
+        } else {
+            "require override override"
+        };
         let out = run(root, node_dir.as_deref(), standalone, "main.ts");
         assert_eq!(
             stdout(&out, &what),
-            "string data.json true dataset 1 importonly 2 2 require override override ERR_IMPORT_ATTRIBUTE_MISSING",
+            format!(
+                "string data.json true dataset 1 importonly 2 2 {es_module} ERR_IMPORT_ATTRIBUTE_MISSING"
+            ),
             "{what}"
         );
     }
