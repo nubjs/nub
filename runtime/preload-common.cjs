@@ -2965,7 +2965,7 @@ function installCommonJsLoader(core) {
       } catch {
         return null;
       }
-      return PromisePrototypeThen(PromiseResolve(), () => {
+      return PromisePrototypeThen(ReflectApply(PromiseResolve, Promise, []), () => {
         const source = core.requiredCopySource(target, require(specifier));
         return import(`data:text/javascript,${encodeURIComponent(source)}`);
       });

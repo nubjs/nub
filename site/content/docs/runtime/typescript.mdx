@@ -122,7 +122,7 @@ These files stay ES modules:
 
 Default imports follow `esModuleInterop`, as in `tsc`. When the tsconfig leaves it unset, Nub uses the installed TypeScript's default, which is off in TypeScript 5 and on from 6.
 
-A dynamic `import()` stays a real import, and reaches the same copy of a package as a static import.
+A dynamic `import()` stays a real import, and reaches the same copy of a package as a static import. Where that copy is CommonJS beside a separate ES module build, the import gets the copy's `module.exports`.
 
 Some things work as they do in `tsc`'s output, not as in an ES module:
 
@@ -130,10 +130,23 @@ Some things work as they do in `tsc`'s output, not as in an ES module:
 - A default import of a module that sets `__esModule` but exports no `default` is `undefined`.
 - A JSON import needs no `with { type: "json" }`.
 - A static import of a package that ships only ES modules needs a Node whose `require()` loads them: 20.19 or later, or 22.12 or later.
+- A static import of a file that uses top-level `await` throws `ERR_REQUIRE_ASYNC_MODULE`, since `require()` can't wait for it.
+- An import cycle between an ES module and a compiled file throws `ERR_REQUIRE_CYCLE_MODULE`.
+- An ES module that imports a compiled file gets its exports as they were when the file finished running, not live bindings.
+- An ES module that imports a file with `export =` gets only its `default`.
+- The `__esModule` marker on a compiled file's exports is not enumerable.
 - An import used before its line runs throws, since each `require()` runs where its import was.
 - A top-level declaration named `require`, `module`, `exports`, `__filename` or `__dirname` is a syntax error.
 - A stack frame for a call through an import or an exported `const` points at the call's parenthesis.
 - Hooks registered with `module.register()` don't see static imports, as with any `require()`. Hooks from `module.registerHooks()` do.
+
+Where the difference has nothing to do with `require()`, Nub follows the ES module:
+
+- Top-level `this` is `undefined`.
+- An export updates when a `for…of` or `for…in` head or a later `var` declaration assigns it.
+- An anonymous function or class assigned to an exported binding takes the binding's name, and an anonymous default export is named `default`.
+
+Below Node 22.15, an ES module `.ts` or `.mts` file that compiled code imports compiles to CommonJS too, so a `require()` of an `.mts` file works there.
 
 ## Choosing a tsconfig
 
