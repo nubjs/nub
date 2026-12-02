@@ -209,15 +209,18 @@ const IMPORT_DEFAULT: &str = r#"var __importDefault = (this && this.__importDefa
 /// `require()` a turn later, through `__importStar` under `esModuleInterop`, so it
 /// reaches the copy of a package the file's static imports reach. A URL specifier,
 /// which `require()` cannot load, is imported. Where `require()` refuses an ES
-/// module, the file it resolved is imported (preload-common `importRefused`).
-/// `WRAP` is `__importStar` under `esModuleInterop`, else nothing; `REQUIRE` is the
-/// module's `require`.
+/// module, the file it resolved is imported (preload-common `importRefused`). A file
+/// Node's ES module loader ran from a hook's source gets that loader's `require()`,
+/// which has no `.cache` and, on 22.15 to 22.22, crashes on a file it loads as an
+/// ES module, so there it loads through `module.require()`. `WRAP` is
+/// `__importStar` under `esModuleInterop`, else nothing; `REQUIRE` is the module's
+/// `require`.
 const IMPORT_DYNAMIC: &str = r#"var __importDynamic = function (specifier) {
     var s = `${specifier}`;
     if (/^[a-zA-Z][a-zA-Z\d+.-]+:/.test(s) && s.slice(0, 5) !== "node:") return import(s);
     return Promise.resolve().then(function () {
         try {
-            return WRAP(REQUIRE(s));
+            return WRAP(REQUIRE.cache ? REQUIRE(s) : module.require(s));
         } catch (e) {
             var refused = globalThis[Symbol.for("nub.importRefused")];
             var url = refused && refused(REQUIRE, s, e);
@@ -750,6 +753,14 @@ pub fn drop_names<'m>(
     oxc_sourcemap::SourceMap::from_parts(parts)
 }
 
+/// Parse a generated expression into the program's arena, pinned to `span`.
+fn parse_expression<'a>(text: &str, span: Span, ast: AstBuilder<'a>) -> Expression<'a> {
+    match parse_statements(&format!("({text});"), span, ast).pop() {
+        Some(Statement::ExpressionStatement(statement)) => statement.unbox().expression,
+        _ => unreachable!("an expression statement parses as one"),
+    }
+}
+
 /// Parse generated statements into the program's arena. Their own spans would
 /// index the snippet, not the source, so each is pinned to `span`, which ties the
 /// generated lines to the code they came from in the source map.
@@ -1013,6 +1024,18 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                 if import.phase.is_none() && import.options.is_none() =>
             {
                 let span = import.span;
+                // A package Nub answers with a runtime global is that global here too,
+                // as in a static import, since `require()` can't load it.
+                let stand_in = match &import.source {
+                    Expression::StringLiteral(source) => self.clobbered(source.value.as_str()),
+                    _ => None,
+                };
+                if let Some(stand_in) = stand_in {
+                    let text =
+                        format!("Promise.resolve().then(function () {{ return ({stand_in}); }})");
+                    *expr = parse_expression(&text, span, ctx.ast);
+                    return;
+                }
                 let helper = self.helper(Helper::ImportDynamic, ctx.ast);
                 let mut arguments = ArenaVec::with_capacity_in(1, &ctx.ast);
                 arguments.push(Argument::from(import.source.take_in(&ctx.ast)));

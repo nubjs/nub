@@ -2952,23 +2952,38 @@ function installCommonJsLoader(core) {
     configurable: true,
   });
   // What the CommonJS emit's `import()` (cjs.rs `__importDynamic`) imports when its
-  // `require()` threw: the URL the specifier resolves to, where Node refused that
-  // file itself as an ES module (no `require(esm)`, or top-level `await`), which it
-  // does before running any of it. Null otherwise, and the emit rethrows: a
-  // CommonJS file that fails that way has already run part of itself.
+  // `require()` threw, where nothing of the target ran. Resolution that refuses the
+  // specifier (an `imports` or `exports` entry with no `require` side, or the classic
+  // tier's refusal of an ES module `.ts`) gets the specifier itself, which the ESM
+  // resolver tries on the `require` side first and then on the `import` side, as
+  // Node resolves an import. A resolved file that Node refused to load as an ES
+  // module (no `require(esm)`, or top-level `await`), which it does before running
+  // any of it, gets that file's URL. Null otherwise, and the emit rethrows: the
+  // error came from a `require()` inside a file that has already run.
   ObjectDefineProperty(globalThis, SymbolFor(core.IMPORT_REFUSED), {
     value: function importRefused(require, specifier, error) {
-      const code = error !== null && typeof error === "object" ? error.code : undefined;
-      if (code !== "ERR_REQUIRE_ESM" && code !== "ERR_REQUIRE_ASYNC_MODULE") return null;
+      const code = errorCode(error);
+      const refusedLoad = code === "ERR_REQUIRE_ESM" || code === "ERR_REQUIRE_ASYNC_MODULE";
+      if (!refusedLoad && !isResolveRefusal(code)) return null;
+      let file;
       try {
-        const file = require.resolve(specifier);
-        return core.isEsModuleFile(file) ? pathToFileURL(file).href : null;
-      } catch {
-        return null;
+        file = require.resolve(specifier);
+      } catch (resolveError) {
+        return isResolveRefusal(errorCode(resolveError)) ? specifier : null;
       }
+      return refusedLoad && core.isEsModuleFile(file) ? pathToFileURL(file).href : null;
     },
     configurable: true,
   });
+}
+
+function errorCode(error) {
+  return error !== null && typeof error === "object" ? error.code : undefined;
+}
+
+function isResolveRefusal(code) {
+  return code === "ERR_REQUIRE_ESM" || code === "ERR_PACKAGE_IMPORT_NOT_DEFINED" ||
+    code === "ERR_PACKAGE_PATH_NOT_EXPORTED";
 }
 
 // Node's marker on a CommonJS cache entry its ES module loader made for a module it

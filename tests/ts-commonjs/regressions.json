@@ -412,7 +412,7 @@
       "args": [
         "main.ts"
       ],
-      "stdout": "{\"a\":1,\"default\":{\"a\":1}} 1"
+      "stdout": "{\"__esModule\":true,\"default\":{\"a\":1}} 1"
     },
     {
       "name": "a CommonJS script's module.exports is an ES importer's default",
@@ -627,6 +627,24 @@
       "nodes": [
         "24.2.0",
         "24.8.0"
+      ]
+    },
+    {
+      "name": "import() of a file or alias require() refuses to resolve resolves it as an import",
+      "files": {
+        "package.json": "{\"imports\":{\"#only\":{\"import\":\"./only.mjs\"}}}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "meta.mts": "export const m: string = typeof import.meta.url;\n",
+        "tla.ts": "await 0;\nexport const t: string = \"tla\";\n",
+        "only.mjs": "export const o = \"only\";\n",
+        "main.ts": "export {};\n(async () => {\n  const r = (p: Promise<any>, k: string) => p.then((m) => m[k], (e) => e.code);\n  console.log(await r(import(\"./meta.mts\"), \"m\"), await r(import(\"./tla\"), \"t\"), await r(import(\"#only\"), \"o\"));\n})();\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "string tla only",
+      "nodes": [
+        "20.11.0"
       ]
     },
     {
