@@ -276,7 +276,7 @@ fn locked_entries(
     version: &str,
 ) -> Result<Vec<aube_lockfile::LockedPackage>> {
     let manifest = super::load_manifest_or_default(cwd)?;
-    let graph = match aube_lockfile::parse_lockfile(cwd, &manifest) {
+    let graph = match super::install::parse_installed_graph(cwd, &manifest, false) {
         Ok(graph) => graph,
         Err(aube_lockfile::Error::NotFound(_)) => return Ok(Vec::new()),
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),

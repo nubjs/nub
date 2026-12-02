@@ -1,5 +1,5 @@
 use crate::progress::InstallProgress;
-use aube_lockfile::{DriftStatus, LockfileGraph, LockfileKind};
+use aube_lockfile::{DriftStatus, LocalSource, LockfileGraph, LockfileKind};
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::HashMap;
 use std::path::Path;
@@ -746,36 +746,220 @@ fn warn_lockfile_conflict_markers(lockfile_dir: &Path, err: &aube_lockfile::Erro
     );
 }
 
-/// Fill `os`/`cpu`/`libc` on the targets of optional edges in a yarn v1
-/// graph, and, offline, drop the optional edges to packages that cannot be
-/// installed. Returns whether any edge was dropped for being unavailable.
+/// Fill the manifest fields a yarn v1 lockfile doesn't record, `os`/`cpu`/
+/// `libc` and the peer dependencies, on every package whose manifest is on
+/// disk: in the store, or at a local path. Returns the keys of the registry
+/// packages it has no manifest for.
 ///
-/// A classic `yarn.lock` records every platform variant of a native package
-/// (`@rolldown/binding-*`, `@esbuild/*`) with no platform fields at all;
-/// yarn decides installability from each package's manifest at install
-/// time. Without this pass `filter_graph` sees unconstrained packages and
-/// installs every variant. Bun does the same after migrating a yarn or pnpm
-/// lockfile (`fetch_necessary_package_metadata_after_yarn_or_pnpm_migration`).
-///
-/// The fields come from the package's own `package.json` when it is in the
-/// store, since that is the artifact being installed; otherwise from the
-/// (cached) abbreviated packument when it describes the locked tarball (see
-/// [`describes_locked_artifact`]), so metadata for some other build never
-/// prunes it. A package with neither stays unconstrained and installs. Offline, an optional package this host
-/// could use but whose files are not in the store cannot be fetched: its
-/// optional edges are dropped with one warning, as npm and yarn skip an
-/// optional dependency they cannot get. A required path to it still fails.
-pub(super) async fn backfill_yarn_classic_platforms(
+/// Yarn v1 reads all of these from each package's own manifest at install
+/// time. Without the platform fields `filter_graph` installs every variant
+/// of a native package (`@rolldown/binding-*`, `@esbuild/*`); without the
+/// peers the isolated layout links none of them, and `react-dom` can't find
+/// `react`.
+pub(super) fn fill_package_metadata_from_disk(
+    graph: &mut LockfileGraph,
+    store: &aube_store::Store,
+    project_dir: &Path,
+) -> std::collections::BTreeSet<String> {
+    use rayon::prelude::*;
+
+    let read_keys = StoreReadKeys::new(project_dir, graph);
+    graph
+        .packages
+        .par_iter_mut()
+        .filter_map(|(key, pkg)| {
+            let manifest = match &pkg.local_source {
+                Some(local @ (LocalSource::Directory(_) | LocalSource::Tarball(_))) => {
+                    aube_resolver::read_local_manifest(local, project_dir).ok()
+                }
+                Some(_) => return None,
+                None => stored_manifest(store, pkg, &read_keys),
+            };
+            let Some(manifest) = manifest else {
+                return pkg.local_source.is_none().then(|| key.clone());
+            };
+            pkg.os = manifest.os.into_iter().collect();
+            pkg.cpu = manifest.cpu.into_iter().collect();
+            pkg.libc = manifest.libc.into_iter().collect();
+            pkg.peer_dependencies = manifest.peer_dependencies;
+            pkg.peer_dependencies_meta = manifest.peer_dependencies_meta;
+            None
+        })
+        .collect()
+}
+
+/// [`fill_package_metadata_from_disk`]'s fields from the registry, for the
+/// packages that aren't on disk: from the (cached) abbreviated packument when
+/// it describes the locked tarball (see [`describes_locked_artifact`]), so
+/// metadata for some other build never stands in for it. A package without
+/// one is left as it is.
+async fn fill_package_metadata_from_registry(
+    graph: &mut LockfileGraph,
+    keys: impl IntoIterator<Item = String>,
+    client: &aube_registry::client::RegistryClient,
+    packument_cache_dir: &Path,
+) {
+    for_each_locked_version(graph, keys, client, packument_cache_dir, |pkg, meta| {
+        if !describes_locked_artifact(meta, pkg) {
+            return;
+        }
+        pkg.os = meta.os.iter().cloned().collect();
+        pkg.cpu = meta.cpu.iter().cloned().collect();
+        pkg.libc = meta.libc.iter().cloned().collect();
+        pkg.peer_dependencies = meta.peer_dependencies.clone();
+        pkg.peer_dependencies_meta = meta
+            .peer_dependencies_meta
+            .iter()
+            .map(|(name, peer)| {
+                let optional = peer.optional;
+                (name.clone(), aube_lockfile::PeerDepMeta { optional })
+            })
+            .collect();
+    })
+    .await;
+}
+
+/// Run `f` on each package of `keys` with the (cached) packument's entry for
+/// the version it is locked to, if there is one.
+async fn for_each_locked_version(
+    graph: &mut LockfileGraph,
+    keys: impl IntoIterator<Item = String>,
+    client: &aube_registry::client::RegistryClient,
+    packument_cache_dir: &Path,
+    mut f: impl FnMut(&mut aube_lockfile::LockedPackage, &aube_registry::VersionMetadata),
+) {
+    use futures_util::StreamExt;
+
+    let mut by_name: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for key in keys {
+        if let Some(pkg) = graph.packages.get(&key) {
+            let name = pkg.registry_name().to_string();
+            by_name.entry(name).or_default().push(key);
+        }
+    }
+    let mut fetched = futures_util::stream::iter(by_name)
+        .map(|(name, keys)| async move {
+            let result = client
+                .fetch_packument_cached(&name, packument_cache_dir)
+                .await;
+            (name, keys, result)
+        })
+        .buffer_unordered(64);
+    while let Some((name, keys, result)) = fetched.next().await {
+        let packument = match result {
+            Ok(packument) => packument,
+            Err(e) => {
+                tracing::debug!("no registry metadata for {name}: {e}");
+                continue;
+            }
+        };
+        for key in keys {
+            if let Some(pkg) = graph.packages.get_mut(&key)
+                && let Some(meta) = packument.versions.get(&pkg.version)
+            {
+                f(pkg, meta);
+            }
+        }
+    }
+}
+
+/// The metadata an install needs before it knows what to download. Every
+/// package it can read from disk is filled in; an optional one it can't is
+/// filled in from the registry, so a binding for another platform is never
+/// downloaded to find that out. Returns the keys still without a manifest,
+/// for the install to download and read.
+pub(super) async fn fill_package_metadata_before_fetch(
     graph: &mut LockfileGraph,
     client: &aube_registry::client::RegistryClient,
     packument_cache_dir: &Path,
     store: &aube_store::Store,
     project_dir: &Path,
-    supported: &aube_resolver::SupportedArchitectures,
-    offline: bool,
-) -> bool {
-    use futures_util::StreamExt;
+) -> std::collections::BTreeSet<String> {
+    let missing = fill_package_metadata_from_disk(graph, store, project_dir);
+    let optional = optional_targets(graph);
+    let optional: Vec<String> = missing.intersection(&optional).cloned().collect();
+    fill_package_metadata_from_registry(graph, optional, client, packument_cache_dir).await;
+    missing
+}
 
+/// Fill in what a lockfile being converted doesn't record and the one it
+/// becomes does: the same fields, and the tarballs' integrity. A conversion
+/// downloads no packages, so it asks the registry about every one that isn't
+/// on disk, as Bun does after migrating a yarn or pnpm lockfile
+/// (`fetch_necessary_package_metadata_after_yarn_or_pnpm_migration`).
+pub async fn backfill_imported_graph(
+    graph: &mut LockfileGraph,
+    kind: LockfileKind,
+    project_dir: &Path,
+) -> miette::Result<()> {
+    if kind.records_package_metadata() && kind.records_integrity() {
+        return Ok(());
+    }
+    let client = crate::commands::make_client(project_dir);
+    let packument_cache_dir = crate::commands::packument_cache_dir_for_cwd(project_dir);
+    if !kind.records_package_metadata() {
+        let store = crate::commands::open_store_for_maintenance(project_dir)?;
+        let missing = fill_package_metadata_from_disk(graph, &store, project_dir);
+        fill_package_metadata_from_registry(graph, missing, &client, &packument_cache_dir).await;
+    }
+    if !kind.records_integrity() {
+        fill_integrity_from_registry(graph, &client, &packument_cache_dir).await;
+    }
+    Ok(())
+}
+
+/// The integrity of every registry package without one. pnpm can't read an
+/// entry that has none.
+async fn fill_integrity_from_registry(
+    graph: &mut LockfileGraph,
+    client: &aube_registry::client::RegistryClient,
+    packument_cache_dir: &Path,
+) {
+    let unpinned =
+        |pkg: &aube_lockfile::LockedPackage| pkg.local_source.is_none() && pkg.integrity.is_none();
+    let keys: Vec<String> = graph
+        .packages
+        .iter()
+        .filter(|(_, pkg)| unpinned(pkg))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for_each_locked_version(graph, keys, client, packument_cache_dir, |pkg, meta| {
+        // A custom archive URL isn't necessarily what the registry serves.
+        if let Some(dist) = &meta.dist
+            && pkg
+                .tarball_url
+                .as_ref()
+                .is_none_or(|url| *url == dist.tarball)
+        {
+            let shasum = dist.shasum.as_deref();
+            pkg.integrity = dist
+                .integrity
+                .clone()
+                .or_else(|| shasum.and_then(aube_store::shasum_to_sri));
+        }
+    })
+    .await;
+    let mut unpinned: Vec<&str> = graph
+        .packages
+        .iter()
+        .filter(|(_, pkg)| unpinned(pkg))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if !unpinned.is_empty() {
+        let count = unpinned.len();
+        unpinned.truncate(3);
+        tracing::warn!(
+            "no integrity found for {count} packages, so the converted lockfile has none for \
+             them: {}{}",
+            unpinned.join(", "),
+            if count > unpinned.len() { ", …" } else { "" },
+        );
+    }
+}
+
+/// The registry packages an optional edge of `graph` leads to.
+fn optional_targets(graph: &LockfileGraph) -> std::collections::BTreeSet<String> {
     let mut targets: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for deps in graph.importers.values() {
         for dep in deps {
@@ -799,74 +983,27 @@ pub(super) async fn backfill_yarn_classic_platforms(
             .get(key)
             .is_some_and(|pkg| pkg.local_source.is_none())
     });
+    targets
+}
 
-    // The store key the fetch phase reads: the locked SRI, or for a lock
-    // entry without one, the sha512 bound to its registry tarball URL.
-    let no_integrity = crate::state::read_no_integrity_index_for(
-        project_dir,
-        targets.iter().map(|key| &graph.packages[key]),
-    );
-    let read_key = |pkg: &aube_lockfile::LockedPackage| -> Option<String> {
-        pkg.integrity.clone().or_else(|| {
-            no_integrity
-                .get(&format!("{}@{}", pkg.registry_name(), pkg.version))
-                .cloned()
-        })
-    };
-
-    let mut by_name: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
-    for key in &targets {
-        let pkg = &graph.packages[key];
-        if pkg.os.is_empty() && pkg.cpu.is_empty() && pkg.libc.is_empty() {
-            by_name
-                .entry(pkg.registry_name().to_string())
-                .or_default()
-                .push(key.clone());
-        }
-    }
-    let fetched: Vec<_> = futures_util::stream::iter(by_name)
-        .map(|(name, keys)| async move {
-            let result = client
-                .fetch_packument_cached(&name, packument_cache_dir)
-                .await;
-            (name, keys, result)
-        })
-        .buffer_unordered(16)
-        .collect()
-        .await;
-    for (name, keys, result) in fetched {
-        let packument = result
-            .inspect_err(|e| tracing::debug!("no registry metadata for optional {name}: {e}"))
-            .ok();
-        for key in keys {
-            let Some(pkg) = graph.packages.get_mut(&key) else {
-                continue;
-            };
-            let stored = read_key(pkg).and_then(|key| stored_manifest_platform(store, pkg, &key));
-            if let Some((os, cpu, libc)) = stored.or_else(|| {
-                packument
-                    .as_ref()
-                    .and_then(|p| p.versions.get(&pkg.version))
-                    .filter(|meta| describes_locked_artifact(meta, pkg))
-                    .map(|meta| (meta.os.clone(), meta.cpu.clone(), meta.libc.clone()))
-            }) {
-                pkg.os = os.into_iter().collect();
-                pkg.cpu = cpu.into_iter().collect();
-                pkg.libc = libc.into_iter().collect();
-            }
-        }
-    }
-    if !offline {
-        return false;
-    }
-
+/// Drop the optional edges of a yarn v1 graph to packages an offline install
+/// can't get, with one warning, as npm and yarn skip an optional dependency
+/// they cannot get. A required path to one still fails. Returns whether any
+/// edge was dropped.
+pub(super) fn drop_unavailable_optionals(
+    graph: &mut LockfileGraph,
+    store: &aube_store::Store,
+    project_dir: &Path,
+    supported: &aube_resolver::SupportedArchitectures,
+) -> bool {
+    let targets = optional_targets(graph);
+    let read_keys = StoreReadKeys::new(project_dir, graph);
     let unavailable: std::collections::BTreeSet<String> = targets
         .into_iter()
         .filter(|key| {
             let pkg = &graph.packages[key];
             aube_resolver::is_supported(&pkg.os, &pkg.cpu, &pkg.libc, supported)
-                && read_key(pkg).is_none_or(|key| {
+                && read_keys.get(pkg).is_none_or(|key| {
                     store
                         .load_index(pkg.registry_name(), &pkg.version, Some(&key))
                         .is_none()
@@ -913,6 +1050,8 @@ pub(super) async fn backfill_yarn_classic_platforms(
             pkg.dependencies.remove(&name);
         }
     }
+    // The peer pass binds a missing peer to any package in the graph.
+    *graph = graph.filter_deps(|_| true);
     true
 }
 
@@ -939,40 +1078,66 @@ fn describes_locked_artifact(
             .is_some_and(|sri| sri == locked)
 }
 
-/// `os`/`cpu`/`libc` from a package's own `package.json` in the store.
-fn stored_manifest_platform(
+/// The store key the fetch phase reads a package under: the locked SRI, or
+/// for a lock entry without one, the sha512 bound to its registry tarball URL.
+struct StoreReadKeys(std::collections::BTreeMap<String, String>);
+
+impl StoreReadKeys {
+    fn new(project_dir: &Path, graph: &LockfileGraph) -> Self {
+        let registry = graph.packages.values().filter(|p| p.local_source.is_none());
+        Self(crate::state::read_no_integrity_index_for(
+            project_dir,
+            registry,
+        ))
+    }
+
+    fn get(&self, pkg: &aube_lockfile::LockedPackage) -> Option<String> {
+        pkg.integrity.clone().or_else(|| {
+            self.0
+                .get(&format!("{}@{}", pkg.registry_name(), pkg.version))
+                .cloned()
+        })
+    }
+}
+
+/// A package's own `package.json`, from the store.
+fn stored_manifest(
     store: &aube_store::Store,
     pkg: &aube_lockfile::LockedPackage,
-    key: &str,
-) -> Option<(Vec<String>, Vec<String>, Vec<String>)> {
-    let index = store.load_index(pkg.registry_name(), &pkg.version, Some(key))?;
+    read_keys: &StoreReadKeys,
+) -> Option<aube_resolver::LocalManifest> {
+    let key = read_keys.get(pkg)?;
+    let index = store.load_index(pkg.registry_name(), &pkg.version, Some(&key))?;
     let bytes = std::fs::read(&index.get("package.json")?.store_path).ok()?;
-    let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let field = |key: &str| -> Vec<String> {
-        match manifest.get(key) {
-            Some(serde_json::Value::String(s)) => vec![s.clone()],
-            Some(serde_json::Value::Array(items)) => items
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect(),
-            _ => Vec::new(),
-        }
-    };
-    Some((field("os"), field("cpu"), field("libc")))
+    let manifest = aube_manifest::PackageJson::from_slice(&bytes).ok()?;
+    Some(aube_resolver::LocalManifest::from_package_json(manifest))
 }
 
 pub(super) fn apply_lockfile_graph_platform_rules(
-    mut graph: LockfileGraph,
+    graph: LockfileGraph,
     kind: LockfileKind,
+    project_dir: &Path,
     manifest: &aube_manifest::PackageJson,
     ws_config: &aube_manifest::workspace::WorkspaceConfig,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
 ) -> miette::Result<LockfileGraph> {
-    // Drop optional deps that don't match the current platform
-    // (or are in `pnpm.ignoredOptionalDependencies`) before we
-    // start fetching tarballs. The resolver's inline filter
-    // never runs on the lockfile-happy path, so this pass is
-    // what makes cross-platform lockfile installs work.
+    resolve_lockfile_graph(graph, kind, project_dir, settings_ctx, |graph| {
+        drop_unsupported_optionals(graph, manifest, ws_config, settings_ctx);
+    })
+}
+
+/// Drop the optional deps that don't match the current platform (or are in
+/// `pnpm.ignoredOptionalDependencies`).
+///
+/// The resolver's inline filter never runs on the lockfile-happy path, so
+/// this pass, before any tarball is fetched, is what makes cross-platform
+/// lockfile installs work.
+pub(super) fn drop_unsupported_optionals(
+    graph: &mut LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+    ws_config: &aube_manifest::workspace::WorkspaceConfig,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) {
     let (sup_os, sup_cpu, sup_libc) =
         super::settings::effective_supported_architectures(manifest, ws_config, settings_ctx);
     let supported_architectures = aube_resolver::SupportedArchitectures {
@@ -983,95 +1148,52 @@ pub(super) fn apply_lockfile_graph_platform_rules(
     };
     let ignored_optional_deps =
         aube_manifest::effective_ignored_optional_dependencies(manifest, ws_config);
-    // npm/bun lockfiles serialize a flat, pre-hoisted tree
-    // with no peer context — they rely on Node's upward
-    // `node_modules/` walk to find peer deps, which the
-    // isolated virtual store breaks. Fresh resolves flow
-    // through `Resolver::resolve_workspace`, which runs
-    // `hoist_auto_installed_peers` + `apply_peer_contexts` on
-    // its way out; the lockfile path has to replicate those
-    // two steps explicitly or peer-dependent packages
-    // (e.g. `@tanstack/devtools-vite` peering on `vite`)
-    // install with no sibling peer link and die at runtime
-    // with `Cannot find package`.
-    //
-    // `aube-lock.yaml` / `pnpm-lock.yaml` already carry
-    // peer-context suffixes and peer edges merged into
-    // `dependencies`, so we skip them — re-running the pass
-    // would double-suffix every key.
-    //
-    // Yarn v1 has the same flat shape but is intentionally
-    // omitted: real-world `yarn.lock` files don't record
-    // `peerDependencies` per entry (yarn 1.22 emits them
-    // only on the workspace root), so running the pass would
-    // be a no-op. Making yarn v1 imports peer-correct needs
-    // a packument fetch on the import path to graft peer
-    // ranges back onto each `LockedPackage` — a deeper
-    // change than this match arm.
-    //
-    // The hoist must run *before* `filter_graph`: bun records
-    // peer-only-installed packages (e.g. `@mui/material` when
-    // the importer only depends on `@textea/json-viewer`, which
-    // peers on MUI) in its packages map, but our bun parser
-    // doesn't merge those into the consumer's `dependencies`
-    // map. `filter_graph`'s GC walk only follows `dependencies`,
-    // so without the hoist running first it prunes every
-    // peer-only package as unreachable — and a post-prune hoist
-    // has nothing left to promote.
-    let needs_peer_pass = matches!(
+    aube_resolver::platform::filter_graph(graph, &supported_architectures, &ignored_optional_deps);
+}
+
+/// The graph an install links, from the one its lockfile was read as:
+/// resolves the peers of a format that records no peer contexts. `filter`
+/// runs between the hoist and the peer-context pass.
+pub(super) fn resolve_lockfile_graph(
+    mut graph: LockfileGraph,
+    kind: LockfileKind,
+    project_dir: &Path,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+    filter: impl FnOnce(&mut LockfileGraph),
+) -> miette::Result<LockfileGraph> {
+    // npm, yarn and bun lockfiles serialize a flat, pre-hoisted tree and rely
+    // on Node's upward `node_modules/` walk to find peers, which the isolated
+    // virtual store breaks: a peer-dependent package (`@tanstack/devtools-vite`
+    // peering on `vite`) would install with no sibling link. `aube-lock.yaml`
+    // and `pnpm-lock.yaml` already carry the contexts, and running the pass
+    // again would double-suffix every key.
+    if kind.records_peer_contexts() {
+        filter(&mut graph);
+        return Ok(graph);
+    }
+    let peer_options = aube_resolver::PeerContextOptions {
+        dedupe_peer_dependents: super::settings::resolve_dedupe_peer_dependents(settings_ctx),
+        dedupe_peers: super::settings::resolve_dedupe_peers(settings_ctx),
+        resolve_from_workspace_root: super::settings::resolve_peers_from_workspace_root(
+            settings_ctx,
+        ),
+        peers_suffix_max_length: super::settings::resolve_peers_suffix_max_length(settings_ctx),
+    };
+    let start = std::time::Instant::now();
+    let graph = aube_resolver::resolve_lockfile_peers(
+        graph,
+        project_dir,
+        &peer_options,
+        super::settings::resolve_auto_install_peers(settings_ctx),
+        filter,
+    )
+    .map_err(|e| miette!("peer-context pass failed: {e}"))?;
+    tracing::debug!(
+        "peer-context pass (lockfile={:?}) {} packages in {:.1?}",
         kind,
-        LockfileKind::Npm | LockfileKind::NpmShrinkwrap | LockfileKind::Bun
+        graph.packages.len(),
+        start.elapsed()
     );
-    // Time the hoist on its own, then `filter_graph` runs untimed
-    // (it's not part of the peer pass), then apply is timed below.
-    // Snapshotting `pkgs_before` after `filter_graph` keeps the
-    // logged delta a pure measure of `apply_peer_contexts`'s
-    // additions, not filter_graph's prunes.
-    let mut hoist_elapsed: Option<std::time::Duration> = None;
-    let mut auto_installed_peers = aube_resolver::AutoInstalledPeers::new();
-    if needs_peer_pass {
-        let hoist_start = std::time::Instant::now();
-        (graph, auto_installed_peers) = aube_resolver::hoist_auto_installed_peers(graph);
-        hoist_elapsed = Some(hoist_start.elapsed());
-    }
-    aube_resolver::platform::filter_graph(
-        &mut graph,
-        &supported_architectures,
-        &ignored_optional_deps,
-    );
-    if let Some(hoist_elapsed) = hoist_elapsed {
-        let peer_options = aube_resolver::PeerContextOptions {
-            dedupe_peer_dependents: super::settings::resolve_dedupe_peer_dependents(settings_ctx),
-            dedupe_peers: super::settings::resolve_dedupe_peers(settings_ctx),
-            resolve_from_workspace_root: super::settings::resolve_peers_from_workspace_root(
-                settings_ctx,
-            ),
-            peers_suffix_max_length: super::settings::resolve_peers_suffix_max_length(settings_ctx),
-        };
-        let pkgs_before = graph.packages.len();
-        let apply_start = std::time::Instant::now();
-        // After `filter_graph`, so it cannot hoist a package filtering dropped.
-        graph = aube_resolver::hoist_missing_peers(
-            graph,
-            &mut auto_installed_peers,
-            &peer_options,
-            super::settings::resolve_auto_install_peers(settings_ctx),
-        );
-        graph = aube_resolver::apply_peer_contexts(graph, &peer_options)
-            .map_err(|e| miette!("peer-context pass failed: {e}"))?;
-        // The hoisted importer entries were scaffolding for the two
-        // passes above (peer-context scopes + filter_graph
-        // reachability); pnpm never surfaces auto-installed peers as
-        // importer deps, so drop them before linking/serialization.
-        aube_resolver::remove_auto_installed_peers(&mut graph, &auto_installed_peers);
-        tracing::debug!(
-            "peer-context pass (lockfile={:?}) {} → {} packages in {:.1?}",
-            kind,
-            pkgs_before,
-            graph.packages.len(),
-            hoist_elapsed + apply_start.elapsed()
-        );
-    }
     Ok(graph)
 }
 

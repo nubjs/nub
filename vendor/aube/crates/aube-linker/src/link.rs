@@ -27,11 +27,9 @@ impl Linker {
             hashes: self.hashes.clone(),
             virtual_store_dir_max_length: self.virtual_store_dir_max_length,
             shamefully_hoist: self.shamefully_hoist,
-            public_hoist_patterns: self.public_hoist_patterns.clone(),
-            public_hoist_negations: self.public_hoist_negations.clone(),
+            public_hoist: self.public_hoist.clone(),
             hoist: self.hoist,
-            hoist_patterns: self.hoist_patterns.clone(),
-            hoist_negations: self.hoist_negations.clone(),
+            hoist_pattern: self.hoist_pattern.clone(),
             hoist_workspace_packages: self.hoist_workspace_packages,
             hoisting_limits: self.hoisting_limits,
             dedupe_direct_deps: self.dedupe_direct_deps,
@@ -143,17 +141,11 @@ impl Linker {
         // set of scope prefixes and preserve any entry that matches.
         let mut root_dep_names: std::collections::HashSet<&str> =
             graph.root_deps().iter().map(|d| d.name.as_str()).collect();
-        if self.shamefully_hoist {
-            for pkg in graph.packages.values() {
-                root_dep_names.insert(pkg.name.as_str());
-            }
-        } else if !self.public_hoist_patterns.is_empty() {
-            for pkg in graph.packages.values() {
-                if pkg.local_source.is_none() && self.public_hoist_matches(&pkg.name) {
-                    root_dep_names.insert(pkg.name.as_str());
-                }
-            }
-        }
+        root_dep_names.extend(crate::hoisted_to_root(
+            graph,
+            self.shamefully_hoist,
+            &self.public_hoist,
+        ));
         // Preserve the virtual-store leaf name when `aube_dir` sits
         // directly under `nm`. With the default `.aube` the dotfile
         // check inside the sweep covers it, but a user who sets
@@ -573,7 +565,7 @@ impl Linker {
         // everything else. Both use first-write-wins so direct deps
         // keep their symlinks and the pattern-matched names take
         // precedence over the bulk hoist.
-        if !self.public_hoist_patterns.is_empty() {
+        if !self.public_hoist.is_empty() {
             self.hoist_remaining_into(
                 &nm,
                 &aube_dir,
@@ -1117,17 +1109,11 @@ impl Linker {
             let mut preserve: std::collections::HashSet<&str> =
                 deps.iter().map(|d| d.name.as_str()).collect();
             if importer_path == "." {
-                if self.shamefully_hoist {
-                    for pkg in graph.packages.values() {
-                        preserve.insert(pkg.name.as_str());
-                    }
-                } else if !self.public_hoist_patterns.is_empty() {
-                    for pkg in graph.packages.values() {
-                        if pkg.local_source.is_none() && self.public_hoist_matches(&pkg.name) {
-                            preserve.insert(pkg.name.as_str());
-                        }
-                    }
-                }
+                preserve.extend(crate::hoisted_to_root(
+                    graph,
+                    self.shamefully_hoist,
+                    &self.public_hoist,
+                ));
             }
             let aube_leaf_here = if importer_path == "." {
                 aube_dir_leaf_root.as_deref()
@@ -1300,7 +1286,7 @@ impl Linker {
         // selective public-hoist-pattern first so matched names take
         // precedence, then `shamefully_hoist` sweeps up everything
         // else.
-        if !self.public_hoist_patterns.is_empty() {
+        if !self.public_hoist.is_empty() {
             self.hoist_remaining_into(
                 &root_nm,
                 &aube_dir,
@@ -1619,7 +1605,7 @@ impl Linker {
     /// Populate (or sweep) the project-local hidden modules directory at
     /// `aube_dir/node_modules/<name>`. When `self.hoist` is enabled,
     /// walks every non-local package in the graph and creates a symlink
-    /// for names that match `hoist_patterns` into each corresponding
+    /// for names that match `hoist_pattern` into each corresponding
     /// virtual-store package entry.
     /// When disabled, wipes the directory so previously-hoisted
     /// symlinks don't keep resolving through Node's parent walk.
@@ -1710,63 +1696,15 @@ impl Linker {
     /// deduplicated by name — pnpm's undeclared-import version choice when the
     /// app and a transitive dep bring different versions of the same name.
     /// `select` is the per-name gate: `hoist_matches` for the pattern-driven
-    /// GVS-off tree, `|_| true` for the blanket collective tree.
-    ///
-    /// Claim order mirrors pnpm's hoist sort ("by depth and then
-    /// alphabetically"): root direct dependencies reserve their name first, then
-    /// the SHALLOWEST copy of each remaining name wins, dep_path breaking a tie.
-    /// Sweeping `graph.packages` instead claims in dep_path order, which tracks
-    /// nothing about the graph — `1.0.0` beats `2.0.0` while `10.0.0` beats
-    /// `9.0.0`. Shallowest-wins reproduces what a hoisted npm install leaves at
-    /// top level, which is the resolution a phantom-importing author relied on.
-    ///
-    /// Divergence from pnpm: pnpm ranks a candidate by its PARENT's depth and
-    /// ties on the parent's node id; this ranks by the candidate's own depth and
-    /// ties on its own dep_path. Root priority is NOT a divergence — pnpm
-    /// pre-reserves the root importer's aliases the same way.
+    /// GVS-off tree, `|_| true` for the blanket collective tree. The order is
+    /// [`LockfileGraph::hoist_order`], which also picks the copy an unresolved
+    /// optional peer is linked to.
     fn collect_hidden_hoist_packages<'g>(
         &self,
         graph: &'g LockfileGraph,
         select: &dyn Fn(&str) -> bool,
     ) -> Vec<(&'g str, &'g LockedPackage)> {
-        // FxHashSet over the borrowed name (lives for the lockfile graph
-        // lifetime) drops the SipHash overhead and the per-insert `String`
-        // clone the `HashSet<String>` version forced.
-        let mut claimed: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
-        let mut packages = Vec::new();
-        for direct in graph.root_deps() {
-            let Some(pkg) = graph.packages.get(&direct.dep_path) else {
-                continue;
-            };
-            if pkg.local_source.is_some() || !select(&pkg.name) {
-                continue;
-            }
-            if claimed.insert(pkg.name.as_str()) {
-                packages.push((direct.dep_path.as_str(), pkg));
-            }
-        }
-
-        let depths = graph.dependency_depths();
-        let mut candidates: Vec<(&'g str, &'g LockedPackage)> = graph
-            .packages
-            .iter()
-            .filter(|(_, pkg)| pkg.local_source.is_none() && select(&pkg.name))
-            .map(|(dep_path, pkg)| (dep_path.as_str(), pkg))
-            .collect();
-        // Unreachable sorts last rather than being dropped: it is still a real
-        // package in the graph, and a name nothing else claims should get its
-        // alias rather than none at all.
-        candidates.sort_by(|(a, _), (b, _)| {
-            let a_depth = depths.get(a).copied().unwrap_or(usize::MAX);
-            let b_depth = depths.get(b).copied().unwrap_or(usize::MAX);
-            a_depth.cmp(&b_depth).then_with(|| a.cmp(b))
-        });
-        for (dep_path, pkg) in candidates {
-            if claimed.insert(pkg.name.as_str()) {
-                packages.push((dep_path, pkg));
-            }
-        }
-        packages
+        graph.hoist_order(select)
     }
 
     /// Wipe then repopulate a hidden hoist tree at `hidden_root/node_modules/`
@@ -1956,14 +1894,14 @@ impl Linker {
         workspace_dirs: &BTreeMap<String, PathBuf>,
         stats: &mut LinkStats,
     ) -> Result<(), Error> {
-        if !self.shamefully_hoist && self.public_hoist_patterns.is_empty() {
+        if !self.shamefully_hoist && self.public_hoist.is_empty() {
             return Ok(());
         }
         let direct_dep_names: std::collections::HashSet<&str> =
             graph.root_deps().iter().map(|d| d.name.as_str()).collect();
 
         for (name, ws_dir) in workspace_dirs {
-            if !self.shamefully_hoist && !self.public_hoist_matches(name) {
+            if !crate::hoists_workspace_member(name, self.shamefully_hoist, &self.public_hoist) {
                 continue;
             }
             // The root importer is not its own dependency, and a direct dep

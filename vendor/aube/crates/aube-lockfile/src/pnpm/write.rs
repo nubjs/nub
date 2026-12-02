@@ -127,12 +127,14 @@ pub(super) fn build(
     // as the bun writer). Key: `name@version` → importer path.
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut workspace_member_dirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut member_manifests: BTreeMap<&str, PackageJson> = BTreeMap::new();
     for importer_path in graph.importers.keys() {
         if importer_path == "." {
             continue;
         }
         let pj_path = project_dir.join(importer_path).join("package.json");
         let pj = PackageJson::from_path(&pj_path).unwrap_or_default();
+        member_manifests.insert(importer_path.as_str(), pj.clone());
         // A versionless member resolves to a dep_path of `name@0.0.0`
         // (the resolver defaults a missing `version` to "0.0.0" in
         // install::workspace) — mirror that default here so the
@@ -311,25 +313,26 @@ pub(super) fn build(
                 continue;
             }
             // Specifier sources, in priority order:
-            //   1. The specifier recorded on the DirectDep. For workspace
-            //      importers this is the only manifest-local specifier the
-            //      writer has, because `manifest` is the root package.json.
-            //      Hoisted auto-installed peers also use this path.
-            //   2. The root manifest entry for old hand-built graphs that
-            //      omitted DirectDep.specifier.
+            //   1. The specifier recorded on the DirectDep. Hoisted
+            //      auto-installed peers also use this path.
+            //   2. The importer's own manifest, for a graph read from a
+            //      lockfile that records no specifiers (yarn 2+, bun).
             //   3. Fall back to `*` as a last resort.
-            let root_manifest_specifier = (importer_path == ".")
-                .then(|| match dep.dep_type {
-                    DepType::Production => manifest.dependencies.get(&dep.name),
-                    DepType::Dev => manifest.dev_dependencies.get(&dep.name),
-                    DepType::Optional => manifest.optional_dependencies.get(&dep.name),
+            let importer_manifest = match importer_path.as_str() {
+                "." => Some(manifest),
+                member => member_manifests.get(member),
+            };
+            let manifest_specifier = importer_manifest
+                .and_then(|pj| match dep.dep_type {
+                    DepType::Production => pj.dependencies.get(&dep.name),
+                    DepType::Dev => pj.dev_dependencies.get(&dep.name),
+                    DepType::Optional => pj.optional_dependencies.get(&dep.name),
                 })
-                .flatten()
                 .map(|s| s.as_str());
             let specifier = dep
                 .specifier
                 .as_deref()
-                .or(root_manifest_specifier)
+                .or(manifest_specifier)
                 .unwrap_or("*");
 
             // Local deps render with the canonical `file:<path>` /

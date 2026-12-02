@@ -1,0 +1,72 @@
+import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
+import { TocFooter, TocHeader, TocStar, TopRow } from './chrome';
+import { Link } from './link';
+import { DocsBody, DocsLayout, DocsPage, DocsTitle } from './layout';
+import { TocFollow } from './toc-follow';
+import { PageListColumn, PageListMenu, pagesOf } from './page-list';
+/**
+ * Fumadocs' docs grid with the table of contents moved to the left, where the sidebar tree would
+ * be: the site is one page, so it has no tree. The areas and columns are Fumadocs' own
+ * (`DocsLayout` in ./layout.tsx) with `toc` and `sidebar` swapped.
+ */
+const LEFT_TOC = {
+    gridTemplate: `"toc toc header sidebar sidebar"
+"toc toc toc-popover sidebar sidebar"
+"toc toc main sidebar sidebar" 1fr / minmax(min-content, 1fr) var(--fd-toc-width) minmax(0, calc(var(--fd-layout-width) - var(--fd-sidebar-width) - var(--fd-toc-width))) var(--fd-sidebar-col) minmax(min-content, 1fr)`,
+    // The table of contents (268px, 16.75rem) plus the page: one column (`--dk-column`, 40rem) and
+    // Fumadocs' 2rem of padding on each side (`#nd-page` in style.css, "The reading measure").
+    '--fd-layout-width': 'calc(var(--dk-column) + 20.75rem)',
+};
+/**
+ * The table of contents without the h3s (and deeper) of the h2s whose anchors are in `fold`: a
+ * site that wants the whole table on one screen (a window 900px tall, at Fumadocs' spacing, without
+ * squeezing the entries closer) leaves out the h3s of its longest sections.
+ * The headings stay on the page, with their anchors.
+ */
+export function foldToc(toc, fold = []) {
+    const folded = new Set(fold.map((anchor) => (anchor.startsWith('#') ? anchor : `#${anchor}`)));
+    let inside = false;
+    return toc.filter((item) => {
+        if (item.depth === 2)
+            inside = folded.has(item.url);
+        return !(inside && item.depth > 2);
+    });
+}
+/**
+ * The previous and next pages, as two large links at the foot of the page, in the order the page
+ * list gives them; pages that leave the docs (`external`) are passed over. A page the list doesn't
+ * hold, or the first or last, shows the one link it has.
+ */
+function Pager({ list }) {
+    const pages = pagesOf(list.groups).filter((p) => !p.external);
+    const at = pages.findIndex((p) => p.href === list.current);
+    if (at < 0)
+        return null;
+    const prev = pages[at - 1];
+    const next = pages[at + 1];
+    if (!prev && !next)
+        return null;
+    const name = (p) => (p.code ? _jsx("code", { children: p.title }) : p.title);
+    return (_jsxs("nav", { className: "dk-pager", "aria-label": "Previous and next pages", children: [prev ? (_jsxs(Link, { href: prev.href, className: "dk-pager-prev", rel: "prev", children: [_jsxs("span", { className: "dk-pager-label", children: [_jsx("svg", { viewBox: "0 0 16 16", "aria-hidden": "true", children: _jsx("path", { d: "M13.5 8h-11M7 3.5 2.5 8 7 12.5" }) }), "Previous"] }), _jsx("span", { className: "dk-pager-title", children: name(prev) })] })) : null, next ? (_jsxs(Link, { href: next.href, className: "dk-pager-next", rel: "next", children: [_jsxs("span", { className: "dk-pager-label", children: ["Next", _jsx("svg", { viewBox: "0 0 16 16", "aria-hidden": "true", children: _jsx("path", { d: "M2.5 8h11M9 3.5 13.5 8 9 12.5" }) })] }), _jsx("span", { className: "dk-pager-title", children: name(next) })] })) : null] }));
+}
+export function DocsShell({ tree, title, toc, fold, centered, pages, pageTitle, brand, github, star = true, before, titleAside, footer, children, }) {
+    const body = (_jsxs(_Fragment, { children: [before, titleAside ? (_jsxs("div", { className: "dk-title-row", children: [_jsx(DocsTitle, { children: title }), titleAside] })) : (_jsx(DocsTitle, { children: title })), _jsx(DocsBody, { children: children }), pages ? _jsx(Pager, { list: pages }) : null, footer ? _jsx("footer", { className: "dk-footer", children: footer }) : null] }));
+    // The entries the table of contents lists. A page with none has no column for it, not one that
+    // says "No headings": its room stays, so the page's column sits where every other page's does.
+    const listed = centered ? [] : foldToc(toc, fold);
+    if (pages) {
+        return (_jsxs(DocsLayout, { tree: tree, "data-dk-pages": "", "data-dk-wide": centered ? '' : undefined, style: centered ? { '--dk-column': centered } : undefined, children: [_jsx(PageListColumn, { list: pages, brand: brand, github: github }), _jsx(TopRow, { brand: brand, github: github, paged: true }), _jsx(PageListMenu, { list: pages, brand: brand, github: github, title: pageTitle ?? '' }), _jsx(DocsPage, { toc: listed, column: listed.length
+                        ? {
+                            className: 'ps-4 pt-8',
+                            footer: (_jsxs(_Fragment, { children: [_jsx(TocFollow, {}), star && toc.length ? _jsx(TocStar, { github: github }) : null] })),
+                        }
+                        : undefined, popover: listed.length > 0, children: body })] }));
+    }
+    return (_jsxs(DocsLayout, { tree: tree, style: centered ? { '--dk-column': centered, '--fd-layout-width': 'calc(var(--dk-column) + 4rem)' } : LEFT_TOC, children: [_jsx(TopRow, { brand: brand, github: github, centered: centered !== undefined }), _jsx(DocsPage, { toc: listed, column: centered
+                    ? undefined
+                    : {
+                        header: _jsx(TocHeader, { brand: brand }),
+                        footer: (_jsxs(_Fragment, { children: [_jsx(TocFollow, {}), _jsx(TocFooter, { github: github })] })),
+                        className: 'justify-self-end ps-4 pt-8',
+                    }, popover: !centered && listed.length > 0, children: body })] }));
+}

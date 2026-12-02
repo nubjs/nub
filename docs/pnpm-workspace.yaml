@@ -1,0 +1,9 @@
+# Dependency build approvals. pnpm 11+ reads allowBuilds; pnpm 9 and 10 read onlyBuiltDependencies.
+packages:
+  - .
+allowBuilds:
+  esbuild: true
+  sharp: true
+onlyBuiltDependencies:
+  - esbuild
+  - sharp

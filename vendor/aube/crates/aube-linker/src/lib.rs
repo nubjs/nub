@@ -27,12 +27,13 @@ mod public_hoist_tests;
 #[cfg(test)]
 mod tests;
 
+pub use builder::{NamePatterns, hoisted_to_root, hoists_workspace_member};
 pub use disk_materialize::{
     DiskMaterializePlan, PackageNameMatcher, expand_disk_materialize, package_name_matches,
     set_disk_materialize_expand_hook,
 };
 pub use error::Error;
-pub use hoisted::HoistedPlacements;
+pub use hoisted::{HoistedPlacements, ReusableHoisted};
 pub use link::build_nested_link_targets;
 pub(crate) use materialize::{
     invalidate_stale_index_for_package, validate_index_key, validate_package_link_name,
@@ -155,12 +156,11 @@ pub struct Linker {
     /// disables the feature entirely. Frameworks like Next.js,
     /// Storybook, and Jest rely on this to resolve transitive deps
     /// from the project root.
-    public_hoist_patterns: Vec<glob::Pattern>,
-    public_hoist_negations: Vec<glob::Pattern>,
+    public_hoist: NamePatterns,
     /// pnpm's `hoist`: master switch for the hidden modules directory
     /// at `node_modules/.aube/node_modules/`. When true (the default),
-    /// every non-local package whose name matches `hoist_patterns`
-    /// (and no `hoist_negations`) gets a symlink into that hidden
+    /// every non-local package whose name matches `hoist_pattern`
+    /// gets a symlink into that hidden
     /// directory so Node's parent-directory walk can satisfy
     /// undeclared deps in third-party packages. When false, the
     /// hidden tree is skipped entirely and any existing
@@ -172,8 +172,7 @@ pub struct Linker {
     /// `with_hoist_pattern` replaces both positive and negative
     /// patterns in full, so passing `[]` or only-negation means
     /// "hoist nothing". Only consulted when `hoist == true`.
-    hoist_patterns: Vec<glob::Pattern>,
-    hoist_negations: Vec<glob::Pattern>,
+    hoist_pattern: NamePatterns,
     /// pnpm's `hoist-workspace-packages`: when false, workspace
     /// packages are not symlinked into the root `node_modules/`.
     /// Other workspace packages can still resolve them through the
@@ -288,16 +287,16 @@ pub struct Linker {
     /// `.aube/node_modules/`, a blanket alias for every graph package. That
     /// replaced the former per-importer phantom-target hoist.
     disk_materialize: PackageNameMatcher,
-    /// Dep paths the CALLER vouches are already correctly placed on disk, so
-    /// the hoisted pass may leave their directories alone instead of wiping
-    /// and refilling them.
+    /// Placements the CALLER vouches are already correct on disk, so the
+    /// hoisted pass may leave their directories alone instead of wiping and
+    /// refilling them.
     ///
     /// The vouch has to come from the driver, not from this crate: the only
     /// trustworthy answer combines the package's content fingerprint against
     /// the last install's with proof that the last link ran to completion,
     /// and the linker sees neither. Empty for standalone callers and every
     /// existing test → the hoisted pass is byte-for-byte unchanged.
-    reusable_hoisted: std::collections::HashSet<String>,
+    reusable_hoisted: ReusableHoisted,
 }
 
 /// Strategy for linking files from the store to node_modules.
@@ -345,4 +344,7 @@ pub struct LinkStats {
     /// `None` means "isolated layout — use the `.aube/<dep_path>`
     /// convention".
     pub hoisted_placements: Option<HoistedPlacements>,
+    /// Hoisted mode's dep paths with a directory this link filled rather than
+    /// left alone, so whatever a build left there has to be made again.
+    pub hoisted_refilled: std::collections::BTreeSet<String>,
 }

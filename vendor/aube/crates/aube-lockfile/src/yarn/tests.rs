@@ -3780,9 +3780,10 @@ fn test_berry_member_links_workspace_sibling() {
     for (member, body) in [
         (
             "app",
-            r#"{ "name": "@x/app", "version": "1.0.0", "dependencies": { "@x/utils": "workspace:*" } }"#,
+            r#"{ "name": "@x/app", "version": "1.0.0", "dependencies": { "@x/utils": "workspace:*", "@x/lib": "2.0.0" } }"#,
         ),
         ("utils", r#"{ "name": "@x/utils", "version": "1.0.0" }"#),
+        ("lib", r#"{ "name": "@x/lib", "version": "2.0.0" }"#),
     ] {
         let mdir = root.join("packages").join(member);
         std::fs::create_dir_all(&mdir).unwrap();
@@ -3799,7 +3800,14 @@ fn test_berry_member_links_workspace_sibling() {
   version: 0.0.0-use.local
   resolution: "@x/app@workspace:packages/app"
   dependencies:
+    "@x/lib": "npm:2.0.0"
     "@x/utils": "workspace:*"
+  languageName: unknown
+  linkType: soft
+
+"@x/lib@npm:2.0.0, @x/lib@workspace:packages/lib":
+  version: 0.0.0-use.local
+  resolution: "@x/lib@workspace:packages/lib"
   languageName: unknown
   linkType: soft
 
@@ -3834,4 +3842,20 @@ fn test_berry_member_links_workspace_sibling() {
         "a workspace-sibling dep must NOT have a packages entry"
     );
     assert!(graph.importers.contains_key("packages/utils"));
+
+    // Converted, each sibling is a link carrying the member's own range.
+    let pnpm_lock = root.join("pnpm-lock.yaml");
+    crate::pnpm::write(&pnpm_lock, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&pnpm_lock).unwrap();
+    for (name, specifier, dir) in [
+        ("@x/lib", "2.0.0", "lib"),
+        ("@x/utils", "workspace:*", "utils"),
+    ] {
+        let entry =
+            format!("'{name}':\n        specifier: {specifier}\n        version: link:../{dir}\n");
+        assert!(
+            written.contains(&entry),
+            "{name} must convert to {entry:?}:\n{written}"
+        );
+    }
 }

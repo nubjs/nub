@@ -3412,6 +3412,27 @@ fn build_runtime() -> Result<tokio::runtime::Runtime> {
         .context("failed to build the install engine's tokio runtime")
 }
 
+/// Fill in what a lockfile being converted doesn't record (a yarn v1 one has
+/// no peers or platforms, a yarn 2+ one no integrity), from the engine's store
+/// and registry. A no-op for every other kind.
+fn backfill_imported_graph(
+    graph: &mut aube_lockfile::LockfileGraph,
+    kind: aube_lockfile::LockfileKind,
+    root: &Path,
+) -> Result<()> {
+    if kind.records_package_metadata() && kind.records_integrity() {
+        return Ok(());
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to build the lockfile conversion's tokio runtime")?
+        .block_on(aube::commands::install::backfill_imported_graph(
+            graph, kind, root,
+        ))
+        .map_err(|e| anyhow::anyhow!("{}", present::rewrite(&format!("{e:#}"))))
+}
+
 /// Lower the parallel build-script process count (aube's `child_concurrency`,
 /// default 5) so the native-postinstall fan-out — each spawning Go/Rust
 /// grandchildren — stays under the PID ceiling. nub exports this through the

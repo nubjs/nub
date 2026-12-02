@@ -160,6 +160,53 @@ impl HoistedPlacements {
     }
 }
 
+/// The placements of a previous hoisted link that a new one may leave alone.
+#[derive(Debug, Default, Clone)]
+pub struct ReusableHoisted {
+    /// The packages whose contents haven't changed since.
+    unchanged: std::collections::HashSet<String>,
+    /// Everything it placed, by directory.
+    placed: BTreeMap<PathBuf, String>,
+}
+
+impl ReusableHoisted {
+    pub fn new(
+        unchanged: std::collections::HashSet<String>,
+        placements: &HoistedPlacements,
+    ) -> Self {
+        let placed = placements
+            .iter()
+            .map(|(dep_path, dir)| (dir.to_path_buf(), dep_path.to_string()))
+            .collect();
+        Self { unchanged, placed }
+    }
+
+    fn contains(&self, dep_path: &str, pkg_dir: &Path) -> bool {
+        self.unchanged.contains(dep_path)
+            && self.placed.get(pkg_dir).is_some_and(|at| at == dep_path)
+    }
+
+    /// The names of the packages placed in `pkg_dir`'s own `node_modules`.
+    fn children_of(&self, pkg_dir: &Path) -> impl Iterator<Item = String> {
+        let nm = pkg_dir.join("node_modules");
+        self.placed
+            .range(nm.clone()..)
+            .map(|(dir, _)| dir)
+            .take_while({
+                let nm = nm.clone();
+                move |dir| dir.starts_with(&nm)
+            })
+            .filter_map(move |dir| {
+                let name = dir.strip_prefix(&nm).ok()?.to_str()?.replace('\\', "/");
+                let direct = match name.strip_prefix('@') {
+                    Some(scoped) => scoped.matches('/').count() == 1,
+                    None => !name.contains('/'),
+                };
+                direct.then_some(name)
+            })
+    }
+}
+
 /// One node in the placement tree. A node is either the importer
 /// root (`pkg_dir == None`) or a placed package. `nm_dir` is the
 /// `node_modules/` directory underneath this node where its children
@@ -801,6 +848,8 @@ pub(crate) struct HoistedImporterDirs<'a> {
 struct NodeOutcome {
     stats: LinkStats,
     placement: Option<(String, PathBuf)>,
+    /// Whether the directory was left alone rather than filled.
+    reused: bool,
 }
 
 /// Materialize ONE placement node onto disk. Pure per-node work — it
@@ -810,10 +859,13 @@ struct NodeOutcome {
 /// across depths (a parent that ships a bundled `node_modules/<dep>` is
 /// wiped + replaced by the deeper real placement) is the caller's
 /// responsibility, enforced by a barrier between depth levels.
+#[allow(clippy::too_many_arguments)]
 fn materialize_hoisted_node(
     linker: &Linker,
     dep_path: &str,
     pkg_dir: PathBuf,
+    children: &BTreeMap<String, usize>,
+    parent_reused: bool,
     pkg: &LockedPackage,
     package_indices: &BTreeMap<String, PackageIndex>,
     root_dir: &Path,
@@ -839,6 +891,7 @@ fn materialize_hoisted_node(
         return Ok(NodeOutcome {
             stats,
             placement: Some((dep_path.to_string(), pkg_dir)),
+            reused: true,
         });
     }
 
@@ -857,11 +910,24 @@ fn materialize_hoisted_node(
     // whose content fingerprint is unchanged AND whose tree was left intact
     // by a link that ran to completion. Disk shape alone cannot tell a
     // complete directory from one an interrupted install abandoned halfway.
-    if linker.reusable_hoisted.contains(dep_path) && pkg_dir.join("package.json").is_file() {
+    //
+    // It also has to be in the SAME place, under a parent left alone too: a
+    // conflicting version can have held this slot, and a parent's refill puts
+    // back the copy it bundles. And everything nested in it has to still
+    // belong there, or it would shadow what this package resolves now.
+    if parent_reused
+        && linker.reusable_hoisted.contains(dep_path, &pkg_dir)
+        && linker
+            .reusable_hoisted
+            .children_of(&pkg_dir)
+            .all(|name| children.contains_key(&name))
+        && pkg_dir.join("package.json").is_file()
+    {
         stats.packages_cached += 1;
         return Ok(NodeOutcome {
             stats,
             placement: Some((dep_path.to_string(), pkg_dir)),
+            reused: true,
         });
     }
 
@@ -977,6 +1043,7 @@ fn materialize_hoisted_node(
     Ok(NodeOutcome {
         stats,
         placement: Some((dep_path.to_string(), pkg_dir)),
+        reused: false,
     })
 }
 
@@ -1063,12 +1130,14 @@ pub(crate) fn materialize_plan(
     // Fallback `nm` for the (unreachable) `link:` node whose `pkg_dir` has
     // no parent; every real placement lives under an importer's tree.
     let root_nm = plan.nodes[plan.root_idx].nm_dir.clone();
+    // An importer's own directory is never refilled.
+    let mut reused: Vec<bool> = plan.nodes.iter().map(|n| n.pkg_dir.is_none()).collect();
     let parallelism = linker.link_parallelism();
     for level in 1..=max_depth {
         // Serial prep: clone the (dep_path, pkg_dir) each node needs and
         // resolve its `LockedPackage`. Cheap; the expensive file I/O runs
         // in the par_iter below.
-        let tasks: Vec<(String, PathBuf, &LockedPackage)> = (0..plan.nodes.len())
+        let tasks: Vec<(usize, String, PathBuf, &LockedPackage)> = (0..plan.nodes.len())
             .filter(|&idx| depth[idx] == level)
             .filter_map(|idx| {
                 let node = &plan.nodes[idx];
@@ -1076,7 +1145,7 @@ pub(crate) fn materialize_plan(
                     return None;
                 };
                 let pkg = graph.packages.get(dep_path)?;
-                Some((dep_path.clone(), pkg_dir.clone(), pkg))
+                Some((idx, dep_path.clone(), pkg_dir.clone(), pkg))
             })
             .collect();
         if tasks.is_empty() {
@@ -1087,11 +1156,14 @@ pub(crate) fn materialize_plan(
             use rayon::prelude::*;
             tasks
                 .par_iter()
-                .map(|(dep_path, pkg_dir, pkg)| {
+                .map(|(idx, dep_path, pkg_dir, pkg)| {
+                    let node = &plan.nodes[*idx];
                     materialize_hoisted_node(
                         linker,
                         dep_path,
                         pkg_dir.clone(),
+                        &node.children,
+                        node.parent.is_none_or(|parent| reused[parent]),
                         pkg,
                         package_indices,
                         root_dir,
@@ -1101,8 +1173,9 @@ pub(crate) fn materialize_plan(
                 .collect()
         });
 
-        for result in results {
+        for ((idx, ..), result) in tasks.iter().zip(results) {
             let outcome = result?;
+            reused[*idx] = outcome.reused;
             stats.files_linked += outcome.stats.files_linked;
             stats.packages_linked += outcome.stats.packages_linked;
             // Reused placements land here. Dropping this made a relink that
@@ -1111,6 +1184,9 @@ pub(crate) fn materialize_plan(
             // that legitimately had nothing to materialize failed the install.
             stats.packages_cached += outcome.stats.packages_cached;
             if let Some((dep_path, pkg_dir)) = outcome.placement {
+                if !outcome.reused {
+                    stats.hoisted_refilled.insert(dep_path.clone());
+                }
                 placements.record(&dep_path, pkg_dir);
             }
         }
