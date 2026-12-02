@@ -454,6 +454,14 @@ export function isDependency(url) {
   }
 }
 
+// Whether Nub's hooks compile the file at `url`: TypeScript, JSX, and an extension a
+// project `loader` maps to them, outside node_modules. The `import()` classifiers
+// below decide by it what `require()` and `import` will load; the hooks keep their
+// own copy of the same test on their hot path.
+export function nubCompiles(url) {
+  return TRANSPILE_EXTS.has(extname(url)) && !isDependency(url);
+}
+
 export function fileExists(filePath) {
   const s = statSync(filePath, { throwIfNoEntry: false });
   return s !== undefined && s.isFile();
@@ -832,7 +840,7 @@ export function importLoadsCommonJs(file) {
   const url = pathToFileURL(file).href;
   const ext = extname(url);
   if (ext in dataExtsFor(url)) return false;
-  if (!TRANSPILE_EXTS.has(ext)) return nodeFileFormat(url) === "commonjs";
+  if (!nubCompiles(url)) return nodeFileFormat(url) === "commonjs";
   try {
     const source = readFileSync(file, "utf8");
     const pkgType = ext === ".mts" || ext === ".cts" ? undefined : getPackageType(dirname(file));
@@ -862,7 +870,7 @@ export function requiredModuleImports(file, requireEsm) {
   __ensureBuiltins();
   const url = pathToFileURL(file).href;
   const ext = extname(url);
-  const typescript = TRANSPILE_EXTS.has(ext);
+  const typescript = nubCompiles(url);
   if (!typescript) {
     if (ext in dataExtsFor(url)) return { esm: false, imports: [] };
     const format = nodeFileFormat(url);
@@ -874,9 +882,11 @@ export function requiredModuleImports(file, requireEsm) {
   try { source = readFileSync(file, "utf8"); } catch { return null; }
   const info = detectModuleInfo(file, source, typescript ? langFor(ext) : undefined);
   // What Nub's loader does for a JavaScript ES module, `require(esm)` skips: an
-  // attribute on its import (a `text` import) and syntax Nub lowers.
+  // attribute on its import (a `text` import), and syntax Nub lowers outside
+  // node_modules.
   if (info.blocksCommonjs) return null;
-  if (!typescript && (info.importAttributes || info.transformableSyntax || info.hasDecorators)) return null;
+  if (!typescript && info.importAttributes) return null;
+  if (!typescript && (info.transformableSyntax || info.hasDecorators) && !isDependency(url)) return null;
   return { esm: !typescript, imports: info.imports ?? [] };
 }
 
@@ -926,7 +936,7 @@ export function esmImportFile(request, parentPath) {
   file = cjsRealPath(file);
   const url = pathToFileURL(file).href;
   const ext = extname(url);
-  if (TRANSPILE_EXTS.has(ext) || ext in dataExtsFor(url)) return null;
+  if (nubCompiles(url) || ext in dataExtsFor(url)) return null;
   return ext === ".js" || ext === ".mjs" || ext === ".cjs" ? file : null;
 }
 
@@ -964,7 +974,7 @@ export function requireLoadsEsModule(file, commonJsForRequire) {
   if (!isAbsolute(file)) return false;
   const url = pathToFileURL(file).href;
   const ext = extname(url);
-  if (TRANSPILE_EXTS.has(ext)) return requireTargetIsEsm(file, ext, { commonJsForRequire });
+  if (nubCompiles(url)) return requireTargetIsEsm(file, ext, { commonJsForRequire });
   const format = nodeFileFormat(url);
   return format === "module" || format === "wasm";
 }
