@@ -1,5 +1,0 @@
-{
-  "title": "Runtime",
-  "defaultOpen": false,
-  "pages": ["index", "typescript", "jsx", "decorators", "resolution", "fetch-handler", "env", "varlock", "loaders", "modern-apis", "workers", "web-storage", "threadpool", "debugging"]
-}

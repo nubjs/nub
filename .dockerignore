@@ -917,15 +917,8 @@ yarn-*.log
 yarn.lock
 !.cargo
 !.npmrc
-!@js-temporal/polyfill
-!@oxc-project/runtime
-!@petamoriken/float16
-!@types/node
 !crates/nub-native/.cargo
-!jsbi
-!lodash
+!docs/content/docs
 !tests/docker-smoke
-!undici-types
-!urlpattern-polyfill
 !vendor/aube/.cargo
 ### finished auto generated using `untracked`

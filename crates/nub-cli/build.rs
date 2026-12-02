@@ -1,4 +1,4 @@
-//! Bake the user-facing docs tree (`site/content/docs/**/*.mdx`) into the binary
+//! Bake the user-facing docs tree (`docs/content/docs/**/*.mdx`) into the binary
 //! so `nub agent docs` can serve the current docs offline. A page marked
 //! `unpublished: true` is left out, as the site leaves it out.
 //!
@@ -84,14 +84,14 @@ fn main() {
     reserve_windows_main_thread_stack();
 
     let manifest_dir = manifest_dir();
-    let docs_dir = manifest_dir.join("../../site/content/docs");
+    let docs_dir = manifest_dir.join("../../docs/content/docs");
     let docs_dir = docs_dir
         .canonicalize()
         .unwrap_or_else(|e| panic!("docs dir {} not found: {e}", docs_dir.display()));
 
     if !docs_dir.is_dir() {
         panic!(
-            "nub agent docs: expected docs tree at {} (is the site/ checkout present?)",
+            "nub agent docs: expected docs tree at {} (is the docs/ checkout present?)",
             docs_dir.display()
         );
     }

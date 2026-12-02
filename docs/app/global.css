@@ -1,0 +1,243 @@
+@import 'darjeeling/style.css';
+
+@theme {
+  --font-display: 'Encode Sans', 'Encode Sans Fallback', ui-sans-serif, system-ui, sans-serif;
+  --color-ember: #ff5d3b;
+  --color-acid: #4fe173;
+  --color-sky: #7bb0ff;
+  --color-orchid: #c9a3ff;
+  --color-pink: #ff6fb5;
+}
+
+:root {
+  --font-text: 'Encode Sans', 'Encode Sans Fallback';
+  --font-code: 'Geist Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  --font-hand: 'Caveat', 'Caveat Fallback';
+
+  --color-fd-background: #faf7f0;
+  --color-fd-foreground: #1a1714;
+  --color-fd-headings: #1a1714;
+  --color-fd-muted: #efe9dd;
+  --color-fd-muted-foreground: #6b6358;
+  --color-fd-popover: #fffdf8;
+  --color-fd-popover-foreground: #1a1714;
+  --color-fd-card: #fffdf8;
+  --color-fd-card-foreground: #1a1714;
+  --color-fd-border: #e4dccb;
+  --color-fd-primary: #d6431f;
+  --color-fd-primary-foreground: #fffdf8;
+  --color-fd-secondary: #efe9dd;
+  --color-fd-secondary-foreground: #1a1714;
+  --color-fd-accent: #efe9dd;
+  --color-fd-accent-foreground: #1a1714;
+  --color-fd-ring: #d6431f;
+
+  --dk-accent: #d6431f;
+  --dk-code-size: 12.5px;
+
+  --color-ember: #b33210;
+  --color-acid: #0f7a29;
+  --color-sky: #1f5fb0;
+  --color-orchid: #6d28d9;
+  --color-pink: #bd3576;
+
+  --status-warn: #92400e;
+  --status-bad: #b91c1c;
+  --status-ok: #047857;
+
+  --nub-code-background: #0b0a08;
+  --nub-code-foreground: #ece6d8;
+  --nub-code-muted: #9f988c;
+  --nub-code-border: #2a2620;
+  --nub-code-hairline: color-mix(in srgb, var(--nub-code-foreground) 16%, transparent);
+  --nub-code-track: color-mix(in srgb, var(--nub-code-foreground) 14%, transparent);
+  --nub-code-bar-muted: color-mix(in srgb, var(--nub-code-foreground) 68%, transparent);
+}
+
+.dark {
+  --color-fd-background: #100f0d;
+  --color-fd-foreground: #ece6d8;
+  --color-fd-headings: #f3eee2;
+  --color-fd-muted: #1b1916;
+  --color-fd-muted-foreground: #aba297;
+  --color-fd-popover: #161410;
+  --color-fd-popover-foreground: #ece6d8;
+  --color-fd-card: #16140f;
+  --color-fd-card-foreground: #ece6d8;
+  --color-fd-border: #2a2620;
+  --color-fd-primary: #ff5d3b;
+  --color-fd-primary-foreground: #160c08;
+  --color-fd-secondary: #1d1a15;
+  --color-fd-secondary-foreground: #ece6d8;
+  --color-fd-accent: #221e18;
+  --color-fd-accent-foreground: #f3eee2;
+  --color-fd-ring: #ff5d3b;
+
+  --dk-accent: #ff5d3b;
+
+  --color-ember: #ff5d3b;
+  --color-acid: #4fe173;
+  --color-sky: #7bb0ff;
+  --color-orchid: #c9a3ff;
+  --color-pink: #ff6fb5;
+
+  --status-warn: #fbbf24;
+  --status-bad: #f87171;
+  --status-ok: #34d399;
+}
+
+/* Wordmark (`components/brand.tsx`): `nub.` with an ember period. */
+.nub-brand {
+  display: inline-flex;
+  align-items: baseline;
+  font-family: var(--font-display);
+  font-size: 1.375rem;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1;
+  color: var(--color-fd-headings);
+  text-decoration: none;
+}
+
+/* Widen the left page list so command titles + mono command chips
+   ("Package meta-manager" + `nub pm`, "Package manager" + `nub install`)
+   sit comfortably on one line without wrapping. */
+@media (min-width: 64rem) {
+  #nd-docs-layout[data-dk-pages] {
+    --fd-sidebar-width: 268px !important;
+  }
+}
+
+@media (min-width: 80rem) {
+  #nd-docs-layout[data-dk-pages] {
+    --fd-sidebar-width: 296px !important;
+  }
+}
+
+/* Always-dark vesper code panels across light and dark themes. */
+.nub-code-panel {
+  background: var(--nub-code-background);
+  border-color: var(--nub-code-border);
+  color: var(--nub-code-foreground);
+  box-shadow: 0 30px 80px -40px rgb(0 0 0 / 0.9);
+}
+
+.nub-code-panel,
+#nd-page figure.shiki {
+  --color-ember: #ff5d3b;
+  --color-acid: #4fe173;
+  --color-sky: #7bb0ff;
+  --color-orchid: #c9a3ff;
+  --color-pink: #ff6fb5;
+}
+
+.nub-code-separator,
+.nub-code-row-border {
+  border-color: var(--nub-code-hairline);
+}
+
+.nub-code-fg {
+  color: var(--nub-code-foreground);
+}
+
+.nub-code-muted {
+  color: var(--nub-code-muted);
+}
+
+.nub-code-track {
+  background: var(--nub-code-track);
+}
+
+.nub-code-bar-muted {
+  background: var(--nub-code-bar-muted);
+}
+
+.nub-code-link:hover {
+  color: var(--nub-code-foreground);
+}
+
+.nub-code-panel .text-fd-foreground {
+  color: var(--nub-code-foreground);
+}
+
+.nub-code-panel .text-fd-muted-foreground {
+  color: var(--nub-code-muted);
+}
+
+#nd-page figure.shiki {
+  background: var(--nub-code-background);
+  border-color: var(--nub-code-border);
+  color: var(--nub-code-foreground);
+  box-shadow: 0 18px 45px -34px rgb(0 0 0 / 0.85), 0 1px 2px rgb(0 0 0 / 0.24);
+}
+
+#nd-page figure.shiki > div:first-child:has(figcaption) {
+  border-color: var(--nub-code-border);
+  color: var(--nub-code-muted);
+}
+
+#nd-page figure.shiki :is(pre, code, .line) {
+  color: var(--nub-code-foreground);
+}
+
+#nd-page figure.shiki button {
+  color: var(--nub-code-muted);
+}
+
+#nd-page figure.shiki button:hover {
+  color: var(--nub-code-foreground);
+}
+
+/* Lift vesper's low-contrast comment token to clear WCAG AA against #0b0a08. */
+#nd-page pre span[style*='#8B8B8B94'],
+#nd-page pre span[style*='#6A737D'],
+#nd-page pre span[style*='#6a737d'] {
+  color: var(--nub-code-muted) !important;
+}
+
+/* ```diff fences (shiki-diff.ts). */
+#nd-page figure.shiki .line[data-diff],
+#nd-page figure.shiki .line[data-diff] span {
+  color: var(--nub-code-foreground);
+}
+#nd-page figure.shiki .line[data-diff='add'] {
+  background: rgba(63, 185, 110, 0.14);
+  box-shadow: inset 2px 0 0 rgba(63, 185, 110, 0.65);
+}
+#nd-page figure.shiki .line[data-diff='remove'] {
+  background: rgba(240, 98, 98, 0.13);
+  box-shadow: inset 2px 0 0 rgba(240, 98, 98, 0.6);
+}
+
+/* ```console / shell fences with `$ ` prompts (shiki-console.ts). */
+#nd-page pre .line .console-prompt {
+  color: var(--color-ember) !important;
+  user-select: none;
+}
+#nd-page pre .line[data-cmd] span:not(.console-prompt) {
+  color: var(--nub-code-foreground) !important;
+}
+#nd-page pre .line[data-output] span {
+  color: var(--nub-code-muted) !important;
+}
+
+/* ```ansi fences (shiki-ansi.ts). */
+#nd-page code[data-ansi] {
+  --shiki-light-bg: initial;
+  --shiki-dark-bg: initial;
+}
+#nd-page code[data-ansi] span {
+  background-color: var(--shiki-light-bg);
+  font-weight: var(--shiki-light-font-weight);
+  text-decoration: var(--shiki-light-text-decoration);
+}
+.dark #nd-page code[data-ansi] span {
+  background-color: var(--shiki-dark-bg);
+  font-weight: var(--shiki-dark-font-weight);
+  text-decoration: var(--shiki-dark-text-decoration);
+}
+
+/* Keep the code-block inside a Callout on the same dark vesper ground. */
+#nd-page .dk-callout-body figure.shiki {
+  background: var(--nub-code-background);
+}

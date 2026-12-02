@@ -11,7 +11,7 @@
 //!   slugs ARE the in-doc link hrefs (`/docs/runtime/decorators`, …), so an agent
 //!   can take a markdown link target and plug it straight into `--page`. `--page
 //!   <path>` prints one page's full markdown; `--list`/`--toc` prints just the
-//!   TOC. Every published page of the docs tree (`site/content/docs/**/*.mdx`) is
+//!   TOC. Every published page of the docs tree (`docs/content/docs/**/*.mdx`) is
 //!   baked in at build time, so an agent can pull the current docs with no network.
 //! - `skill` — prints the evergreen agent skill (`site/public/skill.md`, also
 //!   served at https://nubjs.com/skill.md) for the agent to install itself.
@@ -43,7 +43,7 @@ mod baked {
 }
 use baked::DOCS;
 
-/// The canonical slug for the docs index page (`site/content/docs/index.mdx`,
+/// The canonical slug for the docs index page (`docs/content/docs/index.mdx`,
 /// served at `/docs`).
 const INDEX_SLUG: &str = "/docs";
 
@@ -294,7 +294,7 @@ mod tests {
         // keyed by the `/docs/...` URL path it is linked by internally (so a
         // markdown link target is a valid `--page` argument), with the title
         // lifted out of the frontmatter and the frontmatter stripped from the
-        // body. The expectation is DERIVED from `site/content/docs` rather than
+        // body. The expectation is DERIVED from `docs/content/docs` rather than
         // pinned here, so a docs move is a docs-only change and never a Rust one
         // — a pinned list once dragged the full Rust matrix onto every docs
         // restructure. Comparing whole tuples, not just slugs, also catches a
@@ -308,7 +308,7 @@ mod tests {
         let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-        let docs_dir = manifest_dir.join("../../site/content/docs");
+        let docs_dir = manifest_dir.join("../../docs/content/docs");
         let mut expected = Vec::new();
         collect_pages(&docs_dir, &docs_dir, &mut expected);
         expected.sort();
@@ -327,7 +327,7 @@ mod tests {
         let expected_slugs: Vec<&str> = expected.iter().map(|(s, _, _)| s.as_str()).collect();
         assert_eq!(
             baked_slugs, expected_slugs,
-            "baked slugs must match the tree under site/content/docs (stale bake or slug rule drift)"
+            "baked slugs must match the tree under docs/content/docs (stale bake or slug rule drift)"
         );
         for ((slug, title, body), (_, want_title, want_body)) in baked.iter().zip(&expected) {
             assert_eq!(
