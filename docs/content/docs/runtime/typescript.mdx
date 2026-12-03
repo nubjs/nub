@@ -120,7 +120,7 @@ These files stay ES modules:
 - files that use top-level `await` or `import.meta`
 - every file under `@nubjs/runner/esm`, which installs no `require()` hooks
 - every file on Node versions below 22.15
-- every file on Node 22.15 to 24.11 when another `--import` or `--loader` flag is set
+- every file on Node 22.15 to 24.11, or 25.0 to 25.1, when another `--import` or `--loader` flag is set
 
 Default imports follow `esModuleInterop`, as in `tsc`. When the tsconfig leaves it unset, Nub uses the installed TypeScript's default, which is off in TypeScript 5 and on from 6.
 

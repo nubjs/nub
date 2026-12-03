@@ -144,7 +144,7 @@
       ],
       "stdout": "XFORMED",
       "since": "20.19.0",
-      "before": "24.12.0"
+      "worker": true
     },
     {
       "name": "an entry exporting a function named fetch runs and exits",
@@ -1174,10 +1174,7 @@
         "20.11.0",
         "22.13.0"
       ],
-      "older": [
-        "24.12.0",
-        "1 2 micro tick a ran a then"
-      ]
+      "worker": "1 2 micro tick a ran a then"
     },
     {
       "name": "import() of a YAML or TOML file reads like JSON",
@@ -1617,7 +1614,7 @@
         "main.ts"
       ],
       "stdout": "main true",
-      "since": "24.12.0"
+      "worker": false
     },
     {
       "name": "a commonjs project beside an --import runs as ES modules where Nub's hooks run in a loader thread",
@@ -1634,10 +1631,7 @@
         "main.ts"
       ],
       "stdout": "function 1",
-      "older": [
-        "24.12.0",
-        "undefined 1"
-      ]
+      "worker": "undefined 1"
     },
     {
       "name": "an .mts imports TypeScript through a symlink to a directory outside the project",

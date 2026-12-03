@@ -5,9 +5,11 @@
 //! standalone loader, on the Node on `PATH` and each pinned Node CI installs.
 //!
 //! A case may name a Node range (`since`, `before`), expect another output below a Node
-//! version (`older`: where Nub's hooks run in a loader thread, a `"module": "commonjs"`
-//! file runs as an ES module and prints what it printed then), need `require()` of an
-//! ES module (`requireEsm`), compare only the lines containing `grep`, carry a second
+//! version (`older`: where Nub's hooks run in a loader worker, a `"module": "commonjs"`
+//! file runs as an ES module and prints what it printed then), say what it does where
+//! its `--import` puts Nub's hooks in a loader worker (`worker`: another output, or `true`
+//! or `false` to run only there or only elsewhere), need `require()` of an ES module
+//! (`requireEsm`), compare only the lines containing `grep`, carry a second
 //! command line over the same files (`also`), link directories (`links`, Unix only), name
 //! the standalone loader's entry (`loader`, preloaded with `--require` when it is a
 //! `.cjs` file), set environment variables (`env`), opt out of the standalone loader or
@@ -42,6 +44,13 @@ fn parse_version(text: &str) -> (u32, u32, u32) {
         parts.next().unwrap_or(0),
         parts.next().unwrap_or(0),
     )
+}
+
+/// Whether another `--import` puts Nub's hooks in a loader worker on this Node: below
+/// 24.12, and on 25.0 to 25.1, where a `registerHooks` hook can't run beside a
+/// `module.register()` one (`nodeHookComposeBroken` in runtime/preload-common.cjs).
+fn worker_beside_import(version: (u32, u32, u32)) -> bool {
+    version < (24, 12, 0) || ((25, 0, 0)..(25, 2, 0)).contains(&version)
 }
 
 fn path_with(dir: Option<&Path>) -> std::ffi::OsString {
@@ -254,17 +263,22 @@ fn programs_that_ran_before_the_commonjs_emit_still_run() {
                     .iter()
                     .any(|v| v.as_str().map(parse_version) == Some(leg.version))
             });
+            let worker = worker_beside_import(leg.version);
             if !at_least("since")
                 || !below
                 || (case["requireEsm"] == true && !leg.require_esm)
                 || (leg.extra && !named)
+                || case["worker"].as_bool().is_some_and(|only| only != worker)
             {
                 continue;
             }
-            let older = case["older"]
-                .as_array()
-                .filter(|older| leg.version < parse_version(older[0].as_str().unwrap()))
-                .map(|older| older[1].clone());
+            let older = match &case["worker"] {
+                Value::String(_) if worker => Some(case["worker"].clone()),
+                _ => case["older"]
+                    .as_array()
+                    .filter(|older| leg.version < parse_version(older[0].as_str().unwrap()))
+                    .map(|older| older[1].clone()),
+            };
             let mut runners = vec![false];
             if cfg!(unix) && case["standalone"] != false {
                 runners.push(true);
