@@ -167,10 +167,53 @@ function dataUrlMimeToFormat(mime) {
 // Returns true when `url` is a `data:` URL whose MIME maps to no module format —
 // i.e. the case where Node would ultimately throw ERR_UNKNOWN_MODULE_FORMAT.
 function unknownDataUrlFormat(url) {
+  // With no comma Node's load refuses the URL itself (ERR_INVALID_URL) first.
+  if (url.indexOf(",") === -1) return false;
   // Strip the `data:` scheme; Node parses the pathname (everything after `data:`).
-  const m = /^([^/]+\/[^;,]+)(?:[^,]*?)(;base64)?,/.exec(url.slice(5));
+  const m =/^([^/]+\/[^;,]+)(?:[^,]*?)(;base64)?,/.exec(url.slice(5));
   const mime = m ? m[1] : null;
   return dataUrlMimeToFormat(mime) === null;
+}
+
+// What Node's default load gives a `data:` URL: the body by the WHATWG data URL
+// processor (percent-decoded, then base64-decoded when the MIME ends in `;base64`) and
+// the format its MIME maps to. A URL with no comma throws Node's ERR_INVALID_URL, as
+// Node's load does.
+function loadDataUrl(url, context) {
+  const { Buffer } = getBuiltin("node:buffer");
+  const hash = url.indexOf("#");
+  const input = (hash === -1 ? url : url.slice(0, hash)).slice(5);
+  const comma = input.indexOf(",");
+  if (comma === -1) {
+    try {
+      new URL("");
+    } catch (err) {
+      err.input = url;
+      throw err;
+    }
+  }
+  let mime = input.slice(0, comma).trim();
+  const encoded = Buffer.from(input.slice(comma + 1), "utf8");
+  const bytes = [];
+  for (let i = 0; i < encoded.length; i++) {
+    const hex = encoded[i] === 0x25 && i + 2 < encoded.length
+      ? String.fromCharCode(encoded[i + 1], encoded[i + 2]) : "";
+    if (/^[0-9a-f]{2}$/i.test(hex)) {
+      bytes.push(parseInt(hex, 16));
+      i += 2;
+    } else {
+      bytes.push(encoded[i]);
+    }
+  }
+  let source = Buffer.from(bytes);
+  const base64 = /;\s*base64$/i.exec(mime);
+  if (base64) {
+    mime = mime.slice(0, base64.index);
+    source = Buffer.from(source.toString("latin1").replace(/[\t\n\f\r ]/g, ""), "base64");
+  }
+  const m = /^([^/]+\/[^;,]+)(?:[^,]*?)(;base64)?,/.exec(url.slice(5));
+  const format = context?.format ?? dataUrlMimeToFormat(m ? m[1] : null) ?? undefined;
+  return { format, source, shortCircuit: true };
 }
 
 // Yarn PnP API handle, fetched lazily via Node's `module.findPnpApi`. `.pnp.cjs`
@@ -748,8 +791,11 @@ function loaderWorkerAvailable() {
 // `userAsyncLoaderActive()` flag: the very FIRST throwing resolution is the loader
 // module's own specifier, resolved DURING `module.register` before the detector flag is
 // observable, so the flag is false exactly when recovery is needed. The error code +
-// message is the reliable signal. (Node 24.12+/25.2+/26 implement these methods, so the
-// stub never throws there and this never fires.)
+// message is the reliable signal. Inside the hook thread itself the same default step
+// meets the thread's own hooks object, which has no synchronous methods at all, so every
+// ES module resolve and load there takes this recovery, the user's hook module and its
+// `data:` imports included. (nodejs/node#60380, in 24.12+/25.2+/26, gives the default
+// step Node's own synchronous resolve and load, so this never fires there.)
 function isAsyncLoaderSyncStub(err) {
   if (!err || typeof err.message !== "string") return false;
   // Two shapes across the affected Node band: (a) the method exists but is a stub that
@@ -1113,8 +1159,11 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
   // (nub's own moduleFormatFor — the same source-of-truth as the transpile path). For a
   // transpilable TS/JSX file outside node_modules, route through nub's transpiler; for a
   // data-extension, through loadData; otherwise hand back raw source with the derived
-  // format. Returns null if it cannot (caller re-throws). A CJS result keeps source:null
-  // and hands off to the native CommonJS loader, matching the default-load contract.
+  // format, by Node's own rules where they decide it (`nodeFileFormat`: a `.json` file is
+  // JSON). Returns null if it cannot (caller re-throws). A CJS result hands off to the
+  // native CommonJS loader: with no source, matching the default-load contract, or where
+  // the validator refuses that, as `commonjs-sync` with the file's bytes, which is the
+  // same loader with a real `require.cache`.
   function loadViaDisk(url, ext, context) {
     try {
       const path = fileURLToPath(url);
@@ -1132,8 +1181,13 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       const { readFileSync } = getBuiltin("node:fs");
       const source = readFileSync(path);
       const pkgType = core.getPackageType(dirname(path));
-      const format = core.moduleFormatFor(ext, pkgType, path, source.toString("utf8"));
-      if (format === "commonjs") return { format: "commonjs", source: null, responseURL: url, shortCircuit: true };
+      const format = core.nodeFileFormat(url) ??
+        core.moduleFormatFor(ext, pkgType, path, source.toString("utf8"));
+      if (format === "commonjs") {
+        return nodeLoadValidatorStrict()
+          ? { format: "commonjs-sync", source, responseURL: url, shortCircuit: true }
+          : { format: "commonjs", source: null, responseURL: url, shortCircuit: true };
+      }
       return { format, source, responseURL: url, shortCircuit: true };
     } catch {
       return null;
@@ -1304,11 +1358,9 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       // Async-loader `loadSync` stub (the load-hook twin of the resolve recovery): with a
       // USER async `module.register` loader present, nub's sync load hook forces the default
       // step onto the synchronous chain, which calls the async-hooks `loadSync` stub →
-      // ERR_METHOD_NOT_IMPLEMENTED. Recover by loading the module ourselves: read source
-      // from disk and derive the format from the URL/extension (the same source-of-truth
-      // nub's own transpile path uses), so the synchronous module-job gets real source
-      // instead of crashing. node:/data:/non-file URLs and the no-format case fall through
-      // to a re-throw (we can't synthesize those here). Re-throw anything that isn't the stub.
+      // ERR_METHOD_NOT_IMPLEMENTED. Recover by doing what Node's default load does for the
+      // three schemes it loads: `node:` builtins, `file:` source from disk, and a `data:`
+      // URL's decoded body. Any other scheme, and anything that isn't the stub, re-throws.
       if (isAsyncLoaderSyncStub(err) && typeof url === "string") {
         // Builtins: hand back the `builtin` format with no source — Node loads them
         // natively (a `node:`-scheme module the default load would have returned builtin for).
@@ -1319,6 +1371,7 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
           const recovered = loadViaDisk(url, ext, context);
           if (recovered) return recovered;
         }
+        if (url.startsWith("data:")) return loadDataUrl(url, context);
       }
       // A user `module.register` loader answers a CommonJS file with no source, and
       // where the sync validator is strict that answer throws on its way back to this

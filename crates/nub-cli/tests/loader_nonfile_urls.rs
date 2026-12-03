@@ -116,3 +116,20 @@ fn data_url_text_import_keeps_nodes_answer() {
         "expected Node's text answer (or SKIP on an old Node), got\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
+
+/// A `data:` URL with no comma has no body, so Node's load refuses the URL itself with
+/// `ERR_INVALID_URL` before it asks the MIME for a format. Nub's unknown-format check ran
+/// first and answered `ERR_UNKNOWN_MODULE_FORMAT`.
+#[test]
+fn data_url_without_a_comma_keeps_nodes_invalid_url() {
+    if !node_on_path() {
+        eprintln!("skipping data-url-no-comma: no usable node on PATH");
+        return;
+    }
+    let (stdout, stderr, code) = run_nub("data-url-no-comma.mjs");
+    assert_eq!(
+        (code, stdout.trim()),
+        (0, "CODE ERR_INVALID_URL"),
+        "stderr={stderr}"
+    );
+}

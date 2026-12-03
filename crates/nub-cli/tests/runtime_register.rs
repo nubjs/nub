@@ -1,11 +1,13 @@
 //! A `module.register` call at run time, from a `--require` preload or from the program
-//! itself, runs the program as plain Node does. On 22.15 through 24.11 a preload Nub put in
-//! `NODE_OPTIONS` also ran inside Node's hook thread and registered its sync hooks there,
-//! where they cannot compose with the loader, so the hook thread crashed: a `--require`
-//! preload exited 1 with no output, and a call from the program threw. Where Node's sync
-//! validator refuses a missing CommonJS source (through 22.22.2 and 24.11.0), an `import`
-//! of a CommonJS file then threw instead of loading it, an extensionless one included. A
-//! loader's missing source for a JSON file still fails as under Node.
+//! itself, runs the program as plain Node does. Node runs a preload Nub put in
+//! `NODE_OPTIONS` inside its hook thread too, and before 24.12 and 25.2 the default step
+//! under Nub's sync hooks there has no synchronous resolve or load: a `data:` hook module
+//! crashed that thread, so a `--require` preload exited 1 with no output. Nub's hooks stay
+//! registered there, so a hook module written in TypeScript, or importing through a
+//! tsconfig alias, loads as it did before. Where Node's sync validator refuses a missing
+//! CommonJS source (through 22.22.2 and 24.11.0), an `import` of a CommonJS file then threw
+//! instead of loading it, an extensionless one included. A loader's missing source for a
+//! JSON file still fails as under Node.
 //!
 //! Each leg runs on the Node on `PATH` and on every pinned Node CI provides.
 
@@ -218,5 +220,130 @@ fn a_runtime_register_runs_the_program_as_under_node() {
                 assert_matches_node(&expected, &actual, &what);
             }
         }
+    }
+}
+
+/// The `node` a leg runs, and its version as `[major, minor]`.
+fn node_version(node: &Path) -> [u32; 2] {
+    let out = Command::new(node)
+        .args(["-p", "process.versions.node"])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.trim().split('.').map(|p| p.parse::<u32>().unwrap());
+    [parts.next().unwrap(), parts.next().unwrap()]
+}
+
+/// A hook module registered from a `--require` preload is itself loaded in Node's hook
+/// thread, through the hooks Nub registers there. Node 24.12, 25.2 and later load it past
+/// every sync hook, and the async tier below 22.15 registers none there, so only the
+/// releases between run it through Nub. It is TypeScript with an enum, takes a value
+/// through a tsconfig alias, and imports what Node's default load serves: a CommonJS and
+/// an ES module file and package, JSON, a builtin and a `data:` URL.
+#[test]
+fn a_hook_module_registered_from_a_preload_gets_nubs_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "package.json",
+        r#"{"dependencies":{"esm-pkg":"*","cjs-pkg":"*"}}"#,
+    );
+    write(
+        root,
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    write(
+        root,
+        "src/key.ts",
+        "export const key: string = 'virtual:x';\n",
+    );
+    for (name, package, body) in [
+        (
+            "esm-pkg",
+            r#"{"type":"module","exports":"./i.js"}"#,
+            "export default 'esm-pkg';\n",
+        ),
+        (
+            "cjs-pkg",
+            r#"{"main":"i.js"}"#,
+            "module.exports = 'cjs-pkg';\n",
+        ),
+    ] {
+        let pkg = root.join("node_modules").join(name);
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("package.json"), package).unwrap();
+        std::fs::write(pkg.join("i.js"), body).unwrap();
+    }
+    write(root, "rel.mjs", "export default 'rel';\n");
+    write(root, "rel.cjs", "module.exports = 'rel-cjs';\n");
+    write(root, "data.json", "{\"n\":1}\n");
+    write(
+        root,
+        "hooks.mts",
+        r#"import { key } from "@/key";
+import rel from "./rel.mjs";
+import relCjs from "./rel.cjs";
+import esmPkg from "esm-pkg";
+import cjsPkg from "cjs-pkg";
+import data from "./data.json" with { type: "json" };
+import { sep } from "node:path";
+import fromData from "data:text/javascript,export default 'data-url'";
+enum Kind { Virtual = "virtual" }
+const line: string = [Kind.Virtual, rel, relCjs, esmPkg, cjsPkg, data.n, typeof sep, fromData].join(" ");
+export async function resolve(specifier: string, context: object, next: Function) {
+  return specifier === key
+    ? { url: "data:text/javascript,console.log(" + JSON.stringify(line) + ")", shortCircuit: true }
+    : next(specifier, context);
+}
+"#,
+    );
+    write(
+        root,
+        "preload.cjs",
+        "require('node:module').register('./hooks.mts', require('node:url').pathToFileURL(__filename));\n",
+    );
+    write(root, "main.mjs", "import 'virtual:x';\n");
+    let nub = PathBuf::from(env!("CARGO_BIN_EXE_nub"));
+    for (name, node_dir) in nodes() {
+        let node = node_dir
+            .as_ref()
+            .map_or(PathBuf::from("node"), |dir| dir.join("node"));
+        let [major, minor] = node_version(&node);
+        let through_nub = match major {
+            22 => minor >= 15,
+            23 => minor >= 5,
+            24 => minor < 12,
+            25 => minor < 2,
+            _ => false,
+        };
+        if !through_nub {
+            eprintln!(
+                "skipping the {name} leg: Node {major}.{minor} loads a hook module past sync hooks"
+            );
+            continue;
+        }
+        let actual = run(
+            &nub,
+            node_dir.as_deref(),
+            root,
+            &["--require", "./preload.cjs", "main.mjs"],
+            None,
+        );
+        assert_eq!(
+            (
+                actual.status.code(),
+                String::from_utf8_lossy(&actual.stdout).as_ref()
+            ),
+            (
+                Some(0),
+                "virtual rel rel-cjs esm-pkg cjs-pkg 1 string data-url\n"
+            ),
+            "{name}: stderr: {}",
+            String::from_utf8_lossy(&actual.stderr)
+        );
     }
 }
