@@ -615,6 +615,21 @@ let resolvingInternal = false;
 // a URL query or hash and `require()` as part of the file name.
 export const PATH_WITH_SUFFIX = /^\.{0,2}\/[^?#]*[?#]/;
 
+// The file an import of such a path names, percent-decoded, and the query and hash
+// that follow it, as Node's file URL resolution splits them. Null for any other
+// specifier; `file` is null where Node refuses the URL (an encoded `/`).
+export function suffixedImportPath(specifier, parentURL) {
+  if (!PATH_WITH_SUFFIX.test(specifier)) return null;
+  __ensureBuiltins();
+  const parent = String(parentURL || "");
+  try {
+    const url = new URL(specifier, parent.startsWith("file:") ? parent : pathToFileURL(join(process.cwd(), "/")).href);
+    return { file: fileURLToPath(url), suffix: url.href.slice(url.href.search(/[?#]/)) };
+  } catch {
+    return { file: null, suffix: "" };
+  }
+}
+
 // Resolve a specifier the way both hook tiers do. Returns `{ url, shortCircuit }`
 // to short-circuit Node's resolver, `null` to fall through to `nextResolve`, or
 // `{ redirect }` for Node to answer from installed packages (see `resolveRedirect`).
@@ -701,29 +716,27 @@ export function resolveSpec(specifier, parentURL, fromRequire = false, skipAddit
   // `require()` reads the whole string as a path. A file the URL names is Node's to
   // resolve, decoded and keyed by its real path unless symlinks are preserved. Nub
   // probes only where Node would find nothing (`./y?t=1` naming `y.ts`), from the
-  // decoded path, and keys its answer the same way.
+  // decoded path, and keys its answer the same way. An absolute path stays absolute,
+  // since the native resolver joins a relative one onto the importer's real directory
+  // under `--preserve-symlinks`, and a decoded `?` or `#` (`%3F`) gets no probing,
+  // since the native resolver would read it as a query.
   let path = specifier;
-  let suffix = "";
-  const suffixed = !fromRequire && PATH_WITH_SUFFIX.test(specifier);
-  if (suffixed) {
-    const baseDir = parentPath ? dirname(parentPath) : process.cwd();
-    let file;
-    try {
-      const url = new URL(specifier, parentPath ? parent : pathToFileURL(join(baseDir, "/")).href);
-      file = fileURLToPath(url);
-      suffix = url.href.slice(url.href.search(/[?#]/));
-    } catch {
-      return null;
+  const parts = fromRequire ? null : suffixedImportPath(specifier, parent);
+  if (parts) {
+    const { file } = parts;
+    if (file === null || probe(file)?.isFile() || /[?#]/.test(file)) return null;
+    if (specifier.startsWith("/")) {
+      path = file;
+    } else {
+      path = pathRelative(parentPath ? dirname(parentPath) : process.cwd(), file).split(pathSep).join("/");
+      if (path !== ".." && !path.startsWith("../")) path = `./${path}`;
+      if (file.endsWith(pathSep)) path += "/";
     }
-    if (probe(file)?.isFile()) return null;
-    path = pathRelative(baseDir, file).split(pathSep).join("/");
-    if (path !== ".." && !path.startsWith("../")) path = `./${path}`;
-    if (file.endsWith(pathSep)) path += "/";
   }
   const resolved = resolveTs(path, parentPath);
   if (typeof resolved === "string") {
-    const file = suffixed ? cjsRealPath(resolved, parentURL === undefined) : resolved;
-    return { url: pathToFileURL(file).href + suffix, shortCircuit: true };
+    if (!parts) return { url: pathToFileURL(resolved).href, shortCircuit: true };
+    return { url: pathToFileURL(cjsRealPath(resolved, parentURL === undefined)).href + parts.suffix, shortCircuit: true };
   }
   // `paths` targets inside installed packages that declare `exports`, for Node to
   // answer (`resolveRedirect`).

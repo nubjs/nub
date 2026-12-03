@@ -1109,6 +1109,40 @@
       }
     },
     {
+      "name": "import() of an absolute path with a query keeps it absolute under --preserve-symlinks",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "store/packages/leaf.mts": "export const v = \"store\";\n",
+        "mounted/leaf.mts": "export const v = \"mounted\";\n",
+        "store/packages/project/main.ts": "export {};\nconst show = (p: Promise<any>) => p.then((m: any) => m.v, (e: any) => e.code);\nPromise.all([show(import(process.cwd() + \"/mounted/leaf.mjs?rev=1\")), show(import(process.cwd() + \"/mounted/leaf.mjs\")), show(import(process.cwd() + \"/mounted/leaf.mts?rev=1\"))]).then((r) => console.log(r.join(\" \")));\n"
+      },
+      "args": [
+        "--preserve-symlinks",
+        "--preserve-symlinks-main",
+        "mounted/project/main.ts"
+      ],
+      "stdout": "ERR_MODULE_NOT_FOUND MODULE_NOT_FOUND mounted",
+      "links": {
+        "mounted/project": "../store/packages/project"
+      }
+    },
+    {
+      "name": "import() of a percent-encoded ? in a file name probes no extension past it",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "note?rev.mts": "export const v = \"mts\";\n",
+        "note?rev.mjs.ts": "export const v = \"mjs.ts\";\n",
+        "main.ts": "export {};\nimport(\"./note%3Frev.mjs?test\").then((m: any) => console.log(m.v), (e: any) => console.log(e.code));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "ERR_MODULE_NOT_FOUND",
+      "windows": false
+    },
+    {
       "name": "import() of a compiled file runs a turn later, as tsc's output does",
       "files": {
         "package.json": "{}",

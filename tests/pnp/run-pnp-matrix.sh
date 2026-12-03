@@ -6,6 +6,9 @@
 #   cjs          require() a CJS PnP dep                  (.pnp.cjs --require + _resolveFilename)
 #   esm-cjsdep   import a CJS PnP dep from ESM            (CJS-from-ESM sub-loader)
 #   esm-puredep  import a pure-ESM zip-stored PnP dep     (resolve hook must emit `format`)
+#   query        import a path with a `?` query           (PnP reads only the path before it)
+#   standalone-cjs  the standalone loader runs a `.ts` compiled to CommonJS
+#                (`.pnp.cjs` loads before Nub's hooks; no `format` on a `.ts`)
 #   run          `nub run` a script using a PnP dep       (compute_augmentation_env path)
 #   nubx         `nubx <bin>` for a zip-stored bin        (pnpapi resolve + require() load)
 #   node-off     `nub --node` must NOT resolve the dep    (augmentation disabled)
@@ -56,6 +59,9 @@ if [ ${#NODE_DIRS[@]} -eq 0 ]; then
 fi
 [ ${#NODE_DIRS[@]} -gt 0 ] || { echo "error: no node bin dirs to test" >&2; exit 1; }
 
+# The standalone loader from this checkout, as the file URL `--import` takes.
+LOADER="$("${NODE_DIRS[0]}/node" -p 'require("url").pathToFileURL(process.argv[1]).href' "$REPO_DIR/runtime/loader-register.mjs")"
+
 # probe <node-bin-dir> <invocation...> -> grep token; prints OK/X
 run() { ( cd "$FIXTURE" && PATH="$1:$PATH" "${@:2}" ) 2>&1; }
 # Same, but from the workspace MEMBER dir (cwd is a subdir; .pnp.cjs is at an ancestor).
@@ -84,6 +90,8 @@ $(echo "$2" | sed 's/^/    /')"
   check esm-cjsdep  "$(run "$bin" "$NUB" esm-test.mjs)"  "ESM-OK"
   check esm-puredep "$(run "$bin" "$NUB" esm-pure.mjs)"  "PURE-ESM-OK"
   check ts          "$(run "$bin" "$NUB" ts-test.ts)"    "TS-OK"
+  check query       "$(run "$bin" "$NUB" query.mts)"     "QUERY QUERY-x"
+  check standalone-cjs "$(run "$bin" node --require ./.pnp.cjs --import "$LOADER" cjs-ts/entry.ts)" "STANDALONE-CJS function"
   # Dual package: `import` must pick the ESM build, `require` the CJS build (condition
   # correctness — `import` resolving to the require build is the bug this guards).
   check dual-import "$(run "$bin" "$NUB" dual-esm.mjs)"  "DUAL-IMPORT ESM-build"

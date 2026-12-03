@@ -30,7 +30,7 @@ import "./floor-builtin.mjs";
 import {
   TRANSPILE_EXTS, PLAIN_JS_EXTS, CLOBBER_MAP, dataExtsFor,
   extname, isFileUrl, resolveSpec, nextResolveContext, nextResolveRequireSideAsync, resolveRedirectAsync, outDirSourceURL, loadTranspile, maybeTranspilePlainJs, loadData, loadTextImport, isDependency,
-  noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension, forImport, setCommonJsEmit, MANIFEST_PREFIX,
+  noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension, forImport, setCommonJsEmit, MANIFEST_PREFIX, suffixedImportPath,
 } from "./transform-core.mjs";
 import { createRequire, isBuiltin } from "node:module";
 import { existsSync } from "node:fs";
@@ -163,9 +163,12 @@ async function resolveInner(specifier, context, nextResolve) {
   // Yarn PnP: resolve deps through PnP's own resolver — identical to the fast tier,
   // via the shared helper (resolveRequest with the import conditions + format
   // detection), so dual packages resolve to their `import` build.
-  if (__pnp && !r && !isBuiltin(specifier) && !specifier.startsWith("node:")) {
+  // An import's `?` or `#` starts a URL query or hash, so PnP looks up the file
+  // before it, and the answer keeps them.
+  const parts = __pnp ? suffixedImportPath(specifier, context.parentURL) : null;
+  if (__pnp && !r && !isBuiltin(specifier) && !specifier.startsWith("node:") && parts?.file !== null) {
     try {
-      const res = pnpResolveEsm(__pnp, specifier, nextContext);
+      const res = parts ? pnpResolveEsm(__pnp, parts.file, nextContext, parts.suffix) : pnpResolveEsm(__pnp, specifier, nextContext);
       if (res) return res;
     } catch { /* fall through to Node's resolver */ }
   }

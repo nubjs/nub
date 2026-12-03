@@ -86,5 +86,20 @@ cat > script-runner.cjs <<'JS'
 const _ = require("lodash");
 console.log("SCRIPT-OK", _.kebabCase("Pnp Script Runner"));
 JS
+# An import's `?` starts a URL query, so this loads query-x.mjs, as on Yarn's own
+# ESM loader, and never the path the query spells.
+echo 'export const flavor = "QUERY-x";' > query-x.mjs
+echo 'exports.flavor = "QUERY-y";' > query-y.cjs
+cat > query.mts <<'TS'
+import { flavor } from "./query-x.mjs?a=b/../query-y.cjs";
+console.log("QUERY", flavor);
+TS
+# A `"module": "commonjs"` TypeScript entry, for the standalone loader.
+mkdir -p cjs-ts
+echo '{ "compilerOptions": { "module": "commonjs" } }' > cjs-ts/tsconfig.json
+cat > cjs-ts/entry.ts <<'TS'
+export {};
+console.log("STANDALONE-CJS", typeof require);
+TS
 
 echo "PnP fixture ready at $DEST (yarn $(corepack yarn --version), .pnp.cjs $( [ -f .pnp.cjs ] && echo present || echo MISSING ))"

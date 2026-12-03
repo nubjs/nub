@@ -22,6 +22,8 @@ nub discovers its Node from `PATH`, so `PATH="<nvm-version>/bin:$PATH" nub …` 
 | `esm-cjsdep` | `import` of a CJS dep from ESM — the CJS-from-ESM sub-loader (where PnP's fs patch is live) |
 | `esm-puredep` | `import` of a pure-ESM **zip-stored** dep — the resolve hook must emit an explicit `format`, or Node ≤20.11 mis-tags it CJS → `ERR_REQUIRE_ESM` |
 | `ts` | a `.ts` entry that imports a PnP dep — nub's transpile hook **and** PnP resolution composing (nub's core value × PnP) |
+| `query` | an import of `./x.mjs?a=b/../y.cjs` — PnP must look up the path before the `?` and keep the query, as Yarn's own ESM loader does |
+| `standalone-cjs` | `node --require ./.pnp.cjs --import <runtime/loader-register.mjs>` running a `"module": "commonjs"` `.ts` entry — the standalone loader, with `.pnp.cjs` loaded before Nub's hooks |
 | `run` | `nub run` of a script using a PnP dep — the `compute_augmentation_env` NODE_OPTIONS path |
 | `exec` | `nub exec <bin>` for a zip-stored bin — `pnpapi` resolution + `require()` load (`runtime/pnp-bin-run.cjs`). The `nubx` argv0 alias shares this path |
 | `node-off` | `nub --node` must **not** resolve the dep — proves augmentation (and PnP) is fully disabled |

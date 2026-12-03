@@ -25,10 +25,13 @@ const cwdIssuer = () => process.cwd() + sep;
 // Module format of a resolved file. `.mjs`/`.cjs` are unambiguous; a `.js` file
 // inherits its nearest package's `type`, read by walking up to package.json via the
 // zip-patched `fs` (`.pnp.cjs` patches `fs`, so reads inside `.zip` work in both
-// realms). No pnpapi needed. Defaults to "commonjs" if detection fails.
+// realms). No pnpapi needed. Defaults to "commonjs" if detection fails. Any other
+// file gets no format, so the loader decides it as without PnP: a `.ts` labelled
+// "commonjs" reads to Nub as a format another hook chose, and it steps aside.
 function formatOf(resolvedPath) {
   if (StringPrototypeEndsWith(resolvedPath, ".mjs")) return "module";
   if (StringPrototypeEndsWith(resolvedPath, ".cjs")) return "commonjs";
+  if (!StringPrototypeEndsWith(resolvedPath, ".js")) return undefined;
   let dir = dirname(resolvedPath);
   for (let i = 0; i < 16; i++) {
     try {
@@ -53,7 +56,10 @@ function formatOf(resolvedPath) {
 // `importAttributes` (`undefined` ⇒ a require, an object ⇒ an import) and apply the
 // matching default. Without this a 22.15 `require()` of a dual package would wrongly
 // get the `import` build.
-function pnpResolveEsm(api, specifier, context) {
+//
+// `suffix` is the query and hash of an import of a path that has them, which the
+// caller splits off the `specifier` before PnP reads it as a path.
+function pnpResolveEsm(api, specifier, context, suffix = "") {
   const parentURL = context && context.parentURL;
   const issuer = parentURL ? fileURLToPath(parentURL) : cwdIssuer();
   let conds = context && context.conditions;
@@ -65,7 +71,7 @@ function pnpResolveEsm(api, specifier, context) {
   for (const condition of conds) SetPrototypeAdd(conditions, condition);
   const resolved = api.resolveRequest(specifier, issuer, { conditions });
   if (!resolved) return null;
-  return { url: pathToFileURL(resolved).href, format: formatOf(resolved), shortCircuit: true };
+  return { url: pathToFileURL(resolved).href + suffix, format: formatOf(resolved), shortCircuit: true };
 }
 
 module.exports = { pnpResolveEsm, cwdIssuer };
