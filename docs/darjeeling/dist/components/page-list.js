@@ -27,16 +27,40 @@ function Groups({ list, onPick }) {
 function Foot({ list, github }) {
     return (_jsxs("div", { className: "dk-pages-foot", children: [list.linksLabel && list.links?.length ? _jsx("div", { className: "dk-pages-label", children: list.linksLabel }) : null, list.links?.map((link) => (_jsxs("a", { href: link.href, className: "dk-pages-link", children: [link.title, _jsx("span", { "aria-hidden": true, className: "dk-pages-out", children: "\u2197" })] }, link.href))), _jsx(ThemeRow, { children: _jsxs("a", { href: github, rel: "noreferrer noopener", target: "_blank", className: "dk-pages-link", children: ["GitHub", _jsx("span", { "aria-hidden": true, className: "dk-pages-out", children: "\u2197" })] }) })] }));
 }
+const SIDEBAR_STORAGE_KEY = 'dk-sidebar-collapsed';
+/** Lucide's panel-left (ISC; see THIRD_PARTY_LICENSES), matching Fumadocs' sidebar collapse control. */
+function PanelLeftIcon() {
+    return (_jsxs("svg", { viewBox: "0 0 24 24", width: "16", height: "16", fill: "none", stroke: "currentColor", strokeWidth: "1.8", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: [_jsx("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }), _jsx("path", { d: "M9 3v18" })] }));
+}
 /**
- * The left column: the name, the search field on a site with search, then the pages and after them
- * the links away from the docs, the theme switch and the note under the repository's link, all of
- * which scroll together, the name with the pages rather than pinned over them, and the foot rather
- * than pinned to the column's foot.
+ * The left column: the name (with a desktop collapse toggle), the search field on a site with
+ * search, then the pages and after them the links away from the docs and the theme switch.
+ * Collapsing sets `data-dk-sidebar-collapsed` on `<html>` (persisted in `localStorage`) and
+ * reveals a quiet top-left reopen button so the reader can bring the column back at any time.
  */
 export function PageListColumn({ list, brand, github }) {
     const scroll = useRef(null);
+    const [collapsed, setCollapsed] = useState(false);
     useLayoutEffect(() => centerCurrent(scroll.current), [list.current]);
-    return (_jsxs("aside", { id: "dk-page-list", children: [_jsxs("div", { ref: scroll, className: "dk-pages-scroll", children: [_jsx("div", { className: "dk-pages-brand", children: brand }), _jsx(SearchField, {}), _jsx(Groups, { list: list }), _jsx(Foot, { list: list, github: github })] }), _jsx("script", { dangerouslySetInnerHTML: { __html: CENTER_COLUMN_SCRIPT } })] }));
+    useEffect(() => {
+        setCollapsed(document.documentElement.hasAttribute('data-dk-sidebar-collapsed'));
+    }, []);
+    const toggle = () => {
+        const next = !document.documentElement.hasAttribute('data-dk-sidebar-collapsed');
+        if (next)
+            document.documentElement.setAttribute('data-dk-sidebar-collapsed', '');
+        else
+            document.documentElement.removeAttribute('data-dk-sidebar-collapsed');
+        try {
+            if (next)
+                localStorage.setItem(SIDEBAR_STORAGE_KEY, '1');
+            else
+                localStorage.removeItem(SIDEBAR_STORAGE_KEY);
+        }
+        catch { }
+        setCollapsed(next);
+    };
+    return (_jsxs(_Fragment, { children: [_jsxs("aside", { id: "dk-page-list", "aria-hidden": collapsed || undefined, children: [_jsxs("div", { ref: scroll, className: "dk-pages-scroll", children: [_jsxs("div", { className: "dk-pages-brand", children: [brand, _jsx("button", { type: "button", className: "dk-sidebar-toggle", "aria-label": "Hide sidebar", title: "Hide sidebar", "aria-controls": "dk-page-list", "aria-expanded": !collapsed, onClick: toggle, children: _jsx(PanelLeftIcon, {}) })] }), _jsx(SearchField, {}), _jsx(Groups, { list: list }), _jsx(Foot, { list: list, github: github })] }), _jsx("script", { dangerouslySetInnerHTML: { __html: CENTER_COLUMN_SCRIPT } })] }), _jsx("button", { type: "button", className: "dk-sidebar-reopen", "aria-label": "Show sidebar", title: "Show sidebar", "aria-controls": "dk-page-list", "aria-expanded": !collapsed, onClick: toggle, children: _jsx(PanelLeftIcon, {}) })] }));
 }
 function MenuIcon({ open }) {
     return (_jsx("svg", { viewBox: "0 0 24 24", width: "18", height: "18", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", "aria-hidden": "true", children: open ? _jsx("path", { d: "M18 6 6 18M6 6l12 12" }) : _jsx("path", { d: "M4 6h16M4 12h16M4 18h16" }) }));

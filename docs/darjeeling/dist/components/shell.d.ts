@@ -20,10 +20,16 @@ type Tree = Root;
 export type { PageList } from './page-list';
 /** The page tree `DocsShell` takes (`tree`), as `source.getPageTree()` gives it. */
 export type { Root as PageTree } from '../page-tree';
-export declare function DocsShell({ tree, title, toc, fold, centered, pages, pageTitle, brand, github, star, before, titleAside, footer, children, }: {
+export declare function DocsShell({ tree, eyebrow, title, description, headerAfter, toc, fold, centered, pages, pageTitle, brand, github, star, before, titleAside, footer, children, }: {
     /** The page tree (`source.getPageTree()`). */
     tree: Tree;
+    /** Optional parent-section breadcrumb or eyebrow rendered above the title. */
+    eyebrow?: ReactNode;
     title: ReactNode;
+    /** Optional muted lead paragraph rendered directly beneath the title. */
+    description?: ReactNode;
+    /** Optional controls rendered beneath the description (such as Copy Markdown / Open actions). */
+    headerAfter?: ReactNode;
     /** The page's table of contents (`page.data.toc`). */
     toc: TOCItemType[];
     /** The h2 anchors whose h3s stay out of the table of contents. */
