@@ -14,8 +14,12 @@
 #                `.ts` and twice under two URLs
 #
 # Below 22.15 Nub's hooks run in a loader worker, where a `"module": "commonjs"` `.ts`
-# runs as an ES module and a path with a `?` or `#` goes to PnP as it is: there the
-# query, standalone-cjs, sfx-zip* and zip-twice scenarios expect what 95138fdf4 printed.
+# runs as an ES module, as on 95138fdf4: there the query and standalone-cjs scenarios
+# expect what 95138fdf4 printed. So do sfx-zip, sfx-zip-sa and zip-twice, and there that
+# is a known failure, not the intended result: a path with a `?` or `#` inside a zip,
+# which Yarn's own loader resolves, is not found, as on 95138fdf4. Sending it to PnP from
+# the worker loaded the zip module under a second URL and broke a later import of the
+# same package by name.
 #   run          `nub run` a script using a PnP dep       (compute_augmentation_env path)
 #   nubx         `nubx <bin>` for a zip-stored bin        (pnpapi resolve + require() load)
 #   node-off     `nub --node` must NOT resolve the dep    (augmentation disabled)
@@ -116,13 +120,18 @@ $(echo "$2" | sed 's/^/    /')"
   check standalone-cjs "$(run "$bin" node --require ./.pnp.cjs --import "$LOADER" cjs-ts/entry.ts)" "$(pick "STANDALONE-CJS function" "STANDALONE-CJS undefined")"
   check zip-dynamic "$(run "$bin" "$NUB" cjs-ts/zip-dynamic.ts)" "^ZIP-DYNAMIC function$"
   check zip-static  "$(run "$bin" "$NUB" cjs-ts/zip-static.ts)"  "^ZIP-STATIC function$"
-  check zip-twice   "$(run "$bin" "$NUB" zip-twice.mjs)"         "$(pick "^ZIP-TWICE ok ok$" "^ZIP-TWICE ERR_MODULE_NOT_FOUND ok$")"
+  # An absolute POSIX path with a query; on Windows it starts with a drive letter. Below
+  # 22.15 the first import fails as on 95138fdf4 (see the header), and the second works.
+  if [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* ]]; then
+    check zip-twice "$(run "$bin" "$NUB" zip-twice.mjs)" "$(pick "^ZIP-TWICE ok ok$" "^ZIP-TWICE ERR_MODULE_NOT_FOUND ok$")"
+  fi
   for script in sfx-untyped sfx-static sfx-esm-rules sfx-once; do
     same "$script" "$(sfx node --require ./.pnp.cjs "$script.mjs")" "$(sfx "$NUB" "$script.mjs")"
   done
   same sfx-links "$(sfx node --preserve-symlinks --require ./.pnp.cjs sfx-links.mjs)" "$(sfx "$NUB" --preserve-symlinks sfx-links.mjs)"
   # Inside a zip, which Node's resolver can't read, PnP resolves the path, as Yarn's
-  # own loader does: two modules for `./leaf.mjs` and `./leaf.mjs?rev=1`.
+  # own loader does: two modules for `./leaf.mjs` and `./leaf.mjs?rev=1`. Below 22.15
+  # the suffixed path isn't found, as on 95138fdf4 (see the header).
   check sfx-zip    "$(sfx "$NUB" sfx-zip.mjs)" "$(pick "^SFX-ZIP 2 ERR_MODULE_NOT_FOUND$" "^SFX-ZIP ERR_MODULE_NOT_FOUND$")"
   check sfx-zip-sa "$(sfx node --require ./.pnp.cjs --import "$LOADER" sfx-zip.mjs)" "$(pick "^SFX-ZIP 2 ERR_MODULE_NOT_FOUND$" "^SFX-ZIP ERR_MODULE_NOT_FOUND$")"
   # An absolute POSIX path; on Windows `process.cwd()` starts with a drive letter.
