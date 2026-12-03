@@ -150,7 +150,7 @@ import { createPrompt } from "@repo/lib";
 import { format } from "#utils/format.js";
 ```
 
-Only a missing file maps, so once the package is built, Node loads its output. The entry file maps too: `nub dist/index.js` runs `src/index.ts`. Extensions map as `tsc` maps them, `.js` to `.ts` or `.tsx`, `.mjs` to `.mts` and `.cjs` to `.cts`.
+Only a missing file maps, so once the package is built, Node loads its output. The entry file maps too: `nub dist/index.js` runs `src/index.ts`. Extensions map as `tsc` maps them, `.js` to `.ts` or `.tsx`, `.mjs` to `.mts`, and `.cjs` to `.cts`.
 
 The package's own `tsconfig.json` decides, with `extends` followed. Paths in an extended config stay relative to that config, so a base shared by every package writes them with `${configDir}`:
 
@@ -163,7 +163,9 @@ The package's own `tsconfig.json` decides, with `extends` followed. Paths in an 
 }
 ```
 
-Without `rootDir`, the source root is the directory holding `tsconfig.json`, as in `tsc`. A package installed into `node_modules` never maps, while a workspace package linked there does.
+Without `rootDir`, the source root is the common directory of the files the tsconfig includes, as `tsc` infers it before 6.0. With `"include": ["src"]` that is `src`, and a file outside `include` never answers. A package installed into `node_modules` never maps, while a workspace package linked there does.
+
+A resolve hook of your own sees Node's error first, and Nub maps only what it passes on. Once mapped, the source is the answer everywhere, `import.meta.resolve()` and a `require()` inside a `try` included.
 
 ## Export conditions
 

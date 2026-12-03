@@ -1,6 +1,6 @@
 # The `.js → .ts` exports-map swap controversy
 
-- **Status:** v1, 2026-05-18, amended 2026-11-27. Bottom line: the swap is **not shipped**. tsc's own `outDir` → `rootDir` mapping, applied when a workspace package's build output is missing, **is** (see *The outDir mapping* below).
+- **Status:** v1, 2026-05-18, amended 2026-12-03. Bottom line: the swap is **not shipped**. tsc's own `outDir` → `rootDir` mapping, applied when a workspace package's build output is missing, **is** (see *The outDir mapping* below).
 - **Scope:** the "tsx trick" — silently rewriting `.js` to `.ts` when the `.js` does not exist, including inside a package's `exports` map. Distinct from the candidate-list probing in [[research/ts-extension-precedence]].
 - **Builds on:** [[research/module-resolution]], which already declares this a non-goal (this doc is the longer justification), and tsx's resolve hook, where its exports-map swap lives in source.
 
@@ -121,10 +121,14 @@ tsc's resolver maps an `exports` or `imports` target inside `outDir` back to the
 
 This is the workspace case from above, answered the way the compiler answers it rather than by guessing a sibling file. The implementation is [[crates/nub-native/src/resolve.rs#resolve_out_dir_source]].
 
-- **The rule is tsc's.** A path inside `outDir` maps to the same path under `rootDir`: `.js` to `.ts` or `.tsx`, `.mjs` to `.mts`, `.cjs` to `.cts`. Without `rootDir`, the root is the tsconfig's directory, which is tsc's default from 6.0 and what both its resolvers assume.
+- **The rule is tsc's.** A path inside `outDir` maps to the same path under `rootDir`: `.js` to `.ts` or `.tsx`, `.mjs` to `.mts`, `.cjs` to `.cts`. Only one of the program's input files answers, the ones `files`, `include` and `exclude` select, as tsc maps only those back.
+- **Without `rootDir`, the root is TypeScript 5's.** That is the common directory of the program's input files, so `"include": ["src"]` means `src`, or the config's directory under `composite` or with no inputs. TypeScript 6 takes the config's directory instead, and refuses to build a layout where the two differ until `rootDir` names one, so 5's answer is right for every config that builds on either.
 - **The target package's tsconfig decides.** tsc requires the program's own config to sit inside the package; Nub takes the config of the package that owns the target, so one workspace package importing another maps too. It also covers `main`, a subpath into an `exports`-less package, and the entry file.
 - **Paths follow `extends` as tsc reads them.** An `outDir` inherited from a monorepo root names the root's directory, where tsc emits that package. A package whose `main` names its own `build/` then has nothing to map, as under tsc.
 - **Fallback only.** Node resolves first and a built file always loads, so stale output wins over source, as it does at type-check time once built.
+- **Last, after the user's own resolvers.** A `registerHooks` hook, a `module.register` hook, or a wrapper of `Module._resolveFilename` sees Node's error first. The layer that sees Node fail records the source against that exact error object, and the outermost layer answers with it only when the same error reaches it, so a user's fallback wins and an error a hook raises itself is never mapped. A specifier with a URL scheme is never a package lookup and never maps. On the loader-worker tier the outermost layer is a fallback-only hook registered after each user registration. Below a user's `_resolveFilename` wrapper with no hook above it, as for a `require.resolve` Node does not run through the hooks, nothing offers the source.
+- **The source is the answer everywhere.** It is what the program loads, so `import.meta.resolve()` and `require.resolve()` return it, and a `require()` in a `try` that checks for an optional package loads it. The one exception is a `require()` of an ES module source on the classic loader tier, which cannot load one: Node's `MODULE_NOT_FOUND` stands there.
+- **The entry runs as its source.** `nub dist/server.js` runs `src/server.ts`, and serves its default-export `fetch` handler as `nub src/server.ts` does.
 - **Never inside `node_modules`.** The target's real path decides, so a symlinked workspace package qualifies and a published dependency keeps its declared shape. Objections 2 and 4 above do not arise.
 - **Node still evaluates the map.** The missing path comes from Node's own error: `url` on ESM's `ERR_MODULE_NOT_FOUND`, the message of a CommonJS `MODULE_NOT_FOUND` that carries `path`. Two shapes carry neither and are re-derived from `package.json`: ESM's legacy `main` failure and a CommonJS subpath. A changed error shape stops the mapping and leaves Node's error, rather than resolving something else.
 - **Node keys the source as it would the built file.** A CommonJS subpath is looked up in the directories Node searched, root by root, a `require.resolve` `paths` option included. The source then goes back through Node's own resolver, with the target's query and fragment as written, so Node's realpath step and its symlink settings decide the module's identity.
@@ -163,3 +167,4 @@ Every revision to this document, with the date and what changed.
 - 2026-07-30 — Initial publication.
 - 2026-08-28 — Trimmed to the measured findings and current behavior.
 - 2026-11-27 — **REVERSAL (partial):** the `outDir` → `rootDir` mapping tsc's resolver performs now ships as a fallback for workspace packages, scoped as described in *The outDir mapping*. The same-directory swap stays unshipped.
+- 2026-12-03 — The mapping answers after the user's own resolvers, infers a missing `rootDir` as TypeScript 5 does, and maps only the program's input files. Resolution APIs and an unbuilt entry's fetch handler use the source.

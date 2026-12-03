@@ -122,8 +122,8 @@ struct Loaded {
     content_mappers: Vec<ContentMapper>,
     /// This config's own project `references`, resolved to config file paths.
     references: Vec<String>,
-    /// `outDir` and its source root, see [`emit_dirs`].
-    emit_dirs: Option<EmitDirs>,
+    /// `outDir`, `rootDir` and the program, see [`emit_dirs`].
+    emit: Option<EmitConfig>,
     /// Problems found while parsing this config, already rendered for a user.
     /// Empty on a clean parse. A config that reaches here with entries still
     /// carries whatever options DID resolve — see [`build_loaded`].
@@ -218,17 +218,38 @@ pub fn custom_conditions(dir: &str, explicit: Option<&str>) -> Vec<String> {
     load_for_dir(dir, explicit).custom_conditions.clone()
 }
 
-/// Where one tsconfig emits JavaScript, and the source directory that output mirrors.
+/// Where one tsconfig emits JavaScript, the source directory that output mirrors, and
+/// which files are the program's inputs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmitDirs {
     /// The merged `outDir`, absolute.
     pub out_dir: String,
-    /// The merged `rootDir`, absolute. Without one it is the config's own directory,
-    /// which is `tsc`'s default from TypeScript 6.0 on and what its resolver assumes
-    /// when it maps an output path back to source (`tryLoadInputFileForPath`).
-    /// TypeScript 5.x inferred the common directory of the input files instead, and
-    /// 6.0 made that layout an error unless `rootDir` names it.
+    /// The merged `rootDir`, absolute. Without one it is what TypeScript 5 infers, the
+    /// common directory of the program's input files ([`program_root`]), or the
+    /// config's own directory under `composite` or with no inputs. TypeScript 6 takes
+    /// the config's directory instead, and refuses to build a layout where the two
+    /// differ until `rootDir` names one, so 5's answer is right for every config that
+    /// builds on either.
     pub root_dir: String,
+    program: Program,
+}
+
+impl EmitDirs {
+    /// Is `file` one of the program's inputs? Only those map back from an output, as in
+    /// `tsc`, so a stray `index.ts` beside a config that includes `src` never answers.
+    pub fn compiles(&self, file: &str) -> bool {
+        self.program.contains(file)
+    }
+}
+
+/// [`EmitDirs`] as read from the config, before any `rootDir` is inferred.
+#[derive(Clone, Debug)]
+struct EmitConfig {
+    out_dir: String,
+    root_dir: Option<String>,
+    composite: bool,
+    dir: String,
+    program: Program,
 }
 
 /// The emit directories of the config file at `config_path` (not the one governing a
@@ -236,24 +257,320 @@ pub struct EmitDirs {
 /// parse. An inherited `outDir` or `rootDir` resolves against the config that
 /// declares it, as in `tsc`.
 pub fn emit_dirs(config_path: &str) -> Option<EmitDirs> {
-    load_for_dir(&parent_dir(config_path), Some(config_path))
-        .emit_dirs
-        .clone()
+    let loaded = load_for_dir(&parent_dir(config_path), Some(config_path));
+    let emit = loaded.emit.as_ref()?;
+    let root_dir = match &emit.root_dir {
+        Some(root) => root.clone(),
+        None if emit.composite => emit.dir.clone(),
+        None => program_root(config_path, &emit.program).unwrap_or_else(|| emit.dir.clone()),
+    };
+    Some(EmitDirs {
+        out_dir: emit.out_dir.clone(),
+        root_dir,
+        program: emit.program.clone(),
+    })
 }
 
-fn read_emit_dirs(co: &Map<String, Value>, config_path: &str) -> Option<EmitDirs> {
-    let dir = parent_dir(config_path);
+fn read_emit_config(
+    config: &Value,
+    co: &Map<String, Value>,
+    config_path: &str,
+) -> Option<EmitConfig> {
+    let dir = normalize_lexical(Path::new(&parent_dir(config_path)));
     // Both are relative to `dir` by now: `parse_tsconfig` and the `extends` merge
     // rewrite them that way, `${configDir}` included.
     let out_dir = co.get("outDir").and_then(Value::as_str)?;
-    let root_dir = co.get("rootDir").and_then(Value::as_str).map_or_else(
-        || normalize_lexical(Path::new(&dir)),
-        |r| path_resolve(&dir, r),
-    );
-    Some(EmitDirs {
+    Some(EmitConfig {
         out_dir: path_resolve(&dir, out_dir),
-        root_dir,
+        root_dir: co
+            .get("rootDir")
+            .and_then(Value::as_str)
+            .map(|r| path_resolve(&dir, r)),
+        composite: co.get("composite").and_then(Value::as_bool) == Some(true),
+        program: Program::read(config, co, &dir),
+        dir,
     })
+}
+
+/// The input files of one config's program, as `tsc` collects them
+/// (`getFileNamesFromConfigSpecs`): each `files` entry, and each file `include`
+/// matches that `exclude` does not, with a TypeScript extension, or a JavaScript one
+/// under `allowJs`. Without `files` or `include`, `include` is `**/*`; without
+/// `exclude`, it is the `outDir` and `declarationDir`. A wildcard never matches a name
+/// starting with `.`, or a `node_modules`, `bower_components` or `jspm_packages`
+/// directory. Patterns are kept as absolute path segments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Program {
+    files: Vec<String>,
+    include: Vec<Vec<String>>,
+    exclude: Vec<Vec<String>>,
+    allow_js: bool,
+}
+
+const IMPLICITLY_EXCLUDED: [&str; 3] = ["node_modules", "bower_components", "jspm_packages"];
+
+impl Program {
+    fn read(config: &Value, co: &Map<String, Value>, dir: &str) -> Program {
+        let specs = |field: &str| -> Option<Vec<String>> {
+            config.get(field).and_then(Value::as_array).map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+        };
+        let files = specs("files");
+        let include = specs("include").unwrap_or_else(|| {
+            if files.is_some() {
+                Vec::new()
+            } else {
+                vec!["**/*".to_string()]
+            }
+        });
+        let exclude = specs("exclude").unwrap_or_else(|| {
+            ["outDir", "declarationDir"]
+                .iter()
+                .filter_map(|key| co.get(*key).and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        });
+        Program {
+            files: files
+                .unwrap_or_default()
+                .iter()
+                .map(|f| path_resolve(dir, f))
+                .collect(),
+            include: include
+                .iter()
+                .map(|spec| {
+                    let mut segs = segments(&path_resolve(dir, spec));
+                    // A last segment with no wildcard and no extension names a directory.
+                    if segs
+                        .last()
+                        .is_some_and(|last| !last.contains(['.', '*', '?']))
+                    {
+                        segs.push("**".to_string());
+                        segs.push("*".to_string());
+                    }
+                    segs
+                })
+                .collect(),
+            exclude: exclude
+                .iter()
+                .map(|spec| segments(&path_resolve(dir, spec)))
+                .collect(),
+            allow_js: co.get("allowJs").and_then(Value::as_bool) == Some(true),
+        }
+    }
+
+    fn contains(&self, file: &str) -> bool {
+        let file = normalize_lexical(Path::new(file));
+        if self.files.contains(&file) {
+            return true;
+        }
+        let segs = segments(&file);
+        let path: Vec<&str> = segs.iter().map(String::as_str).collect();
+        self.has_input_extension(&file)
+            && self.include.iter().any(|p| glob_match(&path, p, false))
+            && !self.excludes(&path)
+    }
+
+    fn excludes(&self, path: &[&str]) -> bool {
+        self.exclude.iter().any(|p| glob_match(path, p, true))
+    }
+
+    fn has_input_extension(&self, file: &str) -> bool {
+        let ts = [".ts", ".tsx", ".mts", ".cts"];
+        let js = [".js", ".jsx", ".mjs", ".cjs"];
+        ts.iter().any(|ext| file.ends_with(ext))
+            || (self.allow_js && js.iter().any(|ext| file.ends_with(ext)))
+    }
+}
+
+/// `path` split on `/` (and `\` on Windows), the root kept as a leading empty segment.
+fn segments(path: &str) -> Vec<String> {
+    slash(path).split('/').map(str::to_string).collect()
+}
+
+/// `tsc`'s wildcard match of `path` against a pattern. An `exclude` pattern matches
+/// the path or any directory above it, and its wildcards match any name; an `include`
+/// pattern matches the whole path, and its wildcards spare the names above.
+fn glob_match(path: &[&str], pattern: &[String], exclude: bool) -> bool {
+    let Some((first, rest)) = pattern.split_first() else {
+        return exclude || path.is_empty();
+    };
+    if first == "**" {
+        if glob_match(path, rest, exclude) {
+            return true;
+        }
+        return match path.split_first() {
+            Some((name, tail)) if exclude || wildcard_may_match(name) => {
+                glob_match(tail, pattern, exclude)
+            }
+            _ => false,
+        };
+    }
+    match path.split_first() {
+        Some((name, tail)) => {
+            segment_match(name, first, exclude) && glob_match(tail, rest, exclude)
+        }
+        None => false,
+    }
+}
+
+fn wildcard_may_match(name: &str) -> bool {
+    !name.starts_with('.') && !IMPLICITLY_EXCLUDED.contains(&name)
+}
+
+fn segment_match(name: &str, pattern: &str, exclude: bool) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return name == pattern;
+    }
+    if !exclude && !wildcard_may_match(name) {
+        // Only a leading wildcard is held back from a leading dot, but no wildcard
+        // reaches an implicitly excluded directory.
+        if IMPLICITLY_EXCLUDED.contains(&name) || pattern.starts_with(['*', '?']) {
+            return false;
+        }
+    }
+    fn go(name: &[char], pattern: &[char]) -> bool {
+        match pattern.split_first() {
+            None => name.is_empty(),
+            Some(('*', rest)) => (0..=name.len()).any(|i| go(&name[i..], rest)),
+            Some(('?', rest)) => !name.is_empty() && go(&name[1..], rest),
+            Some((c, rest)) => name.first() == Some(c) && go(&name[1..], rest),
+        }
+    }
+    let name: Vec<char> = name.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    go(&name, &pattern)
+}
+
+/// TypeScript 5's `rootDir` when none is set: the common directory of the program's
+/// input files that emit, declaration files aside. `None` with no inputs, or when the
+/// walk passes [`PROGRAM_WALK_LIMIT`] entries, both of which leave the config's own
+/// directory. Memoized per config, since it walks the `include` roots; only a failed
+/// resolution ever asks.
+fn program_root(config_path: &str, program: &Program) -> Option<String> {
+    static ROOTS: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+    let roots = ROOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(root) = roots
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(config_path)
+    {
+        return root.clone();
+    }
+    let root = walk_program_root(program);
+    let mut roots = roots.lock().unwrap_or_else(|e| e.into_inner());
+    if roots.len() >= CACHE_MAX_ENTRIES {
+        roots.clear();
+    }
+    roots.insert(config_path.to_string(), root.clone());
+    root
+}
+
+const PROGRAM_WALK_LIMIT: usize = 50_000;
+
+fn walk_program_root(program: &Program) -> Option<String> {
+    let mut common: Option<Vec<String>> = None;
+    let mut note = |file: &str| {
+        if is_declaration(file) {
+            return;
+        }
+        let mut dir = segments(file);
+        dir.pop();
+        common = Some(match common.take() {
+            None => dir,
+            Some(prev) => prev
+                .into_iter()
+                .zip(dir)
+                .take_while(|(a, b)| a == b)
+                .map(|(a, _)| a)
+                .collect(),
+        });
+    };
+    for file in &program.files {
+        if Path::new(file).is_file() {
+            note(file);
+        }
+    }
+    let mut budget = PROGRAM_WALK_LIMIT;
+    let mut seen = std::collections::HashSet::new();
+    for pattern in &program.include {
+        let base: Vec<&str> = pattern
+            .iter()
+            .take_while(|seg| !seg.contains(['*', '?']))
+            .map(String::as_str)
+            .collect();
+        let base = base.join("/");
+        if !walk_inputs(Path::new(&base), program, &mut seen, &mut budget, &mut note) {
+            return None;
+        }
+    }
+    let common = common?;
+    Some(normalize_lexical(Path::new(&common.join("/"))))
+}
+
+/// Every input file at or under `path`. False once the walk runs out of budget.
+fn walk_inputs(
+    path: &Path,
+    program: &Program,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    budget: &mut usize,
+    note: &mut impl FnMut(&str),
+) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return true;
+    };
+    if meta.is_file() {
+        let file = path.to_string_lossy();
+        if program.contains(&file) {
+            note(&file);
+        }
+        return true;
+    }
+    // A directory reached twice, through a link or two overlapping patterns.
+    if !seen.insert(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let child = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if child.is_dir() {
+            let segs = segments(&child.to_string_lossy());
+            let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            if !wildcard_may_match(&name) || program.excludes(&segs) {
+                continue;
+            }
+        }
+        if !walk_inputs(&child, program, seen, budget, note) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `.d.ts`, `.d.mts`, `.d.cts`, and the `.d.<ext>.ts` of an arbitrary-extension
+/// declaration.
+fn is_declaration(file: &str) -> bool {
+    let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+        || name
+            .strip_suffix(".ts")
+            .and_then(|stem| stem.rsplit_once(".d."))
+            .is_some_and(|(_, ext)| !ext.is_empty() && !ext.contains('.'))
 }
 
 /// The effective `contentMappers` of the tsconfig governing `dir`, in declaration
@@ -498,7 +815,7 @@ fn build_loaded(dir: &str, explicit: Option<&str>, report: Report) -> Loaded {
             custom_conditions: Vec::new(),
             content_mappers: Vec::new(),
             references: Vec::new(),
-            emit_dirs: None,
+            emit: None,
             diagnostics: Vec::new(),
         };
     };
@@ -521,7 +838,7 @@ fn build_loaded(dir: &str, explicit: Option<&str>, report: Report) -> Loaded {
                 custom_conditions: Vec::new(),
                 content_mappers: Vec::new(),
                 references: Vec::new(),
-                emit_dirs: None,
+                emit: None,
                 diagnostics,
             };
         }
@@ -554,9 +871,9 @@ fn build_loaded(dir: &str, explicit: Option<&str>, report: Report) -> Loaded {
 
     let content_mappers = parse_content_mappers(&parsed);
     let references = project_references(&parsed, &config_path);
-    let emit_dirs = co
+    let emit = co
         .as_ref()
-        .and_then(|map| read_emit_dirs(map, &config_path));
+        .and_then(|map| read_emit_config(&parsed, map, &config_path));
 
     Loaded {
         path: Some(slash(&config_path)),
@@ -566,7 +883,7 @@ fn build_loaded(dir: &str, explicit: Option<&str>, report: Report) -> Loaded {
         custom_conditions,
         content_mappers,
         references,
-        emit_dirs,
+        emit,
         diagnostics,
     }
 }
@@ -1752,9 +2069,9 @@ mod tests {
     }
 
     /// `outDir` and `rootDir` resolve against the config that declares them, as in
-    /// `tsc`: an inherited `outDir` names the BASE's directory, a `${configDir}` one
-    /// names the consuming package's, and a missing `rootDir` is the config's own
-    /// directory (TypeScript 6+).
+    /// `tsc`: an inherited `outDir` names the BASE's directory, and a `${configDir}`
+    /// one names the consuming package's. With no `rootDir` and no input files, the
+    /// source root is the config's own directory.
     #[test]
     fn emit_dirs_resolve_against_the_declaring_config() {
         let dir = project(&[
@@ -1801,10 +2118,93 @@ mod tests {
         assert_eq!(
             plain.root_dir,
             at("plain"),
-            "rootDir defaults to the config's dir"
+            "no inputs, so rootDir is the config's dir"
         );
 
         assert_eq!(dirs("none"), None, "no outDir, nothing to map");
+    }
+
+    /// Without `rootDir`, the source root is TypeScript 5's: the common directory of
+    /// the program's input files, which `files`, `include` and `exclude` decide. Only
+    /// those files map back from an output.
+    #[test]
+    fn root_dir_is_inferred_from_the_program() {
+        const SRC: &[(&str, &str)] = &[("src/index.ts", ""), ("src/deep/a.ts", "")];
+        let infer = |config: &str, extra: &[(&str, &str)]| {
+            let mut files = vec![("tsconfig.json", config)];
+            files.extend_from_slice(SRC);
+            files.extend_from_slice(extra);
+            let dir = project(&files);
+            let root = dir.path().to_string_lossy().into_owned();
+            let dirs = super::emit_dirs(&super::path_resolve(&root, "tsconfig.json")).unwrap();
+            let relative = super::relative(&root, &dirs.root_dir);
+            let compiles: Vec<&str> = files
+                .iter()
+                .map(|(name, _)| *name)
+                .filter(|name| dirs.compiles(&super::path_resolve(&root, name)))
+                .collect();
+            (relative, compiles.join(" "))
+        };
+        let out = r#"{"compilerOptions":{"outDir":"dist"}"#;
+        let with = |rest: &str| format!("{out}{rest}}}");
+
+        assert_eq!(
+            infer(&with(r#","include":["src"]"#), &[("index.ts", "")]),
+            ("src".into(), "src/index.ts src/deep/a.ts".into()),
+            "a stray file outside `include` is not an input"
+        );
+        assert_eq!(
+            infer(
+                &with(""),
+                &[
+                    ("types/env.d.ts", ""),
+                    ("node_modules/x/y.ts", ""),
+                    (".cache/z.ts", "")
+                ]
+            ),
+            (
+                "src".into(),
+                "src/index.ts src/deep/a.ts types/env.d.ts".into()
+            ),
+            "declarations, dependencies and dot directories leave the root alone"
+        );
+        assert_eq!(
+            infer(&with(""), &[("test/a.test.ts", "")]),
+            (
+                "".into(),
+                "src/index.ts src/deep/a.ts test/a.test.ts".into()
+            ),
+            "inputs in two directories share their parent"
+        );
+        assert_eq!(
+            infer(&with(r#","exclude":["test"]"#), &[("test/a.test.ts", "")]),
+            ("src".into(), "src/index.ts src/deep/a.ts".into()),
+            "an excluded directory holds no inputs"
+        );
+        assert_eq!(
+            infer(
+                &with(r#","include":["src/**/*.ts"],"files":["main.ts"]"#),
+                &[("main.ts", "")]
+            ),
+            ("".into(), "src/index.ts src/deep/a.ts main.ts".into()),
+            "`files` entries are inputs beside `include`"
+        );
+        assert_eq!(
+            infer(
+                r#"{"compilerOptions":{"outDir":"dist","composite":true},"include":["src"]}"#,
+                &[]
+            ),
+            ("".into(), "src/index.ts src/deep/a.ts".into()),
+            "`composite` keeps the config's directory"
+        );
+        assert_eq!(
+            infer(
+                &with(r#","include":["src","lib"]"#),
+                &[("lib/README.md", "")]
+            ),
+            ("src".into(), "src/index.ts src/deep/a.ts".into()),
+            "the common directory of the inputs, not of the patterns"
+        );
     }
 
     /// The memo is keyed by DIRECTORY, so it is unbounded by construction — and it

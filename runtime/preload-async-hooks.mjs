@@ -81,12 +81,38 @@ const __pnp = (() => {
 // pending, and this worker is the only place that tier can see the entry go by.
 // Sent only when that wait is actually needed, and answered exactly once.
 let entryLoad = null;
+// `{ serveImport: { parentURL, url } }`: the fetch-handler pass's own import of the
+// entry, which gets the URL Node loads the entry under rather than a fresh resolve
+// (preload-common.cjs `isServeEntryImport`). `loadUrl` is the one announced below.
+let serveImport = null;
 let utilRateShimsEnabled = true;
+
+// An unbuilt workspace package's source is the last answer, after the user's own
+// `module.register` hooks, which run first (preload-common.cjs `outDirPending`). Once
+// a user has registered one, this hook records the source against the error Node
+// raised and the topmost of nub's fallback hooks answers with it, if that same error
+// reaches it. Shared with those hooks through a private key: they are `data:` modules
+// with no imports (preload-common.cjs `armAsyncOutDirFallback`).
+const outDirFallback = {
+  top: 0,
+  pending: new WeakMap(),
+  take(err) {
+    const source = this.pending.get(err);
+    if (source === undefined) return null;
+    this.pending.delete(err);
+    return source;
+  },
+};
+Object.defineProperty(globalThis, Symbol.for("nub.outDirFallback"), {
+  value: outDirFallback,
+  configurable: true,
+});
 const { resolveUtilRateFacade } = createRequire(import.meta.url)("./util/rate.cjs");
 
 export async function initialize(data) {
   if (data && data.standaloneLoader) CLOBBER_MAP.clear();
   if (data && data.standaloneLoader) utilRateShimsEnabled = false;
+  if (data && data.serveImport) serveImport = { ...data.serveImport, loadUrl: null };
   if (data && data.entryLoad) {
     entryLoad = {
       port: data.entryLoad.port,
@@ -118,6 +144,13 @@ export async function resolve(specifier, context, nextResolve) {
   ) {
     entryLoad.mainResolved = true;
   }
+  if (
+    serveImport !== null &&
+    context.parentURL === serveImport.parentURL &&
+    (specifier === serveImport.url || specifier === serveImport.loadUrl)
+  ) {
+    return { url: specifier, shortCircuit: true };
+  }
   const utilFacade = resolveUtilRateFacade(specifier, context, utilRateShimsEnabled);
   if (utilFacade) return utilFacade;
   const r = resolveSpec(specifier, context.parentURL);
@@ -143,7 +176,11 @@ export async function resolve(specifier, context, nextResolve) {
     const parentPath = typeof parent === "string" && parent.startsWith("file:") ? fileURLToPath(parent) : "";
     const url = outDirSourceURL(err, specifier, parentPath, parent === undefined);
     if (!url) throw err;
-    try { return await nextResolve(url, nextContext); } catch { throw err; }
+    let source;
+    try { source = await nextResolve(url, nextContext); } catch { throw err; }
+    if (outDirFallback.top === 0) return source;
+    outDirFallback.pending.set(err, { ...source, shortCircuit: true });
+    throw err;
   }
 }
 
@@ -155,6 +192,7 @@ export async function load(url, context, nextLoad) {
   if (entryLoad !== null && entryLoad.mainResolved && entryLoad.urls.has(withoutQuery(url))) {
     const { port } = entryLoad;
     entryLoad = null;
+    if (serveImport !== null) serveImport.loadUrl = url;
     port.postMessage(url);
   }
   return noteRuntimeV8FlagSource(await loadInner(url, context, nextLoad));

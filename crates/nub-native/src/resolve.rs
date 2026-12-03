@@ -582,10 +582,13 @@ fn map_output_to_source(output: &str, dirs: &tsconfig::EmitDirs) -> Option<Strin
         .to_string_lossy()
         .into_owned();
     let stem = mapped.strip_suffix(ext.as_str())?;
+    // Only one of the program's inputs, as `tsc` maps only those back from an output.
     source_exts
         .iter()
         .map(|source_ext| format!("{stem}{source_ext}"))
-        .find(|candidate| is_file(candidate) && !is_node_modules(candidate))
+        .find(|candidate| {
+            is_file(candidate) && !is_node_modules(candidate) && dirs.compiles(candidate)
+        })
 }
 
 /// Does this specifier NAME A DIRECTORY rather than a file — a trailing separator
