@@ -101,14 +101,23 @@
 
 /* Widen the left page list so command titles + mono command chips
    ("Package meta-manager" + `nub pm`, "Package manager" + `nub install`)
-   sit comfortably on one line without wrapping. */
+   sit comfortably on one line without wrapping. The gutter keeps the list and the table of
+   contents off the window's edges where the columns fill it (64–82rem); the text column gives up
+   the width. The list takes its extra 28px only from 90rem, where the grid's own margins cover it. */
 @media (min-width: 64rem) {
   #nd-docs-layout[data-dk-pages] {
     --fd-sidebar-width: 268px !important;
+    padding-inline: 2rem;
   }
 }
 
 @media (min-width: 80rem) {
+  #nd-docs-layout[data-dk-pages] {
+    padding-inline: 2.5rem;
+  }
+}
+
+@media (min-width: 90rem) {
   #nd-docs-layout[data-dk-pages] {
     --fd-sidebar-width: 296px !important;
   }
