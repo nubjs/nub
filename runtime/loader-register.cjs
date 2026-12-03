@@ -34,8 +34,7 @@ try {
     "./preload-async-hooks.mjs",
     pathToFileURL(__filename).href,
     // Same payload the ESM entry sends: the worker clears its own realm's
-    // clobber map (see initialize in preload-async-hooks.mjs). With no `require()`
-    // side here, files run as ES modules, as under the CLI.
-    { data: { standaloneLoader: true, commonJs: false } },
+    // clobber map (see initialize in preload-async-hooks.mjs).
+    { data: { standaloneLoader: true } },
   );
 }

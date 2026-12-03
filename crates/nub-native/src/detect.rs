@@ -80,16 +80,6 @@ pub struct ModuleInfo {
     /// import phase (`import defer`, `import source`). Such a file runs as an ES
     /// module even where its tsconfig says `"module": "commonjs"`.
     pub blocks_commonjs: bool,
-
-    /// The specifiers of the file's static value imports and re-exports, in source
-    /// order, without `import type` and `export type … from`. The preload walks them
-    /// to tell whether `require()` can load an ES module's whole graph.
-    pub imports: Vec<String>,
-
-    /// True when a static import or re-export carries an attribute other than
-    /// `type: "json"`, which Node's own loader handles. Nub's loader honors the rest
-    /// (a `text` import), and `require(esm)` links past it.
-    pub loader_attributes: bool,
 }
 
 /// Detect a file's module-format and decorator shape. `lang` is `'ts'`, `'tsx'`,
@@ -122,8 +112,6 @@ pub fn detect_module_info(
             has_decorators: false,
             transformable_syntax: false,
             blocks_commonjs: false,
-            imports: Vec::new(),
-            loader_attributes: false,
         };
     }
 
@@ -144,43 +132,11 @@ pub fn detect_module_info(
     };
     finder.visit_program(&ret.program);
 
-    let mut imports: Vec<(u32, String)> = ret
-        .module_record
-        .requested_modules
-        .iter()
-        .filter_map(|(specifier, requests)| {
-            let value = requests.iter().filter(|request| !request.is_type);
-            value
-                .map(|request| request.span.start)
-                .min()
-                .map(|start| (start, specifier.to_string()))
-        })
-        .collect();
-    imports.sort_unstable();
-    let loader_attributes = ret.program.body.iter().any(|statement| {
-        let clause = match statement {
-            Statement::ImportDeclaration(decl) => decl.with_clause.as_deref(),
-            Statement::ExportAllDeclaration(decl) => decl.with_clause.as_deref(),
-            Statement::ExportNamedDeclaration(decl) => decl.with_clause.as_deref(),
-            _ => None,
-        };
-        clause.is_some_and(|clause| {
-            clause.with_entries.iter().any(|entry| {
-                entry.key.as_arena_str().as_str() != "type" || entry.value.value.as_str() != "json"
-            })
-        })
-    });
-
     ModuleInfo {
         has_value_esm_syntax,
         has_decorators: finder.decorators,
         transformable_syntax: finder.transformable,
         blocks_commonjs: finder.blocks_commonjs,
-        imports: imports
-            .into_iter()
-            .map(|(_, specifier)| specifier)
-            .collect(),
-        loader_attributes,
     }
 }
 

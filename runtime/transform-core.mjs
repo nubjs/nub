@@ -859,9 +859,7 @@ function importSideFile(request, parentPath) {
 // loading anything whether the file `require()` resolved to is an ES module, by the
 // rules that `require()` loads it by: Node's for JavaScript (`nodeFileFormat`), and
 // Nub's for TypeScript, where a file compiled to CommonJS is CommonJS and one with
-// top-level `await` or `import.meta` is an ES module. `commonJsForRequire` is the
-// tier without `registerHooks`, where an ES module `.ts` that a compiled file
-// requires compiles to CommonJS too. A builtin, JSON, an addon and a data file are
+// top-level `await` or `import.meta` is an ES module. A builtin, JSON, an addon and a data file are
 // what `require()` loads. `usesModuleOnlySyntax` is the file's own top-level
 // `await`, `import.meta` or import phase, which `require()` of it refuses or CommonJS
 // can't hold; the rest of its graph is Node's to judge.
@@ -902,252 +900,18 @@ export function parsesAsData(file) {
   return loader !== undefined && loader !== "txt";
 }
 
-// One module of the graph a `require()` from compiled code loads below 22.15
-// (preload-common `requireLoadsGraph`): its static value imports, and whether it is a
-// JavaScript ES module, whose imports Node's `require(esm)` links itself, past Nub's
-// hooks (`esmImportFile`). TypeScript compiles to CommonJS, whose imports are the
-// `require()`s it makes. CommonJS, JSON, data files and addons have none to follow.
-// Null where that `require()` can't load the module: top-level `await`,
-// `import.meta` or an import phase, or a JavaScript ES module on a Node whose
-// `require()` loads none.
-export function requiredModuleImports(file, requireEsm) {
-  __ensureBuiltins();
-  const url = pathToFileURL(file).href;
-  const ext = extname(url);
-  const typescript = nubCompiles(url);
-  if (!typescript) {
-    if (ext in dataExtsFor(url)) return { esm: false, imports: [] };
-    const format = nodeFileFormat(url);
-    if (format === "wasm") return null;
-    if (format !== "module") return { esm: false, imports: [] };
-    if (!requireEsm) return null;
-  }
-  let source;
-  try { source = readFileSync(file, "utf8"); } catch { return null; }
-  const info = detectModuleInfo(file, source, typescript ? langFor(ext) : undefined);
-  // What Nub's loader does for a JavaScript ES module, `require(esm)` skips: an
-  // attribute on its import other than `type: "json"` (a `text` import), and syntax
-  // Nub lowers outside node_modules.
-  if (info.blocksCommonjs) return null;
-  if (!typescript && info.loaderAttributes) return null;
-  if (!typescript && (info.transformableSyntax || info.hasDecorators) && !isDependency(url)) return null;
-  return { esm: !typescript, imports: info.imports ?? [] };
-}
-
-// The file Node's own resolver links for a static import in a JavaScript ES module
-// that `require(esm)` loads below 22.15, past Nub's hooks, as Node keys it: "" for a
-// builtin. Null where Node's resolver throws or warns, for a file Node doesn't load as
-// JavaScript or JSON, and for one a project `loader` gives to Nub.
-export function esmImportFile(request, parentPath) {
-  __ensureBuiltins();
-  let url;
-  try {
-    const parentURL = pathToFileURL(parentPath).href;
-    if (request === "." || request === ".." || /^(\/|\.\.?\/)/.test(request)) url = new URL(request, parentURL).href;
-    else if (request.startsWith("#")) url = esmImportsResolve(request, parentURL, esmConditions());
-    else if (URL.canParse(request)) url = request;
-    else url = esmPackageResolve(request, parentURL, esmConditions());
-  } catch {
-    return null;
-  }
-  if (url === "" || url.startsWith("node:")) return "";
-  if (!url.startsWith("file:") || /%2F|%5C/i.test(new URL(url).pathname)) return null;
-  let file;
-  try {
-    file = fileURLToPath(url);
-    if (!statSync(file).isFile()) return null;
-  } catch {
-    return null;
-  }
-  file = cjsRealPath(file);
-  url = pathToFileURL(file).href;
-  const ext = extname(url);
-  if (nubCompiles(url) || ext in dataExtsFor(url)) return null;
-  return ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".json" ? file : null;
-}
-
-// The conditions Node's ES module resolver links with, `require(esm)`'s included:
-// measured the same on 20.19, 22.13 and 22.14.
-let esmConditionList;
-function esmConditions() {
-  if (esmConditionList) return esmConditionList;
-  esmConditionList = ["node", "import", ...(process.features?.require_module ? ["module-sync"] : []),
-    ...(nodeOptionValue("addons", true) ? ["node-addons"] : []), ...userConditions()];
-  return esmConditionList;
-}
-
-// Node's ES module package resolution, ported from lib/internal/modules/esm/resolve.js
-// (`packageResolve`, `packageExportsResolve`, `packageImportsResolve`,
-// `resolvePackageTarget`), which is the same from 20.19 through 26. Each returns a URL
-// and throws where Node throws. A target Node calls invalid is INVALID, which an array
-// skips; a target that resolves to nothing is null, and no matching condition is
-// undefined. A target that only resolves with a deprecation warning throws here.
-const INVALID_TARGET = Symbol("invalid package target");
-const INVALID_SEGMENT = /(^|\\|\/)((\.|%2e)(\.|%2e)?|(n|%6e|%4e)(o|%6f|%4f)(d|%64|%44)(e|%65|%45)(_|%5f)(m|%6d|%4d)(o|%6f|%4f)(d|%64|%44)(u|%75|%55)(l|%6c|%4c)(e|%65|%45)(s|%73|%53))?(\\|\/|$)/i;
-
-function esmPackageResolve(specifier, baseURL, conditions) {
-  if (!specifier.startsWith("node:") && module.isBuiltin(specifier)) return "";
-  let sep = specifier.indexOf("/");
-  if (specifier[0] === "@") {
-    if (sep === -1) throw new Error(specifier);
-    sep = specifier.indexOf("/", sep + 1);
-  }
-  const name = sep === -1 ? specifier : specifier.slice(0, sep);
-  if (/^\.|%|\\/.test(name)) throw new Error(specifier);
-  const subpath = `.${sep === -1 ? "" : specifier.slice(sep)}`;
-  const baseDir = dirname(fileURLToPath(baseURL));
-  let pkgDir = null;
-  const scope = packageScopeDir(baseDir);
-  const self = scope && readPackageJson(scope);
-  if (self && self.exports != null && self.name === name) pkgDir = scope;
-  // Unlike CommonJS lookup paths, this tries `node_modules/node_modules` too.
-  for (let dir = baseDir; pkgDir === null; dir = dirname(dir)) {
-    const candidate = join(dir, "node_modules", name);
-    if (probe(candidate)?.isDirectory()) pkgDir = candidate;
-    else if (dirname(dir) === dir) break;
-  }
-  if (pkgDir === null) throw new Error(specifier);
-  const pkg = pkgDir === scope ? self : fileExists(join(pkgDir, "package.json")) ? readPackageJson(pkgDir) : {};
-  if (pkg === null) throw new Error(specifier);
-  const pjsonURL = pathToFileURL(join(pkgDir, "package.json")).href;
-  if (pkg.exports != null) return esmExportsResolve(pjsonURL, subpath, pkg.exports, conditions);
-  if (subpath !== ".") return new URL(subpath, pjsonURL).href;
-  const main = legacyMain(pkgDir, pkg);
-  if (main === null) throw new Error(specifier);
-  return pathToFileURL(main).href;
-}
-
-function esmExportsResolve(pjsonURL, subpath, exports, conditions) {
-  if (typeof exports === "string" || Array.isArray(exports)) {
-    exports = { ".": exports };
-  } else if (exports !== null && typeof exports === "object") {
-    const sugar = Object.getOwnPropertyNames(exports).map((key) => key === "" || key[0] !== ".");
-    if (sugar.some((each) => each !== sugar[0])) throw new Error(subpath);
-    if (sugar[0]) exports = { ".": exports };
-  }
-  if (Object.hasOwn(exports, subpath) && !subpath.includes("*") && !subpath.endsWith("/")) {
-    return esmResolved(esmPackageTarget(pjsonURL, exports[subpath], "", false, false, conditions));
-  }
-  if (subpath.endsWith("/")) throw new Error(subpath);
-  const best = esmBestPattern(exports, subpath);
-  if (best === null) throw new Error(subpath);
-  return esmResolved(esmPackageTarget(pjsonURL, exports[best.key], best.match, true, false, conditions));
-}
-
-function esmImportsResolve(name, parentURL, conditions) {
-  if (name === "#" || name.endsWith("/")) throw new Error(name);
-  const scope = packageScopeDir(dirname(fileURLToPath(parentURL)));
-  const pkg = scope && readPackageJson(scope);
-  const imports = pkg?.imports;
-  if (!imports || typeof imports !== "object") throw new Error(name);
-  const pjsonURL = pathToFileURL(join(scope, "package.json")).href;
-  if (Object.hasOwn(imports, name) && !name.includes("*")) {
-    return esmResolved(esmPackageTarget(pjsonURL, imports[name], "", false, true, conditions));
-  }
-  const best = esmBestPattern(imports, name);
-  if (best === null) throw new Error(name);
-  return esmResolved(esmPackageTarget(pjsonURL, imports[best.key], best.match, true, true, conditions));
-}
-
-function esmResolved(result) {
-  if (result == null || result === INVALID_TARGET) throw new Error("not exported");
-  return result;
-}
-
-function esmBestPattern(map, request) {
-  let best = "";
-  let match;
-  for (const key of Object.getOwnPropertyNames(map)) {
-    const star = key.indexOf("*");
-    if (star === -1 || !request.startsWith(key.slice(0, star))) continue;
-    const trailer = key.slice(star + 1);
-    if (request.length >= key.length && request.endsWith(trailer) &&
-        esmPatternKeyCompare(best, key) === 1 && key.lastIndexOf("*") === star) {
-      best = key;
-      match = request.slice(star, request.length - trailer.length);
-    }
-  }
-  return best ? { key: best, match } : null;
-}
-
-function esmPatternKeyCompare(a, b) {
-  const aStar = a.indexOf("*");
-  const bStar = b.indexOf("*");
-  const aBase = aStar === -1 ? a.length : aStar + 1;
-  const bBase = bStar === -1 ? b.length : bStar + 1;
-  if (aBase > bBase) return -1;
-  if (bBase > aBase) return 1;
-  if (aStar === -1) return 1;
-  if (bStar === -1) return -1;
-  if (a.length > b.length) return -1;
-  if (b.length > a.length) return 1;
-  return 0;
-}
-
-function esmPackageTarget(pjsonURL, target, subpath, pattern, internal, conditions) {
-  if (typeof target === "string") return esmTargetString(pjsonURL, target, subpath, pattern, internal, conditions);
-  if (Array.isArray(target)) {
-    if (target.length === 0) return null;
-    let last;
-    for (const item of target) {
-      const result = esmPackageTarget(pjsonURL, item, subpath, pattern, internal, conditions);
-      if (result === INVALID_TARGET || result === null) last = result;
-      else if (result !== undefined) return result;
-    }
-    return last;
-  }
-  if (target !== null && typeof target === "object") {
-    const keys = Object.getOwnPropertyNames(target);
-    if (keys.some((key) => `${+key}` === key && +key >= 0 && +key < 0xFFFF_FFFF)) throw new Error("numeric key");
-    for (const key of keys) {
-      if (key !== "default" && !conditions.includes(key)) continue;
-      const result = esmPackageTarget(pjsonURL, target[key], subpath, pattern, internal, conditions);
-      if (result !== undefined) return result;
-    }
-    return undefined;
-  }
-  return target === null ? null : INVALID_TARGET;
-}
-
-function esmTargetString(pjsonURL, target, subpath, pattern, internal, conditions) {
-  if (subpath !== "" && !pattern && !target.endsWith("/")) return INVALID_TARGET;
-  if (!target.startsWith("./")) {
-    if (internal && target[0] !== "/" && !target.startsWith("../") && !URL.canParse(target)) {
-      return esmPackageResolve(pattern ? target.replace(/\*/g, () => subpath) : target + subpath, pjsonURL, conditions);
-    }
-    return INVALID_TARGET;
-  }
-  if (INVALID_SEGMENT.test(target.slice(2))) throw new Error(target);
-  const resolved = new URL(target, pjsonURL);
-  if (!resolved.pathname.startsWith(new URL(".", pjsonURL).pathname)) return INVALID_TARGET;
-  if (subpath === "") return resolved.href;
-  if (INVALID_SEGMENT.test(subpath)) throw new Error(subpath);
-  return pattern ? new URL(resolved.href.replace(/\*/g, () => subpath)).href : new URL(subpath, resolved).href;
-}
-
-// Node's entry for a package with no `exports`, in the order its ES module resolver
-// tries them.
-function legacyMain(dir, pkg) {
-  const main = typeof pkg?.main === "string" && pkg.main !== "" ? join(dir, pkg.main) : null;
-  const tries = main
-    ? [main, `${main}.js`, `${main}.json`, `${main}.node`, join(main, "index.js"), join(main, "index.json"), join(main, "index.node")]
-    : [];
-  tries.push(join(dir, "index.js"), join(dir, "index.json"), join(dir, "index.node"));
-  return tries.find((file) => probe(file)?.isFile()) ?? null;
-}
-
 // A path's stats, or undefined where Node's own probe fails: missing, or under a
 // file (ENOTDIR).
 function probe(path) {
   try { return statSync(path, { throwIfNoEntry: false }); } catch { return undefined; }
 }
 
-export function requireLoadsEsModule(file, commonJsForRequire) {
+export function requireLoadsEsModule(file) {
   __ensureBuiltins();
   if (!isAbsolute(file)) return false;
   const url = pathToFileURL(file).href;
   const ext = extname(url);
-  if (nubCompiles(url)) return requireTargetIsEsm(file, ext, { commonJsForRequire });
+  if (nubCompiles(url)) return requireTargetIsEsm(file, ext);
   const format = nodeFileFormat(url);
   return format === "module" || format === "wasm";
 }
@@ -1242,18 +1006,6 @@ export function nextResolveRequireSide(specifier, context, nextResolve) {
   try {
     if (SYNC_HOOK_CONDITIONS) return nextResolve(specifier, side);
     return { url: pathToFileURL(createRequire(context.parentURL).resolve(specifier)).href, shortCircuit: true };
-  } catch {
-    return nextResolve(specifier, own);
-  }
-}
-
-export async function nextResolveRequireSideAsync(specifier, context, nextResolve) {
-  __ensureBuiltins();
-  const side = requireSideContext(specifier, context);
-  if (!side) return nextResolve(specifier, context);
-  const own = { ...context };
-  try {
-    return await nextResolve(specifier, side);
   } catch {
     return nextResolve(specifier, own);
   }
@@ -1454,15 +1206,14 @@ function outDirTarget(err, specifier, parentPath, isEntry, lookupPaths) {
 // crashes cryptically (`cjsCache.get(job.url)` is undefined) instead of erroring.
 // The compat CJS shim calls this so it can surface a clean ERR_REQUIRE_ESM
 // instead. (`.cts` is always CommonJS → false; non-transpiled extensions → false.)
-export function requireTargetIsEsm(filePath, ext, { commonJsForRequire = false } = {}) {
+export function requireTargetIsEsm(filePath, ext) {
   if (ext === ".cts") return false;
+  if (ext === ".mts") return true;
   if (!TRANSPILE_EXTS.has(ext)) return false;
   let source;
   try { source = readFileSync(filePath, "utf8"); } catch { return false; }
-  if (ext !== ".mts" && moduleFormatFor(ext, getPackageType(dirname(filePath)), filePath, source) !== "module") {
-    return false;
-  }
-  return !commonJsForRequire || detectModuleInfo(filePath, source, langFor(ext)).blocksCommonjs;
+  const pkgType = getPackageType(dirname(filePath));
+  return moduleFormatFor(ext, pkgType, filePath, source) === "module";
 }
 
 // ── Module-format detection ─────────────────────────────────────────
@@ -1606,10 +1357,12 @@ function tsconfigEmitsCommonJs(ext, pkgType, filePath) {
   return typeof module_ === "string" && module_.toLowerCase() === "commonjs";
 }
 
-// The emit's `require()` calls need Nub's `require()` side: TypeScript, extension
-// probing, `paths`. Where it is not installed (`@nubjs/runner/esm`, `require(esm)`
-// turned off under the CLI), these files run as ES modules, as before the emit.
-let commonJsEmit = true;
+// Off until the main thread's `require()` side turns it on (preload-common
+// `installCjsRequireHooks`): the emit's `require()` calls load what its imports
+// loaded only where that `require()` runs Nub's `registerHooks` hooks and loads ES
+// modules. Everywhere else (below Node 22.15, a loader worker, `@nubjs/runner/esm`,
+// `require(esm)` turned off), these files run as ES modules, as before the emit.
+let commonJsEmit = false;
 export function setCommonJsEmit(on) {
   commonJsEmit = on;
 }
@@ -2035,13 +1788,7 @@ export function noteRuntimeV8FlagSource(result) {
 // from extension alone), so a CommonJS-syntax `.ts` is reported `commonjs` — the
 // fix that makes `require()` of a TS file work on the compat tier, where Node's
 // CJS translator loads it via this hook and keys on the returned format.
-// `commonJsForRequire`: the file is a static import of compiled output, which the
-// emit made a `require()`, on a Node whose `require()` of an ES module cannot run
-// Nub's hooks for that module's own imports (below 22.15 and 23.5) or cannot load
-// one at all. An ES module file is then compiled to CommonJS, as a
-// `"module": "commonjs"` file is, unless it uses what CommonJS cannot express. An
-// `import` of the same file still loads it as an ES module.
-export function loadTranspile(url, ext, source, { commonJsForRequire = false } = {}) {
+export function loadTranspile(url, ext, source) {
   __ensureBuiltins();
   const filePath = fileURLToPath(url);
   source ??= readFileSync(filePath, "utf8");
@@ -2057,14 +1804,7 @@ export function loadTranspile(url, ext, source, { commonJsForRequire = false } =
   // ONE detectModuleInfo parse for both the format decision and the decorator
   // guard below: `moduleInfo` is the parsed ModuleInfo when the format needed a
   // parse (ambiguous ext, no explicit `type`), else null (a no-parse short-circuit).
-  let { format, info: moduleInfo, emit } = moduleFormatWithInfo(ext, pkgType, filePath, source);
-  if (commonJsForRequire && format === "module") {
-    moduleInfo ??= detectModuleInfo(filePath, source, langFor(ext));
-    if (!moduleInfo.blocksCommonjs) {
-      format = "commonjs";
-      emit = true;
-    }
-  }
+  const { format, info: moduleInfo, emit } = moduleFormatWithInfo(ext, pkgType, filePath, source);
 
   const lang = langFor(ext);
   const cjs = emit

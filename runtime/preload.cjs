@@ -237,25 +237,19 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
     common.registerLoaderWorker(
       "./preload-async-hooks.mjs",
       pathToFileURL(__filename).href,
-      // The classic shim below installs wherever `core` loaded; a foreign loader
-      // (entry 2) keeps the entry's source. See preload-async-hooks.mjs.
-      common.loaderWorkerOptions({
-        entryHandoff: !!core && !forceAsyncTier && !common.foreignLoaderFlagBesides(null),
-        commonJs: !!core,
-      }),
+      common.loaderWorkerOptions(),
     );
   }
 
-  // Entries 2 and 3. `module.register` is ESM-loader-only, so without this a
-  // `require('./x.ts')` reaches Node raw: on 23.0–23.4 it dies on the first type
-  // annotation (no sync `registerHooks`, no native type stripping until 23.6), and
-  // beside a foreign loader Node strips the types itself, with no tsconfig `paths`,
-  // no extension probing (`require("./lib")` for `lib.ts`), and no CommonJS emit for
-  // a `"module": "commonjs"` project, whose every static import is a `require()`.
-  // The classic shim loads an ES module `.ts` through Node's own require(esm), so it
-  // does not shadow it. Gated on `core` because entry 1 has none.
-  if (core) {
-    common.installCjsRequireHooks(core, true);
+  // Entry 3 only. `module.register` is ESM-loader-only, so without this a
+  // `require('./x.ts')` on 23.0–23.4 reaches Node raw and dies on the first type
+  // annotation: that band has neither sync `registerHooks` (23.5) nor native type
+  // stripping (unflagged at 23.6). This is the same call preload.mjs makes on the
+  // same band, with the same classic-transpile argument, so a grandchild reached
+  // through inherited NODE_OPTIONS behaves like the compat tier rather than losing
+  // require()'d TS outright. Gated on `core` because entry 1 has none.
+  if (!hasRegisterHooks && core) {
+    common.installCjsRequireHooks(core, !process.features?.typescript);
   }
 
   // Sync, non-require(esm) polyfills still install (none of them require(esm)).
