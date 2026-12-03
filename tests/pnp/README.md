@@ -24,7 +24,8 @@ nub discovers its Node from `PATH`, so `PATH="<nvm-version>/bin:$PATH" nub …` 
 | `ts` | a `.ts` entry that imports a PnP dep — nub's transpile hook **and** PnP resolution composing (nub's core value × PnP) |
 | `query` | an import of `./x.mjs?a=b/../y.cjs` — Node resolves a path with a query, so it loads `x.mjs` |
 | `sfx-*` | imports of paths with a `?` or `#` — each prints the same line as plain Node: an untyped package's `.js` keeps syntax detection, no CommonJS extension or directory lookup, an empty `?` or `#` is the same module, and `--preserve-symlinks` keeps a link and its target apart |
-| `sfx-zip`, `sfx-zip-sa` | a zip-stored package importing `./leaf.mjs` and `./leaf.mjs?rev=1`, through the CLI and the standalone loader — Node's resolver can't read a zip, so PnP resolves the exact file there and keeps the query, as Yarn's own loader does |
+| `sfx-zip`, `sfx-zip-sa` | a zip-stored package importing `./leaf.mjs` and `./leaf.mjs?rev=1`, through the CLI and the standalone loader — Node's resolver can't read a zip, so PnP resolves a path in it with no extension probing and keeps the query, as Yarn's own loader does |
+| `sfx-zip-abs` | from inside that zip, an absolute project path with `?cache=1` under `--preserve-symlinks` — a file and a symlink to it are two modules, and a directory with a `main` is `ERR_UNSUPPORTED_DIR_IMPORT`, since a path outside a zip is Node's whoever imports it |
 | `standalone-cjs` | `node --require ./.pnp.cjs --import <runtime/loader-register.mjs>` running a `"module": "commonjs"` `.ts` entry — the standalone loader, with `.pnp.cjs` loaded before Nub's hooks |
 | `run` | `nub run` of a script using a PnP dep — the `compute_augmentation_env` NODE_OPTIONS path |
 | `exec` | `nub exec <bin>` for a zip-stored bin — `pnpapi` resolution + `require()` load (`runtime/pnp-bin-run.cjs`). The `nubx` argv0 alias shares this path |

@@ -985,7 +985,7 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     const pnp = pnpApi();
     if (pnp && !r && !module_.isBuiltin(specifier) && !specifier.startsWith("node:")) {
       try {
-        // An import of a path with a `?` or `#` reaches PnP only inside a zip.
+        // An import of a path with a `?` or `#` reaches PnP only for a file in a zip.
         const suffixed = fromRequire ? null : core.suffixedImportPath(specifier, context.parentURL);
         const res = pnpResolveEsm(pnp, specifier, nextContext, suffixed);
         if (res) return res;

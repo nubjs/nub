@@ -112,6 +112,10 @@ $(echo "$2" | sed 's/^/    /')"
   # own loader does: two modules for `./leaf.mjs` and `./leaf.mjs?rev=1`.
   check sfx-zip    "$(sfx "$NUB" sfx-zip.mjs)" "^SFX-ZIP 2 ERR_MODULE_NOT_FOUND$"
   check sfx-zip-sa "$(sfx node --require ./.pnp.cjs --import "$LOADER" sfx-zip.mjs)" "^SFX-ZIP 2 ERR_MODULE_NOT_FOUND$"
+  # An absolute POSIX path; on Windows `process.cwd()` starts with a drive letter.
+  if [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* ]]; then
+    check sfx-zip-abs "$(sfx "$NUB" --preserve-symlinks sfx-zip-abs.mjs)" "^SFX-ZIP-ABS 2 ERR_UNSUPPORTED_DIR_IMPORT$"
+  fi
   # Dual package: `import` must pick the ESM build, `require` the CJS build (condition
   # correctness — `import` resolving to the require build is the bug this guards).
   check dual-import "$(run "$bin" "$NUB" dual-esm.mjs)"  "DUAL-IMPORT ESM-build"

@@ -165,7 +165,7 @@ async function resolveInner(specifier, context, nextResolve) {
   // detection), so dual packages resolve to their `import` build.
   if (__pnp && !r && !isBuiltin(specifier) && !specifier.startsWith("node:")) {
     try {
-      // An import of a path with a `?` or `#` reaches PnP only inside a zip.
+      // An import of a path with a `?` or `#` reaches PnP only for a file in a zip.
       const res = pnpResolveEsm(__pnp, specifier, nextContext, suffixedImportPath(specifier, context.parentURL));
       if (res) return res;
     } catch { /* fall through to Node's resolver */ }

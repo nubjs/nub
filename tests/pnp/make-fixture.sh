@@ -67,6 +67,7 @@ await import("./leaf.mjs");
 await import("./leaf.mjs?rev=1");
 const absent = await import("./absent.mjs?rev=1").then(() => "loaded", (e) => e.code);
 export const line = `${globalThis.sfxZip} ${absent}`;
+export const load = (path) => import(path);
 JS
 corepack yarn add sfx-zip@file:./sfx-zip-src >/dev/null 2>&1
 
@@ -112,6 +113,20 @@ TS
 cat > sfx-zip.mjs <<'JS'
 const m = await import("sfx-zip").catch((e) => ({ line: e.code }));
 console.log("SFX-ZIP", m.line);
+JS
+echo 'globalThis.sfxAbs = (globalThis.sfxAbs ?? 0) + 1;' > sfx-abs.mjs
+ln -s sfx-abs.mjs sfx-abs-link.mjs
+mkdir -p sfx-maindir
+echo '{ "main": "index.js" }' > sfx-maindir/package.json
+echo 'export {};' > sfx-maindir/index.js
+cat > sfx-zip-abs.mjs <<'JS'
+// Run with --preserve-symlinks. The zip's `load` imports an absolute project path,
+// which is Node's to resolve although the importer is in the zip.
+const { load } = await import("sfx-zip");
+const code = (p) => p.then(() => "loaded", (e) => e.code);
+await load(process.cwd() + "/sfx-abs.mjs?cache=1");
+await load(process.cwd() + "/sfx-abs-link.mjs?cache=1");
+console.log("SFX-ZIP-ABS", globalThis.sfxAbs, await code(load(process.cwd() + "/sfx-maindir?cache=1")));
 JS
 echo 'export const named = "N";' > sfx-leaf.js
 cat > sfx-untyped.mjs <<'JS'

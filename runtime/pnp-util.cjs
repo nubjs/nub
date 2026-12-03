@@ -64,17 +64,16 @@ function formatOf(resolvedPath) {
 //
 // `suffixed` is an import of a relative or absolute path with a `?` or `#`, split as
 // Node splits it (`{ file, suffix }`, transform-core `suffixedImportPath`). Node
-// resolves such a path, except in a zip or a virtual path, which only PnP's `fs` can
-// read: there PnP resolves the exact file, with no extension or directory lookup,
-// and the URL keeps the query and hash, as in Yarn's own ESM loader. Elsewhere this
-// returns null, for Node.
+// resolves such a path, whoever imports it, unless the path is in a zip or a virtual
+// path, which only PnP's `fs` can read: there PnP resolves it with no extension
+// probing, and the URL keeps the query and hash, as in Yarn's own ESM loader.
+// Elsewhere this returns null, for Node.
 function pnpResolveEsm(api, specifier, context, suffixed = null) {
-  const parentURL = context && context.parentURL;
-  const issuer = parentURL ? fileURLToPath(parentURL) : cwdIssuer();
-  if (suffixed !== null && (suffixed.file === null ||
-      !(RegExpPrototypeTest(IN_ARCHIVE, suffixed.file) || RegExpPrototypeTest(IN_ARCHIVE, issuer)))) {
+  if (suffixed !== null && (suffixed.file === null || !RegExpPrototypeTest(IN_ARCHIVE, suffixed.file))) {
     return null;
   }
+  const parentURL = context && context.parentURL;
+  const issuer = parentURL ? fileURLToPath(parentURL) : cwdIssuer();
   let conds = context && context.conditions;
   if (!conds || !conds.length) {
     const isImport = !!context && context.importAttributes !== undefined;
