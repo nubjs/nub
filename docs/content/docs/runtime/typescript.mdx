@@ -95,7 +95,7 @@ Files inside `node_modules` are never transpiled.
 
 ## CommonJS output
 
-A tsconfig that sets `"module": "commonjs"` runs `.ts` and `.tsx` files as CommonJS, the way `tsc` compiles them.
+On Node 22.15 and later, a tsconfig that sets `"module": "commonjs"` runs `.ts` and `.tsx` files as CommonJS, the way `tsc` compiles them.
 
 ```jsonc title="tsconfig.json"
 {
@@ -119,10 +119,12 @@ These files stay ES modules:
 - `.mts` files
 - files that use top-level `await` or `import.meta`
 - every file under `@nubjs/runner/esm`, which installs no `require()` hooks
+- every file on Node versions below 22.15
+- every file on Node 22.15 to 24.11 when another `--import` or `--loader` flag is set
 
 Default imports follow `esModuleInterop`, as in `tsc`. When the tsconfig leaves it unset, Nub uses the installed TypeScript's default, which is off in TypeScript 5 and on from 6.
 
-A dynamic `import()` follows `tsc` too: it's a `require()` a turn later, so it reaches the same copy of a package as a static import. It's a real import for an ES module that uses top-level `await` or `import.meta`, a package or `#` specifier whose only target is under `import`, a URL, a path with a query or a hash (`./x.mjs?t=1`), and an `import()` with import attributes. Below Node 22.15, an ES module gets a real import unless it's TypeScript that `require()` can load along with its imports.
+A dynamic `import()` follows `tsc` too: it's a `require()` a turn later, so it reaches the same copy of a package as a static import. It's a real import for an ES module that uses top-level `await` or `import.meta`, a package or `#` specifier whose only target is under `import`, a URL, a path with a query or a hash (`./x.mjs?t=1`), and an `import()` with import attributes.
 
 Before Node 26, a compiled file with no `import` or `export` that an ES module imports runs in Node's ES module loader. An `import()` in it is a real import, and a CommonJS module still comes back as it does in `tsc`'s output.
 
@@ -131,9 +133,8 @@ Some things work as they do in `tsc`'s output, not as in an ES module:
 - A package's `exports` and `imports` resolve with the `require` condition, not `import`.
 - A default import of a module that sets `__esModule` but exports no `default` is `undefined`.
 - A JSON import needs no `with { type: "json" }`.
-- A static import of a package that ships only ES modules needs a Node whose `require()` loads them: 20.19 or later, or 22.12 or later.
 - A static import of a file that uses top-level `await` throws `ERR_REQUIRE_ASYNC_MODULE`, since `require()` can't wait for it.
-- An `import()` of an ES module with top-level `await` deeper in its graph throws `ERR_REQUIRE_ASYNC_MODULE` on Node 22.15 and later. Remove the `await`, or set `"module"` to `"nodenext"`.
+- An `import()` of an ES module with top-level `await` deeper in its graph throws `ERR_REQUIRE_ASYNC_MODULE`. Remove the `await`, or set `"module"` to `"nodenext"`.
 - An import cycle between an ES module and a compiled file throws `ERR_REQUIRE_CYCLE_MODULE`.
 - An ES module that imports a compiled file gets its exports as they were when the file finished running, not live bindings.
 - An ES module that imports a file with `export =` gets only its `default`.
@@ -148,8 +149,6 @@ Where the difference has nothing to do with `require()`, Nub follows the ES modu
 - Top-level `this` is `undefined`.
 - An export updates when a `for…of` or `for…in` head or a later `var` declaration assigns it.
 - An anonymous function or class assigned to an exported binding takes the binding's name, and an anonymous default export is named `default`.
-
-Below Node 22.15, an ES module `.ts` or `.mts` file that compiled code imports compiles to CommonJS too, so a `require()` of an `.mts` file works there.
 
 ## Choosing a tsconfig
 
