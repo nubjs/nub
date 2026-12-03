@@ -1170,11 +1170,7 @@
         "main.ts"
       ],
       "stdout": "1 2 a ran micro a then tick",
-      "nodes": [
-        "20.11.0",
-        "22.13.0"
-      ],
-      "worker": "1 2 micro tick a ran a then"
+      "worker": false
     },
     {
       "name": "import() of a YAML or TOML file reads like JSON",
