@@ -1241,6 +1241,7 @@
       ],
       "stdout": "eo eo",
       "requireEsm": true,
+      "since": "22.15.0",
       "nodes": [
         "24.22.1",
         "26.13.0"
