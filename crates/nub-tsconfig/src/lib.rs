@@ -231,10 +231,26 @@ pub struct EmitDirs {
     /// differ until `rootDir` names one, so 5's answer is right for every config that
     /// builds on either.
     pub root_dir: String,
+    /// Whether `root_dir` was inferred from the program's inputs (see [`root_dirs`]).
+    ///
+    /// [`root_dirs`]: Self::root_dirs
+    inferred: bool,
     program: Program,
 }
 
 impl EmitDirs {
+    /// The roots an output may map back from, nearest first. A `rootDir` the config
+    /// names, or its directory under `composite`, is the only one. An inferred root is
+    /// the narrowest `tsc` can pick: a file the program imports from outside `include`
+    /// joins it and widens the common directory (`import "../shared.js"` from `src`
+    /// emits `dist/src/index.js`), and following imports is out of reach here. So each
+    /// ancestor is a root as well, and [`compiles`](Self::compiles) keeps a stray file
+    /// from answering through one.
+    pub fn root_dirs(&self) -> impl Iterator<Item = &Path> {
+        let depth = if self.inferred { usize::MAX } else { 1 };
+        Path::new(&self.root_dir).ancestors().take(depth)
+    }
+
     /// Is `file` one of the program's inputs? Only those map back from an output, as in
     /// `tsc`, so a stray `index.ts` beside a config that includes `src` never answers.
     pub fn compiles(&self, file: &str) -> bool {
@@ -259,14 +275,18 @@ struct EmitConfig {
 pub fn emit_dirs(config_path: &str) -> Option<EmitDirs> {
     let loaded = load_for_dir(&parent_dir(config_path), Some(config_path));
     let emit = loaded.emit.as_ref()?;
-    let root_dir = match &emit.root_dir {
-        Some(root) => root.clone(),
-        None if emit.composite => emit.dir.clone(),
-        None => program_root(config_path, &emit.program).unwrap_or_else(|| emit.dir.clone()),
+    let (root_dir, inferred) = match &emit.root_dir {
+        Some(root) => (root.clone(), false),
+        None if emit.composite => (emit.dir.clone(), false),
+        None => match program_root(config_path, &emit.program) {
+            Some(root) => (root, true),
+            None => (emit.dir.clone(), false),
+        },
     };
     Some(EmitDirs {
         out_dir: emit.out_dir.clone(),
         root_dir,
+        inferred,
         program: emit.program.clone(),
     })
 }
@@ -2204,6 +2224,28 @@ mod tests {
             ),
             ("src".into(), "src/index.ts src/deep/a.ts".into()),
             "the common directory of the inputs, not of the patterns"
+        );
+
+        let roots = |config: &str| {
+            let dir = project(&[("tsconfig.json", config), ("src/index.ts", "")]);
+            let root = dir.path().to_string_lossy().into_owned();
+            let dirs = super::emit_dirs(&super::path_resolve(&root, "tsconfig.json")).unwrap();
+            let roots: Vec<String> = dirs
+                .root_dirs()
+                .take(3)
+                .map(|r| super::relative(&root, &r.to_string_lossy()))
+                .collect();
+            roots
+        };
+        assert_eq!(
+            roots(&with(r#","include":["src"]"#)),
+            ["src", "", ".."],
+            "an inferred root widens, as an import from outside `include` widens it in tsc"
+        );
+        assert_eq!(
+            roots(r#"{"compilerOptions":{"outDir":"dist","rootDir":"src"}}"#),
+            ["src"],
+            "a named `rootDir` is the only root"
         );
     }
 

@@ -397,18 +397,22 @@ function armAsyncOutDirFallback() {
     const result = ReflectApply(register, this, args);
     asyncOutDirFallbacks += 1;
     const index = asyncOutDirFallbacks;
-    withoutRegisterDeprecation(() => ReflectApply(register, module_, [
-      "data:text/javascript," + encodeURIComponent(
-        `const state = globalThis[Symbol.for("nub.outDirFallback")];\n` +
-        `if (state) state.top = ${index};\n` +
-        `export async function resolve(specifier, context, nextResolve) {\n` +
-        `  try { return await nextResolve(specifier, context); } catch (err) {\n` +
-        `    const source = state && state.top === ${index} ? state.take(err) : null;\n` +
-        `    if (source) return source;\n` +
-        `    throw err;\n` +
-        `  }\n` +
-        `}\n`),
-    ]));
+    // The user's hook is in place whatever happens here: a helper that fails to
+    // register costs only the fallback's place above it, never their `register()`.
+    try {
+      withoutRegisterDeprecation(() => ReflectApply(register, module_, [
+        "data:text/javascript," + encodeURIComponent(
+          `const state = globalThis[Symbol.for("nub.outDirFallback")];\n` +
+          `if (state) state.top = ${index};\n` +
+          `export async function resolve(specifier, context, nextResolve) {\n` +
+          `  try { return await nextResolve(specifier, context); } catch (err) {\n` +
+          `    const source = state && state.top === ${index} ? state.take(err) : null;\n` +
+          `    if (source) return source;\n` +
+          `    throw err;\n` +
+          `  }\n` +
+          `}\n`),
+      ]));
+    } catch {}
     return result;
   };
   wrapped.__nubOutDirWrapped = true;
@@ -2540,7 +2544,15 @@ const SERVE_ENTRY_ENV = "__NUB_SERVE_ENTRY";
 // it loaded under, and what to run when one does. Null in every process that is not
 // the marked application.
 let serveEntry = null;
-const OWN_URL = pathToFileURL(__filename).href;
+
+// This file's URL, which Node reports as the parent of an `import()` made here.
+// Computed when first asked, never at load: `nub compile` bundles this file into an
+// ES module chunk, where `__filename` does not exist.
+let ownUrl = null;
+function ownURL() {
+  if (ownUrl === null) ownUrl = pathToFileURL(__filename).href;
+  return ownUrl;
+}
 
 // FIRST in each preload entry, before any user code — the configured preload chain
 // included: consume the marker, so nothing the user wrote ever sees it, and resolve
@@ -2716,7 +2728,7 @@ function noteEntryResolve(specifier, context) {
 function isServeEntryImport(specifier, parentURL) {
   const entry = serveEntry;
   return entry !== null && entry.importUrl !== null && specifier === entry.importUrl &&
-    parentURL === OWN_URL;
+    parentURL === ownURL();
 }
 
 // A load hook saw Node start loading `url`. Called from the fast tier's synchronous
@@ -2758,7 +2770,7 @@ function loaderWorkerOptions() {
   if (entry === null) return undefined;
   // What the pass imports the entry as, unless a load is announced first, so the
   // worker can hand that import the job Node made for the entry (`isServeEntryImport`).
-  const serveImport = { parentURL: OWN_URL, url: pathToFileURL(entry.file).href };
+  const serveImport = { parentURL: ownURL(), url: pathToFileURL(entry.file).href };
   if (!entry.mayFollow) return { data: { serveImport } };
   const { MessageChannel } = getBuiltin("node:worker_threads");
   const channel = new MessageChannel();

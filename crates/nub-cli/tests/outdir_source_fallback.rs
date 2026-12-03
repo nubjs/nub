@@ -745,6 +745,32 @@ fn root_dir_is_the_common_directory_of_the_inputs() {
     }
 }
 
+/// A file the program imports from outside `include` widens the root `tsc` infers, so
+/// `src/index.ts` builds to `dist/src/index.js`, and that output maps back too.
+#[cfg(unix)]
+#[test]
+fn an_import_from_outside_include_widens_the_root() {
+    let dir = workspace(
+        "widened-root",
+        r#"{"name":"lib","type":"module","exports":"./dist/src/index.js"}"#,
+        r#"{"compilerOptions":{"outDir":"dist"},"include":["src"]}"#,
+    );
+    write(
+        &dir.join("packages/lib/src/index.ts"),
+        r#"export * from "../shared.js";"#,
+    );
+    write(
+        &dir.join("packages/lib/shared.ts"),
+        r#"export const who: string = "shared.ts";"#,
+    );
+    write(
+        &dir.join("app.mts"),
+        r#"import { who } from "lib"; console.log(who);"#,
+    );
+    let (stdout, stderr) = run(&dir, "app.mts");
+    assert_eq!(stdout, "shared.ts", "stderr: {stderr}");
+}
+
 /// An error a user's hook raises itself is its answer, even one shaped like Node's
 /// not-found for a build output.
 #[test]
