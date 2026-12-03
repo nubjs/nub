@@ -728,7 +728,8 @@ fn npmrc_existing_keys(content: &str) -> BTreeSet<String> {
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 return None;
             }
-            line.split_once('=').map(|(k, _)| to_kebab_case(k.trim()))
+            line.split_once('=')
+                .map(|(k, _)| to_kebab_case(aube_settings::npmrc_base_key(k.trim())))
         })
         .collect()
 }
@@ -1580,24 +1581,29 @@ mod tests {
     #[test]
     fn npmrc_append_skips_existing_keys_in_either_spelling() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(".npmrc"), "nodeLinker=isolated\n").unwrap();
+        std::fs::write(
+            dir.path().join(".npmrc"),
+            "nodeLinker=isolated\npublic-hoist-pattern[]=*eslint*\n",
+        )
+        .unwrap();
         let (appended, skipped) = append_npmrc(
             dir.path(),
             &[
                 ("node-linker".into(), "hoisted".into()),
+                ("public-hoist-pattern".into(), "*".into()),
                 ("store-dir".into(), "/tmp/store".into()),
             ],
         )
         .unwrap();
         assert_eq!(
             skipped,
-            vec!["node-linker"],
-            "camel spelling must match kebab key"
+            vec!["node-linker", "public-hoist-pattern"],
+            "camel spelling must match kebab key, and a `key[]` list the key"
         );
         assert_eq!(appended, vec!["store-dir=/tmp/store"]);
         let body = std::fs::read_to_string(dir.path().join(".npmrc")).unwrap();
         assert!(
-            body.contains("nodeLinker=isolated\nstore-dir=/tmp/store\n"),
+            body.contains("public-hoist-pattern[]=*eslint*\nstore-dir=/tmp/store\n"),
             "{body}"
         );
     }

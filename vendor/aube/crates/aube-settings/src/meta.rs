@@ -220,7 +220,6 @@ pub fn npmrc_base_key(key: &str) -> &str {
 /// its aliases. Lets a caller filtering `.npmrc` entries by key — where no
 /// [`SettingMeta`] is in hand — ask the layout question.
 pub fn is_layout_npmrc_key(key: &str) -> bool {
-    let key = npmrc_base_key(key);
     SETTINGS
         .iter()
         .any(|meta| meta.layout && meta.npmrc_keys.contains(&key) && is_supported(meta.name))

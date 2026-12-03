@@ -1164,7 +1164,10 @@ mod npmrc_first {
             let defines_key = line
                 .split_once('=')
                 .map(|(k, _)| k.trim())
-                .is_some_and(|k| sweep.iter().any(|s| s == k));
+                .is_some_and(|k| {
+                    let base = aube_settings::npmrc_base_key(k);
+                    sweep.iter().any(|s| s == k || s == base)
+                });
             if defines_key {
                 if !written {
                     out.push(format!("{write_key}={value}"));
@@ -1484,6 +1487,19 @@ mod npmrc_first {
             assert_eq!(
                 text, "# keep me\nregistry=https://example.com\nauto-install-peers=false\n",
                 "first alias line replaced in place, duplicate alias swept, rest preserved"
+            );
+
+            // A `key[]=` list is the same key, so it goes too.
+            std::fs::write(
+                &path,
+                "public-hoist-pattern[]=a\nregistry=https://example.com\npublic-hoist-pattern[]=b\n",
+            )
+            .unwrap();
+            let (sweep, write_key) = write_plan("public-hoist-pattern");
+            npmrc_set(&path, &sweep, &write_key, "c").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "public-hoist-pattern=c\nregistry=https://example.com\n"
             );
 
             // Missing key appends.

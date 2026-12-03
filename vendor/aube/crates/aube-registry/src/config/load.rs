@@ -30,7 +30,6 @@ fn pnpm_auth_ini_enabled() -> bool {
 /// spells it — note `no-proxy` (hyphen) is allowlisted while npm's `noproxy`
 /// is not.
 fn is_pnpm11_npmrc_readable_key(key: &str) -> bool {
-    let key = aube_settings::npmrc_base_key(key);
     key.starts_with('@')
         || key.starts_with("//")
         || matches!(

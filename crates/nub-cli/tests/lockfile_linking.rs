@@ -887,7 +887,7 @@ fn bracketed_public_hoist_pattern_lines_hoist_under_every_pnpm_major() {
         }
         assert_eq!(
             project.nub(&["config", "get", "publicHoistPattern"]).trim(),
-            "child,other",
+            r#"["child","other"]"#,
             "pnpm {pnpm}"
         );
     }

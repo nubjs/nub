@@ -60,7 +60,7 @@ fn parse_npmrc_inner(
         }
     }
 
-    Ok(entries)
+    Ok(aube_settings::values::fold_npmrc_lists(entries))
 }
 
 fn maybe_substitute_env(value: &str, expand_env: bool) -> String {

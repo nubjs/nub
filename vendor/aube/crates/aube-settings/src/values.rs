@@ -444,15 +444,56 @@ pub(crate) fn u64_from_workspace_yaml(
     None
 }
 
-/// Resolve a `list<string>` setting from `.npmrc` entries, as npm's `ini`
-/// parser builds a list: every `key[]=` line appends one element, and once a
-/// key is a list a plain `key=` line appends too. A plain key on its own is one
-/// value, a JSON-ish array (`["a","b"]`) or a comma-separated string (`a,b`).
-/// pnpm documents the `[]` form (`public-hoist-pattern[]=*eslint*`).
-///
-/// `entries` is one scope's slice, so a list never mixes the project and user
-/// files. Within the user scope a global and a user file setting the same list
-/// merge, where npm would take the user file's.
+/// Fold one `.npmrc` file's list lines the way npm's `ini` parser builds a
+/// list: every `key[]=` line appends one element, and once a key is a list its
+/// plain `key=` lines append too. Each list setting written that way becomes one
+/// `key=` entry holding a JSON array, where the last of its lines stood, so a
+/// later file still replaces it whole. pnpm documents the `[]` form
+/// (`public-hoist-pattern[]=*eslint*`). Keys that name no list setting, such as
+/// `ca[]`, are left as they are.
+pub fn fold_npmrc_lists(entries: Vec<(String, String)>) -> Vec<(String, String)> {
+    let setting_of = |key: &str| {
+        let key = crate::meta::npmrc_base_key(key);
+        meta::all()
+            .find(|m| m.type_ == "list<string>" && m.npmrc_keys.contains(&key))
+            .map(|m| m.name)
+    };
+    let lists: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .filter(|(key, _)| key.ends_with("[]"))
+        .filter_map(|(key, _)| setting_of(key))
+        .collect();
+    if lists.is_empty() {
+        return entries;
+    }
+    let listed = |key: &str| setting_of(key).filter(|name| lists.contains(name));
+    let mut items: std::collections::BTreeMap<&str, (Vec<String>, usize)> = Default::default();
+    for (i, (key, value)) in entries.iter().enumerate() {
+        if let Some(name) = listed(key) {
+            let list = items.entry(name).or_default();
+            list.0.push(value.clone());
+            list.1 = i;
+        }
+    }
+    entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, (key, value))| {
+            let Some(name) = listed(&key) else {
+                return Some((key, value));
+            };
+            let (list, last) = &items[name];
+            (*last == i).then(|| {
+                let json = serde_json::to_string(list).unwrap_or_default();
+                (crate::meta::npmrc_base_key(&key).to_string(), json)
+            })
+        })
+        .collect()
+}
+
+/// Resolve a `list<string>` setting from `.npmrc` entries. pnpm and
+/// npm accept either a JSON-ish array (`["a","b"]`) or a
+/// comma-separated bare string (`a,b`).
 pub(crate) fn string_list_from_npmrc(
     setting: &str,
     entries: &[(String, String)],
@@ -461,62 +502,12 @@ pub(crate) fn string_list_from_npmrc(
     if meta.type_ != "list<string>" {
         return None;
     }
-    let mut plain: Option<&str> = None;
-    let mut list: Option<Vec<String>> = None;
-    for (key, raw) in entries {
-        let bracketed = key.ends_with("[]");
-        if !meta.npmrc_keys.contains(&crate::meta::npmrc_base_key(key)) {
-            continue;
-        }
-        match &mut list {
-            Some(items) => items.push(raw.clone()),
-            None if bracketed => {
-                list = Some(
-                    plain
-                        .map(str::to_string)
-                        .into_iter()
-                        .chain([raw.clone()])
-                        .collect(),
-                );
-            }
-            None => plain = Some(raw),
+    for (key, raw) in entries.iter().rev() {
+        if meta.npmrc_keys.contains(&key.as_str()) {
+            return Some(parse_string_list(raw));
         }
     }
-    list.or_else(|| plain.map(parse_string_list))
-}
-
-/// `.npmrc` entries with each list setting's `key[]=` lines folded into one
-/// comma-joined `key=` entry where the last of them stood, the shape
-/// `config get` and `config list` report a list in.
-pub fn fold_npmrc_lists(entries: Vec<(String, String)>) -> Vec<(String, String)> {
-    let lists: std::collections::BTreeSet<&'static str> = entries
-        .iter()
-        .filter(|(key, _)| key.ends_with("[]"))
-        .filter_map(|(key, _)| {
-            let key = crate::meta::npmrc_base_key(key);
-            meta::all().find(|m| m.type_ == "list<string>" && m.npmrc_keys.contains(&key))
-        })
-        .map(|m| m.name)
-        .collect();
-    let mut out: Vec<Option<(String, String)>> = entries.iter().cloned().map(Some).collect();
-    for name in lists {
-        let Some(items) = string_list_from_npmrc(name, &entries) else {
-            continue;
-        };
-        let keys = meta::find(name).map_or(&[][..], |m| m.npmrc_keys);
-        let mut last = None;
-        for (i, (key, _)) in entries.iter().enumerate() {
-            if keys.contains(&crate::meta::npmrc_base_key(key)) {
-                out[i] = None;
-                last = Some(i);
-            }
-        }
-        if let Some(i) = last {
-            let key = crate::meta::npmrc_base_key(&entries[i].0).to_string();
-            out[i] = Some((key, items.join(",")));
-        }
-    }
-    out.into_iter().flatten().collect()
+    None
 }
 
 /// Resolve a `list<string>` setting from a raw workspace yaml map.
@@ -956,6 +947,10 @@ fn warn_managed_enforced(setting: &str) {
 /// and surrounding whitespace/quotes are trimmed.
 fn parse_string_list(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
+    // A list folded from `key[]=` lines, whose elements may hold commas.
+    if let Ok(items) = serde_json::from_str::<Vec<String>>(trimmed) {
+        return items;
+    }
     if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         return inner
             .split(',')
@@ -1074,49 +1069,36 @@ mod tests {
     }
 
     #[test]
-    fn bracketed_npmrc_lines_build_a_list() {
-        // Each `key[]=` line is one element, and is never split on commas.
-        let e = entries(&[
-            ("public-hoist-pattern[]", "*eslint*"),
+    fn bracketed_npmrc_lines_fold_into_one_list_per_file() {
+        // As in npm's `ini`, a plain line beside `key[]` lines joins the list,
+        // and no element is split on its commas.
+        let root = fold_npmrc_lists(entries(&[
+            ("public-hoist-pattern", "*prettier*"),
             ("registry", "https://registry.npmjs.org/"),
             ("public-hoist-pattern[]", "@types/{a,b}"),
-        ]);
+            ("ca[]", "pem"),
+        ]));
         assert_eq!(
-            string_list_from_npmrc("publicHoistPattern", &e),
-            Some(vec!["*eslint*".to_string(), "@types/{a,b}".to_string()])
-        );
-        // As in npm's `ini`, a plain line beside them joins the list rather
-        // than replacing it.
-        let e = entries(&[
-            ("public-hoist-pattern", "*prettier*"),
-            ("public-hoist-pattern[]", "*eslint*"),
-            ("public-hoist-pattern", "*jest*"),
-        ]);
-        assert_eq!(
-            string_list_from_npmrc("publicHoistPattern", &e),
-            Some(vec![
-                "*prettier*".to_string(),
-                "*eslint*".to_string(),
-                "*jest*".to_string(),
-            ])
-        );
-    }
-
-    #[test]
-    fn folding_reports_a_bracketed_list_as_one_entry() {
-        let e = entries(&[
-            ("public-hoist-pattern[]", "*eslint*"),
-            ("registry", "https://registry.npmjs.org/"),
-            ("public-hoist-pattern[]", "*prettier*"),
-            ("unknown[]", "kept"),
-        ]);
-        assert_eq!(
-            fold_npmrc_lists(e),
+            root,
             entries(&[
                 ("registry", "https://registry.npmjs.org/"),
-                ("public-hoist-pattern", "*eslint*,*prettier*"),
-                ("unknown[]", "kept"),
+                ("public-hoist-pattern", r#"["*prettier*","@types/{a,b}"]"#),
+                ("ca[]", "pem"),
             ])
+        );
+        assert_eq!(
+            string_list_from_npmrc("publicHoistPattern", &root),
+            Some(vec!["*prettier*".to_string(), "@types/{a,b}".to_string()])
+        );
+        // A later file's value replaces the whole list.
+        let mut layered = root;
+        layered.extend(fold_npmrc_lists(entries(&[(
+            "public-hoist-pattern",
+            "member-a",
+        )])));
+        assert_eq!(
+            string_list_from_npmrc("publicHoistPattern", &layered),
+            Some(vec!["member-a".to_string()])
         );
     }
 
