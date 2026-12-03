@@ -40,6 +40,8 @@ function PanelLeftIcon() {
  */
 export function PageListColumn({ list, brand, github }) {
     const scroll = useRef(null);
+    const hideBtn = useRef(null);
+    const reopenBtn = useRef(null);
     const [collapsed, setCollapsed] = useState(false);
     useLayoutEffect(() => centerCurrent(scroll.current), [list.current]);
     useEffect(() => {
@@ -59,8 +61,9 @@ export function PageListColumn({ list, brand, github }) {
         }
         catch { }
         setCollapsed(next);
+        (next ? reopenBtn : hideBtn).current?.focus();
     };
-    return (_jsxs(_Fragment, { children: [_jsxs("aside", { id: "dk-page-list", "aria-hidden": collapsed || undefined, children: [_jsxs("div", { ref: scroll, className: "dk-pages-scroll", children: [_jsxs("div", { className: "dk-pages-brand", children: [brand, _jsx("button", { type: "button", className: "dk-sidebar-toggle", "aria-label": "Hide sidebar", title: "Hide sidebar", "aria-controls": "dk-page-list", "aria-expanded": !collapsed, onClick: toggle, children: _jsx(PanelLeftIcon, {}) })] }), _jsx(SearchField, {}), _jsx(Groups, { list: list }), _jsx(Foot, { list: list, github: github })] }), _jsx("script", { dangerouslySetInnerHTML: { __html: CENTER_COLUMN_SCRIPT } })] }), _jsx("button", { type: "button", className: "dk-sidebar-reopen", "aria-label": "Show sidebar", title: "Show sidebar", "aria-controls": "dk-page-list", "aria-expanded": !collapsed, onClick: toggle, children: _jsx(PanelLeftIcon, {}) })] }));
+    return (_jsxs(_Fragment, { children: [_jsxs("aside", { id: "dk-page-list", "aria-hidden": collapsed || undefined, children: [_jsxs("div", { ref: scroll, className: "dk-pages-scroll", children: [_jsxs("div", { className: "dk-pages-brand", children: [brand, _jsx("button", { ref: hideBtn, type: "button", className: "dk-sidebar-toggle", "aria-label": "Hide sidebar", title: "Hide sidebar", "aria-controls": "dk-page-list", "aria-expanded": !collapsed, onClick: toggle, children: _jsx(PanelLeftIcon, {}) })] }), _jsx(SearchField, {}), _jsx(Groups, { list: list }), _jsx(Foot, { list: list, github: github })] }), _jsx("script", { dangerouslySetInnerHTML: { __html: CENTER_COLUMN_SCRIPT } })] }), _jsx("button", { ref: reopenBtn, type: "button", className: "dk-sidebar-reopen", "aria-label": "Show sidebar", title: "Show sidebar", "aria-controls": "dk-page-list", "aria-expanded": !collapsed, onClick: toggle, children: _jsx(PanelLeftIcon, {}) })] }));
 }
 function MenuIcon({ open }) {
     return (_jsx("svg", { viewBox: "0 0 24 24", width: "18", height: "18", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", "aria-hidden": "true", children: open ? _jsx("path", { d: "M18 6 6 18M6 6l12 12" }) : _jsx("path", { d: "M4 6h16M4 12h16M4 18h16" }) }));

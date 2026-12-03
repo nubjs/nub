@@ -4,6 +4,7 @@ let cached: Promise<number | null> | undefined;
 export function getStarCount(repo: string): Promise<number | null> {
   return (cached ??= fetch(`https://api.github.com/repos/${repo}`, {
     headers: { Accept: 'application/vnd.github+json' },
+    signal: AbortSignal.timeout(3000),
   })
     .then(async (res) => {
       if (!res.ok) return null;

@@ -1,7 +1,7 @@
 {
   "from": "/Users/colin/Documents/docs-kit",
-  "commit": "efb6eb7",
-  "source": "d9550ff25c082d74e1eebd80d5e07ad915fe741d9f58dc748238e3e09d05b08a",
+  "commit": "74d225b",
+  "source": "79afc4e503130f41999b344ec601d2cdbd17e0af197676ff1193a043a5521700",
   "files": {
     ".gitignore": "1d50fec85be0c6747c1286692aad64c8ddcc9e74e8368d7f5989cfa49d47359c",
     "LICENSE": "c4a29d986bb728a959358e18d51de924920ef876b7c91f471fe0efbf6ae76ad4",
@@ -57,7 +57,7 @@
     "dist/components/not-found.d.ts": "43ee648bc1dfddcd5612ea26323f88652a2f1a544fb6d5ae496aa2ed01a16f25",
     "dist/components/not-found.js": "7b3f8807d882f5f6cf6da5666d12ed2a706f2d29531fe00a4688b534730eedbe",
     "dist/components/page-list.d.ts": "81839a954c160d5fd758691e5f1f87885735e359ab86e24aaa17f740b56081c0",
-    "dist/components/page-list.js": "4ee4ed971135499d9b249d4d8ceef0d2f9759a37857438ec89e519e897abd8e5",
+    "dist/components/page-list.js": "377c25d798dfed55fec2cdc208b67b13159ba02f186706bb37ce49f3bef46558",
     "dist/components/prepaint.d.ts": "8e20d99ac45a64d78cfdfd3b46518d06d47214b5ef41855a83058d945b7bf202",
     "dist/components/prepaint.js": "a1a7df0e84d5f3404d3233194359b3af2d9e47005cd2429a34a97260135cf918",
     "dist/components/provider.d.ts": "ef3a9187dc8f3d575cbc0672e404b435b60a32815e5e82e93e7cf60e5fb21096",

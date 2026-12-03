@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { ORIGIN } from '@/lib/nav';
 
 const PROMPT = (url: string) => `Read ${url}, I want to ask questions about it.`;
@@ -108,6 +108,8 @@ export function AIActions({
   const [copied, setCopied] = useState(false);
   const [open, setOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
 
   useEffect(() => {
     void prefetchMarkdown(markdownUrl).catch(() => {});
@@ -119,19 +121,41 @@ export function AIActions({
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
     };
+    const onFocusOut = (e: FocusEvent) => {
+      const next = e.relatedTarget as Node | null;
+      if (next && menuRef.current && !menuRef.current.contains(next)) setOpen(false);
+    };
+    const container = menuRef.current;
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
+    container?.addEventListener('focusout', onFocusOut);
     return () => {
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
+      container?.removeEventListener('focusout', onFocusOut);
     };
   }, [open]);
 
   const onCopy = () => {
-    void prefetchMarkdown(markdownUrl)
-      .then((text) => navigator.clipboard?.writeText(text))
+    const clipboard = navigator.clipboard;
+    if (!clipboard) return;
+    const write =
+      typeof ClipboardItem !== 'undefined' && typeof clipboard.write === 'function'
+        ? clipboard.write([
+            new ClipboardItem({
+              'text/plain': prefetchMarkdown(markdownUrl).then((text) => new Blob([text], { type: 'text/plain' })),
+            }),
+          ])
+        : typeof clipboard.writeText === 'function'
+          ? prefetchMarkdown(markdownUrl).then((text) => clipboard.writeText(text))
+          : null;
+    if (!write) return;
+    void write
       .then(() => {
         setCopied(true);
         setTimeout(() => setCopied(false), 1500);
@@ -170,10 +194,11 @@ export function AIActions({
 
       <div ref={menuRef} className="relative">
         <button
+          ref={triggerRef}
           type="button"
           onClick={() => setOpen((o) => !o)}
           aria-expanded={open}
-          aria-haspopup="menu"
+          aria-controls={panelId}
           className={`${pill} pl-4 ${open ? 'border-ember/60' : ''}`}
         >
           <span>Open</span>
@@ -183,8 +208,8 @@ export function AIActions({
         </button>
         {open ? (
           <div
-            role="menu"
-            className="absolute left-0 z-50 mt-2 flex min-w-52 flex-col gap-0.5 rounded-xl border border-fd-border bg-fd-popover/95 p-1.5 shadow-[0_30px_80px_-40px_rgba(0,0,0,0.9)] backdrop-blur"
+            id={panelId}
+            className="absolute right-0 z-50 mt-2 flex min-w-52 flex-col gap-0.5 rounded-xl border border-fd-border bg-fd-popover/95 p-1.5 shadow-[0_30px_80px_-40px_rgba(0,0,0,0.9)] backdrop-blur sm:left-0 sm:right-auto"
           >
             {items.map((item) => (
               <a
@@ -192,7 +217,6 @@ export function AIActions({
                 href={item.href}
                 target="_blank"
                 rel="noreferrer noopener"
-                role="menuitem"
                 className="inline-flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[0.82rem] text-fd-foreground no-underline transition hover:bg-fd-accent hover:text-fd-accent-foreground"
               >
                 <span className="text-fd-muted-foreground">{item.icon}</span>
