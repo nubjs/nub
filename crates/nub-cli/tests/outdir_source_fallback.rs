@@ -690,6 +690,108 @@ await import("./a.mjs");
     }
 }
 
+/// On the loader-worker tier the fallback turns off once a `module.register` hook is
+/// in place, not before: the hook's own imports still get the source, and a
+/// registration that throws leaves the fallback on. Where Nub's hooks run in the
+/// program's thread, Node's hooks thread maps nothing, as before the fallback existed,
+/// so the first case runs only where Nub resolves in the worker.
+#[cfg(unix)]
+#[test]
+fn the_fallback_turns_off_once_a_hook_is_in_place() {
+    let dir = workspace(
+        "register-order",
+        r#"{"name":"lib","main":"dist/index.js"}"#,
+        OWN_DIRS,
+    );
+    write(
+        &dir.join("packages/lib/src/index.ts"),
+        r#"export const who: string = "lib source";"#,
+    );
+    add_package(
+        &dir,
+        "other",
+        r#"export const who: string = "other source";"#,
+    );
+    write(
+        &dir.join("hook.mjs"),
+        r#"import { who } from "lib";
+export async function resolve(specifier, context, next) { return next(specifier, context); }
+export const loaded = who;
+"#,
+    );
+    write(
+        &dir.join("hook-imports.mjs"),
+        r#"import * as M from "node:module";
+if (typeof M.registerHooks === "function") {
+  console.log("in-thread");
+} else {
+  M.register("./hook.mjs", import.meta.url);
+  console.log("registered|" + (await import("other").then((m) => m.who, () => "miss")));
+}
+"#,
+    );
+    write(
+        &dir.join("hook-missing.mjs"),
+        r#"import { register } from "node:module";
+try { register("./missing.mjs", import.meta.url); } catch {}
+console.log((await import("lib")).who);
+"#,
+    );
+    let (stdout, stderr) = run(&dir, "hook-imports.mjs");
+    if stdout != "in-thread" {
+        assert_eq!(stdout, "registered|miss", "stderr: {stderr}");
+    }
+    let (stdout, stderr) = run(&dir, "hook-missing.mjs");
+    assert_eq!(stdout, "lib source", "stderr: {stderr}");
+}
+
+/// A `--loader` in `NODE_OPTIONS` is read as Node tokenizes it: a quoted one turns the
+/// loader-worker fallback off, and one inside a quoted `--title` is just a title.
+#[cfg(unix)]
+#[test]
+fn node_options_loader_flags_are_read_as_node_reads_them() {
+    let dir = workspace(
+        "node-options-loader",
+        r#"{"name":"lib","main":"dist/index.js"}"#,
+        OWN_DIRS,
+    );
+    write(
+        &dir.join("packages/lib/src/index.ts"),
+        r#"export const who: string = "lib source";"#,
+    );
+    write(
+        &dir.join("pass.mjs"),
+        "export async function resolve(specifier, context, next) { return next(specifier, context); }",
+    );
+    write(
+        &dir.join("main.cjs"),
+        &format!(
+            r#"import("lib").then((m) => m.who, () => "miss").then((who) => console.log(who + "|" + {TIER}));"#
+        ),
+    );
+    // Nub passes the `NODE_OPTIONS` it is started with on unquoted, so a quoted token
+    // reaches its runtime only through a process the program starts itself.
+    write(
+        &dir.join("spawn.cjs"),
+        r#"const env = { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS} ${process.argv[2]}` };
+process.stdout.write(require("node:child_process").execFileSync(process.execPath, ["main.cjs"], { env, encoding: "utf8" }));
+"#,
+    );
+    let (stdout, stderr) = nub(&dir, &["spawn.cjs", r#""--loader=./pass.mjs""#], &[]);
+    if !stdout.ends_with("|sync") {
+        assert_eq!(stdout, "miss|async", "stderr: {stderr}");
+    }
+    let (stdout, stderr) = nub(
+        &dir,
+        &["main.cjs"],
+        &[("NODE_OPTIONS", r#"--title="test --loader logging""#)],
+    );
+    assert!(
+        stdout.starts_with("lib source|"),
+        "stdout {stdout:?}, stderr: {stderr}"
+    );
+}
+
 /// And for a `registerHooks` hook, under `require()` and `import` alike. Where Node has
 /// no `registerHooks`, the fixture registers nothing and the source answers.
 #[cfg(unix)]

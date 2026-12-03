@@ -30,7 +30,7 @@ import "./floor-builtin.mjs";
 import {
   TRANSPILE_EXTS, PLAIN_JS_EXTS, CLOBBER_MAP, dataExtsFor,
   extname, isFileUrl, resolveSpec, nextResolveContext, resolveRedirectAsync, outDirSourceURL, loadTranspile, maybeTranspilePlainJs, loadData, loadTextImport, isDependency,
-  noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension,
+  noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension, loaderFlagPresent,
 } from "./transform-core.mjs";
 import { createRequire, isBuiltin } from "node:module";
 import { existsSync } from "node:fs";
@@ -88,9 +88,10 @@ let serveImport = null;
 let utilRateShimsEnabled = true;
 
 // An unbuilt workspace package's source maps only while the user has no async hook of
-// their own: set by the main thread, from a `--loader` flag or a `module.register`
-// call (preload-common.cjs `userAsyncHooks`).
+// their own: no `--loader`, and no `module.register` call, which the main thread
+// reports through `userAsyncHooks` (preload-common.cjs).
 let userAsyncHooks = null;
+const userLoader = loaderFlagPresent();
 const AtomicsLoad = Atomics.load;
 const { resolveUtilRateFacade } = createRequire(import.meta.url)("./util/rate.cjs");
 
@@ -158,7 +159,7 @@ export async function resolve(specifier, context, nextResolve) {
     }
     return await nextResolve(specifier, nextContext);
   } catch (err) {
-    if (userAsyncHooks !== null && AtomicsLoad(userAsyncHooks, 0) !== 0) throw err;
+    if (userLoader || (userAsyncHooks !== null && AtomicsLoad(userAsyncHooks, 0) !== 0)) throw err;
     const parent = context.parentURL;
     const parentPath = typeof parent === "string" && parent.startsWith("file:") ? fileURLToPath(parent) : "";
     const url = outDirSourceURL(err, specifier, parentPath, parent === undefined);

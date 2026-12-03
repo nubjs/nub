@@ -542,6 +542,13 @@ function nodeOptionValue(name, initial) {
   return value;
 }
 
+// Whether the process started with a `--loader` or `--experimental-loader`, on the
+// command line or in `NODE_OPTIONS`.
+export function loaderFlagPresent() {
+  const args = [...nodeOptionsArgs(process.env.NODE_OPTIONS || ""), ...process.execArgv];
+  return args.some((arg) => /^--experimental[-_]loader(?:=|$)|^--loader(?:=|$)/.test(arg));
+}
+
 // `NODE_OPTIONS` split as Node splits it: on spaces, with double quotes grouping and
 // a backslash escaping the next character inside them.
 function nodeOptionsArgs(text) {
