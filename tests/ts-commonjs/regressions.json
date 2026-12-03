@@ -1062,6 +1062,53 @@
       "stdout": "x y xy"
     },
     {
+      "name": "import() of a symlink or a percent-encoded name with a query resolves as Node does",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "lib/real.mjs": "import { d } from \"./dep.mjs\";\nglobalThis.n = (globalThis.n ?? 0) + 1;\nexport const r = d;\n",
+        "lib/dep.mjs": "export const d = \"lib\";\n",
+        "dep.mjs": "export const d = \"beside\";\n",
+        "hello world.mjs": "export const h = \"decoded\";\n",
+        "hello%20world.mjs": "export const h = \"literal\";\n",
+        "main.ts": "export {};\nPromise.all([import(\"./linked.mjs?rev=1\"), import(\"./lib/real.mjs?rev=1\"), import(\"./hello%20world.mjs?v=1\")])\n  .then((ms: any[]) => console.log(ms[0].r, (globalThis as any).n, ms[2].h), (e: any) => console.log(\"rej\", e.code));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "lib 1 decoded",
+      "links": {
+        "linked.mjs": "lib/real.mjs"
+      },
+      "also": [
+        [
+          "--preserve-symlinks",
+          "main.ts"
+        ],
+        "beside 2 decoded"
+      ]
+    },
+    {
+      "name": "import() of a .mjs path with a query that names a .mts decodes it and loads a symlink once",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "lib/realts.mts": "import { d } from \"./dep2.mjs\";\n(globalThis as any).m = ((globalThis as any).m ?? 0) + 1;\nexport const r = d;\n",
+        "lib/dep2.mts": "export const d = \"lib\";\n",
+        "dep2.mts": "export const d = \"beside\";\n",
+        "hello there.mts": "export const h = \"decoded\";\n",
+        "hello%20there.mts": "export const h = \"literal\";\n",
+        "main.ts": "export {};\nPromise.all([import(\"./sym.mjs?rev=1\"), import(\"./lib/realts.mjs?rev=1\"), import(\"./hello%20there.mjs?v=1\")])\n  .then((ms: any[]) => console.log(ms[0].r, (globalThis as any).m, ms[2].h), (e: any) => console.log(\"rej\", e.code));\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "lib 1 decoded",
+      "links": {
+        "sym.mts": "lib/realts.mts"
+      }
+    },
+    {
       "name": "import() of a compiled file runs a turn later, as tsc's output does",
       "files": {
         "package.json": "{}",

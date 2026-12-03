@@ -113,7 +113,7 @@ function __getBuiltin(id) {
 // `let` (not `const`) because on the floor they are filled on first hook use rather
 // than at module eval — see the lazy-vs-eager note above.
 let createRequire, __require, module, readFileSync, writeFileSync, mkdirSync, statSync, realpathSync;
-let fileURLToPath, pathToFileURL, join, dirname, isAbsolute;
+let fileURLToPath, pathToFileURL, join, dirname, isAbsolute, pathRelative, pathSep;
 // Nub's N-API addon — the in-process TS/JSX transpiler (`transform`,
 // `transformCached`, `detectModuleInfo`), the tsconfig reader + additive
 // TS-resolver (`loadTsconfig`, `resolveTs`), AND the data-format parsers
@@ -141,7 +141,7 @@ function __ensureBuiltins() {
   module = __getBuiltin("node:module");
   ({ readFileSync, writeFileSync, mkdirSync, statSync, realpathSync } = __getBuiltin("node:fs"));
   ({ fileURLToPath, pathToFileURL } = __getBuiltin("node:url"));
-  ({ join, dirname, isAbsolute } = __getBuiltin("node:path"));
+  ({ join, dirname, isAbsolute, relative: pathRelative, sep: pathSep } = __getBuiltin("node:path"));
   for (const rel of ["./addons/nub-native.node", "../runtime/addons/nub-native.node"]) {
     try { nubNative = __require(fileURLToPath(new URL(rel, import.meta.url))); break; } catch {}
   }
@@ -697,18 +697,34 @@ export function resolveSpec(specifier, parentURL, fromRequire = false, skipAddit
   // boundary — node_modules, `exports`, bare/scoped specifiers stay Node's).
   const parentPath = parent.startsWith("file:") ? fileURLToPath(parent) : "";
   if (skipAdditive) return null;
-  // An import reads a path's `?` or `#` as a URL query or hash, as Node's file URL
-  // resolution does, so only the part before it names the file. A `require()` reads
-  // the whole string as a path.
+  // An import reads a path's `?` or `#` as the start of a URL query or hash, where a
+  // `require()` reads the whole string as a path. A file the URL names is Node's to
+  // resolve, decoded and keyed by its real path unless symlinks are preserved. Nub
+  // probes only where Node would find nothing (`./y?t=1` naming `y.ts`), from the
+  // decoded path, and keys its answer the same way.
   let path = specifier;
   let suffix = "";
-  if (!fromRequire && PATH_WITH_SUFFIX.test(specifier)) {
-    path = specifier.slice(0, specifier.search(/[?#]/));
-    const url = new URL(specifier, "file:///");
-    suffix = url.href.slice(`file://${url.pathname}`.length);
+  const suffixed = !fromRequire && PATH_WITH_SUFFIX.test(specifier);
+  if (suffixed) {
+    const baseDir = parentPath ? dirname(parentPath) : process.cwd();
+    let file;
+    try {
+      const url = new URL(specifier, parentPath ? parent : pathToFileURL(join(baseDir, "/")).href);
+      file = fileURLToPath(url);
+      suffix = url.href.slice(url.href.search(/[?#]/));
+    } catch {
+      return null;
+    }
+    if (probe(file)?.isFile()) return null;
+    path = pathRelative(baseDir, file).split(pathSep).join("/");
+    if (path !== ".." && !path.startsWith("../")) path = `./${path}`;
+    if (file.endsWith(pathSep)) path += "/";
   }
   const resolved = resolveTs(path, parentPath);
-  if (typeof resolved === "string") return { url: pathToFileURL(resolved).href + suffix, shortCircuit: true };
+  if (typeof resolved === "string") {
+    const file = suffixed ? cjsRealPath(resolved, parentURL === undefined) : resolved;
+    return { url: pathToFileURL(file).href + suffix, shortCircuit: true };
+  }
   // `paths` targets inside installed packages that declare `exports`, for Node to
   // answer (`resolveRedirect`).
   if (resolved) {
