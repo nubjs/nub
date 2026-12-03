@@ -87,32 +87,18 @@ let entryLoad = null;
 let serveImport = null;
 let utilRateShimsEnabled = true;
 
-// An unbuilt workspace package's source is the last answer, after the user's own
-// `module.register` hooks, which run first (preload-common.cjs `outDirPending`). Once
-// a user has registered one, this hook records the source against the error Node
-// raised and the topmost of nub's fallback hooks answers with it, if that same error
-// reaches it. Shared with those hooks through a private key: they are `data:` modules
-// with no imports (preload-common.cjs `armAsyncOutDirFallback`).
-const outDirFallback = {
-  top: 0,
-  pending: new WeakMap(),
-  take(err) {
-    const source = this.pending.get(err);
-    if (source === undefined) return null;
-    this.pending.delete(err);
-    return source;
-  },
-};
-Object.defineProperty(globalThis, Symbol.for("nub.outDirFallback"), {
-  value: outDirFallback,
-  configurable: true,
-});
+// An unbuilt workspace package's source maps only while the user has no async hook of
+// their own: set by the main thread, from a `--loader` flag or a `module.register`
+// call (preload-common.cjs `userAsyncHooks`).
+let userAsyncHooks = null;
+const AtomicsLoad = Atomics.load;
 const { resolveUtilRateFacade } = createRequire(import.meta.url)("./util/rate.cjs");
 
 export async function initialize(data) {
   if (data && data.standaloneLoader) CLOBBER_MAP.clear();
   if (data && data.standaloneLoader) utilRateShimsEnabled = false;
   if (data && data.serveImport) serveImport = { ...data.serveImport, loadUrl: null };
+  if (data && data.userAsyncHooks) userAsyncHooks = data.userAsyncHooks;
   if (data && data.entryLoad) {
     entryLoad = {
       port: data.entryLoad.port,
@@ -172,15 +158,12 @@ export async function resolve(specifier, context, nextResolve) {
     }
     return await nextResolve(specifier, nextContext);
   } catch (err) {
+    if (userAsyncHooks !== null && AtomicsLoad(userAsyncHooks, 0) !== 0) throw err;
     const parent = context.parentURL;
     const parentPath = typeof parent === "string" && parent.startsWith("file:") ? fileURLToPath(parent) : "";
     const url = outDirSourceURL(err, specifier, parentPath, parent === undefined);
     if (!url) throw err;
-    let source;
-    try { source = await nextResolve(url, nextContext); } catch { throw err; }
-    if (outDirFallback.top === 0) return source;
-    outDirFallback.pending.set(err, { ...source, shortCircuit: true });
-    throw err;
+    try { return await nextResolve(url, nextContext); } catch { throw err; }
   }
 }
 

@@ -165,7 +165,7 @@ The package's own `tsconfig.json` decides, with `extends` followed. Paths in an 
 
 Without `rootDir`, an output maps back from the common directory of the files the tsconfig includes, as `tsc` infers it before 6.0, or from the tsconfig's own directory, the default since. With `"include": ["src"]`, both `dist/index.js` and `dist/src/index.js` map to `src/index.ts`, and a file outside `include` never answers. A package installed into `node_modules` never maps, while a workspace package linked there does.
 
-A resolve hook of your own sees Node's error first, and Nub maps only what it passes on. Once mapped, the source is the answer everywhere, `import.meta.resolve()` and a `require()` inside a `try` included.
+A resolve hook of your own sees Node's error first, so its fallback wins. Once mapped, the source is the answer everywhere, `import.meta.resolve()` and a `require()` inside a `try` included. Before Node 22.15, and before 24.12 with an `--import` or `--loader` flag, Nub resolves `import` in Node's loader thread. There a `module.register()` hook or `--loader` of yours turns the mapping off for `import`, and Node's error stands. Elsewhere Nub's hooks run ahead of those, so a not-found such a hook raises itself maps too.
 
 ## Export conditions
 

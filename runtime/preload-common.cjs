@@ -21,8 +21,10 @@ const {
   ArrayPrototypeSome,
   ArrayPrototypePush,
   ArrayPrototypeSplice,
+  AtomicsStore,
   Boolean,
   Date,
+  Int32Array,
   JSONParse,
   Map,
   MapPrototypeDelete,
@@ -44,6 +46,7 @@ const {
   Set,
   SetPrototypeAdd,
   SetPrototypeHas,
+  SharedArrayBuffer,
   String,
   StringPrototypeSplit,
   StringPrototypeStartsWith,
@@ -357,8 +360,8 @@ function armFacadeHooks(register, core) {
 // then on this fallback-only hook, re-registered after each user registration since
 // the last one registered runs first. Below nub's hook sits the `_resolveFilename`
 // patch, which records instead of answering while a `require()` is inside the hooks
-// (`requireHookDepth`). The loader-worker tier has its own outer layer
-// (`armAsyncOutDirFallback`).
+// (`requireHookDepth`). The loader-worker tier maps only while no user async hook
+// exists (`userAsyncHooks`).
 const outDirPending = new WeakMap();
 let outDirFallbackHooks = null;
 let requireHookDepth = 0;
@@ -384,40 +387,43 @@ function takeOutDirSource(err) {
   return source;
 }
 
-// The loader-worker counterpart: Node runs the `module.register` hooks registered
-// last first, so after each user registration nub registers a fallback-only hook
-// above it. Only the topmost one answers, with what nub's hook recorded in the
-// worker (preload-async-hooks.mjs `outDirFallback`). A `data:` module with no imports
-// of its own, because the user's hooks resolve and load whatever registers after them.
-let asyncOutDirFallbacks = 0;
-function armAsyncOutDirFallback() {
+// The loader-worker tier's rule is simpler: once the user has an async hook of their
+// own, a `module.register` call or a `--loader`, the worker's resolve hook stops
+// mapping, which is how Node behaves without nub. Any layer nub put above such a hook
+// would be a module that hook resolves and loads itself, and so sees, and a hook that
+// logs, counts or transforms every module would see one the program never imported.
+// The worker reads this flag with no round trip (preload-async-hooks.mjs `resolve`).
+// A hook registered before nub's, from a `--require` preload, or a command-line
+// `--import` on 18.19, is invisible here, and nub's hook runs above it.
+const userAsyncHooks = new Int32Array(new SharedArrayBuffer(4));
+function watchUserAsyncHooks() {
   const register = module_.register;
-  if (typeof register !== "function" || register.__nubOutDirWrapped) return;
+  if (typeof register !== "function" || register.__nubUserHooksWatched) return;
   const wrapped = function (...args) {
-    const result = ReflectApply(register, this, args);
-    asyncOutDirFallbacks += 1;
-    const index = asyncOutDirFallbacks;
-    // The user's hook is in place whatever happens here: a helper that fails to
-    // register costs only the fallback's place above it, never their `register()`.
-    try {
-      withoutRegisterDeprecation(() => ReflectApply(register, module_, [
-        "data:text/javascript," + encodeURIComponent(
-          `const state = globalThis[Symbol.for("nub.outDirFallback")];\n` +
-          `if (state) state.top = ${index};\n` +
-          `export async function resolve(specifier, context, nextResolve) {\n` +
-          `  try { return await nextResolve(specifier, context); } catch (err) {\n` +
-          `    const source = state && state.top === ${index} ? state.take(err) : null;\n` +
-          `    if (source) return source;\n` +
-          `    throw err;\n` +
-          `  }\n` +
-          `}\n`),
-      ]));
-    } catch {}
-    return result;
+    AtomicsStore(userAsyncHooks, 0, 1);
+    return ReflectApply(register, this, args);
   };
-  wrapped.__nubOutDirWrapped = true;
+  wrapped.__nubUserHooksWatched = true;
+  wrapped.__nubRegister = register;
   try { module_.register = wrapped; } catch {}
   try { module_.syncBuiltinESMExports(); } catch {}
+}
+
+// Did the process start with a `--loader` / `--experimental-loader`, on the command
+// line or in NODE_OPTIONS? Those register natively, never through `module.register`.
+function userLoaderFlagPresent() {
+  const re = /^--(?:experimental[-_])?loader(?:=|$)/;
+  try {
+    const argv = process.execArgv;
+    if (ArrayIsArray(argv) && argv.some((a) => typeof a === "string" && re.test(a))) return true;
+  } catch {}
+  const opts = process.env.NODE_OPTIONS;
+  if (typeof opts !== "string" || opts === "") return false;
+  for (const match of opts.matchAll(/(?:^|\s)--(?:experimental[-_])?loader(?:=|\s)("[^"]*"|\S*)/g)) {
+    const value = (match[1] || "").replace(/^"|"$/g, "");
+    if (!NUB_CHAIN_MARKER.test(value)) return true;
+  }
+  return false;
 }
 
 // True once a USER async ESM loader is active — registered via `module.register()`
@@ -700,8 +706,11 @@ function installAsyncTierCjsSource() {
 // any other deprecation) still warns normally. Default-preserving: only nub's
 // internal call is silenced, only for DEP0205, only on the versions that emit it.
 function registerLoaderWorker(specifier, parentURL, options) {
-  const result = withoutRegisterDeprecation(() => module_.register(specifier, parentURL, options));
-  armAsyncOutDirFallback();
+  if (userLoaderFlagPresent()) AtomicsStore(userAsyncHooks, 0, 1);
+  const register = module_.register.__nubRegister ?? module_.register;
+  const withFlag = { ...options, data: { ...(options && options.data), userAsyncHooks } };
+  const result = withoutRegisterDeprecation(() => ReflectApply(register, module_, [specifier, parentURL, withFlag]));
+  watchUserAsyncHooks();
   return result;
 }
 

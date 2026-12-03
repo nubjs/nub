@@ -541,8 +541,10 @@ console.log([require("lib").who, require.resolve("lib").split("/").pop(), other,
     );
 }
 
-/// The same for a `module.register` hook. It sees Node's error first, and what it
-/// passes on still gets the source.
+/// The same for a `module.register` hook, which sees Node's error first. Where Nub
+/// resolves in Node's loader worker, a hook the program registers turns the fallback
+/// off, so a package it passes on gets Node's error, as without Nub. Where Nub's
+/// hooks run in the program's thread, that package still gets its source.
 #[cfg(unix)]
 #[test]
 fn a_module_register_hook_answers_before_the_source() {
@@ -581,10 +583,111 @@ fn a_module_register_hook_answers_before_the_source() {
     );
     write(
         &dir.join("main.mjs"),
-        r#"import { who } from "lib"; import { who as other } from "other"; console.log(who + "|" + other);"#,
+        r#"import { who } from "lib";
+let other;
+try { other = (await import("other")).who; } catch (e) { other = e.code; }
+console.log([who, other, process.versions.node].join("|"));
+"#,
     );
     let (stdout, stderr) = nub(&dir, &["--import", "./register.mjs", "main.mjs"], &[]);
-    assert_eq!(stdout, "fallback|other source", "stderr: {stderr}");
+    let version = stdout.rsplit('|').next().unwrap_or_default();
+    let other = if nub_below_an_import_hook(version) {
+        "ERR_MODULE_NOT_FOUND"
+    } else {
+        "other source"
+    };
+    assert_eq!(
+        stdout,
+        format!("fallback|{other}|{version}"),
+        "stderr: {stderr}"
+    );
+}
+
+/// Whether Nub's hooks sit below a hook the program registers from its own `--import`,
+/// in Node's loader worker. That `--import` moves them there on every Node whose sync
+/// hooks cannot compose with an async one: below 24.12, and 25.0 to 25.1. Node 18
+/// runs a command-line `--import` before Nub's own, which leaves Nub's hook above.
+#[cfg(unix)]
+fn nub_below_an_import_hook(version: &str) -> bool {
+    let mut parts = version
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let (major, minor) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    major > 18 && (major < 24 || (major == 24 && minor < 12) || (major == 25 && minor < 2))
+}
+
+/// A `module.register` hook sees the modules the program loads, as under plain Node,
+/// however it is registered: at run time, from an `--import`, or from a `--require`.
+/// Nub's runtime files live outside the fixture and are left out of the log, since a
+/// hook registered before Nub's preload sees those load.
+#[cfg(unix)]
+#[test]
+fn a_module_register_hook_sees_only_the_programs_modules() {
+    let dir = work_dir("register-logger");
+    write(&dir.join("package.json"), r#"{"private":true}"#);
+    write(
+        &dir.join("hook.mjs"),
+        r#"import { appendFileSync } from "node:fs";
+const here = new URL("./", import.meta.url).href;
+const outside = (url) => typeof url === "string" && url.startsWith("file:") && !url.startsWith(here);
+const log = (line) => appendFileSync(new URL("log.txt", here), line + "\n");
+const name = (url) => (url.startsWith(here) ? url.slice(here.length) : url);
+export async function resolve(specifier, context, next) {
+  if (!specifier.startsWith("node:") && !outside(specifier) && !outside(context.parentURL)) log(`resolve ${name(specifier)}`);
+  return next(specifier, context);
+}
+export async function load(url, context, next) {
+  if (!url.startsWith("node:") && !outside(url)) log(`load ${name(url)}`);
+  return next(url, context);
+}
+"#,
+    );
+    write(&dir.join("a.mjs"), "export const a = 1;");
+    let print = r#"console.log(readFileSync(new URL("log.txt", import.meta.url), "utf8").trim().split("\n").join(", "));"#;
+    write(
+        &dir.join("runtime.mjs"),
+        &format!(
+            r#"import {{ register }} from "node:module";
+import {{ readFileSync }} from "node:fs";
+register("./hook.mjs", import.meta.url);
+await import("./a.mjs");
+{print}
+"#
+        ),
+    );
+    write(
+        &dir.join("main.mjs"),
+        &format!("import \"./a.mjs\";\nimport {{ readFileSync }} from \"node:fs\";\n{print}\n"),
+    );
+    write(
+        &dir.join("register.mjs"),
+        r#"import { register } from "node:module"; register("./hook.mjs", import.meta.url);"#,
+    );
+    write(
+        &dir.join("register.cjs"),
+        r#"require("node:module").register("./hook.mjs", require("node:url").pathToFileURL(__filename));"#,
+    );
+    for args in [
+        &["runtime.mjs"][..],
+        &["--import", "./register.mjs", "main.mjs"],
+        &["--require", "./register.cjs", "main.mjs"],
+    ] {
+        let _ = std::fs::remove_file(dir.join("log.txt"));
+        let plain = Command::new("node")
+            .args(args)
+            .current_dir(&dir)
+            .env_remove("NODE_OPTIONS")
+            .output()
+            .expect("failed to spawn node");
+        let plain = String::from_utf8_lossy(&plain.stdout).trim().to_string();
+        assert!(
+            plain.contains("load a.mjs"),
+            "{args:?}: plain node logged {plain:?}"
+        );
+        let _ = std::fs::remove_file(dir.join("log.txt"));
+        let (stdout, stderr) = nub(&dir, args, &[]);
+        assert_eq!(stdout, plain, "{args:?}: stderr {stderr}");
+    }
 }
 
 /// And for a `registerHooks` hook, under `require()` and `import` alike. Where Node has
