@@ -616,15 +616,16 @@ let resolvingInternal = false;
 export const PATH_WITH_SUFFIX = /^\.{0,2}\/[^?#]*[?#]/;
 
 // The file an import of such a path names, percent-decoded, and the query and hash
-// that follow it, as Node's file URL resolution splits them. Null for any other
+// that follow it, as Node's file URL resolution splits them: an empty `?` or `#`
+// drops out, so `./x.mjs?` is the module `./x.mjs` is. Null for any other
 // specifier; `file` is null where Node refuses the URL (an encoded `/`).
-export function suffixedImportPath(specifier, parentURL) {
+function suffixedImportPath(specifier, parentURL) {
   if (!PATH_WITH_SUFFIX.test(specifier)) return null;
   __ensureBuiltins();
   const parent = String(parentURL || "");
   try {
     const url = new URL(specifier, parent.startsWith("file:") ? parent : pathToFileURL(join(process.cwd(), "/")).href);
-    return { file: fileURLToPath(url), suffix: url.href.slice(url.href.search(/[?#]/)) };
+    return { file: fileURLToPath(url), suffix: url.search + url.hash };
   } catch {
     return { file: null, suffix: "" };
   }

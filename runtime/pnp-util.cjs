@@ -9,6 +9,7 @@
 // through `pnpapi.resolveRequest` (the only PnP resolver that accepts conditions).
 const {
   JSONParse,
+  RegExpPrototypeTest,
   Set,
   SetPrototypeAdd,
   StringPrototypeEndsWith,
@@ -25,24 +26,28 @@ const cwdIssuer = () => process.cwd() + sep;
 // Module format of a resolved file. `.mjs`/`.cjs` are unambiguous; a `.js` file
 // inherits its nearest package's `type`, read by walking up to package.json via the
 // zip-patched `fs` (`.pnp.cjs` patches `fs`, so reads inside `.zip` work in both
-// realms). No pnpapi needed. Defaults to "commonjs" if detection fails. Any other
-// file gets no format, so the loader decides it as without PnP: a `.ts` labelled
-// "commonjs" reads to Nub as a format another hook chose, and it steps aside.
+// realms). No pnpapi needed. Undefined leaves the format to the loader, as without
+// PnP: for a `.js` whose package has no `type`, so Node's syntax detection runs, and
+// for any other file (a `.ts` labelled "commonjs" reads to Nub as a format another
+// hook chose, and it steps aside). A file in a zip or a virtual path stays
+// "commonjs" where its package has no `type`, since only PnP's patched `fs` reads it.
+const IN_ARCHIVE = /\.zip[\\/]|[\\/]__virtual__[\\/]/;
 function formatOf(resolvedPath) {
   if (StringPrototypeEndsWith(resolvedPath, ".mjs")) return "module";
   if (StringPrototypeEndsWith(resolvedPath, ".cjs")) return "commonjs";
   if (!StringPrototypeEndsWith(resolvedPath, ".js")) return undefined;
+  const untyped = RegExpPrototypeTest(IN_ARCHIVE, resolvedPath) ? "commonjs" : undefined;
   let dir = dirname(resolvedPath);
   for (let i = 0; i < 16; i++) {
     try {
       const pj = JSONParse(readFileSync(join(dir, "package.json"), "utf8"));
-      return pj.type === "module" ? "module" : "commonjs";
+      return pj.type === "module" ? "module" : pj.type === "commonjs" ? "commonjs" : untyped;
     } catch {}
     const up = dirname(dir);
     if (up === dir) break;
     dir = up;
   }
-  return "commonjs";
+  return untyped;
 }
 
 // Resolve a `specifier` through PnP for a hook `context`, applying the correct
@@ -56,10 +61,7 @@ function formatOf(resolvedPath) {
 // `importAttributes` (`undefined` ⇒ a require, an object ⇒ an import) and apply the
 // matching default. Without this a 22.15 `require()` of a dual package would wrongly
 // get the `import` build.
-//
-// `suffix` is the query and hash of an import of a path that has them, which the
-// caller splits off the `specifier` before PnP reads it as a path.
-function pnpResolveEsm(api, specifier, context, suffix = "") {
+function pnpResolveEsm(api, specifier, context) {
   const parentURL = context && context.parentURL;
   const issuer = parentURL ? fileURLToPath(parentURL) : cwdIssuer();
   let conds = context && context.conditions;
@@ -71,7 +73,7 @@ function pnpResolveEsm(api, specifier, context, suffix = "") {
   for (const condition of conds) SetPrototypeAdd(conditions, condition);
   const resolved = api.resolveRequest(specifier, issuer, { conditions });
   if (!resolved) return null;
-  return { url: pathToFileURL(resolved).href + suffix, format: formatOf(resolved), shortCircuit: true };
+  return { url: pathToFileURL(resolved).href, format: formatOf(resolved), shortCircuit: true };
 }
 
 module.exports = { pnpResolveEsm, cwdIssuer };

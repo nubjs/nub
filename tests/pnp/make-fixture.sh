@@ -94,6 +94,41 @@ cat > query.mts <<'TS'
 import { flavor } from "./query-x.mjs?a=b/../query-y.cjs";
 console.log("QUERY", flavor);
 TS
+# A path with a `?` or `#` is Node's to resolve under PnP too. Each script below
+# prints one line that must match what plain Node prints for it.
+echo 'export const named = "N";' > sfx-leaf.js
+cat > sfx-untyped.mjs <<'JS'
+// An untyped package's `.js` keeps Node's syntax detection, with a query or without.
+const named = (p) => p.then((m) => m.named, (e) => e.name);
+console.log("SFX-UNTYPED", await named(import("./sfx-leaf.js?rev=1")), await named(import("./sfx-leaf.js")));
+JS
+echo 'import { named } from "./sfx-leaf.js"; console.log("SFX-STATIC", named);' > sfx-static-inner.mjs
+cat > sfx-static.mjs <<'JS'
+// The same for a static import, which links against the file's named exports.
+await import("./sfx-static-inner.mjs").catch((e) => console.log("SFX-STATIC", e.name));
+JS
+echo 'module.exports = "cjs-extension";' > sfx-absent.mjs.js
+mkdir -p sfx-dir
+echo 'module.exports = "dir-index";' > sfx-dir/index.js
+cat > sfx-esm-rules.mjs <<'JS'
+// No CommonJS extension or directory-index lookup for an import.
+const code = (p) => p.then(() => "loaded", (e) => e.code);
+console.log("SFX-ESM-RULES", await code(import("./sfx-absent.mjs?rev=1")), await code(import("./sfx-dir?rev=1")));
+JS
+echo 'globalThis.sfxCount = (globalThis.sfxCount ?? 0) + 1;' > sfx-count.mjs
+cat > sfx-once.mjs <<'JS'
+// An empty `?` or `#` names the same module.
+await Promise.all([import("./sfx-count.mjs"), import("./sfx-count.mjs?"), import("./sfx-count.mjs#")]);
+console.log("SFX-ONCE", globalThis.sfxCount);
+JS
+echo 'globalThis.sfxLinks = (globalThis.sfxLinks ?? 0) + 1;' > sfx-target.mjs
+ln -s sfx-target.mjs sfx-alias.mjs
+cat > sfx-links.mjs <<'JS'
+// Run with --preserve-symlinks: the link and its target are two modules.
+await import("./sfx-target.mjs?rev=1");
+await import("./sfx-alias.mjs?rev=1");
+console.log("SFX-LINKS", globalThis.sfxLinks);
+JS
 # A `"module": "commonjs"` TypeScript entry, for the standalone loader.
 mkdir -p cjs-ts
 echo '{ "compilerOptions": { "module": "commonjs" } }' > cjs-ts/tsconfig.json

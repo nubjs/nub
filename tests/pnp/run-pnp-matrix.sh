@@ -6,7 +6,8 @@
 #   cjs          require() a CJS PnP dep                  (.pnp.cjs --require + _resolveFilename)
 #   esm-cjsdep   import a CJS PnP dep from ESM            (CJS-from-ESM sub-loader)
 #   esm-puredep  import a pure-ESM zip-stored PnP dep     (resolve hook must emit `format`)
-#   query        import a path with a `?` query           (PnP reads only the path before it)
+#   query        import a path with a `?` query           (Node resolves it, not PnP)
+#   sfx-*        imports of paths with a `?` or `#`       (same line as plain Node prints)
 #   standalone-cjs  the standalone loader runs a `.ts` compiled to CommonJS
 #                (`.pnp.cjs` loads before Nub's hooks; no `format` on a `.ts`)
 #   run          `nub run` a script using a PnP dep       (compute_augmentation_env path)
@@ -85,6 +86,17 @@ for bin in "${NODE_DIRS[@]}"; do
 $(echo "$2" | sed 's/^/    /')"
     fi
   }
+  # same <scenario> <plain Node's line> <nub's line>: the two must be equal.
+  same() {
+    tot=$((tot+1))
+    if [ -n "$2" ] && [ "$2" = "$3" ]; then ok=$((ok+1)); line+=" $1:✓"
+    else line+=" $1:✗"; fails=$((fails+1)); diags+="
+  ── $1 (plain Node printed: $2) ──
+    $3"
+    fi
+  }
+  # The script's own line, without the warnings either runtime may print.
+  sfx() { run "$bin" "$@" | grep '^SFX-'; }
 
   check cjs         "$(run "$bin" "$NUB" cjs-test.cjs)"  "CJS-OK"
   check esm-cjsdep  "$(run "$bin" "$NUB" esm-test.mjs)"  "ESM-OK"
@@ -92,6 +104,10 @@ $(echo "$2" | sed 's/^/    /')"
   check ts          "$(run "$bin" "$NUB" ts-test.ts)"    "TS-OK"
   check query       "$(run "$bin" "$NUB" query.mts)"     "QUERY QUERY-x"
   check standalone-cjs "$(run "$bin" node --require ./.pnp.cjs --import "$LOADER" cjs-ts/entry.ts)" "STANDALONE-CJS function"
+  for script in sfx-untyped sfx-static sfx-esm-rules sfx-once; do
+    same "$script" "$(sfx node --require ./.pnp.cjs "$script.mjs")" "$(sfx "$NUB" "$script.mjs")"
+  done
+  same sfx-links "$(sfx node --preserve-symlinks --require ./.pnp.cjs sfx-links.mjs)" "$(sfx "$NUB" --preserve-symlinks sfx-links.mjs)"
   # Dual package: `import` must pick the ESM build, `require` the CJS build (condition
   # correctness — `import` resolving to the require build is the bug this guards).
   check dual-import "$(run "$bin" "$NUB" dual-esm.mjs)"  "DUAL-IMPORT ESM-build"

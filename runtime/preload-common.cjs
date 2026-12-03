@@ -983,12 +983,12 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     // to `nextResolve`, which reaches nub's `_resolveFilename` override (delegating to
     // PnP) — so a plain dep still resolves; only a dual package's condition is lost.
     const pnp = pnpApi();
-    // An import's `?` or `#` starts a URL query or hash, so PnP looks up the file
-    // before it, and the answer keeps them.
-    const parts = pnp && !fromRequire ? core.suffixedImportPath(specifier, context.parentURL) : null;
-    if (pnp && !r && !module_.isBuiltin(specifier) && !specifier.startsWith("node:") && parts?.file !== null) {
+    // A path with a `?` or `#` is Node's to resolve, as it is without PnP: PnP would
+    // read the query as part of the path, and has no say in where a path points.
+    if (pnp && !r && !module_.isBuiltin(specifier) && !specifier.startsWith("node:") &&
+        (fromRequire || !RegExpPrototypeTest(core.PATH_WITH_SUFFIX, specifier))) {
       try {
-        const res = parts ? pnpResolveEsm(pnp, parts.file, nextContext, parts.suffix) : pnpResolveEsm(pnp, specifier, nextContext);
+        const res = pnpResolveEsm(pnp, specifier, nextContext);
         if (res) return res;
       } catch { /* fall through to Node's resolver */ }
     }
