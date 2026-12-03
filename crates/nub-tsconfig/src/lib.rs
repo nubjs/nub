@@ -228,7 +228,7 @@ pub struct EmitDirs {
     /// common directory of the program's input files ([`program_root`]), or the
     /// config's own directory under `composite` or with no inputs.
     pub root_dir: String,
-    /// The config's own directory, when `root_dir` was inferred elsewhere: the other
+    /// The config's own directory, when `root_dir` was inferred below it: the other
     /// root `tsc` may have used (see [`root_dirs`]).
     ///
     /// [`root_dirs`]: Self::root_dirs
@@ -245,8 +245,8 @@ impl EmitDirs {
     /// (`import "../shared.js"` from `src`) widens it to the config's directory, and
     /// `src/index.ts` emits `dist/src/index.js`. Following imports is out of reach
     /// here, so the roots are the inferred one, which sees only `files` and `include`,
-    /// and the config's directory. A layout 5 widens to some other directory maps
-    /// through neither, and Node's miss stands.
+    /// and the config's directory when the inferred one sits below it. A layout 5
+    /// widens to some other directory maps through neither, and Node's miss stands.
     pub fn root_dirs(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(Path::new(&self.root_dir)).chain(self.config_root.as_deref().map(Path::new))
     }
@@ -279,7 +279,15 @@ pub fn emit_dirs(config_path: &str) -> Option<EmitDirs> {
         Some(root) => (root.clone(), None),
         None if emit.composite => (emit.dir.clone(), None),
         None => match program_root(config_path, &emit.program) {
-            Some(root) if root != emit.dir => (root, Some(emit.dir.clone())),
+            // Only below it: inputs outside the config's directory fail a 6 or 7 build
+            // (TS6059), so 5's root is the one that emits there.
+            Some(root)
+                if Path::new(&root)
+                    .strip_prefix(&emit.dir)
+                    .is_ok_and(|rest| rest.components().next().is_some()) =>
+            {
+                (root, Some(emit.dir.clone()))
+            }
             Some(root) => (root, None),
             None => (emit.dir.clone(), None),
         },
@@ -2255,6 +2263,24 @@ mod tests {
             roots(&with(r#","include":["src","index.ts"]"#)),
             [""],
             "a root inferred at the config's directory is the only one"
+        );
+
+        let config = with(r#","include":["src","../shared"]"#);
+        let dir = project(&[
+            ("pkg/tsconfig.json", config.as_str()),
+            ("pkg/src/index.ts", ""),
+            ("shared/index.ts", ""),
+        ]);
+        let root = dir.path().to_string_lossy().into_owned();
+        let dirs = super::emit_dirs(&super::path_resolve(&root, "pkg/tsconfig.json")).unwrap();
+        let above: Vec<String> = dirs
+            .root_dirs()
+            .map(|r| super::relative(&root, &r.to_string_lossy()))
+            .collect();
+        assert_eq!(
+            above,
+            [""],
+            "a root inferred above the config's directory is the only one: 6 and 7 fail that build"
         );
     }
 
