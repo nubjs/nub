@@ -76,7 +76,7 @@ fn maybe_substitute_env(value: &str, expand_env: bool) -> String {
 /// `_auth="abc=="` to make the `=` padding survive editors that trim
 /// trailing chars. The token contents (including any inner `=` chars)
 /// pass through verbatim — only the outer quote pair is removed.
-fn strip_matched_quotes(value: &str) -> &str {
+pub fn strip_matched_quotes(value: &str) -> &str {
     let bytes = value.as_bytes();
     if bytes.len() >= 2
         && (bytes[0] == b'"' || bytes[0] == b'\'')

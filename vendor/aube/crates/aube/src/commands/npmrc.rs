@@ -79,8 +79,8 @@ impl NpmrcEdit {
     }
 
     /// Return every `key=value` entry in file order, dropping raw
-    /// comment/blank lines, with a list setting's `key[]=` lines folded into
-    /// one entry as every reader sees them. Used by `config list` to enumerate
+    /// comment/blank lines, with each value unquoted and a list setting's
+    /// `key[]=` lines folded into one entry, as every reader sees them. Used by `config list` to enumerate
     /// the file without reparsing it and duplicating the comment-handling
     /// logic, and by callers that merge into a value before [`Self::set`]
     /// replaces it.
@@ -89,7 +89,10 @@ impl NpmrcEdit {
             self.lines
                 .iter()
                 .filter_map(|line| match line {
-                    Line::Entry { key, value } => Some((key.clone(), value.clone())),
+                    Line::Entry { key, value } => Some((
+                        key.clone(),
+                        aube_registry::config::strip_matched_quotes(value).to_string(),
+                    )),
                     Line::Raw(_) => None,
                 })
                 .collect(),

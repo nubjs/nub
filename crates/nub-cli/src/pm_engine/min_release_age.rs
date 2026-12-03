@@ -487,10 +487,10 @@ mod tests {
             "not canonicalized:\n{content}"
         );
 
-        // Exclusions written as `key[]=` lines are kept, not replaced.
+        // Exclusions written as `key[]=` lines, quoted or not, are kept.
         std::fs::write(
             &npmrc,
-            "minimumReleaseAgeExclude[]=existing@1.0.0\nminimumReleaseAgeExclude[]=other\n",
+            "minimumReleaseAgeExclude[]=\"existing@1.0.0\"\nminimumReleaseAgeExclude[]='other'\n",
         )
         .unwrap();
         assert!(write_npmrc(dir.path(), &["fresh@2.0.0".to_string()]).unwrap());
