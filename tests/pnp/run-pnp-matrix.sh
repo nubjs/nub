@@ -6,6 +6,20 @@
 #   cjs          require() a CJS PnP dep                  (.pnp.cjs --require + _resolveFilename)
 #   esm-cjsdep   import a CJS PnP dep from ESM            (CJS-from-ESM sub-loader)
 #   esm-puredep  import a pure-ESM zip-stored PnP dep     (resolve hook must emit `format`)
+#   query        import a path with a `?` query           (Node resolves it, not PnP)
+#   sfx-*        imports of paths with a `?` or `#`       (same line as plain Node prints)
+#   standalone-cjs  the standalone loader runs a `.ts` compiled to CommonJS
+#                (`.pnp.cjs` loads before Nub's hooks; no `format` on a `.ts`)
+#   zip-*        a zip-stored ES module with `#imports`, from a `"module": "commonjs"`
+#                `.ts` and twice under two URLs
+#
+# Below 22.15 Nub's hooks run in a loader worker, where a `"module": "commonjs"` `.ts`
+# runs as an ES module, as on 95138fdf4: there the query and standalone-cjs scenarios
+# expect what 95138fdf4 printed. So do sfx-zip, sfx-zip-sa and zip-twice, and there that
+# is a known failure, not the intended result: a path with a `?` or `#` inside a zip,
+# which Yarn's own loader resolves, is not found, as on 95138fdf4. Sending it to PnP from
+# the worker loaded the zip module under a second URL and broke a later import of the
+# same package by name.
 #   run          `nub run` a script using a PnP dep       (compute_augmentation_env path)
 #   nubx         `nubx <bin>` for a zip-stored bin        (pnpapi resolve + require() load)
 #   node-off     `nub --node` must NOT resolve the dep    (augmentation disabled)
@@ -56,6 +70,9 @@ if [ ${#NODE_DIRS[@]} -eq 0 ]; then
 fi
 [ ${#NODE_DIRS[@]} -gt 0 ] || { echo "error: no node bin dirs to test" >&2; exit 1; }
 
+# The standalone loader from this checkout, as the file URL `--import` takes.
+LOADER="$("${NODE_DIRS[0]}/node" -p 'require("url").pathToFileURL(process.argv[1]).href' "$REPO_DIR/runtime/loader-register.mjs")"
+
 # probe <node-bin-dir> <invocation...> -> grep token; prints OK/X
 run() { ( cd "$FIXTURE" && PATH="$1:$PATH" "${@:2}" ) 2>&1; }
 # Same, but from the workspace MEMBER dir (cwd is a subdir; .pnp.cjs is at an ancestor).
@@ -79,11 +96,48 @@ for bin in "${NODE_DIRS[@]}"; do
 $(echo "$2" | sed 's/^/    /')"
     fi
   }
+  # same <scenario> <plain Node's line> <nub's line>: the two must be equal.
+  same() {
+    tot=$((tot+1))
+    if [ -n "$2" ] && [ "$2" = "$3" ]; then ok=$((ok+1)); line+=" $1:✓"
+    else line+=" $1:✗"; fails=$((fails+1)); diags+="
+  ── $1 (plain Node printed: $2) ──
+    $3"
+    fi
+  }
+  # The script's own line, without the warnings either runtime may print.
+  sfx() { run "$bin" "$@" | grep '^SFX-'; }
+  # Whether Nub's hooks are `registerHooks` hooks here (22.15+, 23.5+).
+  sync=0
+  if [ "$maj" -gt 23 ] || { [ "$maj" -eq 23 ] && [ "$min" -ge 5 ]; } || { [ "$maj" -eq 22 ] && [ "$min" -ge 15 ]; }; then sync=1; fi
+  pick() { if [ "$sync" -eq 1 ]; then echo "$1"; else echo "$2"; fi; }
 
   check cjs         "$(run "$bin" "$NUB" cjs-test.cjs)"  "CJS-OK"
   check esm-cjsdep  "$(run "$bin" "$NUB" esm-test.mjs)"  "ESM-OK"
   check esm-puredep "$(run "$bin" "$NUB" esm-pure.mjs)"  "PURE-ESM-OK"
   check ts          "$(run "$bin" "$NUB" ts-test.ts)"    "TS-OK"
+  check query       "$(run "$bin" "$NUB" query.mts)"     "$(pick "QUERY QUERY-x" "QUERY QUERY-y")"
+  check standalone-cjs "$(run "$bin" node --require ./.pnp.cjs --import "$LOADER" cjs-ts/entry.ts)" "$(pick "STANDALONE-CJS function" "STANDALONE-CJS undefined")"
+  check zip-dynamic "$(run "$bin" "$NUB" cjs-ts/zip-dynamic.ts)" "^ZIP-DYNAMIC function$"
+  check zip-static  "$(run "$bin" "$NUB" cjs-ts/zip-static.ts)"  "^ZIP-STATIC function$"
+  # An absolute POSIX path with a query; on Windows it starts with a drive letter. Below
+  # 22.15 the first import fails as on 95138fdf4 (see the header), and the second works.
+  if [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* ]]; then
+    check zip-twice "$(run "$bin" "$NUB" zip-twice.mjs)" "$(pick "^ZIP-TWICE ok ok$" "^ZIP-TWICE ERR_MODULE_NOT_FOUND ok$")"
+  fi
+  for script in sfx-untyped sfx-static sfx-esm-rules sfx-once; do
+    same "$script" "$(sfx node --require ./.pnp.cjs "$script.mjs")" "$(sfx "$NUB" "$script.mjs")"
+  done
+  same sfx-links "$(sfx node --preserve-symlinks --require ./.pnp.cjs sfx-links.mjs)" "$(sfx "$NUB" --preserve-symlinks sfx-links.mjs)"
+  # Inside a zip, which Node's resolver can't read, PnP resolves the path, as Yarn's
+  # own loader does: two modules for `./leaf.mjs` and `./leaf.mjs?rev=1`. Below 22.15
+  # the suffixed path isn't found, as on 95138fdf4 (see the header).
+  check sfx-zip    "$(sfx "$NUB" sfx-zip.mjs)" "$(pick "^SFX-ZIP 2 ERR_MODULE_NOT_FOUND$" "^SFX-ZIP ERR_MODULE_NOT_FOUND$")"
+  check sfx-zip-sa "$(sfx node --require ./.pnp.cjs --import "$LOADER" sfx-zip.mjs)" "$(pick "^SFX-ZIP 2 ERR_MODULE_NOT_FOUND$" "^SFX-ZIP ERR_MODULE_NOT_FOUND$")"
+  # An absolute POSIX path; on Windows `process.cwd()` starts with a drive letter.
+  if [ "$sync" -eq 1 ] && [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* ]]; then
+    check sfx-zip-abs "$(sfx "$NUB" --preserve-symlinks sfx-zip-abs.mjs)" "^SFX-ZIP-ABS 2 ERR_UNSUPPORTED_DIR_IMPORT$"
+  fi
   # Dual package: `import` must pick the ESM build, `require` the CJS build (condition
   # correctness — `import` resolving to the require build is the bug this guards).
   check dual-import "$(run "$bin" "$NUB" dual-esm.mjs)"  "DUAL-IMPORT ESM-build"

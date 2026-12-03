@@ -19,8 +19,9 @@ fn host_node_usable() -> bool {
 
 /// `extname` reads past a `?query`, so for `./b.js?😀` it reports `.js` while the
 /// path does not end in it. A `.js`→`.ts` swap that slices `.js` off the END of
-/// such a path cuts the four-byte emoji in half, which is a panic. The specifier
-/// names no file, so Node's own not-found is the answer.
+/// such a path cuts the four-byte emoji in half, which is a panic. A `require()`
+/// reads the whole string as a path, which names no file, so Node's own not-found
+/// is the answer there. An import reads the emoji as a query, and gets `b.ts`.
 #[test]
 fn a_query_after_a_js_extension_falls_through_to_node_instead_of_aborting() {
     if !host_node_usable() {
@@ -30,8 +31,13 @@ fn a_query_after_a_js_extension_falls_through_to_node_instead_of_aborting() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("b.ts"), "export default \"b\";\n").unwrap();
     std::fs::write(
+        dir.path().join("req.cts"),
+        "let code = \"loaded\";\ntry { require(\"./b.js?\u{1F600}\"); } catch (e: any) { code = e.code; }\nexport = code;\n",
+    )
+    .unwrap();
+    std::fs::write(
         dir.path().join("main.ts"),
-        "import x from \"./b.js?\u{1F600}\";\nconsole.log(x);\n",
+        "import x from \"./b.js?\u{1F600}\";\nimport code from \"./req.cts\";\nconsole.log(x, code);\n",
     )
     .unwrap();
     let cache = tempfile::tempdir().unwrap();
@@ -45,17 +51,12 @@ fn a_query_after_a_js_extension_falls_through_to_node_instead_of_aborting() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !stderr.contains("panicked"),
-        "the addon panicked resolving the import:\n{stderr}"
+        "the addon panicked resolving the specifier:\n{stderr}"
     );
     assert_eq!(
-        out.status.code(),
-        Some(1),
-        "expected Node's module-not-found exit, got {:?}:\n{stderr}",
-        out.status
-    );
-    assert!(
-        stderr.contains("ERR_MODULE_NOT_FOUND"),
-        "expected Node's own not-found error:\n{stderr}"
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "b MODULE_NOT_FOUND",
+        "expected the import to load b.ts and the require to fail as Node's does:\n{stderr}"
     );
 }
 

@@ -225,8 +225,7 @@ export function arm({ esm = true, cjs = true } = {}) {
       // transform-core instance — the clear() above only reaches this realm's.
       common.installAsyncTierCjsSource();
       common.registerLoaderWorker("./preload-async-hooks.mjs", import.meta.url, {
-        // `classicCjs` matches the shim `wantCjs` installs below.
-        data: { standaloneLoader: true, classicCjs: wantCjs && !process.features?.typescript },
+        data: { standaloneLoader: true },
       });
       armed.esmMode = "worker";
     }

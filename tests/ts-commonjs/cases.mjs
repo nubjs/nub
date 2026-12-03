@@ -6,8 +6,10 @@
 // Every case gets show.cjs and an entry named main.ts. `tscRename` renames a
 // binding in the sources TypeScript compiles, for the helper names it reserves and
 // Nub must not: tsc rejects a file that declares one, so its observations come from
-// the renamed file. `esm` replaces the rows where tsc leaves an export stale with
-// what ES modules observe, which is what Nub does.
+// the renamed file. `esm` replaces the rows where Nub observes what an ES module
+// observes instead: an export tsc leaves stale, top-level `this`, and the name of
+// an anonymous default export. A row given as
+// `{ esModuleInterop, noEsModuleInterop }` replaces only the modes it names.
 
 export const show = `"use strict";
 function fmt(v, depth) {
@@ -308,15 +310,20 @@ export const named = "named";
 `,
       "data.json": `{ "a": 1 }\n`,
       "main.ts": `const show = require("./show.cjs");
+const fn = require("./fn.cjs");
+const dep = require("./dep.cjs");
 async function main() {
   show("json", await import("./data.json"));
-  show("module.exports function", await import("./fn.cjs"));
-  show("__esModule", await import("./dep.cjs"));
-  show("compiled TypeScript", await import("./lib"));
+  const fnNamespace: any = await import("./fn.cjs");
+  show("module.exports function", [fnNamespace.default === fn, fnNamespace.extra]);
+  const depNamespace: any = await import("./dep.cjs");
+  show("__esModule", [depNamespace.default === dep, depNamespace.named]);
+  const lib = await import("./lib");
+  show("compiled TypeScript", [lib.default, lib.named]);
   const path = await import("node:path");
   show("builtin", [typeof path.join, typeof (path as any).default]);
   const specifier = "./fn.cjs";
-  show("computed specifier", await import(specifier));
+  show("computed specifier", (await import(specifier)).default === fn);
   show("same object", (await import("./dep.cjs")) === (await import("./dep.cjs")));
 }
 main();
@@ -462,6 +469,11 @@ show("after", [f(), f.name, C.id, lib.f.name, lib.C.id]);
   },
   {
     name: "default exports",
+    esm: {
+      functions: 'functions = [[function named], "named", [function default], "anonymous", [function default], "arrow"]',
+      classes: 'classes = [[function Named]{id: "Named"}, "Named", [function default]{id: "anonymous"}, "anonymous"]',
+      namespace: "namespace = {(__esModule), default: [function default]}",
+    },
     files: {
       "d1.ts": `export default function named() { return "named"; }\n`,
       "d2.ts": `export default function () { return "anonymous"; }\n`,
@@ -644,6 +656,7 @@ console.log("main", constA);
   },
   {
     name: "top-level this",
+    esm: { "typeof this": 'typeof this = "undefined"', "arrow this": 'arrow this = "undefined"' },
     files: {
       "dep.cjs": `exports.x = "x";\n`,
       "main.ts": `import { x } from "./dep.cjs";
@@ -766,6 +779,12 @@ import("./fn.cjs").then((m) => show("dynamic", typeof m.default));
   },
   {
     name: "generated name collisions",
+    esm: {
+      imports: {
+        esModuleInterop: 'imports = [[function fn]{extra: "extra", self: [function anonymous]}, [function default], "anonymous"]',
+        noEsModuleInterop: 'imports = [undefined, [function default], "anonymous"]',
+      },
+    },
     files: {
       "fn.cjs": fnCjs,
       "lib.ts": `const _a = "user _a";

@@ -74,7 +74,8 @@ function observe(testCase, esModuleInterop) {
         .split("\n")
         .map((line) => {
           const label = line.slice(0, line.indexOf(" = "));
-          const esm = testCase.esm?.[label];
+          const row = testCase.esm?.[label];
+          const esm = typeof row === "object" ? row[esModuleInterop ? "esModuleInterop" : "noEsModuleInterop"] : row;
           if (esm === undefined) return line;
           if (esm === line) throw new Error(`${testCase.name}: tsc already observes ${line}`);
           return esm;

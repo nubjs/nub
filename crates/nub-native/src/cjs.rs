@@ -19,7 +19,8 @@
 //!   copy it to `exports` after its declaration, hoisted for a function;
 //! - every write to an exported binding reaches every name it is exported as:
 //!   `exports.alias = exports.x = x = v`, and after a destructuring assignment or a
-//!   `for … in`/`of` head, a copy of each binding it wrote;
+//!   `for … in`/`of` head (a `var` it redeclares included), a copy of each binding it
+//!   wrote;
 //! - re-exports from a module are getters, `export *` is `__exportStar`, and an
 //!   imported binding re-exported with `export { x }` is exported straight after its
 //!   `require()`;
@@ -29,15 +30,28 @@
 //! Where it departs from `tsc`:
 //! - `tsc` leaves an export stale after a `for … in`/`of` head writes it; this pass
 //!   copies it, as ESM's live binding would.
-//! - A dynamic `import()` stays a real `import()`, so an ES-module-only package
-//!   still loads below Node's `require(esm)`. `__importDynamic` hands back a module
-//!   that ran as CommonJS (Node's facade for the `require.cache` entry), a builtin or
-//!   JSON the way `tsc`'s `require()` would, and an ES module as its namespace.
-//! - Top-level `await` and `import.meta`, which `tsc` emits verbatim into a file
-//!   Node then rejects, are errors that name the file.
+//! - An anonymous function or class keeps the name ESM gives it: a parenthesized
+//!   one in `export const`, one assigned to an exported binding later, and an
+//!   anonymous default export, which is named `default`.
+//! - A dynamic `import()` of an ES module, of a specifier `require()` refuses to
+//!   resolve (a target only `import` names), or of a URL is a real `import()`, where
+//!   `tsc`'s `require()` loads the ES module or throws.
+//! - An import attribute `type` other than `json` loads the file as that type
+//!   (preload-common `requireTyped`); `tsc` drops the attribute.
+//! - Top-level `this` is `undefined`, as in the ES module, not `module.exports`.
 //! - A helper whose name the file already uses gets a fresh one (`tsc` rejects the
 //!   file). Helpers are always inlined (`importHelpers` would make the file depend on
 //!   `tslib` being installed).
+//! - A top-level binding named `require` or `exports` does not capture the emitted
+//!   `require()` calls and `exports` writes, which reach the module wrapper's own.
+//!
+//! A file that uses top-level `await`, `import.meta` or an import phase never
+//! reaches this pass: `tsc` refuses all of them under `"module": "commonjs"`, and Nub
+//! runs such a file as an ES module instead (detect.rs).
+//!
+//! The pass also appends the module's export shape as a `//# nubCjsExports=` comment,
+//! which the loader reads to answer an ES module importer (transform-core
+//! `cjsFacadeSource`).
 
 use oxc::{
     allocator::{Allocator, ArenaVec, TakeIn},
@@ -55,10 +69,14 @@ use rustc_hash::{FxHashMap, FxHashSet};
 type Ctx<'a> = TraverseCtx<'a, ()>;
 
 /// What `tsc` reads to shape the emit. `es_module_interop` is resolved in JS, where
-/// the project's TypeScript version decides the default.
-#[derive(Clone, Copy)]
+/// the project's TypeScript version decides the default. `clobber` maps a package
+/// whose import Nub answers with a runtime global to the expression that stands in
+/// for its `require()` (transform-core `CLOBBER_MAP`).
+#[derive(Clone, Default)]
 pub struct CjsOptions {
     pub es_module_interop: bool,
+    pub verbatim_module_syntax: bool,
+    pub clobber: Vec<(String, String)>,
 }
 
 /// Facts the TypeScript pass erases, read off the parsed program before it runs: a
@@ -117,20 +135,29 @@ pub fn module_shape(program: &Program<'_>) -> ModuleShape {
     shape
 }
 
-/// Rewrite `program` to CommonJS. Returns the scoping to hand on and any errors.
+/// Rewrite `program` to CommonJS. Returns the scoping to hand on, any errors, and
+/// the `//# nubCjsExports=` comment to append to the output.
 pub fn to_commonjs<'a>(
     allocator: &'a Allocator,
     program: &mut Program<'a>,
     shape: ModuleShape,
     options: CjsOptions,
-) -> (Scoping, Vec<OxcDiagnostic>) {
+) -> (Scoping, Vec<OxcDiagnostic>, String) {
     let scoping = SemanticBuilder::new()
         .build(program)
         .semantic
         .into_scoping();
+    // A file with no `import` or `export` is a CommonJS script already: its
+    // importers get `module.exports` as Node gives it, so it carries no manifest.
+    let manifest_wanted = shape.is_module;
     let mut pass = CjsTransform::new(shape, options);
     let scoping = traverse_mut(&mut pass, allocator, program, scoping, ());
-    (scoping, pass.errors)
+    let manifest = if manifest_wanted {
+        pass.manifest()
+    } else {
+        String::new()
+    };
+    (scoping, pass.errors, manifest)
 }
 
 const CREATE_BINDING: &str = r#"var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
@@ -177,37 +204,32 @@ const IMPORT_DEFAULT: &str = r#"var __importDefault = (this && this.__importDefa
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };"#;
 
-/// `import(specifier)`, observed as `tsc`'s `require()` where the two load the same
-/// file. With import attributes it is the real `import()`, untouched. Without, a
-/// builtin is required. Otherwise the helper first asks the loader which URL the
-/// import loads and in which format, with a request both hook tiers answer
-/// (transform-core `importTargetQuestion`) and that without them is a module whose
-/// default is null. When that URL is the file `require.resolve` names, a JSON file is
-/// required, as `import()` would refuse it without an attribute, and a CommonJS module
-/// comes back as its live `module.exports`. Anything else comes back as the import's
-/// namespace, an ES module that `require()` cached under its `module.exports` export
-/// included. The cache is read off `node:module`, since the `require` Node hands an
-/// entry loaded with a hook's source has no `cache`. `WRAP` is `__importStar` under
-/// `esModuleInterop`, else nothing.
-const IMPORT_DYNAMIC: &str = r#"var __importDynamic = function (specifier, options) {
-    if (arguments.length > 1) return import(specifier, options);
-    var id;
-    try { id = require.resolve(specifier); } catch (e) {}
-    if (id === undefined) return import(specifier);
-    var mod = require("node:module"), url = require("node:url");
-    if (mod.isBuiltin(id)) return Promise.resolve().then(function () { return WRAP(require(id)); });
-    var question = JSON.stringify([specifier, url.pathToFileURL(__filename).href]);
-    return import("data:text/javascript,export default null//import-target:" + encodeURIComponent(question)).then(function (ns) {
-        return ns.default;
-    }, function () {
-        return null;
-    }).then(function (target) {
-        var format = target && target.url === url.pathToFileURL(id).href ? target.format : null;
-        if (format === "json") return WRAP(require(id));
-        return import(specifier).then(function (ns) {
-            var m = format === "commonjs" && mod._cache[id];
-            return m && m.loaded ? WRAP(m.exports) : ns;
-        });
+/// `import(specifier)` is what `tsc` emits for it under `"module": "commonjs"`: a
+/// `require()` a turn later, through `__importStar` under `esModuleInterop`, so it
+/// reaches the copy of a package the file's static imports reach. Before anything
+/// loads, preload-common `importTarget` picks what gets a real `import()` instead: a
+/// URL, a specifier only an import resolves, and an ES module `require()` can't take.
+/// Where the file runs from source in Node's ES module loader, every target but JSON
+/// and addons is imported; one that loader runs as CommonJS comes back as `{ url }`,
+/// whose namespace's `default` is `module.exports`, wrapped as `tsc` would. A parsed
+/// data file comes back as `{ data }`, with a `url` where it is imported: the module's
+/// `default` is the parsed value, which `DATA` hands to `__importStar` as JSON's
+/// `require()` result is, or without `esModuleInterop` the module itself, `default`
+/// included. `WRAP` is `__importStar` under `esModuleInterop`, else nothing;
+/// `REQUIRE` is the module's `require`, so the load reaches the hooks a `require()`
+/// written in the file reaches.
+const IMPORT_DYNAMIC: &str = r#"var __importDynamic = function (specifier) {
+    var s = `${specifier}`;
+    return Promise.resolve().then(function () {
+        var target = globalThis[Symbol.for("nub.importTarget")];
+        var t = target ? target(REQUIRE, s) : null;
+        if (t === null) return WRAP(REQUIRE(s));
+        if (typeof t === "string") return import(t);
+        if (t.data) {
+            var data = function (m) { return DATA; };
+            return t.url ? import(t.url).then(data) : data(REQUIRE(s));
+        }
+        return import(t.url).then(function (ns) { return WRAP(ns.default); });
     });
 };"#;
 
@@ -255,6 +277,20 @@ struct LiveLocal<'a> {
 struct CjsTransform<'a> {
     shape: ModuleShape,
     interop: bool,
+    verbatim: bool,
+    /// Package → the expression its `require()` becomes (see `CjsOptions::clobber`).
+    clobber: FxHashMap<String, String>,
+    /// What the emit writes for the wrapper's `exports` and `require`: those names,
+    /// unless the file declares its own at the top, which would capture them.
+    exports_name: &'a str,
+    require_name: &'a str,
+    /// Declarators of an exported binding whose write the copy after their statement
+    /// already covers; any other `var` declarator of it is a write that needs one.
+    covered_declarators: FxHashSet<Span>,
+    /// The export shape for the loader (`//# nubCjsExports=`): every name the module
+    /// exports, and the sources of its `export *`.
+    export_names: Vec<String>,
+    star_sources: Vec<String>,
     /// Every name the file already uses, plus the ones this pass generated.
     taken: FxHashSet<String>,
     counters: FxHashMap<String, u32>,
@@ -273,7 +309,6 @@ struct CjsTransform<'a> {
     import_statement: FxHashMap<SymbolId, usize>,
     /// `export { x }` of an imported `x`, emitted after that import's `require()`.
     after_import: FxHashMap<usize, Vec<String>>,
-    function_depth: u32,
     /// Temporaries a postfix update needs, declared as one `var` at the top.
     temps: Vec<&'a str>,
     /// Each helper's name in this file, once something uses it.
@@ -286,6 +321,13 @@ impl<'a> CjsTransform<'a> {
         Self {
             shape,
             interop: options.es_module_interop,
+            verbatim: options.verbatim_module_syntax,
+            clobber: options.clobber.into_iter().collect(),
+            exports_name: "exports",
+            require_name: "require",
+            covered_declarators: FxHashSet::default(),
+            export_names: Vec::new(),
+            star_sources: Vec::new(),
             taken: FxHashSet::default(),
             counters: FxHashMap::default(),
             imports: FxHashMap::default(),
@@ -297,7 +339,6 @@ impl<'a> CjsTransform<'a> {
             live_index: FxHashMap::default(),
             import_statement: FxHashMap::default(),
             after_import: FxHashMap::default(),
-            function_depth: 0,
             temps: Vec::new(),
             helpers: [None; HELPERS.len()],
             errors: Vec::new(),
@@ -380,7 +421,15 @@ impl<'a> CjsTransform<'a> {
                 } else {
                     ""
                 };
-                text = text.replace("WRAP", wrap);
+                let data = if self.interop {
+                    format!("{wrap}(m.default)")
+                } else {
+                    "m".to_string()
+                };
+                text = text
+                    .replace("WRAP", wrap)
+                    .replace("DATA", &data)
+                    .replace("REQUIRE", self.require_name);
             }
             for (j, &(canonical, _)) in HELPERS.iter().enumerate() {
                 if let Some(name) = self.helpers[j]
@@ -405,6 +454,81 @@ impl<'a> CjsTransform<'a> {
                 names: vec![name],
             });
         }
+    }
+
+    /// The expression standing in for a package Nub answers with a runtime global,
+    /// keyed by package name as the ES module resolver keys it.
+    fn clobbered(&self, source: &str) -> Option<&str> {
+        let bare = if source.starts_with('@') {
+            source.splitn(3, '/').take(2).collect::<Vec<_>>().join("/")
+        } else {
+            source.split('/').next().unwrap_or(source).to_string()
+        };
+        self.clobber.get(&bare).map(String::as_str)
+    }
+
+    /// What a static import of `source` loads: `require(source)`, the clobbered
+    /// package's stand-in, or, for an import attribute `type` other than `json`,
+    /// Nub's load of the file as that type (preload-common `requireTyped`). `json`
+    /// is what `require()` of a `.json` file already gives.
+    fn require_text(&self, source: &str, ty: Option<&str>) -> String {
+        if let Some(ty) = ty.filter(|&ty| ty != "json") {
+            return format!(
+                "globalThis[Symbol.for(\"nub.requireTyped\")]({}, {}, {})",
+                self.require_name,
+                js_string(source),
+                js_string(ty)
+            );
+        }
+        match self.clobbered(source) {
+            Some(expression) => format!("({expression})"),
+            None => format!("{}({})", self.require_name, js_string(source)),
+        }
+    }
+
+    /// `var require_1 = arguments[1];` for each wrapper parameter the file shadows.
+    fn alias_source(&self) -> String {
+        let mut out = String::new();
+        if self.exports_name != "exports" {
+            out.push_str(&format!("var {} = arguments[0];\n", self.exports_name));
+        }
+        if self.require_name != "require" {
+            out.push_str(&format!("var {} = arguments[1];\n", self.require_name));
+        }
+        out
+    }
+
+    /// The `exports` names a write to `symbol` must reach, or `None` if it is not
+    /// exported: `x` and its aliases for an `export var x`, every name for a kept
+    /// local.
+    fn export_names_of(&self, symbol: SymbolId) -> Option<Vec<&'a str>> {
+        if let Some(&name) = self.exported_vars.get(&symbol) {
+            let mut names = vec![name];
+            names.extend(self.var_aliases.get(&symbol).into_iter().flatten().copied());
+            return Some(names);
+        }
+        self.live_index
+            .get(&symbol)
+            .map(|&i| self.live[i].names.clone())
+    }
+
+    fn note_export(&mut self, name: &str) {
+        if !self.export_names.iter().any(|n| n == name) {
+            self.export_names.push(name.to_string());
+        }
+    }
+
+    /// The `//# nubCjsExports=` comment: the names `exports` carries and the sources
+    /// of `export *`, or `export =`'s replacement of `module.exports`.
+    fn manifest(&self) -> String {
+        let names: Vec<String> = self.export_names.iter().map(|n| js_string(n)).collect();
+        let stars: Vec<String> = self.star_sources.iter().map(|n| js_string(n)).collect();
+        format!(
+            "//# nubCjsExports={{\"names\":[{}],\"stars\":[{}],\"assign\":{}}}",
+            names.join(","),
+            stars.join(","),
+            self.shape.has_export_assignment
+        )
     }
 
     fn error(&mut self, message: &str, span: Span) {
@@ -576,25 +700,74 @@ impl<'a> VisitMut<'a> for PinSpans {
 /// Codegen records the one-byte slice under a pinned identifier as its original
 /// name, and Node prints a mapping's name as a stack frame's function name. The
 /// pass renames nothing it keeps a span for, so the output's names are dropped.
-pub fn drop_names(map: oxc_sourcemap::SourceMap<'_>) -> oxc_sourcemap::SourceMap<'_> {
+///
+/// Each generated line that a mapped line at column 0 follows also gets a mapping
+/// at its own end, to where that next line starts. Node's test coverage looks up a
+/// range starting exactly at a line start on the line before it (its line search
+/// takes the boundary as either line) and then maps that line's last mapping: the
+/// `export` keyword `tsc`'s emit removes puts every exported function at column 0,
+/// which made an uncovered function's coverage reach back over the lines above it.
+pub fn drop_names<'m>(
+    map: oxc_sourcemap::SourceMap<'m>,
+    code: &str,
+) -> oxc_sourcemap::SourceMap<'m> {
     let mut parts = map.into_parts();
     parts.names.clear();
     parts.token_chunks = None;
-    parts.tokens = parts
-        .tokens
-        .iter()
-        .map(|t| {
-            oxc_sourcemap::Token::new(
+    let line_ends: Vec<u32> = code
+        .split('\n')
+        .map(|line| line.encode_utf16().count() as u32)
+        .collect();
+    let mut tokens = Vec::with_capacity(parts.tokens.len() * 2);
+    let mut i = 0;
+    while i < parts.tokens.len() {
+        let t = &parts.tokens[i];
+        let line = t.get_dst_line();
+        // The tokens of this line, then a line-end token if the next mapped line
+        // starts at column 0 right after it.
+        let mut j = i;
+        while j < parts.tokens.len() && parts.tokens[j].get_dst_line() == line {
+            let t = &parts.tokens[j];
+            tokens.push(oxc_sourcemap::Token::new(
                 t.get_dst_line(),
                 t.get_dst_col(),
                 t.get_src_line(),
                 t.get_src_col(),
                 t.get_source_id(),
                 None,
-            )
-        })
-        .collect();
+            ));
+            j += 1;
+        }
+        if let Some(next) = parts.tokens.get(j)
+            && next.get_dst_col() == 0
+            && next.get_dst_line() > 0
+        {
+            let before = next.get_dst_line() - 1;
+            let end = line_ends.get(before as usize).copied().unwrap_or(0);
+            let last = tokens.last().map(|t| (t.get_dst_line(), t.get_dst_col()));
+            if last.is_none_or(|(l, c)| (l, c) < (before, end)) {
+                tokens.push(oxc_sourcemap::Token::new(
+                    before,
+                    end,
+                    next.get_src_line(),
+                    next.get_src_col(),
+                    next.get_source_id(),
+                    None,
+                ));
+            }
+        }
+        i = j;
+    }
+    parts.tokens = tokens.into_boxed_slice();
     oxc_sourcemap::SourceMap::from_parts(parts)
+}
+
+/// Parse a generated expression into the program's arena, pinned to `span`.
+fn parse_expression<'a>(text: &str, span: Span, ast: AstBuilder<'a>) -> Expression<'a> {
+    match parse_statements(&format!("({text});"), span, ast).pop() {
+        Some(Statement::ExpressionStatement(statement)) => statement.unbox().expression,
+        _ => unreachable!("an expression statement parses as one"),
+    }
 }
 
 /// Parse generated statements into the program's arena. Their own spans would
@@ -633,6 +806,45 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                 .map(|k| k.as_str().to_string()),
         );
         self.import_bindings = vec![None; program.body.len()];
+
+        // A top-level `require` or `exports` of the file's own would capture the emit's
+        // calls and writes, so those reach the wrapper's through `arguments`, which no
+        // strict-mode binding can shadow.
+        if ctx.scoping().get_root_binding("require".into()).is_some() {
+            self.require_name = self.unique("require", ctx.ast);
+        }
+        if ctx.scoping().get_root_binding("exports".into()).is_some() {
+            self.exports_name = self.unique("exports", ctx.ast);
+        }
+
+        // The declarators whose write the copy after their statement already covers:
+        // an `export var`'s own, and for any other binding, those of the statement
+        // that first declares it (where `exit_program` puts the copy).
+        let mut seen = FxHashSet::default();
+        for stmt in &program.body {
+            let (declaration, exported) = match stmt {
+                Statement::VariableDeclaration(var) => (Some(&**var), false),
+                Statement::ExportNamedDeclaration(export) => match &export.declaration {
+                    Some(Declaration::VariableDeclaration(var)) => (Some(&**var), true),
+                    _ => (None, false),
+                },
+                _ => (None, false),
+            };
+            for d in declaration.iter().flat_map(|var| var.declarations.iter()) {
+                let mut bound = Vec::new();
+                collect_bound(&d.id, &mut bound);
+                for id in bound {
+                    if let Some(symbol) = binding_symbol(id)
+                        && (exported || !seen.contains(&symbol))
+                    {
+                        self.covered_declarators.insert(id.span);
+                    }
+                }
+            }
+            let mut declared = Vec::new();
+            declared_symbols(stmt, &mut declared);
+            seen.extend(declared);
+        }
 
         // Imports first: `export { x }` may come before the `import` that binds `x`.
         for (i, stmt) in program.body.iter().enumerate() {
@@ -767,18 +979,19 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                     // namespace by value, straight after the import binds it.
                     let line = match self.imports.get(&symbol) {
                         Some(&(binding, imported)) if imported != "default" => format!(
-                            "Object.defineProperty(exports, {}, {{ enumerable: true, get: function () {{ return {}; }} }});",
+                            "Object.defineProperty({}, {}, {{ enumerable: true, get: function () {{ return {}; }} }});",
+                            self.exports_name,
                             js_string(exported),
                             member_text(binding, imported)
                         ),
                         Some(&(binding, imported)) => format!(
                             "{} = {};",
-                            member_text("exports", exported),
+                            member_text(self.exports_name, exported),
                             member_text(binding, imported)
                         ),
                         None => format!(
                             "{} = {};",
-                            member_text("exports", exported),
+                            member_text(self.exports_name, exported),
                             local.name.as_str()
                         ),
                     };
@@ -796,74 +1009,45 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
         }
     }
 
-    fn enter_function(&mut self, _: &mut Function<'a>, _: &mut Ctx<'a>) {
-        self.function_depth += 1;
-    }
-
-    fn exit_function(&mut self, _: &mut Function<'a>, _: &mut Ctx<'a>) {
-        self.function_depth -= 1;
-    }
-
-    fn enter_arrow_function_expression(
-        &mut self,
-        _: &mut ArrowFunctionExpression<'a>,
-        _: &mut Ctx<'a>,
-    ) {
-        self.function_depth += 1;
-    }
-
-    fn exit_arrow_function_expression(
-        &mut self,
-        _: &mut ArrowFunctionExpression<'a>,
-        _: &mut Ctx<'a>,
-    ) {
-        self.function_depth -= 1;
-    }
-
-    fn enter_for_of_statement(&mut self, stmt: &mut ForOfStatement<'a>, _: &mut Ctx<'a>) {
-        if stmt.r#await && self.function_depth == 0 {
-            self.error(TOP_LEVEL_AWAIT, stmt.span);
-        }
-    }
-
     fn enter_expression(&mut self, expr: &mut Expression<'a>, ctx: &mut Ctx<'a>) {
-        match expr {
-            Expression::Identifier(ident) => {
-                let Some(symbol) = reference_symbol(ident, ctx) else {
-                    return;
-                };
-                let span = ident.span;
-                let member = if let Some(&(binding, imported)) = self.imports.get(&symbol) {
-                    member_expression(span, binding, imported, ctx.ast)
-                } else if let Some(&name) = self.exported_vars.get(&symbol) {
-                    member_expression(span, "exports", name, ctx.ast)
-                } else {
-                    return;
-                };
-                *expr = unbind_if_called(Expression::from(member), ctx);
-            }
-            Expression::MetaProperty(meta) if meta.meta.name == "import" => {
-                let span = meta.span;
-                self.error(IMPORT_META, span);
-            }
-            Expression::AwaitExpression(await_expr) if self.function_depth == 0 => {
-                let span = await_expr.span;
-                self.error(TOP_LEVEL_AWAIT, span);
-            }
-            _ => {}
-        }
+        let Expression::Identifier(ident) = expr else {
+            return;
+        };
+        let Some(symbol) = reference_symbol(ident, ctx) else {
+            return;
+        };
+        let span = ident.span;
+        let member = if let Some(&(binding, imported)) = self.imports.get(&symbol) {
+            member_expression(span, binding, imported, ctx.ast)
+        } else if let Some(&name) = self.exported_vars.get(&symbol) {
+            member_expression(span, self.exports_name, name, ctx.ast)
+        } else {
+            return;
+        };
+        *expr = unbind_if_called(Expression::from(member), ctx);
     }
 
     fn exit_expression(&mut self, expr: &mut Expression<'a>, ctx: &mut Ctx<'a>) {
         match expr {
-            Expression::ImportExpression(import) if import.phase.is_none() => {
-                let helper = self.helper(Helper::ImportDynamic, ctx.ast);
+            Expression::ImportExpression(import)
+                if import.phase.is_none() && import.options.is_none() =>
+            {
                 let span = import.span;
-                let mut arguments = ArenaVec::with_capacity_in(2, &ctx.ast);
-                arguments.push(Argument::from(import.source.take_in(&ctx.ast)));
-                if let Some(options) = import.options.take() {
-                    arguments.push(Argument::from(options));
+                // A package Nub answers with a runtime global is that global here too,
+                // as in a static import, since `require()` can't load it.
+                let stand_in = match &import.source {
+                    Expression::StringLiteral(source) => self.clobbered(source.value.as_str()),
+                    _ => None,
+                };
+                if let Some(stand_in) = stand_in {
+                    let text =
+                        format!("Promise.resolve().then(function () {{ return ({stand_in}); }})");
+                    *expr = parse_expression(&text, span, ctx.ast);
+                    return;
                 }
+                let helper = self.helper(Helper::ImportDynamic, ctx.ast);
+                let mut arguments = ArenaVec::with_capacity_in(1, &ctx.ast);
+                arguments.push(Argument::from(import.source.take_in(&ctx.ast)));
                 *expr = Expression::new_call_expression(
                     span,
                     Expression::new_identifier(SPAN, helper, ctx),
@@ -873,10 +1057,51 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                     ctx,
                 );
             }
+            // An ES module's top-level `this` is `undefined`; the CommonJS wrapper's
+            // is `module.exports`. A class's computed keys, `extends` and decorators
+            // run in the enclosing scope, so only its member values bind `this`.
+            Expression::ThisExpression(this)
+                if self.shape.is_module
+                    && !ctx.ancestors().any(|a| {
+                        matches!(
+                            a,
+                            Ancestor::FunctionParams(_)
+                                | Ancestor::FunctionBody(_)
+                                | Ancestor::PropertyDefinitionValue(_)
+                                | Ancestor::AccessorPropertyValue(_)
+                                | Ancestor::StaticBlockBody(_)
+                        )
+                    }) =>
+            {
+                let span = this.span;
+                *expr = Expression::new_void_0(span, ctx);
+            }
             Expression::AssignmentExpression(assign) => {
                 let simple = matches!(assign.left, AssignmentTarget::AssignmentTargetIdentifier(_));
+                // `x = () => {}` names the function `x`; once `x` is `exports.x` the
+                // assignment no longer would, so the value is named explicitly.
+                let named = match &assign.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(id)
+                        if matches!(
+                            assign.operator,
+                            AssignmentOperator::Assign
+                                | AssignmentOperator::LogicalAnd
+                                | AssignmentOperator::LogicalOr
+                                | AssignmentOperator::LogicalNullish
+                        ) && assign.right.is_anonymous_function_definition()
+                            && reference_symbol(id, ctx)
+                                .is_some_and(|symbol| self.exported_vars.contains_key(&symbol)) =>
+                    {
+                        Some(id.name.as_str())
+                    }
+                    _ => None,
+                };
                 let mut copies = Vec::new();
                 self.rewrite_target(&mut assign.left, &mut copies, ctx);
+                if let Some(name) = named {
+                    let value = assign.right.take_in(&ctx.ast);
+                    assign.right = named_value(name, value, ctx.ast);
+                }
                 if copies.is_empty() {
                     return;
                 }
@@ -886,7 +1111,7 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                     let names = copies.pop().map(|c| c.names).unwrap_or_default();
                     let mut value = expr.take_in(&ctx.ast);
                     for name in names.iter().rev() {
-                        value = assign_to_exports(span, name, value, ctx.ast);
+                        value = assign_to_exports(span, self.exports_name, name, value, ctx.ast);
                     }
                     *expr = value;
                     return;
@@ -901,7 +1126,7 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                 let mut items = ArenaVec::with_capacity_in(copies.len() + 2, &ctx.ast);
                 items.push(value);
                 for copy in &copies {
-                    items.push(copy_expression(copy, ctx.ast));
+                    items.push(copy_expression(copy, self.exports_name, ctx.ast));
                 }
                 if let Some(temp) = temp {
                     items.push(Expression::new_identifier(SPAN, temp, ctx));
@@ -920,7 +1145,7 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                     return;
                 };
                 if let Target::Exports(name) = target {
-                    let member = member_expression(id.span, "exports", name, ctx.ast);
+                    let member = member_expression(id.span, self.exports_name, name, ctx.ast);
                     update.argument = SimpleAssignmentTarget::from(member);
                 }
                 if names.is_empty() {
@@ -941,12 +1166,15 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                 } else {
                     Expression::new_sequence_expression(
                         span,
-                        ArenaVec::from_array_in([original, read_target(target, ctx.ast)], ctx),
+                        ArenaVec::from_array_in(
+                            [original, read_target(target, self.exports_name, ctx.ast)],
+                            ctx,
+                        ),
                         ctx,
                     )
                 };
                 for name in names.iter().rev() {
-                    value = assign_to_exports(span, name, value, ctx.ast);
+                    value = assign_to_exports(span, self.exports_name, name, value, ctx.ast);
                 }
                 if let Some(temp) = temp {
                     let read = Expression::new_identifier(SPAN, temp, ctx);
@@ -966,6 +1194,38 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
         self.copy_after_loop_head(&mut stmt.left, &mut stmt.body, ctx);
     }
 
+    /// A `var` declarator of an exported binding other than the one its statement's
+    /// copy covers writes the binding: `var x = (exports.x = v)`.
+    fn exit_variable_declarator(&mut self, decl: &mut VariableDeclarator<'a>, ctx: &mut Ctx<'a>) {
+        if decl.kind != VariableDeclarationKind::Var || decl.init.is_none() {
+            return;
+        }
+        let BindingPattern::BindingIdentifier(id) = &decl.id else {
+            return;
+        };
+        if self.covered_declarators.contains(&id.span) {
+            return;
+        }
+        let Some(symbol) = binding_symbol(id) else {
+            return;
+        };
+        let local = id.name.as_str();
+        let Some(names) = self.export_names_of(symbol) else {
+            return;
+        };
+        let Some(mut value) = decl.init.take() else {
+            return;
+        };
+        if value.is_anonymous_function_definition() {
+            value = named_value(local, value, ctx.ast);
+        }
+        let span = value.span();
+        for name in names.iter().rev() {
+            value = assign_to_exports(span, self.exports_name, name, value, ctx.ast);
+        }
+        decl.init = Some(value);
+    }
+
     fn exit_for_of_statement(&mut self, stmt: &mut ForOfStatement<'a>, ctx: &mut Ctx<'a>) {
         self.copy_after_loop_head(&mut stmt.left, &mut stmt.body, ctx);
     }
@@ -973,16 +1233,18 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
     fn exit_program(&mut self, program: &mut Program<'a>, ctx: &mut Ctx<'a>) {
         let ast = ctx.ast;
         if !self.shape.is_module {
-            let helpers = self.helper_source();
-            if !helpers.is_empty() {
+            let mut preamble = self.alias_source();
+            preamble.push_str(&self.helper_source());
+            if !preamble.is_empty() {
                 program
                     .body
-                    .splice(0..0, parse_statements(&helpers, SPAN, ast));
+                    .splice(0..0, parse_statements(&preamble, SPAN, ast));
             }
             return;
         }
 
         let old = program.body.take_in(&ast);
+        let exports = self.exports_name;
 
         // Where each kept local is copied to `exports`: hoisted for a function, else
         // straight after the top-level statement that declares it.
@@ -1009,11 +1271,13 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
         let mut after: FxHashMap<usize, Vec<String>> = FxHashMap::default();
         let mut trailing: Vec<String> = Vec::new();
         let mut function_exports: FxHashSet<&'a str> = FxHashSet::default();
+        let mut exported: Vec<&'a str> = Vec::new();
         for live in &self.live {
             let local = scoping.symbol_name(live.symbol);
             let is_function = scoping.symbol_flags(live.symbol).is_function();
             for &name in &live.names {
-                let line = format!("{} = {local};", member_text("exports", name));
+                exported.push(name);
+                let line = format!("{} = {local};", member_text(exports, name));
                 if is_function {
                     function_exports.insert(name);
                     hoisted.push(line);
@@ -1031,22 +1295,28 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
             match stmt {
                 Statement::ImportDeclaration(decl) => {
                     let span = decl.span;
-                    let source = js_string(decl.source.value.as_str());
+                    let required = self.require_text(
+                        decl.source.value.as_str(),
+                        attribute_type(decl.with_clause.as_deref()),
+                    );
                     let mut text = match (&decl.specifiers, self.import_bindings[i]) {
-                        (None, _) if self.shape.empty_imports.contains(&span.start) => {
+                        // `import {} from "x"` is dropped, as `tsc` drops it, unless
+                        // `verbatimModuleSyntax` keeps every import as written.
+                        (None, _)
+                            if !self.verbatim && self.shape.empty_imports.contains(&span.start) =>
+                        {
                             String::new()
                         }
                         (Some(specifiers), Some(binding)) if !specifiers.is_empty() => {
-                            let require = format!("require({source})");
                             let init = match self.interop.then(|| import_helper(specifiers)) {
                                 Some(Some(helper)) => {
-                                    format!("{}({require})", self.helper(helper, ast))
+                                    format!("{}({required})", self.helper(helper, ast))
                                 }
-                                _ => require,
+                                _ => required,
                             };
                             format!("const {binding} = {init};")
                         }
-                        _ => format!("require({source});"),
+                        _ => format!("{required};"),
                     };
                     if let Some(lines) = self.after_import.remove(&i) {
                         for line in lines {
@@ -1058,19 +1328,26 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                 }
                 Statement::ExportAllDeclaration(decl) => {
                     let span = decl.span;
-                    let require = format!("require({})", js_string(decl.source.value.as_str()));
-                    let text = if let Some(exported) = &decl.exported {
-                        let name = exported.name().as_str();
+                    let source = decl.source.value.as_str();
+                    let required =
+                        self.require_text(source, attribute_type(decl.with_clause.as_deref()));
+                    let text = if let Some(name) = &decl.exported {
+                        let name = name.name().as_str();
                         void_names.push(name);
                         let value = if self.interop {
-                            format!("{}({require})", self.helper(Helper::ImportStar, ast))
+                            format!("{}({required})", self.helper(Helper::ImportStar, ast))
                         } else {
-                            require
+                            required
                         };
-                        format!("{} = {value};", member_text("exports", name))
+                        format!("{} = {value};", member_text(exports, name))
                     } else {
+                        // A JSON or text module has only a default export, which
+                        // `export *` leaves out, so an ES importer gets nothing from it.
+                        if attribute_type(decl.with_clause.as_deref()).is_none() {
+                            self.star_sources.push(source.to_string());
+                        }
                         format!(
-                            "{}({require}, exports);",
+                            "{}({required}, {exports});",
                             self.helper(Helper::ExportStar, ast)
                         )
                     };
@@ -1082,13 +1359,16 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                     if let Some(source) = &decl.source {
                         let binding = self.unique(&module_base_name(source.value.as_str()), ast);
                         let mut text = format!(
-                            "var {binding} = require({});\n",
-                            js_string(source.value.as_str())
+                            "var {binding} = {};\n",
+                            self.require_text(
+                                source.value.as_str(),
+                                attribute_type(decl.with_clause.as_deref()),
+                            )
                         );
                         for spec in &decl.specifiers {
                             let local = spec.local.name().as_str();
-                            let exported = spec.exported.name().as_str();
-                            void_names.push(exported);
+                            let name = spec.exported.name().as_str();
+                            void_names.push(name);
                             let value = if local == "default" && self.interop {
                                 let helper = self.helper(Helper::ImportDefault, ast);
                                 format!("{helper}({binding}).default")
@@ -1096,8 +1376,8 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                                 member_text(binding, local)
                             };
                             text.push_str(&format!(
-                                "Object.defineProperty(exports, {}, {{ enumerable: true, get: function () {{ return {value}; }} }});\n",
-                                js_string(exported)
+                                "Object.defineProperty({exports}, {}, {{ enumerable: true, get: function () {{ return {value}; }} }});\n",
+                                js_string(name)
                             ));
                         }
                         body.extend(parse_statements(&text, span, ast));
@@ -1111,17 +1391,57 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                                     match d.id {
                                         BindingPattern::BindingIdentifier(id) => {
                                             let name = id.name.as_str();
-                                            if !self
+                                            if self
                                                 .shape
                                                 .export_import_equals
                                                 .iter()
                                                 .any(|n| n == name)
                                             {
+                                                exported.push(name);
+                                            } else {
                                                 void_names.push(name);
                                             }
-                                            if let Some(init) = d.init {
-                                                let value =
-                                                    assign_to_exports(d_span, name, init, ast);
+                                            let Some(init) = d.init else { continue };
+                                            if matches!(
+                                                init.without_parentheses(),
+                                                Expression::ArrowFunctionExpression(_)
+                                                    | Expression::FunctionExpression(_)
+                                                    | Expression::ClassExpression(_)
+                                            ) {
+                                                // `tsc` keeps the local for a function
+                                                // or class, so it keeps the name the
+                                                // binding gives it: `const f = …;
+                                                // exports.f = f;`.
+                                                let declarator = VariableDeclarator::new(
+                                                    d_span,
+                                                    kind,
+                                                    BindingPattern::BindingIdentifier(id),
+                                                    NONE,
+                                                    Some(init),
+                                                    false,
+                                                    &ast,
+                                                );
+                                                body.push(Statement::from(
+                                                    Declaration::new_variable_declaration(
+                                                        d_span,
+                                                        kind,
+                                                        ArenaVec::from_value_in(declarator, &ast),
+                                                        false,
+                                                        &ast,
+                                                    ),
+                                                ));
+                                                body.extend(parse_statements(
+                                                    &format!(
+                                                        "{} = {name};",
+                                                        member_text(exports, name)
+                                                    ),
+                                                    SPAN,
+                                                    ast,
+                                                ));
+                                            } else {
+                                                let value = assign_to_exports(
+                                                    d_span, exports, name, init, ast,
+                                                );
                                                 body.push(Statement::new_expression_statement(
                                                     d_span, value, &ast,
                                                 ));
@@ -1163,23 +1483,23 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                             let Some(symbol) = reference_symbol(local, ctx) else {
                                 continue;
                             };
-                            let exported = spec.exported.name().as_str();
+                            let name = spec.exported.name().as_str();
                             if self.import_statement.contains_key(&symbol) {
                                 // Exported after the import's `require()`, in `after_import`.
-                                void_names.push(exported);
+                                void_names.push(name);
                             } else if let Some(&var_name) = self.exported_vars.get(&symbol) {
-                                void_names.push(exported);
+                                void_names.push(name);
                                 let line = format!(
                                     "{} = {};",
-                                    member_text("exports", exported),
-                                    member_text("exports", var_name)
+                                    member_text(exports, name),
+                                    member_text(exports, var_name)
                                 );
                                 match statement_declaring_index(&declared_at, symbol) {
                                     Some(at) if at > i => after.entry(at).or_default().push(line),
                                     _ => body.extend(parse_statements(&line, spec.span, ast)),
                                 }
-                            } else if !function_exports.contains(exported) {
-                                void_names.push(exported);
+                            } else if !function_exports.contains(name) {
+                                void_names.push(name);
                             }
                         }
                     }
@@ -1187,41 +1507,46 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                 Statement::ExportDefaultDeclaration(decl) => {
                     let decl = decl.unbox();
                     let span = decl.span;
+                    exported.push("default");
                     match decl.declaration {
                         ExportDefaultDeclarationKind::FunctionDeclaration(mut func) => {
                             if func.id.is_none() {
+                                // A hoisted declaration needs a binding; it keeps the
+                                // name `default` ESM gives it.
                                 let name = self.unique("default", ast);
                                 func.id = Some(BindingIdentifier::new(SPAN, name, &ast));
-                                hoisted.push(format!("exports.default = {name};"));
+                                hoisted
+                                    .push(format!("{} = {name};", member_text(exports, "default")));
+                                hoisted.push(format!(
+                                    "Object.defineProperty({name}, \"name\", {{ value: \"default\", configurable: true }});"
+                                ));
                             }
                             func.r#type = FunctionType::FunctionDeclaration;
                             body.push(Statement::FunctionDeclaration(func));
                         }
                         ExportDefaultDeclarationKind::ClassDeclaration(mut class) => {
-                            let anonymous = class.id.is_none();
-                            if anonymous {
-                                let name = self.unique("default", ast);
-                                class.id = Some(BindingIdentifier::new(SPAN, name, &ast));
-                            }
-                            class.r#type = ClassType::ClassDeclaration;
-                            let name = class
-                                .id
-                                .as_ref()
-                                .map(|id| id.name.as_str())
-                                .unwrap_or_default();
-                            body.push(Statement::ClassDeclaration(class));
-                            if anonymous {
-                                body.extend(parse_statements(
-                                    &format!("exports.default = {name};"),
-                                    SPAN,
-                                    ast,
-                                ));
+                            if class.id.is_none() {
+                                // Nothing can name an anonymous class, so it is defined
+                                // where ESM defines it, under the name `default`.
+                                class.r#type = ClassType::ClassExpression;
+                                let value =
+                                    named_value("default", Expression::ClassExpression(class), ast);
+                                let value = assign_to_exports(span, exports, "default", value, ast);
+                                body.push(Statement::new_expression_statement(span, value, &ast));
+                            } else {
+                                class.r#type = ClassType::ClassDeclaration;
+                                body.push(Statement::ClassDeclaration(class));
                             }
                         }
-                        ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => {}
+                        ExportDefaultDeclarationKind::TSInterfaceDeclaration(_) => {
+                            exported.pop();
+                        }
                         kind => {
-                            let value = kind.into_expression();
-                            let value = assign_to_exports(span, "default", value, ast);
+                            let mut value = kind.into_expression();
+                            if value.is_anonymous_function_definition() {
+                                value = named_value("default", value, ast);
+                            }
+                            let value = assign_to_exports(span, exports, "default", value, ast);
                             body.push(Statement::new_expression_statement(span, value, &ast));
                         }
                     }
@@ -1236,13 +1561,19 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
             body.extend(parse_statements(&line, SPAN, ast));
         }
 
-        let mut preamble = String::new();
+        for name in void_names.iter().chain(exported.iter()) {
+            self.note_export(name);
+        }
+
+        let mut preamble = self.alias_source();
         if !self.temps.is_empty() {
             preamble.push_str(&format!("var {};\n", self.temps.join(", ")));
         }
         preamble.push_str(&self.helper_source());
         if !self.shape.has_export_assignment {
-            preamble.push_str("Object.defineProperty(exports, \"__esModule\", { value: true });\n");
+            preamble.push_str(&format!(
+                "Object.defineProperty({exports}, \"__esModule\", {{ value: true }});\n"
+            ));
         }
         let mut seen = FxHashSet::default();
         let names: Vec<&str> = void_names
@@ -1254,7 +1585,7 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
         // `tsc` splits the chain every 50 names to bound the expression's depth.
         for chunk in names.chunks(50) {
             for name in chunk {
-                preamble.push_str(&member_text("exports", name));
+                preamble.push_str(&member_text(exports, name));
                 preamble.push_str(" = ");
             }
             preamble.push_str("void 0;\n");
@@ -1303,7 +1634,7 @@ impl<'a> CjsTransform<'a> {
                     && let Some((plan, names)) = self.write_plan(symbol, id.name.as_str())
                 {
                     if let Target::Exports(name) = plan {
-                        let member = member_expression(id.span, "exports", name, ctx.ast);
+                        let member = member_expression(id.span, self.exports_name, name, ctx.ast);
                         replacement =
                             Some(AssignmentTarget::from(SimpleAssignmentTarget::from(member)));
                     }
@@ -1338,7 +1669,7 @@ impl<'a> CjsTransform<'a> {
                             let span = shorthand.span;
                             let at = shorthand.binding.span;
                             let key = PropertyKey::new_static_identifier(at, name, ctx);
-                            let member = member_expression(at, "exports", name, ctx.ast);
+                            let member = member_expression(at, self.exports_name, name, ctx.ast);
                             let target =
                                 AssignmentTarget::from(SimpleAssignmentTarget::from(member));
                             let binding = match shorthand.init.take() {
@@ -1392,11 +1723,25 @@ impl<'a> CjsTransform<'a> {
         body: &mut Statement<'a>,
         ctx: &mut Ctx<'a>,
     ) {
-        let Some(target) = left.as_assignment_target_mut() else {
-            return;
-        };
         let mut copies = Vec::new();
-        self.rewrite_target(target, &mut copies, ctx);
+        if let ForStatementLeft::VariableDeclaration(var) = left {
+            // `var x` in the head is the exported `x` redeclared: the loop writes it.
+            if var.kind == VariableDeclarationKind::Var {
+                for declarator in &var.declarations {
+                    let mut bound = Vec::new();
+                    collect_bound(&declarator.id, &mut bound);
+                    for id in bound {
+                        if let Some(symbol) = binding_symbol(id)
+                            && let Some(names) = self.export_names_of(symbol)
+                        {
+                            push_copy(&mut copies, symbol, Target::Local(id.name.as_str()), names);
+                        }
+                    }
+                }
+            }
+        } else if let Some(target) = left.as_assignment_target_mut() {
+            self.rewrite_target(target, &mut copies, ctx);
+        }
         if copies.is_empty() {
             return;
         }
@@ -1405,7 +1750,7 @@ impl<'a> CjsTransform<'a> {
         for copy in &copies {
             statements.push(Statement::new_expression_statement(
                 SPAN,
-                copy_expression(copy, ast),
+                copy_expression(copy, self.exports_name, ast),
                 &ast,
             ));
         }
@@ -1438,29 +1783,42 @@ fn push_copy<'a>(
     }
 }
 
-fn read_target<'a>(target: Target<'a>, ast: AstBuilder<'a>) -> Expression<'a> {
+fn read_target<'a>(target: Target<'a>, exports: &'a str, ast: AstBuilder<'a>) -> Expression<'a> {
     match target {
         Target::Local(name) => Expression::new_identifier(SPAN, name, &ast),
-        Target::Exports(name) => Expression::from(member_expression(SPAN, "exports", name, ast)),
+        Target::Exports(name) => Expression::from(member_expression(SPAN, exports, name, ast)),
     }
 }
 
 /// `exports.a = exports.b = x`.
-fn copy_expression<'a>(copy: &ExportCopy<'a>, ast: AstBuilder<'a>) -> Expression<'a> {
-    let mut value = read_target(copy.target, ast);
+fn copy_expression<'a>(
+    copy: &ExportCopy<'a>,
+    exports: &'a str,
+    ast: AstBuilder<'a>,
+) -> Expression<'a> {
+    let mut value = read_target(copy.target, exports, ast);
     for name in copy.names.iter().rev() {
-        value = assign_to_exports(SPAN, name, value, ast);
+        value = assign_to_exports(SPAN, exports, name, value, ast);
     }
     value
 }
 
-/// Whether nothing reads the current expression's value.
+/// Whether nothing reads the current expression's value. An arrow's expression
+/// body is an expression statement in the AST, but its value is the return value.
 fn value_unused(ctx: &Ctx<'_>) -> bool {
-    for ancestor in ctx.ancestors() {
+    let mut ancestors = ctx.ancestors();
+    while let Some(ancestor) = ancestors.next() {
         match ancestor {
             Ancestor::ParenthesizedExpressionExpression(_) => {}
-            Ancestor::ExpressionStatementExpression(_) | Ancestor::ForStatementUpdate(_) => {
-                return true;
+            Ancestor::ForStatementUpdate(_) => return true,
+            Ancestor::ExpressionStatementExpression(_) => {
+                return !matches!(
+                    (ancestors.next(), ancestors.next()),
+                    (
+                        Some(Ancestor::FunctionBodyStatements(_)),
+                        Some(Ancestor::ArrowFunctionExpressionBody(arrow)),
+                    ) if *arrow.expression()
+                );
             }
             _ => return false,
         }
@@ -1468,10 +1826,46 @@ fn value_unused(ctx: &Ctx<'_>) -> bool {
     false
 }
 
+/// `({ name: value }).name`, which gives an anonymous function or class the name a
+/// binding would: a property definition names its value as `const name = …` does.
+fn named_value<'a>(name: &'a str, value: Expression<'a>, ast: AstBuilder<'a>) -> Expression<'a> {
+    let span = value.span();
+    let key = PropertyKey::new_static_identifier(SPAN, name, &ast);
+    let property = ObjectPropertyKind::new_object_property(
+        SPAN,
+        PropertyKind::Init,
+        key,
+        value,
+        false,
+        false,
+        false,
+        &ast,
+    );
+    let object =
+        Expression::new_object_expression(SPAN, ArenaVec::from_value_in(property, &ast), &ast);
+    let object = Expression::new_parenthesized_expression(SPAN, object, &ast);
+    Expression::from(MemberExpression::new_static_member_expression(
+        span,
+        object,
+        IdentifierName::new(SPAN, name, &ast),
+        false,
+        &ast,
+    ))
+}
+
 /// The interop helper `tsc` wraps an import's `require()` in, by the names it
 /// imports: `__importStar` for a namespace, or for `default` beside other names
 /// (as a default import or `{ default as x }`); `__importDefault` for `default`
 /// alone; none for named imports only.
+/// The `type` import attribute's value, if any.
+fn attribute_type<'b>(with_clause: Option<&'b WithClause<'_>>) -> Option<&'b str> {
+    with_clause?
+        .with_entries
+        .iter()
+        .find(|entry| entry.key.as_arena_str().as_str() == "type")
+        .map(|entry| entry.value.value.as_str())
+}
+
 fn import_helper(specifiers: &[ImportDeclarationSpecifier<'_>]) -> Option<Helper> {
     let mut default_import = false;
     let mut named = 0;
@@ -1524,11 +1918,12 @@ fn assign_to_local<'a>(
 
 fn assign_to_exports<'a>(
     span: Span,
+    exports: &'a str,
     name: &'a str,
     value: Expression<'a>,
     ast: AstBuilder<'a>,
 ) -> Expression<'a> {
-    let target = SimpleAssignmentTarget::from(member_expression(SPAN, "exports", name, ast));
+    let target = SimpleAssignmentTarget::from(member_expression(SPAN, exports, name, ast));
     Expression::new_assignment_expression(
         span,
         AssignmentOperator::Assign,
@@ -1537,7 +1932,3 @@ fn assign_to_exports<'a>(
         &ast,
     )
 }
-
-const IMPORT_META: &str = "`import.meta` is not available in CommonJS. This file compiles to CommonJS because its tsconfig.json sets \"module\": \"commonjs\". Use `__filename` and `__dirname`, or rename the file to .mts to run it as an ES module.";
-
-const TOP_LEVEL_AWAIT: &str = "Top-level `await` is not available in CommonJS. This file compiles to CommonJS because its tsconfig.json sets \"module\": \"commonjs\". Move the `await` into an async function, or rename the file to .mts to run it as an ES module.";

@@ -57,6 +57,20 @@ echo 'module.exports = { flavor: "CJS-build" };' > dual-pkg/cjs.cjs
 corepack yarn add lodash chalk@5 cowsay >/dev/null 2>&1
 corepack yarn add dual-pkg@portal:./dual-pkg >/dev/null 2>&1
 
+# A `file:` package, which Yarn stores as a zip, whose entry imports a sibling with
+# and without a query (two modules, as in Yarn's own loader) and a missing one.
+mkdir -p sfx-zip-src
+echo '{ "name": "sfx-zip", "version": "1.0.0", "type": "module", "exports": "./index.js" }' > sfx-zip-src/package.json
+echo 'globalThis.sfxZip = (globalThis.sfxZip ?? 0) + 1;' > sfx-zip-src/leaf.mjs
+cat > sfx-zip-src/index.js <<'JS'
+await import("./leaf.mjs");
+await import("./leaf.mjs?rev=1");
+const absent = await import("./absent.mjs?rev=1").then(() => "loaded", (e) => e.code);
+export const line = `${globalThis.sfxZip} ${absent}`;
+export const load = (path) => import(path);
+JS
+corepack yarn add sfx-zip@file:./sfx-zip-src >/dev/null 2>&1
+
 # Test entries, one per resolution shape.
 cat > cjs-test.cjs <<'JS'
 const _ = require("lodash");
@@ -85,6 +99,90 @@ JS
 cat > script-runner.cjs <<'JS'
 const _ = require("lodash");
 console.log("SCRIPT-OK", _.kebabCase("Pnp Script Runner"));
+JS
+# An import's `?` starts a URL query, so this loads query-x.mjs, as on Yarn's own
+# ESM loader, and never the path the query spells.
+echo 'export const flavor = "QUERY-x";' > query-x.mjs
+echo 'exports.flavor = "QUERY-y";' > query-y.cjs
+cat > query.mts <<'TS'
+import { flavor } from "./query-x.mjs?a=b/../query-y.cjs";
+console.log("QUERY", flavor);
+TS
+# A path with a `?` or `#` is Node's to resolve under PnP too. Each script below
+# prints one line that must match what plain Node prints for it.
+cat > sfx-zip.mjs <<'JS'
+const m = await import("sfx-zip").catch((e) => ({ line: e.code }));
+console.log("SFX-ZIP", m.line);
+JS
+echo 'globalThis.sfxAbs = (globalThis.sfxAbs ?? 0) + 1;' > sfx-abs.mjs
+ln -s sfx-abs.mjs sfx-abs-link.mjs
+mkdir -p sfx-maindir
+echo '{ "main": "index.js" }' > sfx-maindir/package.json
+echo 'export {};' > sfx-maindir/index.js
+cat > sfx-zip-abs.mjs <<'JS'
+// Run with --preserve-symlinks. The zip's `load` imports an absolute project path,
+// which is Node's to resolve although the importer is in the zip.
+const { load } = await import("sfx-zip");
+const code = (p) => p.then(() => "loaded", (e) => e.code);
+await load(process.cwd() + "/sfx-abs.mjs?cache=1");
+await load(process.cwd() + "/sfx-abs-link.mjs?cache=1");
+console.log("SFX-ZIP-ABS", globalThis.sfxAbs, await code(load(process.cwd() + "/sfx-maindir?cache=1")));
+JS
+echo 'export const named = "N";' > sfx-leaf.js
+cat > sfx-untyped.mjs <<'JS'
+// An untyped package's `.js` keeps Node's syntax detection, with a query or without.
+const named = (p) => p.then((m) => m.named, (e) => e.name);
+console.log("SFX-UNTYPED", await named(import("./sfx-leaf.js?rev=1")), await named(import("./sfx-leaf.js")));
+JS
+echo 'import { named } from "./sfx-leaf.js"; console.log("SFX-STATIC", named);' > sfx-static-inner.mjs
+cat > sfx-static.mjs <<'JS'
+// The same for a static import, which links against the file's named exports.
+await import("./sfx-static-inner.mjs").catch((e) => console.log("SFX-STATIC", e.name));
+JS
+echo 'module.exports = "cjs-extension";' > sfx-absent.mjs.js
+mkdir -p sfx-dir
+echo 'module.exports = "dir-index";' > sfx-dir/index.js
+cat > sfx-esm-rules.mjs <<'JS'
+// No CommonJS extension or directory-index lookup for an import.
+const code = (p) => p.then(() => "loaded", (e) => e.code);
+console.log("SFX-ESM-RULES", await code(import("./sfx-absent.mjs?rev=1")), await code(import("./sfx-dir?rev=1")));
+JS
+echo 'globalThis.sfxCount = (globalThis.sfxCount ?? 0) + 1;' > sfx-count.mjs
+cat > sfx-once.mjs <<'JS'
+// An empty `?` or `#` names the same module.
+await Promise.all([import("./sfx-count.mjs"), import("./sfx-count.mjs?"), import("./sfx-count.mjs#")]);
+console.log("SFX-ONCE", globalThis.sfxCount);
+JS
+echo 'globalThis.sfxLinks = (globalThis.sfxLinks ?? 0) + 1;' > sfx-target.mjs
+ln -s sfx-target.mjs sfx-alias.mjs
+cat > sfx-links.mjs <<'JS'
+// Run with --preserve-symlinks: the link and its target are two modules.
+await import("./sfx-target.mjs?rev=1");
+await import("./sfx-alias.mjs?rev=1");
+console.log("SFX-LINKS", globalThis.sfxLinks);
+JS
+# A `"module": "commonjs"` TypeScript entry, for the standalone loader.
+mkdir -p cjs-ts
+echo '{ "compilerOptions": { "module": "commonjs" } }' > cjs-ts/tsconfig.json
+cat > cjs-ts/entry.ts <<'TS'
+export {};
+console.log("STANDALONE-CJS", typeof require);
+TS
+# chalk 5 is an ES module in a zip whose own imports use `#imports`.
+cat > cjs-ts/zip-dynamic.ts <<'TS'
+export {};
+import("chalk").then((m: any) => console.log("ZIP-DYNAMIC", typeof m.default), (e: any) => console.log("ZIP-DYNAMIC", e.code));
+TS
+cat > cjs-ts/zip-static.ts <<'TS'
+import chalk from "chalk";
+console.log("ZIP-STATIC", typeof chalk);
+TS
+cat > zip-twice.mjs <<'JS'
+// The same zip module by its path with a query, then by its name.
+import { createRequire } from "node:module";
+const code = (p) => p.then(() => "ok", (e) => e.code);
+const file = createRequire(import.meta.url).resolve("chalk");
+console.log("ZIP-TWICE", await code(import(`${file}?t=1`)), await code(import("chalk")));
 JS
 
 echo "PnP fixture ready at $DEST (yarn $(corepack yarn --version), .pnp.cjs $( [ -f .pnp.cjs ] && echo present || echo MISSING ))"

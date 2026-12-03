@@ -18,6 +18,7 @@ pub struct TsCompilerOptions {
     pub emit_decorator_metadata: Option<bool>,
     pub module: Option<String>,
     pub es_module_interop: Option<bool>,
+    pub verbatim_module_syntax: Option<bool>,
 }
 
 impl From<nub_tsconfig::TsCompilerOptions> for TsCompilerOptions {
@@ -31,6 +32,7 @@ impl From<nub_tsconfig::TsCompilerOptions> for TsCompilerOptions {
             emit_decorator_metadata: o.emit_decorator_metadata,
             module: o.module,
             es_module_interop: o.es_module_interop,
+            verbatim_module_syntax: o.verbatim_module_syntax,
         }
     }
 }

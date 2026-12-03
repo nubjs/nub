@@ -3,8 +3,10 @@
 //! adds its own only after Node finds nothing. Where Nub registers extensions in
 //! `Module._extensions` (Nodes without `module.registerHooks`), that can't hold, and it
 //! looks from the importer first, as it did before it looked in those directories at
-//! all. Every answer expected here is plain Node's or that older Nub's. Unix-only: the
-//! fixtures use symlinks.
+//! all, and a TypeScript entry's own `require` can be Node's ES module translator's,
+//! whose `resolve` takes no options, so only `createRequire` is checked there. Every
+//! answer expected here is plain Node's or that older Nub's. Unix-only: the fixtures
+//! use symlinks.
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
@@ -161,12 +163,13 @@ show("createRequire", () => resolve("../x.js", {{ paths }}));"#
         ("createRequire".into(), "roots/x.js".into()),
     ]);
     for runtime in [NODE, NUB] {
-        assert_eq!(
-            answers(&runtime, &root, "app.cts", "--preserve-symlinks"),
-            expected,
-            "{}",
-            runtime.name
-        );
+        let mut found = answers(&runtime, &root, "app.cts", "--preserve-symlinks");
+        let mut expected = expected.clone();
+        if runtime.name == "nub" && !has_register_hooks() {
+            found.remove("require.resolve");
+            expected.remove("require.resolve");
+        }
+        assert_eq!(found, expected, "{}", runtime.name);
     }
 }
 
@@ -224,8 +227,12 @@ fn relative_requests_stand_in_the_root_whatever_the_root_contains() {
             );
 
             let nub = answers(&NUB, &root, &entry, options);
-            assert_matches_node(&node, &nub, &format!("nub {context}"));
-            for (key, _) in node.iter().filter(|(_, a)| !is_path(a)) {
+            let mut asked = node.clone();
+            if ext != "cjs" && !in_roots {
+                asked.retain(|k, _| k.starts_with("createRequire"));
+            }
+            assert_matches_node(&asked, &nub, &format!("nub {context}"));
+            for (key, _) in asked.iter().filter(|(_, a)| !is_path(a)) {
                 let expected = if ext == "cjs" || !in_roots {
                     "MODULE_NOT_FOUND".to_string()
                 } else {

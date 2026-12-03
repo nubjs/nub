@@ -130,10 +130,22 @@ pub struct TransformOptions {
 }
 
 #[napi(object)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 pub struct CjsTransformOptions {
     /// Resolved in JS: the tsconfig value, else the project's TypeScript default.
     pub es_module_interop: bool,
+    /// tsconfig `verbatimModuleSyntax`: keep every import, `import {} from "x"` too.
+    pub verbatim_module_syntax: Option<bool>,
+    /// Packages Nub answers with a runtime global, and the expression a `require()`
+    /// of each becomes (transform-core `CLOBBER_MAP`).
+    pub clobber: Option<Vec<CjsClobber>>,
+}
+
+#[napi(object)]
+#[derive(Default, Clone)]
+pub struct CjsClobber {
+    pub specifier: String,
+    pub expression: String,
 }
 
 impl TryFrom<TransformOptions> for oxc::transformer::TransformOptions {
@@ -480,6 +492,8 @@ struct Compiler {
     errors: Vec<OxcDiagnostic>,
 
     cjs: Option<CjsOptions>,
+    /// The CommonJS pass's `//# nubCjsExports=` comment, appended to the output.
+    cjs_manifest: std::cell::RefCell<String>,
 }
 
 impl Compiler {
@@ -491,7 +505,24 @@ impl Compiler {
             .and_then(|options| options.cjs.take())
             .map(|o| CjsOptions {
                 es_module_interop: o.es_module_interop,
+                verbatim_module_syntax: o.verbatim_module_syntax.unwrap_or(false),
+                clobber: o
+                    .clobber
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| (c.specifier, c.expression))
+                    .collect(),
             });
+        // `verbatimModuleSyntax` keeps an import whose bindings are all unused; only
+        // a type-only one goes.
+        if let Some(options) = options.as_mut()
+            && cjs.as_ref().is_some_and(|o| o.verbatim_module_syntax)
+        {
+            options
+                .typescript
+                .get_or_insert_with(TypeScriptOptions::default)
+                .only_remove_type_imports = Some(true);
+        }
 
         let sourcemap = options
             .as_ref()
@@ -549,6 +580,7 @@ impl Compiler {
             helpers_used: FxHashMap::default(),
             errors: vec![],
             cjs,
+            cjs_manifest: std::cell::RefCell::default(),
         })
     }
 }
@@ -576,9 +608,8 @@ impl CompilerInterface for Compiler {
 
     /// Under the CommonJS emit the file arrives as `commonjs`, which keeps a file with
     /// no `import`/`export` sloppy and allows a top-level `return`, as Node's CommonJS
-    /// does. One that has module syntax is reparsed as a module: `tsc` makes such a
-    /// file strict, and it is the module parse that lets the CommonJS pass name a
-    /// top-level `await` instead of failing on a parse error.
+    /// does. One that has module syntax is reparsed as a module, which `tsc` makes
+    /// strict.
     fn parse<'a>(
         &self,
         allocator: &'a Allocator,
@@ -604,23 +635,32 @@ impl CompilerInterface for Compiler {
         source_path: &Path,
         scoping: Scoping,
     ) -> TransformerReturn {
-        let shape = self.cjs.map(|_| cjs::module_shape(program));
+        let shape = self.cjs.as_ref().map(|_| cjs::module_shape(program));
         let mut ret =
             Transformer::new(allocator, source_path, options).build_with_scoping(scoping, program);
-        if let (Some(options), Some(shape)) = (self.cjs, shape)
+        if let (Some(options), Some(shape)) = (self.cjs.clone(), shape)
             && !ret.diagnostics.has_errors()
         {
-            let (scoping, errors) = cjs::to_commonjs(allocator, program, shape, options);
+            let (scoping, errors, manifest) = cjs::to_commonjs(allocator, program, shape, options);
             ret.scoping = scoping;
             ret.diagnostics.extend(errors);
+            *self.cjs_manifest.borrow_mut() = manifest;
         }
         ret
     }
 
     fn after_codegen(&mut self, ret: CodegenReturn) {
         self.printed = ret.code;
+        let manifest = self.cjs_manifest.take();
+        if !manifest.is_empty() {
+            if !self.printed.ends_with('\n') {
+                self.printed.push('\n');
+            }
+            self.printed.push_str(&manifest);
+            self.printed.push('\n');
+        }
         let map = if self.cjs.is_some() {
-            ret.map.map(cjs::drop_names)
+            ret.map.map(|map| cjs::drop_names(map, &self.printed))
         } else {
             ret.map
         };
