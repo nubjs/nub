@@ -1,6 +1,8 @@
 //! A tsconfig with `"module": "commonjs"` compiles `import`/`export` in `.ts` files to
 //! CommonJS the way `tsc` emits it, under `nub` and under the standalone loader
-//! (`node --import <runtime>/loader-register.mjs`, what `@nubjs/runner` ships).
+//! (`node --import <runtime>/loader-register.mjs`, what `@nubjs/runner` ships), on the
+//! Nodes where Nub's hooks are `registerHooks` hooks. Below 22.15 such a file runs as
+//! an ES module, which tests/ts-commonjs/regressions.json covers.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -14,17 +16,6 @@ fn write(root: &Path, rel: &str, body: &str) {
 /// `nub` with `node_dir` first on `PATH` (Nub runs the first Node it finds there), or
 /// the standalone loader on that Node when `standalone` is set.
 fn run(root: &Path, node_dir: Option<&Path>, standalone: bool, entry: &str) -> Output {
-    run_with(root, node_dir, standalone, entry, None)
-}
-
-/// `run`, with `NODE_OPTIONS` set to `node_options`.
-fn run_with(
-    root: &Path,
-    node_dir: Option<&Path>,
-    standalone: bool,
-    entry: &str,
-    node_options: Option<&str>,
-) -> Output {
     let mut command = if standalone {
         let node = node_dir.map_or(PathBuf::from("node"), |dir| dir.join("node"));
         let mut command = Command::new(node);
@@ -51,9 +42,6 @@ fn run_with(
         .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG")
         .env_remove("__NUB_TSCONFIG_REPORTED");
-    if let Some(options) = node_options {
-        command.env("NODE_OPTIONS", options);
-    }
     command.output().unwrap()
 }
 
@@ -67,10 +55,10 @@ fn stdout(output: &Output, what: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// The pinned Nodes CI installs: a compat-tier one and a fast-tier one, both of which
-/// remap stack traces (Nub withholds source maps on 26.0 through 26.7).
+/// The pinned Node CI installs that compiles to CommonJS and remaps stack traces (Nub
+/// withholds source maps on 26.0 through 26.7).
 fn pinned_nodes() -> Vec<(&'static str, PathBuf)> {
-    ["TEST_NODE_BIN_22_13_0", "TEST_NODE_BIN_22_23_3"]
+    ["TEST_NODE_BIN_22_23_3"]
         .into_iter()
         .filter_map(|key| match std::env::var_os(key) {
             Some(dir) => Some((key, PathBuf::from(dir))),
@@ -80,6 +68,23 @@ fn pinned_nodes() -> Vec<(&'static str, PathBuf)> {
             }
         })
         .collect()
+}
+
+/// Whether the Node on `PATH` gets the CommonJS emit: Nub's hooks are `registerHooks`
+/// hooks there (22.15 and later), and its `require()` loads ES modules.
+fn path_node_compiles() -> bool {
+    let out = Command::new("node")
+        .args([
+            "-p",
+            "typeof require('node:module').registerHooks === 'function' && process.features.require_module === true",
+        ])
+        .output()
+        .unwrap();
+    let compiles = String::from_utf8_lossy(&out.stdout).trim() == "true";
+    if !compiles {
+        eprintln!("skipping the PATH node leg: Nub runs these files as ES modules there");
+    }
+    compiles
 }
 
 const MAIN: &str = r#"import path from "node:path";
@@ -144,9 +149,12 @@ fn module_commonjs_compiles_imports_to_require() {
 
     // `bump()` returns the old count, and the import reads the new one live.
     let first = "app function true fn default named 0 1";
-    let mut legs = vec![(false, None)];
-    if cfg!(unix) {
-        legs.push((true, None));
+    let mut legs = Vec::new();
+    if path_node_compiles() {
+        legs.push((false, None));
+        if cfg!(unix) {
+            legs.push((true, None));
+        }
     }
     for (standalone, node) in legs {
         let out = stdout(&run(&root, node, standalone, "main.ts"), "PATH node");
@@ -169,198 +177,11 @@ fn module_commonjs_compiles_imports_to_require() {
     }
 }
 
-/// A CommonJS entry on the compat tier (22.13) `require()`s an ES-module-only package:
-/// a `.ts` file compiled from `import`, one written with `require`, and a plain `.cjs`.
-/// Node runs a `.ts` entry with the loader's source through a wrapper whose `require()`
-/// of an ES module fails on 20.19-22.14, so the entry has to reach Node's own CommonJS
-/// loader.
-///
-/// Each runs again behind a resolve hook that holds Node's resolve of the entry back,
-/// so Nub's fetch-handler pass imports the entry while Node's own import is still in
-/// flight. Answered first, that import made the entry a module that is not the main:
-/// `require.main` was undefined, or the `.ts` entry kept the loader's source. A CI
-/// runner lost that race without the hook.
-#[test]
-fn a_commonjs_entry_requires_an_es_module_on_the_compat_tier() {
-    let Some(node_dir) = std::env::var_os("TEST_NODE_BIN_22_13_0").map(PathBuf::from) else {
-        eprintln!("skipping: TEST_NODE_BIN_22_13_0 is not set");
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    write(root, "package.json", "{}");
-    write(
-        root,
-        "tsconfig.json",
-        r#"{"compilerOptions":{"module":"commonjs","esModuleInterop":true}}"#,
-    );
-    write(
-        root,
-        "node_modules/esm-only/package.json",
-        r#"{"type":"module","exports":"./index.js"}"#,
-    );
-    write(
-        root,
-        "node_modules/esm-only/index.js",
-        "export const named = 'named';\nexport default 'default';\n",
-    );
-    write(
-        root,
-        "imports.ts",
-        "import esm, { named } from \"esm-only\";\nconsole.log(named, esm, require.main === module);\n",
-    );
-    write(
-        root,
-        "requires.ts",
-        "const esm = require(\"esm-only\");\nconsole.log(esm.named, esm.default, require.main === module);\n",
-    );
-    write(
-        root,
-        "plain.cjs",
-        "const esm = require(\"esm-only\");\nconsole.log(esm.named, esm.default, require.main === module);\n",
-    );
-    write(
-        root,
-        "slow-resolve.cjs",
-        r#"require("node:module").register(
-  "data:text/javascript," +
-    encodeURIComponent(
-      "export async function resolve(s, c, next) { if (c.parentURL === undefined) await new Promise((r) => setTimeout(r, 50)); return next(s, c); }",
-    ),
-);
-"#,
-    );
-    let mut legs = vec![(false, None), (false, Some("--require=./slow-resolve.cjs"))];
-    if cfg!(unix) {
-        legs.push((true, None));
-    }
-    for entry in ["imports.ts", "requires.ts", "plain.cjs"] {
-        for &(standalone, node_options) in &legs {
-            let out = run_with(root, Some(&node_dir), standalone, entry, node_options);
-            let what = format!("{entry}, standalone: {standalone}, NODE_OPTIONS: {node_options:?}");
-            assert_eq!(stdout(&out, &what), "named default true", "{what}");
-        }
-    }
-}
-
-/// On the compat tier (22.13), Nub's fetch-handler pass imports the entry only once the
-/// loader thread has seen Node load it, and nothing else waits. A preload that awaits an
-/// `import()` of the entry runs it, as on plain Node: Node awaits that preload before it
-/// imports the entry, so holding the preload's import back left the run to exit 0 with
-/// neither module's output. A hook from the configured preload that holds Node's resolve
-/// of the entry for 1.5 seconds after Nub's has answered it still leaves a CommonJS
-/// entry the main module, and an ES module server whose timer keeps the loop busy still
-/// binds.
-#[test]
-fn an_early_import_of_the_entry_neither_stalls_startup_nor_takes_the_main_module() {
-    let Some(node_dir) = std::env::var_os("TEST_NODE_BIN_22_13_0").map(PathBuf::from) else {
-        eprintln!("skipping: TEST_NODE_BIN_22_13_0 is not set");
-        return;
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    write(root, "package.json", "{}");
-    write(
-        root,
-        "pre.mjs",
-        "await import(new URL('./main.mjs', import.meta.url).href);\nconsole.log('preload');\n",
-    );
-    write(root, "main.mjs", "console.log('main');\n");
-    let out = run_with(
-        root,
-        Some(&node_dir),
-        false,
-        "main.mjs",
-        Some("--import=./pre.mjs"),
-    );
-    assert_eq!(
-        stdout(&out, "a preload awaiting the entry"),
-        "main\npreload"
-    );
-
-    write(
-        root,
-        "slow-answer.cjs",
-        r#"require("node:module").register(
-  "data:text/javascript," +
-    encodeURIComponent(
-      "export async function resolve(s, c, next) { const r = await next(s, c); if (c.parentURL === undefined) await new Promise((r) => setTimeout(r, 1500)); return r; }",
-    ),
-);
-"#,
-    );
-    write(root, "nub.jsonc", r#"{ "preload": ["./slow-answer.cjs"] }"#);
-    write(root, "main.cjs", "console.log(require.main === module);\n");
-    let out = run(root, Some(&node_dir), false, "main.cjs");
-    assert_eq!(stdout(&out, "a configured preload's resolve hook"), "true");
-
-    write(
-        root,
-        "server.mjs",
-        "setInterval(() => {}, 1000);\nexport default { fetch: () => new Response('served') };\n",
-    );
-    assert!(
-        binds(root, &node_dir, "server.mjs"),
-        "a server behind a configured preload's slow resolve hook never bound"
-    );
-}
-
-/// `nub <entry>` on `PORT=0` reports a listener within 30 seconds. The process is
-/// killed either way.
-fn binds(root: &Path, node_dir: &Path, entry: &str) -> bool {
-    use std::io::BufRead;
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs = vec![node_dir.to_path_buf()];
-    dirs.extend(std::env::split_paths(&path));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_nub"))
-        .arg(entry)
-        .current_dir(root)
-        .env("PATH", std::env::join_paths(dirs).unwrap())
-        .env("PORT", "0")
-        .env("XDG_CACHE_HOME", root.join(".cache"))
-        .env_remove("HOST")
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
-        .env_remove("__NUB_RUNTIME_CONFIG")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let (send, lines) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if send.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let mut bound = false;
-    while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
-        match lines.recv_timeout(left) {
-            Ok(line) if line.contains("Listening on") => {
-                bound = true;
-                break;
-            }
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    bound
-}
-
 /// `nub` and (on Unix) the standalone loader, on each pinned Node and, when
 /// `path_node` is set, the Node on `PATH`.
 fn legs(path_node: bool) -> Vec<(String, Option<PathBuf>, bool)> {
     let mut nodes = Vec::new();
-    if path_node {
+    if path_node && path_node_compiles() {
         nodes.push(("PATH node".to_string(), None));
     }
     nodes.extend(
@@ -380,9 +201,7 @@ fn legs(path_node: bool) -> Vec<(String, Option<PathBuf>, bool)> {
 
 /// A dynamic `import()` is what `tsc` emits for it: `__importStar(require(…))` a turn
 /// later, so a dual package loads once, a CommonJS module's namespace reads its
-/// current `exports`, and an ES module with a `"module.exports"` export gives that. On
-/// 22.13, where Nub's hooks run in a loader worker a `require()` would load the module's
-/// imports past, an ES module is a real `import()` and gives its namespace.
+/// current `exports`, and an ES module with a `"module.exports"` export gives that.
 /// A package with only an `import` target loads it, and an ES module that imports
 /// JSON without an attribute fails as it does under Node. An `import()` with
 /// attributes stays a real `import()`. The file has an `export`, so it runs in Node's
@@ -498,17 +317,10 @@ main();
 "##,
     );
     for (what, node_dir, standalone) in legs(false) {
-        let es_module = if what.starts_with("TEST_NODE_BIN_22_13_0") {
-            "namespace namespace"
-        } else {
-            "require override override"
-        };
         let out = run(root, node_dir.as_deref(), standalone, "main.ts");
         assert_eq!(
             stdout(&out, &what),
-            format!(
-                "string data.json true dataset 1 importonly 2 2 {es_module} ERR_IMPORT_ATTRIBUTE_MISSING"
-            ),
+            "string data.json true dataset 1 importonly 2 2 require override override ERR_IMPORT_ATTRIBUTE_MISSING",
             "{what}"
         );
     }
@@ -566,6 +378,9 @@ console.log(\"body\");
 /// from 6, so it is an object.
 #[test]
 fn es_module_interop_defaults_to_the_installed_typescript() {
+    if !path_node_compiles() {
+        return;
+    }
     for (version, expected) in [("5.9.3", "function"), ("6.0.3", "object")] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

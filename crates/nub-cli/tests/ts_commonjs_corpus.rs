@@ -1,6 +1,7 @@
 //! Every import and export form in tests/ts-commonjs/corpus.json, compiled to CommonJS
 //! by Nub and by the standalone loader with `esModuleInterop` on and off, observes at
-//! runtime what TypeScript 5.9.3's CommonJS emit observes, mutations included.
+//! runtime what TypeScript 5.9.3's CommonJS emit observes, mutations included, on the
+//! Nodes where Nub's hooks are `registerHooks` hooks (22.15 and later).
 //! tests/ts-commonjs/record.mjs records the corpus from the cases in cases.mjs, so this
 //! test needs no TypeScript.
 
@@ -84,12 +85,27 @@ fn commonjs_output_observes_what_tsc_emit_observes() {
     let shared = corpus["shared"].as_object().unwrap();
     let cases = corpus["cases"].as_array().unwrap();
 
-    // The Node on PATH, plus a compat-tier one, whose loader hands CommonJS to Node
-    // differently, when CI provides it.
-    let mut nodes = vec![("PATH node".to_string(), None)];
-    match std::env::var_os("TEST_NODE_BIN_22_13_0") {
-        Some(dir) => nodes.push(("Node 22.13".to_string(), Some(PathBuf::from(dir)))),
-        None => eprintln!("skipping the Node 22.13 leg: TEST_NODE_BIN_22_13_0 is not set"),
+    // The Node on PATH where the emit applies there, plus 22.15, the first Node it
+    // applies on, when CI provides it.
+    let mut nodes = Vec::new();
+    let path_node = Command::new("node")
+        .args([
+            "-p",
+            "typeof require('node:module').registerHooks === 'function' && process.features.require_module === true",
+        ])
+        .output()
+        .unwrap();
+    if String::from_utf8_lossy(&path_node.stdout).trim() == "true" {
+        nodes.push(("PATH node".to_string(), None));
+    } else {
+        eprintln!("skipping the PATH node leg: Nub runs these files as ES modules there");
+    }
+    match std::env::var_os("TEST_NODE_BIN_22_15_0") {
+        Some(dir) => nodes.push(("Node 22.15".to_string(), Some(PathBuf::from(dir)))),
+        None => eprintln!("skipping the Node 22.15 leg: TEST_NODE_BIN_22_15_0 is not set"),
+    }
+    if nodes.is_empty() {
+        return;
     }
 
     // Nub, and on Unix the standalone loader, whose entry Node loads with the hook's

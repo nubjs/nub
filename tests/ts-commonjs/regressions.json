@@ -84,7 +84,8 @@
       "stdout": "real/b.cjs real/b.cjs instances 1",
       "links": {
         "ln": "real"
-      }
+      },
+      "since": "22.15.0"
     },
     {
       "name": "a CommonJS TypeScript entry with no tsconfig requires through a symlink once",
@@ -314,7 +315,11 @@
       "args": [
         "main.ts"
       ],
-      "stdout": "r.cjs r.cjs same: true"
+      "stdout": "r.cjs r.cjs same: true",
+      "older": [
+        "22.15.0",
+        "i.mjs i.mjs same: true"
+      ]
     },
     {
       "name": "registerHooks from an earlier import reach the program's later imports",
@@ -512,6 +517,10 @@
         "20.11.0",
         "22.13.0",
         "22.22.2"
+      ],
+      "older": [
+        "22.15.0",
+        "undefined function"
       ]
     },
     {
@@ -1125,7 +1134,11 @@
       "stdout": "ERR_MODULE_NOT_FOUND MODULE_NOT_FOUND mounted",
       "links": {
         "mounted/project": "../store/packages/project"
-      }
+      },
+      "older": [
+        "22.15.0",
+        "ERR_MODULE_NOT_FOUND ERR_MODULE_NOT_FOUND mounted"
+      ]
     },
     {
       "name": "import() of a percent-encoded ? in a file name probes no extension past it",
@@ -1160,6 +1173,10 @@
       "nodes": [
         "20.11.0",
         "22.13.0"
+      ],
+      "older": [
+        "24.12.0",
+        "1 2 micro tick a ran a then"
       ]
     },
     {
@@ -1175,7 +1192,8 @@
       "args": [
         "main.ts"
       ],
-      "stdout": "[\"a\",\"default\"] 1 1 [\"a\",\"default\"] 1 1 [\"a\",\"default\"] 1 1"
+      "stdout": "[\"a\",\"default\"] 1 1 [\"a\",\"default\"] 1 1 [\"a\",\"default\"] 1 1",
+      "since": "22.15.0"
     },
     {
       "name": "import() of a YAML file and a static import of it share one value",
@@ -1193,6 +1211,10 @@
       "nodes": [
         "20.11.0",
         "22.13.0"
+      ],
+      "older": [
+        "22.15.0",
+        "true undefined"
       ]
     },
     {
@@ -1207,7 +1229,8 @@
       "args": [
         "main.ts"
       ],
-      "stdout": "{\"a\":1} {\"a\":1}"
+      "stdout": "{\"a\":1} {\"a\":1}",
+      "since": "22.15.0"
     },
     {
       "name": "import() of an ES module and of a CommonJS file that requires it don't race",
@@ -1466,7 +1489,11 @@
       "args": [
         "main.ts"
       ],
-      "stdout": "function dualDefault number function number function function string"
+      "stdout": "function dualDefault number function number function function string",
+      "older": [
+        "22.15.0",
+        "function dualDefault number object number function function string"
+      ]
     },
     {
       "name": "import() of a dual package reaches the copy its static imports reach",
@@ -1504,32 +1531,25 @@
       "args": [
         "main.ts"
       ],
-      "stdout": "tla esm true 1 1 1 true"
+      "stdout": "tla esm true 1 1 1 true",
+      "since": "22.15.0"
     },
     {
-      "name": "a compiled entry is the main module, with or without an --import",
+      "name": "a compiled entry is the main module",
       "files": {
         "package.json": "{}",
         "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
-        "pre.mjs": "globalThis.p = 1;\n",
         "main.ts": "export const x: number = 1;\nconsole.log(\"main\", require.main === module);\n"
       },
       "args": [
         "main.ts"
       ],
       "stdout": "main true",
-      "also": [
-        [
-          "--import",
-          "./pre.mjs",
-          "main.ts"
-        ],
-        "main true"
-      ],
       "nodes": [
         "24.2.0",
         "24.8.0"
-      ]
+      ],
+      "since": "22.15.0"
     },
     {
       "name": "import() of a file or alias require() refuses to resolve resolves it as an import",
@@ -1581,6 +1601,67 @@
           "named.mjs"
         ],
         "main.ts,lib.ts ORIG1"
+      ]
+    },
+    {
+      "name": "a compiled entry beside an --import is the main module",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "pre.mjs": "globalThis.p = 1;\n",
+        "main.ts": "export const x: number = 1;\nconsole.log(\"main\", require.main === module);\n"
+      },
+      "args": [
+        "--import",
+        "./pre.mjs",
+        "main.ts"
+      ],
+      "stdout": "main true",
+      "since": "24.12.0"
+    },
+    {
+      "name": "a commonjs project beside an --import runs as ES modules where Nub's hooks run in a loader thread",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "pre.mjs": "globalThis.p = 1;\n",
+        "lib.ts": "export const v: number = 1;\n",
+        "main.ts": "import { v } from \"./lib\";\nconsole.log(typeof require, v);\n"
+      },
+      "args": [
+        "--import",
+        "./pre.mjs",
+        "main.ts"
+      ],
+      "stdout": "function 1",
+      "older": [
+        "24.12.0",
+        "undefined 1"
+      ]
+    },
+    {
+      "name": "an .mts imports TypeScript through a symlink to a directory outside the project",
+      "files": {
+        "package.json": "{}",
+        "p/package.json": "{}",
+        "p/tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "p/dynamic.mts": "export {};\nimport(\"./ln/t\").then((m: any) => console.log(\"R\", m.a), (e: any) => console.log(\"R ERR\", e.code));\n",
+        "p/static.mts": "import { a } from \"./ln/t\";\nconsole.log(\"R static\", a);\n",
+        "other/package.json": "{}",
+        "other/t.ts": "console.log(\"E other/t.ts\");\nexport const a: string = \"other/t\";\n"
+      },
+      "args": [
+        "p/dynamic.mts"
+      ],
+      "stdout": "E other/t.ts\nR other/t",
+      "links": {
+        "p/ln": "../other"
+      },
+      "also": [
+        [
+          "p/static.mts"
+        ],
+        "E other/t.ts\nR static other/t"
       ]
     }
   ]

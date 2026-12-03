@@ -27,13 +27,15 @@ nub discovers its Node from `PATH`, so `PATH="<nvm-version>/bin:$PATH" nub …` 
 | `sfx-zip`, `sfx-zip-sa` | a zip-stored package importing `./leaf.mjs` and `./leaf.mjs?rev=1`, through the CLI and the standalone loader — Node's resolver can't read a zip, so PnP resolves a path in it with no extension probing and keeps the query, as Yarn's own loader does |
 | `sfx-zip-abs` | from inside that zip, an absolute project path with `?cache=1` under `--preserve-symlinks` — a file and a symlink to it are two modules, and a directory with a `main` is `ERR_UNSUPPORTED_DIR_IMPORT`, since a path outside a zip is Node's whoever imports it |
 | `standalone-cjs` | `node --require ./.pnp.cjs --import <runtime/loader-register.mjs>` running a `"module": "commonjs"` `.ts` entry — the standalone loader, with `.pnp.cjs` loaded before Nub's hooks |
+| `zip-dynamic`, `zip-static` | `import()` and a static import of chalk 5, a zip-stored ES module whose own imports use `#imports`, from a `"module": "commonjs"` `.ts` |
+| `zip-twice` | chalk's entry by its zip path with `?t=1`, then by its name |
 | `run` | `nub run` of a script using a PnP dep — the `compute_augmentation_env` NODE_OPTIONS path |
 | `exec` | `nub exec <bin>` for a zip-stored bin — `pnpapi` resolution + `require()` load (`runtime/pnp-bin-run.cjs`). The `nubx` argv0 alias shares this path |
 | `node-off` | `nub --node` must **not** resolve the dep — proves augmentation (and PnP) is fully disabled |
 
 ## No remaining gaps
 
-Every scenario, including `nub exec` of a zip-stored bin, passes across the whole supported range (Node 18.19+) on Linux, macOS, and Windows (the CI `pnp` job in `.github/workflows/ci.yml`). The two corners that initially failed and how they were closed:
+Every scenario, including `nub exec` of a zip-stored bin, passes across the whole supported range (Node 18.19+) on Linux, macOS, and Windows (the CI `pnp` job in `.github/workflows/ci.yml`). On the compat tier, `query`, `standalone-cjs`, `sfx-zip`, `sfx-zip-sa`, and `zip-twice` expect what 95138fdf4 printed, since a `"module": "commonjs"` `.ts` runs there as an ES module and PnP gets a path with a `?` or `#` as it is. `sfx-zip-abs` runs on the fast tier only. The two corners that initially failed and how they were closed:
 
 - **Pure-ESM zip dep on Node <20.19** (`ERR_REQUIRE_ESM`) — the resolve hook now emits an explicit module `format` (via `runtime/pnp-util.cjs`), so older Node doesn't mis-tag a zip-stored ESM `.js` as CommonJS.
 - **`nubx` of a zip-stored bin on the compat tier** (`ERR_MODULE_NOT_FOUND`) — `runtime/pnp-bin-run.cjs` loads the resolved bin via `require()` (the zip-safe CJS path where PnP's `fs` patch is live) instead of running it as a node entry (which the compat tier's `--import` would route through the ESM loader, whose existence check bypasses the patch). This mirrors `yarn exec`.

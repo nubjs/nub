@@ -168,5 +168,21 @@ cat > cjs-ts/entry.ts <<'TS'
 export {};
 console.log("STANDALONE-CJS", typeof require);
 TS
+# chalk 5 is an ES module in a zip whose own imports use `#imports`.
+cat > cjs-ts/zip-dynamic.ts <<'TS'
+export {};
+import("chalk").then((m: any) => console.log("ZIP-DYNAMIC", typeof m.default), (e: any) => console.log("ZIP-DYNAMIC", e.code));
+TS
+cat > cjs-ts/zip-static.ts <<'TS'
+import chalk from "chalk";
+console.log("ZIP-STATIC", typeof chalk);
+TS
+cat > zip-twice.mjs <<'JS'
+// The same zip module by its path with a query, then by its name.
+import { createRequire } from "node:module";
+const code = (p) => p.then(() => "ok", (e) => e.code);
+const file = createRequire(import.meta.url).resolve("chalk");
+console.log("ZIP-TWICE", await code(import(`${file}?t=1`)), await code(import("chalk")));
+JS
 
 echo "PnP fixture ready at $DEST (yarn $(corepack yarn --version), .pnp.cjs $( [ -f .pnp.cjs ] && echo present || echo MISSING ))"

@@ -4,9 +4,11 @@
 //! files, its command line and its output, run under `nub` and (on Unix) the
 //! standalone loader, on the Node on `PATH` and each pinned Node CI installs.
 //!
-//! A case may name a Node range (`since`, `before`), need `require()` of an ES module
-//! (`requireEsm`), compare only the lines containing `grep`, carry a second command
-//! line over the same files (`also`), link directories (`links`, Unix only), name
+//! A case may name a Node range (`since`, `before`), expect another output below a Node
+//! version (`older`: where Nub's hooks run in a loader thread, a `"module": "commonjs"`
+//! file runs as an ES module and prints what it printed then), need `require()` of an
+//! ES module (`requireEsm`), compare only the lines containing `grep`, carry a second
+//! command line over the same files (`also`), link directories (`links`, Unix only), name
 //! the standalone loader's entry (`loader`, preloaded with `--require` when it is a
 //! `.cjs` file), set environment variables (`env`), opt out of the standalone loader or
 //! Windows, or name the extra pinned Nodes it also runs on (`nodes`): a release whose
@@ -259,12 +261,20 @@ fn programs_that_ran_before_the_commonjs_emit_still_run() {
             {
                 continue;
             }
+            let older = case["older"]
+                .as_array()
+                .filter(|older| leg.version < parse_version(older[0].as_str().unwrap()))
+                .map(|older| older[1].clone());
             let mut runners = vec![false];
             if cfg!(unix) && case["standalone"] != false {
                 runners.push(true);
             }
             for standalone in runners {
                 for (k, (args, expected)) in commands.iter().enumerate() {
+                    let expected = match (k, &older) {
+                        (0, Some(older)) => older,
+                        _ => expected,
+                    };
                     let args: Vec<String> = args
                         .as_array()
                         .unwrap()
