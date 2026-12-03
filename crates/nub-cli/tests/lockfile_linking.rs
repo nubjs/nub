@@ -846,6 +846,53 @@ fn prune_keeps_what_public_hoist_pattern_hoists() {
     }
 }
 
+/// pnpm documents one `public-hoist-pattern[]=` line per pattern. Under pnpm 11,
+/// whose `.npmrc` otherwise carries only auth and network keys, Nub still reads
+/// it as a layout key.
+#[test]
+fn bracketed_public_hoist_pattern_lines_hoist_under_every_pnpm_major() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0", "other@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child';",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            source: "module.exports = 'other';",
+            ..Default::default()
+        },
+    ]);
+    for pnpm in ["10.34.9", "11.3.0"] {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(
+            ".npmrc",
+            &format!("{npmrc}public-hoist-pattern[]=child\npublic-hoist-pattern[]=other\n"),
+        );
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": format!("pnpm@{pnpm}"),
+            "dependencies": ranges(&["parent@1.0.0"]),
+        });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        for name in ["child", "other"] {
+            assert_eq!(project.load(name), name, "pnpm {pnpm}");
+        }
+        assert_eq!(
+            project.nub(&["config", "get", "publicHoistPattern"]).trim(),
+            "child,other",
+            "pnpm {pnpm}"
+        );
+    }
+}
+
 /// Yarn 2+ records no tarball integrity, and pnpm refuses an entry without one.
 #[test]
 fn a_converted_berry_lockfile_records_every_integrity() {
