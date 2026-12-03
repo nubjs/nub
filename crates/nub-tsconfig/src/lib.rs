@@ -228,8 +228,8 @@ pub struct EmitDirs {
     /// common directory of the program's input files ([`program_root`]), or the
     /// config's own directory under `composite` or with no inputs.
     pub root_dir: String,
-    /// The config's own directory, when `root_dir` was inferred below it: the other
-    /// root `tsc` may have used (see [`root_dirs`]).
+    /// The config's own directory, when `root_dir` was inferred elsewhere and a 6 or 7
+    /// build could root there: the other root `tsc` may have used (see [`root_dirs`]).
     ///
     /// [`root_dirs`]: Self::root_dirs
     config_root: Option<String>,
@@ -245,8 +245,9 @@ impl EmitDirs {
     /// (`import "../shared.js"` from `src`) widens it to the config's directory, and
     /// `src/index.ts` emits `dist/src/index.js`. Following imports is out of reach
     /// here, so the roots are the inferred one, which sees only `files` and `include`,
-    /// and the config's directory when the inferred one sits below it. A layout 5
-    /// widens to some other directory maps through neither, and Node's miss stands.
+    /// and the config's directory, unless a source file outside it fails the 6 or 7
+    /// build. A layout 5 widens to some other directory maps through neither, and
+    /// Node's miss stands.
     pub fn root_dirs(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(Path::new(&self.root_dir)).chain(self.config_root.as_deref().map(Path::new))
     }
@@ -279,16 +280,16 @@ pub fn emit_dirs(config_path: &str) -> Option<EmitDirs> {
         Some(root) => (root.clone(), None),
         None if emit.composite => (emit.dir.clone(), None),
         None => match program_root(config_path, &emit.program) {
-            // Only below it: inputs outside the config's directory fail a 6 or 7 build
-            // (TS6059), so 5's root is the one that emits there.
-            Some(root)
-                if Path::new(&root)
-                    .strip_prefix(&emit.dir)
-                    .is_ok_and(|rest| rest.components().next().is_some()) =>
-            {
-                (root, Some(emit.dir.clone()))
+            Some(root) => {
+                // A source outside the config's directory fails a 6 or 7 build
+                // (TS6059), leaving 5's root the one that emits. JSON doesn't count.
+                let builds = root
+                    .sources
+                    .as_deref()
+                    .is_none_or(|sources| Path::new(sources).starts_with(&emit.dir));
+                let config_root = (root.all != emit.dir && builds).then(|| emit.dir.clone());
+                (root.all, config_root)
             }
-            Some(root) => (root, None),
             None => (emit.dir.clone(), None),
         },
     };
@@ -476,13 +477,12 @@ fn segment_match(name: &str, pattern: &str, exclude: bool) -> bool {
     go(&name, &pattern)
 }
 
-/// TypeScript 5's `rootDir` when none is set: the common directory of the program's
-/// input files that emit, declaration files aside. `None` with no inputs, or when the
-/// walk passes [`PROGRAM_WALK_LIMIT`] entries, both of which leave the config's own
-/// directory. Memoized per config, since it walks the `include` roots; only a failed
-/// resolution ever asks.
-fn program_root(config_path: &str, program: &Program) -> Option<String> {
-    static ROOTS: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+/// TypeScript 5's `rootDir` when none is set ([`ProgramRoot`]). `None` with no inputs,
+/// or when the walk passes [`PROGRAM_WALK_LIMIT`] entries, both of which leave the
+/// config's own directory. Memoized per config, since it walks the `include` roots;
+/// only a failed resolution ever asks.
+fn program_root(config_path: &str, program: &Program) -> Option<ProgramRoot> {
+    static ROOTS: OnceLock<Mutex<HashMap<String, Option<ProgramRoot>>>> = OnceLock::new();
     let roots = ROOTS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(root) = roots
         .lock()
@@ -502,23 +502,40 @@ fn program_root(config_path: &str, program: &Program) -> Option<String> {
 
 const PROGRAM_WALK_LIMIT: usize = 50_000;
 
-fn walk_program_root(program: &Program) -> Option<String> {
-    let mut common: Option<Vec<String>> = None;
+/// The common directories of a program's input files that emit, declaration files
+/// aside.
+#[derive(Clone, Debug)]
+struct ProgramRoot {
+    /// Of all of them: TypeScript 5's `rootDir`.
+    all: String,
+    /// Of all but JSON files, which a 6 or 7 build lets sit outside its root.
+    sources: Option<String>,
+}
+
+fn walk_program_root(program: &Program) -> Option<ProgramRoot> {
+    fn narrow(common: &mut Option<Vec<String>>, dir: &[String]) {
+        *common = Some(match common.take() {
+            None => dir.to_vec(),
+            Some(prev) => prev
+                .into_iter()
+                .zip(dir)
+                .take_while(|(a, b)| a == *b)
+                .map(|(a, _)| a)
+                .collect(),
+        });
+    }
+    let mut all: Option<Vec<String>> = None;
+    let mut sources: Option<Vec<String>> = None;
     let mut note = |file: &str| {
         if is_declaration(file) {
             return;
         }
         let mut dir = segments(file);
         dir.pop();
-        common = Some(match common.take() {
-            None => dir,
-            Some(prev) => prev
-                .into_iter()
-                .zip(dir)
-                .take_while(|(a, b)| a == b)
-                .map(|(a, _)| a)
-                .collect(),
-        });
+        narrow(&mut all, &dir);
+        if !file.ends_with(".json") {
+            narrow(&mut sources, &dir);
+        }
     };
     for file in &program.files {
         if Path::new(file).is_file() {
@@ -538,8 +555,11 @@ fn walk_program_root(program: &Program) -> Option<String> {
             return None;
         }
     }
-    let common = common?;
-    Some(normalize_lexical(Path::new(&common.join("/"))))
+    let join = |common: Vec<String>| normalize_lexical(Path::new(&common.join("/")));
+    Some(ProgramRoot {
+        all: join(all?),
+        sources: sources.map(join),
+    })
 }
 
 /// Every input file at or under `path`. False once the walk runs out of budget.
@@ -2281,6 +2301,25 @@ mod tests {
             above,
             [""],
             "a root inferred above the config's directory is the only one: 6 and 7 fail that build"
+        );
+
+        let config =
+            r#"{"compilerOptions":{"outDir":"dist"},"files":["index.ts","../shared/input.json"]}"#;
+        let dir = project(&[
+            ("pkg/tsconfig.json", config),
+            ("pkg/index.ts", ""),
+            ("shared/input.json", "{}"),
+        ]);
+        let root = dir.path().to_string_lossy().into_owned();
+        let dirs = super::emit_dirs(&super::path_resolve(&root, "pkg/tsconfig.json")).unwrap();
+        let json: Vec<String> = dirs
+            .root_dirs()
+            .map(|r| super::relative(&root, &r.to_string_lossy()))
+            .collect();
+        assert_eq!(
+            json,
+            ["", "pkg"],
+            "JSON above the config's directory leaves 6 and 7 rooted there"
         );
     }
 
