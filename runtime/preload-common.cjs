@@ -983,12 +983,11 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     // to `nextResolve`, which reaches nub's `_resolveFilename` override (delegating to
     // PnP) — so a plain dep still resolves; only a dual package's condition is lost.
     const pnp = pnpApi();
-    // A path with a `?` or `#` is Node's to resolve, as it is without PnP: PnP would
-    // read the query as part of the path, and has no say in where a path points.
-    if (pnp && !r && !module_.isBuiltin(specifier) && !specifier.startsWith("node:") &&
-        (fromRequire || !RegExpPrototypeTest(core.PATH_WITH_SUFFIX, specifier))) {
+    if (pnp && !r && !module_.isBuiltin(specifier) && !specifier.startsWith("node:")) {
       try {
-        const res = pnpResolveEsm(pnp, specifier, nextContext);
+        // An import of a path with a `?` or `#` reaches PnP only inside a zip.
+        const suffixed = fromRequire ? null : core.suffixedImportPath(specifier, context.parentURL);
+        const res = pnpResolveEsm(pnp, specifier, nextContext, suffixed);
         if (res) return res;
       } catch { /* fall through to Node's resolver */ }
     }

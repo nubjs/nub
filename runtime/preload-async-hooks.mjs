@@ -30,7 +30,7 @@ import "./floor-builtin.mjs";
 import {
   TRANSPILE_EXTS, PLAIN_JS_EXTS, CLOBBER_MAP, dataExtsFor,
   extname, isFileUrl, resolveSpec, nextResolveContext, nextResolveRequireSideAsync, resolveRedirectAsync, outDirSourceURL, loadTranspile, maybeTranspilePlainJs, loadData, loadTextImport, isDependency,
-  noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension, forImport, setCommonJsEmit, MANIFEST_PREFIX, PATH_WITH_SUFFIX,
+  noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension, forImport, setCommonJsEmit, MANIFEST_PREFIX, suffixedImportPath,
 } from "./transform-core.mjs";
 import { createRequire, isBuiltin } from "node:module";
 import { existsSync } from "node:fs";
@@ -163,11 +163,10 @@ async function resolveInner(specifier, context, nextResolve) {
   // Yarn PnP: resolve deps through PnP's own resolver — identical to the fast tier,
   // via the shared helper (resolveRequest with the import conditions + format
   // detection), so dual packages resolve to their `import` build.
-  // A path with a `?` or `#` is Node's to resolve, as it is without PnP: PnP would
-  // read the query as part of the path, and has no say in where a path points.
-  if (__pnp && !r && !isBuiltin(specifier) && !specifier.startsWith("node:") && !PATH_WITH_SUFFIX.test(specifier)) {
+  if (__pnp && !r && !isBuiltin(specifier) && !specifier.startsWith("node:")) {
     try {
-      const res = pnpResolveEsm(__pnp, specifier, nextContext);
+      // An import of a path with a `?` or `#` reaches PnP only inside a zip.
+      const res = pnpResolveEsm(__pnp, specifier, nextContext, suffixedImportPath(specifier, context.parentURL));
       if (res) return res;
     } catch { /* fall through to Node's resolver */ }
   }

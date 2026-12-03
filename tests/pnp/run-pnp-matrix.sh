@@ -108,6 +108,10 @@ $(echo "$2" | sed 's/^/    /')"
     same "$script" "$(sfx node --require ./.pnp.cjs "$script.mjs")" "$(sfx "$NUB" "$script.mjs")"
   done
   same sfx-links "$(sfx node --preserve-symlinks --require ./.pnp.cjs sfx-links.mjs)" "$(sfx "$NUB" --preserve-symlinks sfx-links.mjs)"
+  # Inside a zip, which Node's resolver can't read, PnP resolves the path, as Yarn's
+  # own loader does: two modules for `./leaf.mjs` and `./leaf.mjs?rev=1`.
+  check sfx-zip    "$(sfx "$NUB" sfx-zip.mjs)" "^SFX-ZIP 2 ERR_MODULE_NOT_FOUND$"
+  check sfx-zip-sa "$(sfx node --require ./.pnp.cjs --import "$LOADER" sfx-zip.mjs)" "^SFX-ZIP 2 ERR_MODULE_NOT_FOUND$"
   # Dual package: `import` must pick the ESM build, `require` the CJS build (condition
   # correctness — `import` resolving to the require build is the bug this guards).
   check dual-import "$(run "$bin" "$NUB" dual-esm.mjs)"  "DUAL-IMPORT ESM-build"

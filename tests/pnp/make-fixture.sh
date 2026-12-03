@@ -57,6 +57,19 @@ echo 'module.exports = { flavor: "CJS-build" };' > dual-pkg/cjs.cjs
 corepack yarn add lodash chalk@5 cowsay >/dev/null 2>&1
 corepack yarn add dual-pkg@portal:./dual-pkg >/dev/null 2>&1
 
+# A `file:` package, which Yarn stores as a zip, whose entry imports a sibling with
+# and without a query (two modules, as in Yarn's own loader) and a missing one.
+mkdir -p sfx-zip-src
+echo '{ "name": "sfx-zip", "version": "1.0.0", "type": "module", "exports": "./index.js" }' > sfx-zip-src/package.json
+echo 'globalThis.sfxZip = (globalThis.sfxZip ?? 0) + 1;' > sfx-zip-src/leaf.mjs
+cat > sfx-zip-src/index.js <<'JS'
+await import("./leaf.mjs");
+await import("./leaf.mjs?rev=1");
+const absent = await import("./absent.mjs?rev=1").then(() => "loaded", (e) => e.code);
+export const line = `${globalThis.sfxZip} ${absent}`;
+JS
+corepack yarn add sfx-zip@file:./sfx-zip-src >/dev/null 2>&1
+
 # Test entries, one per resolution shape.
 cat > cjs-test.cjs <<'JS'
 const _ = require("lodash");
@@ -96,6 +109,10 @@ console.log("QUERY", flavor);
 TS
 # A path with a `?` or `#` is Node's to resolve under PnP too. Each script below
 # prints one line that must match what plain Node prints for it.
+cat > sfx-zip.mjs <<'JS'
+const m = await import("sfx-zip").catch((e) => ({ line: e.code }));
+console.log("SFX-ZIP", m.line);
+JS
 echo 'export const named = "N";' > sfx-leaf.js
 cat > sfx-untyped.mjs <<'JS'
 // An untyped package's `.js` keeps Node's syntax detection, with a query or without.
