@@ -228,7 +228,7 @@ pub struct EmitDirs {
     /// common directory of the program's input files ([`program_root`]), or the
     /// config's own directory under `composite` or with no inputs.
     pub root_dir: String,
-    /// The config's own directory, when `root_dir` was inferred below it: the other
+    /// The config's own directory, when `root_dir` was inferred elsewhere: the other
     /// root `tsc` may have used (see [`root_dirs`]).
     ///
     /// [`root_dirs`]: Self::root_dirs
@@ -240,12 +240,13 @@ impl EmitDirs {
     /// The roots an output may map back from. A `rootDir` the config names, or its
     /// directory under `composite`, is the only one. Without either, `tsc` 6 and 7 root
     /// at the config's directory (reporting TS5011 when the inputs sit lower, but
-    /// emitting all the same), and 5 widens its inferred root to that directory when
-    /// the program imports a file beside the config (`import "../shared.js"` from
-    /// `src` emits `dist/src/index.js`). Telling those from 5's narrower answer would
-    /// mean following imports, so both are roots, the inferred one first. No other
-    /// directory is: 5 widening past the config's directory writes that directory's
-    /// name into every output path, and 6 and 7 reject the layout.
+    /// emitting all the same), and 5 at the common directory of every file in the
+    /// program, imported ones included: an import from beside the config
+    /// (`import "../shared.js"` from `src`) widens it to the config's directory, and
+    /// `src/index.ts` emits `dist/src/index.js`. Following imports is out of reach
+    /// here, so the roots are the inferred one, which sees only `files` and `include`,
+    /// and the config's directory. A layout 5 widens to some other directory maps
+    /// through neither, and Node's miss stands.
     pub fn root_dirs(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(Path::new(&self.root_dir)).chain(self.config_root.as_deref().map(Path::new))
     }
@@ -278,13 +279,7 @@ pub fn emit_dirs(config_path: &str) -> Option<EmitDirs> {
         Some(root) => (root.clone(), None),
         None if emit.composite => (emit.dir.clone(), None),
         None => match program_root(config_path, &emit.program) {
-            Some(root)
-                if Path::new(&root)
-                    .strip_prefix(&emit.dir)
-                    .is_ok_and(|rest| rest.components().next().is_some()) =>
-            {
-                (root, Some(emit.dir.clone()))
-            }
+            Some(root) if root != emit.dir => (root, Some(emit.dir.clone())),
             Some(root) => (root, None),
             None => (emit.dir.clone(), None),
         },
@@ -2249,7 +2244,7 @@ mod tests {
         assert_eq!(
             roots(&with(r#","include":["src/lib"]"#)),
             ["src/lib", ""],
-            "an inferred root, then the config's directory, and nothing between"
+            "an inferred root, then the config's directory"
         );
         assert_eq!(
             roots(r#"{"compilerOptions":{"outDir":"dist","rootDir":"src"}}"#),
