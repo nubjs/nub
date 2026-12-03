@@ -577,15 +577,21 @@ fn map_output_to_source(output: &str, dirs: &tsconfig::EmitDirs) -> Option<Strin
         ".cjs" => &[".cts"],
         _ => return None,
     };
-    let mapped = Path::new(&dirs.root_dir)
-        .join(tail)
-        .to_string_lossy()
-        .into_owned();
-    let stem = mapped.strip_suffix(ext.as_str())?;
-    source_exts
-        .iter()
-        .map(|source_ext| format!("{stem}{source_ext}"))
-        .find(|candidate| is_file(candidate) && !is_node_modules(candidate))
+    // Only one of the program's inputs, as `tsc` maps only those back from an output.
+    let mut sources = dirs.root_dirs().filter_map(|root| {
+        let mapped = root.join(tail).to_string_lossy().into_owned();
+        let stem = mapped.strip_suffix(ext.as_str())?;
+        source_exts
+            .iter()
+            .map(|source_ext| format!("{stem}{source_ext}"))
+            .find(|candidate| {
+                is_file(candidate) && !is_node_modules(candidate) && dirs.compiles(candidate)
+            })
+    });
+    let source = sources.next()?;
+    // Two roots naming two inputs leave the output's source unknown, and Node's miss
+    // stands rather than a guess that could load the wrong module.
+    sources.all(|other| other == source).then_some(source)
 }
 
 /// Does this specifier NAME A DIRECTORY rather than a file — a trailing separator

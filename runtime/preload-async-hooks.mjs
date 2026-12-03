@@ -30,7 +30,7 @@ import "./floor-builtin.mjs";
 import {
   TRANSPILE_EXTS, PLAIN_JS_EXTS, CLOBBER_MAP, dataExtsFor,
   extname, isFileUrl, resolveSpec, nextResolveContext, resolveRedirectAsync, outDirSourceURL, loadTranspile, maybeTranspilePlainJs, loadData, loadTextImport, isDependency,
-  noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension,
+  noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension, loaderFlagPresent,
 } from "./transform-core.mjs";
 import { createRequire, isBuiltin } from "node:module";
 import { existsSync } from "node:fs";
@@ -81,12 +81,25 @@ const __pnp = (() => {
 // pending, and this worker is the only place that tier can see the entry go by.
 // Sent only when that wait is actually needed, and answered exactly once.
 let entryLoad = null;
+// `{ serveImport: { parentURL, url } }`: the fetch-handler pass's own import of the
+// entry, which gets the URL Node loads the entry under rather than a fresh resolve
+// (preload-common.cjs `isServeEntryImport`). `loadUrl` is the one announced below.
+let serveImport = null;
 let utilRateShimsEnabled = true;
+
+// An unbuilt workspace package's source maps only while the user has no async hook of
+// their own: no `--loader`, and no `module.register` call, which the main thread
+// reports through `userAsyncHooks` (preload-common.cjs).
+let userAsyncHooks = null;
+const userLoader = loaderFlagPresent();
+const AtomicsLoad = Atomics.load;
 const { resolveUtilRateFacade } = createRequire(import.meta.url)("./util/rate.cjs");
 
 export async function initialize(data) {
   if (data && data.standaloneLoader) CLOBBER_MAP.clear();
   if (data && data.standaloneLoader) utilRateShimsEnabled = false;
+  if (data && data.serveImport) serveImport = { ...data.serveImport, loadUrl: null };
+  if (data && data.userAsyncHooks) userAsyncHooks = data.userAsyncHooks;
   if (data && data.entryLoad) {
     entryLoad = {
       port: data.entryLoad.port,
@@ -118,6 +131,13 @@ export async function resolve(specifier, context, nextResolve) {
   ) {
     entryLoad.mainResolved = true;
   }
+  if (
+    serveImport !== null &&
+    context.parentURL === serveImport.parentURL &&
+    (specifier === serveImport.url || specifier === serveImport.loadUrl)
+  ) {
+    return { url: specifier, shortCircuit: true };
+  }
   const utilFacade = resolveUtilRateFacade(specifier, context, utilRateShimsEnabled);
   if (utilFacade) return utilFacade;
   const r = resolveSpec(specifier, context.parentURL);
@@ -139,6 +159,7 @@ export async function resolve(specifier, context, nextResolve) {
     }
     return await nextResolve(specifier, nextContext);
   } catch (err) {
+    if (userLoader || (userAsyncHooks !== null && AtomicsLoad(userAsyncHooks, 0) !== 0)) throw err;
     const parent = context.parentURL;
     const parentPath = typeof parent === "string" && parent.startsWith("file:") ? fileURLToPath(parent) : "";
     const url = outDirSourceURL(err, specifier, parentPath, parent === undefined);
@@ -155,6 +176,7 @@ export async function load(url, context, nextLoad) {
   if (entryLoad !== null && entryLoad.mainResolved && entryLoad.urls.has(withoutQuery(url))) {
     const { port } = entryLoad;
     entryLoad = null;
+    if (serveImport !== null) serveImport.loadUrl = url;
     port.postMessage(url);
   }
   return noteRuntimeV8FlagSource(await loadInner(url, context, nextLoad));

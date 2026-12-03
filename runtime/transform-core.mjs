@@ -542,6 +542,13 @@ function nodeOptionValue(name, initial) {
   return value;
 }
 
+// Whether the process started with a `--loader` or `--experimental-loader`, on the
+// command line or in `NODE_OPTIONS`.
+export function loaderFlagPresent() {
+  const args = [...nodeOptionsArgs(process.env.NODE_OPTIONS || ""), ...process.execArgv];
+  return args.some((arg) => /^--experimental[-_]loader(?:=|$)|^--loader(?:=|$)/.test(arg));
+}
+
 // `NODE_OPTIONS` split as Node splits it: on spaces, with double quotes grouping and
 // a backslash escaping the next character inside them.
 function nodeOptionsArgs(text) {
@@ -1120,6 +1127,7 @@ export function isBareSubpath(specifier) {
 // package target (`main`, `exports`, `imports`) and for the entry. The `main` form
 // carries the suffix. Greedy, because the path may itself contain a quote.
 const CJS_NOT_FOUND = /^Cannot find module '(.*)'(\. Please verify that the package\.json has a valid "main" entry)?$/;
+const URL_SCHEME = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
 
 // When Node cannot find a module a package named — its `main`, an `exports` or
 // `imports` target, a subpath into it — or the entry file, and that path lies in the
@@ -1164,6 +1172,9 @@ function outDirTarget(err, specifier, parentPath, isEntry, lookupPaths) {
   }
   const isPath = specifier.startsWith("file:") || isAbsolute(specifier);
   if (isPath && !isEntry) return null;
+  // Any other scheme makes the specifier a URL, which Node never looks up as a
+  // package: a not-found for one that names a build output is a hook's own answer.
+  if (!isPath && URL_SCHEME.test(specifier)) return null;
   const code = err.code;
   let missing = null;
   let suffix = "";

@@ -21,8 +21,10 @@ const {
   ArrayPrototypeSome,
   ArrayPrototypePush,
   ArrayPrototypeSplice,
+  AtomicsStore,
   Boolean,
   Date,
+  Int32Array,
   JSONParse,
   Map,
   MapPrototypeDelete,
@@ -44,11 +46,16 @@ const {
   Set,
   SetPrototypeAdd,
   SetPrototypeHas,
+  SharedArrayBuffer,
   String,
   StringPrototypeSplit,
   StringPrototypeStartsWith,
   SymbolFor,
   SymbolToStringTag,
+  WeakMap,
+  WeakMapPrototypeDelete,
+  WeakMapPrototypeGet,
+  WeakMapPrototypeSet,
 } = require("./primordials.cjs");
 
 const compileBootstrap = process[SymbolFor("nub.compile.bootstrap")];
@@ -285,8 +292,12 @@ function installUserHookDetector(core) {
     }
     seen += 1;
     const handle = ReflectApply(orig, this, args);
-    if (!user) nubHooksRegistered = true;
-    else if (commonJsEmit) armFacadeHooks(orig, core);
+    if (!user) {
+      nubHooksRegistered = true;
+    } else {
+      if (commonJsEmit) armFacadeHooks(orig, core);
+      armOutDirFallback(orig);
+    }
     return handle;
   };
   wrapped.__nubWrapped = true;
@@ -335,6 +346,71 @@ function armFacadeHooks(register, core) {
       return facade;
     },
   }]);
+}
+
+// The unbuilt workspace package's source (transform-core `outDirSource`) is the last
+// answer a resolution gets, after every resolver a user put in front of Node's: a
+// `registerHooks` hook, a `module.register` hook, a wrapper around
+// `Module._resolveFilename`. So the layer that sees Node fail only RECORDS the
+// source, keyed by the very error Node raised, and the outermost layer answers with
+// it when that same error reaches it. A user's fallback runs first, and an error a
+// user's hook raises itself maps to nothing.
+//
+// The outermost layer is nub's own resolve hook until a user registers one, and from
+// then on this fallback-only hook, re-registered after each user registration since
+// the last one registered runs first. Below nub's hook sits the `_resolveFilename`
+// patch, which records instead of answering while a `require()` is inside the hooks
+// (`requireHookDepth`). The loader-worker tier maps only while no user async hook
+// exists (`userAsyncHooks`).
+const outDirPending = new WeakMap();
+let outDirFallbackHooks = null;
+let requireHookDepth = 0;
+function armOutDirFallback(register) {
+  if (outDirFallbackHooks !== null) outDirFallbackHooks.deregister();
+  outDirFallbackHooks = ReflectApply(register, module_, [{
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (err) {
+        const source = takeOutDirSource(err);
+        if (source !== null) return source;
+        throw err;
+      }
+    },
+  }]);
+}
+
+function takeOutDirSource(err) {
+  const source = WeakMapPrototypeGet(outDirPending, err);
+  if (source === undefined) return null;
+  WeakMapPrototypeDelete(outDirPending, err);
+  return source;
+}
+
+// The loader-worker tier's rule is simpler: once the user has an async hook of their
+// own, a `module.register` hook or a `--loader`, the worker's resolve hook stops
+// mapping, which is how Node behaves without nub. Any layer nub put above such a hook
+// would be a module that hook resolves and loads itself, and so sees, and a hook that
+// logs, counts or transforms every module would see one the program never imported.
+// The flag goes up once `register()` has returned, so the hook and its own imports
+// still load with the fallback, and a registration that throws leaves it on. The
+// worker reads it with no round trip and checks for a `--loader` itself
+// (preload-async-hooks.mjs `resolve`). A hook registered before nub's, from a
+// `--require` preload, or a command-line `--import` on 18.19, is invisible here, and
+// nub's hook runs above it.
+const userAsyncHooks = new Int32Array(new SharedArrayBuffer(4));
+function watchUserAsyncHooks() {
+  const register = module_.register;
+  if (typeof register !== "function" || register.__nubUserHooksWatched) return;
+  const wrapped = function (...args) {
+    const result = ReflectApply(register, this, args);
+    AtomicsStore(userAsyncHooks, 0, 1);
+    return result;
+  };
+  wrapped.__nubUserHooksWatched = true;
+  wrapped.__nubRegister = register;
+  try { module_.register = wrapped; } catch {}
+  try { module_.syncBuiltinESMExports(); } catch {}
 }
 
 // True once a USER async ESM loader is active — registered via `module.register()`
@@ -617,6 +693,14 @@ function installAsyncTierCjsSource() {
 // any other deprecation) still warns normally. Default-preserving: only nub's
 // internal call is silenced, only for DEP0205, only on the versions that emit it.
 function registerLoaderWorker(specifier, parentURL, options) {
+  const register = module_.register.__nubRegister ?? module_.register;
+  const withFlag = { ...options, data: { ...(options && options.data), userAsyncHooks } };
+  const result = withoutRegisterDeprecation(() => ReflectApply(register, module_, [specifier, parentURL, withFlag]));
+  watchUserAsyncHooks();
+  return result;
+}
+
+function withoutRegisterDeprecation(fn) {
   const realEmitWarning = process.emitWarning;
   let restored = false;
   const restore = () => {
@@ -633,7 +717,7 @@ function registerLoaderWorker(specifier, parentURL, options) {
       if (code === "DEP0205") return;
       return ReflectApply(realEmitWarning, this, [warning, ...rest]);
     };
-    return module_.register(specifier, parentURL, options);
+    return fn();
   } finally {
     restore();
   }
@@ -941,6 +1025,7 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     // The fetch-handler pass tells the entry's own load from a preload's import of
     // the same file by Node resolving it first as the main, with no parent.
     noteEntryResolve(specifier, context);
+    if (isServeEntryImport(specifier, context.parentURL)) return { url: specifier, shortCircuit: true };
     const utilFacade = resolveUtilRateFacade(specifier, context, !!process.versions.nub);
     if (utilFacade) return utilFacade;
     // Unlike `module.register` hooks, these also run for `require()`. Node passes
@@ -980,25 +1065,45 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
         const hit = core.resolveRedirect(r.redirect, nextContext, nextResolve);
         if (hit) return hit;
       }
-      return restoreSchemeOnlyBuiltinURL(core.nextResolveRequireSide(specifier, nextContext, nextResolve));
+      if (!fromRequire) {
+        return restoreSchemeOnlyBuiltinURL(core.nextResolveRequireSide(specifier, nextContext, nextResolve));
+      }
+      requireHookDepth += 1;
+      try {
+        return restoreSchemeOnlyBuiltinURL(core.nextResolveRequireSide(specifier, nextContext, nextResolve));
+      } finally {
+        requireHookDepth -= 1;
+      }
     } catch (err) {
       if (isAsyncLoaderSyncStub(err)) {
         const fallback = resolveViaParentRequire(specifier, context.parentURL);
         if (fallback) return fallback;
       }
-      // Node resolves the source itself, so its realpath step and symlink settings
-      // key the module exactly as they would the built file. A `require()` has had
-      // this from the `_resolveFilename` patch inside Node's CommonJS step already.
-      const url = !fromRequire && core.outDirSourceURL(err, specifier,
-        filePathOf(context.parentURL), context.parentURL === undefined);
-      if (url) {
-        try { return nextResolve(url, nextContext); } catch { throw err; }
-      }
-      if (err && err.code === "ERR_MODULE_NOT_FOUND") {
+      // An unbuilt workspace package's source, answered only by the outermost layer
+      // (see `outDirPending`). A `require()` recorded it in the `_resolveFilename`
+      // patch inside Node's CommonJS step. For an import, Node resolves the source
+      // itself, so its realpath step and symlink settings key the module exactly as
+      // they would the built file.
+      const source = fromRequire ? takeOutDirSource(err) : importOutDirSource(err, specifier, context, nextResolve, nextContext);
+      if (source !== null) {
+        if (outDirFallbackHooks === null) return source;
+        WeakMapPrototypeSet(outDirPending, err, source);
+      } else if (err && err.code === "ERR_MODULE_NOT_FOUND") {
         const hint = phantomDepHint(specifier, context.parentURL);
         if (hint) annotateError(err, hint);
       }
       throw err;
+    }
+  }
+
+  function importOutDirSource(err, specifier, context, nextResolve, nextContext) {
+    const url = core.outDirSourceURL(err, specifier, filePathOf(context.parentURL),
+      context.parentURL === undefined);
+    if (!url) return null;
+    try {
+      return { ...nextResolve(url, nextContext), shortCircuit: true };
+    } catch {
+      return null;
     }
   }
 
@@ -1488,7 +1593,7 @@ function installCjsRequireHooks(core, withClassicTranspile) {
     return resolved;
   };
 
-  module_._resolveFilename = function (request, parent, isMain, options) {
+  const nubResolveFilename = function (request, parent, isMain, options) {
     let resolved = null;
     // The directories the caller chose, or null. A tsconfig alias belongs to the real
     // importer and applies either way; the empty list leaves the rest until Node has
@@ -1599,12 +1704,28 @@ function installCjsRequireHooks(core, withClassicTranspile) {
       }
       if (e && e.code === "MODULE_NOT_FOUND") {
         const fromPath = parent && typeof parent.filename === "string" ? parent.filename : null;
-        const source = core.outDirSource(e, request, fromPath, !!isMain,
-          () => cjsLookupPaths(request, parent, options));
+        // The unbuilt workspace package's source comes last, after every resolver a
+        // user put in front of Node's (see `outDirPending`). Inside the resolve hooks
+        // a `require()` runs through, the outermost hook offers it once the error
+        // reaches it unrecovered. Below a user's own wrapper of this function, with no
+        // hook above, nothing can, so the wrapper's fallback and then Node's error
+        // stand, as on 95138fdf4.
+        const deferred = requireHookDepth > 0;
+        const source = (deferred || module_._resolveFilename === nubResolveFilename) &&
+          core.outDirSource(e, request, fromPath, !!isMain, () => cjsLookupPaths(request, parent, options));
         if (source) {
           let byNode;
           try { byNode = ReflectApply(origResolveFilename, this, [source, parent, isMain, options]); } catch { throw e; }
-          return checkedTsTarget(byNode);
+          // An ES module source is out of reach of the classic tier's `require()`, so
+          // Node's MODULE_NOT_FOUND stands rather than turning into ERR_REQUIRE_ESM:
+          // code that treats a missing optional package as absent keeps working.
+          if (withClassicTranspile && nubOwnsExt(pathExtname(byNode)) &&
+              core.requireTargetIsEsm(byNode, pathExtname(byNode))) {
+            throw e;
+          }
+          if (!deferred) return byNode;
+          WeakMapPrototypeSet(outDirPending, e, { url: pathToFileURL(byNode).href, shortCircuit: true });
+          throw e;
         }
         const hint = phantomDepHint(request, fromPath);
         if (hint) annotateError(e, hint);
@@ -1616,6 +1737,7 @@ function installCjsRequireHooks(core, withClassicTranspile) {
       throw e;
     }
   };
+  module_._resolveFilename = nubResolveFilename;
 
   if (!withClassicTranspile) return;
 
@@ -2418,6 +2540,15 @@ const SERVE_ENTRY_ENV = "__NUB_SERVE_ENTRY";
 // the marked application.
 let serveEntry = null;
 
+// This file's URL, which Node reports as the parent of an `import()` made here.
+// Computed when first asked, never at load: `nub compile` bundles this file into an
+// ES module chunk, where `__filename` does not exist.
+let ownUrl = null;
+function ownURL() {
+  if (ownUrl === null) ownUrl = pathToFileURL(__filename).href;
+  return ownUrl;
+}
+
 // FIRST in each preload entry, before any user code — the configured preload chain
 // included: consume the marker, so nothing the user wrote ever sees it, and resolve
 // the entry, so the hooks know which URL announces it — unless Node is in a mode that
@@ -2430,11 +2561,16 @@ function claimServeEntry() {
   if (launchFlags === null) return;
   delete process.env[SERVE_ENTRY_ENV];
   if (!nodeRunsArgvAsProgram(launchFlags)) return;
-  const file = mainEntryPath();
-  if (!file) return;
+  const entry = mainEntry();
+  if (entry === null) return;
+  const urls = entryUrls(entry.file);
+  // An entry that runs from source is still the path Node was given when Node
+  // resolves it as its main.
+  if (entry.missing !== null) SetPrototypeAdd(urls, pathToFileURL(entry.missing).href);
   serveEntry = {
-    file,
-    urls: entryUrls(file),
+    file: entry.file,
+    urls,
+    importUrl: null,
     mayFollow: anotherPreloadMayFollow(),
     taken: false,
     mainResolved: false,
@@ -2580,6 +2716,16 @@ function noteEntryResolve(specifier, context) {
   if (SetPrototypeHas(entry.urls, withoutQuery(String(specifier)))) entry.mainResolved = true;
 }
 
+// The pass's own `import()` of the entry, which must join the job Node made for it
+// rather than resolve afresh: a symlinked entry under `--preserve-symlinks-main` is
+// that job's URL as written, and any import with a parent resolves past it to the
+// file it points at, evaluating the entry a second time.
+function isServeEntryImport(specifier, parentURL) {
+  const entry = serveEntry;
+  return entry !== null && entry.importUrl !== null && specifier === entry.importUrl &&
+    parentURL === ownURL();
+}
+
 // A load hook saw Node start loading `url`. Called from the fast tier's synchronous
 // hook for every load, and from the compat tier's loader worker over the channel
 // `loaderWorkerOptions` hands it. Free in every process but the marked application.
@@ -2616,7 +2762,11 @@ function fireEntryLoad(entry) {
 // process carries until the entry loads and an ordinary run should carry nothing.
 function loaderWorkerOptions() {
   const entry = serveEntry;
-  if (entry === null || !entry.mayFollow) return undefined;
+  if (entry === null) return undefined;
+  // What the pass imports the entry as, unless a load is announced first, so the
+  // worker can hand that import the job Node made for the entry (`isServeEntryImport`).
+  const serveImport = { parentURL: ownURL(), url: pathToFileURL(entry.file).href };
+  if (!entry.mayFollow) return { data: { serveImport } };
   const { MessageChannel } = getBuiltin("node:worker_threads");
   const channel = new MessageChannel();
   // The worker keeps the main-resolve note itself and announces only a load after
@@ -2630,7 +2780,7 @@ function loaderWorkerOptions() {
   channel.port1.unref();
   entry.channel = channel;
   return {
-    data: { entryLoad: { port: channel.port2, urls: [...entry.urls] } },
+    data: { serveImport, entryLoad: { port: channel.port2, urls: [...entry.urls] } },
     transferList: [channel.port2],
   };
 }
@@ -2755,9 +2905,10 @@ async function serveEntryIfHandler(entry, mayImport) {
   if (serveMainModuleIfHandler(entry)) return false;
   if (!mayImport) return true;
   entry.taken = true;
+  entry.importUrl = entry.loadUrl ?? pathToFileURL(entry.file).href;
   let ns;
   try {
-    ns = await import(entry.loadUrl ?? pathToFileURL(entry.file).href);
+    ns = await import(entry.importUrl);
   } catch {
     // The entry threw. Node has already reported that as an uncaught error, and this
     // is the same failure observed a second time, so it is dropped rather than
@@ -2873,7 +3024,7 @@ function installCommonJsLoader(core) {
     value: function loadCommonJs(filename) {
       let isMain = false;
       if (process.mainModule === undefined && main !== null) {
-        if (main === undefined) main = mainEntryPath();
+        if (main === undefined) main = mainEntry()?.file ?? null;
         isMain = filename === main;
         if (isMain) {
           main = null;
@@ -2978,15 +3129,42 @@ function cachedByEsmLoader(mod) {
 // every main-specific behavior — extension and index probing, a directory's
 // package `main`, and `--preserve-symlinks-main` — instead of reimplementing a
 // second resolver that could name a different file than the one Node loaded.
-function mainEntryPath() {
+//
+// Where nothing is there, the entry is the source the outDir fallback runs in its
+// place (`nub dist/server.js` before the build, transform-core `outDirSource`), found
+// the same way, with the path Node was given kept as `missing`.
+function mainEntry() {
   const main = process.argv[1];
   // Absent for the REPL and for `--eval`/`--print` with no arguments (with arguments
   // it is the first of them, which `nodeRunsArgvAsProgram` has already declined);
   // `-` is stdin, which has no module identity to inspect.
   if (typeof main !== "string" || main === "" || main === "-") return null;
   try {
-    const found = module_._findPath(pathResolve(main), null, true);
-    return typeof found === "string" && found !== "" ? found : null;
+    const path = pathResolve(main);
+    const found = module_._findPath(path, null, true);
+    if (typeof found === "string" && found !== "") return { file: found, missing: null };
+    const source = outDirEntrySource(path);
+    const file = source === null ? false : module_._findPath(source, null, true);
+    return typeof file === "string" && file !== "" ? { file, missing: path } : null;
+  } catch {
+    return null;
+  }
+}
+
+// transform-core `outDirSource` for the entry, which this runs ahead of: the claim
+// comes before nub's core loads.
+function outDirEntrySource(path) {
+  let addon;
+  try {
+    addon = require(join(__dirname, "addons", "nub-native.node"));
+  } catch {
+    return null;
+  }
+  if (typeof addon.resolveOutDirSource !== "function") return null;
+  let tsconfig;
+  try { tsconfig = JSONParse(process.env.__NUB_RUNTIME_CONFIG || "{}").tsconfig || undefined; } catch {}
+  try {
+    return addon.resolveOutDirSource(path, path, "", true, tsconfig, null) || null;
   } catch {
     return null;
   }

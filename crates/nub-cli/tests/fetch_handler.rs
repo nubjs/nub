@@ -307,6 +307,90 @@ fn commonjs_entry_is_served() {
     assert_eq!(get(&s, "/").body, "hello from commonjs");
 }
 
+/// `nub dist/server.js` before the build runs the source the build would come from,
+/// and serves it exactly as `nub src/server.ts` would: as an ES module and as
+/// CommonJS.
+#[test]
+fn an_unbuilt_entry_is_served_from_its_source() {
+    for (kind, manifest, output, source, handler) in [
+        (
+            "esm",
+            r#"{"type":"module"}"#,
+            "dist/server.js",
+            "src/server.ts",
+            "export default { fetch(): Response { return new Response(\"from source\"); } };\n",
+        ),
+        (
+            "cjs",
+            r#"{}"#,
+            "dist/server.cjs",
+            "src/server.cts",
+            "module.exports = { fetch(): Response { return new Response(\"from source\"); } };\n",
+        ),
+    ] {
+        let dir =
+            std::env::temp_dir().join(format!("nub-fetch-unbuilt-{kind}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+        std::fs::write(
+            dir.join("tsconfig.json"),
+            r#"{"compilerOptions":{"outDir":"dist","rootDir":"src"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join(source), handler).unwrap();
+        let s = launch(&dir, &[output], &[], kind);
+        assert_eq!(get(&s, "/").body, "from source", "{kind}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A symlinked entry runs once, under `--preserve-symlinks-main` as well, where Node
+/// keys it by the link's path: the handler served is the module Node ran, not a second
+/// copy the detection pass imported by the file the link points at.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_entry_is_served_once() {
+    let dir = std::env::temp_dir().join(format!("nub-fetch-symlink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        r#"{"compilerOptions":{"outDir":"dist","rootDir":"src"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("real/server.ts"),
+        r#"const runs: number = ((globalThis as any).runs ?? 0) + 1;
+(globalThis as any).runs = runs;
+const at = import.meta.url.split("/").slice(-2).join("/");
+export default { fetch: () => new Response(`${runs} ${at}`) };
+"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../real/server.ts", dir.join("src/server.ts")).unwrap();
+    for (entry, options, body) in [
+        ("src/server.ts", "", "1 real/server.ts"),
+        (
+            "src/server.ts",
+            "--preserve-symlinks-main",
+            "1 src/server.ts",
+        ),
+        (
+            "dist/server.js",
+            "--preserve-symlinks-main",
+            "1 src/server.ts",
+        ),
+    ] {
+        let s = launch(&dir, &[entry], &[("NODE_OPTIONS", options)], entry);
+        assert_eq!(get(&s, "/").body, body, "{entry} with {options:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A handler assembled after a top-level await is still found: the detection pass
 /// awaits the entry's own module job rather than assuming evaluation has landed.
 #[test]
