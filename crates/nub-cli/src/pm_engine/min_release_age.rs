@@ -162,7 +162,7 @@ fn resolve_target(cwd: &Path) -> WriteTarget {
     WriteTarget::Npmrc
 }
 
-/// Merge the project `.npmrc`'s comma-separated `minimumReleaseAgeExclude` with
+/// Merge the project `.npmrc`'s `minimumReleaseAgeExclude` list with
 /// `new_specs` into the canonical per-package form, preserving the rest of the
 /// file. Returns whether the file changed.
 fn write_npmrc(cwd: &Path, new_specs: &[String]) -> anyhow::Result<bool> {
@@ -176,7 +176,7 @@ fn write_npmrc(cwd: &Path, new_specs: &[String]) -> anyhow::Result<bool> {
         .entries()
         .into_iter()
         .rfind(|(k, _)| k == EXCLUDE_KEY)
-        .map(|(_, v)| parse_comma_list(&v))
+        .map(|(_, v)| aube_settings::values::parse_npmrc_list(&v))
         .unwrap_or_default();
     let merged = merge_package_version_specs(&existing, new_specs);
     if merged == merge_package_version_specs(&existing, &[]) {
@@ -264,14 +264,6 @@ fn parse_spec(spec: &str) -> (String, Vec<String>) {
 
 /// Split a `.npmrc` list value on commas, trimming and dropping empties.
 /// Mirrors how the engine reads a `list<string>` setting from `.npmrc`.
-fn parse_comma_list(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
 /// Factual notice naming what was recorded and where, plus the strict opt-out.
 /// Stderr (engine convention: stdout is data), suppressed under `--silent` by
 /// the caller.
@@ -470,15 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_comma_list_trims_and_drops_empties() {
-        assert_eq!(
-            parse_comma_list("a@1.0.0, b@2.0.0 ,, c@3.0.0"),
-            vec!["a@1.0.0", "b@2.0.0", "c@3.0.0"]
-        );
-        assert!(parse_comma_list("").is_empty());
-    }
-
-    #[test]
     fn write_npmrc_creates_merges_and_canonicalizes() {
         let dir = tempfile::tempdir().unwrap();
         let npmrc = dir.path().join(".npmrc");
@@ -502,6 +485,18 @@ mod tests {
         assert!(
             content.contains("minimumReleaseAgeExclude=caniuse-lite@1.0.0 || 2.0.0"),
             "not canonicalized:\n{content}"
+        );
+
+        // Exclusions written as `key[]=` lines are kept, not replaced.
+        std::fs::write(
+            &npmrc,
+            "minimumReleaseAgeExclude[]=existing@1.0.0\nminimumReleaseAgeExclude[]=other\n",
+        )
+        .unwrap();
+        assert!(write_npmrc(dir.path(), &["fresh@2.0.0".to_string()]).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&npmrc).unwrap(),
+            "minimumReleaseAgeExclude=existing@1.0.0,other,fresh@2.0.0\n"
         );
     }
 

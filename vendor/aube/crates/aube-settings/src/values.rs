@@ -945,6 +945,12 @@ fn warn_managed_enforced(setting: &str) {
 /// Parse a pnpm/npm-style stringified list. Accepts a JSON-ish array
 /// `["a","b"]` or a plain comma-separated list `a,b,c`. Empty entries
 /// and surrounding whitespace/quotes are trimmed.
+/// Parse an `.npmrc` list value: a JSON array (what [`fold_npmrc_lists`]
+/// writes), a bracketed `[a, b]`, or a comma-separated `a,b`.
+pub fn parse_npmrc_list(raw: &str) -> Vec<String> {
+    parse_string_list(raw)
+}
+
 fn parse_string_list(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     // A list folded from `key[]=` lines, whose elements may hold commas.

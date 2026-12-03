@@ -79,16 +79,21 @@ impl NpmrcEdit {
     }
 
     /// Return every `key=value` entry in file order, dropping raw
-    /// comment/blank lines. Used by `config list` to enumerate the file
-    /// without reparsing it and duplicating the comment-handling logic.
+    /// comment/blank lines, with a list setting's `key[]=` lines folded into
+    /// one entry as every reader sees them. Used by `config list` to enumerate
+    /// the file without reparsing it and duplicating the comment-handling
+    /// logic, and by callers that merge into a value before [`Self::set`]
+    /// replaces it.
     pub fn entries(&self) -> Vec<(String, String)> {
-        self.lines
-            .iter()
-            .filter_map(|line| match line {
-                Line::Entry { key, value } => Some((key.clone(), value.clone())),
-                Line::Raw(_) => None,
-            })
-            .collect()
+        aube_settings::values::fold_npmrc_lists(
+            self.lines
+                .iter()
+                .filter_map(|line| match line {
+                    Line::Entry { key, value } => Some((key.clone(), value.clone())),
+                    Line::Raw(_) => None,
+                })
+                .collect(),
+        )
     }
 
     /// Remove all entries matching `key`, its `key[]=` list lines included.
