@@ -7,8 +7,8 @@ export const ORIGIN = 'https://nubjs.com';
 export const GITHUB_URL = 'https://github.com/nubjs/nub';
 
 /**
- * The sidebar hierarchy for Nub's docs and guides, mirroring the command structure and
- * carrying right-aligned mono command/file chips on command pages.
+ * The sidebar hierarchy for Nub's docs and guides, matching each page's frontmatter title
+ * verbatim and carrying right-aligned mono command/file chips on command pages.
  */
 export const ALL_PAGE_GROUPS: PageListGroup[] = [
   {
@@ -24,7 +24,7 @@ export const ALL_PAGE_GROUPS: PageListGroup[] = [
           { title: 'Decorators', href: '/docs/runtime/decorators' },
           { title: 'Module resolution', href: '/docs/runtime/resolution' },
           { title: 'Fetch handler', href: '/docs/runtime/fetch-handler' },
-          { title: 'Environment', href: '/docs/runtime/env' },
+          { title: 'Environment files', href: '/docs/runtime/env' },
           { title: 'Varlock', href: '/docs/runtime/varlock' },
           { title: 'Loaders', href: '/docs/runtime/loaders' },
           { title: 'Modern APIs', href: '/docs/runtime/modern-apis' },
@@ -36,10 +36,10 @@ export const ALL_PAGE_GROUPS: PageListGroup[] = [
       },
       { title: 'Watch mode', href: '/docs/watch', chip: 'nub watch' },
       { title: 'Script runner', href: '/docs/run', chip: 'nub run' },
-      { title: 'Package runner', href: '/docs/nubx', chip: 'nubx' },
-      { title: 'Standalone runner', href: '/docs/standalone', chip: 'nubr' },
-      { title: 'Compile', href: '/docs/compile', chip: 'nub compile' },
-      { title: 'Init', href: '/docs/init' },
+      { title: 'Bin runner', href: '/docs/nubx', chip: 'nubx' },
+      { title: 'Unified runner', href: '/docs/standalone', chip: 'nubr' },
+      { title: 'Compiling executables', href: '/docs/compile' },
+      { title: 'Creating a Nub project', href: '/docs/init' },
       {
         title: 'Package manager',
         href: '/docs/install',
@@ -49,17 +49,17 @@ export const ALL_PAGE_GROUPS: PageListGroup[] = [
           { title: 'npm', href: '/docs/install/npm' },
           { title: 'Bun', href: '/docs/install/bun' },
           { title: 'Yarn', href: '/docs/install/yarn' },
-          { title: 'Virtual store', href: '/docs/install/virtual-store' },
+          { title: 'Store and layout', href: '/docs/install/virtual-store' },
         ],
       },
-      { title: 'Node versions', href: '/docs/node', chip: 'nub node' },
+      { title: 'Node manager', href: '/docs/node', chip: 'nub node' },
       {
         title: 'Package meta-manager',
         href: '/docs/pm',
         chip: 'nub pm',
-        items: [{ title: 'PM shim', href: '/docs/pm/pm-shim' }],
+        items: [{ title: 'Corepack-style shims', href: '/docs/pm/pm-shim' }],
       },
-      { title: 'Configuration', href: '/docs/config', chip: 'nub.jsonc' },
+      { title: 'Config reference', href: '/docs/config', chip: 'nub.jsonc' },
       {
         title: 'Deployment',
         href: '/docs/deployment',
@@ -81,11 +81,11 @@ export const ALL_PAGE_GROUPS: PageListGroup[] = [
   {
     label: 'Guides',
     items: [
-      { title: 'Overview', href: '/guides' },
-      { title: 'Migrating from Bun', href: '/guides/bun-to-nub' },
-      { title: 'NestJS', href: '/guides/nestjs' },
-      { title: 'Turborepo', href: '/guides/turborepo' },
-      { title: 'Vite+', href: '/guides/vite-plus' },
+      { title: 'Guides', href: '/guides' },
+      { title: 'Migrating from Bun to Nub', href: '/guides/bun-to-nub' },
+      { title: 'Running NestJS with Nub', href: '/guides/nestjs' },
+      { title: 'Using Nub with Turborepo', href: '/guides/turborepo' },
+      { title: 'Nub vs Vite+', href: '/guides/vite-plus' },
     ],
   },
 ];
@@ -145,4 +145,16 @@ export function pageTitleFor(current: string, fallback: string): string {
     }
   }
   return fallback;
+}
+
+/** Returns the parent section for a nested docs page (e.g. `Runtime` + `nub <file>` for `/docs/runtime/typescript`). */
+export function parentSectionFor(current: string): { title: string; href: string; chip?: string } | undefined {
+  for (const group of ALL_PAGE_GROUPS) {
+    for (const item of group.items) {
+      if (item.items?.some((sub) => sub.href === current)) {
+        return { title: item.title, href: item.href, chip: item.chip };
+      }
+    }
+  }
+  return undefined;
 }

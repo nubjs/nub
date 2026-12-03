@@ -30,10 +30,10 @@ export type PageList = {
     current: string;
 };
 /**
- * The left column: the name, the search field on a site with search, then the pages and after them
- * the links away from the docs, the theme switch and the note under the repository's link, all of
- * which scroll together, the name with the pages rather than pinned over them, and the foot rather
- * than pinned to the column's foot.
+ * The left column: the name (with a desktop collapse toggle), the search field on a site with
+ * search, then the pages and after them the links away from the docs and the theme switch.
+ * Collapsing sets `data-dk-sidebar-collapsed` on `<html>` (persisted in `localStorage`) and
+ * reveals a quiet top-left reopen button so the reader can bring the column back at any time.
  */
 export declare function PageListColumn({ list, brand, github }: {
     list: PageList;

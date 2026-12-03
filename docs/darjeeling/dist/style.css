@@ -1643,10 +1643,25 @@ html #nd-page .prose table {
    Its column keeps its place in the grid, so nothing else moves from page to page, and `contain`
    keeps a long entry from widening the margin it runs into. Where the window has no margin to
    spare, an entry wraps, and a wrapped code chip is drawn whole on each line. */
+/* On multi-page sites (`data-dk-pages`), keep `#nd-toc` as a viewport-bounded flex column whose
+   heading list scrolls independently so `TocStar` stays visible at the bottom on long pages,
+   while `flex: 0 1 auto` keeps `TocStar` sitting directly below the last heading on short pages. */
 @media (min-width: 73.5rem) {
   #nd-docs-layout[data-dk-pages] #nd-toc {
     width: min(22rem, 100%);
     contain: inline-size;
+    overflow: hidden;
+  }
+
+  #nd-docs-layout[data-dk-pages] #nd-toc > .overflow-auto {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+
+  #nd-docs-layout[data-dk-pages] #nd-toc > .dk-toc-star {
+    flex-shrink: 0;
   }
 }
 
@@ -1698,7 +1713,81 @@ html #nd-page .prose table {
 }
 
 .dk-pages-brand {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   margin-bottom: 1.5rem;
+}
+
+.dk-sidebar-toggle,
+.dk-sidebar-reopen {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border: 1px solid transparent;
+  border-radius: 0.375rem;
+  color: var(--color-fd-muted-foreground);
+  background: transparent;
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms, border-color 120ms;
+}
+
+.dk-sidebar-toggle:hover,
+.dk-sidebar-reopen:hover {
+  color: var(--color-fd-foreground);
+  background: var(--color-fd-accent);
+}
+
+.dk-sidebar-toggle:focus-visible,
+.dk-sidebar-reopen:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 1px;
+}
+
+.dk-sidebar-reopen {
+  display: none;
+  position: fixed;
+  top: 1.5rem;
+  left: 1rem;
+  z-index: 20;
+  border-color: var(--color-fd-border);
+  background: var(--color-fd-card);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+}
+
+@media (min-width: 64rem) {
+  html[data-dk-sidebar-collapsed] #nd-docs-layout[data-dk-pages] {
+    --fd-sidebar-col: 0px !important;
+  }
+
+  html[data-dk-sidebar-collapsed] #dk-page-list {
+    display: none;
+  }
+
+  html[data-dk-sidebar-collapsed] .dk-sidebar-reopen {
+    display: inline-flex;
+  }
+}
+
+/* Optional eyebrow and description slots on `DocsShell` (`eyebrow`, `description`). */
+#nd-page .dk-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: -0.25rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--color-fd-primary);
+}
+
+#nd-page .dk-description {
+  margin: -0.25rem 0 0.5rem;
+  font-size: 1.0625rem;
+  line-height: 1.6;
+  color: var(--color-fd-muted-foreground);
 }
 
 /* The margin and padding keep the current page's mark, out in the column's gutter, inside the scroller's clip.
