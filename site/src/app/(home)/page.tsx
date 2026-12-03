@@ -201,7 +201,7 @@ const heroLines = (major: string) => [
 function HeroPill() {
   return (
     <Link
-      href="/blog/nub-0-7-0"
+      href="/blog/nub-0-11-3"
       className="group inline-flex max-w-full items-center gap-2 rounded-full border border-fd-border bg-fd-card/50 py-1 pl-1 pr-3 text-sm leading-none text-fd-muted-foreground hover:border-ember/50"
     >
       {/* flex items-center centers all three optically (verified to <0.25px against the
@@ -213,7 +213,7 @@ function HeroPill() {
         New
       </span>
       <span className="min-w-0 truncate text-fd-foreground">
-        Nub v0.7 — nub.jsonc, Varlock support, Promise.allKeyed, and more
+        Nub 0.11.3 — npm-compatible version ranges and lockfile-pinned pnpm
       </span>
       <span
         aria-hidden
