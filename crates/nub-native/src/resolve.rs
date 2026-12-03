@@ -578,7 +578,7 @@ fn map_output_to_source(output: &str, dirs: &tsconfig::EmitDirs) -> Option<Strin
         _ => return None,
     };
     // Only one of the program's inputs, as `tsc` maps only those back from an output.
-    dirs.root_dirs().find_map(|root| {
+    let mut sources = dirs.root_dirs().filter_map(|root| {
         let mapped = root.join(tail).to_string_lossy().into_owned();
         let stem = mapped.strip_suffix(ext.as_str())?;
         source_exts
@@ -587,7 +587,11 @@ fn map_output_to_source(output: &str, dirs: &tsconfig::EmitDirs) -> Option<Strin
             .find(|candidate| {
                 is_file(candidate) && !is_node_modules(candidate) && dirs.compiles(candidate)
             })
-    })
+    });
+    let source = sources.next()?;
+    // Two roots naming two inputs leave the output's source unknown, and Node's miss
+    // stands rather than a guess that could load the wrong module.
+    sources.all(|other| other == source).then_some(source)
 }
 
 /// Does this specifier NAME A DIRECTORY rather than a file — a trailing separator

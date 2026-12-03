@@ -745,19 +745,25 @@ fn root_dir_is_the_common_directory_of_the_inputs() {
     }
 }
 
-/// A file the program imports from outside `include` widens the root `tsc` infers, so
-/// `src/index.ts` builds to `dist/src/index.js`, and that output maps back too.
+/// A file the program imports from beside the tsconfig widens the root `tsc` infers to
+/// the tsconfig's directory, so `src/src/index.ts` builds to `dist/src/src/index.js`,
+/// and that output maps back, past an input at the path a directory between the two
+/// would give. No such directory is a root, as `tsc` never roots at one.
 #[cfg(unix)]
 #[test]
-fn an_import_from_outside_include_widens_the_root() {
+fn an_import_from_beside_the_tsconfig_widens_the_root() {
     let dir = workspace(
         "widened-root",
-        r#"{"name":"lib","type":"module","exports":"./dist/src/index.js"}"#,
-        r#"{"compilerOptions":{"outDir":"dist"},"include":["src"]}"#,
+        r#"{"name":"lib","type":"module","exports":"./dist/src/src/index.js"}"#,
+        r#"{"compilerOptions":{"outDir":"dist"},"include":["src/src"]}"#,
     );
     write(
-        &dir.join("packages/lib/src/index.ts"),
-        r#"export * from "../shared.js";"#,
+        &dir.join("packages/lib/src/src/index.ts"),
+        r#"export * from "../../shared.js";"#,
+    );
+    write(
+        &dir.join("packages/lib/src/src/src/index.ts"),
+        r#"export const who: string = "src/src/src/index.ts";"#,
     );
     write(
         &dir.join("packages/lib/shared.ts"),
@@ -769,6 +775,21 @@ fn an_import_from_outside_include_widens_the_root() {
     );
     let (stdout, stderr) = run(&dir, "app.mts");
     assert_eq!(stdout, "shared.ts", "stderr: {stderr}");
+
+    write(
+        &dir.join("packages/lib/tsconfig.json"),
+        r#"{"compilerOptions":{"outDir":"dist"},"include":["src/src/src"]}"#,
+    );
+    write(
+        &dir.join("packages/lib/package.json"),
+        r#"{"name":"lib","type":"module","exports":"./dist/src/index.js"}"#,
+    );
+    let (stdout, stderr) = run(&dir, "app.mts");
+    assert!(
+        stdout.is_empty()
+            && (stderr.contains("Cannot find") || stderr.contains("ERR_MODULE_NOT_FOUND")),
+        "only a root at `src/src` emits `dist/src/index.js`: stdout {stdout:?}, stderr {stderr}"
+    );
 }
 
 /// An error a user's hook raises itself is its answer, even one shaped like Node's

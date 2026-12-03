@@ -163,7 +163,7 @@ The package's own `tsconfig.json` decides, with `extends` followed. Paths in an 
 }
 ```
 
-Without `rootDir`, the source root is the common directory of the files the tsconfig includes, as `tsc` infers it before 6.0. With `"include": ["src"]` that is `src`, and a file outside `include` never answers. A package installed into `node_modules` never maps, while a workspace package linked there does.
+Without `rootDir`, an output maps back from the common directory of the files the tsconfig includes, as `tsc` infers it before 6.0, or from the tsconfig's own directory, the default since. With `"include": ["src"]`, both `dist/index.js` and `dist/src/index.js` map to `src/index.ts`, and a file outside `include` never answers. A package installed into `node_modules` never maps, while a workspace package linked there does.
 
 A resolve hook of your own sees Node's error first, and Nub maps only what it passes on. Once mapped, the source is the answer everywhere, `import.meta.resolve()` and a `require()` inside a `try` included.
 

@@ -226,29 +226,28 @@ pub struct EmitDirs {
     pub out_dir: String,
     /// The merged `rootDir`, absolute. Without one it is what TypeScript 5 infers, the
     /// common directory of the program's input files ([`program_root`]), or the
-    /// config's own directory under `composite` or with no inputs. TypeScript 6 takes
-    /// the config's directory instead, and refuses to build a layout where the two
-    /// differ until `rootDir` names one, so 5's answer is right for every config that
-    /// builds on either.
+    /// config's own directory under `composite` or with no inputs.
     pub root_dir: String,
-    /// Whether `root_dir` was inferred from the program's inputs (see [`root_dirs`]).
+    /// The config's own directory, when `root_dir` was inferred below it: the other
+    /// root `tsc` may have used (see [`root_dirs`]).
     ///
     /// [`root_dirs`]: Self::root_dirs
-    inferred: bool,
+    config_root: Option<String>,
     program: Program,
 }
 
 impl EmitDirs {
-    /// The roots an output may map back from, nearest first. A `rootDir` the config
-    /// names, or its directory under `composite`, is the only one. An inferred root is
-    /// the narrowest `tsc` can pick: a file the program imports from outside `include`
-    /// joins it and widens the common directory (`import "../shared.js"` from `src`
-    /// emits `dist/src/index.js`), and following imports is out of reach here. So each
-    /// ancestor is a root as well, and [`compiles`](Self::compiles) keeps a stray file
-    /// from answering through one.
+    /// The roots an output may map back from. A `rootDir` the config names, or its
+    /// directory under `composite`, is the only one. Without either, `tsc` 6 and 7 root
+    /// at the config's directory (reporting TS5011 when the inputs sit lower, but
+    /// emitting all the same), and 5 widens its inferred root to that directory when
+    /// the program imports a file beside the config (`import "../shared.js"` from
+    /// `src` emits `dist/src/index.js`). Telling those from 5's narrower answer would
+    /// mean following imports, so both are roots, the inferred one first. No other
+    /// directory is: 5 widening past the config's directory writes that directory's
+    /// name into every output path, and 6 and 7 reject the layout.
     pub fn root_dirs(&self) -> impl Iterator<Item = &Path> {
-        let depth = if self.inferred { usize::MAX } else { 1 };
-        Path::new(&self.root_dir).ancestors().take(depth)
+        std::iter::once(Path::new(&self.root_dir)).chain(self.config_root.as_deref().map(Path::new))
     }
 
     /// Is `file` one of the program's inputs? Only those map back from an output, as in
@@ -275,18 +274,25 @@ struct EmitConfig {
 pub fn emit_dirs(config_path: &str) -> Option<EmitDirs> {
     let loaded = load_for_dir(&parent_dir(config_path), Some(config_path));
     let emit = loaded.emit.as_ref()?;
-    let (root_dir, inferred) = match &emit.root_dir {
-        Some(root) => (root.clone(), false),
-        None if emit.composite => (emit.dir.clone(), false),
+    let (root_dir, config_root) = match &emit.root_dir {
+        Some(root) => (root.clone(), None),
+        None if emit.composite => (emit.dir.clone(), None),
         None => match program_root(config_path, &emit.program) {
-            Some(root) => (root, true),
-            None => (emit.dir.clone(), false),
+            Some(root)
+                if Path::new(&root)
+                    .strip_prefix(&emit.dir)
+                    .is_ok_and(|rest| rest.components().next().is_some()) =>
+            {
+                (root, Some(emit.dir.clone()))
+            }
+            Some(root) => (root, None),
+            None => (emit.dir.clone(), None),
         },
     };
     Some(EmitDirs {
         out_dir: emit.out_dir.clone(),
         root_dir,
-        inferred,
+        config_root,
         program: emit.program.clone(),
     })
 }
@@ -2227,25 +2233,33 @@ mod tests {
         );
 
         let roots = |config: &str| {
-            let dir = project(&[("tsconfig.json", config), ("src/index.ts", "")]);
+            let dir = project(&[
+                ("tsconfig.json", config),
+                ("src/lib/index.ts", ""),
+                ("index.ts", ""),
+            ]);
             let root = dir.path().to_string_lossy().into_owned();
             let dirs = super::emit_dirs(&super::path_resolve(&root, "tsconfig.json")).unwrap();
             let roots: Vec<String> = dirs
                 .root_dirs()
-                .take(3)
                 .map(|r| super::relative(&root, &r.to_string_lossy()))
                 .collect();
             roots
         };
         assert_eq!(
-            roots(&with(r#","include":["src"]"#)),
-            ["src", "", ".."],
-            "an inferred root widens, as an import from outside `include` widens it in tsc"
+            roots(&with(r#","include":["src/lib"]"#)),
+            ["src/lib", ""],
+            "an inferred root, then the config's directory, and nothing between"
         );
         assert_eq!(
             roots(r#"{"compilerOptions":{"outDir":"dist","rootDir":"src"}}"#),
             ["src"],
             "a named `rootDir` is the only root"
+        );
+        assert_eq!(
+            roots(&with(r#","include":["src","index.ts"]"#)),
+            [""],
+            "a root inferred at the config's directory is the only one"
         );
     }
 
