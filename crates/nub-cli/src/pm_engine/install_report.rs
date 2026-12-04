@@ -287,11 +287,13 @@ impl SourceIndex {
     /// one pattern; every other tier reaches here comma-joined.
     pub(super) fn resolve_list(&self, setting: &str) -> Option<(Vec<String>, Option<Source>)> {
         let (raw, source) = self.resolve(setting)?;
-        let items = match source {
-            Some(Source::Npmrc) => aube_settings::values::npmrc_list_items(&raw),
-            _ => comma_items(&raw).map(str::to_string).collect(),
-        };
-        Some((items, source))
+        if source == Some(Source::Npmrc) {
+            let (key, raw) = [&self.project_npmrc, &self.user_npmrc]
+                .into_iter()
+                .find_map(|entries| aube_settings::values::npmrc_list_entry(setting, entries))?;
+            return Some((aube_settings::values::npmrc_list_items(key, raw), source));
+        }
+        Some((comma_items(&raw).map(str::to_string).collect(), source))
     }
 
     /// The value in effect for `setting`, and the tier that supplied it when
@@ -352,8 +354,13 @@ impl SourceIndex {
         }
         for entries in [&self.project_npmrc, &self.user_npmrc] {
             if let Some(value) = entries.iter().rev().find_map(|(key, raw)| {
+                // A folded `key[]=` list keeps its brackets.
+                let key = match meta.type_ {
+                    "list<string>" => aube_settings::npmrc_base_key(key),
+                    _ => key.as_str(),
+                };
                 meta.npmrc_keys
-                    .contains(&key.as_str())
+                    .contains(&key)
                     .then(|| readable_value(meta, raw))
                     .flatten()
             }) {
@@ -1344,7 +1351,7 @@ mod tests {
     fn npmrc_list_lines_report_one_pattern_each() {
         let index = SourceIndex {
             project_npmrc: vec![(
-                "public-hoist-pattern".to_string(),
+                "public-hoist-pattern[]".to_string(),
                 r#"["*eslint*,*prettier*","@types/*"]"#.to_string(),
             )],
             ..empty_index()

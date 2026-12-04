@@ -487,11 +487,19 @@ fn write_project_npmrc_into_scratch(
     }
     let mut body = String::new();
     for (key, value) in entries {
-        let value = value.replace(['\n', '\r'], "");
-        body.push_str(&key);
-        body.push('=');
-        body.push_str(&value);
-        body.push('\n');
+        // A list folded from `key[]=` lines goes back out one line per item.
+        let items = if key.ends_with("[]") {
+            serde_json::from_str::<Vec<String>>(&value).unwrap_or_else(|_| vec![value])
+        } else {
+            vec![value]
+        };
+        for value in items {
+            let value = value.replace(['\n', '\r'], "");
+            body.push_str(&key);
+            body.push('=');
+            body.push_str(&value);
+            body.push('\n');
+        }
     }
     aube_util::fs_atomic::atomic_write(&scratch_dir.join(".npmrc"), body.as_bytes())
         .into_diagnostic()

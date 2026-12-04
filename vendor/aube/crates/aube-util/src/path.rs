@@ -40,7 +40,11 @@ pub fn normalize_dep_path(path: &str) -> String {
     let path = normalize_lexical(Path::new(&path))
         .to_string_lossy()
         .replace('\\', "/");
-    if path.is_empty() { ".".to_string() } else { path }
+    if path.is_empty() {
+        ".".to_string()
+    } else {
+        path
+    }
 }
 
 /// Strip a Windows `\\?\` verbatim drive prefix from `path` so callers

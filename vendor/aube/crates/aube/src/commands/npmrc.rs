@@ -78,9 +78,21 @@ impl NpmrcEdit {
         });
     }
 
+    /// Replace `key` with one `key[]=` line per item, the list form npm's `ini`
+    /// and every pnpm major read without splitting an item on its commas.
+    pub fn set_list(&mut self, key: &str, items: &[String]) {
+        self.remove(key);
+        for item in items {
+            self.lines.push(Line::Entry {
+                key: format!("{key}[]"),
+                value: item.clone(),
+            });
+        }
+    }
+
     /// Return every `key=value` entry in file order, dropping raw
     /// comment/blank lines, with each value unquoted and a list setting's
-    /// `key[]=` lines folded into one entry, as every reader sees them. Used by `config list` to enumerate
+    /// `key[]=` lines folded into one `key[]` entry, as every reader sees them. Used by `config list` to enumerate
     /// the file without reparsing it and duplicating the comment-handling
     /// logic, and by callers that merge into a value before [`Self::set`]
     /// replaces it.
