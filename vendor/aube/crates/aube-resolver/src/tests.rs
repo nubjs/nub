@@ -7639,8 +7639,9 @@ async fn same_dep_in_dependencies_and_dev_dependencies_dedupes() {
     assert_eq!(root[0].dep_type, DepType::Production);
 }
 
-// `dependencies` also wins over `optionalDependencies` when the
-// same name appears in both — same race hazard, same fix.
+// `optionalDependencies` wins over `dependencies` when the same name
+// appears in both — same race hazard, same fix. pnpm 9 and 10 file the
+// name under the importer's `optionalDependencies`.
 #[tokio::test]
 async fn same_dep_in_dependencies_and_optional_dependencies_dedupes() {
     let pmap = make_packument("p-map", &["7.0.4"], "7.0.4");
@@ -7671,11 +7672,11 @@ async fn same_dep_in_dependencies_and_optional_dependencies_dedupes() {
         "p-map must appear once in root deps, got {root:?}"
     );
     assert_eq!(root[0].name, "p-map");
-    assert_eq!(root[0].dep_type, DepType::Production);
+    assert_eq!(root[0].dep_type, DepType::Optional);
 }
 
-// With no `dependencies` entry, `devDependencies` wins over
-// `optionalDependencies`. Covers the remaining overlap branch.
+// `optionalDependencies` wins over `devDependencies` too, as pnpm 9 and
+// 10 file it. Covers the remaining overlap branch.
 #[tokio::test]
 async fn same_dep_in_dev_and_optional_dependencies_dedupes() {
     let pmap = make_packument("p-map", &["7.0.4"], "7.0.4");
@@ -7706,7 +7707,7 @@ async fn same_dep_in_dev_and_optional_dependencies_dedupes() {
         "p-map must appear once in root deps, got {root:?}"
     );
     assert_eq!(root[0].name, "p-map");
-    assert_eq!(root[0].dep_type, DepType::Dev);
+    assert_eq!(root[0].dep_type, DepType::Optional);
 }
 
 #[test]
@@ -9862,6 +9863,113 @@ async fn optional_dep_with_no_matching_version_is_skipped() {
         .expect("an optional dep with no matching version must not fail the resolve");
     assert!(graph_has_package(&graph, "p-map", "7.0.4"));
     assert!(!graph_has_package(&graph, "native-binding", "1.0.3"));
+}
+
+/// `typescript@7.1.1-rc` lists its 21 platform bindings in both
+/// `dependencies` and `optionalDependencies`, and one binding had no
+/// `7.1.1-rc` on npm. A name in both maps is one optional edge (npm and
+/// pnpm), so the missing binding is skipped and the parent records the
+/// present one as optional. The packument is built directly rather than
+/// parsed, so this pins the resolver's own rule, not just the parser's.
+#[tokio::test]
+async fn transitive_dep_listed_in_both_maps_is_optional() {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:1/",
+    ));
+    let mut resolver = Resolver::new(client);
+    let mut parent = make_packument("tsc-like", &["1.0.0"], "1.0.0");
+    let meta = parent.versions.get_mut("1.0.0").unwrap();
+    for binding in ["bind-here", "bind-missing"] {
+        meta.dependencies
+            .insert(binding.to_string(), "1.0.0".to_string());
+        meta.optional_dependencies
+            .insert(binding.to_string(), "1.0.0".to_string());
+    }
+    resolver.cache.insert("tsc-like".to_string(), parent);
+    resolver.cache.insert(
+        "bind-here".to_string(),
+        make_packument("bind-here", &["1.0.0"], "1.0.0"),
+    );
+    resolver.cache.insert(
+        "bind-missing".to_string(),
+        make_packument("bind-missing", &["0.9.0", "1.1.0-beta"], "0.9.0"),
+    );
+
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .insert("tsc-like".to_string(), "1.0.0".to_string());
+
+    let graph = resolver
+        .resolve(&manifest, None)
+        .await
+        .expect("a binding listed in both maps is optional, so its missing version is skipped");
+    assert!(graph_has_package(&graph, "bind-here", "1.0.0"));
+    assert!(!graph_has_package_named(&graph, "bind-missing"));
+    let parent = graph
+        .packages
+        .values()
+        .find(|pkg| pkg.name == "tsc-like")
+        .unwrap();
+    assert!(parent.optional_dependencies.contains_key("bind-here"));
+    assert!(!parent.dependencies.contains_key("bind-missing"));
+    assert!(!parent.optional_dependencies.contains_key("bind-missing"));
+}
+
+/// The importer follows the same rule: a name in both `dependencies` and
+/// `optionalDependencies` is an optional direct dep, as pnpm's
+/// `getWantedDependencies` makes it.
+#[tokio::test]
+async fn root_dep_listed_in_both_maps_is_optional() {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:1/",
+    ));
+    let mut resolver = Resolver::new(client);
+    resolver.cache.insert(
+        "native-binding".to_string(),
+        make_packument("native-binding", &["1.1.0"], "1.1.0"),
+    );
+    let mut manifest = PackageJson::default();
+    for map in [
+        &mut manifest.dependencies,
+        &mut manifest.optional_dependencies,
+    ] {
+        map.insert("native-binding".to_string(), "1.0.3".to_string());
+    }
+
+    let graph = resolver
+        .resolve(&manifest, None)
+        .await
+        .expect("an optional direct dep with no matching version must not fail the resolve");
+    assert!(graph.importers.get(".").is_none_or(Vec::is_empty));
+}
+
+/// A prerelease range is asking about the prerelease line, so the
+/// diagnostic lists prereleases rather than only the stables.
+#[test]
+fn no_match_for_a_prerelease_range_lists_prereleases() {
+    let packument = make_packument(
+        "@typescript/typescript-sunos-x64",
+        &["7.0.1-rc", "7.0.2", "7.1.0-beta"],
+        "7.0.2",
+    );
+    let task = ResolveTask::root(
+        "@typescript/typescript-sunos-x64".to_string(),
+        "7.1.1-rc".to_string(),
+        DepType::Production,
+        ".".to_string(),
+    );
+    let details = crate::error::build_no_match(&task, &packument);
+    assert_eq!(details.available, ["7.1.0-beta", "7.0.2", "7.0.1-rc"]);
+
+    let task = ResolveTask::root(
+        "@typescript/typescript-sunos-x64".to_string(),
+        "^7.1.0".to_string(),
+        DepType::Production,
+        ".".to_string(),
+    );
+    let details = crate::error::build_no_match(&task, &packument);
+    assert_eq!(details.available, ["7.0.2"]);
 }
 
 /// The skip above is scoped to optional deps — a required dep whose range

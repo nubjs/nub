@@ -62,10 +62,12 @@ impl PrimerPackument {
 
 impl PrimerVersionMetadata {
     fn to_version_metadata(&self, name: &str, version: &str) -> VersionMetadata {
+        let mut dependencies = self.dependencies.clone();
+        aube_registry::drop_optional_overlap(&mut dependencies, &self.optional_dependencies);
         VersionMetadata {
             name: name.to_owned(),
             version: version.to_owned(),
-            dependencies: self.dependencies.clone(),
+            dependencies,
             dev_dependencies: BTreeMap::new(),
             peer_dependencies: self.peer_dependencies.clone(),
             peer_dependencies_meta: self
