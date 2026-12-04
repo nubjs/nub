@@ -8637,6 +8637,174 @@ fn a_peer_cycle_keeps_its_providers_bare() {
     );
 }
 
+// `plugin` depends on `utils`, which peers on `resolver`, which peers back on
+// `plugin`: the shape of `eslint-plugin-import`, `eslint-module-utils` and
+// `eslint-import-resolver-typescript`. pnpm names both cycle members bare in
+// every key, `utils`'s included, though `utils` is not on the cycle.
+#[test]
+fn a_package_on_a_peer_cycle_is_named_bare_from_outside_it_too() {
+    let plugin = mk_locked(
+        "plugin",
+        "1.0.0",
+        &[("utils", "1.0.0")],
+        &[("eslint", "^1")],
+    );
+    let utils = mk_locked("utils", "1.0.0", &[], &[("resolver", "^1")]);
+    let resolver = mk_locked(
+        "resolver",
+        "1.0.0",
+        &[],
+        &[("eslint", "^1"), ("plugin", "^1")],
+    );
+    let eslint = mk_locked("eslint", "1.0.0", &[], &[]);
+    let graph = root_graph(
+        vec![plugin, utils, resolver, eslint],
+        &[
+            ("eslint", "1.0.0"),
+            ("plugin", "1.0.0"),
+            ("resolver", "1.0.0"),
+        ],
+    );
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
+        .expect("test graph should converge");
+    let keys: BTreeSet<&str> = out.packages.keys().map(String::as_str).collect();
+    for key in [
+        "plugin@1.0.0(eslint@1.0.0)(resolver@1.0.0)",
+        "resolver@1.0.0(eslint@1.0.0)(plugin@1.0.0)",
+        "utils@1.0.0(resolver@1.0.0)",
+    ] {
+        assert!(keys.contains(key), "{key} missing from {keys:#?}");
+    }
+}
+
+// Named bare, `resolver` no longer says which ESLint it peers on, so `utils`
+// takes that peer into its own key: each workspace member keeps the `utils` that
+// leads to its own ESLint, as pnpm 11.29.0 writes them.
+#[test]
+fn a_bare_cycle_member_keeps_each_workspace_member_on_its_own_peers() {
+    let plugin = mk_locked("plugin", "1.0.0", &[("utils", "1.0.0")], &[("eslint", "*")]);
+    let utils = mk_locked("utils", "1.0.0", &[], &[("resolver", "^1")]);
+    let resolver = mk_locked(
+        "resolver",
+        "1.0.0",
+        &[],
+        &[("eslint", "*"), ("plugin", "^1")],
+    );
+    let member = |eslint: &str| -> Vec<DirectDep> {
+        [
+            ("eslint", eslint),
+            ("plugin", "1.0.0"),
+            ("resolver", "1.0.0"),
+        ]
+        .iter()
+        .map(|(name, version)| DirectDep {
+            name: (*name).to_string(),
+            dep_path: format!("{name}@{version}"),
+            dep_type: DepType::Production,
+            specifier: Some((*version).to_string()),
+        })
+        .collect()
+    };
+    let graph = LockfileGraph {
+        importers: BTreeMap::from([
+            ("packages/a".to_string(), member("1.0.0")),
+            ("packages/b".to_string(), member("2.0.0")),
+        ]),
+        packages: [
+            plugin,
+            utils,
+            resolver,
+            mk_locked("eslint", "1.0.0", &[], &[]),
+            mk_locked("eslint", "2.0.0", &[], &[]),
+        ]
+        .into_iter()
+        .map(|p| (p.dep_path.clone(), p))
+        .collect(),
+        ..Default::default()
+    };
+    for dedupe_peers in [false, true] {
+        let options = PeerContextOptions {
+            dedupe_peers,
+            ..PeerContextOptions::default()
+        };
+        let out = apply_peer_contexts(graph.clone(), &options).expect("test graph should converge");
+        let edge = |key: &str, name: &str| -> String {
+            let pkg = out
+                .packages
+                .get(key)
+                .unwrap_or_else(|| panic!("{key} missing from {:#?}", out.packages.keys()));
+            let tail = pkg
+                .dependencies
+                .get(name)
+                .unwrap_or_else(|| panic!("{key} has no {name} edge"));
+            format!("{name}@{tail}")
+        };
+        for (importer, eslint) in [
+            ("packages/a", "eslint@1.0.0"),
+            ("packages/b", "eslint@2.0.0"),
+        ] {
+            let plugin = &out.importers[importer]
+                .iter()
+                .find(|d| d.name == "plugin")
+                .unwrap()
+                .dep_path;
+            let utils = edge(plugin, "utils");
+            let resolver = edge(&utils, "resolver");
+            assert_eq!(
+                edge(&resolver, "eslint"),
+                eslint,
+                "{importer}: {utils} -> {resolver}"
+            );
+            if !dedupe_peers {
+                assert!(utils.contains(&format!("({eslint})")), "{utils}");
+                assert!(utils.contains("(resolver@1.0.0)"), "{utils}");
+            }
+        }
+    }
+}
+
+// `plugin` also peers on `resolver` directly, so the first pass already writes
+// the two members of the cycle bare in each other's keys. The cycle still counts:
+// `utils` names `resolver` bare, and its edge keeps the full key.
+#[test]
+fn a_direct_peer_cycle_is_named_bare_from_outside_it_too() {
+    let plugin = mk_locked(
+        "plugin",
+        "1.0.0",
+        &[("utils", "1.0.0")],
+        &[("eslint", "^1"), ("resolver", "^1")],
+    );
+    let utils = mk_locked("utils", "1.0.0", &[], &[("resolver", "^1")]);
+    let resolver = mk_locked(
+        "resolver",
+        "1.0.0",
+        &[],
+        &[("eslint", "^1"), ("plugin", "^1")],
+    );
+    let eslint = mk_locked("eslint", "1.0.0", &[], &[]);
+    let graph = root_graph(
+        vec![plugin, utils, resolver, eslint],
+        &[
+            ("eslint", "1.0.0"),
+            ("plugin", "1.0.0"),
+            ("resolver", "1.0.0"),
+        ],
+    );
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
+        .expect("test graph should converge");
+    let utils = out
+        .packages
+        .get("utils@1.0.0(resolver@1.0.0)")
+        .unwrap_or_else(|| panic!("{:#?}", out.packages.keys()));
+    let resolver = format!("resolver@{}", utils.dependencies["resolver"]);
+    assert!(
+        out.packages.contains_key(&resolver),
+        "{resolver} missing from {:#?}",
+        out.packages.keys()
+    );
+    assert_ne!(resolver, "resolver@1.0.0", "the edge keeps the full key");
+}
+
 // A `file:` peer shows its manifest version in a suffix, which is also the key
 // of a registry copy elsewhere in the workspace. Expanding that segment must not
 // look the registry copy up: the local member keeps its own `a` variant, linked
