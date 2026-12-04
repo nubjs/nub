@@ -1788,10 +1788,12 @@ impl<'a> ResolveDriver<'a> {
         // (supports-color, usually) is left unresolved and surfaces under
         // `transitivePeerDependencies`.
         let mut peer_deps = version_meta.peer_dependencies.clone();
+        let mut meta_only_peers = BTreeSet::new();
         for name in version_meta.peer_dependencies_meta.keys() {
-            peer_deps
-                .entry(name.clone())
-                .or_insert_with(|| "*".to_string());
+            if !peer_deps.contains_key(name) {
+                peer_deps.insert(name.clone(), "*".to_string());
+                meta_only_peers.insert(name.clone());
+            }
         }
         let peer_meta: BTreeMap<String, aube_lockfile::PeerDepMeta> = version_meta
             .peer_dependencies_meta
@@ -1837,6 +1839,7 @@ impl<'a> ResolveDriver<'a> {
                 optional_dependencies: BTreeMap::new(),
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_meta,
+                meta_only_peers,
                 dep_path: dep_path.clone(),
                 local_source: None,
                 os: version_meta.os.iter().cloned().collect(),
@@ -2360,10 +2363,12 @@ impl<'a> ResolveDriver<'a> {
             .collect();
         // Meta-only peers resolve like `"*"`, matching the registry path.
         let mut peer_deps = peer_dependencies;
+        let mut meta_only_peers = BTreeSet::new();
         for name in peer_dependencies_meta.keys() {
-            peer_deps
-                .entry(name.clone())
-                .or_insert_with(|| "*".to_string());
+            if !peer_deps.contains_key(name) {
+                peer_deps.insert(name.clone(), "*".to_string());
+                meta_only_peers.insert(name.clone());
+            }
         }
         let dep_path = local.dep_path(&task.name);
         let linked_name = task.name.clone();
@@ -2428,6 +2433,7 @@ impl<'a> ResolveDriver<'a> {
                     local_source: Some(local.clone()),
                     peer_dependencies: peer_deps.clone(),
                     peer_dependencies_meta,
+                    meta_only_peers,
                     os: os.clone(),
                     cpu: cpu.clone(),
                     libc: libc.clone(),
@@ -3278,6 +3284,7 @@ impl<'a> ResolveDriver<'a> {
                     optional_dependencies: BTreeMap::new(),
                     peer_dependencies: locked_pkg.peer_dependencies.clone(),
                     peer_dependencies_meta: locked_pkg.peer_dependencies_meta.clone(),
+                    meta_only_peers: locked_pkg.meta_only_peers.clone(),
                     dep_path: dep_path.clone(),
                     local_source: locked_pkg.local_source.clone(),
                     os: locked_pkg.os.clone(),

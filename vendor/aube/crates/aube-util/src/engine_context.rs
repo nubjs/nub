@@ -207,6 +207,11 @@ pub struct EngineContext {
     /// posture on or off.
     pub npmrc_settings_allowlist: bool,
 
+    /// Whether a fresh resolve supplies an optional peer that a package names
+    /// only in `peerDependenciesMeta` from elsewhere in the graph, as pnpm 11
+    /// does. An embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
+    pub hoist_meta_only_peers: bool,
+
     /// Whether the invoking package's `.npmrc` layers over the workspace
     /// root's; see [`WorkspaceNpmrc`]. Both layers are project-scope, so both
     /// keep the project trust tier.
@@ -503,6 +508,7 @@ impl Default for EngineContext {
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,
             npmrc_settings_allowlist: false,
+            hoist_meta_only_peers: true,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
             invocation_dir: None,
             read_yarn_config: false,

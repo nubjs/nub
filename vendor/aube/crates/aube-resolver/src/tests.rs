@@ -8895,6 +8895,62 @@ fn meta_only_optional_peer_stays_bare_in_a_graph_without_the_peer() {
     }
 }
 
+// pnpm 11 supplies an optional peer that a package names only in
+// `peerDependenciesMeta` (debug's `supports-color`) from elsewhere in the graph;
+// pnpm 9 and 10 supply only the optional peers `peerDependencies` declares.
+#[test]
+fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
+    let mut debug = mk_locked("debug", "4.4.3", &[], &[("supports-color", "*")]);
+    debug.peer_dependencies_meta.insert(
+        "supports-color".to_string(),
+        aube_lockfile::PeerDepMeta { optional: true },
+    );
+    debug.meta_only_peers.insert("supports-color".to_string());
+    let mut lint = mk_locked("lint", "1.0.0", &[], &[("typescript", "*")]);
+    lint.peer_dependencies_meta.insert(
+        "typescript".to_string(),
+        aube_lockfile::PeerDepMeta { optional: true },
+    );
+    let packages = vec![
+        mk_locked(
+            "app",
+            "1.0.0",
+            &[("debug", "4.4.3"), ("lint", "1.0.0")],
+            &[],
+        ),
+        debug,
+        lint,
+        mk_locked("color", "1.0.0", &[("supports-color", "7.2.0")], &[]),
+        mk_locked("supports-color", "7.2.0", &[], &[]),
+        mk_locked("tools", "1.0.0", &[("typescript", "5.9.3")], &[]),
+        mk_locked("typescript", "5.9.3", &[], &[]),
+    ];
+    let keys = |hoist_meta_only_peers: bool| {
+        let options = PeerContextOptions {
+            hoist_meta_only_peers,
+            ..PeerContextOptions::default()
+        };
+        let graph = root_graph(
+            packages.clone(),
+            &[("app", "1.0.0"), ("color", "1.0.0"), ("tools", "1.0.0")],
+        );
+        let graph = hoist_missing_peers(graph, &mut AutoInstalledPeers::new(), &options, true);
+        let out = apply_peer_contexts(graph, &options).expect("should converge");
+        out.packages.into_keys().collect::<BTreeSet<_>>()
+    };
+    let pnpm11 = keys(true);
+    assert!(
+        pnpm11.contains("debug@4.4.3(supports-color@7.2.0)"),
+        "{pnpm11:#?}"
+    );
+    let pnpm10 = keys(false);
+    assert!(pnpm10.contains("debug@4.4.3"), "{pnpm10:#?}");
+    assert!(
+        pnpm10.contains("lint@1.0.0(typescript@5.9.3)"),
+        "a declared optional peer is still supplied: {pnpm10:#?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // direct_dep_info
 // ---------------------------------------------------------------------------
