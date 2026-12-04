@@ -31,9 +31,9 @@
 //!   pnpm).
 //! - **Otherwise** (nub identity, npm/yarn/bun compat, fresh) → the project
 //!   `.npmrc`, one `minimumReleaseAgeExclude[]=` line per package — the neutral
-//!   surface nub itself reads `minimumReleaseAge*` from. A comma list would read
-//!   back as one spec under a pnpm pin, where a plain `.npmrc` value is never
-//!   split, so nub writes the form every posture reads the same way. No pnpm
+//!   surface nub itself reads `minimumReleaseAge*` from. Earlier releases wrote
+//!   one comma list there, which still splits on its commas under every
+//!   posture, so either form reads back as the specs nub wrote. No pnpm
 //!   re-reads these projects' lockfiles, so pnpm's `.npmrc` blind spot is moot.
 //!   Brand-clean: `.npmrc` is the npm-shared config and the key is an unbranded
 //!   setting name.
@@ -173,18 +173,14 @@ fn write_npmrc(cwd: &Path, new_specs: &[String]) -> anyhow::Result<bool> {
     let mut edit = NpmrcEdit::load(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // Existing value is last-write-wins at read time; merge into the last
-    // occurrence and rewrite it as `key[]=` lines. A plain line splits on its
-    // commas, which is how earlier releases wrote it here; pnpm keeps a plain
-    // value whole, so a pnpm project without a workspace yaml or lockfile
-    // reads only the `[]` form back as several specs.
+    // occurrence and rewrite it as `key[]=` lines. A plain line is the comma
+    // list earlier releases wrote here.
     let entries = edit.entries();
-    let entry = aube_settings::values::npmrc_list_entry(EXCLUDE_KEY, &entries);
-    let existing = entry
+    let existing = aube_settings::values::npmrc_list_entry(EXCLUDE_KEY, &entries)
         .map(|(key, raw)| aube_settings::values::npmrc_list_entry_items(key, raw, false))
         .unwrap_or_default();
-    let legacy = entry.is_some_and(|(key, _)| !key.ends_with("[]")) && existing.len() > 1;
     let merged = merge_package_version_specs(&existing, new_specs);
-    if !legacy && merged == merge_package_version_specs(&existing, &[]) {
+    if merged == merge_package_version_specs(&existing, &[]) {
         return Ok(false);
     }
     edit.set_list(EXCLUDE_KEY, &merged);
@@ -526,18 +522,11 @@ mod tests {
             "minimumReleaseAgeExclude[]=is-number@6.0.0\nminimumReleaseAgeExclude[]=is-odd@3.0.1\nminimumReleaseAgeExclude[]=fresh@2.0.0\n"
         );
 
-        // Recording specs a comma list already holds still rewrites it.
-        std::fs::write(
-            &npmrc,
-            "minimumReleaseAgeExclude=is-number@6.0.0,is-odd@3.0.1\n",
-        )
-        .unwrap();
-        assert!(write_npmrc(dir.path(), &["is-odd@3.0.1".to_string()]).unwrap());
-        assert_eq!(
-            std::fs::read_to_string(&npmrc).unwrap(),
-            "minimumReleaseAgeExclude[]=is-number@6.0.0\nminimumReleaseAgeExclude[]=is-odd@3.0.1\n"
-        );
+        // Recording specs a comma list already holds leaves it as it is.
+        let legacy = "minimumReleaseAgeExclude=is-number@6.0.0,is-odd@3.0.1\n";
+        std::fs::write(&npmrc, legacy).unwrap();
         assert!(!write_npmrc(dir.path(), &["is-odd@3.0.1".to_string()]).unwrap());
+        assert_eq!(std::fs::read_to_string(&npmrc).unwrap(), legacy);
     }
 
     #[test]

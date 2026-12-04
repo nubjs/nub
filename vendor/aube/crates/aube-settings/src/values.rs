@@ -528,9 +528,18 @@ pub fn npmrc_list_entry_items(key: &str, raw: &str, verbatim: bool) -> Vec<Strin
     }
 }
 
-/// [`npmrc_list_entry_items`] under the engine context's `npmrc_lists_verbatim`.
-pub fn npmrc_list_items(key: &str, raw: &str) -> Vec<String> {
-    npmrc_list_entry_items(key, raw, aube_util::engine_context().npmrc_lists_verbatim)
+/// Lists whose plain `.npmrc` value splits on its commas even under
+/// `npmrc_lists_verbatim`. Nub's age gate recorded its exclusions in `.npmrc`
+/// as one comma list, pnpm projects included, so keeping that line whole would
+/// drop every exclusion in it.
+const NPMRC_COMMA_LISTS: &[&str] = &["minimumReleaseAgeExclude"];
+
+/// [`npmrc_list_entry_items`] for `setting` under the engine context's
+/// `npmrc_lists_verbatim`.
+pub fn npmrc_list_items(setting: &str, key: &str, raw: &str) -> Vec<String> {
+    let verbatim =
+        aube_util::engine_context().npmrc_lists_verbatim && !NPMRC_COMMA_LISTS.contains(&setting);
+    npmrc_list_entry_items(key, raw, verbatim)
 }
 
 /// Resolve a `list<string>` setting from `.npmrc` entries. A plain value is a
@@ -550,7 +559,7 @@ pub(crate) fn string_list_from_ini(
     entries: &[(String, String)],
 ) -> Option<Vec<String>> {
     let (key, raw) = npmrc_list_entry(setting, entries)?;
-    Some(npmrc_list_items(key, raw))
+    Some(npmrc_list_items(setting, key, raw))
 }
 
 /// `entries` with each folded list keyed by its setting again, for a reader
