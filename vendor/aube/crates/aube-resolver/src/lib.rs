@@ -241,6 +241,10 @@ pub struct Resolver {
     /// full `(react@18.2.0)` form. Shorter dep_paths at the cost of
     /// peer-name fidelity in the snapshot. Defaults to false.
     dedupe_peers: bool,
+    /// See [`PeerContextOptions::hoist_meta_only_peers`]. With it off, a
+    /// lockfile package that may hold such a peer also goes back to its
+    /// packument, since a lockfile records one like a declared `*` peer.
+    hoist_meta_only_peers: bool,
     /// pnpm's `resolve-peers-from-workspace-root`. When true (pnpm's
     /// default), an importer's unresolved peer can be satisfied by a
     /// dependency declared in the root importer's `package.json`, even

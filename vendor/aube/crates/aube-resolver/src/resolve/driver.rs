@@ -3143,6 +3143,24 @@ impl<'a> ResolveDriver<'a> {
             return true;
         }
         let version = locked_pkg.version.clone();
+        // pnpm 9 and 10 never supply a peer a package names only in
+        // `peerDependenciesMeta`, and they tell one apart by reading the package's
+        // own manifest whenever its lockfile entry lists peers. A lockfile records
+        // such a peer as an optional `*` peer, the same as a declared one, so a
+        // package holding one goes back to its packument, keeping this version.
+        if !self.resolver.hoist_meta_only_peers
+            && locked_pkg.local_source.is_none()
+            && locked_pkg.peer_dependencies.iter().any(|(peer, range)| {
+                range == "*"
+                    && locked_pkg
+                        .peer_dependencies_meta
+                        .get(peer)
+                        .is_some_and(|meta| meta.optional)
+            })
+        {
+            task.range = version;
+            return false;
+        }
         // Reuse reads a registry package's dependencies back from its lockfile
         // edges, which hold what each one resolved to, not the range it declares.
         // A version stands in for the range. A source an override put there does

@@ -482,7 +482,7 @@ pub fn hoist_missing_peers(
         let path_only = probe_peer_pass(&graph, options, require_providers_on_path);
         let mut additions = hoistable_peers(&graph, &path_only, false, options);
         if additions.is_empty() && auto_install_peers {
-            additions = parent_provided_peers(&graph, &path_only);
+            additions = parent_provided_peers(&graph, &path_only, options);
         }
         if additions.is_empty() {
             let bound = probe_peer_pass(&graph, options, |_| {});
@@ -596,16 +596,25 @@ fn hoistable_peers(
 /// `path_only`, where nothing but the path provides a required peer. A package
 /// elsewhere under the importer that misses one takes that version ahead of the
 /// highest in the graph. pnpm keeps whichever parent it reached last, which depends
-/// on its traversal; several versions here give the highest.
+/// on its traversal; several versions here give the highest. A peer named only in
+/// `peerDependenciesMeta` counts only with
+/// [`PeerContextOptions::hoist_meta_only_peers`].
 fn parent_provided_peers(
     graph: &LockfileGraph,
     path_only: &LockfileGraph,
+    options: &PeerContextOptions,
 ) -> BTreeMap<String, Vec<DirectDep>> {
     let mut additions: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
     for (importer_path, roots) in &path_only.importers {
         let mut bound: BTreeMap<&str, Vec<&LockedPackage>> = BTreeMap::new();
         for pkg in reachable(path_only, roots) {
+            let declared = graph.packages.get(canonical_tail(&pkg.dep_path));
             for peer in pkg.peer_dependencies.keys() {
+                if !options.hoist_meta_only_peers
+                    && declared.is_some_and(|pkg| pkg.meta_only_peers.contains(peer))
+                {
+                    continue;
+                }
                 let provider = pkg.dependencies.get(peer).and_then(|tail| {
                     graph
                         .packages

@@ -8951,6 +8951,122 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
     );
 }
 
+// Mocha's own debug binds Mocha's supports-color. pnpm 9 and 10 stop there; the
+// top-level debug names supports-color only in `peerDependenciesMeta`, so it
+// stays bare rather than taking the version its nested copy bound.
+#[test]
+fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
+    let meta_only_debug = |version: &str| {
+        let mut debug = mk_locked("debug", version, &[], &[("supports-color", "*")]);
+        debug.peer_dependencies_meta.insert(
+            "supports-color".to_string(),
+            aube_lockfile::PeerDepMeta { optional: true },
+        );
+        debug.meta_only_peers.insert("supports-color".to_string());
+        debug
+    };
+    let packages = vec![
+        meta_only_debug("4.4.3"),
+        meta_only_debug("4.3.4"),
+        mk_locked(
+            "mocha",
+            "10.2.0",
+            &[("debug", "4.3.4"), ("supports-color", "8.1.1")],
+            &[],
+        ),
+        mk_locked("supports-color", "8.1.1", &[], &[]),
+    ];
+    let keys = |hoist_meta_only_peers: bool| {
+        let options = PeerContextOptions {
+            hoist_meta_only_peers,
+            ..PeerContextOptions::default()
+        };
+        let graph = root_graph(packages.clone(), &[("debug", "4.4.3"), ("mocha", "10.2.0")]);
+        let graph = hoist_missing_peers(graph, &mut AutoInstalledPeers::new(), &options, true);
+        let out = apply_peer_contexts(graph, &options).expect("should converge");
+        out.packages.into_keys().collect::<BTreeSet<_>>()
+    };
+    let pnpm10 = keys(false);
+    assert!(pnpm10.contains("debug@4.4.3"), "{pnpm10:#?}");
+    assert!(
+        pnpm10.contains("debug@4.3.4(supports-color@8.1.1)"),
+        "{pnpm10:#?}"
+    );
+    let pnpm11 = keys(true);
+    assert!(
+        pnpm11.contains("debug@4.4.3(supports-color@8.1.1)"),
+        "{pnpm11:#?}"
+    );
+}
+
+// A lockfile records debug's meta-only `supports-color` as an optional `*` peer,
+// the same as a declared one. Adding a dependency and resolving again must not
+// turn it into a peer pnpm 9 and 10 supply from chalk's copy.
+#[tokio::test]
+async fn a_meta_only_peer_read_back_from_a_lockfile_stays_unsupplied_for_pnpm_10() {
+    let mut debug = make_packument("debug", &["4.4.3"], "4.4.3");
+    debug
+        .versions
+        .get_mut("4.4.3")
+        .unwrap()
+        .peer_dependencies_meta
+        .insert(
+            "supports-color".to_string(),
+            aube_registry::PeerDepMeta { optional: true },
+        );
+    let mut chalk = make_packument("chalk", &["4.1.2"], "4.1.2");
+    chalk
+        .versions
+        .get_mut("4.1.2")
+        .unwrap()
+        .dependencies
+        .insert("supports-color".to_string(), "^7.1.0".to_string());
+    let packuments = [
+        debug,
+        chalk,
+        make_packument("supports-color", &["7.2.0"], "7.2.0"),
+        make_packument("picocolors", &["1.1.1"], "1.1.1"),
+    ];
+    let resolve = |deps: &[&str], existing: Option<LockfileGraph>| {
+        let client = Arc::new(aube_registry::client::RegistryClient::new(
+            "http://127.0.0.1:0",
+        ));
+        let mut resolver = Resolver::new(client).with_hoist_meta_only_peers(false);
+        for packument in &packuments {
+            resolver
+                .cache
+                .insert(packument.name.clone(), packument.clone());
+        }
+        let mut manifest = PackageJson::default();
+        for dep in deps {
+            manifest
+                .dependencies
+                .insert((*dep).to_string(), "*".to_string());
+        }
+        async move {
+            resolver
+                .resolve(&manifest, existing.as_ref())
+                .await
+                .expect("resolve failed")
+        }
+    };
+
+    let first = resolve(&["debug", "chalk"], None).await;
+    assert!(first.packages.contains_key("debug@4.4.3"), "{:#?}", first.packages.keys());
+    // What a lockfile read gives back: no record of which peers were meta-only.
+    let mut existing = first;
+    for pkg in existing.packages.values_mut() {
+        pkg.meta_only_peers.clear();
+    }
+
+    let second = resolve(&["debug", "chalk", "picocolors"], Some(existing)).await;
+    assert!(
+        second.packages.contains_key("debug@4.4.3"),
+        "{:#?}",
+        second.packages.keys()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // direct_dep_info
 // ---------------------------------------------------------------------------

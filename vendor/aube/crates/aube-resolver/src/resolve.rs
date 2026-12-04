@@ -204,7 +204,7 @@ impl Resolver {
             dedupe_peers: self.dedupe_peers,
             resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
             peers_suffix_max_length: self.peers_suffix_max_length,
-            hoist_meta_only_peers: aube_util::engine_context().hoist_meta_only_peers,
+            hoist_meta_only_peers: self.hoist_meta_only_peers,
         };
         let _diag_peer =
             aube_util::diag::Span::new(aube_util::diag::Category::Resolver, "peer_context_apply");

@@ -51,6 +51,7 @@ impl Resolver {
             peers_suffix_max_length: 1000,
             dedupe_peer_dependents: true,
             dedupe_peers: false,
+            hoist_meta_only_peers: aube_util::engine_context().hoist_meta_only_peers,
             resolve_peers_from_workspace_root: true,
             registry_supports_time_field: false,
             force_metadata_primer: false,
@@ -100,6 +101,7 @@ impl Resolver {
                 peers_suffix_max_length: 1000,
                 dedupe_peer_dependents: true,
                 dedupe_peers: false,
+                hoist_meta_only_peers: aube_util::engine_context().hoist_meta_only_peers,
                 resolve_peers_from_workspace_root: true,
                 registry_supports_time_field: false,
                 force_metadata_primer: false,
@@ -206,6 +208,14 @@ impl Resolver {
     /// command.
     pub fn with_dedupe_peers(mut self, value: bool) -> Self {
         self.dedupe_peers = value;
+        self
+    }
+
+    /// Whether a fresh resolve supplies a peer a package names only in
+    /// `peerDependenciesMeta`, as pnpm 11 does. Defaults to the engine
+    /// context, which an embedder mirroring pnpm 9 or 10 sets `false`.
+    pub fn with_hoist_meta_only_peers(mut self, value: bool) -> Self {
+        self.hoist_meta_only_peers = value;
         self
     }
 
