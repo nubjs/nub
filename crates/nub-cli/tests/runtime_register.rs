@@ -241,9 +241,9 @@ fn node_version(node: &Path) -> [u32; 2] {
 /// releases between run it through Nub. It is TypeScript with an enum, takes a value
 /// through a tsconfig alias, and imports what Node's default load serves: a CommonJS and
 /// an ES module file and package, JSON, a builtin, a `data:` URL and WebAssembly. Its
-/// imports resolve as imports: a dual package gives its `import` build, an import-only
-/// package resolves, a query stays on the URL, and a missing package is
-/// `ERR_MODULE_NOT_FOUND`.
+/// imports resolve as imports (a dual package's `import` build, an import-only package,
+/// a query kept on the URL), and what Node refuses keeps Node's error. Registered at run
+/// time after another hook, that hook resolves its imports, as Node's chaining promises.
 #[test]
 fn a_hook_module_registered_from_a_preload_gets_nubs_hooks() {
     let dir = tempfile::tempdir().unwrap();
@@ -297,6 +297,12 @@ fn a_hook_module_registered_from_a_preload_gets_nubs_hooks() {
         "export default 'dual-import';\n",
     );
     write(root, "rel.mjs", "export default 'rel';\n");
+    write(root, "unknown.foo", "rel\n");
+    write(
+        root,
+        "alias.mjs",
+        "export async function resolve(s, c, next) { return next(s.startsWith('@hooks/') ? './' + s.slice(7) + '.mjs' : s, c); }\n",
+    );
     write(
         root,
         "query.mjs",
@@ -320,10 +326,13 @@ import dual from "dual-pkg";
 import importOnly from "import-pkg";
 import query from "./query.mjs?v=1";
 const wasm = await import("./empty.wasm");
+const aliased = await import("@hooks/rel").then((m) => m.default, (err) => err.code);
 const missing = await import("missing-pkg").catch((err) => err.code);
+const missingFile = await import(new URL("./missing.mjs", import.meta.url).href).catch((err) => err.code);
+const unknown = await import("./unknown.foo").catch((err) => err.code);
 enum Kind { Virtual = "virtual" }
 const line: string = [Kind.Virtual, rel, relCjs, esmPkg, cjsPkg, data.n, typeof sep, fromData,
-  dual, importOnly, query, typeof wasm, missing].join(" ");
+  dual, importOnly, query, typeof wasm, aliased, missing, missingFile, unknown].join(" ");
 export async function resolve(specifier: string, context: object, next: Function) {
   return specifier === key
     ? { url: "data:text/javascript,console.log(" + JSON.stringify(line) + ")", shortCircuit: true }
@@ -337,6 +346,11 @@ export async function resolve(specifier: string, context: object, next: Function
         "require('node:module').register('./hooks.mts', require('node:url').pathToFileURL(__filename));\n",
     );
     write(root, "main.mjs", "import 'virtual:x';\n");
+    write(
+        root,
+        "chain.mjs",
+        "import { register } from 'node:module';\nregister('./alias.mjs', import.meta.url);\nregister('./hooks.mts', import.meta.url);\nawait import('virtual:x');\n",
+    );
     let nub = PathBuf::from(env!("CARGO_BIN_EXE_nub"));
     for (name, node_dir) in nodes() {
         let node = node_dir
@@ -356,24 +370,28 @@ export async function resolve(specifier: string, context: object, next: Function
             );
             continue;
         }
-        let actual = run(
-            &nub,
-            node_dir.as_deref(),
-            root,
-            &["--require", "./preload.cjs", "main.mjs"],
-            None,
-        );
-        assert_eq!(
+        for (args, aliased) in [
             (
-                actual.status.code(),
-                String::from_utf8_lossy(&actual.stdout).as_ref()
+                &["--require", "./preload.cjs", "main.mjs"][..],
+                "ERR_MODULE_NOT_FOUND",
             ),
-            (
-                Some(0),
-                "virtual rel rel-cjs esm-pkg cjs-pkg 1 string data-url dual-import import-pkg ?v=1 object ERR_MODULE_NOT_FOUND\n"
-            ),
-            "{name}: stderr: {}",
-            String::from_utf8_lossy(&actual.stderr)
-        );
+            (&["chain.mjs"][..], "rel"),
+        ] {
+            let actual = run(&nub, node_dir.as_deref(), root, args, None);
+            assert_eq!(
+                (
+                    actual.status.code(),
+                    String::from_utf8_lossy(&actual.stdout).into_owned()
+                ),
+                (
+                    Some(0),
+                    format!(
+                        "virtual rel rel-cjs esm-pkg cjs-pkg 1 string data-url dual-import import-pkg ?v=1 object {aliased} ERR_MODULE_NOT_FOUND ERR_MODULE_NOT_FOUND ERR_UNKNOWN_FILE_EXTENSION\n"
+                    )
+                ),
+                "{name} {args:?}: stderr: {}",
+                String::from_utf8_lossy(&actual.stderr)
+            );
+        }
     }
 }

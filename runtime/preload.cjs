@@ -164,14 +164,17 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
   // throw a bogus ERR_REQUIRE_ESM on every ESM `.ts` entry on 22.15–22.17 (where
   // process.features.typescript is still false) — so it must stay off here. On
   // 22.18+/24+ this was already the behavior (native-TS → false); now it's uniform.
-  const { resolve, load } = common.makeHooks(core, watchReporting);
-  // A user's `module.register` starts Node's hook thread, and Node runs the
-  // NODE_OPTIONS `--require` preloads there too, so these hooks also serve the user's
-  // hook module and what it imports (a TypeScript hook module needs them). Before
-  // nodejs/node#60380 (24.12, 25.2; never on 22.x) Node's default step under these hooks
-  // has no synchronous resolve or load in that thread, and `makeHooks` answers those
-  // itself (`isAsyncLoaderSyncStub`).
-  module_.registerHooks({ resolve, load });
+  // A user's `module.register` starts Node's hook thread, and Node runs the `--require`
+  // preloads there too, so Nub's hooks also serve the user's hook modules and their
+  // imports. Through 22.23, 24.11 and 25.1 (`nodeHookComposeBroken`), sync hooks in
+  // that thread find no default step to call, so there Nub's async hooks go first in
+  // the thread's own chain instead.
+  if (require("node:worker_threads").isInternalThread && common.nodeHookComposeBroken()) {
+    common.registerFirstInHookThread(core);
+  } else {
+    const { resolve, load } = common.makeHooks(core, watchReporting);
+    module_.registerHooks({ resolve, load });
+  }
   common.installCjsRequireHooks(core, false);
   // NOTE: no Yarn `.pnp.loader.mjs` registration. nub's own `resolve` hook already
   // routes PnP specifiers through `pnpapi.resolveRequest` (see makeHooks /
