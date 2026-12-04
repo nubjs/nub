@@ -212,6 +212,12 @@ pub struct EngineContext {
     /// does. An embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
     pub hoist_meta_only_peers: bool,
 
+    /// Whether a list setting's plain `key=value` line in a `.npmrc` file is
+    /// one element, as npm's `ini` reads it and pnpm keeps it:
+    /// `public-hoist-pattern=a,b` is the single pattern `a,b`. An embedder
+    /// playing pnpm sets it; off, the value splits on its commas.
+    pub npmrc_lists_verbatim: bool,
+
     /// Whether the invoking package's `.npmrc` layers over the workspace
     /// root's; see [`WorkspaceNpmrc`]. Both layers are project-scope, so both
     /// keep the project trust tier.
@@ -509,6 +515,7 @@ impl Default for EngineContext {
             read_pnpm_config_env_registry: false,
             npmrc_settings_allowlist: false,
             hoist_meta_only_peers: true,
+            npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
             invocation_dir: None,
             read_yarn_config: false,

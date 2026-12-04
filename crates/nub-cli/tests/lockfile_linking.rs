@@ -706,7 +706,7 @@ fn an_optional_peer_no_ancestor_provides_is_linked_in_the_shared_store() {
     for (settings, expected) in [
         ("", "color"),
         ("hoist=false\n", "none"),
-        ("hoist-pattern=*,!color\n", "none"),
+        ("hoist-pattern[]=*\nhoist-pattern[]=!color\n", "none"),
     ] {
         let control = project(false, settings);
         assert_eq!(
@@ -814,7 +814,7 @@ fn prune_keeps_what_public_hoist_pattern_hoists() {
         let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
         project.write(
             ".npmrc",
-            &format!("{npmrc}public-hoist-pattern=child,@app/ui\n"),
+            &format!("{npmrc}public-hoist-pattern[]=child\npublic-hoist-pattern[]=@app/ui\n"),
         );
         let manifest = json!({
             "name": "app", "version": "1.0.0", "private": true,
@@ -890,6 +890,46 @@ fn bracketed_public_hoist_pattern_lines_hoist_under_every_pnpm_major() {
             r#"["child","other"]"#,
             "pnpm {pnpm}"
         );
+    }
+}
+
+/// pnpm keeps a plain `.npmrc` list value whole: `child,other` is one pattern,
+/// and so is `["child","other"]`. Neither names a package, so nothing is
+/// hoisted.
+#[test]
+fn a_plain_pnpm_npmrc_list_value_is_one_pattern() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0", "other@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    for value in ["child,other", r#"["child","other"]"#] {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}public-hoist-pattern={value}\n"));
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "pnpm@10.34.9",
+            "dependencies": ranges(&["parent@1.0.0"]),
+        });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        for name in ["child", "other"] {
+            assert!(
+                !project.dir.join("node_modules").join(name).exists(),
+                "{name} was hoisted under public-hoist-pattern={value}"
+            );
+        }
     }
 }
 
