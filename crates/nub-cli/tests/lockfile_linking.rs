@@ -893,6 +893,37 @@ fn bracketed_public_hoist_pattern_lines_hoist_under_every_pnpm_major() {
     }
 }
 
+/// Nub recorded age-gate exclusions in `.npmrc` as one comma list, pnpm
+/// projects included, so that list still splits under a pnpm pin. The test
+/// registry dates every version 2020, well inside a 100-year window.
+#[test]
+fn a_comma_list_of_age_gate_exclusions_still_applies_under_pnpm() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "child@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}minimumReleaseAge=52560000\nminimumReleaseAgeExclude=other,child\n"),
+    );
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "packageManager": "pnpm@10.34.9",
+        "dependencies": ranges(&["child@1.0.0", "other@1.0.0"]),
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert!(project.dir.join("node_modules/child").exists());
+}
+
 /// pnpm keeps a plain `.npmrc` list value whole: `child,other` is one pattern,
 /// and so is `["child","other"]`. Neither names a package, so nothing is
 /// hoisted.

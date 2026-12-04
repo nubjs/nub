@@ -291,7 +291,10 @@ impl SourceIndex {
             let (key, raw) = [&self.project_npmrc, &self.user_npmrc]
                 .into_iter()
                 .find_map(|entries| aube_settings::values::npmrc_list_entry(setting, entries))?;
-            return Some((aube_settings::values::npmrc_list_items(key, raw), source));
+            return Some((
+                aube_settings::values::npmrc_list_items(setting, key, raw),
+                source,
+            ));
         }
         Some((comma_items(&raw).map(str::to_string).collect(), source))
     }
