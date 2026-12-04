@@ -480,13 +480,13 @@ pub fn hoist_missing_peers(
 ) -> LockfileGraph {
     loop {
         let path_only = probe_peer_pass(&graph, options, require_providers_on_path);
-        let mut additions = hoistable_peers(&graph, &path_only, false);
+        let mut additions = hoistable_peers(&graph, &path_only, false, options);
         if additions.is_empty() && auto_install_peers {
-            additions = parent_provided_peers(&graph, &path_only);
+            additions = parent_provided_peers(&graph, &path_only, options);
         }
         if additions.is_empty() {
             let bound = probe_peer_pass(&graph, options, |_| {});
-            additions = hoistable_peers(&graph, &bound, true);
+            additions = hoistable_peers(&graph, &bound, true, options);
         }
         if additions.is_empty() {
             return graph;
@@ -532,6 +532,7 @@ fn hoistable_peers(
     graph: &LockfileGraph,
     bound: &LockfileGraph,
     optional: bool,
+    options: &PeerContextOptions,
 ) -> BTreeMap<String, Vec<DirectDep>> {
     let mut providers: FxHashMap<&str, Vec<&LockedPackage>> = FxHashMap::default();
     for pkg in graph.packages.values() {
@@ -558,7 +559,7 @@ fn hoistable_peers(
         provided.extend(direct_versions(
             direct_deps.map(Vec::as_slice).unwrap_or_default(),
         ));
-        for (peer, ranges) in missing_peers(graph, bound, deps, optional) {
+        for (peer, ranges) in missing_peers(graph, bound, deps, optional, options) {
             if direct_deps.is_some_and(|deps| deps.iter().any(|d| d.name == peer)) {
                 continue;
             }
@@ -595,16 +596,25 @@ fn hoistable_peers(
 /// `path_only`, where nothing but the path provides a required peer. A package
 /// elsewhere under the importer that misses one takes that version ahead of the
 /// highest in the graph. pnpm keeps whichever parent it reached last, which depends
-/// on its traversal; several versions here give the highest.
+/// on its traversal; several versions here give the highest. A peer named only in
+/// `peerDependenciesMeta` counts only with
+/// [`PeerContextOptions::hoist_meta_only_peers`].
 fn parent_provided_peers(
     graph: &LockfileGraph,
     path_only: &LockfileGraph,
+    options: &PeerContextOptions,
 ) -> BTreeMap<String, Vec<DirectDep>> {
     let mut additions: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
     for (importer_path, roots) in &path_only.importers {
         let mut bound: BTreeMap<&str, Vec<&LockedPackage>> = BTreeMap::new();
         for pkg in reachable(path_only, roots) {
+            let declared = graph.packages.get(canonical_tail(&pkg.dep_path));
             for peer in pkg.peer_dependencies.keys() {
+                if !options.hoist_meta_only_peers
+                    && declared.is_some_and(|pkg| pkg.meta_only_peers.contains(peer))
+                {
+                    continue;
+                }
                 let provider = pkg.dependencies.get(peer).and_then(|tail| {
                     graph
                         .packages
@@ -638,17 +648,24 @@ fn parent_provided_peers(
 /// The peers with no provider on the path of a package reachable from `roots`,
 /// that `graph` declares `optional` or else required, with the ranges declared for
 /// each. `bound` records a resolved peer as an edge in `dependencies`, so a missing
-/// one has none.
+/// one has none. A peer named only in `peerDependenciesMeta` counts only with
+/// [`PeerContextOptions::hoist_meta_only_peers`].
 fn missing_peers(
     graph: &LockfileGraph,
     bound: &LockfileGraph,
     roots: &[DirectDep],
     optional: bool,
+    options: &PeerContextOptions,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let mut missing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for pkg in reachable(bound, roots) {
         let declared = graph.packages.get(canonical_tail(&pkg.dep_path));
         for (peer, range) in &pkg.peer_dependencies {
+            if !options.hoist_meta_only_peers
+                && declared.is_some_and(|pkg| pkg.meta_only_peers.contains(peer))
+            {
+                continue;
+            }
             let declared_optional = declared.map(|pkg| {
                 pkg.peer_dependencies_meta
                     .get(peer)
@@ -788,6 +805,10 @@ pub struct PeerContextOptions {
     /// suffix is replaced by a parenthesized short hash `(<short-hash>)`
     /// (pnpm's `createPeerDepGraphHash`). pnpm's default is 1000.
     pub peers_suffix_max_length: usize,
+    /// When true, the optional round of [`hoist_missing_peers`] also supplies
+    /// peers a package names only in `peerDependenciesMeta`, as pnpm 11 does.
+    /// pnpm 9 and 10 take their missing peers from `peerDependencies` alone.
+    pub hoist_meta_only_peers: bool,
 }
 
 impl Default for PeerContextOptions {
@@ -797,6 +818,7 @@ impl Default for PeerContextOptions {
             dedupe_peers: false,
             resolve_from_workspace_root: true,
             peers_suffix_max_length: 1000,
+            hoist_meta_only_peers: true,
         }
     }
 }
@@ -2381,6 +2403,7 @@ pub(crate) fn dedupe_peer_suffixes(graph: LockfileGraph) -> LockfileGraph {
                 optional_dependencies: new_optional_dependencies,
                 peer_dependencies: pkg.peer_dependencies,
                 peer_dependencies_meta: pkg.peer_dependencies_meta,
+                meta_only_peers: pkg.meta_only_peers,
                 dep_path: new_key,
                 local_source: pkg.local_source,
                 os: pkg.os,
@@ -2862,6 +2885,7 @@ fn visit_peer_context<'g>(
             optional_dependencies: new_optional_dependencies,
             peer_dependencies: pkg.peer_dependencies.clone(),
             peer_dependencies_meta: pkg.peer_dependencies_meta.clone(),
+            meta_only_peers: pkg.meta_only_peers.clone(),
             dep_path: contextualized.clone(),
             local_source: pkg.local_source.clone(),
             os: pkg.os.clone(),

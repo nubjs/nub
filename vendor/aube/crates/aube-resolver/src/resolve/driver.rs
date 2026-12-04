@@ -921,7 +921,7 @@ impl<'a> ResolveDriver<'a> {
             return Ok(());
         }
 
-        if self.try_lockfile_reuse(&mut task).await {
+        if self.try_lockfile_reuse(&mut task).await? {
             return Ok(());
         }
 
@@ -1521,47 +1521,10 @@ impl<'a> ResolveDriver<'a> {
         }
 
         // readPackage hook. Runs at most once per version-picked
-        // package, before transitive enqueue. We honor edits to
-        // the four dep maps and warn on (then discard) edits to
-        // name/version/dist/platform/`hasInstallScript` — pnpm
-        // tolerates readPackage returning a hollowed-out
-        // object, so we restore those fields from the original
-        // packument entry after the call.
-        if !already_visited && let Some(hook) = self.resolver.read_package_hook.as_mut() {
-            let before_name = picked_owned.name.clone();
-            let before_version = picked_owned.version.clone();
-            let before_dist = picked_owned.dist.clone();
-            let before_os = picked_owned.os.clone();
-            let before_cpu = picked_owned.cpu.clone();
-            let before_libc = picked_owned.libc.clone();
-            let before_bundled = picked_owned.bundled_dependencies.clone();
-            let before_has_install_script = picked_owned.has_install_script;
-            let before_deprecated = picked_owned.deprecated.clone();
-            let input = picked_owned.clone();
-            let mut after = hook.read_package(input).await.map_err(|e| {
-                Error::Registry(before_name.clone(), format!("readPackage hook: {e}"))
-            })?;
-            if after.name != before_name || after.version != before_version {
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_HOOK_IDENTITY_REWRITTEN,
-                    "[pnpmfile] readPackage rewrote {}@{} identity to {}@{}; \
-                             aube ignores identity edits",
-                    before_name,
-                    before_version,
-                    after.name,
-                    after.version,
-                );
-            }
-            after.name = before_name;
-            after.version = before_version;
-            after.dist = before_dist;
-            after.os = before_os;
-            after.cpu = before_cpu;
-            after.libc = before_libc;
-            after.bundled_dependencies = before_bundled;
-            after.has_install_script = before_has_install_script;
-            after.deprecated = before_deprecated;
-            picked_owned = after;
+        // package, before transitive enqueue.
+        if !already_visited {
+            picked_owned =
+                read_package(self.resolver.read_package_hook.as_mut(), picked_owned).await?;
         }
         let version_meta = &picked_owned;
 
@@ -1788,10 +1751,12 @@ impl<'a> ResolveDriver<'a> {
         // (supports-color, usually) is left unresolved and surfaces under
         // `transitivePeerDependencies`.
         let mut peer_deps = version_meta.peer_dependencies.clone();
+        let mut meta_only_peers = BTreeSet::new();
         for name in version_meta.peer_dependencies_meta.keys() {
-            peer_deps
-                .entry(name.clone())
-                .or_insert_with(|| "*".to_string());
+            if !peer_deps.contains_key(name) {
+                peer_deps.insert(name.clone(), "*".to_string());
+                meta_only_peers.insert(name.clone());
+            }
         }
         let peer_meta: BTreeMap<String, aube_lockfile::PeerDepMeta> = version_meta
             .peer_dependencies_meta
@@ -1837,6 +1802,7 @@ impl<'a> ResolveDriver<'a> {
                 optional_dependencies: BTreeMap::new(),
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_meta,
+                meta_only_peers,
                 dep_path: dep_path.clone(),
                 local_source: None,
                 os: version_meta.os.iter().cloned().collect(),
@@ -2360,10 +2326,12 @@ impl<'a> ResolveDriver<'a> {
             .collect();
         // Meta-only peers resolve like `"*"`, matching the registry path.
         let mut peer_deps = peer_dependencies;
+        let mut meta_only_peers = BTreeSet::new();
         for name in peer_dependencies_meta.keys() {
-            peer_deps
-                .entry(name.clone())
-                .or_insert_with(|| "*".to_string());
+            if !peer_deps.contains_key(name) {
+                peer_deps.insert(name.clone(), "*".to_string());
+                meta_only_peers.insert(name.clone());
+            }
         }
         let dep_path = local.dep_path(&task.name);
         let linked_name = task.name.clone();
@@ -2428,6 +2396,7 @@ impl<'a> ResolveDriver<'a> {
                     local_source: Some(local.clone()),
                     peer_dependencies: peer_deps.clone(),
                     peer_dependencies_meta,
+                    meta_only_peers,
                     os: os.clone(),
                     cpu: cpu.clone(),
                     libc: libc.clone(),
@@ -3094,7 +3063,7 @@ impl<'a> ResolveDriver<'a> {
     ///
     /// Returns true when a lockfile entry handled the task (whether
     /// fully resolved or dropped as a platform-mismatched optional).
-    async fn try_lockfile_reuse(&mut self, task: &mut ResolveTask) -> bool {
+    async fn try_lockfile_reuse(&mut self, task: &mut ResolveTask) -> Result<bool, Error> {
         let Some(locked_pkg) = self.importer_pin(task).or_else(|| {
             self.locked_index.find_satisfying(
                 &task.name,
@@ -3104,7 +3073,7 @@ impl<'a> ResolveDriver<'a> {
                 &self.resolver.vulnerable_ranges,
             )
         }) else {
-            return false;
+            return Ok(false);
         };
         // Drop optional deps whose platform constraints don't match
         // the active host / supported set. Handles frozen/lockfile
@@ -3134,7 +3103,7 @@ impl<'a> ResolveDriver<'a> {
             if task.is_root {
                 self.note_root_done();
             }
-            return true;
+            return Ok(true);
         }
         let version = locked_pkg.version.clone();
         // Reuse reads a registry package's dependencies back from its lockfile
@@ -3183,7 +3152,7 @@ impl<'a> ResolveDriver<'a> {
         });
         if stale {
             task.range = version;
-            return false;
+            return Ok(false);
         }
         let dep_path = dep_path_for(&task.name, &version);
 
@@ -3265,6 +3234,29 @@ impl<'a> ResolveDriver<'a> {
                     .await;
             }
 
+            // pnpm 9 and 10 never supply a peer a package names only in
+            // `peerDependenciesMeta`, and they tell one apart by reading the package's
+            // own manifest whenever its lockfile entry lists peers. A lockfile records
+            // such a peer as an optional `*` peer, the same as a declared one, so a
+            // package holding one reads its packument for that alone. Everything else
+            // still comes from the lockfile: its alias and its locked children.
+            let meta_only_peers = if !self.resolver.hoist_meta_only_peers
+                && locked_pkg.local_source.is_none()
+                && locked_pkg.peer_dependencies.iter().any(|(peer, range)| {
+                    range == "*"
+                        && locked_pkg
+                            .peer_dependencies_meta
+                            .get(peer)
+                            .is_some_and(|meta| meta.optional)
+                }) {
+                let registry_name = locked_pkg
+                    .alias_of
+                    .clone()
+                    .unwrap_or_else(|| task.registry_name().to_string());
+                self.meta_only_peers_of(&registry_name, &version).await?
+            } else {
+                locked_pkg.meta_only_peers.clone()
+            };
             // Carry declared peer deps forward from the existing
             // lockfile so subsequent peer-context computation sees
             // them without a re-fetch.
@@ -3278,6 +3270,7 @@ impl<'a> ResolveDriver<'a> {
                     optional_dependencies: BTreeMap::new(),
                     peer_dependencies: locked_pkg.peer_dependencies.clone(),
                     peer_dependencies_meta: locked_pkg.peer_dependencies_meta.clone(),
+                    meta_only_peers,
                     dep_path: dep_path.clone(),
                     local_source: locked_pkg.local_source.clone(),
                     os: locked_pkg.os.clone(),
@@ -3374,12 +3367,56 @@ impl<'a> ResolveDriver<'a> {
         if task.is_root {
             self.note_root_done();
         }
-        true
+        Ok(true)
     }
 
     /// The package the existing lockfile binds this importer's direct
     /// dependency to, when it still satisfies the range. `None` unless
     /// [`keep_importer_pins`](crate::Resolver::with_keep_importer_pins) is on.
+    /// The peers `name@version` names only in `peerDependenciesMeta`, read from
+    /// its packument after the package extensions and `readPackage` hook a fresh
+    /// resolve applies. Empty when the version cannot be had, which leaves each
+    /// such peer counted as declared.
+    async fn meta_only_peers_of(
+        &mut self,
+        name: &str,
+        version: &str,
+    ) -> Result<BTreeSet<String>, Error> {
+        // The full fetch reads the disk cache first, as `--prefer-offline`
+        // expects; the exact one is for a copy that lacks this version.
+        let full = FetchKey::Full(name.to_string());
+        while !self.resolver.cache.contains_key(name) && !self.failed_fetches.contains_key(&full) {
+            self.ensure_fetch(name);
+            self.record_next_fetch(name).await?;
+        }
+        let key = FetchKey::Exact(name.to_string(), version.to_string());
+        while !self.cache_satisfies(name, Some(version)) && !self.failed_fetches.contains_key(&key)
+        {
+            self.ensure_exact_optional_fetch(name, version);
+            self.record_next_fetch(name).await?;
+        }
+        let Some(mut meta) = self
+            .resolver
+            .cache
+            .get(name)
+            .and_then(|packument| packument.versions.get(version))
+            .cloned()
+        else {
+            return Ok(BTreeSet::new());
+        };
+        apply_package_extensions(
+            &mut meta,
+            &self.resolver.dependency_policy.package_extensions,
+        );
+        let meta = read_package(self.resolver.read_package_hook.as_mut(), meta).await?;
+        Ok(meta
+            .peer_dependencies_meta
+            .keys()
+            .filter(|peer| !meta.peer_dependencies.contains_key(*peer))
+            .cloned()
+            .collect())
+    }
+
     fn importer_pin(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
         if !task.is_root || !self.resolver.keep_importer_pins {
             return None;
@@ -3539,6 +3576,54 @@ fn attach_integrity_to_git_source(local: &mut LocalSource, integrity: Option<&st
     {
         git.integrity = integrity.map(str::to_string);
     }
+}
+
+/// `picked_owned` as the `readPackage` hook returns it, when one is set.
+async fn read_package(
+    hook: Option<&mut Box<dyn crate::ReadPackageHook>>,
+    picked_owned: aube_registry::VersionMetadata,
+) -> Result<aube_registry::VersionMetadata, Error> {
+    // Edits to the four dep maps stand. Edits to
+    // name/version/dist/platform/`hasInstallScript` are warned about and
+    // discarded: pnpm tolerates readPackage returning a hollowed-out
+    // object, so those fields come back from the packument entry.
+    let Some(hook) = hook else {
+        return Ok(picked_owned);
+    };
+    let before_name = picked_owned.name.clone();
+    let before_version = picked_owned.version.clone();
+    let before_dist = picked_owned.dist.clone();
+    let before_os = picked_owned.os.clone();
+    let before_cpu = picked_owned.cpu.clone();
+    let before_libc = picked_owned.libc.clone();
+    let before_bundled = picked_owned.bundled_dependencies.clone();
+    let before_has_install_script = picked_owned.has_install_script;
+    let before_deprecated = picked_owned.deprecated.clone();
+    let mut after = hook
+        .read_package(picked_owned)
+        .await
+        .map_err(|e| Error::Registry(before_name.clone(), format!("readPackage hook: {e}")))?;
+    if after.name != before_name || after.version != before_version {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_HOOK_IDENTITY_REWRITTEN,
+            "[pnpmfile] readPackage rewrote {}@{} identity to {}@{}; \
+                     aube ignores identity edits",
+            before_name,
+            before_version,
+            after.name,
+            after.version,
+        );
+    }
+    after.name = before_name;
+    after.version = before_version;
+    after.dist = before_dist;
+    after.os = before_os;
+    after.cpu = before_cpu;
+    after.libc = before_libc;
+    after.bundled_dependencies = before_bundled;
+    after.has_install_script = before_has_install_script;
+    after.deprecated = before_deprecated;
+    Ok(after)
 }
 
 #[cfg(test)]

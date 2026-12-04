@@ -2446,6 +2446,12 @@ fn apply_engine_config_policy() -> ConfigSurface {
             pnpm_npmrc_key_policy(declared_pnpm_major()),
             NpmrcKeyPolicy::Pnpm11Allowlist
         );
+    // pnpm 11 began hoisting an optional peer that a package names only in
+    // `peerDependenciesMeta` (debug's `supports-color`); pnpm 9 and 10 take
+    // missing peers from `peerDependencies` alone. Only a declared pnpm 9/10
+    // pin selects the older rule, so an unpinned project keeps the current one.
+    let hoist_meta_only_peers =
+        !(read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 10));
     let workspace_npmrc = match workspace_npmrc_model(&surface, declared_pnpm_major()) {
         nub_core::workspace::npmrc::MemberNpmrc::Ignored => aube_util::WorkspaceNpmrc::RootOnly,
         nub_core::workspace::npmrc::MemberNpmrc::Layered => {
@@ -2482,6 +2488,7 @@ fn apply_engine_config_policy() -> ConfigSurface {
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
+        c.hoist_meta_only_peers = hoist_meta_only_peers;
         c.workspace_npmrc = workspace_npmrc;
         c.invocation_dir = cwd.clone();
         // `config.yaml` and `auth.ini` are pnpm-NAMED global files. Read them

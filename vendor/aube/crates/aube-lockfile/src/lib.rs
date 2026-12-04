@@ -486,6 +486,11 @@ pub struct LockedPackage {
     pub peer_dependencies: BTreeMap<String, String>,
     /// `peerDependenciesMeta` entries, keyed by peer name.
     pub peer_dependencies_meta: BTreeMap<String, PeerDepMeta>,
+    /// Peers named only in `peerDependenciesMeta`, which the resolver lists in
+    /// `peer_dependencies` with a `*` range as pnpm does. pnpm 9 and 10 never
+    /// hoist one of these to supply it. Empty for a package read back from a
+    /// lockfile, which records both kinds alike.
+    pub meta_only_peers: BTreeSet<String>,
     /// The dep_path key used in the lockfile. For packages with resolved
     /// peer contexts this includes the suffix, e.g.
     /// `"styled-components@6.1.0(react@18.2.0)"`.
@@ -764,6 +769,7 @@ mod locked_package_tests {
             optional_dependencies: BTreeMap::new(),
             peer_dependencies: BTreeMap::new(),
             peer_dependencies_meta: BTreeMap::new(),
+            meta_only_peers: BTreeSet::new(),
             dep_path: "pkg@1.0.0".to_string(),
             local_source: None,
             os: PlatformList::default(),
