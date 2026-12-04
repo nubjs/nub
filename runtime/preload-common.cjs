@@ -18,6 +18,7 @@
 const {
   ArrayIsArray,
   ArrayPrototypeIncludes,
+  ArrayPrototypeJoin,
   ArrayPrototypeSome,
   ArrayPrototypePush,
   ArrayPrototypeSplice,
@@ -616,6 +617,19 @@ function nodeLoadValidatorStrict() {
   return maj === 23 || (maj === 24 && (min < 11 || (min === 11 && pat === 0)));
 }
 
+// Does this Node's default load give a `.wasm` file the `wasm` format? Without a flag from
+// 22.19 on 22.x, 24.5 on 24.x, and every release from 25; before that only under
+// `--experimental-wasm-modules`, from the command line or NODE_OPTIONS.
+function nodeImportsWasm() {
+  const p = StringPrototypeSplit(String(process.versions.node), ".");
+  const maj = parseInt(p[0], 10) || 0;
+  const min = parseInt(p[1], 10) || 0;
+  if (maj >= 25 || (maj === 24 && min >= 5) || (maj === 22 && min >= 19)) return true;
+  const flag = "--experimental-wasm-modules";
+  return ArrayPrototypeIncludes(process.execArgv, flag) ||
+    ArrayPrototypeIncludes(StringPrototypeSplit(String(process.env.NODE_OPTIONS ?? ""), /\s+/), flag);
+}
+
 // On the async tier a user's `registerHooks` call moves every load onto `#loadSync`,
 // whose default step asks the async default load, and that returns no source for
 // CommonJS (nodejs/node#57327). Where Node's validator is strict it then throws inside
@@ -813,45 +827,109 @@ function isAsyncLoaderSyncStub(err) {
 
 // Resolve a specifier to a URL the registerHooks resolve chain can return, as the
 // recovery path when Node's default resolve step throws the async-loader stub (see
-// isAsyncLoaderSyncStub). Returns `{ url, shortCircuit }`, or null if it cannot resolve
-// (caller re-throws the original error so behavior is unchanged).
+// isAsyncLoaderSyncStub). Returns `{ url, shortCircuit }`, throws the resolution's own
+// error (a missing module as Node's ERR_MODULE_NOT_FOUND), or returns null when it
+// cannot try (caller re-throws the original error).
 //
-// Uses the parent's CommonJS resolver (`createRequire().resolve`) — the only fully-sync,
-// conditions-capable resolver available in this `--require` CJS preload. It honors
-// `node_modules`, package `exports`, relative + absolute paths, and bare/scoped
-// specifiers, but under the REQUIRE condition; a DUAL package whose `exports` differ by
-// `import`/`require` gets its `require` build where Node's default ESM resolve would
-// return the `import` build (latent — the in-the-wild trigger resolves non-dual internal
-// modules). Builtins MUST be mapped back to `node:`: `require.resolve("fs")` returns the
-// bare name `"fs"`, which must not become a bogus `file://<cwd>/fs` URL.
-function resolveViaParentRequire(specifier, parentURL) {
+// Node's ES module resolver is internal, so this asks the CommonJS one, the only fully
+// sync resolver a `--require` preload can reach, with the import's own conditions:
+// `_resolveFilename` takes them as `options.conditions`, so a dual package's `exports`
+// give the `import` build and an import-only package resolves. A relative or absolute
+// specifier is a URL here, as in an import: its percent-escapes are decoded and its
+// `?query` and `#hash` stay on the result. Node caches the CommonJS resolver's answers
+// by specifier and lookup paths alone, not by conditions, so these lookups keep their
+// own cache rather than share `require()`'s. Builtins MUST be mapped back to `node:`:
+// the resolver returns the bare name `"fs"`, which must not become `file://<cwd>/fs`.
+const esmPathCaches = new Map();
+function resolveViaParentRequire(specifier, parentURL, conditions) {
+  // An ALREADY-RESOLVED specifier needs no resolution — return it verbatim. This is the
+  // common Turbopack/Tailwind trigger: Node resolves the loader module's OWN absolute
+  // `file://` URL (`@tailwindcss/node/dist/esm-cache.loader.mjs`) synchronously during
+  // `module.register`, with `parentURL` = `data:` (no useful base). Builtins and
+  // `data:` specifiers are likewise already-resolved.
+  if (specifier.startsWith("file:") || specifier.startsWith("data:")) {
+    return { url: specifier, shortCircuit: true };
+  }
+  if (specifier.startsWith("node:") || module_.isBuiltin(specifier)) {
+    return { url: specifier.startsWith("node:") ? specifier : `node:${specifier}`, shortCircuit: true };
+  }
+  let base, parentPath, request, suffix = "", isPath;
   try {
-    // An ALREADY-RESOLVED specifier needs no resolution — return it verbatim. This is the
-    // common Turbopack/Tailwind trigger: Node resolves the loader module's OWN absolute
-    // `file://` URL (`@tailwindcss/node/dist/esm-cache.loader.mjs`) synchronously during
-    // `module.register`, with `parentURL` = `data:` (no useful base). `require.resolve`
-    // cannot take a `file://` URL string, so pass these through directly. Builtins and
-    // `data:` specifiers are likewise already-resolved.
-    if (specifier.startsWith("file:") || specifier.startsWith("data:")) {
-      return { url: specifier, shortCircuit: true };
-    }
-    if (specifier.startsWith("node:") || module_.isBuiltin(specifier)) {
-      return { url: specifier.startsWith("node:") ? specifier : `node:${specifier}`, shortCircuit: true };
-    }
-    const base = parentURL && String(parentURL).startsWith("file:")
+    base = parentURL && String(parentURL).startsWith("file:")
       ? String(parentURL)
       : pathToFileURL(join(process.cwd(), "noop.js")).href;
-    const resolved = module_.createRequire(base).resolve(specifier);
-    if (module_.isBuiltin(resolved)) {
-      return { url: resolved.startsWith("node:") ? resolved : `node:${resolved}`, shortCircuit: true };
+    parentPath = fileURLToPath(base);
+    isPath = /^(\.{1,2}(\/|$)|\/)/.test(specifier);
+    request = specifier;
+    if (isPath) {
+      const target = new URL(specifier, base);
+      suffix = target.search + target.hash;
+      target.search = "";
+      target.hash = "";
+      request = fileURLToPath(target);
     }
-    const url = resolved.startsWith("node:") || resolved.startsWith("data:")
-      ? resolved
-      : pathToFileURL(resolved).href;
-    return { url, shortCircuit: true };
   } catch {
     return null;
   }
+  const options = ArrayIsArray(conditions) ? { conditions: new Set(conditions) } : undefined;
+  const parent = {
+    id: parentPath,
+    filename: parentPath,
+    paths: module_._nodeModulePaths(dirname(parentPath)),
+  };
+  const cacheKey = options ? ArrayPrototypeJoin(conditions, "\0") : null;
+  const shared = module_._pathCache;
+  if (cacheKey !== null) {
+    let own = MapPrototypeGet(esmPathCaches, cacheKey);
+    if (own === undefined) {
+      own = { __proto__: null };
+      MapPrototypeSet(esmPathCaches, cacheKey, own);
+    }
+    module_._pathCache = own;
+  }
+  let resolved;
+  try {
+    resolved = module_._resolveFilename(request, parent, false, options);
+  } catch (err) {
+    if (err && err.code === "MODULE_NOT_FOUND") {
+      throw esmModuleNotFound(isPath ? request : specifier, isPath, parentPath);
+    }
+    if (err && typeof err.code === "string") throw err;
+    return null;
+  } finally {
+    if (cacheKey !== null) module_._pathCache = shared;
+  }
+  if (module_.isBuiltin(resolved)) {
+    return { url: resolved.startsWith("node:") ? resolved : `node:${resolved}`, shortCircuit: true };
+  }
+  const url = resolved.startsWith("node:") || resolved.startsWith("data:")
+    ? resolved
+    : pathToFileURL(resolved).href + suffix;
+  return { url, shortCircuit: true };
+}
+
+// Node's default load's error for a file extension it gives no format.
+function unknownFileExtension(ext, path) {
+  return nodeStyleError(TypeError, "ERR_UNKNOWN_FILE_EXTENSION", `Unknown file extension "${ext}" for ${path}`);
+}
+
+// Node's ES module resolver's error for a missing file or package.
+function esmModuleNotFound(target, isPath, parentPath) {
+  const what = isPath ? "module" : "package";
+  const code = "ERR_MODULE_NOT_FOUND";
+  const err = nodeStyleError(Error, code, `Cannot find ${what} '${target}' imported from ${parentPath}`);
+  if (isPath) err.url = pathToFileURL(target).href;
+  return err;
+}
+
+// An error shaped like Node's own: its code on `.code` and in the stack's first line.
+function nodeStyleError(Ctor, code, message) {
+  const err = new Ctor(message);
+  ObjectDefineProperty(err, "name", { value: `${err.name} [${code}]`, configurable: true, writable: true });
+  void err.stack;
+  delete err.name;
+  err.code = code;
+  return err;
 }
 
 // Whether the `_resolveFilename` patch lets Node answer first when the caller chose
@@ -1122,7 +1200,12 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       }
     } catch (err) {
       if (isAsyncLoaderSyncStub(err)) {
-        const fallback = resolveViaParentRequire(specifier, context.parentURL);
+        let fallback = null;
+        try {
+          fallback = resolveViaParentRequire(specifier, context.parentURL, context.conditions);
+        } catch (resolveErr) {
+          err = resolveErr;
+        }
         if (fallback) return fallback;
       }
       // An unbuilt workspace package's source, answered only by the outermost layer
@@ -1181,6 +1264,10 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       const { readFileSync } = getBuiltin("node:fs");
       const source = readFileSync(path);
       const pkgType = core.getPackageType(dirname(path));
+      if (ext === ".wasm") {
+        if (nodeImportsWasm()) return { format: "wasm", source, responseURL: url, shortCircuit: true };
+        throw unknownFileExtension(ext, path);
+      }
       const format = core.nodeFileFormat(url) ??
         core.moduleFormatFor(ext, pkgType, path, source.toString("utf8"));
       if (format === "commonjs") {
@@ -1189,7 +1276,8 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
           : { format: "commonjs", source: null, responseURL: url, shortCircuit: true };
       }
       return { format, source, responseURL: url, shortCircuit: true };
-    } catch {
+    } catch (err) {
+      if (err && err.code === "ERR_UNKNOWN_FILE_EXTENSION") throw err;
       return null;
     }
   }

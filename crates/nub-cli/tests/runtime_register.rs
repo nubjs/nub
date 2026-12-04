@@ -240,7 +240,10 @@ fn node_version(node: &Path) -> [u32; 2] {
 /// every sync hook, and the async tier below 22.15 registers none there, so only the
 /// releases between run it through Nub. It is TypeScript with an enum, takes a value
 /// through a tsconfig alias, and imports what Node's default load serves: a CommonJS and
-/// an ES module file and package, JSON, a builtin and a `data:` URL.
+/// an ES module file and package, JSON, a builtin, a `data:` URL and WebAssembly. Its
+/// imports resolve as imports: a dual package gives its `import` build, an import-only
+/// package resolves, a query stays on the URL, and a missing package is
+/// `ERR_MODULE_NOT_FOUND`.
 #[test]
 fn a_hook_module_registered_from_a_preload_gets_nubs_hooks() {
     let dir = tempfile::tempdir().unwrap();
@@ -248,7 +251,7 @@ fn a_hook_module_registered_from_a_preload_gets_nubs_hooks() {
     write(
         root,
         "package.json",
-        r#"{"dependencies":{"esm-pkg":"*","cjs-pkg":"*"}}"#,
+        r#"{"dependencies":{"esm-pkg":"*","cjs-pkg":"*","dual-pkg":"*","import-pkg":"*"}}"#,
     );
     write(
         root,
@@ -272,13 +275,34 @@ fn a_hook_module_registered_from_a_preload_gets_nubs_hooks() {
             r#"{"main":"i.js"}"#,
             "module.exports = 'cjs-pkg';\n",
         ),
+        (
+            "dual-pkg",
+            r#"{"exports":{"import":"./i.mjs","require":"./i.js"}}"#,
+            "module.exports = 'dual-require';\n",
+        ),
+        (
+            "import-pkg",
+            r#"{"exports":{"import":"./i.js"},"type":"module"}"#,
+            "export default 'import-pkg';\n",
+        ),
     ] {
         let pkg = root.join("node_modules").join(name);
         std::fs::create_dir_all(&pkg).unwrap();
         std::fs::write(pkg.join("package.json"), package).unwrap();
         std::fs::write(pkg.join("i.js"), body).unwrap();
     }
+    write(
+        root,
+        "node_modules/dual-pkg/i.mjs",
+        "export default 'dual-import';\n",
+    );
     write(root, "rel.mjs", "export default 'rel';\n");
+    write(
+        root,
+        "query.mjs",
+        "export default new URL(import.meta.url).search;\n",
+    );
+    std::fs::write(root.join("empty.wasm"), b"\0asm\x01\0\0\0").unwrap();
     write(root, "rel.cjs", "module.exports = 'rel-cjs';\n");
     write(root, "data.json", "{\"n\":1}\n");
     write(
@@ -292,8 +316,14 @@ import cjsPkg from "cjs-pkg";
 import data from "./data.json" with { type: "json" };
 import { sep } from "node:path";
 import fromData from "data:text/javascript,export default 'data-url'";
+import dual from "dual-pkg";
+import importOnly from "import-pkg";
+import query from "./query.mjs?v=1";
+const wasm = await import("./empty.wasm");
+const missing = await import("missing-pkg").catch((err) => err.code);
 enum Kind { Virtual = "virtual" }
-const line: string = [Kind.Virtual, rel, relCjs, esmPkg, cjsPkg, data.n, typeof sep, fromData].join(" ");
+const line: string = [Kind.Virtual, rel, relCjs, esmPkg, cjsPkg, data.n, typeof sep, fromData,
+  dual, importOnly, query, typeof wasm, missing].join(" ");
 export async function resolve(specifier: string, context: object, next: Function) {
   return specifier === key
     ? { url: "data:text/javascript,console.log(" + JSON.stringify(line) + ")", shortCircuit: true }
@@ -340,7 +370,7 @@ export async function resolve(specifier: string, context: object, next: Function
             ),
             (
                 Some(0),
-                "virtual rel rel-cjs esm-pkg cjs-pkg 1 string data-url\n"
+                "virtual rel rel-cjs esm-pkg cjs-pkg 1 string data-url dual-import import-pkg ?v=1 object ERR_MODULE_NOT_FOUND\n"
             ),
             "{name}: stderr: {}",
             String::from_utf8_lossy(&actual.stderr)
