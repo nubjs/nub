@@ -526,6 +526,7 @@ dependencies = [
  "aube-manifest",
  "aube-util",
  "serde",
+ "serde_json",
  "toml",
  "tracing",
  "yaml_serde",

@@ -68,12 +68,10 @@ impl NpmrcEdit {
     /// appending the new one. Removing all duplicates (rather than
     /// updating just the first) matters because `NpmConfig::apply` is
     /// last-write-wins at parse time — a stale trailing duplicate would
-    /// otherwise silently override the value we just set.
+    /// otherwise silently override the value we just set, and a leftover
+    /// `key[]=` line would turn it back into a list.
     pub fn set(&mut self, key: &str, value: &str) {
-        self.lines.retain(|line| match line {
-            Line::Entry { key: k, .. } => k != key,
-            Line::Raw(_) => true,
-        });
+        self.remove(key);
         self.lines.push(Line::Entry {
             key: key.to_string(),
             value: value.to_string(),
@@ -81,22 +79,30 @@ impl NpmrcEdit {
     }
 
     /// Return every `key=value` entry in file order, dropping raw
-    /// comment/blank lines. Used by `config list` to enumerate the file
-    /// without reparsing it and duplicating the comment-handling logic.
+    /// comment/blank lines, with each value unquoted and a list setting's
+    /// `key[]=` lines folded into one entry, as every reader sees them. Used by `config list` to enumerate
+    /// the file without reparsing it and duplicating the comment-handling
+    /// logic, and by callers that merge into a value before [`Self::set`]
+    /// replaces it.
     pub fn entries(&self) -> Vec<(String, String)> {
-        self.lines
-            .iter()
-            .filter_map(|line| match line {
-                Line::Entry { key, value } => Some((key.clone(), value.clone())),
-                Line::Raw(_) => None,
-            })
-            .collect()
+        aube_settings::values::fold_npmrc_lists(
+            self.lines
+                .iter()
+                .filter_map(|line| match line {
+                    Line::Entry { key, value } => Some((
+                        key.clone(),
+                        aube_registry::config::strip_matched_quotes(value).to_string(),
+                    )),
+                    Line::Raw(_) => None,
+                })
+                .collect(),
+        )
     }
 
-    /// Remove all entries matching `key`. Returns `true` if any were
-    /// removed.
+    /// Remove all entries matching `key`, its `key[]=` list lines included.
+    /// Returns `true` if any were removed.
     pub fn remove(&mut self, key: &str) -> bool {
-        self.remove_matching(|k| k == key)
+        self.remove_matching(|k| k == key || aube_settings::npmrc_base_key(k) == key)
     }
 
     /// Remove all entries whose key satisfies `predicate`. Returns
@@ -242,6 +248,31 @@ mod tests {
         assert!(after.contains("//registry.npmjs.org/:_authToken=new"));
         assert!(!after.contains("=old"));
         assert!(after.contains("; trailing"));
+    }
+
+    #[test]
+    fn set_and_remove_cover_the_keys_list_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".npmrc");
+        std::fs::write(
+            &path,
+            "public-hoist-pattern[]=*eslint*\n\
+             ca[]=pem\n\
+             public-hoist-pattern[]=*prettier*\n",
+        )
+        .unwrap();
+
+        let mut edit = NpmrcEdit::load(&path).unwrap();
+        edit.set("public-hoist-pattern", "*jest*");
+        assert_eq!(
+            edit.entries(),
+            vec![
+                ("ca[]".to_string(), "pem".to_string()),
+                ("public-hoist-pattern".to_string(), "*jest*".to_string()),
+            ]
+        );
+        assert!(edit.remove("ca"));
+        assert_eq!(edit.entries().len(), 1);
     }
 
     #[test]

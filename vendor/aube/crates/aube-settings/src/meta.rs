@@ -211,6 +211,11 @@ pub fn unsupported_for_key(key: &str) -> Option<&'static SettingMeta> {
     })
 }
 
+/// The setting an `.npmrc` key names: `key[]` is one element of `key`'s list.
+pub fn npmrc_base_key(key: &str) -> &str {
+    key.strip_suffix("[]").unwrap_or(key)
+}
+
 /// Whether an `.npmrc` key spells a `layout`-flagged setting, under any of
 /// its aliases. Lets a caller filtering `.npmrc` entries by key — where no
 /// [`SettingMeta`] is in hand — ask the layout question.

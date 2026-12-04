@@ -430,6 +430,7 @@ dependencies = [
  "aube-codes",
  "aube-util",
  "serde",
+ "serde_json",
  "toml",
  "tracing",
  "yaml_serde",
