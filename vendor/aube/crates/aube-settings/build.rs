@@ -322,6 +322,14 @@ fn generate_resolved_accessors(settings: &BTreeMap<String, SettingDef>) -> Strin
             ),
         };
 
+        // A real `.npmrc` file reads a list the way pnpm does under an
+        // embedder playing it; Nub's own config files keep their comma form.
+        let ini_call = if kind == Kind::VecString {
+            "string_list_from_ini"
+        } else {
+            npmrc_call
+        };
+
         // Emit source lookups in the declared precedence order. The
         // default order is `[workspaceYaml, globalConfigYaml,
         // projectAubeConfig, projectNpmrc, userAubeConfig, userNpmrc]`;
@@ -353,9 +361,9 @@ fn generate_resolved_accessors(settings: &BTreeMap<String, SettingDef>) -> Strin
                 "env" => (env_call, "ctx.env"),
                 "projectConfig" => (npmrc_call, "ctx.project_config"),
                 "projectAubeConfig" => (npmrc_call, "ctx.project_aube_config"),
-                "projectNpmrc" => (npmrc_call, "ctx.project_npmrc"),
+                "projectNpmrc" => (ini_call, "ctx.project_npmrc"),
                 "userAubeConfig" => (npmrc_call, "ctx.user_aube_config"),
-                "userNpmrc" => (npmrc_call, "ctx.user_npmrc"),
+                "userNpmrc" => (ini_call, "ctx.user_npmrc"),
                 "workspaceYaml" => (ws_call, "ctx.workspace_yaml"),
                 // pnpm's global `config.yaml` is YAML-shaped (camelCase
                 // keys), so it resolves through the same workspace-yaml

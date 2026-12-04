@@ -2489,6 +2489,7 @@ fn apply_engine_config_policy() -> ConfigSurface {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.hoist_meta_only_peers = hoist_meta_only_peers;
+        c.npmrc_lists_verbatim = read_branded_pnpm_config;
         c.workspace_npmrc = workspace_npmrc;
         c.invocation_dir = cwd.clone();
         // `config.yaml` and `auth.ini` are pnpm-NAMED global files. Read them

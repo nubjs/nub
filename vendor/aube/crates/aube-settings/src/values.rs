@@ -510,6 +510,47 @@ pub(crate) fn string_list_from_npmrc(
     None
 }
 
+/// Resolve a `list<string>` setting from a `.npmrc` file's entries, read by
+/// [`npmrc_list_items`].
+pub(crate) fn string_list_from_ini(
+    setting: &str,
+    entries: &[(String, String)],
+) -> Option<Vec<String>> {
+    let meta = meta::find(setting)?;
+    if meta.type_ != "list<string>" {
+        return None;
+    }
+    let (_, raw) = entries
+        .iter()
+        .rev()
+        .find(|(key, _)| meta.npmrc_keys.contains(&key.as_str()))?;
+    Some(npmrc_list_items(raw))
+}
+
+/// The items of a list setting's value in a `.npmrc` file. Under the engine
+/// context's `npmrc_lists_verbatim` a plain value is one element, as pnpm reads
+/// it; the `key[]=` lines [`fold_npmrc_lists`] joined still make a list either
+/// way.
+pub fn npmrc_list_items(raw: &str) -> Vec<String> {
+    if aube_util::engine_context().npmrc_lists_verbatim {
+        verbatim_list_items(raw)
+    } else {
+        parse_string_list(raw)
+    }
+}
+
+fn verbatim_list_items(raw: &str) -> Vec<String> {
+    let raw = raw.trim();
+    if let Ok(items) = serde_json::from_str::<Vec<String>>(raw) {
+        return items;
+    }
+    if raw.is_empty() {
+        Vec::new()
+    } else {
+        vec![raw.to_string()]
+    }
+}
+
 /// Resolve a `list<string>` setting from a raw workspace yaml map.
 /// Accepts YAML sequences of strings, or a single string that gets
 /// parsed with [`parse_string_list`] (for pnpm-compat YAML files
@@ -1105,6 +1146,22 @@ mod tests {
         assert_eq!(
             string_list_from_npmrc("publicHoistPattern", &layered),
             Some(vec!["member-a".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_verbatim_npmrc_value_is_one_element() {
+        assert_eq!(
+            verbatim_list_items("*is-number*,*kind-of*"),
+            vec!["*is-number*,*kind-of*".to_string()]
+        );
+        let folded = fold_npmrc_lists(entries(&[
+            ("public-hoist-pattern[]", "a,b"),
+            ("public-hoist-pattern[]", "c"),
+        ]));
+        assert_eq!(
+            verbatim_list_items(&folded[0].1),
+            vec!["a,b".to_string(), "c".to_string()]
         );
     }
 

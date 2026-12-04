@@ -893,6 +893,46 @@ fn bracketed_public_hoist_pattern_lines_hoist_under_every_pnpm_major() {
     }
 }
 
+/// pnpm keeps a plain `.npmrc` list value whole: `child,other` is one pattern,
+/// which names no package, so nothing is hoisted.
+#[test]
+fn a_comma_in_a_pnpm_npmrc_list_value_is_part_of_the_pattern() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0", "other@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}public-hoist-pattern=child,other\n"),
+    );
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "packageManager": "pnpm@10.34.9",
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    for name in ["child", "other"] {
+        assert!(
+            !project.dir.join("node_modules").join(name).exists(),
+            "{name} was hoisted"
+        );
+    }
+}
+
 /// Yarn 2+ records no tarball integrity, and pnpm refuses an entry without one.
 #[test]
 fn a_converted_berry_lockfile_records_every_integrity() {

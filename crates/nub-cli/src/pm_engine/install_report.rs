@@ -92,8 +92,7 @@ fn readable_value(meta: &aube_settings::SettingMeta, raw: &str) -> Option<String
 }
 
 /// The items of a comma-separated setting value: trimmed, blanks dropped. Every
-/// list-valued setting reaches this module as one such string, whatever tier it
-/// came from.
+/// list-valued setting outside `.npmrc` reaches this module as one such string.
 fn comma_items(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(',')
         .map(str::trim)
@@ -281,6 +280,18 @@ impl SourceIndex {
             ci: aube_util::env::is_ci(),
             project_config: context.project_config_settings,
         }
+    }
+
+    /// A list setting's items in effect, and their tier. A `.npmrc` value is
+    /// read by the engine's own rule, since under pnpm a comma in it belongs to
+    /// one pattern; every other tier reaches here comma-joined.
+    pub(super) fn resolve_list(&self, setting: &str) -> Option<(Vec<String>, Option<Source>)> {
+        let (raw, source) = self.resolve(setting)?;
+        let items = match source {
+            Some(Source::Npmrc) => aube_settings::values::npmrc_list_items(&raw),
+            _ => comma_items(&raw).map(str::to_string).collect(),
+        };
+        Some((items, source))
     }
 
     /// The value in effect for `setting`, and the tier that supplied it when
@@ -647,8 +658,8 @@ fn gvs_incompatible_package(index: &SourceIndex) -> Option<String> {
     {
         return None;
     }
-    let (raw, _) = index.resolve("disableGlobalVirtualStoreForPackages")?;
-    comma_items(&raw).find_map(|pattern| {
+    let (patterns, _) = index.resolve_list("disableGlobalVirtualStoreForPackages")?;
+    patterns.iter().find_map(|pattern| {
         index
             .declared_packages
             .iter()
@@ -700,11 +711,12 @@ fn hoisting_rows(index: &SourceIndex) -> Vec<Row> {
     ["publicHoistPattern", "hoistPattern"]
         .into_iter()
         .filter_map(|setting| {
-            let (raw, source) = match (setting, &shamefully_hoist) {
-                ("publicHoistPattern", Some((_, source))) => ("*".to_string(), source.clone()),
-                _ => index.resolve(setting)?,
+            let (patterns, source) = match (setting, &shamefully_hoist) {
+                ("publicHoistPattern", Some((_, source))) => {
+                    (vec!["*".to_string()], source.clone())
+                }
+                _ => index.resolve_list(setting)?,
             };
-            let patterns: Vec<String> = comma_items(&raw).map(str::to_string).collect();
             if patterns.is_empty() {
                 return None;
             }
@@ -1324,6 +1336,22 @@ mod tests {
         let rows = resolved_rows(&narrowed);
         let hoisting = rows.iter().find(|row| row.label == "hoisting").unwrap();
         assert_eq!(hoisting.values, vec!["@types/*"]);
+    }
+
+    /// `key[]=` lines reach the index folded into one JSON array, whose items
+    /// may hold commas of their own.
+    #[test]
+    fn npmrc_list_lines_report_one_pattern_each() {
+        let index = SourceIndex {
+            project_npmrc: vec![(
+                "public-hoist-pattern".to_string(),
+                r#"["*eslint*,*prettier*","@types/*"]"#.to_string(),
+            )],
+            ..empty_index()
+        };
+        let rows = resolved_rows(&index);
+        let hoisting = rows.iter().find(|row| row.label == "hoisting").unwrap();
+        assert_eq!(hoisting.values, vec!["*eslint*,*prettier*", "@types/*"]);
     }
 
     /// A project that wrote its layout into another tool's config file gets one
