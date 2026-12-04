@@ -242,8 +242,10 @@ fn node_version(node: &Path) -> [u32; 2] {
 /// through a tsconfig alias, and imports what Node's default load serves: a CommonJS and
 /// an ES module file and package, JSON, a builtin, a `data:` URL and WebAssembly. Its
 /// imports resolve as imports (a dual package's `import` build, an import-only package,
-/// a query kept on the URL), and what Node refuses keeps Node's error. Registered at run
-/// time after another hook, that hook resolves its imports, as Node's chaining promises.
+/// a query kept on the URL), and what Node refuses keeps Node's error. CommonJS TypeScript
+/// it imports or `createRequire`s can `require()` more of it. A later `--require` preload
+/// can import TypeScript there too. Registered at run time after another hook, that hook
+/// resolves its imports, as Node's chaining promises.
 #[test]
 fn a_hook_module_registered_from_a_preload_gets_nubs_hooks() {
     let dir = tempfile::tempdir().unwrap();
@@ -310,6 +312,22 @@ fn a_hook_module_registered_from_a_preload_gets_nubs_hooks() {
     );
     std::fs::write(root.join("empty.wasm"), b"\0asm\x01\0\0\0").unwrap();
     write(root, "rel.cjs", "module.exports = 'rel-cjs';\n");
+    write(
+        root,
+        "dep.cts",
+        "enum E { X = 7 }\nmodule.exports = { E };\n",
+    );
+    write(
+        root,
+        "helper.cts",
+        "module.exports = require('./dep.cts').E.X as number;\n",
+    );
+    write(root, "config.mts", "export enum C { Y = 2 }\n");
+    write(
+        root,
+        "late.cjs",
+        "import('./config.mts').then((m) => { if (m.C.Y !== 2) throw new Error('config'); });\n",
+    );
     write(root, "data.json", "{\"n\":1}\n");
     write(
         root,
@@ -325,6 +343,9 @@ import fromData from "data:text/javascript,export default 'data-url'";
 import dual from "dual-pkg";
 import importOnly from "import-pkg";
 import query from "./query.mjs?v=1";
+import helper from "./helper.cts";
+import { createRequire } from "node:module";
+const required = createRequire(import.meta.url)("./dep.cts").E.X;
 const wasm = await import("./empty.wasm");
 const aliased = await import("@hooks/rel").then((m) => m.default, (err) => err.code);
 const missing = await import("missing-pkg").catch((err) => err.code);
@@ -332,7 +353,7 @@ const missingFile = await import(new URL("./missing.mjs", import.meta.url).href)
 const unknown = await import("./unknown.foo").catch((err) => err.code);
 enum Kind { Virtual = "virtual" }
 const line: string = [Kind.Virtual, rel, relCjs, esmPkg, cjsPkg, data.n, typeof sep, fromData,
-  dual, importOnly, query, typeof wasm, aliased, missing, missingFile, unknown].join(" ");
+  dual, importOnly, query, typeof wasm, aliased, missing, missingFile, unknown, helper, required].join(" ");
 export async function resolve(specifier: string, context: object, next: Function) {
   return specifier === key
     ? { url: "data:text/javascript,console.log(" + JSON.stringify(line) + ")", shortCircuit: true }
@@ -372,7 +393,13 @@ export async function resolve(specifier: string, context: object, next: Function
         }
         for (args, aliased) in [
             (
-                &["--require", "./preload.cjs", "main.mjs"][..],
+                &[
+                    "--require",
+                    "./preload.cjs",
+                    "--require",
+                    "./late.cjs",
+                    "main.mjs",
+                ][..],
                 "ERR_MODULE_NOT_FOUND",
             ),
             (&["chain.mjs"][..], "rel"),
@@ -386,7 +413,7 @@ export async function resolve(specifier: string, context: object, next: Function
                 (
                     Some(0),
                     format!(
-                        "virtual rel rel-cjs esm-pkg cjs-pkg 1 string data-url dual-import import-pkg ?v=1 object {aliased} ERR_MODULE_NOT_FOUND ERR_MODULE_NOT_FOUND ERR_UNKNOWN_FILE_EXTENSION\n"
+                        "virtual rel rel-cjs esm-pkg cjs-pkg 1 string data-url dual-import import-pkg ?v=1 object {aliased} ERR_MODULE_NOT_FOUND ERR_MODULE_NOT_FOUND ERR_UNKNOWN_FILE_EXTENSION 7 7\n"
                     )
                 ),
                 "{name} {args:?}: stderr: {}",

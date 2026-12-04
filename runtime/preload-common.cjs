@@ -705,35 +705,71 @@ function registerLoaderWorker(specifier, parentURL, options) {
 // In the hook thread a user's `module.register` starts on 22.15–25.1, put Nub's async
 // hooks first in that thread's chain (async-hooks.cjs has why), so Node's chaining
 // holds: a hook registered earlier serves the modules of hooks registered after it.
-// Node adds a hook module to the chain only once its import finishes, so a user's
-// `--require` preload that calls `module.register` in this thread, right after this
-// one, would start importing its hook module before Nub's hooks are in. Its calls wait
-// for Nub's: the `data:` module below imports nothing and finishes within microtasks,
-// and they go through on the next turn, in order, as Node's own calls.
+//
+// Node adds a hook module to the chain only once its import finishes, a few microtasks
+// after this preload returns, while the `--require` preloads after this one (and the
+// user's `preload` entries) run straight away and could import TypeScript or register
+// hooks of their own before Nub's are in. So they wait: Node's preload loop calls
+// `require` on its `internal/preload` module, which defers those calls until the
+// chain holds Nub's hooks, signalled by Node calling the hook module's `initialize`
+// right after it adds them. That happens within the same microtask run, before the
+// thread serves the main thread or reads a message.
+//
+// `require()` here can't use the thread's ESM default step either, since Node's
+// `resolveSync` is a stub, so CommonJS loads the way it does on 22.14 and below:
+// through `require.extensions` (installCjsRequireHooks's classic path), with
+// Nub-transpiled CommonJS handed to Node as `commonjs-sync`, which Node evaluates
+// with the CommonJS loader, not the ESM translator's `require`.
 const HOOK_THREAD_HOOKS = SymbolFor("nub.hookThreadHooks");
 const HOOK_THREAD_MODULE = "data:text/javascript," + encodeURIComponent(
-  "const k = Symbol.for('nub.hookThreadHooks'), h = globalThis[k]; delete globalThis[k]; h.ready();" +
-  "export const resolve = h.resolve, load = h.load;");
-function registerFirstInHookThread(core) {
-  const register = module_.register;
-  let queued = [];
-  module_.register = function (...args) {
-    if (queued === null) return ReflectApply(register, this, args);
-    ArrayPrototypePush(queued, args);
+  "const k = Symbol.for('nub.hookThreadHooks'), h = globalThis[k]; delete globalThis[k];" +
+  "export const resolve = h.resolve, load = h.load, initialize = h.ready;");
+function registerFirstInHookThread(core, afterRegistered) {
+  const protoRequire = module_.prototype.require;
+  const deferred = [];
+  let registered = false;
+  const gate = function require(id) {
+    if (!registered && this && this.id === "internal/preload") {
+      ArrayPrototypePush(deferred, [this, id]);
+      return;
+    }
+    return ReflectApply(protoRequire, this, arguments);
   };
-  const ready = () => setImmediate(() => {
-    module_.register = register;
-    const calls = queued;
-    queued = null;
-    for (const args of calls) ReflectApply(register, module_, args);
-  });
+  module_.prototype.require = gate;
+  // A preload that throws here would have failed the thread's start-up, which Node
+  // reports by throwing the error on the main thread. Start-up is over by now, so the
+  // hooks throw it instead, and the main thread's next request reports it.
+  let failure = null;
+  const ready = () => {
+    registered = true;
+    if (module_.prototype.require === gate) module_.prototype.require = protoRequire;
+    try {
+      afterRegistered();
+      for (const [parent, id] of deferred) ReflectApply(protoRequire, parent, [id]);
+    } catch (err) {
+      failure = { err };
+    }
+  };
   const hooks = require("./async-hooks.cjs").makeAsyncHooks(core);
   // This thread exists because the user registered an async hook, so, by the worker
   // tier's rule (`userAsyncHooks`), these hooks map no unbuilt workspace package: the
   // main thread's fallback answers that, after the user's hooks have seen the import.
   hooks.initialize({ userAsyncHooks: new Int32Array([1]) });
-  globalThis[HOOK_THREAD_HOOKS] = { ...hooks, ready };
-  withoutRegisterDeprecation(() => ReflectApply(register, module_, [HOOK_THREAD_MODULE]));
+  const resolve = (specifier, context, nextResolve) => {
+    if (failure !== null) throw failure.err;
+    return hooks.resolve(specifier, context, nextResolve);
+  };
+  const load = async (url, context, nextLoad) => {
+    if (failure !== null) throw failure.err;
+    let passed = false;
+    const result = await hooks.load(url, context, (...args) => {
+      passed = true;
+      return ReflectApply(nextLoad, undefined, args);
+    });
+    return !passed && result?.format === "commonjs" ? { ...result, format: "commonjs-sync" } : result;
+  };
+  globalThis[HOOK_THREAD_HOOKS] = { resolve, load, ready };
+  withoutRegisterDeprecation(() => ReflectApply(module_.register, module_, [HOOK_THREAD_MODULE]));
 }
 
 function withoutRegisterDeprecation(fn) {
@@ -1530,6 +1566,7 @@ function requireEsmError(filename) {
 // shadow Node's own native require(esm) of ES-module `.ts` files (breaking
 // `require("./esm.ts")`), and the resolve shim below plus the tier's load hook
 // already cover resolution + transpile.
+const NODE_TYPE_STRIPPING = { __proto__: null, ".ts": "loadTS", ".cts": "loadCTS" };
 function installCjsRequireHooks(core, withClassicTranspile) {
   const origResolveFilename = nameInternalFrame(module_._resolveFilename, "_resolveFilename");
   nodeFirst = !withClassicTranspile && typeof module_.registerHooks === "function";
@@ -1570,9 +1607,17 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // "Cannot require() this file — it is an ES module". Node itself registers only
   // `.js`/`.json`/`.node`, so nothing but a user transpiler holds one of these
   // keys here.
+  //
+  // The exception is Node's own type stripping on 23.6–23.11, the one line that
+  // registers `.ts`/`.cts` handlers of its own (22.18+ and 24 strip inside the `.js`
+  // handler). Only the hook thread runs this classic path on a Node that strips
+  // types, and there those handlers would refuse an enum that Nub compiles.
+  const nodeStripsTypes = (ext) =>
+    withClassicTranspile && module_._extensions[ext]?.name === NODE_TYPE_STRIPPING[ext];
   const foreignExts = new Set(
     [...core.TRANSPILE_EXTS, ...core.allDataExts(), ...NUB_ADDED_EXTS].filter((ext) =>
-      ext !== ".js" && ext !== ".json" && ext !== ".node" && ObjectHasOwn(module_._extensions, ext)),
+      ext !== ".js" && ext !== ".json" && ext !== ".node" && ObjectHasOwn(module_._extensions, ext) &&
+      !nodeStripsTypes(ext)),
   );
   // Ownership of a key is decided per lookup, never frozen at start-up: user code
   // may install or replace a handler after nub's preload (`--import tsx` runs
