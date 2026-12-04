@@ -617,17 +617,14 @@ function nodeLoadValidatorStrict() {
   return maj === 23 || (maj === 24 && (min < 11 || (min === 11 && pat === 0)));
 }
 
-// Does this Node's default load give a `.wasm` file the `wasm` format? Without a flag from
-// 22.19 on 22.x, 24.5 on 24.x, and every release from 25; before that only under
-// `--experimental-wasm-modules`, from the command line or NODE_OPTIONS.
-function nodeImportsWasm() {
+// Does this Node's default load give a `.wasm` file the `wasm` format without a flag?
+// From 22.19 on 22.x, 24.5 on 24.x, and every release from 25. Before that it takes
+// `--experimental-wasm-modules`, which Nub passes itself.
+function nodeImportsWasmUnflagged() {
   const p = StringPrototypeSplit(String(process.versions.node), ".");
   const maj = parseInt(p[0], 10) || 0;
   const min = parseInt(p[1], 10) || 0;
-  if (maj >= 25 || (maj === 24 && min >= 5) || (maj === 22 && min >= 19)) return true;
-  const flag = "--experimental-wasm-modules";
-  return ArrayPrototypeIncludes(process.execArgv, flag) ||
-    ArrayPrototypeIncludes(StringPrototypeSplit(String(process.env.NODE_OPTIONS ?? ""), /\s+/), flag);
+  return maj >= 25 || (maj === 24 && min >= 5) || (maj === 22 && min >= 19);
 }
 
 // On the async tier a user's `registerHooks` call moves every load onto `#loadSync`,
@@ -1265,7 +1262,9 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       const source = readFileSync(path);
       const pkgType = core.getPackageType(dirname(path));
       if (ext === ".wasm") {
-        if (nodeImportsWasm()) return { format: "wasm", source, responseURL: url, shortCircuit: true };
+        if (nodeImportsWasmUnflagged() || core.nodeOptionValue("experimental-wasm-modules", false)) {
+          return { format: "wasm", source, responseURL: url, shortCircuit: true };
+        }
         throw unknownFileExtension(ext, path);
       }
       const format = core.nodeFileFormat(url) ??

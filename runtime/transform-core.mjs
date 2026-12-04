@@ -528,7 +528,7 @@ const PRESERVE_SYMLINKS = nodeOptionValue("preserve-symlinks",
   process.env.NODE_PRESERVE_SYMLINKS === "1");
 const PRESERVE_SYMLINKS_MAIN = nodeOptionValue("preserve-symlinks-main", false);
 
-function nodeOptionValue(name, initial) {
+export function nodeOptionValue(name, initial) {
   let value = initial;
   const args = [...nodeOptionsArgs(process.env.NODE_OPTIONS || ""), ...process.execArgv];
   for (const arg of args) {
