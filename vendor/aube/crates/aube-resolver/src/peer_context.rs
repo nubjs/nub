@@ -1702,7 +1702,9 @@ fn strongly_connected(
 /// package's occurrences, which would otherwise be all that told them apart: two
 /// workspace members on different ESLint versions each keep their own
 /// `eslint-module-utils`, and the one context of a single-member project adds
-/// nothing. pnpm's `propagateCyclicPeerContexts`, to the same fixed point.
+/// nothing. pnpm's `propagateCyclicPeerContexts`, to the same fixed point. pnpm
+/// skips it under `dedupe-peers`, and its two members then share one `utils`
+/// snapshot bound to the first member's ESLint; here the keys stay apart.
 fn with_cyclic_peer_contexts(
     graph: &LockfileGraph,
     pkg_keys: &[String],
@@ -1715,7 +1717,10 @@ fn with_cyclic_peer_contexts(
     }
     let mut occurrences: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for key in pkg_keys {
-        occurrences.entry(canonical_tail(key)).or_default().push(key);
+        occurrences
+            .entry(canonical_tail(key))
+            .or_default()
+            .push(key);
     }
     let identity = |seg: &PeerSegment| seg.provider.clone().unwrap_or_else(|| seg.text.clone());
     loop {

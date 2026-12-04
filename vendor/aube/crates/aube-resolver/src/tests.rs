@@ -8682,12 +8682,7 @@ fn a_package_on_a_peer_cycle_is_named_bare_from_outside_it_too() {
 // leads to its own ESLint, as pnpm 11.29.0 writes them.
 #[test]
 fn a_bare_cycle_member_keeps_each_workspace_member_on_its_own_peers() {
-    let plugin = mk_locked(
-        "plugin",
-        "1.0.0",
-        &[("utils", "1.0.0")],
-        &[("eslint", "*")],
-    );
+    let plugin = mk_locked("plugin", "1.0.0", &[("utils", "1.0.0")], &[("eslint", "*")]);
     let utils = mk_locked("utils", "1.0.0", &[], &[("resolver", "^1")]);
     let resolver = mk_locked(
         "resolver",
@@ -8696,15 +8691,19 @@ fn a_bare_cycle_member_keeps_each_workspace_member_on_its_own_peers() {
         &[("eslint", "*"), ("plugin", "^1")],
     );
     let member = |eslint: &str| -> Vec<DirectDep> {
-        [("eslint", eslint), ("plugin", "1.0.0"), ("resolver", "1.0.0")]
-            .iter()
-            .map(|(name, version)| DirectDep {
-                name: (*name).to_string(),
-                dep_path: format!("{name}@{version}"),
-                dep_type: DepType::Production,
-                specifier: Some((*version).to_string()),
-            })
-            .collect()
+        [
+            ("eslint", eslint),
+            ("plugin", "1.0.0"),
+            ("resolver", "1.0.0"),
+        ]
+        .iter()
+        .map(|(name, version)| DirectDep {
+            name: (*name).to_string(),
+            dep_path: format!("{name}@{version}"),
+            dep_type: DepType::Production,
+            specifier: Some((*version).to_string()),
+        })
+        .collect()
     };
     let graph = LockfileGraph {
         importers: BTreeMap::from([
@@ -8723,30 +8722,44 @@ fn a_bare_cycle_member_keeps_each_workspace_member_on_its_own_peers() {
         .collect(),
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
-    let edge = |key: &str, name: &str| -> String {
-        let pkg = out
-            .packages
-            .get(key)
-            .unwrap_or_else(|| panic!("{key} missing from {:#?}", out.packages.keys()));
-        let tail = pkg
-            .dependencies
-            .get(name)
-            .unwrap_or_else(|| panic!("{key} has no {name} edge"));
-        format!("{name}@{tail}")
-    };
-    for (importer, eslint) in [("packages/a", "eslint@1.0.0"), ("packages/b", "eslint@2.0.0")] {
-        let plugin = &out.importers[importer]
-            .iter()
-            .find(|d| d.name == "plugin")
-            .unwrap()
-            .dep_path;
-        let utils = edge(plugin, "utils");
-        let resolver = edge(&utils, "resolver");
-        assert_eq!(edge(&resolver, "eslint"), eslint, "{importer}: {utils} -> {resolver}");
-        assert!(utils.contains(&format!("({eslint})")), "{utils}");
-        assert!(utils.contains("(resolver@1.0.0)"), "{utils}");
+    for dedupe_peers in [false, true] {
+        let options = PeerContextOptions {
+            dedupe_peers,
+            ..PeerContextOptions::default()
+        };
+        let out = apply_peer_contexts(graph.clone(), &options).expect("test graph should converge");
+        let edge = |key: &str, name: &str| -> String {
+            let pkg = out
+                .packages
+                .get(key)
+                .unwrap_or_else(|| panic!("{key} missing from {:#?}", out.packages.keys()));
+            let tail = pkg
+                .dependencies
+                .get(name)
+                .unwrap_or_else(|| panic!("{key} has no {name} edge"));
+            format!("{name}@{tail}")
+        };
+        for (importer, eslint) in [
+            ("packages/a", "eslint@1.0.0"),
+            ("packages/b", "eslint@2.0.0"),
+        ] {
+            let plugin = &out.importers[importer]
+                .iter()
+                .find(|d| d.name == "plugin")
+                .unwrap()
+                .dep_path;
+            let utils = edge(plugin, "utils");
+            let resolver = edge(&utils, "resolver");
+            assert_eq!(
+                edge(&resolver, "eslint"),
+                eslint,
+                "{importer}: {utils} -> {resolver}"
+            );
+            if !dedupe_peers {
+                assert!(utils.contains(&format!("({eslint})")), "{utils}");
+                assert!(utils.contains("(resolver@1.0.0)"), "{utils}");
+            }
+        }
     }
 }
 
