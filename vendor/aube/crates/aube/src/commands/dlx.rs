@@ -497,7 +497,16 @@ fn write_project_npmrc_into_scratch(
             let value = value.replace(['\n', '\r'], "");
             body.push_str(&key);
             body.push('=');
-            body.push_str(&value);
+            // The reader trims a value and strips one pair of quotes, so a
+            // value it would change goes back out quoted.
+            if value.trim() != value || aube_registry::config::strip_matched_quotes(&value) != value
+            {
+                body.push('"');
+                body.push_str(&value);
+                body.push('"');
+            } else {
+                body.push_str(&value);
+            }
             body.push('\n');
         }
     }
@@ -814,6 +823,28 @@ mod tests {
             written.contains("registry=https://registry.example.test/"),
             "project registry must be forwarded, got: {written:?}"
         );
+    }
+
+    #[test]
+    fn write_project_npmrc_keeps_each_list_item() {
+        let user = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::write(
+            user.path().join(".npmrc"),
+            "public-hoist-pattern[]=\" child \"\npublic-hoist-pattern[]=a,b\n",
+        )
+        .unwrap();
+
+        write_project_npmrc_into_scratch(user.path(), scratch.path()).unwrap();
+
+        let read = |dir: &std::path::Path| {
+            let entries = aube_registry::config::load_project_npmrc_entries(dir);
+            let (key, raw) =
+                aube_settings::values::npmrc_list_entry("publicHoistPattern", &entries).unwrap();
+            aube_settings::values::npmrc_list_entry_items(key, raw, true)
+        };
+        assert_eq!(read(user.path()), [" child ", "a,b"]);
+        assert_eq!(read(scratch.path()), read(user.path()));
     }
 
     #[test]

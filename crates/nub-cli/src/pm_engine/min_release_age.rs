@@ -178,11 +178,13 @@ fn write_npmrc(cwd: &Path, new_specs: &[String]) -> anyhow::Result<bool> {
     // value whole, so a pnpm project without a workspace yaml or lockfile
     // reads only the `[]` form back as several specs.
     let entries = edit.entries();
-    let existing = aube_settings::values::npmrc_list_entry(EXCLUDE_KEY, &entries)
+    let entry = aube_settings::values::npmrc_list_entry(EXCLUDE_KEY, &entries);
+    let existing = entry
         .map(|(key, raw)| aube_settings::values::npmrc_list_entry_items(key, raw, false))
         .unwrap_or_default();
+    let legacy = entry.is_some_and(|(key, _)| !key.ends_with("[]")) && existing.len() > 1;
     let merged = merge_package_version_specs(&existing, new_specs);
-    if merged == merge_package_version_specs(&existing, &[]) {
+    if !legacy && merged == merge_package_version_specs(&existing, &[]) {
         return Ok(false);
     }
     edit.set_list(EXCLUDE_KEY, &merged);
@@ -523,6 +525,19 @@ mod tests {
             std::fs::read_to_string(&npmrc).unwrap(),
             "minimumReleaseAgeExclude[]=is-number@6.0.0\nminimumReleaseAgeExclude[]=is-odd@3.0.1\nminimumReleaseAgeExclude[]=fresh@2.0.0\n"
         );
+
+        // Recording specs a comma list already holds still rewrites it.
+        std::fs::write(
+            &npmrc,
+            "minimumReleaseAgeExclude=is-number@6.0.0,is-odd@3.0.1\n",
+        )
+        .unwrap();
+        assert!(write_npmrc(dir.path(), &["is-odd@3.0.1".to_string()]).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&npmrc).unwrap(),
+            "minimumReleaseAgeExclude[]=is-number@6.0.0\nminimumReleaseAgeExclude[]=is-odd@3.0.1\n"
+        );
+        assert!(!write_npmrc(dir.path(), &["is-odd@3.0.1".to_string()]).unwrap());
     }
 
     #[test]
