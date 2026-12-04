@@ -3382,6 +3382,13 @@ impl<'a> ResolveDriver<'a> {
         name: &str,
         version: &str,
     ) -> Result<BTreeSet<String>, Error> {
+        // The full fetch reads the disk cache first, as `--prefer-offline`
+        // expects; the exact one is for a copy that lacks this version.
+        let full = FetchKey::Full(name.to_string());
+        while !self.resolver.cache.contains_key(name) && !self.failed_fetches.contains_key(&full) {
+            self.ensure_fetch(name);
+            self.record_next_fetch(name).await?;
+        }
         let key = FetchKey::Exact(name.to_string(), version.to_string());
         while !self.cache_satisfies(name, Some(version)) && !self.failed_fetches.contains_key(&key)
         {

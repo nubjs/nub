@@ -9208,6 +9208,127 @@ async fn reuse_reads_meta_only_peers_from_the_manifest_a_fresh_resolve_sees() {
     server.abort();
 }
 
+// Reading debug's packument on reuse goes through the disk cache like any other
+// fetch, so `--prefer-offline` asks the registry for nothing it already has.
+#[tokio::test]
+async fn reuse_reads_a_cached_packument_without_the_registry_under_prefer_offline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut debug = make_packument("debug", &["4.4.3"], "4.4.3");
+    debug
+        .versions
+        .get_mut("4.4.3")
+        .unwrap()
+        .peer_dependencies_meta
+        .insert(
+            "supports-color".to_string(),
+            aube_registry::PeerDepMeta { optional: true },
+        );
+    let mut chalk = make_packument("chalk", &["4.1.2"], "4.1.2");
+    chalk
+        .versions
+        .get_mut("4.1.2")
+        .unwrap()
+        .dependencies
+        .insert("supports-color".to_string(), "^7.1.0".to_string());
+    let bodies: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(
+        [
+            debug,
+            chalk,
+            make_packument("supports-color", &["7.2.0"], "7.2.0"),
+            make_packument("picocolors", &["1.1.1"], "1.1.1"),
+        ]
+        .iter()
+        .map(|p| (format!("/{}", p.name), serde_json::to_vec(p).unwrap()))
+        .collect(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = format!("http://{}/", listener.local_addr().unwrap());
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let server = {
+        let requests = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let bodies = bodies.clone();
+                let requests = requests.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request.split_whitespace().nth(1).unwrap_or("");
+                    requests.lock().unwrap().push(path.to_string());
+                    let head = match bodies.get(path) {
+                        Some(body) => format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        ),
+                        None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                    };
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    if let Some(body) = bodies.get(path) {
+                        socket.write_all(body).await.unwrap();
+                    }
+                });
+            }
+        })
+    };
+    let cache = tempfile::tempdir().unwrap();
+    let resolve = |deps: &[&str], mode, existing: Option<LockfileGraph>| {
+        let client =
+            Arc::new(aube_registry::client::RegistryClient::new(&registry).with_network_mode(mode));
+        let mut resolver = Resolver::new(client)
+            .with_hoist_meta_only_peers(false)
+            .with_packument_cache(cache.path().join("abbreviated"))
+            .with_packument_full_cache(cache.path().join("full"));
+        let mut manifest = PackageJson::default();
+        for dep in deps {
+            manifest
+                .dependencies
+                .insert((*dep).to_string(), "*".to_string());
+        }
+        async move {
+            resolver
+                .resolve(&manifest, existing.as_ref())
+                .await
+                .expect("resolve failed")
+        }
+    };
+
+    let mut existing = resolve(
+        &["debug", "chalk", "picocolors"],
+        aube_registry::NetworkMode::Online,
+        None,
+    )
+    .await;
+    for pkg in existing.packages.values_mut() {
+        pkg.meta_only_peers.clear();
+    }
+    existing
+        .importers
+        .get_mut(".")
+        .unwrap()
+        .retain(|d| d.name != "picocolors");
+    let before = requests.lock().unwrap().len();
+    let graph = resolve(
+        &["debug", "chalk", "picocolors"],
+        aube_registry::NetworkMode::PreferOffline,
+        Some(existing),
+    )
+    .await;
+    assert!(
+        graph.packages.contains_key("debug@4.4.3"),
+        "{:#?}",
+        graph.packages.keys()
+    );
+    let after = requests.lock().unwrap();
+    assert_eq!(
+        after[before..],
+        [] as [String; 0],
+        "all requests: {after:?}"
+    );
+    server.abort();
+}
+
 // ---------------------------------------------------------------------------
 // direct_dep_info
 // ---------------------------------------------------------------------------
