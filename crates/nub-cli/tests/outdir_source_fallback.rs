@@ -619,7 +619,10 @@ fn nub_below_an_import_hook(version: &str) -> bool {
 /// A `module.register` hook sees the modules the program loads, as under plain Node,
 /// however it is registered: at run time, from an `--import`, or from a `--require`.
 /// Nub's runtime files live outside the fixture and are left out of the log, since a
-/// hook registered before Nub's preload sees those load.
+/// hook registered before Nub's preload sees those load. So is the hook's own
+/// `./hook.mjs`: Node 18 runs a `--require` preload again inside the loader worker,
+/// registering the hook twice, and whether one copy sees the other's registration
+/// resolve depends on when the worker boots.
 #[cfg(unix)]
 #[test]
 fn a_module_register_hook_sees_only_the_programs_modules() {
@@ -633,7 +636,7 @@ const outside = (url) => typeof url === "string" && url.startsWith("file:") && !
 const log = (line) => appendFileSync(new URL("log.txt", here), line + "\n");
 const name = (url) => (url.startsWith(here) ? url.slice(here.length) : url);
 export async function resolve(specifier, context, next) {
-  if (!specifier.startsWith("node:") && !outside(specifier) && !outside(context.parentURL)) log(`resolve ${name(specifier)}`);
+  if (specifier !== "./hook.mjs" && !specifier.startsWith("node:") && !outside(specifier) && !outside(context.parentURL)) log(`resolve ${name(specifier)}`);
   return next(specifier, context);
 }
 export async function load(url, context, next) {
