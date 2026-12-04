@@ -9098,6 +9098,116 @@ async fn a_meta_only_peer_read_back_from_a_lockfile_stays_unsupplied_for_pnpm_10
     assert_eq!(alias.alias_of.as_deref(), Some("debug"));
 }
 
+// Reuse reads debug's peers from the manifest a fresh resolve would see: its own
+// version, fetched when the cached packument lacks it, after the readPackage hook.
+// The hook here drops debug's declared `supports-color` and keeps its optional
+// metadata, so pnpm 9 and 10 leave it unsupplied on both resolves.
+#[tokio::test]
+async fn reuse_reads_meta_only_peers_from_the_manifest_a_fresh_resolve_sees() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct DropDebugPeer;
+    impl ReadPackageHook for DropDebugPeer {
+        fn read_package<'a>(
+            &'a mut self,
+            mut pkg: VersionMetadata,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<VersionMetadata, String>> + Send + 'a>,
+        > {
+            Box::pin(async move {
+                if pkg.name == "debug" {
+                    pkg.peer_dependencies.remove("supports-color");
+                }
+                Ok(pkg)
+            })
+        }
+    }
+
+    let mut debug = make_packument("debug", &["4.4.3"], "4.4.3");
+    let debug_meta = debug.versions.get_mut("4.4.3").unwrap();
+    debug_meta
+        .peer_dependencies
+        .insert("supports-color".to_string(), "*".to_string());
+    debug_meta.peer_dependencies_meta.insert(
+        "supports-color".to_string(),
+        aube_registry::PeerDepMeta { optional: true },
+    );
+    let mut chalk = make_packument("chalk", &["4.1.2"], "4.1.2");
+    chalk
+        .versions
+        .get_mut("4.1.2")
+        .unwrap()
+        .dependencies
+        .insert("supports-color".to_string(), "^7.1.0".to_string());
+    let others = [
+        chalk,
+        make_packument("supports-color", &["7.2.0"], "7.2.0"),
+        make_packument("picocolors", &["1.1.1"], "1.1.1"),
+    ];
+
+    let body = serde_json::to_vec(&debug).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+            });
+        }
+    });
+
+    let resolve =
+        |deps: &[&str], debug: aube_registry::Packument, existing: Option<LockfileGraph>| {
+            let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
+            let mut resolver = Resolver::new(client)
+                .with_hoist_meta_only_peers(false)
+                .with_read_package_hook(Box::new(DropDebugPeer));
+            for packument in others.iter().cloned().chain([debug]) {
+                resolver.cache.insert(packument.name.clone(), packument);
+            }
+            let mut manifest = PackageJson::default();
+            for dep in deps {
+                manifest
+                    .dependencies
+                    .insert((*dep).to_string(), "*".to_string());
+            }
+            async move {
+                resolver
+                    .resolve(&manifest, existing.as_ref())
+                    .await
+                    .expect("resolve failed")
+            }
+        };
+
+    let first = resolve(&["debug", "chalk"], debug.clone(), None).await;
+    assert!(
+        first.packages.contains_key("debug@4.4.3"),
+        "{:#?}",
+        first.packages.keys()
+    );
+    let mut existing = first;
+    for pkg in existing.packages.values_mut() {
+        pkg.meta_only_peers.clear();
+    }
+    // A primer copy that predates the locked version.
+    let primer = make_packument("debug", &["4.4.1"], "4.4.1");
+    let second = resolve(&["debug", "chalk", "picocolors"], primer, Some(existing)).await;
+    assert!(
+        second.packages.contains_key("debug@4.4.3"),
+        "{:#?}",
+        second.packages.keys()
+    );
+    server.abort();
+}
+
 // ---------------------------------------------------------------------------
 // direct_dep_info
 // ---------------------------------------------------------------------------
