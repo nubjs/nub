@@ -65,6 +65,8 @@ Nub supports Node 18.19 and later, except Node 19 and 20.0–20.5, which lack th
 
 The compatibility tier adds about 80 ms to cold start, plus about 90 µs per module, and does not change execution speed. A fast-tier Node is recommended.
 
+On 22.15–22.22.2, 23.5–23.11, and 24.0–24.11.0, Nub runs one wrong loader answer that Node refuses. A loader registered with `module.register()` from a `--require` preload or at run time can answer a CommonJS file with format `"module"` or `"json"` and no source. Node throws `ERR_INVALID_RETURN_PROPERTY_VALUE` for it, and Nub runs the file as CommonJS. On these releases that answer looks the same to Nub as a pass-through loader's, which Node loads.
+
 ## Project configuration
 
 Settings you want on every run go in a [nub.jsonc](/docs/config) at the project root.

@@ -164,17 +164,20 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
   // throw a bogus ERR_REQUIRE_ESM on every ESM `.ts` entry on 22.15–22.17 (where
   // process.features.typescript is still false) — so it must stay off here. On
   // 22.18+/24+ this was already the behavior (native-TS → false); now it's uniform.
-  const { resolve, load } = common.makeHooks(core, watchReporting);
-  // A user's `module.register` starts Node's hook thread, and Node runs the
-  // NODE_OPTIONS `--require` preloads there too. Through 22.23, 24.11 and 25.1
-  // (`nodeHookComposeBroken`), sync hooks registered in that thread throw on its first
-  // load, the thread dies, and the program exits 1 with no output; plain Node with one
-  // pass-through `registerHooks` there does the same. Nub registers none there, so the
-  // user's hook module loads as it does under plain Node.
-  if (!(require("node:worker_threads").isInternalThread && common.nodeHookComposeBroken())) {
+  // A user's `module.register` starts Node's hook thread, and Node runs the `--require`
+  // preloads there too, so Nub's hooks also serve the user's hook modules and their
+  // imports. Through 22.23, 24.11 and 25.1 (`nodeHookComposeBroken`), sync hooks in
+  // that thread find no default step to call, so there Nub's async hooks go first in
+  // the thread's own chain, and `require()` takes the classic CommonJS path, as on
+  // 22.14 and below. The user's preload entries load once those hooks are in.
+  const hookThread = require("node:worker_threads").isInternalThread && common.nodeHookComposeBroken();
+  if (hookThread) {
+    common.registerFirstInHookThread(core);
+  } else {
+    const { resolve, load } = common.makeHooks(core, watchReporting);
     module_.registerHooks({ resolve, load });
   }
-  common.installCjsRequireHooks(core, false);
+  common.installCjsRequireHooks(core, hookThread, hookThread);
   // NOTE: no Yarn `.pnp.loader.mjs` registration. nub's own `resolve` hook already
   // routes PnP specifiers through `pnpapi.resolveRequest` (see makeHooks /
   // installCjsRequireHooks), covering both `import` and `require` of PnP deps.
@@ -198,7 +201,7 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
   // alias resolves, matching what the old per-entry `--require` token gave by
   // sitting after nub's own. A no-op unless the spawn path put the chainer on nub's
   // preload rather than its own `--import`. See requireUserPreloadChain.
-  common.requireUserPreloadChain();
+  if (!hookThread) common.requireUserPreloadChain();
 } else {
   // ── Async loader-worker tier ──────────────────────────────────────
   // THREE independent entry conditions, and they do NOT share a rationale — the

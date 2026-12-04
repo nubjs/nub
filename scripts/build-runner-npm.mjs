@@ -34,6 +34,7 @@ const RUNTIME_FILES = [
   "transform-core.mjs",
   "preload-common.cjs",
   "preload-async-hooks.mjs",
+  "async-hooks.cjs",
   "util/rate.cjs",
   "util/debounce.cjs",
   "util/throttle.cjs",
