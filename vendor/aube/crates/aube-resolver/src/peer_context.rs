@@ -1697,9 +1697,73 @@ fn strongly_connected(
     component
 }
 
+/// `cumulative`, widened where a key names a package on a peer cycle. That package
+/// is written bare, so the key takes the peers whose provider differs between the
+/// package's occurrences, which would otherwise be all that told them apart: two
+/// workspace members on different ESLint versions each keep their own
+/// `eslint-module-utils`, and the one context of a single-member project adds
+/// nothing. pnpm's `propagateCyclicPeerContexts`, to the same fixed point.
+fn with_cyclic_peer_contexts(
+    graph: &LockfileGraph,
+    pkg_keys: &[String],
+    cumulative: &BTreeMap<String, BTreeMap<String, PeerSegment>>,
+    on_cycle: &BTreeSet<String>,
+) -> BTreeMap<String, BTreeMap<String, PeerSegment>> {
+    let mut segments_of = cumulative.clone();
+    if on_cycle.is_empty() {
+        return segments_of;
+    }
+    let mut occurrences: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for key in pkg_keys {
+        occurrences.entry(canonical_tail(key)).or_default().push(key);
+    }
+    let identity = |seg: &PeerSegment| seg.provider.clone().unwrap_or_else(|| seg.text.clone());
+    loop {
+        let mut changed = false;
+        for key in pkg_keys {
+            let (Some(pkg), Some(own)) = (graph.packages.get(key), segments_of.get(key)) else {
+                continue;
+            };
+            let targets: Vec<String> = own
+                .values()
+                .filter_map(|seg| seg.provider.clone())
+                .filter(|provider| on_cycle.contains(provider))
+                .collect();
+            for target in targets {
+                let Some(target_segments) = segments_of.get(&target).cloned() else {
+                    continue;
+                };
+                let others = &occurrences[canonical_tail(&target)];
+                for (alias, seg) in target_segments {
+                    if alias == pkg.name
+                        || seg.provider.as_deref() == Some(key.as_str())
+                        || segments_of[key].contains_key(&alias)
+                    {
+                        continue;
+                    }
+                    let varies = others.iter().any(|other| {
+                        segments_of
+                            .get(*other)
+                            .and_then(|segs| segs.get(&alias))
+                            .is_none_or(|theirs| identity(theirs) != identity(&seg))
+                    });
+                    if varies && let Some(own) = segments_of.get_mut(key) {
+                        own.insert(alias, seg);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return segments_of;
+        }
+    }
+}
+
 /// One `(name@version…)` segment of a peer suffix, with the key of the package
-/// it names when that is certain: the segment's text is exactly the target of the
-/// owning package's edge for the peer. A `file:` peer shows its manifest version,
+/// it names when that is certain: the segment's text is the target of the owning
+/// package's edge for the peer, in full or bare, as a peer cycle member is written
+/// once the first pass shortens it. A `file:` peer shows its manifest version,
 /// which can also be the key of an unrelated registry copy, so its provider stays
 /// unknown and its segment is kept as written.
 #[derive(Clone)]
@@ -1714,7 +1778,7 @@ impl PeerSegment {
         let provider = owner
             .and_then(|pkg| pkg.dependencies.get(name))
             .map(|tail| format!("{name}@{tail}"))
-            .filter(|edge| target == Some(edge.as_str()));
+            .filter(|edge| target.is_some_and(|t| t == edge || t == canonical_tail(edge)));
         Self {
             text: text.to_string(),
             provider,
@@ -1978,7 +2042,7 @@ fn propagate_peer_suffixes_to_ancestors(
     fn propagated_key(
         key: &str,
         graph: &LockfileGraph,
-        cumulative: &BTreeMap<String, BTreeMap<String, PeerSegment>>,
+        segments_of: &BTreeMap<String, BTreeMap<String, PeerSegment>>,
         options: &PeerContextOptions,
         on_cycle: &BTreeSet<String>,
         memo: &mut BTreeMap<String, String>,
@@ -1986,7 +2050,7 @@ fn propagate_peer_suffixes_to_ancestors(
         if let Some(done) = memo.get(key) {
             return done.clone();
         }
-        let (Some(pkg), Some(segments)) = (graph.packages.get(key), cumulative.get(key)) else {
+        let (Some(pkg), Some(segments)) = (graph.packages.get(key), segments_of.get(key)) else {
             return key.to_string();
         };
         let canonical = canonical_tail(key);
@@ -2014,7 +2078,7 @@ fn propagate_peer_suffixes_to_ancestors(
             }
             format!(
                 "({})",
-                propagated_key(provider, graph, cumulative, options, on_cycle, memo)
+                propagated_key(provider, graph, segments_of, options, on_cycle, memo)
             )
         }));
         let effective_suffix = effective_peer_suffix(&suffix, options.peers_suffix_max_length);
@@ -2048,10 +2112,11 @@ fn propagate_peer_suffixes_to_ancestors(
         })
         .map(|(key, _)| key.clone())
         .collect();
+    let segments_of = with_cyclic_peer_contexts(&graph, &pkg_keys, &cumulative, &on_cycle);
     let mut rewrite: BTreeMap<String, String> = BTreeMap::new();
     let mut memo: BTreeMap<String, String> = BTreeMap::new();
     for key in &pkg_keys {
-        let new_key = propagated_key(key, &graph, &cumulative, options, &on_cycle, &mut memo);
+        let new_key = propagated_key(key, &graph, &segments_of, options, &on_cycle, &mut memo);
         if new_key != *key {
             rewrite.insert(key.clone(), new_key);
         }
