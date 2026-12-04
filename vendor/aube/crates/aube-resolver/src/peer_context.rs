@@ -1980,7 +1980,7 @@ fn propagate_peer_suffixes_to_ancestors(
         graph: &LockfileGraph,
         cumulative: &BTreeMap<String, BTreeMap<String, PeerSegment>>,
         options: &PeerContextOptions,
-        cycles: &BTreeMap<String, usize>,
+        on_cycle: &BTreeSet<String>,
         memo: &mut BTreeMap<String, String>,
     ) -> String {
         if let Some(done) = memo.get(key) {
@@ -2002,16 +2002,19 @@ fn propagate_peer_suffixes_to_ancestors(
             let Some(provider) = &seg.provider else {
                 return seg.text.clone();
             };
-            // A peer cycle keeps its providers bare inside the key, as
-            // `visit_peer_context` does and as pnpm writes it. The cycle is
-            // over contextualized keys: two contexts of one `name@version`
-            // on an acyclic chain both expand.
-            if cycles.get(provider) == cycles.get(key) {
-                return seg.text.clone();
+            // A package on a peer cycle is named bare, as `name@version`, in
+            // every key that names it: pnpm settles each dep path on a cycle to
+            // that, so the members' own keys and `eslint-module-utils`, which
+            // names `eslint-import-resolver-typescript` from outside its cycle
+            // with `eslint-plugin-import`, all show it bare. The cycle is over
+            // contextualized keys: two contexts of one `name@version` on an
+            // acyclic chain both expand.
+            if on_cycle.contains(provider) {
+                return format!("({})", canonical_tail(provider));
             }
             format!(
                 "({})",
-                propagated_key(provider, graph, cumulative, options, cycles, memo)
+                propagated_key(provider, graph, cumulative, options, on_cycle, memo)
             )
         }));
         let effective_suffix = effective_peer_suffix(&suffix, options.peers_suffix_max_length);
@@ -2030,11 +2033,25 @@ fn propagate_peer_suffixes_to_ancestors(
             (key.clone(), named)
         })
         .collect();
-    let cycles = strongly_connected(&pkg_keys, &providers);
+    let component = strongly_connected(&pkg_keys, &providers);
+    let mut sizes: BTreeMap<usize, usize> = BTreeMap::new();
+    for id in component.values() {
+        *sizes.entry(*id).or_default() += 1;
+    }
+    let on_cycle: BTreeSet<String> = component
+        .iter()
+        .filter(|(key, id)| {
+            sizes[*id] > 1
+                || providers
+                    .get(*key)
+                    .is_some_and(|named| named.contains(*key))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
     let mut rewrite: BTreeMap<String, String> = BTreeMap::new();
     let mut memo: BTreeMap<String, String> = BTreeMap::new();
     for key in &pkg_keys {
-        let new_key = propagated_key(key, &graph, &cumulative, options, &cycles, &mut memo);
+        let new_key = propagated_key(key, &graph, &cumulative, options, &on_cycle, &mut memo);
         if new_key != *key {
             rewrite.insert(key.clone(), new_key);
         }

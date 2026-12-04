@@ -8637,6 +8637,46 @@ fn a_peer_cycle_keeps_its_providers_bare() {
     );
 }
 
+// `plugin` depends on `utils`, which peers on `resolver`, which peers back on
+// `plugin`: the shape of `eslint-plugin-import`, `eslint-module-utils` and
+// `eslint-import-resolver-typescript`. pnpm names both cycle members bare in
+// every key, `utils`'s included, though `utils` is not on the cycle.
+#[test]
+fn a_package_on_a_peer_cycle_is_named_bare_from_outside_it_too() {
+    let plugin = mk_locked(
+        "plugin",
+        "1.0.0",
+        &[("utils", "1.0.0")],
+        &[("eslint", "^1")],
+    );
+    let utils = mk_locked("utils", "1.0.0", &[], &[("resolver", "^1")]);
+    let resolver = mk_locked(
+        "resolver",
+        "1.0.0",
+        &[],
+        &[("eslint", "^1"), ("plugin", "^1")],
+    );
+    let eslint = mk_locked("eslint", "1.0.0", &[], &[]);
+    let graph = root_graph(
+        vec![plugin, utils, resolver, eslint],
+        &[
+            ("eslint", "1.0.0"),
+            ("plugin", "1.0.0"),
+            ("resolver", "1.0.0"),
+        ],
+    );
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
+        .expect("test graph should converge");
+    let keys: BTreeSet<&str> = out.packages.keys().map(String::as_str).collect();
+    for key in [
+        "plugin@1.0.0(eslint@1.0.0)(resolver@1.0.0)",
+        "resolver@1.0.0(eslint@1.0.0)(plugin@1.0.0)",
+        "utils@1.0.0(resolver@1.0.0)",
+    ] {
+        assert!(keys.contains(key), "{key} missing from {keys:#?}");
+    }
+}
+
 // A `file:` peer shows its manifest version in a suffix, which is also the key
 // of a registry copy elsewhere in the workspace. Expanding that segment must not
 // look the registry copy up: the local member keeps its own `a` variant, linked
