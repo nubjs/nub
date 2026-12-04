@@ -172,12 +172,12 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
   // 22.14 and below. The user's preload entries load once those hooks are in.
   const hookThread = require("node:worker_threads").isInternalThread && common.nodeHookComposeBroken();
   if (hookThread) {
-    common.registerFirstInHookThread(core, common.requireUserPreloadChain);
+    common.registerFirstInHookThread(core);
   } else {
     const { resolve, load } = common.makeHooks(core, watchReporting);
     module_.registerHooks({ resolve, load });
   }
-  common.installCjsRequireHooks(core, hookThread);
+  common.installCjsRequireHooks(core, hookThread, hookThread);
   // NOTE: no Yarn `.pnp.loader.mjs` registration. nub's own `resolve` hook already
   // routes PnP specifiers through `pnpapi.resolveRequest` (see makeHooks /
   // installCjsRequireHooks), covering both `import` and `require` of PnP deps.

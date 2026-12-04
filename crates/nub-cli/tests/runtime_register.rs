@@ -243,8 +243,9 @@ fn node_version(node: &Path) -> [u32; 2] {
 /// an ES module file and package, JSON, a builtin, a `data:` URL and WebAssembly. Its
 /// imports resolve as imports (a dual package's `import` build, an import-only package,
 /// a query kept on the URL), and what Node refuses keeps Node's error. CommonJS TypeScript
-/// it imports or `createRequire`s can `require()` more of it. A later `--require` preload
-/// can import TypeScript there too. Registered at run time after another hook, that hook
+/// it imports or `createRequire`s can `require()` more of it, and it can `require()` an ES
+/// module in TypeScript. A later `--require` preload can import TypeScript there too, still
+/// as a preload. Registered at run time after another hook, that hook
 /// resolves its imports, as Node's chaining promises.
 #[test]
 fn a_hook_module_registered_from_a_preload_gets_nubs_hooks() {
@@ -323,10 +324,11 @@ fn a_hook_module_registered_from_a_preload_gets_nubs_hooks() {
         "module.exports = require('./dep.cts').E.X as number;\n",
     );
     write(root, "config.mts", "export enum C { Y = 2 }\n");
+    write(root, "esm.ts", "export const v: number = 8;\n");
     write(
         root,
         "late.cjs",
-        "import('./config.mts').then((m) => { if (m.C.Y !== 2) throw new Error('config'); });\n",
+        "if (!module.isPreloading) throw new Error('preloading');\nimport('./config.mts').then((m) => { if (m.C.Y !== 2) throw new Error('config'); });\n",
     );
     write(root, "data.json", "{\"n\":1}\n");
     write(
@@ -345,7 +347,8 @@ import importOnly from "import-pkg";
 import query from "./query.mjs?v=1";
 import helper from "./helper.cts";
 import { createRequire } from "node:module";
-const required = createRequire(import.meta.url)("./dep.cts").E.X;
+const req = createRequire(import.meta.url);
+const required = [req("./dep.cts").E.X, req("./config.mts").C.Y, req("./esm.ts").v].join(" ");
 const wasm = await import("./empty.wasm");
 const aliased = await import("@hooks/rel").then((m) => m.default, (err) => err.code);
 const missing = await import("missing-pkg").catch((err) => err.code);
@@ -413,7 +416,7 @@ export async function resolve(specifier: string, context: object, next: Function
                 (
                     Some(0),
                     format!(
-                        "virtual rel rel-cjs esm-pkg cjs-pkg 1 string data-url dual-import import-pkg ?v=1 object {aliased} ERR_MODULE_NOT_FOUND ERR_MODULE_NOT_FOUND ERR_UNKNOWN_FILE_EXTENSION 7 7\n"
+                        "virtual rel rel-cjs esm-pkg cjs-pkg 1 string data-url dual-import import-pkg ?v=1 object {aliased} ERR_MODULE_NOT_FOUND ERR_MODULE_NOT_FOUND ERR_UNKNOWN_FILE_EXTENSION 7 7 2 8\n"
                     )
                 ),
                 "{name} {args:?}: stderr: {}",

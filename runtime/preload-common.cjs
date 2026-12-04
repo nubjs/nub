@@ -713,7 +713,8 @@ function registerLoaderWorker(specifier, parentURL, options) {
 // `require` on its `internal/preload` module, which defers those calls until the
 // chain holds Nub's hooks, signalled by Node calling the hook module's `initialize`
 // right after it adds them. That happens within the same microtask run, before the
-// thread serves the main thread or reads a message.
+// thread serves the main thread or reads a message. They then go through Node's own
+// preload loop, so they still see `module.isPreloading`, and each other's wrappers.
 //
 // `require()` here can't use the thread's ESM default step either, since Node's
 // `resolveSync` is a stub, so CommonJS loads the way it does on 22.14 and below:
@@ -724,13 +725,14 @@ const HOOK_THREAD_HOOKS = SymbolFor("nub.hookThreadHooks");
 const HOOK_THREAD_MODULE = "data:text/javascript," + encodeURIComponent(
   "const k = Symbol.for('nub.hookThreadHooks'), h = globalThis[k]; delete globalThis[k];" +
   "export const resolve = h.resolve, load = h.load, initialize = h.ready;");
-function registerFirstInHookThread(core, afterRegistered) {
+function registerFirstInHookThread(core) {
   const protoRequire = module_.prototype.require;
-  const deferred = [];
+  const chain = userPreloadChain();
+  const deferred = chain === null ? [] : [chain];
   let registered = false;
   const gate = function require(id) {
     if (!registered && this && this.id === "internal/preload") {
-      ArrayPrototypePush(deferred, [this, id]);
+      ArrayPrototypePush(deferred, id);
       return;
     }
     return ReflectApply(protoRequire, this, arguments);
@@ -744,8 +746,7 @@ function registerFirstInHookThread(core, afterRegistered) {
     registered = true;
     if (module_.prototype.require === gate) module_.prototype.require = protoRequire;
     try {
-      afterRegistered();
-      for (const [parent, id] of deferred) ReflectApply(protoRequire, parent, [id]);
+      if (deferred.length > 0) module_._preloadModules(deferred);
     } catch (err) {
       failure = { err };
     }
@@ -1566,8 +1567,12 @@ function requireEsmError(filename) {
 // shadow Node's own native require(esm) of ES-module `.ts` files (breaking
 // `require("./esm.ts")`), and the resolve shim below plus the tier's load hook
 // already cover resolution + transpile.
-const NODE_TYPE_STRIPPING = { __proto__: null, ".ts": "loadTS", ".cts": "loadCTS" };
-function installCjsRequireHooks(core, withClassicTranspile) {
+//
+// `esmThroughRequire`, set only in Node's hook thread (preload.cjs), where the classic
+// path runs on a Node that has require(esm): an ES-module file goes to that, with
+// Nub's transpiled source, as the thread's sync hooks did before it took this path.
+const NODE_TYPE_STRIPPING = { __proto__: null, ".ts": "loadTS", ".cts": "loadCTS", ".mts": "loadMTS" };
+function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = false) {
   const origResolveFilename = nameInternalFrame(module_._resolveFilename, "_resolveFilename");
   nodeFirst = !withClassicTranspile && typeof module_.registerHooks === "function";
   const requireRunsLoaderHooks = !withClassicTranspile && nubHooksRegistered;
@@ -1609,11 +1614,16 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // keys here.
   //
   // The exception is Node's own type stripping on 23.6–23.11, the one line that
-  // registers `.ts`/`.cts` handlers of its own (22.18+ and 24 strip inside the `.js`
-  // handler). Only the hook thread runs this classic path on a Node that strips
+  // registers `.ts`/`.cts`/`.mts` handlers of its own (22.18+ and 24 strip inside the
+  // `.js` handler). Only the hook thread runs this classic path on a Node that strips
   // types, and there those handlers would refuse an enum that Nub compiles.
   const nodeStripsTypes = (ext) =>
     withClassicTranspile && module_._extensions[ext]?.name === NODE_TYPE_STRIPPING[ext];
+  // A dependency's file still gets Node's own handler, and its error.
+  const nodeTypeHandlers = { __proto__: null };
+  for (const ext in NODE_TYPE_STRIPPING) {
+    if (nodeStripsTypes(ext)) nodeTypeHandlers[ext] = module_._extensions[ext];
+  }
   const foreignExts = new Set(
     [...core.TRANSPILE_EXTS, ...core.allDataExts(), ...NUB_ADDED_EXTS].filter((ext) =>
       ext !== ".js" && ext !== ".json" && ext !== ".node" && ObjectHasOwn(module_._extensions, ext) &&
@@ -1666,8 +1676,10 @@ function installCjsRequireHooks(core, withClassicTranspile) {
     // across the band this is live on: Node passes 3 arguments from `Module._load`
     // and 4 from `require.resolve` up to 22.14, but 22.15 and 22.16 pass 4 for both
     // while still lacking native TS — and the translator crash is present on
-    // exactly those versions. A clean error beats an opaque crash, so this stays.
-    if (withClassicTranspile && nubOwnsExt(pathExtname(resolved)) &&
+    // exactly those versions. A clean error beats an opaque crash, so this stays,
+    // except in the hook thread, whose CommonJS loads through the classic loader and
+    // hands an ES module to require(esm) (`esmThroughRequire`).
+    if (withClassicTranspile && !esmThroughRequire && nubOwnsExt(pathExtname(resolved)) &&
         core.requireTargetIsEsm(resolved, pathExtname(resolved))) {
       throw requireEsmError(resolved);
     }
@@ -1838,12 +1850,17 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // reproduces plain Node's own error instead of inventing one nub would have to own.
   const nativeJs = module_._extensions[".js"];
   const COMPILE_AS_COMMONJS = /^v20\.1[78]\./.test(process.version) ? false : "commonjs";
+  const compileModule = (mod, filename, source) => {
+    if (!esmThroughRequire) throw requireEsmError(filename);
+    mod._compile(source, filename, "module");
+  };
   const transpileExtension = (mod, filename) => {
     if (core.isDependency(pathToFileURL(filename).href)) {
-      return ReflectApply(nativeJs, module_._extensions, [mod, filename]);
+      const handler = nodeTypeHandlers[pathExtname(filename)] ?? nativeJs;
+      return ReflectApply(handler, module_._extensions, [mod, filename]);
     }
     const { source, format } = core.loadTranspile(pathToFileURL(filename).href, pathExtname(filename));
-    if (format === "module") throw requireEsmError(filename);
+    if (format === "module") return compileModule(mod, filename, source);
     // The format is passed, not left for Node to guess: without it, 20.19+ and
     // 22.12–22.14 run their own ES-module syntax detection on a `.ts` it has no rule
     // for, and load `export` in a `"type": "commonjs"` package as an ES module —
@@ -1950,7 +1967,7 @@ function installCjsRequireHooks(core, withClassicTranspile) {
       }
       const r = core.maybeTranspilePlainJs(pathToFileURL(filename).href, pathExtname(filename));
       if (r) {
-        if (r.format === "module") throw requireEsmError(filename); // (2)
+        if (r.format === "module") return compileModule(mod, filename, r.source); // (2)
         mod._compile(r.source, filename);
         return;
       }
