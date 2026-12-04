@@ -2670,6 +2670,7 @@ function claimServeEntry() {
     urls,
     importUrl: null,
     mayFollow: anotherPreloadMayFollow(),
+    loadWatched: false,
     taken: false,
     mainResolved: false,
     loadSeen: false,
@@ -2690,8 +2691,13 @@ function claimServeEntry() {
 //   1. The first pass, which reads a CommonJS entry straight off `process.mainModule`
 //      and imports NOTHING. It may only `import()` when no preload can still follow
 //      nub's own (`anotherPreloadMayFollow`), or when a hook has already seen Node
-//      start loading the entry. WHEN it runs differs by tier, and the difference is
-//      what user code can see of it. A `--require` preload runs before Node calls
+//      start loading the entry. Where nub's hooks run in a loader worker it always
+//      waits for that hook: Node's own import of the entry is a request the
+//      worker answers later, through every hook there, and one registered from a
+//      `--require` preload can hold it past the pass. The pass's `import()` then
+//      made the entry's job, and `require.main` was not the entry (measured on 20.20
+//      and 22.13). WHEN it runs differs by tier, and the difference is what user code
+//      can see of it. A `--require` preload runs before Node calls
 //      `Module.runMain`, which loads a CommonJS entry synchronously, so the fast tier
 //      wraps that call once and runs the pass as it returns: a CommonJS entry is
 //      inspected in the same tick, with no timer, request or promise left for the
@@ -2741,17 +2747,17 @@ function installServeEntry(beforeMain) {
     return serveEntryIfHandler(entry, true).then(() => closeEntryChannel(entry)).catch(report);
   };
   const pass = () =>
-    serveEntryIfHandler(entry, entry.loadSeen || !entry.mayFollow)
+    serveEntryIfHandler(entry, entry.loadSeen || !(entry.mayFollow || entry.loadWatched))
       .then((deferred) => {
         if (!deferred) {
           closeEntryChannel(entry);
           return;
         }
         // Registered ONLY when the pass above declined for want of permission to
-        // import — never on an ordinary run. A `beforeExit` listener added up front
-        // is observable to the user's own code (`process.listenerCount("beforeExit")`
-        // reads 1 where plain Node reads 0), and an unconditional one made every
-        // `nub <file>` run carry it.
+        // import, and withdrawn once a hook sees the entry load. A `beforeExit`
+        // listener added up front is observable to the user's own code
+        // (`process.listenerCount("beforeExit")` reads 1 where plain Node reads 0),
+        // and an unconditional one made every `nub <file>` run carry it.
         entry.onLoad = late;
         if (entry.loadSeen) fireEntryLoad(entry);
         process.once("beforeExit", late);
@@ -2855,16 +2861,15 @@ function fireEntryLoad(entry) {
 }
 
 // For `registerLoaderWorker`, on the tiers whose hooks run in a loader worker: the
-// port that worker announces the entry's load on, or nothing. Created only when the
-// pass will have to wait for that announcement, because the port is a handle the
-// process carries until the entry loads and an ordinary run should carry nothing.
+// port that worker announces the entry's load on, in every process marked to serve.
+// The first pass waits for that announcement there (trigger 1 above), and the port,
+// a handle the process carries until the entry loads, is closed once it is inspected.
 function loaderWorkerOptions() {
   const entry = serveEntry;
   if (entry === null) return undefined;
   // What the pass imports the entry as, unless a load is announced first, so the
   // worker can hand that import the job Node made for the entry (`isServeEntryImport`).
   const serveImport = { parentURL: ownURL(), url: pathToFileURL(entry.file).href };
-  if (!entry.mayFollow) return { data: { serveImport } };
   const { MessageChannel } = getBuiltin("node:worker_threads");
   const channel = new MessageChannel();
   // The worker keeps the main-resolve note itself and announces only a load after
@@ -2877,6 +2882,7 @@ function loaderWorkerOptions() {
   // open — see the triggers above `installServeEntry`.
   channel.port1.unref();
   entry.channel = channel;
+  entry.loadWatched = true;
   return {
     data: { serveImport, entryLoad: { port: channel.port2, urls: [...entry.urls] } },
     transferList: [channel.port2],

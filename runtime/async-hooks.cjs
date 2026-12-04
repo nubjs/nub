@@ -68,7 +68,7 @@ function makeAsyncHooks(core) {
   // started loading the program entry (preload-common.cjs `noteEntryLoad`): its
   // fetch-handler pass may not `import()` the entry while a preload could still be
   // pending, and this worker is the only place that tier can see the entry go by.
-  // Sent only when that wait is actually needed, and answered exactly once.
+  // Sent in every process marked to serve, and answered exactly once.
   let entryLoad = null;
   // `{ serveImport: { parentURL, url } }`: the fetch-handler pass's own import of the
   // entry, which gets the URL Node loads the entry under rather than a fresh resolve
