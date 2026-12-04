@@ -921,7 +921,7 @@ impl<'a> ResolveDriver<'a> {
             return Ok(());
         }
 
-        if self.try_lockfile_reuse(&mut task).await {
+        if self.try_lockfile_reuse(&mut task).await? {
             return Ok(());
         }
 
@@ -3100,7 +3100,7 @@ impl<'a> ResolveDriver<'a> {
     ///
     /// Returns true when a lockfile entry handled the task (whether
     /// fully resolved or dropped as a platform-mismatched optional).
-    async fn try_lockfile_reuse(&mut self, task: &mut ResolveTask) -> bool {
+    async fn try_lockfile_reuse(&mut self, task: &mut ResolveTask) -> Result<bool, Error> {
         let Some(locked_pkg) = self.importer_pin(task).or_else(|| {
             self.locked_index.find_satisfying(
                 &task.name,
@@ -3110,7 +3110,7 @@ impl<'a> ResolveDriver<'a> {
                 &self.resolver.vulnerable_ranges,
             )
         }) else {
-            return false;
+            return Ok(false);
         };
         // Drop optional deps whose platform constraints don't match
         // the active host / supported set. Handles frozen/lockfile
@@ -3140,15 +3140,16 @@ impl<'a> ResolveDriver<'a> {
             if task.is_root {
                 self.note_root_done();
             }
-            return true;
+            return Ok(true);
         }
         let version = locked_pkg.version.clone();
         // pnpm 9 and 10 never supply a peer a package names only in
         // `peerDependenciesMeta`, and they tell one apart by reading the package's
         // own manifest whenever its lockfile entry lists peers. A lockfile records
         // such a peer as an optional `*` peer, the same as a declared one, so a
-        // package holding one goes back to its packument, keeping this version.
-        if !self.resolver.hoist_meta_only_peers
+        // package holding one reads its packument for that alone. Everything else
+        // still comes from the lockfile: its alias and its locked children.
+        let meta_only_peers = if !self.resolver.hoist_meta_only_peers
             && locked_pkg.local_source.is_none()
             && locked_pkg.peer_dependencies.iter().any(|(peer, range)| {
                 range == "*"
@@ -3156,11 +3157,15 @@ impl<'a> ResolveDriver<'a> {
                         .peer_dependencies_meta
                         .get(peer)
                         .is_some_and(|meta| meta.optional)
-            })
-        {
-            task.range = version;
-            return false;
-        }
+            }) {
+            let registry_name = locked_pkg
+                .alias_of
+                .clone()
+                .unwrap_or_else(|| task.registry_name().to_string());
+            self.meta_only_peers_of(&registry_name, &version).await?
+        } else {
+            locked_pkg.meta_only_peers.clone()
+        };
         // Reuse reads a registry package's dependencies back from its lockfile
         // edges, which hold what each one resolved to, not the range it declares.
         // A version stands in for the range. A source an override put there does
@@ -3207,7 +3212,7 @@ impl<'a> ResolveDriver<'a> {
         });
         if stale {
             task.range = version;
-            return false;
+            return Ok(false);
         }
         let dep_path = dep_path_for(&task.name, &version);
 
@@ -3302,7 +3307,7 @@ impl<'a> ResolveDriver<'a> {
                     optional_dependencies: BTreeMap::new(),
                     peer_dependencies: locked_pkg.peer_dependencies.clone(),
                     peer_dependencies_meta: locked_pkg.peer_dependencies_meta.clone(),
-                    meta_only_peers: locked_pkg.meta_only_peers.clone(),
+                    meta_only_peers,
                     dep_path: dep_path.clone(),
                     local_source: locked_pkg.local_source.clone(),
                     os: locked_pkg.os.clone(),
@@ -3399,12 +3404,40 @@ impl<'a> ResolveDriver<'a> {
         if task.is_root {
             self.note_root_done();
         }
-        true
+        Ok(true)
     }
 
     /// The package the existing lockfile binds this importer's direct
     /// dependency to, when it still satisfies the range. `None` unless
     /// [`keep_importer_pins`](crate::Resolver::with_keep_importer_pins) is on.
+    /// The peers `name@version` names only in `peerDependenciesMeta`, read from
+    /// its packument. Empty when the packument cannot be had, which leaves each
+    /// such peer counted as declared.
+    async fn meta_only_peers_of(
+        &mut self,
+        name: &str,
+        version: &str,
+    ) -> Result<BTreeSet<String>, Error> {
+        let key = FetchKey::Full(name.to_string());
+        while !self.cache_satisfies(name, None) && !self.failed_fetches.contains_key(&key) {
+            self.ensure_fetch(name);
+            self.record_next_fetch(name).await?;
+        }
+        Ok(self
+            .resolver
+            .cache
+            .get(name)
+            .and_then(|packument| packument.versions.get(version))
+            .map(|meta| {
+                meta.peer_dependencies_meta
+                    .keys()
+                    .filter(|peer| !meta.peer_dependencies.contains_key(*peer))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     fn importer_pin(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
         if !task.is_root || !self.resolver.keep_importer_pins {
             return None;

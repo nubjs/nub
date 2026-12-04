@@ -9000,20 +9000,27 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
 }
 
 // A lockfile records debug's meta-only `supports-color` as an optional `*` peer,
-// the same as a declared one. Adding a dependency and resolving again must not
-// turn it into a peer pnpm 9 and 10 supply from chalk's copy.
+// the same as a declared one. Adding dependencies and resolving again must not
+// turn it into a peer pnpm 9 and 10 supply from chalk's copy, and reading debug's
+// packument for that must leave the rest of the lockfile alone: the alias `wrap`
+// depends on, and debug's locked `ms`, which the new direct `ms` also satisfies.
 #[tokio::test]
 async fn a_meta_only_peer_read_back_from_a_lockfile_stays_unsupplied_for_pnpm_10() {
     let mut debug = make_packument("debug", &["4.4.3"], "4.4.3");
-    debug
-        .versions
-        .get_mut("4.4.3")
+    let debug_meta = debug.versions.get_mut("4.4.3").unwrap();
+    debug_meta.peer_dependencies_meta.insert(
+        "supports-color".to_string(),
+        aube_registry::PeerDepMeta { optional: true },
+    );
+    debug_meta
+        .dependencies
+        .insert("ms".to_string(), "^2.1.0".to_string());
+    let mut wrap = make_packument("wrap", &["1.0.0"], "1.0.0");
+    wrap.versions
+        .get_mut("1.0.0")
         .unwrap()
-        .peer_dependencies_meta
-        .insert(
-            "supports-color".to_string(),
-            aube_registry::PeerDepMeta { optional: true },
-        );
+        .dependencies
+        .insert("local-debug".to_string(), "npm:debug@4.4.3".to_string());
     let mut chalk = make_packument("chalk", &["4.1.2"], "4.1.2");
     chalk
         .versions
@@ -9024,10 +9031,12 @@ async fn a_meta_only_peer_read_back_from_a_lockfile_stays_unsupplied_for_pnpm_10
     let packuments = [
         debug,
         chalk,
+        wrap,
+        make_packument("ms", &["2.1.2", "2.1.3"], "2.1.3"),
         make_packument("supports-color", &["7.2.0"], "7.2.0"),
         make_packument("picocolors", &["1.1.1"], "1.1.1"),
     ];
-    let resolve = |deps: &[&str], existing: Option<LockfileGraph>| {
+    let resolve = |deps: &[(&str, &str)], existing: Option<LockfileGraph>| {
         let client = Arc::new(aube_registry::client::RegistryClient::new(
             "http://127.0.0.1:0",
         ));
@@ -9038,10 +9047,10 @@ async fn a_meta_only_peer_read_back_from_a_lockfile_stays_unsupplied_for_pnpm_10
                 .insert(packument.name.clone(), packument.clone());
         }
         let mut manifest = PackageJson::default();
-        for dep in deps {
+        for (dep, range) in deps {
             manifest
                 .dependencies
-                .insert((*dep).to_string(), "*".to_string());
+                .insert((*dep).to_string(), (*range).to_string());
         }
         async move {
             resolver
@@ -9051,20 +9060,42 @@ async fn a_meta_only_peer_read_back_from_a_lockfile_stays_unsupplied_for_pnpm_10
         }
     };
 
-    let first = resolve(&["debug", "chalk"], None).await;
-    assert!(first.packages.contains_key("debug@4.4.3"), "{:#?}", first.packages.keys());
+    let first = resolve(&[("debug", "*"), ("chalk", "*"), ("wrap", "*")], None).await;
+    assert!(
+        first.packages.contains_key("debug@4.4.3"),
+        "{:#?}",
+        first.packages.keys()
+    );
     // What a lockfile read gives back: no record of which peers were meta-only.
     let mut existing = first;
     for pkg in existing.packages.values_mut() {
         pkg.meta_only_peers.clear();
     }
 
-    let second = resolve(&["debug", "chalk", "picocolors"], Some(existing)).await;
-    assert!(
-        second.packages.contains_key("debug@4.4.3"),
-        "{:#?}",
-        second.packages.keys()
+    let second = resolve(
+        &[
+            ("debug", "*"),
+            ("chalk", "*"),
+            ("wrap", "*"),
+            ("picocolors", "*"),
+            ("ms", "2.1.2"),
+        ],
+        Some(existing),
+    )
+    .await;
+    let debug = second
+        .packages
+        .get("debug@4.4.3")
+        .unwrap_or_else(|| panic!("{:#?}", second.packages.keys()));
+    assert_eq!(
+        debug.dependencies.get("ms").map(String::as_str),
+        Some("2.1.3")
     );
+    let alias = second
+        .packages
+        .get("local-debug@4.4.3")
+        .unwrap_or_else(|| panic!("{:#?}", second.packages.keys()));
+    assert_eq!(alias.alias_of.as_deref(), Some("debug"));
 }
 
 // ---------------------------------------------------------------------------
