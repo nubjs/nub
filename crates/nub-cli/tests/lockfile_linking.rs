@@ -23,6 +23,7 @@ struct Package {
     peers: &'static [&'static str],
     /// Peers named in `peerDependenciesMeta` alone.
     meta_peers: &'static [&'static str],
+    optional: &'static [&'static str],
     source: &'static str,
     /// Has a `postinstall` that writes a `built` file.
     builds: bool,
@@ -75,6 +76,7 @@ impl Registry {
                 "dependencies": ranges(pkg.dependencies),
                 "peerDependencies": ranges(pkg.peers),
                 "peerDependenciesMeta": optional(pkg.meta_peers),
+                "optionalDependencies": ranges(pkg.optional),
             });
             if pkg.builds {
                 manifest["scripts"] = json!({
@@ -1475,6 +1477,85 @@ fn a_filtered_hoisted_install_keeps_the_packages_of_a_member_it_left_out() {
             b.load("even"),
             "even2",
             "{case}: b must keep its package after an upgrade"
+        );
+    }
+}
+
+/// `typescript@7.1.1-rc` lists its platform bindings in both `dependencies` and
+/// `optionalDependencies`, and one binding had no `7.1.1-rc` on the registry.
+/// npm and pnpm treat a name in both maps as one optional edge and skip the
+/// missing binding. Each package manager's lockfile records the binding that
+/// resolved as optional, never the missing one, and installs again from itself
+/// unchanged. The release-age window is on, as it was when this was reported.
+#[test]
+fn a_binding_in_both_dependency_maps_with_no_matching_version_is_skipped() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "tsc-like@1.0.0",
+            dependencies: &["bind-here@1.0.0", "bind-missing@1.0.0"],
+            optional: &["bind-here@1.0.0", "bind-missing@1.0.0"],
+            source: "module.exports = require('bind-here');",
+            ..Default::default()
+        },
+        Package {
+            spec: "bind-here@1.0.0",
+            source: "module.exports = 'bound';",
+            ..Default::default()
+        },
+        Package {
+            spec: "bind-missing@0.9.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "bind-missing@1.1.0-beta",
+            ..Default::default()
+        },
+    ]);
+    for (manager, lockfile) in [
+        (None, "nub.lock"),
+        (Some("pnpm@10.0.0"), "pnpm-lock.yaml"),
+        (Some("npm@10.0.0"), "package-lock.json"),
+        (Some("bun@1.2.0"), "bun.lock"),
+    ] {
+        let project = registry.project();
+        project.write(
+            ".npmrc",
+            &format!(
+                "registry={}\nfetch-retries=0\nminimumReleaseAge=1440\n",
+                registry.url
+            ),
+        );
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": { "tsc-like": "1.0.0" },
+        });
+        if let Some(manager) = manager {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+
+        project.nub(&["install"]);
+        assert_eq!(project.load("tsc-like"), "bound", "{lockfile}");
+        let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+        assert!(!locked.contains("bind-missing"), "{lockfile}:\n{locked}");
+        assert!(
+            locked.contains("optionalDependencies"),
+            "{lockfile}:\n{locked}"
+        );
+        if lockfile == "package-lock.json" {
+            let tsc = &serde_json::from_str::<Value>(&locked).unwrap()["packages"]["node_modules/tsc-like"];
+            assert_eq!(tsc["optionalDependencies"], json!({ "bind-here": "1.0.0" }));
+            assert!(tsc.get("dependencies").is_none(), "{locked}");
+        }
+
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("tsc-like"), "bound", "{lockfile}");
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(
+            std::fs::read_to_string(project.dir.join(lockfile)).unwrap(),
+            locked,
+            "{lockfile} must not change on a second resolve"
         );
     }
 }

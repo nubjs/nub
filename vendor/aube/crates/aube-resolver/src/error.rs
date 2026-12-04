@@ -105,7 +105,8 @@ pub struct NoMatchDetails {
     pub ancestors: Vec<(String, String)>,
     pub original_spec: Option<String>,
     /// Up to 5 most-recent version strings from the packument. Stable
-    /// versions are preferred; when the packument contains only
+    /// versions are preferred unless the range itself names a
+    /// prerelease; when the packument contains only
     /// prereleases we fall back to showing those so the diagnostic
     /// doesn't misreport the packument as empty.
     pub available: Vec<String>,
@@ -329,8 +330,16 @@ pub(crate) fn build_no_match(task: &ResolveTask, packument: &Packument) -> NoMat
     }
     stable.sort_by(|a, b| b.0.cmp(&a.0));
     prerelease.sort_by(|a, b| b.0.cmp(&a.0));
+    // A range that names a prerelease (`7.1.1-rc`) is asking about the
+    // prerelease line, so the closest candidates are prereleases too —
+    // listing only stables there reads as "nothing else exists".
     let (pool, only_prereleases) = if stable.is_empty() {
         (prerelease, true)
+    } else if range_names_prerelease(&task.range) {
+        let mut all = stable;
+        all.extend(prerelease);
+        all.sort_by(|a, b| b.0.cmp(&a.0));
+        (all, false)
     } else {
         (stable, false)
     };
@@ -349,6 +358,13 @@ pub(crate) fn build_no_match(task: &ResolveTask, packument: &Packument) -> NoMat
         total_versions: packument.versions.len(),
         only_prereleases,
     }
+}
+
+fn range_names_prerelease(range: &str) -> bool {
+    range
+        .split(|c: char| c.is_whitespace() || "<>=^~|".contains(c))
+        .filter_map(|token| node_semver::Version::parse(token).ok())
+        .any(|v| !v.pre_release.is_empty())
 }
 
 /// Build an `AgeGateDetails` snapshot: which versions actually

@@ -1525,6 +1525,10 @@ impl<'a> ResolveDriver<'a> {
         if !already_visited {
             picked_owned =
                 read_package(self.resolver.read_package_hook.as_mut(), picked_owned).await?;
+            aube_registry::drop_optional_overlap(
+                &mut picked_owned.dependencies,
+                &picked_owned.optional_dependencies,
+            );
         }
         let version_meta = &picked_owned;
 
@@ -2310,8 +2314,7 @@ impl<'a> ResolveDriver<'a> {
             &mut target_deps,
             &self.resolver.dependency_policy.package_extensions,
         );
-        // A name in both maps is an optional dep (npm semantics).
-        target_deps.retain(|name, _| !target_optional_deps.contains_key(name));
+        aube_registry::drop_optional_overlap(&mut target_deps, &target_optional_deps);
         let bundled: FxHashSet<String> = bundled_dependencies.iter().cloned().collect();
         target_deps.retain(|name, _| !bundled.contains(name));
         target_optional_deps.retain(|name, _| {

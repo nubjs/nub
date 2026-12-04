@@ -7,10 +7,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 ///
 /// When a package is declared in more than one section
 /// (`dependencies` + `devDependencies`, etc.) we keep only the
-/// highest-priority entry — `dependencies` > `devDependencies` >
-/// `optionalDependencies` > auto-installed `peerDependencies` —
-/// matching pnpm, which silently drops the lower-priority duplicates
-/// on resolve. Without this the same name gets pushed into the
+/// highest-priority entry — `optionalDependencies` > `dependencies` >
+/// `devDependencies` > auto-installed `peerDependencies` — matching
+/// pnpm's `getWantedDependencies`, which silently drops the
+/// lower-priority duplicates on resolve. Optional outranks the rest
+/// for the reason `aube_registry::drop_optional_overlap` gives, so a
+/// name in `ignoredOptionalDependencies` gets no edge even when
+/// `dependencies` lists it too, as pnpm's optional-dependency remover
+/// deletes it from both. Without this the same name gets pushed into the
 /// importer's `DirectDep` list twice (once per section), and the
 /// linker's parallel step 2 races to create the same
 /// `node_modules/<name>` symlink from two tasks, producing an
@@ -24,8 +28,12 @@ pub(super) fn seed_direct_deps(
 ) {
     for (importer_path, manifest) in manifests {
         importers.insert(importer_path.clone(), Vec::new());
+        let optional = |name: &String| manifest.optional_dependencies.contains_key(name);
 
         for (name, range) in &manifest.dependencies {
+            if optional(name) {
+                continue;
+            }
             queue.push_back(ResolveTask::root(
                 name.clone(),
                 range.clone(),
@@ -34,7 +42,12 @@ pub(super) fn seed_direct_deps(
             ));
         }
         for (name, range) in &manifest.dev_dependencies {
-            if manifest.dependencies.contains_key(name) {
+            let shadowed = if optional(name) {
+                !ignored_optional_dependencies.contains(name)
+            } else {
+                manifest.dependencies.contains_key(name)
+            };
+            if shadowed {
                 continue;
             }
             queue.push_back(ResolveTask::root(
@@ -49,11 +62,6 @@ pub(super) fn seed_direct_deps(
                 tracing::debug!(
                     "ignoring optional dependency {name} (pnpm.ignoredOptionalDependencies)"
                 );
-                continue;
-            }
-            if manifest.dependencies.contains_key(name)
-                || manifest.dev_dependencies.contains_key(name)
-            {
                 continue;
             }
             queue.push_back(ResolveTask::root(
