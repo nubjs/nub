@@ -429,6 +429,47 @@ fn a_foreign_preload_holding_the_loop_does_not_block_binding() {
     }
 }
 
+/// A `nub.jsonc` preload runs inside Nub's own, so nothing follows it, and an entry that
+/// holds the loop is still served when Nub's load hook never sees Node load it: a hook
+/// the preload registers answers the entry's load itself, or the preload imports the
+/// entry first and Node reuses that module. The second only where Nub's hooks run in a
+/// loader worker.
+#[test]
+fn an_entry_a_configured_preload_loads_first_is_served() {
+    let outer = r#"import { register } from "node:module";
+register("data:text/javascript," + encodeURIComponent(`
+import { readFileSync } from "node:fs";
+export async function load(url, context, next) {
+  if (!url.endsWith("/server.mjs")) return next(url, context);
+  return { format: "module", source: readFileSync(new URL(url), "utf8"), shortCircuit: true };
+}`));
+"#;
+    let warm = "await import('./server.mjs');\n";
+    let worker = Command::new("node")
+        .args(["-p", "typeof require('node:module').registerHooks"])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() != "function")
+        .unwrap();
+    for (preload, body) in [("outer.mjs", outer), ("warm.mjs", warm)] {
+        if preload == "warm.mjs" && !worker {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("nub.jsonc"),
+            format!(r#"{{ "preload": ["./{preload}"] }}"#),
+        )
+        .unwrap();
+        std::fs::write(root.join(preload), body).unwrap();
+        std::fs::copy(fixture("holds-loop.mjs"), root.join("server.mjs")).unwrap();
+        let s = launch(root, &["server.mjs"], &[], preload);
+        assert_eq!(get(&s, "/").body, "holds the loop", "behind {preload}");
+    }
+}
+
 /// A preload that imports the entry ahead of the program under a query of its own is
 /// a second module, and a foreign hook may give Node's own import of the entry a
 /// query too. Only the load Node makes after resolving the entry as its main — with

@@ -68,7 +68,10 @@ function makeAsyncHooks(core) {
   // started loading the program entry (preload-common.cjs `noteEntryLoad`): its
   // fetch-handler pass may not `import()` the entry while a preload could still be
   // pending, and this worker is the only place that tier can see the entry go by.
-  // Sent in every process marked to serve, and answered exactly once.
+  // Sent in every process marked to serve, and answered exactly once. With
+  // `onResolve`, also told when Node's own resolve of the entry comes back where that
+  // is safe to act on (see `resolve`): a hook that answers the entry's load itself, or
+  // a preload that imported the entry first, leaves no load of it to see.
   let entryLoad = null;
   // `{ serveImport: { parentURL, url } }`: the fetch-handler pass's own import of the
   // entry, which gets the URL Node loads the entry under rather than a fresh resolve
@@ -92,7 +95,10 @@ function makeAsyncHooks(core) {
       entryLoad = {
         port: data.entryLoad.port,
         urls: new Set(data.entryLoad.urls),
+        onResolve: data.entryLoad.onResolve === true,
         mainResolved: false,
+        // The entry's URLs loaded before Node resolved it as its main.
+        loaded: new Set(),
       };
       // Its liveness is the main thread's concern; the worker must not stay up for it.
       entryLoad.port.unref();
@@ -111,14 +117,29 @@ function makeAsyncHooks(core) {
     // Node resolves its main entry with no parent and nothing else that way, so only
     // a load after this can be the entry's own — not a preload's import of the same
     // file under another query (preload-common.cjs `noteEntryResolve`).
-    if (
+    const main =
       entryLoad !== null &&
       !entryLoad.mainResolved &&
       context.parentURL === undefined &&
-      entryLoad.urls.has(withoutQuery(String(specifier)))
-    ) {
-      entryLoad.mainResolved = true;
+      entryLoad.urls.has(withoutQuery(String(specifier)));
+    if (!main) return resolveInner(specifier, context, nextResolve);
+    entryLoad.mainResolved = true;
+    const { port, onResolve, loaded } = entryLoad;
+    const result = await resolveInner(specifier, context, nextResolve);
+    const url = result?.url;
+    // Node makes the entry's job only once this answer reaches it, and the main
+    // thread's `import()` of the entry can still get there first (measured on 22.13).
+    // So it hears of the resolve only where that cannot matter: the entry is loaded
+    // already, so Node reuses its job, or it is an ES module, whose job's maker these
+    // Nodes show nothing of (`import.meta.main` arrived in 22.18 and 24.2).
+    if (onResolve && typeof url === "string" && (loaded.has(url) || result.format === "module")) {
+      if (serveImport !== null && serveImport.loadUrl === null) serveImport.loadUrl = url;
+      setImmediate(() => port.postMessage({ resolved: url }));
     }
+    return result;
+  }
+
+  async function resolveInner(specifier, context, nextResolve) {
     if (
       serveImport !== null &&
       context.parentURL === serveImport.parentURL &&
@@ -161,11 +182,15 @@ function makeAsyncHooks(core) {
   // see transform-core `noteRuntimeV8FlagSource`. Awaited here because the
   // `nextLoad` branch of loadInner hands back a promise on this tier.
   async function load(url, context, nextLoad) {
-    if (entryLoad !== null && entryLoad.mainResolved && entryLoad.urls.has(withoutQuery(url))) {
-      const { port } = entryLoad;
-      entryLoad = null;
-      if (serveImport !== null) serveImport.loadUrl = url;
-      port.postMessage(url);
+    if (entryLoad !== null && entryLoad.urls.has(withoutQuery(url))) {
+      if (entryLoad.mainResolved) {
+        const { port } = entryLoad;
+        entryLoad = null;
+        if (serveImport !== null) serveImport.loadUrl = url;
+        port.postMessage(url);
+      } else {
+        entryLoad.loaded.add(url);
+      }
     }
     return noteRuntimeV8FlagSource(await loadInner(url, context, nextLoad));
   }

@@ -2675,6 +2675,8 @@ function claimServeEntry() {
     mainResolved: false,
     loadSeen: false,
     loadUrl: null,
+    started: false,
+    startUrl: null,
     onLoad: null,
     channel: null,
   };
@@ -2692,14 +2694,14 @@ function claimServeEntry() {
 //      and imports NOTHING. It may only `import()` when no preload can still follow
 //      nub's own (`anotherPreloadMayFollow`), or when a hook has already seen Node
 //      start loading the entry. Where nub's hooks run in a loader worker it always
-//      waits for that hook: Node's own import of the entry is a request the
-//      worker answers later, through every hook there, and one registered from a
-//      `--require` preload can hold it past the pass. The pass's `import()` then
-//      made the entry's job, and `require.main` was not the entry (measured on 20.20
-//      and 22.13). WHEN it runs differs by tier, and the difference is what user code
-//      can see of it. A `--require` preload runs before Node calls
-//      `Module.runMain`, which loads a CommonJS entry synchronously, so the fast tier
-//      wraps that call once and runs the pass as it returns: a CommonJS entry is
+//      waits for the worker's word (trigger 2): Node's own import of the entry is a
+//      request the worker answers later, through every hook there, and one
+//      registered from a `--require` preload can hold it past the pass. The pass's
+//      `import()` then made the entry's job, and `require.main` was not the entry
+//      (measured on 20.20 and 22.13). WHEN it runs differs by tier, and the
+//      difference is what user code can see of it. A `--require` preload runs before
+//      Node calls `Module.runMain`, which loads a CommonJS entry synchronously, so the
+//      fast tier wraps that call once and runs the pass as it returns: a CommonJS entry is
 //      inspected in the same tick, with no timer, request or promise left for the
 //      program to observe — `async_hooks` sees no `before` it never saw an `init` for,
 //      `process.getActiveResourcesInfo()` is empty as under plain Node, and the loop
@@ -2714,9 +2716,13 @@ function claimServeEntry() {
 //      before binding.
 //   2. The load hook seeing the entry (`noteEntryLoad`): Node imports the entry only
 //      after awaiting the last `--import`, so by then every preload has run and an
-//      `import()` can only join the job Node already made. This fires whatever the
-//      loop is doing, which is what serves a handler whose preload or module body
-//      holds a timer, a socket or a Worker for good.
+//      `import()` can only join the job Node already made. Where no preload can
+//      follow nub's, the loader worker also reports Node's own resolve of the entry
+//      coming back (`noteEntryStart`) when the entry was loaded already or is an ES
+//      module, which is all such a run shows when a hook registered after nub's
+//      answers the entry's load, or a preload imported the entry first. This fires whatever the loop is doing, which is what serves a
+//      handler whose preload or module body holds a timer, a socket or a Worker for
+//      good.
 //   3. `beforeExit`, for the hook configuration in which nub's hooks never see the
 //      entry at all — a foreign resolve hook that rewrites the entry's URL, say. It
 //      fires only once the loop drains, so it is the last resort and never the only
@@ -2747,7 +2753,7 @@ function installServeEntry(beforeMain) {
     return serveEntryIfHandler(entry, true).then(() => closeEntryChannel(entry)).catch(report);
   };
   const pass = () =>
-    serveEntryIfHandler(entry, entry.loadSeen || !(entry.mayFollow || entry.loadWatched))
+    serveEntryIfHandler(entry, entry.loadSeen || entry.started || !(entry.mayFollow || entry.loadWatched))
       .then((deferred) => {
         if (!deferred) {
           closeEntryChannel(entry);
@@ -2759,7 +2765,7 @@ function installServeEntry(beforeMain) {
         // (`process.listenerCount("beforeExit")` reads 1 where plain Node reads 0),
         // and an unconditional one made every `nub <file>` run carry it.
         entry.onLoad = late;
-        if (entry.loadSeen) fireEntryLoad(entry);
+        if (entry.loadSeen || entry.started) fireEntryLoad(entry);
         process.once("beforeExit", late);
       })
       .catch(report);
@@ -2874,9 +2880,10 @@ function loaderWorkerOptions() {
   const channel = new MessageChannel();
   // The worker keeps the main-resolve note itself and announces only a load after
   // it (preload-async-hooks.mjs), so its word stands in for `noteEntryResolve` here.
-  channel.port1.on("message", (url) => {
+  channel.port1.on("message", (message) => {
     entry.mainResolved = true;
-    noteEntryLoad(url);
+    if (typeof message === "string") noteEntryLoad(message);
+    else noteEntryStart(entry, message.resolved);
   });
   // Never referenced, so an announcement that never comes cannot hold the process
   // open — see the triggers above `installServeEntry`.
@@ -2884,9 +2891,25 @@ function loaderWorkerOptions() {
   entry.channel = channel;
   entry.loadWatched = true;
   return {
-    data: { serveImport, entryLoad: { port: channel.port2, urls: [...entry.urls] } },
+    data: {
+      serveImport,
+      entryLoad: { port: channel.port2, urls: [...entry.urls], onResolve: !entry.mayFollow },
+    },
     transferList: [channel.port2],
   };
+}
+
+// The loader worker saw Node's own resolve of the entry come back, in a run no preload
+// can follow nub's (`onResolve`), for an entry it was safe to say so for (async-hooks.cjs
+// `resolve`). The pass may import from here, under the URL Node resolved. It is what a
+// run whose entry Nub's load hook never sees has to go on: a hook registered after
+// Nub's that supplies the entry's source, or a preload that imported the entry first,
+// so Node's import of it reuses that job.
+function noteEntryStart(entry, url) {
+  if (entry.loadSeen || entry.started) return;
+  entry.started = true;
+  entry.startUrl = url;
+  fireEntryLoad(entry);
 }
 
 function closeEntryChannel(entry) {
@@ -3009,7 +3032,7 @@ async function serveEntryIfHandler(entry, mayImport) {
   if (serveMainModuleIfHandler(entry)) return false;
   if (!mayImport) return true;
   entry.taken = true;
-  entry.importUrl = entry.loadUrl ?? pathToFileURL(entry.file).href;
+  entry.importUrl = entry.loadUrl ?? entry.startUrl ?? pathToFileURL(entry.file).href;
   let ns;
   try {
     ns = await import(entry.importUrl);
