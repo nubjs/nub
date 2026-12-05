@@ -134,12 +134,15 @@ function makeAsyncHooks(core) {
     // (`import.meta.main` arrived in 22.18 and 24.2). A CommonJS entry it waits for
     // Node to run. The rest is left to the load below, which says what format the
     // entry loaded in, unless a hook registered after Nub's may answer that load
-    // itself, when the format Nub would load it in stands in.
+    // itself. Then the format Nub would load it in stands in, and an entry whose
+    // format Nub can't tell, a `.coffee` file a hook compiles say, is reported
+    // without one and imported, as it was before Nub waited for Node's job.
     if (onResolve && typeof url === "string") {
       const cached = loaded.has(url);
+      const above = userHooksAbove();
       let format = result.format ?? undefined;
-      if (!cached && format !== "module") format = userHooksAbove() ? loadFormat(url, format) : undefined;
-      if (cached || format !== undefined) {
+      if (!cached && format !== "module") format = above ? loadFormat(url, format) : undefined;
+      if (cached || format !== undefined || above) {
         if (serveImport !== null && serveImport.loadUrl === null) serveImport.loadUrl = url;
         setImmediate(() => port.postMessage({ resolved: url, format, cached }));
       }
