@@ -108,11 +108,14 @@ fn launch(dir: &Path, args: &[&str], env: &[(&str, &str)], name: &str) -> Server
     };
     let mut seen = Vec::new();
     loop {
-        let line = server.stderr.recv_timeout(STARTUP_TIMEOUT).unwrap_or_else(|_| {
-            panic!(
+        let line = server
+            .stderr
+            .recv_timeout(STARTUP_TIMEOUT)
+            .unwrap_or_else(|_| {
+                panic!(
                 "{name}: no `Listening on` line within {STARTUP_TIMEOUT:?}; stderr so far: {seen:?}"
             )
-        });
+            });
         if let Some((host, port)) = listening_address(&line) {
             server.host = host;
             server.port = port;
@@ -429,44 +432,76 @@ fn a_foreign_preload_holding_the_loop_does_not_block_binding() {
     }
 }
 
-/// A `nub.jsonc` preload runs inside Nub's own, so nothing follows it, and an entry that
-/// holds the loop is still served when Nub's load hook never sees Node load it: a hook
-/// the preload registers answers the entry's load itself, or the preload imports the
-/// entry first and Node reuses that module. The second only where Nub's hooks run in a
-/// loader worker.
+/// A `nub.jsonc` preload runs inside Nub's own, so nothing follows it, and so does a
+/// `--require` in `NODE_OPTIONS`. An entry that holds the loop is still served when
+/// Nub's load hook never sees Node load it: a hook such a preload registers answers
+/// the entry's load itself, for an ES module, CommonJS or TypeScript entry alike, or
+/// the preload imports the entry first and Node reuses that module. The last only
+/// where Nub's hooks run in a loader worker. A CommonJS entry is read off the module
+/// Node runs, so it is still the main module.
 #[test]
-fn an_entry_a_configured_preload_loads_first_is_served() {
-    let outer = r#"import { register } from "node:module";
-register("data:text/javascript," + encodeURIComponent(`
-import { readFileSync } from "node:fs";
+fn an_entry_a_preload_loads_first_is_served() {
+    let hook = r#"import { readFileSync } from "node:fs";
+const formats = { mjs: "module", cjs: "commonjs", ts: "module" };
 export async function load(url, context, next) {
-  if (!url.endsWith("/server.mjs")) return next(url, context);
-  return { format: "module", source: readFileSync(new URL(url), "utf8"), shortCircuit: true };
-}`));
+  const format = formats[/\/server\.(\w+)$/.exec(url)?.[1]];
+  if (format === undefined) return next(url, context);
+  return { format, source: readFileSync(new URL(url), "utf8"), shortCircuit: true };
+}
 "#;
-    let warm = "await import('./server.mjs');\n";
+    let configured =
+        "import { register } from 'node:module';\nregister('./hook.mjs', import.meta.url);\n";
+    let required = "require('node:module').register('./hook.mjs', require('node:url').pathToFileURL(__filename));\n";
+    let cjs = "module.exports = { fetch: () => new Response(`cjs ${require.main === module}`) };\nsetInterval(() => {}, 1000);\n";
+    let ts = "setInterval(() => {}, 1000);\nexport default { fetch: () => new Response('ts') };\n";
     let worker = Command::new("node")
         .args(["-p", "typeof require('node:module').registerHooks"])
         .env_remove("NODE_OPTIONS")
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim() != "function")
         .unwrap();
-    for (preload, body) in [("outer.mjs", outer), ("warm.mjs", warm)] {
-        if preload == "warm.mjs" && !worker {
-            continue;
-        }
+    // (entry, its handler's body, a `nub.jsonc` preload, `NODE_OPTIONS`)
+    let mut runs = Vec::new();
+    for (entry, body) in [
+        ("server.mjs", "holds the loop"),
+        ("server.cjs", "cjs true"),
+        ("server.ts", "ts"),
+    ] {
+        runs.push((entry, body, Some("configured.mjs"), None));
+        runs.push((entry, body, None, Some("--require=./required.cjs")));
+    }
+    if worker {
+        runs.push(("server.mjs", "holds the loop", Some("warm.mjs"), None));
+    }
+    for (entry, body, preload, node_options) in runs {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::write(root.join("package.json"), "{}").unwrap();
-        std::fs::write(
-            root.join("nub.jsonc"),
-            format!(r#"{{ "preload": ["./{preload}"] }}"#),
-        )
-        .unwrap();
-        std::fs::write(root.join(preload), body).unwrap();
+        for (name, text) in [
+            ("package.json", "{}"),
+            ("hook.mjs", hook),
+            ("configured.mjs", configured),
+            ("required.cjs", required),
+            ("warm.mjs", "await import('./server.mjs');\n"),
+            ("server.cjs", cjs),
+            ("server.ts", ts),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
         std::fs::copy(fixture("holds-loop.mjs"), root.join("server.mjs")).unwrap();
-        let s = launch(root, &["server.mjs"], &[], preload);
-        assert_eq!(get(&s, "/").body, "holds the loop", "behind {preload}");
+        if let Some(preload) = preload {
+            std::fs::write(
+                root.join("nub.jsonc"),
+                format!(r#"{{ "preload": ["./{preload}"] }}"#),
+            )
+            .unwrap();
+        }
+        let env: Vec<_> = node_options
+            .map(|o| ("NODE_OPTIONS", o))
+            .into_iter()
+            .collect();
+        let what = format!("{entry} behind {}", preload.or(node_options).unwrap());
+        let s = launch(root, &[entry], &env, &what);
+        assert_eq!(get(&s, "/").body, body, "{what}");
     }
 }
 
