@@ -436,13 +436,14 @@ fn a_foreign_preload_holding_the_loop_does_not_block_binding() {
 /// `--require` in `NODE_OPTIONS`. An entry that holds the loop is still served when
 /// Nub's load hook never sees Node load it: a hook such a preload registers answers
 /// the entry's load itself, for an ES module, CommonJS or TypeScript entry alike, or
-/// the preload imports the entry first and Node reuses that module. The last only
-/// where Nub's hooks run in a loader worker. A CommonJS entry is read off the module
-/// Node runs, so it is still the main module.
+/// for one in a language only the hook knows, or the preload imports the entry first
+/// and Node reuses that module. The last only where Nub's hooks run in a loader
+/// worker. A CommonJS entry is read off the module Node runs, so it is still the main
+/// module.
 #[test]
 fn an_entry_a_preload_loads_first_is_served() {
     let hook = r#"import { readFileSync } from "node:fs";
-const formats = { mjs: "module", cjs: "commonjs", ts: "module" };
+const formats = { mjs: "module", cjs: "commonjs", ts: "module", mylang: "module" };
 export async function load(url, context, next) {
   const format = formats[/\/server\.(\w+)$/.exec(url)?.[1]];
   if (format === undefined) return next(url, context);
@@ -454,6 +455,8 @@ export async function load(url, context, next) {
     let required = "require('node:module').register('./hook.mjs', require('node:url').pathToFileURL(__filename));\n";
     let cjs = "module.exports = { fetch: () => new Response(`cjs ${require.main === module}`) };\nsetInterval(() => {}, 1000);\n";
     let ts = "setInterval(() => {}, 1000);\nexport default { fetch: () => new Response('ts') };\n";
+    let mylang =
+        "setInterval(() => {}, 1000);\nexport default { fetch: () => new Response('mylang') };\n";
     let worker = Command::new("node")
         .args(["-p", "typeof require('node:module').registerHooks"])
         .env_remove("NODE_OPTIONS")
@@ -466,6 +469,7 @@ export async function load(url, context, next) {
         ("server.mjs", "holds the loop"),
         ("server.cjs", "cjs true"),
         ("server.ts", "ts"),
+        ("server.mylang", "mylang"),
     ] {
         runs.push((entry, body, Some("configured.mjs"), None));
         runs.push((entry, body, None, Some("--require=./required.cjs")));
@@ -484,6 +488,7 @@ export async function load(url, context, next) {
             ("warm.mjs", "await import('./server.mjs');\n"),
             ("server.cjs", cjs),
             ("server.ts", ts),
+            ("server.mylang", mylang),
         ] {
             std::fs::write(root.join(name), text).unwrap();
         }

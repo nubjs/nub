@@ -1565,6 +1565,54 @@ fn a_commonjs_entry_sees_no_message_port_on_the_compat_tier() {
     }
 }
 
+/// A user's accessor on the entry's `require.cache` key sees Node file the entry and
+/// stays in place, as under plain Node with an `--import` in play (which files a
+/// CommonJS entry twice before 20.19). Nub's own watch on that key, on the
+/// loader-worker tiers, reads through it and puts it back, and leaves alone a key it
+/// cannot redefine.
+#[test]
+fn a_user_accessor_on_the_entrys_cache_key_sees_node_file_it() {
+    for want in [(22, 13, 0), (20, 11, 0)] {
+        let (maj, min, pat) = want;
+        let Some(bin_dir) = find_node_bin_dir(want) else {
+            eprintln!(
+                "skipping: Node {maj}.{min}.{pat} not installed \
+                 (set TEST_NODE_BIN_{maj}_{min}_{pat} or nvm install)"
+            );
+            continue;
+        };
+        for preload in ["./pre.cjs", "./sealed.cjs"] {
+            let args = ["--require", preload, "main.cjs"];
+            let node = bin_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+            let plain = Command::new(node)
+                .args(["--import", "data:text/javascript,"])
+                .args(args)
+                .current_dir(fixtures_dir().join("entry-cache-accessor"))
+                .output()
+                .expect("failed to spawn node");
+            let plain = String::from_utf8_lossy(&plain.stdout);
+            let what = format!("Node {maj}.{min}.{pat}, {preload}");
+            let (stdout, stderr, code) = run_nub_args_against_node(
+                want,
+                "entry-cache-accessor",
+                &args,
+                Duration::from_secs(60),
+            )
+            .expect("Node was found above");
+            assert_eq!(code, Some(0), "{what}: stderr={stderr}");
+            assert!(!stderr.contains("nub:"), "{what}: stderr={stderr}");
+            assert!(
+                plain.contains("accessor=true"),
+                "{what}: plain Node printed {plain:?}"
+            );
+            assert_eq!(
+                stdout, plain,
+                "{what}: the accessor must see what it sees under plain Node"
+            );
+        }
+    }
+}
+
 /// A preload that imports the entry ahead of the program under a query of its own
 /// is a second module, not the entry: the load hooks may only take Node's own load
 /// of the entry for it — the one after Node resolved it as the main, with no parent.

@@ -2725,13 +2725,17 @@ function claimServeEntry() {
 //      resolve of the entry coming back (`noteEntryStart`), which is all a run shows
 //      when a hook registered after nub's answers the entry's load, or a preload
 //      imported the entry first. Either way the worker says what format the entry
-//      runs in. A CommonJS entry is never `import()`ed (`serveCommonJsEntry`): the
-//      pass waits for Node to run it and reads its exports. Anything else is, and
-//      that `import()` joins the job Node made for the entry, or for an ES module
-//      reported at its resolve, may make it, which these Nodes cannot show
-//      (`import.meta.main` arrived in 22.18 and 24.2). This fires whatever the loop
-//      is doing, which is what serves a handler whose preload or module body holds
-//      a timer, a socket or a Worker for good.
+//      runs in, where it can tell. A CommonJS entry is never `import()`ed
+//      (`serveCommonJsEntry`): the pass waits for Node to run it and reads its
+//      exports. Anything else is, and that `import()` joins the job Node made for the
+//      entry, or, for one reported at its resolve, may make it. For an ES module these
+//      Nodes cannot show that (`import.meta.main` arrived in 22.18 and 24.2). A
+//      hook registered after nub's can run the entry in a format the worker did not
+//      report, or one it could not tell. Then an entry imported here may still run
+//      as CommonJS without `require.main`, and one reported as CommonJS that runs as
+//      an ES module is left to trigger 3. This fires whatever the loop is doing,
+//      which is what serves a handler whose preload or module body holds a timer, a
+//      socket or a Worker for good.
 //   3. `beforeExit`, for the hook configuration in which nub's hooks never see the
 //      entry at all — a foreign resolve hook that rewrites the entry's URL, say. It
 //      fires only once the loop drains, so it is the last resort and never the only
@@ -2932,47 +2936,75 @@ function reportServeFault(err) {
 // translator files the entry in `require.cache` as it compiles it, a few promise
 // reactions before it runs it, all within one drain of the microtask queue, so a
 // setter on that key hears it and a tick queued there runs after the entry has. The
-// setter puts back a plain property as it fires, and is never enumerable before. A
-// query on the entry's URL is no second module here: the cache is keyed by file.
+// trap stands in for whatever the key held: it reads through the user's own accessor
+// if there is one, and as it fires it puts that back, or deletes the key, and repeats
+// Node's assignment on it. So the user's setter sees the entry once, and the key ends
+// as plain Node leaves it. Where a getter of the user's hides the filed module, Node
+// 18's loader files and runs another as the main module, which is read instead. A
+// key it cannot redefine leaves the entry to `import()`, as before (false).
+// A query on the entry's URL is no second module here: the cache is keyed by file.
 function serveCommonJsEntry(entry) {
-  entry.taken = true;
   const cache = module_._cache;
-  const inspect = (mod) => {
-    if (!mod.loaded) return;
+  const files = new Set();
+  for (const url of entry.urls) SetPrototypeAdd(files, fileURLToPath(url));
+  const inspect = (filed) => {
+    const main = process.mainModule;
+    let mod = null;
+    if (filed?.loaded) mod = filed;
+    else if (main?.loaded && SetPrototypeHas(files, main.filename)) mod = main;
+    if (mod === null) return;
     try {
       serveIfHandler(mod.exports);
     } catch (err) {
       reportServeFault(err);
     }
   };
-  const files = new Set();
-  for (const url of entry.urls) SetPrototypeAdd(files, fileURLToPath(url));
   for (const file of files) {
     const mod = cache[file];
     if (mod === undefined) continue;
+    entry.taken = true;
     // Node ran it already, or a preload `require()`d it, which Node's import reuses.
     if (mod.loaded) inspect(mod);
-    return;
+    return true;
   }
-  const get = () => undefined;
-  const untrap = (file) => {
-    if (ObjectGetOwnPropertyDescriptor(cache, file)?.get === get) delete cache[file];
+  for (const file of files) {
+    if (ObjectGetOwnPropertyDescriptor(cache, file)?.configurable === false) return false;
+  }
+  entry.taken = true;
+  const traps = [];
+  const untrap = () => {
+    for (const { file, get, own } of traps) {
+      if (ObjectGetOwnPropertyDescriptor(cache, file)?.get !== get) continue;
+      if (own === undefined) delete cache[file];
+      else ObjectDefineProperty(cache, file, own);
+    }
   };
   for (const file of files) {
+    const held = ObjectGetOwnPropertyDescriptor(cache, file);
+    const own = held === undefined ? undefined : { __proto__: null, ...held };
+    const get = own === undefined
+      ? () => undefined
+      : () => (own.get === undefined ? own.value : ReflectApply(own.get, cache, []));
+    ArrayPrototypePush(traps, { file, get, own });
     ObjectDefineProperty(cache, file, {
       __proto__: null,
       configurable: true,
-      enumerable: false,
+      enumerable: own !== undefined && own.enumerable,
       get,
       set(mod) {
-        for (const other of files) if (other !== file) untrap(other);
-        ObjectDefineProperty(cache, file, {
-          __proto__: null, value: mod, writable: true, enumerable: true, configurable: true,
-        });
+        untrap();
         process.nextTick(inspect, mod);
+        assignStrict(cache, file, mod);
       },
     });
   }
+  return true;
+}
+
+// Node's own assignment to a `require.cache` key, made from strict code as Node's is.
+function assignStrict(object, key, value) {
+  "use strict";
+  object[key] = value;
 }
 
 function closeEntryChannel(entry) {
@@ -3095,10 +3127,8 @@ async function serveEntryIfHandler(entry, mayImport) {
   if (entry.taken) return false;
   if (serveMainModuleIfHandler(entry)) return false;
   if (!mayImport) return true;
-  if ((entry.format === "commonjs" || entry.format === "commonjs-sync") && !entry.cached) {
-    serveCommonJsEntry(entry);
-    return false;
-  }
+  const commonJs = entry.format === "commonjs" || entry.format === "commonjs-sync";
+  if (commonJs && !entry.cached && serveCommonJsEntry(entry)) return false;
   entry.taken = true;
   entry.importUrl = entry.loadUrl ?? entry.startUrl ?? pathToFileURL(entry.file).href;
   let ns;
