@@ -14,7 +14,7 @@
 // results is fine). The worker injects no watch hooks (watch IPC is main-thread
 // only), so the core's dependency reporters stay no-ops here.
 const { isBuiltin } = require("node:module");
-const { existsSync } = require("node:fs");
+const { existsSync, readFileSync } = require("node:fs");
 const { join, dirname } = require("node:path");
 const { fileURLToPath } = require("node:url");
 const { pnpResolveEsm } = require("./pnp-util.cjs");
@@ -24,7 +24,7 @@ function makeAsyncHooks(core) {
   const {
     TRANSPILE_EXTS, PLAIN_JS_EXTS, CLOBBER_MAP, dataExtsFor,
     extname, isFileUrl, resolveSpec, nextResolveContext, resolveRedirectAsync, outDirSourceURL, loadTranspile, maybeTranspilePlainJs, loadData, loadTextImport, isDependency,
-    noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension, loaderFlagPresent,
+    noteRuntimeV8FlagSource, outerHookOwnsFormat, explainMappedExtension, loaderFlagPresent, getPackageType, moduleFormatFor,
   } = core;
 
   // Yarn PnP handle for this loader worker. The worker runs in its own thread where
@@ -65,13 +65,13 @@ function makeAsyncHooks(core) {
   // fetch-handler case below, which carries no clobber flag.
   //
   // `{ entryLoad: { port, urls } }` is the main thread waiting to learn that Node has
-  // started loading the program entry (preload-common.cjs `noteEntryLoad`): its
-  // fetch-handler pass may not `import()` the entry while a preload could still be
-  // pending, and this worker is the only place that tier can see the entry go by.
-  // Sent in every process marked to serve, and answered exactly once. With
-  // `onResolve`, also told when Node's own resolve of the entry comes back where that
-  // is safe to act on (see `resolve`): a hook that answers the entry's load itself, or
-  // a preload that imported the entry first, leaves no load of it to see.
+  // started loading the program entry, and in what format (preload-common.cjs
+  // `noteEntryLoad`): its fetch-handler pass may not `import()` the entry while a
+  // preload could still be pending, nor `import()` a CommonJS entry at all, and this
+  // worker is the only place that tier can see the entry go by. Sent in every process
+  // marked to serve. With `onResolve`, also told when Node's own resolve of the entry
+  // comes back (see `resolve`): a hook that answers the entry's load itself, or a
+  // preload that imported the entry first, leaves no load of it to see.
   let entryLoad = null;
   // `{ serveImport: { parentURL, url } }`: the fetch-handler pass's own import of the
   // entry, which gets the URL Node loads the entry under rather than a fresh resolve
@@ -129,14 +129,41 @@ function makeAsyncHooks(core) {
     const url = result?.url;
     // Node makes the entry's job only once this answer reaches it, and the main
     // thread's `import()` of the entry can still get there first (measured on 22.13).
-    // So it hears of the resolve only where that cannot matter: the entry is loaded
-    // already, so Node reuses its job, or it is an ES module, whose job's maker these
-    // Nodes show nothing of (`import.meta.main` arrived in 22.18 and 24.2).
-    if (onResolve && typeof url === "string" && (loaded.has(url) || result.format === "module")) {
-      if (serveImport !== null && serveImport.loadUrl === null) serveImport.loadUrl = url;
-      setImmediate(() => port.postMessage({ resolved: url }));
+    // So the main thread imports from here only an entry loaded already, whose job
+    // Node reuses, or an ES module, whose job's maker these Nodes show nothing of
+    // (`import.meta.main` arrived in 22.18 and 24.2). A CommonJS entry it waits for
+    // Node to run. The rest is left to the load below, which says what format the
+    // entry loaded in, unless a hook registered after Nub's may answer that load
+    // itself, when the format Nub would load it in stands in.
+    if (onResolve && typeof url === "string") {
+      const cached = loaded.has(url);
+      let format = result.format ?? undefined;
+      if (!cached && format !== "module") format = userHooksAbove() ? loadFormat(url, format) : undefined;
+      if (cached || format !== undefined) {
+        if (serveImport !== null && serveImport.loadUrl === null) serveImport.loadUrl = url;
+        setImmediate(() => port.postMessage({ resolved: url, format, cached }));
+      }
     }
     return result;
+  }
+
+  function userHooksAbove() {
+    return userAsyncHooks !== null && AtomicsLoad(userAsyncHooks, 0) !== 0;
+  }
+
+  // The format `load` would give `url`, read and parsed only for the one entry that
+  // needs it: Node's resolve leaves an ambiguous file (`.ts`, or `.js` with no
+  // `"type"` where Node detects syntax) for the load to decide.
+  function loadFormat(url, format) {
+    const ext = extname(url);
+    if (!isFileUrl(url) || isDependency(url) || !(TRANSPILE_EXTS.has(ext) || PLAIN_JS_EXTS.has(ext))) return format;
+    try {
+      const file = fileURLToPath(url);
+      const pkgType = ext === ".mts" || ext === ".cts" ? undefined : getPackageType(dirname(file));
+      return moduleFormatFor(ext, pkgType, file, readFileSync(file, "utf8"));
+    } catch {
+      return format;
+    }
   }
 
   async function resolveInner(specifier, context, nextResolve) {
@@ -182,17 +209,19 @@ function makeAsyncHooks(core) {
   // see transform-core `noteRuntimeV8FlagSource`. Awaited here because the
   // `nextLoad` branch of loadInner hands back a promise on this tier.
   async function load(url, context, nextLoad) {
+    let announce = null;
     if (entryLoad !== null && entryLoad.urls.has(withoutQuery(url))) {
       if (entryLoad.mainResolved) {
-        const { port } = entryLoad;
+        announce = entryLoad.port;
         entryLoad = null;
         if (serveImport !== null) serveImport.loadUrl = url;
-        port.postMessage(url);
       } else {
         entryLoad.loaded.add(url);
       }
     }
-    return noteRuntimeV8FlagSource(await loadInner(url, context, nextLoad));
+    const result = noteRuntimeV8FlagSource(await loadInner(url, context, nextLoad));
+    if (announce !== null) announce.postMessage({ loaded: url, format: result?.format });
+    return result;
   }
 
   async function loadInner(url, context, nextLoad) {

@@ -1538,6 +1538,33 @@ fn a_rewritten_entry_that_holds_the_loop_is_still_served_once() {
     }
 }
 
+/// A CommonJS entry sees no message port among the process's resources, as under
+/// plain Node, at its top level or a turn later. The check for a fetch handler
+/// `import()`ed such an entry on the load hook's word, and Node keeps the loader
+/// worker's port referenced while a request to it is out, in plain view of the entry.
+/// The check now reads a CommonJS entry off the module Node runs, with nothing in
+/// flight.
+#[test]
+fn a_commonjs_entry_sees_no_message_port_on_the_compat_tier() {
+    for want in [(22, 13, 0), (20, 11, 0)] {
+        let (maj, min, pat) = want;
+        let Some((stdout, stderr, code)) =
+            run_nub_against_node(want, "entry-resources", "main.cjs")
+        else {
+            eprintln!(
+                "skipping: Node {maj}.{min}.{pat} not installed \
+                 (set TEST_NODE_BIN_{maj}_{min}_{pat} or nvm install)"
+            );
+            continue;
+        };
+        assert_eq!(code, 0, "Node {maj}.{min}.{pat}: stderr={stderr}");
+        assert_eq!(
+            stdout, "top=0 immediate=0\n",
+            "Node {maj}.{min}.{pat}: the entry must see the resources plain Node shows it"
+        );
+    }
+}
+
 /// A preload that imports the entry ahead of the program under a query of its own
 /// is a second module, not the entry: the load hooks may only take Node's own load
 /// of the entry for it — the one after Node resolved it as the main, with no parent.

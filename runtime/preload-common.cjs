@@ -34,6 +34,7 @@ const {
   ObjectCreate,
   ObjectDefineProperty,
   ObjectFreeze,
+  ObjectGetOwnPropertyDescriptor,
   ObjectGetOwnPropertyNames,
   ObjectGetOwnPropertySymbols,
   ObjectHasOwn,
@@ -2677,6 +2678,10 @@ function claimServeEntry() {
     loadUrl: null,
     started: false,
     startUrl: null,
+    // The format the loader worker reported the entry in, and whether a preload had
+    // loaded it already (`noteEntryStart`, `noteEntryLoad`).
+    format: undefined,
+    cached: false,
     onLoad: null,
     channel: null,
   };
@@ -2715,14 +2720,18 @@ function claimServeEntry() {
 //      the pass, or a server whose module body does nothing asynchronous would exit
 //      before binding.
 //   2. The load hook seeing the entry (`noteEntryLoad`): Node imports the entry only
-//      after awaiting the last `--import`, so by then every preload has run and an
-//      `import()` can only join the job Node already made. Where no preload can
-//      follow nub's, the loader worker also reports Node's own resolve of the entry
-//      coming back (`noteEntryStart`) when the entry was loaded already or is an ES
-//      module, which is all such a run shows when a hook registered after nub's
-//      answers the entry's load, or a preload imported the entry first. This fires whatever the loop is doing, which is what serves a
-//      handler whose preload or module body holds a timer, a socket or a Worker for
-//      good.
+//      after awaiting the last `--import`, so by then every preload has run. Where
+//      no preload can follow nub's, the loader worker also reports Node's own
+//      resolve of the entry coming back (`noteEntryStart`), which is all a run shows
+//      when a hook registered after nub's answers the entry's load, or a preload
+//      imported the entry first. Either way the worker says what format the entry
+//      runs in. A CommonJS entry is never `import()`ed (`serveCommonJsEntry`): the
+//      pass waits for Node to run it and reads its exports. Anything else is, and
+//      that `import()` joins the job Node made for the entry, or for an ES module
+//      reported at its resolve, may make it, which these Nodes cannot show
+//      (`import.meta.main` arrived in 22.18 and 24.2). This fires whatever the loop
+//      is doing, which is what serves a handler whose preload or module body holds
+//      a timer, a socket or a Worker for good.
 //   3. `beforeExit`, for the hook configuration in which nub's hooks never see the
 //      entry at all — a foreign resolve hook that rewrites the entry's URL, say. It
 //      fires only once the loop drains, so it is the last resort and never the only
@@ -2740,17 +2749,11 @@ function claimServeEntry() {
 function installServeEntry(beforeMain) {
   const entry = serveEntry;
   if (entry === null) return;
-  const report = (err) => {
-    // A throwing entry is handled inside, so nothing here is expected to reject and
-    // anything that does is nub's own defect, named as such. Leaving the promise
-    // unhandled instead would change the process's exit path.
-    process.stderr.write(`nub: could not inspect the entry for a fetch handler: ${err}\n`);
-  };
   // Whichever late trigger fires, the other is withdrawn with it, so the process
   // carries neither once the entry has been inspected.
   const late = () => {
     process.removeListener("beforeExit", late);
-    return serveEntryIfHandler(entry, true).then(() => closeEntryChannel(entry)).catch(report);
+    return serveEntryIfHandler(entry, true).then(() => closeEntryChannel(entry)).catch(reportServeFault);
   };
   const pass = () =>
     serveEntryIfHandler(entry, entry.loadSeen || entry.started || !(entry.mayFollow || entry.loadWatched))
@@ -2768,7 +2771,7 @@ function installServeEntry(beforeMain) {
         if (entry.loadSeen || entry.started) fireEntryLoad(entry);
         process.once("beforeExit", late);
       })
-      .catch(report);
+      .catch(reportServeFault);
   if (!beforeMain) {
     setImmediate(pass);
     return;
@@ -2788,7 +2791,7 @@ function installServeEntry(beforeMain) {
     try {
       served = serveMainModuleIfHandler(entry);
     } catch (err) {
-      report(err);
+      reportServeFault(err);
       return result;
     }
     if (served) closeEntryChannel(entry);
@@ -2838,13 +2841,15 @@ function isServeEntryImport(specifier, parentURL) {
 
 // A load hook saw Node start loading `url`. Called from the fast tier's synchronous
 // hook for every load, and from the compat tier's loader worker over the channel
-// `loaderWorkerOptions` hands it. Free in every process but the marked application.
-function noteEntryLoad(url) {
+// `loaderWorkerOptions` hands it, which also says what format the entry loaded in.
+// Free in every process but the marked application.
+function noteEntryLoad(url, format) {
   const entry = serveEntry;
   if (entry === null || !entry.mainResolved || entry.loadSeen) return;
   if (!SetPrototypeHas(entry.urls, withoutQuery(url))) return;
   entry.loadSeen = true;
   entry.loadUrl = url;
+  if (format !== undefined) entry.format = format;
   fireEntryLoad(entry);
 }
 
@@ -2882,8 +2887,8 @@ function loaderWorkerOptions() {
   // it (preload-async-hooks.mjs), so its word stands in for `noteEntryResolve` here.
   channel.port1.on("message", (message) => {
     entry.mainResolved = true;
-    if (typeof message === "string") noteEntryLoad(message);
-    else noteEntryStart(entry, message.resolved);
+    if (message.resolved === undefined) noteEntryLoad(message.loaded, message.format);
+    else noteEntryStart(entry, message);
   });
   // Never referenced, so an announcement that never comes cannot hold the process
   // open — see the triggers above `installServeEntry`.
@@ -2900,16 +2905,74 @@ function loaderWorkerOptions() {
 }
 
 // The loader worker saw Node's own resolve of the entry come back, in a run no preload
-// can follow nub's (`onResolve`), for an entry it was safe to say so for (async-hooks.cjs
-// `resolve`). The pass may import from here, under the URL Node resolved. It is what a
-// run whose entry Nub's load hook never sees has to go on: a hook registered after
-// Nub's that supplies the entry's source, or a preload that imported the entry first,
-// so Node's import of it reuses that job.
-function noteEntryStart(entry, url) {
+// can follow nub's (`onResolve`), with the format the entry will run in where the
+// worker can tell (async-hooks.cjs `resolve`). It is what a run whose entry Nub's load
+// hook never sees has to go on: a hook registered after Nub's that supplies the
+// entry's source, or a preload that imported the entry first, so Node's import of it
+// reuses that job.
+function noteEntryStart(entry, { resolved, format, cached }) {
   if (entry.loadSeen || entry.started) return;
   entry.started = true;
-  entry.startUrl = url;
+  entry.startUrl = resolved;
+  entry.format = format;
+  entry.cached = cached === true;
   fireEntryLoad(entry);
+}
+
+// A throwing entry is handled inside, so nothing the pass does is expected to throw
+// and anything that does is nub's own defect, named as such. Leaving a promise
+// unhandled instead would change the process's exit path.
+function reportServeFault(err) {
+  process.stderr.write(`nub: could not inspect the entry for a fetch handler: ${err}\n`);
+}
+
+// A CommonJS entry is read off the module Node runs, never `import()`ed: whichever
+// import makes the entry's job decides whether Node runs it as the main module, so
+// one of ours that got there first left `require.main` wrong. Node's CommonJS
+// translator files the entry in `require.cache` as it compiles it, a few promise
+// reactions before it runs it, all within one drain of the microtask queue, so a
+// setter on that key hears it and a tick queued there runs after the entry has. The
+// setter puts back a plain property as it fires, and is never enumerable before. A
+// query on the entry's URL is no second module here: the cache is keyed by file.
+function serveCommonJsEntry(entry) {
+  entry.taken = true;
+  const cache = module_._cache;
+  const inspect = (mod) => {
+    if (!mod.loaded) return;
+    try {
+      serveIfHandler(mod.exports);
+    } catch (err) {
+      reportServeFault(err);
+    }
+  };
+  const files = new Set();
+  for (const url of entry.urls) SetPrototypeAdd(files, fileURLToPath(url));
+  for (const file of files) {
+    const mod = cache[file];
+    if (mod === undefined) continue;
+    // Node ran it already, or a preload `require()`d it, which Node's import reuses.
+    if (mod.loaded) inspect(mod);
+    return;
+  }
+  const get = () => undefined;
+  const untrap = (file) => {
+    if (ObjectGetOwnPropertyDescriptor(cache, file)?.get === get) delete cache[file];
+  };
+  for (const file of files) {
+    ObjectDefineProperty(cache, file, {
+      __proto__: null,
+      configurable: true,
+      enumerable: false,
+      get,
+      set(mod) {
+        for (const other of files) if (other !== file) untrap(other);
+        ObjectDefineProperty(cache, file, {
+          __proto__: null, value: mod, writable: true, enumerable: true, configurable: true,
+        });
+        process.nextTick(inspect, mod);
+      },
+    });
+  }
 }
 
 function closeEntryChannel(entry) {
@@ -3011,9 +3074,10 @@ function anotherPreloadMayFollow() {
 // namespace takes it SYNCHRONOUSLY, before any await, so no two can bind a listener.
 //
 // A CommonJS entry is already on `process.mainModule`, fully evaluated, so its
-// exports need no module-loader round trip. Anything else — an ES module entry, or a
-// CommonJS one the ESM loader owns on the `--import` compat tier — is reached through
-// `import()`, which returns the job Node already created for that URL. So the entry
+// exports need no module-loader round trip. One the ESM loader owns on the `--import`
+// compat tier is read once Node has run it (`serveCommonJsEntry`), unless a preload
+// loaded it first. Anything else is reached through `import()`, which returns the
+// job Node already created for that URL. So the entry
 // evaluates exactly once whichever of us gets there first, and the promise settles
 // only after the entry's own top-level await does. The URL imported is the one a
 // load hook saw the entry under, when one did: a foreign resolve hook that rewrote
@@ -3031,6 +3095,10 @@ async function serveEntryIfHandler(entry, mayImport) {
   if (entry.taken) return false;
   if (serveMainModuleIfHandler(entry)) return false;
   if (!mayImport) return true;
+  if ((entry.format === "commonjs" || entry.format === "commonjs-sync") && !entry.cached) {
+    serveCommonJsEntry(entry);
+    return false;
+  }
   entry.taken = true;
   entry.importUrl = entry.loadUrl ?? entry.startUrl ?? pathToFileURL(entry.file).href;
   let ns;
