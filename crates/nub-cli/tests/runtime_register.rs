@@ -122,6 +122,21 @@ require("node:module").register("data:text/javascript," + encodeURIComponent(hoo
         "self.cjs",
         "require('./register.cjs');\nimport('./main.mjs');\n",
     );
+    // A hook that holds Node's own import of `late.cjs` back. Where Nub's hooks run in a
+    // loader worker, Node runs that entry through its ES module loader, and Nub's check
+    // for a fetch handler imported it first, so `require.main` was not the entry.
+    write(
+        root,
+        "delay.cjs",
+        r#"const hook = `
+export async function resolve(specifier, context, next) {
+  if (context.parentURL === undefined && specifier.endsWith("/late.cjs")) await new Promise((r) => setTimeout(r, 200));
+  return next(specifier, context);
+}`;
+require("node:module").register("data:text/javascript," + encodeURIComponent(hook));
+"#,
+    );
+    write(root, "late.cjs", "console.log(require.main === module);\n");
     // A loader that answers a JSON file, a CommonJS file and an ES module with no
     // source, the second after its resolve hinted `module`. Node loads only the second.
     // The ES module sits in `node_modules` with no package.json of its own, where
@@ -183,8 +198,9 @@ fn a_runtime_register_runs_the_program_as_under_node() {
     let dir = fixture();
     let root = dir.path();
     let nub = PathBuf::from(env!("CARGO_BIN_EXE_nub"));
-    let cases: [(&str, Option<&str>); 5] = [
+    let cases: [(&str, Option<&str>); 6] = [
         ("main.cjs", Some("--require=./register.cjs")),
+        ("late.cjs", Some("--require=./delay.cjs")),
         ("main.mjs", Some("--require=./register.cjs")),
         ("self.cjs", None),
         ("nullish.mjs", Some("--require=./nullish.cjs")),
