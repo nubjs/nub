@@ -9,9 +9,6 @@
   "devDependencies": {
     "@socketsecurity/sdk": "^4.1.4",
     "verdaccio": "6.9.3"
-  },
-  "overrides": {
-    "type-fest": "4.40.1"
   }
 }
 

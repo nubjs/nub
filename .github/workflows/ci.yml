@@ -1380,9 +1380,18 @@ jobs:
       # Start the offline Verdaccio test registry (pre-seeded storage committed
       # under tests/registry/storage/) so converted integration tests run against
       # it instead of self-skipping. Keep the variable scoped to its test step.
+      #
+      # Its `npm ci` skips the sfw shim, as the root install does: the lockfile
+      # pins every tarball by integrity and `npm ci` never re-resolves. Through
+      # the keyless tier, old pinned versions came back "malware (critical)"
+      # from GitHub's runners and not from elsewhere at the same minute
+      # (tagged-tag@1.0.0, type-fest@4.41.0, b4a@1.8.1, bare-events@2.9.1 on
+      # 2026-12-05), which failed this leg on every commit.
       - name: Start offline Verdaccio test registry
         if: runner.os == 'Linux' && matrix.node == '24'
         shell: bash
+        env:
+          SFW_SHIM_ACTIVE_NPM: "1"
         run: |
           set -euo pipefail
           cd tests/registry
