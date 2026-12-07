@@ -266,6 +266,56 @@ fn install_truly_fresh_project_claims_nub_identity() {
     );
 }
 
+/// `node_modules/.modules.yaml` names Nub as its `packageManager`. VS Code's
+/// npm task detection (through `which-pm`) indexes that field unguarded, so a
+/// file without it throws in every editor that opens the project (#1185). A
+/// file left by a release that never wrote the field must be repaired by the
+/// next plain install, not skipped by the warm path.
+#[test]
+fn install_names_nub_as_the_modules_yaml_package_manager() {
+    if test_registry().is_none() {
+        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+        return;
+    }
+    let dir = pm_tmpdir("modules-yaml-pm");
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"modules-yaml-pm","version":"1.0.0","dependencies":{"is-positive":"3.1.0"}}"#,
+    )
+    .unwrap();
+    // One store and cache for both installs, so the second can take the warm path.
+    let data = pm_tmpdir("modules-yaml-pm-data");
+    let cache = pm_tmpdir("modules-yaml-pm-cache");
+    let install = || {
+        let mut cmd = Command::new(nub_binary());
+        cmd.arg("install")
+            .current_dir(&dir)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_CACHE_HOME", &cache);
+        apply_test_registry(&mut cmd, &dir);
+        let out = cmd.output().expect("failed to spawn nub");
+        assert!(
+            out.status.success(),
+            "install failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let metadata_path = dir.join("node_modules/.modules.yaml");
+    let read_metadata = || -> serde_json::Map<String, serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap()
+    };
+    let expected = concat!("nub@", env!("CARGO_PKG_VERSION"));
+
+    install();
+    let mut metadata = read_metadata();
+    assert_eq!(metadata["packageManager"], expected, "{metadata:?}");
+
+    metadata.remove("packageManager");
+    std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    install();
+    assert_eq!(read_metadata()["packageManager"], expected);
+}
+
 /// `--silent` (and its spellings) quiet the install: nothing on stderr but a
 /// fatal error, matching `pnpm install --silent` (#179). The default install,
 /// by contrast, prints the dependency summary + the `✓ installed` line. We

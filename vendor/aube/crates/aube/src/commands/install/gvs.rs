@@ -209,20 +209,24 @@ pub(super) fn prewarm_global_virtual_store_override(
     }
 }
 
-/// Write the pnpm-compatible metadata Vite 8.1+ uses to allow files
-/// served from a virtual store outside the workspace root.
+/// Write the pnpm-compatible `.modules.yaml` fields other tools read.
 ///
 /// `.modules.yaml` is not aube's install-state file — `.aube-state`
-/// remains authoritative. This is a narrow compatibility surface, and
-/// preserving unknown keys lets aube coexist with metadata left by
-/// pnpm or other tools.
+/// remains authoritative. It is a narrow compatibility surface with two
+/// known readers, and both need their field present: Vite 8.1+ allows
+/// files served from `virtualStoreDir`, and `which-pm` (behind VS Code's
+/// npm task detection) indexes `packageManager` unguarded, so a file
+/// without it throws in every editor that opens the project. Unknown keys
+/// are preserved so aube coexists with metadata left by pnpm or other
+/// tools; `packageManager` is overwritten because aube just linked this
+/// tree, which is what pnpm's own field records.
 pub(super) fn write_modules_metadata(
     workspace_root: &Path,
     graph: &aube_lockfile::LockfileGraph,
     modules_dir_name: &str,
     virtual_store_dir: &Path,
 ) -> std::io::Result<()> {
-    let virtual_store_dir = virtual_store_dir.to_string_lossy().into_owned();
+    let fields = owned_modules_metadata(&resolved_store_path(virtual_store_dir).to_string_lossy());
     for importer_path in graph
         .importers
         .keys()
@@ -232,13 +236,12 @@ pub(super) fn write_modules_metadata(
             super::workspace::importer_project_dir(workspace_root, importer_path.as_str());
         let metadata_path = project_dir.join(modules_dir_name).join(".modules.yaml");
         let bytes = match std::fs::read(&metadata_path) {
-            Ok(bytes) => upsert_virtual_store_dir(&bytes, &virtual_store_dir)?,
+            Ok(bytes) => upsert_modules_metadata(&bytes, &fields)?,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let mut metadata = serde_json::Map::new();
-                metadata.insert(
-                    "virtualStoreDir".to_string(),
-                    serde_json::Value::String(virtual_store_dir.clone()),
-                );
+                let metadata: serde_json::Map<String, serde_json::Value> = fields
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), serde_json::Value::String(value.clone())))
+                    .collect();
                 serde_json::to_vec_pretty(&metadata)?
             }
             Err(err) => return Err(err),
@@ -248,14 +251,44 @@ pub(super) fn write_modules_metadata(
     Ok(())
 }
 
-fn upsert_virtual_store_dir(existing: &[u8], virtual_store_dir: &str) -> std::io::Result<Vec<u8>> {
+/// The store path as Vite will compare it. Vite pushes `virtualStoreDir`
+/// onto `server.fs.allow` verbatim and checks realpath'd module ids
+/// against it, so a symlink anywhere above the store would deny every
+/// file in it. Windows keeps its drive-letter form: a `\\?\` path never
+/// prefix-matches the ids Vite builds.
+fn resolved_store_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .map(|path| aube_util::path::strip_verbatim_prefix(&path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+const PACKAGE_MANAGER_KEY: &str = "packageManager";
+const VIRTUAL_STORE_DIR_KEY: &str = "virtualStoreDir";
+
+/// `<name>@<version>` of the running embedder, the form pnpm writes and
+/// `which-pm` splits.
+fn package_manager_spec() -> String {
+    let embedder = aube_util::identity::embedder();
+    format!("{}@{}", embedder.name, embedder.version)
+}
+
+fn owned_modules_metadata(virtual_store_dir: &str) -> [(&'static str, String); 2] {
+    [
+        (PACKAGE_MANAGER_KEY, package_manager_spec()),
+        (VIRTUAL_STORE_DIR_KEY, virtual_store_dir.to_string()),
+    ]
+}
+
+fn upsert_modules_metadata(
+    existing: &[u8],
+    fields: &[(&'static str, String)],
+) -> std::io::Result<Vec<u8>> {
     if let Ok(mut metadata) =
         serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(existing)
     {
-        metadata.insert(
-            "virtualStoreDir".to_string(),
-            serde_json::Value::String(virtual_store_dir.to_string()),
-        );
+        for (key, value) in fields {
+            metadata.insert(key.to_string(), serde_json::Value::String(value.clone()));
+        }
         return serde_json::to_vec_pretty(&metadata).map_err(std::io::Error::other);
     }
 
@@ -270,7 +303,6 @@ fn upsert_virtual_store_dir(existing: &[u8], virtual_store_dir: &str) -> std::io
         ));
     }
 
-    let quoted = serde_json::to_string(virtual_store_dir).map_err(std::io::Error::other)?;
     let flow_mapping = source
         .lines()
         .map(str::trim)
@@ -287,12 +319,8 @@ fn upsert_virtual_store_dir(existing: &[u8], virtual_store_dir: &str) -> std::io
         })
         .unwrap_or(false);
     let block_scalar = source.lines().any(|line| {
-        let line = line.trim_end();
-        !line.chars().next().is_some_and(char::is_whitespace)
-            && line.split_once(':').is_some_and(|(key, value)| {
-                key.trim_matches([' ', '"', '\'']) == "virtualStoreDir"
-                    && matches!(value.trim_start().chars().next(), Some('|' | '>'))
-            })
+        owned_top_level_key(line.trim_end(), fields)
+            .is_some_and(|(_, value)| matches!(value.trim_start().chars().next(), Some('|' | '>')))
     });
     let explicit_document_end = source.lines().any(|line| line.trim() == "...");
     if flow_mapping || block_scalar || explicit_document_end {
@@ -302,53 +330,79 @@ fn upsert_virtual_store_dir(existing: &[u8], virtual_store_dir: &str) -> std::io
                 "node_modules/.modules.yaml must contain a mapping",
             ));
         };
-        mapping.insert(
-            yaml_serde::Value::String("virtualStoreDir".to_string()),
-            yaml_serde::Value::String(virtual_store_dir.to_string()),
-        );
+        for (key, value) in fields {
+            mapping.insert(
+                yaml_serde::Value::String(key.to_string()),
+                yaml_serde::Value::String(value.clone()),
+            );
+        }
         return yaml_serde::to_string(&parsed)
             .map(String::into_bytes)
             .map_err(std::io::Error::other);
     }
 
-    let replacement = format!("virtualStoreDir: {quoted}");
-    let mut output = String::with_capacity(source.len() + replacement.len() + 1);
-    let mut replaced = false;
+    let replacements = fields
+        .iter()
+        .map(|(key, value)| {
+            serde_json::to_string(value)
+                .map(|quoted| format!("{key}: {quoted}"))
+                .map_err(std::io::Error::other)
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let mut replaced = vec![false; fields.len()];
+    let mut output = String::with_capacity(source.len() + 128);
     for segment in source.split_inclusive('\n') {
         let line = segment.strip_suffix('\n').unwrap_or(segment);
         let line = line.strip_suffix('\r').unwrap_or(line);
-        let is_top_level_key = !line.chars().next().is_some_and(char::is_whitespace)
-            && line
-                .split_once(':')
-                .is_some_and(|(key, _)| key.trim_matches([' ', '"', '\'']) == "virtualStoreDir");
-        if is_top_level_key {
-            output.push_str(&replacement);
+        if let Some((index, _)) = owned_top_level_key(line, fields) {
+            output.push_str(&replacements[index]);
             if segment.ends_with("\r\n") {
                 output.push_str("\r\n");
             } else if segment.ends_with('\n') {
                 output.push('\n');
             }
-            replaced = true;
+            replaced[index] = true;
         } else {
             output.push_str(segment);
         }
     }
-    if !replaced {
+    for (replacement, _) in replacements
+        .iter()
+        .zip(&replaced)
+        .filter(|(_, done)| !**done)
+    {
         if !output.is_empty() && !output.ends_with('\n') {
             output.push('\n');
         }
-        output.push_str(&replacement);
+        output.push_str(replacement);
         output.push('\n');
     }
     Ok(output.into_bytes())
 }
 
-fn metadata_virtual_store_dir(bytes: &[u8]) -> Option<String> {
+/// The index into `fields` of the owned key a top-level YAML line sets, and
+/// the text after its colon.
+fn owned_top_level_key<'a>(
+    line: &'a str,
+    fields: &[(&'static str, String)],
+) -> Option<(usize, &'a str)> {
+    if line.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let (key, value) = line.split_once(':')?;
+    let key = key.trim_matches([' ', '"', '\'']);
+    fields
+        .iter()
+        .position(|(owned, _)| *owned == key)
+        .map(|index| (index, value))
+}
+
+fn metadata_string(bytes: &[u8], key: &str) -> Option<String> {
     if let Ok(metadata) =
         serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(bytes)
     {
         return metadata
-            .get("virtualStoreDir")
+            .get(key)
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
     }
@@ -356,9 +410,24 @@ fn metadata_virtual_store_dir(bytes: &[u8]) -> Option<String> {
     let metadata: yaml_serde::Value = yaml_serde::from_str(source).ok()?;
     metadata
         .as_mapping()?
-        .get(yaml_serde::Value::String("virtualStoreDir".to_string()))?
+        .get(yaml_serde::Value::String(key.to_string()))?
         .as_str()
         .map(str::to_string)
+}
+
+fn metadata_virtual_store_dir(bytes: &[u8]) -> Option<String> {
+    metadata_string(bytes, VIRTUAL_STORE_DIR_KEY)
+}
+
+/// Whether the file names this embedder as its package manager. The
+/// version is deliberately not compared: a tool upgrade alone should not
+/// force a relink, and a file written before the field existed is what
+/// this exists to repair.
+fn metadata_names_this_package_manager(bytes: &[u8]) -> bool {
+    metadata_string(bytes, PACKAGE_MANAGER_KEY).is_some_and(|spec| {
+        spec.strip_prefix(aube_util::identity::embedder().name)
+            .is_some_and(|rest| rest.starts_with('@'))
+    })
 }
 
 pub(super) fn modules_metadata_is_current<'a>(
@@ -367,16 +436,29 @@ pub(super) fn modules_metadata_is_current<'a>(
     modules_dir_name: &str,
     expected_virtual_store_dir: Option<&Path>,
 ) -> bool {
+    let expected_virtual_store_dir = expected_virtual_store_dir.map(resolved_store_path);
     importer_paths
         .into_iter()
         .filter(|path| aube_linker::is_physical_importer(path))
         .all(|importer_path| {
             let project_dir = super::workspace::importer_project_dir(workspace_root, importer_path);
             let metadata_path = project_dir.join(modules_dir_name).join(".modules.yaml");
-            let Some(actual) = std::fs::read(metadata_path)
-                .ok()
-                .and_then(|bytes| metadata_virtual_store_dir(&bytes))
-            else {
+            let bytes = std::fs::read(metadata_path).ok();
+            if !bytes
+                .as_deref()
+                .is_some_and(metadata_names_this_package_manager)
+            {
+                tracing::debug!(
+                    "install warm path skipped: {} does not name {} as its packageManager",
+                    project_dir
+                        .join(modules_dir_name)
+                        .join(".modules.yaml")
+                        .display(),
+                    aube_util::identity::embedder().name
+                );
+                return false;
+            }
+            let Some(actual) = bytes.as_deref().and_then(metadata_virtual_store_dir) else {
                 tracing::debug!(
                     "install warm path skipped: {} has no virtualStoreDir",
                     project_dir
@@ -387,6 +469,7 @@ pub(super) fn modules_metadata_is_current<'a>(
                 return false;
             };
             let matches = expected_virtual_store_dir
+                .as_deref()
                 .is_none_or(|expected| actual.as_str() == expected.to_string_lossy().as_ref());
             if !matches {
                 tracing::debug!(
@@ -396,7 +479,8 @@ pub(super) fn modules_metadata_is_current<'a>(
                         .join(".modules.yaml")
                         .display(),
                     expected_virtual_store_dir
-                        .map_or_else(|| "<any>".into(), |path| path.to_string_lossy())
+                        .as_deref()
+                        .map_or_else(|| "<any>".into(), Path::to_string_lossy)
                 );
             }
             matches
@@ -1086,13 +1170,17 @@ mod tests {
                 .expect("root metadata should exist"),
         )
         .expect("root metadata should parse");
-        assert_eq!(root_metadata["packageManager"], "pnpm@11.0.0");
+        assert_eq!(root_metadata["packageManager"], package_manager_spec());
         let member_metadata =
             std::fs::read_to_string(root.join("packages/app/node_modules/.modules.yaml"))
                 .expect("member metadata should be readable");
         assert!(member_metadata.contains("layoutVersion: 5"));
         assert!(member_metadata.contains("# preserve this comment"));
         assert!(member_metadata.contains("hoistPattern:\n  - '*'"));
+        assert_eq!(
+            metadata_string(member_metadata.as_bytes(), "packageManager"),
+            Some(package_manager_spec())
+        );
         assert_eq!(
             metadata_virtual_store_dir(member_metadata.as_bytes()).as_deref(),
             Some(store.to_string_lossy().as_ref())
@@ -1110,6 +1198,26 @@ mod tests {
             "node_modules",
             Some(&store)
         ));
+        // A file from a release that wrote only `virtualStoreDir` must send
+        // the next install down the full path so the field gets written.
+        let root_metadata_path = root.join("node_modules/.modules.yaml");
+        let current = std::fs::read(&root_metadata_path).expect("root metadata should exist");
+        std::fs::write(
+            &root_metadata_path,
+            format!(
+                "virtualStoreDir: {}\n",
+                serde_json::to_string(&store.to_string_lossy())
+                    .expect("store path should serialize")
+            ),
+        )
+        .expect("legacy metadata should be written");
+        assert!(!modules_metadata_is_current(
+            root,
+            graph.importers.keys().map(String::as_str),
+            "node_modules",
+            Some(&store)
+        ));
+        std::fs::write(&root_metadata_path, current).expect("root metadata should be restored");
         std::fs::remove_file(root.join("packages/app/node_modules/.modules.yaml"))
             .expect("member metadata should be removed");
         assert!(!modules_metadata_is_current(
@@ -1126,8 +1234,11 @@ mod tests {
             "{virtualStoreDir: .pnpm, layoutVersion: 5}\n",
             "%YAML 1.2\n---\n{virtualStoreDir: .pnpm, layoutVersion: 5}\n",
         ] {
-            let updated = upsert_virtual_store_dir(existing.as_bytes(), "/shared/store")
-                .expect("metadata should update");
+            let updated = upsert_modules_metadata(
+                existing.as_bytes(),
+                &owned_modules_metadata("/shared/store"),
+            )
+            .expect("metadata should update");
             let parsed: yaml_serde::Value = yaml_serde::from_slice(&updated)
                 .expect("updated metadata should remain valid YAML");
             let mapping = parsed
@@ -1151,8 +1262,8 @@ mod tests {
     #[test]
     fn rewrites_block_scalar_yaml_without_leaving_scalar_lines() {
         let existing = b"virtualStoreDir: |-\n  .pnpm\nlayoutVersion: 5\nhoistPattern:\n  - '*'\n";
-        let updated =
-            upsert_virtual_store_dir(existing, "/shared/store").expect("metadata should update");
+        let updated = upsert_modules_metadata(existing, &owned_modules_metadata("/shared/store"))
+            .expect("metadata should update");
         let parsed: yaml_serde::Value =
             yaml_serde::from_slice(&updated).expect("updated metadata should remain valid YAML");
         let mapping = parsed
@@ -1175,8 +1286,8 @@ mod tests {
     #[test]
     fn inserts_metadata_before_an_explicit_document_end() {
         let existing = b"layoutVersion: 5\nhoistPattern:\n  - '*'\n...\n";
-        let updated =
-            upsert_virtual_store_dir(existing, "/shared/store").expect("metadata should update");
+        let updated = upsert_modules_metadata(existing, &owned_modules_metadata("/shared/store"))
+            .expect("metadata should update");
         let parsed: yaml_serde::Value =
             yaml_serde::from_slice(&updated).expect("updated metadata should remain valid YAML");
         let mapping = parsed
