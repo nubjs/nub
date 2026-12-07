@@ -1,8 +1,7 @@
 use tracing::trace;
 
 use crate::patches::{
-    applied_patches_sidecar_name, current_patch_hashes, read_applied_patches,
-    wipe_changed_patched_entries, write_applied_patches,
+    applied_patches_sidecar_name, reconcile_patched_entries, write_applied_patches,
 };
 use crate::pool::with_link_pool;
 use crate::sweep::{
@@ -162,27 +161,17 @@ impl Linker {
 
         let mut stats = LinkStats::default();
 
-        // Reconcile previously-applied patches against the current
-        // `self.patches` set. Without graph hashes (CI / no-global-store
-        // mode) the `.aube/<dep_path>` directory name doesn't change
-        // when a patch is added or removed, so the simple "exists?
-        // skip!" check would otherwise leave stale patched bytes in
-        // place after `aube patch-remove` or fail to apply a brand new
-        // patch after `aube patch-commit`. We track the per-`(name,
-        // version)` patch fingerprint in a sidecar file under
-        // `node_modules/` and wipe the matching `.aube/<dep_path>`
-        // entries whenever the fingerprint changes.
-        let prev_applied = read_applied_patches(&nm);
-        let curr_applied = current_patch_hashes(&self.patches);
-        if !self.use_global_virtual_store {
-            wipe_changed_patched_entries(
-                &aube_dir,
-                graph,
-                &prev_applied,
-                &curr_applied,
-                self.virtual_store_dir_max_length,
-            );
-        }
+        // `.aube/<dep_path>` is named by dep_path alone, so the "exists?
+        // skip!" checks below would keep stale bytes after `patch-remove`
+        // or never apply a new `patch-commit`. Wipe the entries whose patch
+        // changed first, in every layout (see `reconcile_patched_entries`).
+        let curr_applied = reconcile_patched_entries(
+            &nm,
+            &aube_dir,
+            graph,
+            &self.patches,
+            self.virtual_store_dir_max_length,
+        );
 
         let nested_link_targets = build_nested_link_targets(&project_dir, graph);
 
@@ -368,7 +357,7 @@ impl Linker {
         } else {
             use rayon::prelude::*;
 
-            // `wipe_changed_patched_entries` above already removed any
+            // `reconcile_patched_entries` above already removed any
             // `.aube/<dep_path>` whose patch fingerprint changed since
             // the last install, so the existence check below will fall
             // through to `materialize_into` for those packages and
@@ -777,23 +766,14 @@ impl Linker {
 
         let mut stats = LinkStats::default();
 
-        // Patch reconciliation. Mirrors `link_all`'s logic: wipe
-        // `.aube/<dep_path>` for any package whose patch fingerprint
-        // changed between the previous and current install. Only
-        // applies to per-project (non-gvs) mode because the gvs path
-        // already folds patches into the hashed `.aube/<dep_path>`
-        // name via `with_graph_hashes`.
-        let prev_applied = read_applied_patches(&root_nm);
-        let curr_applied = current_patch_hashes(&self.patches);
-        if !self.use_global_virtual_store {
-            wipe_changed_patched_entries(
-                &aube_dir,
-                graph,
-                &prev_applied,
-                &curr_applied,
-                self.virtual_store_dir_max_length,
-            );
-        }
+        // Patch reconciliation, shared with `link_all`.
+        let curr_applied = reconcile_patched_entries(
+            &root_nm,
+            &aube_dir,
+            graph,
+            &self.patches,
+            self.virtual_store_dir_max_length,
+        );
 
         let nested_link_targets = build_nested_link_targets(&root_dir, graph);
 
