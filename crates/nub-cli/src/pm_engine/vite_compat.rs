@@ -11,11 +11,12 @@
 //!
 //! ONE mechanism, PM-agnostic, works-without-nub, zero lock-in — two units:
 //!
-//! - **Unit A (all Vite versions): write `node_modules/.modules.yaml`.** JSON
-//!   `{"virtualStoreDir":"<abs store>"}`. Vite ≥ 8.1 reads it natively
-//!   (`server/index.ts`, PR vitejs/vite#22415) and pushes the path onto
-//!   `fs.allow`. Additive (nub's own state lives in `.aube-state`), idempotent,
-//!   plain data — read regardless of whether nub is in the process.
+//! - **Unit A (all Vite versions): `node_modules/.modules.yaml`.** JSON
+//!   carrying `virtualStoreDir`, which Vite ≥ 8.1 reads natively
+//!   (`server/index.ts`, PR vitejs/vite#22415) and pushes onto `fs.allow`. The
+//!   engine writes it on every install (`gvs::write_modules_metadata`, which
+//!   also owns `packageManager`), so this module does not: a second writer of
+//!   one file is how the two drifted apart (#1185).
 //!
 //! - **Unit B (Vite < 8.1): backport Vite's own 8.1 sniff.** The sniff predates
 //!   the majority of installed Vite, so for < 8.1 nub disk-materializes just the
@@ -96,18 +97,6 @@ pub(crate) fn apply(root: &Path) {
     if copies.is_empty() {
         return; // no Vite in the graph — nothing to do
     }
-    let Some(store) = global_virtual_store_dir() else {
-        return;
-    };
-    // Unit A — Vite present anywhere ⇒ write `.modules.yaml` at the workspace
-    // root's node_modules (the path Vite resolves via `searchForWorkspaceRoot`).
-    // Covers the native sniff (≥ 8.1) for both direct and library-embedded Vite,
-    // and feeds the < 8.1 backport. Canonicalize the store so the allow-list
-    // path already has any `~/.cache` symlinks resolved, matching Vite's
-    // realpath'd module ids.
-    let store = std::fs::canonicalize(&store).unwrap_or(store);
-    write_modules_yaml(&node_modules, &store);
-
     // Unit B — patch only project-local (ejected) copies below 8.1. The store
     // copies a framework loads via sibling symlink are shared across projects, so
     // patching them would corrupt the CAS and leak across projects — left to
@@ -230,67 +219,14 @@ pub(crate) fn vite_lt_8_1(version: &str) -> bool {
     minor.and_then(|m| m.parse::<u32>().ok()).unwrap_or(0) < 1
 }
 
-/// nub's global virtual-store directory (`<cache>/store`, where `<cache>` is
-/// embedder-namespaced to `~/.cache/nub/pm`). This is the realpath prefix of
-/// every store-resident served module, so it is the value Vite must allow. The
-/// leaf name comes from the active embedder (`store` under nub), matching what
-/// `aube_store::Store::virtual_store_dir` writes. The embedder profile is
-/// registered by the time install runs, so `aube_store::dirs::cache_dir()`
-/// resolves the nub namespace.
-///
-/// Only the DEFAULT location is reproduced here. aube v1.35.0 added the
-/// `globalVirtualStoreDir` / `cacheDir` settings, which relocate the real store
-/// at runtime; the resolver for those (`commands::settings_context::
-/// global_virtual_store_dir`) is `pub(crate)` to the aube crate, so nub cannot
-/// consult it without widening that surface. A project that sets either setting
-/// therefore gets a `.modules.yaml` naming the default path rather than the
-/// relocated one, and Vite would not be told to allow the real store.
+/// nub's default global virtual-store directory (`<cache>/store`, where
+/// `<cache>` is embedder-namespaced to `~/.cache/nub/pm`) — the dist patcher's
+/// CAS-safety guard refuses any Vite copy beneath it. Only the DEFAULT location
+/// is reproduced: the resolver for a relocated store
+/// (`commands::settings_context::global_virtual_store_dir`) is `pub(crate)` to
+/// the aube crate.
 fn global_virtual_store_dir() -> Option<PathBuf> {
     aube_store::dirs::cache_dir().map(|c| c.join(aube_util::embedder().virtual_store_subdir))
-}
-
-/// Unit A. Write `<node_modules>/.modules.yaml` as JSON `{"virtualStoreDir":…}`.
-/// MUST be JSON-flow (Vite ≤ 8.1.x's native sniff parses with `JSON.parse`;
-/// block YAML would throw and skip the store). JSON-flow is also valid YAML, so
-/// it survives a future YAML-parser upstream fix and the backported regex
-/// fallback. Best-effort.
-///
-/// `.modules.yaml` is also pnpm's OWN install-state file (block YAML, many keys:
-/// `hoistPattern`, `packageManager`, …). nub must not clobber a real pnpm state
-/// file — so write ONLY when the file is absent or is already nub's own
-/// single-key JSON stub. A foreign (pnpm) state file is left untouched (that
-/// project's Vite compat is forgone rather than corrupt pnpm's round-trip); the
-/// common nub-identity case has no such file and writes freely.
-fn write_modules_yaml(node_modules: &Path, store: &Path) {
-    if !node_modules.is_dir() {
-        return;
-    }
-    let path = node_modules.join(".modules.yaml");
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        if !is_nub_modules_yaml(&existing) {
-            return; // foreign (pnpm) state file — never clobber
-        }
-    }
-    // JSON string-escape the path (Windows backslashes, spaces). serde_json is a
-    // nub-cli dep already.
-    let value = serde_json::to_string(&store.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "\"\"".to_string());
-    let body = format!("{{\"virtualStoreDir\":{value}}}\n");
-    let _ = std::fs::write(&path, body);
-}
-
-/// Whether a `.modules.yaml` body is nub's own stub (a JSON object whose only
-/// key is `virtualStoreDir`) rather than a foreign PM's richer state file. A
-/// pnpm state file is block YAML / carries other keys, so it fails to parse as a
-/// single-key JSON object and is left alone.
-fn is_nub_modules_yaml(body: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| {
-            v.as_object()
-                .map(|o| o.len() == 1 && o.contains_key("virtualStoreDir"))
-        })
-        .unwrap_or(false)
 }
 
 // ───────────────────────── Unit B: the < 8.1 dist backport ─────────────────
@@ -487,48 +423,6 @@ mod tests {
         assert_eq!(read_vite_version(&dir).as_deref(), Some("7.3.6"));
         assert_eq!(read_vite_version(&dir.join("nope")), None);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn only_nub_shaped_modules_yaml_is_overwritable() {
-        // nub's own stub — overwritable.
-        assert!(is_nub_modules_yaml(r#"{"virtualStoreDir":"/abs"}"#));
-        assert!(is_nub_modules_yaml("{\"virtualStoreDir\":\"/abs\"}\n"));
-        // pnpm's real state file (block YAML, many keys) — never clobber.
-        assert!(!is_nub_modules_yaml(
-            "hoistPattern:\n  - '*'\nvirtualStoreDir: node_modules/.pnpm\npackageManager: pnpm@9\n"
-        ));
-        // A JSON object with extra keys is foreign too (not the single-key stub).
-        assert!(!is_nub_modules_yaml(
-            r#"{"virtualStoreDir":"/abs","hoistPattern":["*"]}"#
-        ));
-        assert!(!is_nub_modules_yaml("not json at all"));
-    }
-
-    /// write_modules_yaml refuses to clobber a foreign (pnpm) state file but
-    /// freely writes when absent or over its own stub.
-    #[test]
-    fn write_modules_yaml_preserves_foreign_state() {
-        let nm = std::env::temp_dir().join(format!("nub-vite-my-{}", std::process::id()));
-        std::fs::create_dir_all(&nm).unwrap();
-        let f = nm.join(".modules.yaml");
-        let store = Path::new("/store/virtual-store");
-
-        // absent → writes nub stub
-        write_modules_yaml(&nm, store);
-        assert!(is_nub_modules_yaml(&std::fs::read_to_string(&f).unwrap()));
-
-        // over its own stub → rewrites
-        write_modules_yaml(&nm, Path::new("/store2"));
-        assert!(std::fs::read_to_string(&f).unwrap().contains("/store2"));
-
-        // foreign pnpm file → left untouched
-        let pnpm = "hoistPattern:\n  - '*'\nvirtualStoreDir: node_modules/.pnpm\n";
-        std::fs::write(&f, pnpm).unwrap();
-        write_modules_yaml(&nm, store);
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), pnpm);
-
-        let _ = std::fs::remove_dir_all(&nm);
     }
 
     /// CAS-safety regression guard: the ejected dist files are HARDLINKS to the
