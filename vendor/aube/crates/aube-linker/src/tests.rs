@@ -3431,8 +3431,9 @@ fn patch_change_rewrites_project_local_entries_under_gvs() {
 }
 
 // A sidecar from a linker that skipped the wipe under the global store may
-// record a patch its entry never received, so an old-format record must read
-// as "nothing applied" and get every patched entry rewritten once.
+// record a patch its entry never received, or one it did receive that has
+// since been removed. Either way an old-format record must not be trusted:
+// every entry it names gets rewritten once.
 #[test]
 fn unversioned_applied_patches_record_is_not_trusted() {
     let dir = tempfile::tempdir().unwrap();
@@ -3442,27 +3443,29 @@ fn unversioned_applied_patches_record_is_not_trusted() {
     let graph = make_graph();
     let patch = "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'foo';\n\\ No newline at end of file\n+module.exports = 'patched';\n\\ No newline at end of file\n";
     let patches: crate::Patches = [("foo@1.0.0".to_string(), patch.to_string())].into();
-    let linker = || {
+    let hash = crate::patches::current_patch_hashes(&patches)["foo@1.0.0"].clone();
+    let nm = project_dir.join("node_modules");
+    let sidecar = nm.join(crate::patches::applied_patches_sidecar_name());
+    let legacy_record = || {
+        std::fs::write(&sidecar, format!("{{\"foo@1.0.0\":\"{hash}\"}}")).unwrap();
+    };
+    let link = |patches: crate::Patches| {
         Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
             .with_hoist(false)
             .with_disk_materialize(&["foo".to_string()])
+            .with_patches(patches)
+            .link_all(&project_dir, &graph, &indices)
+            .unwrap();
+        std::fs::read_to_string(nm.join("foo/index.js")).unwrap()
     };
 
-    // The state 0.11.3 left behind: unpatched bytes, and a bare-map record
-    // claiming the current patch was applied.
-    linker().link_all(&project_dir, &graph, &indices).unwrap();
-    let hash = crate::patches::current_patch_hashes(&patches)["foo@1.0.0"].clone();
-    let sidecar = project_dir
-        .join("node_modules")
-        .join(crate::patches::applied_patches_sidecar_name());
-    std::fs::write(&sidecar, format!("{{\"foo@1.0.0\":\"{hash}\"}}")).unwrap();
+    // Unpatched bytes under a record claiming the patch: the state 0.11.3 left.
+    link(Default::default());
+    legacy_record();
+    assert_eq!(link(patches.clone()), "module.exports = 'patched';");
 
-    linker()
-        .with_patches(patches)
-        .link_all(&project_dir, &graph, &indices)
-        .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(project_dir.join("node_modules/foo/index.js")).unwrap(),
-        "module.exports = 'patched';"
-    );
+    // Patched bytes under a legacy record, then the patch is removed.
+    legacy_record();
+    assert_eq!(link(Default::default()), "module.exports = 'foo';");
+    assert!(!sidecar.exists(), "no patches left means no record");
 }

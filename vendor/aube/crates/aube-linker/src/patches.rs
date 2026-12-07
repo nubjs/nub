@@ -38,16 +38,17 @@ pub(crate) fn current_patch_hashes(patches: &Patches) -> BTreeMap<String, String
 /// The sidecar's format version. Version 1 was a bare `{key: hash}` map,
 /// written by linkers that skipped the wipe under the global virtual store
 /// and so recorded patches as applied to project-local entries they never
-/// rewrote. Reading anything but the current version as "nothing applied"
-/// makes the first link after an upgrade re-patch every patched entry,
-/// which repairs those trees instead of trusting their record.
+/// rewrote. Its hashes can't be trusted, but its keys still name entries
+/// that may hold patched bytes.
 const APPLIED_PATCHES_VERSION: u64 = 2;
 
 /// Read the previously-applied patch sidecar at
-/// `node_modules/.aube-applied-patches.json`. Missing, malformed or
-/// older-version files return an empty map — the caller treats them as "no
-/// patches were ever applied here," which conservatively re-materializes
-/// every currently-patched entry.
+/// `node_modules/.aube-applied-patches.json`. Missing or malformed files
+/// return an empty map — the caller treats them as "no patches were ever
+/// applied here," which conservatively re-materializes every
+/// currently-patched entry. A version-1 record keeps its keys with an empty
+/// hash, which matches no patch, so the first link after an upgrade rewrites
+/// each of those entries whether its patch changed, stayed or was removed.
 fn read_applied_patches(nm_dir: &Path) -> BTreeMap<String, String> {
     let path = nm_dir.join(applied_patches_sidecar_name());
     let Ok(raw) = std::fs::read_to_string(&path) else {
@@ -56,10 +57,12 @@ fn read_applied_patches(nm_dir: &Path) -> BTreeMap<String, String> {
     let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return Default::default();
     };
-    if doc.get("version").and_then(serde_json::Value::as_u64) != Some(APPLIED_PATCHES_VERSION) {
-        return Default::default();
+    if doc.get("version").and_then(serde_json::Value::as_u64) == Some(APPLIED_PATCHES_VERSION) {
+        return serde_json::from_value(doc["patches"].take()).unwrap_or_default();
     }
-    serde_json::from_value(doc["patches"].take()).unwrap_or_default()
+    doc.as_object()
+        .map(|legacy| legacy.keys().map(|k| (k.clone(), String::new())).collect())
+        .unwrap_or_default()
 }
 
 /// Wipe every `.aube/<dep_path>` whose patch changed since the last link,
