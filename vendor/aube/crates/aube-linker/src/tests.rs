@@ -3385,15 +3385,7 @@ fn patch_change_rewrites_project_local_entries_under_gvs() {
 +module.exports = 'patched';
 \\ No newline at end of file
 ";
-    let layouts: [(&str, fn(Linker) -> Linker); 2] = [
-        ("disk-materialized", |l| {
-            l.with_disk_materialize(&["foo".to_string()])
-        }),
-        ("project-local", |l| {
-            l.with_project_local_dep_paths(["foo@1.0.0".to_string()])
-        }),
-    ];
-    for (layout, configure) in layouts {
+    for layout in ["disk-materialized", "project-local"] {
         let dir = tempfile::tempdir().unwrap();
         let project_dir = dir.path().join("project");
         std::fs::create_dir_all(&project_dir).unwrap();
@@ -3409,9 +3401,12 @@ fn patch_change_rewrites_project_local_entries_under_gvs() {
                     node_hash: [("foo@1.0.0".to_string(), hash.to_string())].into(),
                 })
                 .with_patches(patches);
-            configure(linker)
-                .link_all(&project_dir, &graph, &indices)
-                .unwrap();
+            let linker = if layout == "disk-materialized" {
+                linker.with_disk_materialize(&["foo".to_string()])
+            } else {
+                linker.with_project_local_dep_paths(["foo@1.0.0".to_string()])
+            };
+            linker.link_all(&project_dir, &graph, &indices).unwrap();
             std::fs::read_to_string(project_dir.join("node_modules/foo/index.js")).unwrap()
         };
         let patched: crate::Patches = [("foo@1.0.0".to_string(), PATCH.to_string())].into();
