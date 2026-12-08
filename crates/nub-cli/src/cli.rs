@@ -5678,9 +5678,18 @@ fn run_workspace_target(
     }
 
     // After the zero-match return: a run of nothing leaves a stale tree alone,
-    // as pnpm's does, where the freshness gate could reinstall it.
-    if matches!(target, WorkspaceTarget::Script(..))
-        && let Some(code) = crate::verify_deps::gate(&project.root, compat_mode)
+    // as pnpm's does, where the freshness gate could reinstall it. Bins gate here
+    // too: a member's bin lookup fails before its launch could.
+    let selected_projects: Vec<nub_core::workspace::detect::Project> = matched_set
+        .iter()
+        .map(|&idx| nub_core::workspace::detect::Project {
+            root: members[idx].dir.clone(),
+            workspace_root: Some(ws_root.to_path_buf()),
+            manifest: members[idx].manifest.clone(),
+        })
+        .collect();
+    if let Some(code) =
+        crate::verify_deps::gate_with_members(&project.root, &selected_projects, compat_mode)
     {
         return Ok(code);
     }
@@ -8108,6 +8117,9 @@ fn run_exec_with_dlx(
     let force_fetch = dlx_flags.is_some_and(|f| !f.package.is_empty());
 
     if !force_fetch {
+        if let Some(code) = crate::verify_deps::gate_if_installing(&cwd, compat_mode) {
+            return Ok(code);
+        }
         if let Some(bin_path) = nub_core::workspace::scripts::find_bin(bin, &cwd) {
             // A local bin is about to run: gate on dependency freshness (#252).
             // Only here — never on the registry-fetch fallback below, where the
