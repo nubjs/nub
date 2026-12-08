@@ -1555,7 +1555,7 @@ mod tests {
             git_hosted: false,
         });
         let import = || {
-            import_local_source(
+            super::import_local_source(
                 &store,
                 dir.path(),
                 &local,

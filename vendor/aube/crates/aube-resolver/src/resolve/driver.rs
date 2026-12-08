@@ -2188,15 +2188,25 @@ impl<'a> ResolveDriver<'a> {
         }
         let (mut local, manifest, integrity) = if let LocalSource::Git(ref g) = raw_local {
             let shallow = aube_store::git_host_in_list(&g.url, &self.resolver.git_shallow_hosts);
-            let (resolved_local, manifest, integrity) =
-                resolve_git_source(&task.name, g, shallow, Some(self.resolver.client.as_ref()))
-                    .await
-                    .map_err(|e| {
-                        Error::Registry(
-                            task.name.clone(),
-                            format!("git resolve {}: {e}", task.range),
-                        )
-                    })?;
+            let (resolved_local, manifest, integrity) = resolve_git_source(
+                &task.name,
+                g,
+                shallow,
+                Some(self.resolver.client.as_ref()),
+                |codeload| {
+                    let store = self.resolver.store.as_ref()?;
+                    let (locked, tarball) =
+                        self.locked_index.remote_tarball(&task.name, codeload)?;
+                    cached_remote_tarball(store, locked, tarball)
+                },
+            )
+            .await
+            .map_err(|e| {
+                Error::Registry(
+                    task.name.clone(),
+                    format!("git resolve {}: {e}", task.range),
+                )
+            })?;
             let integrity = integrity.or_else(|| {
                 self.locked_index.find_local_source_integrity(
                     &task.name,
