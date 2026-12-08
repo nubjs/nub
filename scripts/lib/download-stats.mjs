@@ -12,8 +12,6 @@
 
 const DAY_MS = 86_400_000;
 
-export const isDay = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s);
-
 export function addDays(day, n) {
   return new Date(Date.parse(`${day}T00:00:00Z`) + n * DAY_MS).toISOString().slice(0, 10);
 }

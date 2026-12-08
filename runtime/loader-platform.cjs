@@ -21,10 +21,24 @@ const PLATFORMS = {
 // report — `header.glibcVersionRuntime` is present on glibc and absent on musl.
 // Fallback: `ldd --version`, whose merged output contains "musl" there (the
 // stderr-only read shipped wrong once in npm/nub — check the merged output).
+// A copy of npm/nub/platform.js's isMusl, which ships in a different package;
+// scripts/npm-platform.test.mts runs the same cases against both.
 function isMusl() {
   if (process.platform !== "linux") return false;
   try {
-    const report = process.report.getReport();
+    // Collecting network interfaces can take seconds on some hosts and the header
+    // check never reads them. `excludeNetwork` exists from Node 20.13 and 22.0;
+    // where it is absent it is left absent. The caller's setting is restored.
+    const pr = process.report;
+    const canExclude = "excludeNetwork" in pr;
+    const prior = canExclude ? pr.excludeNetwork : undefined;
+    let report;
+    if (canExclude) pr.excludeNetwork = true;
+    try {
+      report = pr.getReport();
+    } finally {
+      if (canExclude) pr.excludeNetwork = prior;
+    }
     const header = (typeof report === "string" ? JSON.parse(report) : report).header;
     if (header && "glibcVersionRuntime" in header) {
       return !header.glibcVersionRuntime;
@@ -106,4 +120,4 @@ function ensureAddonEnv(requireFromPackage) {
   return false;
 }
 
-module.exports = { PLATFORMS, platformKey, resolveAddonPath, ensureAddonEnv };
+module.exports = { PLATFORMS, isMusl, platformKey, resolveAddonPath, ensureAddonEnv };

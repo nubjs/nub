@@ -3,12 +3,19 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-const file = fileURLToPath(new URL("../npm/nub/platform.js", import.meta.url));
+// The CLI's launcher and the standalone runner ship in different packages, so
+// each carries its own isMusl. Every case runs against both copies.
+const copies = ["npm/nub/platform.js", "runtime/loader-platform.cjs"];
 
 // Each case runs in its own process: it replaces process.platform and
 // process.report, which must not leak into node:test or a sibling case.
 function isolated(name: string, body: string): void {
-  void test(name, () => {
+  for (const copy of copies) isolatedIn(copy, name, body);
+}
+
+function isolatedIn(copy: string, name: string, body: string): void {
+  const file = fileURLToPath(new URL(`../${copy}`, import.meta.url));
+  void test(`${name} (${copy})`, () => {
     const script = `
       const assert = require("node:assert/strict");
       const { isMusl } = require(${JSON.stringify(file)});
