@@ -552,6 +552,7 @@ pub(crate) async fn resolve_git_source(
     git: &aube_lockfile::GitSource,
     shallow: bool,
     client: Option<&RegistryClient>,
+    locked_tarball: impl FnOnce(&str) -> Option<(LocalSource, LocalManifest)>,
 ) -> Result<(LocalSource, LocalManifest, Option<String>), Error> {
     let original_url = git.url.clone();
     let committish = git.committish.clone();
@@ -592,6 +593,20 @@ pub(crate) async fn resolve_git_source(
     })??;
 
     let codeload_url = hosted.as_ref().and_then(|h| h.tarball_url(&resolved_sha));
+
+    // The lockfile already records this commit as its codeload tarball,
+    // and the store holds those bytes: the ref lookup above is all the
+    // network this resolve needs.
+    if subpath.is_none()
+        && let Some(url) = codeload_url.as_deref()
+        && let Some((local, manifest)) = locked_tarball(url)
+    {
+        let integrity = match &local {
+            LocalSource::RemoteTarball(t) => Some(t.integrity.clone()),
+            _ => None,
+        };
+        return Ok((local, manifest, integrity));
+    }
 
     // Cache hit fast path: skip the HTTPS round-trip when a prior call
     // (the resolver's earlier visit to this dep, or a previous install)
@@ -807,6 +822,21 @@ pub(crate) async fn resolve_remote_tarball(
         }),
         manifest,
     ))
+}
+
+/// A remote tarball the lockfile already pins, answered from the store:
+/// the index the install saved under `(name, version, integrity)` plus
+/// the `package.json` it points at. `None` on any miss, so the caller
+/// downloads as before.
+pub(crate) fn cached_remote_tarball(
+    store: &aube_store::Store,
+    locked: &aube_lockfile::LockedPackage,
+    tarball: &aube_lockfile::RemoteTarballSource,
+) -> Option<(LocalSource, LocalManifest)> {
+    let index = store.peek_index(&locked.name, &locked.version, Some(&tarball.integrity))?;
+    let bytes = std::fs::read(&index.get("package.json")?.store_path).ok()?;
+    let manifest = LocalManifest::parse(&bytes).ok()?;
+    Some((LocalSource::RemoteTarball(tarball.clone()), manifest))
 }
 
 /// Compressed bytes read from the head of a remote tarball when probing

@@ -359,3 +359,66 @@ snapshots:
     );
     fx.server.abort();
 }
+
+// A URL the lockfile pins with an integrity, whose bytes the store still
+// holds, resolves from the store instead of being downloaded on every
+// resolve (nubjs/nub#1192).
+#[tokio::test]
+async fn a_locked_url_tarball_in_the_store_resolves_without_a_download() {
+    let fx = fixture().await;
+    let url = format!("{}/native-any.tgz", fx.base);
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .insert("native-any".to_string(), url.clone());
+    let downloads = || {
+        fx.completed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| *p == "/native-any.tgz")
+            .count()
+    };
+
+    let first = Resolver::new(client(&fx))
+        .resolve(&manifest, None)
+        .await
+        .unwrap();
+    let locked = package(&first, "native-any").expect("resolved");
+    let integrity = locked.integrity.clone().expect("integrity recorded");
+
+    // What the install leaves in the store after importing the tarball.
+    let dir = tempfile::tempdir().unwrap();
+    let store = aube_store::Store::at(dir.path().join("files"));
+    store.prepare_for_write().unwrap();
+    let bytes = tgz(
+        serde_json::json!({ "name": "native-any", "version": "1.0.0" }),
+        0,
+    );
+    assert_eq!(aube_store::sha512_integrity(&bytes), integrity);
+    let index = store.import_tarball(&bytes).unwrap();
+    store
+        .save_index("native-any", &locked.version, Some(&integrity), &index)
+        .unwrap();
+
+    Resolver::new(client(&fx))
+        .resolve(&manifest, Some(&first))
+        .await
+        .unwrap();
+    assert_eq!(downloads(), 2, "without a store the tarball is downloaded");
+
+    let second = Resolver::new(client(&fx))
+        .with_store(store)
+        .resolve(&manifest, Some(&first))
+        .await
+        .unwrap();
+    assert_eq!(downloads(), 2, "the store answered for the locked tarball");
+    let resolved = package(&second, "native-any").expect("resolved");
+    assert_eq!(resolved.integrity.as_deref(), Some(integrity.as_str()));
+    assert!(
+        matches!(&resolved.local_source, Some(LocalSource::RemoteTarball(t)) if t.url == url),
+        "{:?}",
+        resolved.local_source
+    );
+    fx.server.abort();
+}

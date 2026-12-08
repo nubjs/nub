@@ -1,7 +1,7 @@
 use super::critical_path::is_likely_native_build;
 use super::git_prepare::{
-    archive_has_path, checkout_build_allowed, checkout_needs_build, prepare_scratch_copy,
-    run_git_dep_prepare,
+    ScratchDir, archive_has_path, checkout_build_allowed, checkout_needs_build,
+    prepare_scratch_copy, run_git_dep_prepare, scratch_from_index,
 };
 #[cfg(test)]
 use super::index_remap::remap_indices_to_contextualized;
@@ -324,43 +324,31 @@ pub(super) async fn import_local_source(
             Ok(Some(index))
         }
         LocalSource::RemoteTarball(t) => {
-            // Remote tarball URL: download once, verify the
-            // resolver-pinned integrity, and import like any other
-            // .tgz. Reuses the normal tarball importer so the
-            // linker sees a plain PackageIndex. No store-level
-            // index cache lookup — the canonical key would need to
-            // be `(url, integrity)` rather than `(name, version)`
-            // and remote tarball deps are rare enough that the
-            // redundant walk isn't worth a new cache namespace.
-            let client = client.ok_or_else(|| {
-                miette!(
-                    "internal: import_local_source called without a registry client for {}{chain}",
-                    local.specifier()
-                )
-            })?;
-            let bytes = client.fetch_tarball_bytes(&t.url).await.map_err(|e| {
-                fetch_failure(
-                    &e,
-                    format!(
-                        "failed to fetch {}: {e}{chain}",
-                        aube_util::url::redact_url(&t.url)
-                    ),
-                )
-            })?;
-            if t.integrity.is_empty() {
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_MISSING_INTEGRITY,
-                    url = %aube_util::url::redact_url(&t.url),
-                    "remote tarball lockfile entry has no integrity field; importing fetched bytes without verification (run `{} --no-frozen-lockfile` to refresh the lockfile)",
-                    aube_util::cmd("install"),
-                );
-            } else {
-                aube_store::verify_integrity(&bytes, &t.integrity)
-                    .map_err(|e| miette!("{}: {e}{chain}", aube_util::url::redact_url(&t.url)))?;
-            }
-            let index = store
-                .import_tarball(&bytes)
-                .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
+            // Remote tarball URL: cached in the store index under
+            // `(name, version, integrity)`, the key a registry package
+            // uses, so a warm install links it without the network and
+            // `--offline` works. The integrity is part of the key, so a
+            // registry package with the same name and version but other
+            // bytes never answers for it. No integrity, no cache: every
+            // install downloads and imports the bytes as before.
+            let integrity = (!t.integrity.is_empty()).then_some(t.integrity.as_str());
+            let cached = integrity
+                .and_then(|i| super::warm_load_index(store, pkg_name, pkg_version, Some(i)));
+            let (index, fetched) = match cached {
+                Some(index) => (index, None),
+                None => {
+                    let bytes = fetch_remote_tarball(client, t, local, &chain).await?;
+                    let index = store.import_tarball(&bytes).map_err(|e| {
+                        miette!("failed to import {}: {e}{chain}", local.specifier())
+                    })?;
+                    if let Some(i) = integrity
+                        && let Err(e) = store.save_index(pkg_name, pkg_version, Some(i), &index)
+                    {
+                        tracing::debug!("failed to cache index for {pkg_name}@{pkg_version}: {e}");
+                    }
+                    (index, Some(bytes))
+                }
+            };
 
             // A hosted git dep pinned to a commit is recorded as its
             // codeload archive (`hosted_git_local_source` in the
@@ -386,20 +374,47 @@ pub(super) async fn import_local_source(
             if build && let Some(g) = hosted_git {
                 let spec = format!("{}#{}", g.url, g.resolved);
                 let integrity = (!t.integrity.is_empty()).then(|| t.integrity.clone());
-                let (checkout, _) = tokio::task::spawn_blocking(move || {
-                    aube_store::extract_codeload_tarball(
-                        &bytes,
-                        &g.url,
-                        &g.resolved,
-                        integrity.as_deref(),
-                    )
-                })
-                .await
-                .map_err(|e| miette!("codeload extract task panicked: {e}"))?
-                .map_err(|e| miette!("git dep {spec}: extract codeload archive: {e}{chain}"))?;
-                let index = prepare_git_checkout(
+                // The build needs the archive's files on disk: the
+                // extracted checkout if it is still cached, else the store's
+                // copy, so a restored store alone still builds offline, else
+                // the downloaded bytes.
+                let cached_checkout =
+                    aube_store::codeload_cache_lookup(&g.url, &g.resolved, integrity.as_deref());
+                let scratch = match (cached_checkout, fetched) {
+                    (Some((dir, _)), _) => prepare_scratch_copy(&dir, &spec)?,
+                    (None, Some(bytes)) => {
+                        extract_codeload_scratch(
+                            bytes,
+                            &g.url,
+                            &g.resolved,
+                            integrity,
+                            &spec,
+                            &chain,
+                        )
+                        .await?
+                    }
+                    (None, None) => match scratch_from_index(&index, &spec) {
+                        Ok(scratch) => scratch,
+                        // A store missing some of the archive's files is a
+                        // miss, not a failure: download it as before.
+                        Err(e) => {
+                            tracing::debug!("{spec}: store copy incomplete, downloading: {e}");
+                            let bytes = fetch_remote_tarball(client, t, local, &chain).await?;
+                            extract_codeload_scratch(
+                                bytes,
+                                &g.url,
+                                &g.resolved,
+                                integrity,
+                                &spec,
+                                &chain,
+                            )
+                            .await?
+                        }
+                    },
+                };
+                let index = build_git_scratch(
                     store,
-                    &checkout,
+                    scratch,
                     &spec,
                     ignore_scripts,
                     git_prepare_depth,
@@ -412,6 +427,43 @@ pub(super) async fn import_local_source(
             Ok(Some(index))
         }
     }
+}
+
+/// Download a remote tarball and check it against the lockfile's
+/// integrity, warning when the entry has none.
+async fn fetch_remote_tarball(
+    client: Option<&std::sync::Arc<aube_registry::client::RegistryClient>>,
+    t: &aube_lockfile::RemoteTarballSource,
+    local: &aube_lockfile::LocalSource,
+    chain: &str,
+) -> miette::Result<bytes::Bytes> {
+    let client = client.ok_or_else(|| {
+        miette!(
+            "internal: import_local_source called without a registry client for {}{chain}",
+            local.specifier()
+        )
+    })?;
+    let bytes = client.fetch_tarball_bytes(&t.url).await.map_err(|e| {
+        fetch_failure(
+            &e,
+            format!(
+                "failed to fetch {}: {e}{chain}",
+                aube_util::url::redact_url(&t.url)
+            ),
+        )
+    })?;
+    if t.integrity.is_empty() {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_MISSING_INTEGRITY,
+            url = %aube_util::url::redact_url(&t.url),
+            "remote tarball lockfile entry has no integrity field; importing fetched bytes without verification (run `{} --no-frozen-lockfile` to refresh the lockfile)",
+            aube_util::cmd("install"),
+        );
+    } else {
+        aube_store::verify_integrity(&bytes, &t.integrity)
+            .map_err(|e| miette!("{}: {e}{chain}", aube_util::url::redact_url(&t.url)))?;
+    }
+    Ok(bytes)
 }
 
 fn index_manifest(index: &aube_store::PackageIndex) -> Option<aube_manifest::PackageJson> {
@@ -452,6 +504,52 @@ async fn prepare_git_checkout(
     chain: &str,
 ) -> miette::Result<aube_store::PackageIndex> {
     let scratch = prepare_scratch_copy(checkout, spec)?;
+    build_git_scratch(
+        store,
+        scratch,
+        spec,
+        ignore_scripts,
+        git_prepare_depth,
+        inherited_build_policy,
+        chain,
+    )
+    .await
+}
+
+/// Extract a hosted git dep's codeload archive into the shared checkout
+/// cache and copy it to a scratch tree for its build.
+async fn extract_codeload_scratch(
+    bytes: bytes::Bytes,
+    url: &str,
+    resolved: &str,
+    integrity: Option<String>,
+    spec: &str,
+    chain: &str,
+) -> miette::Result<ScratchDir> {
+    let (url_owned, resolved_owned) = (url.to_string(), resolved.to_string());
+    let (dir, _) = tokio::task::spawn_blocking(move || {
+        aube_store::extract_codeload_tarball(
+            &bytes,
+            &url_owned,
+            &resolved_owned,
+            integrity.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| miette!("codeload extract task panicked: {e}"))?
+    .map_err(|e| miette!("git dep {spec}: extract codeload archive: {e}{chain}"))?;
+    prepare_scratch_copy(&dir, spec)
+}
+
+async fn build_git_scratch(
+    store: &std::sync::Arc<aube_store::Store>,
+    scratch: ScratchDir,
+    spec: &str,
+    ignore_scripts: bool,
+    git_prepare_depth: u32,
+    inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+    chain: &str,
+) -> miette::Result<aube_store::PackageIndex> {
     run_git_dep_prepare(
         scratch.path(),
         spec,
@@ -1489,6 +1587,51 @@ mod tests {
             strip_peer_context_suffix("a@git+abc1234567890123_0123456789"),
             "a@git+abc1234567890123_0123456789"
         );
+    }
+
+    // A URL tarball the lockfile pins with an integrity links from the
+    // store: no client is handed in, so any download would fail
+    // (nubjs/nub#1192).
+    #[tokio::test]
+    async fn locked_remote_tarball_imports_from_the_store_without_a_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"dep","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let store = std::sync::Arc::new(aube_store::Store::at(dir.path().join("store")));
+        store.prepare_for_write().unwrap();
+        let index = store.import_directory(&pkg).unwrap();
+        let integrity = aube_store::sha512_integrity(b"dep-1.0.0.tgz");
+        let local = aube_lockfile::LocalSource::RemoteTarball(aube_lockfile::RemoteTarballSource {
+            url: "http://127.0.0.1:9/dep.tgz".to_string(),
+            integrity: integrity.clone(),
+            git_hosted: false,
+        });
+        let import = || {
+            super::import_local_source(
+                &store,
+                dir.path(),
+                &local,
+                None,
+                true,
+                0,
+                None,
+                &[],
+                "dep",
+                "1.0.0",
+            )
+        };
+
+        assert!(import().await.is_err(), "a store miss downloads");
+        store
+            .save_index("dep", "1.0.0", Some(&integrity), &index)
+            .unwrap();
+        let imported = import().await.unwrap().expect("an index");
+        assert!(imported.contains_key("package.json"));
     }
 
     fn one_file_index() -> aube_store::PackageIndex {
