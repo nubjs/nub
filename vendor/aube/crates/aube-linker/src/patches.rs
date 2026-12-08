@@ -35,17 +35,57 @@ pub(crate) fn current_patch_hashes(patches: &Patches) -> BTreeMap<String, String
         .collect()
 }
 
+/// The sidecar's format version. Version 1 was a bare `{key: hash}` map,
+/// written by linkers that skipped the wipe under the global virtual store
+/// and so recorded patches as applied to project-local entries they never
+/// rewrote. Its hashes can't be trusted, but its keys still name entries
+/// that may hold patched bytes.
+const APPLIED_PATCHES_VERSION: u64 = 2;
+
 /// Read the previously-applied patch sidecar at
-/// `node_modules/.aube-applied-patches.json`. Missing or malformed
-/// files return an empty map — the caller treats them as "no patches
-/// were ever applied here," which conservatively triggers a re-link
-/// on the first run after the linker started writing the sidecar.
-pub(crate) fn read_applied_patches(nm_dir: &Path) -> BTreeMap<String, String> {
+/// `node_modules/.aube-applied-patches.json`. Missing or malformed files
+/// return an empty map — the caller treats them as "no patches were ever
+/// applied here," which conservatively re-materializes every
+/// currently-patched entry. A version-1 record keeps its keys with an empty
+/// hash, which matches no patch, so the first link after an upgrade rewrites
+/// each of those entries whether its patch changed, stayed or was removed.
+fn read_applied_patches(nm_dir: &Path) -> BTreeMap<String, String> {
     let path = nm_dir.join(applied_patches_sidecar_name());
     let Ok(raw) = std::fs::read_to_string(&path) else {
         return Default::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Default::default();
+    };
+    if doc.get("version").and_then(serde_json::Value::as_u64) == Some(APPLIED_PATCHES_VERSION) {
+        return serde_json::from_value(doc["patches"].take()).unwrap_or_default();
+    }
+    doc.as_object()
+        .map(|legacy| legacy.keys().map(|k| (k.clone(), String::new())).collect())
+        .unwrap_or_default()
+}
+
+/// Wipe every `.aube/<dep_path>` whose patch changed since the last link,
+/// and return the fingerprints to record with [`write_applied_patches`] once
+/// this link completes.
+///
+/// Runs in every layout, the global virtual store included. A shared-store
+/// entry would pick up the change anyway, since the patch is folded into its
+/// hashed target, but a project-local real directory (a disk-materialized or
+/// project-local package under the global store, or any entry without it) is
+/// named by dep_path alone and would otherwise be reused as cached with its
+/// old bytes. Wiping a symlink costs one relink.
+pub(crate) fn reconcile_patched_entries(
+    nm_dir: &Path,
+    aube_dir: &Path,
+    graph: &LockfileGraph,
+    patches: &Patches,
+    max_length: usize,
+) -> BTreeMap<String, String> {
+    let prev = read_applied_patches(nm_dir);
+    let curr = current_patch_hashes(patches);
+    wipe_changed_patched_entries(aube_dir, graph, &prev, &curr, max_length);
+    curr
 }
 
 /// Write the applied-patch sidecar.
@@ -76,17 +116,15 @@ pub(crate) fn write_applied_patches(
             Err(e) => Err(e),
         }
     } else {
-        let out = serde_json::to_string(map)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        aube_util::fs_atomic::atomic_write(&path, out.as_bytes())
+        let doc = serde_json::json!({ "version": APPLIED_PATCHES_VERSION, "patches": map });
+        aube_util::fs_atomic::atomic_write(&path, doc.to_string().as_bytes())
     }
 }
 
 /// Wipe `.aube/<dep_path>` for any package whose patch fingerprint
-/// changed between the previous and current install. Used by the
-/// per-project (no-global-store) link path, where the directory name
-/// doesn't otherwise change when a patch is added or removed.
-pub(crate) fn wipe_changed_patched_entries(
+/// changed between the previous and current install, whatever its shape:
+/// a real directory, or a symlink or junction into the global virtual store.
+fn wipe_changed_patched_entries(
     aube_dir: &Path,
     graph: &LockfileGraph,
     prev: &BTreeMap<String, String>,
@@ -110,8 +148,7 @@ pub(crate) fn wipe_changed_patched_entries(
         let spec_key = pkg.spec_key();
         let registry_key = format!("{}@{}", pkg.registry_name(), pkg.version);
         if affected.contains(&spec_key) || affected.contains(&registry_key) {
-            let entry = aube_dir.join(dep_path_to_filename(dep_path, max_length));
-            let _ = std::fs::remove_dir_all(entry);
+            crate::try_remove_entry(&aube_dir.join(dep_path_to_filename(dep_path, max_length)));
         }
     }
 }
