@@ -1,8 +1,7 @@
 // Stamp one version across every version surface: the npm package.jsons below
-// (root optionalDependencies pinned exact), both workspace Cargo.tomls, and
-// runtime/version.mjs (NUB_VERSION — the transpile-cache key, which must stay in
-// lockstep with the binary version or a stale cache would serve stale output
-// after an upgrade). Called by `make version V=<v>`, whose Makefile target also
+// (root optionalDependencies pinned exact) and the Cargo manifests. nub-native's
+// version is the transpile-cache key, so it must stay in lockstep with the binary
+// version or a stale cache would serve stale output after an upgrade. Called by `make version V=<v>`, whose Makefile target also
 // refreshes the ROOT Cargo.lock through cargo. The out-of-workspace lockfiles are
 // stamped here because they are consumed under `--locked` — see the note beside
 // them below; only the root lock self-heals on the next cargo invocation.
@@ -92,11 +91,6 @@ replaceOrDie("crates/nub-native/Cargo.toml", /^version = .*/m, `version = "${v}"
 // preload as `process.versions.nub`, so a stale value here silently makes the runtime
 // misreport the binary's version, which is exactly how it was caught.
 replaceOrDie("crates/nub-core/Cargo.toml", /^version = .*/m, `version = "${v}"`);
-replaceOrDie(
-  "runtime/version.mjs",
-  /export const NUB_VERSION = .*/,
-  `export const NUB_VERSION = "${v}";`,
-);
 
 // crates/nub-launcher and crates/nub-native are their OWN workspaces, so each
 // carries its own Cargo.lock recording the version of a crate stamped above —
@@ -143,4 +137,4 @@ if (schemaSnapshot === undefined) {
   console.log(`✓ schema snapshot ${schemaDir}/${pinned}`);
 }
 
-console.log(`✓ npm packages, Cargo manifests, and runtime/version.mjs set to ${v}`);
+console.log(`✓ npm packages and Cargo manifests set to ${v}`);

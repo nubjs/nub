@@ -1847,7 +1847,7 @@ jobs:
   # #751. This job is what makes that fail on its own pull request instead. Same
   # shape as oxc-lockstep above: one Make target that shells a single node -e, no
   # toolchain and no path filter, because the drift it catches spans package.json,
-  # Cargo.toml, runtime/version.mjs and the published schema snapshots at once.
+  # Cargo.toml and the published schema snapshots at once.
   version-consistency:
     name: Version consistency
     if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'

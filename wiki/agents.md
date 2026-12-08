@@ -456,9 +456,9 @@ the version-pick rules, and the mandatory post-release issue/PR comments.
 
 ```bash
 make version V=0.0.6          # sets version in all 10 npm packages, every Cargo manifest,
-                              # both out-of-workspace Cargo.locks, and runtime/version.mjs
+                              # and the out-of-workspace Cargo.locks
 make version-check             # verify consistency
-git commit -m "v0.0.6" -- <the 27 version files>   # path-scoped: the shared tree carries WIP.
+git commit -m "v0.0.6" -- <the 26 version files>   # path-scoped: the shared tree carries WIP.
                                # crates/nub-launcher/Cargo.lock, crates/nub-native/Cargo.lock and
                                # crates/nub-phantom/Cargo.lock are among them — each records a
                                # stamped crate's version and is consumed under `--locked`, so
