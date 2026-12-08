@@ -375,33 +375,41 @@ pub(super) async fn import_local_source(
                 let spec = format!("{}#{}", g.url, g.resolved);
                 let integrity = (!t.integrity.is_empty()).then(|| t.integrity.clone());
                 // The build needs the archive's files on disk: the
-                // extracted checkout if it is still cached, else the bytes
-                // just downloaded, else the store's copy, so a restored
-                // store alone still builds offline.
-                let scratch = match aube_store::codeload_cache_lookup(
-                    &g.url,
-                    &g.resolved,
-                    integrity.as_deref(),
-                ) {
-                    Some((dir, _)) => prepare_scratch_copy(&dir, &spec)?,
-                    None => match fetched {
-                        Some(bytes) => {
-                            let (dir, _) = tokio::task::spawn_blocking(move || {
-                                aube_store::extract_codeload_tarball(
-                                    &bytes,
-                                    &g.url,
-                                    &g.resolved,
-                                    integrity.as_deref(),
-                                )
-                            })
-                            .await
-                            .map_err(|e| miette!("codeload extract task panicked: {e}"))?
-                            .map_err(|e| {
-                                miette!("git dep {spec}: extract codeload archive: {e}{chain}")
-                            })?;
-                            prepare_scratch_copy(&dir, &spec)?
+                // extracted checkout if it is still cached, else the store's
+                // copy, so a restored store alone still builds offline, else
+                // the downloaded bytes.
+                let cached_checkout =
+                    aube_store::codeload_cache_lookup(&g.url, &g.resolved, integrity.as_deref());
+                let scratch = match (cached_checkout, fetched) {
+                    (Some((dir, _)), _) => prepare_scratch_copy(&dir, &spec)?,
+                    (None, Some(bytes)) => {
+                        extract_codeload_scratch(
+                            bytes,
+                            &g.url,
+                            &g.resolved,
+                            integrity,
+                            &spec,
+                            &chain,
+                        )
+                        .await?
+                    }
+                    (None, None) => match scratch_from_index(&index, &spec) {
+                        Ok(scratch) => scratch,
+                        // A store missing some of the archive's files is a
+                        // miss, not a failure: download it as before.
+                        Err(e) => {
+                            tracing::debug!("{spec}: store copy incomplete, downloading: {e}");
+                            let bytes = fetch_remote_tarball(client, t, local, &chain).await?;
+                            extract_codeload_scratch(
+                                bytes,
+                                &g.url,
+                                &g.resolved,
+                                integrity,
+                                &spec,
+                                &chain,
+                            )
+                            .await?
                         }
-                        None => scratch_from_index(&index, &spec)?,
                     },
                 };
                 let index = build_git_scratch(
@@ -506,6 +514,31 @@ async fn prepare_git_checkout(
         chain,
     )
     .await
+}
+
+/// Extract a hosted git dep's codeload archive into the shared checkout
+/// cache and copy it to a scratch tree for its build.
+async fn extract_codeload_scratch(
+    bytes: bytes::Bytes,
+    url: &str,
+    resolved: &str,
+    integrity: Option<String>,
+    spec: &str,
+    chain: &str,
+) -> miette::Result<ScratchDir> {
+    let (url_owned, resolved_owned) = (url.to_string(), resolved.to_string());
+    let (dir, _) = tokio::task::spawn_blocking(move || {
+        aube_store::extract_codeload_tarball(
+            &bytes,
+            &url_owned,
+            &resolved_owned,
+            integrity.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| miette!("codeload extract task panicked: {e}"))?
+    .map_err(|e| miette!("git dep {spec}: extract codeload archive: {e}{chain}"))?;
+    prepare_scratch_copy(&dir, spec)
 }
 
 async fn build_git_scratch(

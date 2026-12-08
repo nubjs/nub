@@ -514,6 +514,16 @@ mod tests {
         let path = scratch.path().to_path_buf();
         drop(scratch);
         assert!(!path.exists(), "the scratch tree is removed on drop");
+
+        // A store missing one of the files is an error the caller treats
+        // as a miss and downloads instead.
+        let stored = &index["bin/build.sh"].store_path;
+        let mut perms = std::fs::metadata(stored).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(stored, perms).unwrap();
+        std::fs::remove_file(stored).unwrap();
+        assert!(scratch_from_index(&index, "github:o/r#abc").is_err());
     }
 
     /// A range keeps Classic while its bounds still reach below 2.0.0, a
