@@ -126,8 +126,13 @@ pub(crate) fn gate_with_members(cwd: &Path, members: &[Project], compat_mode: bo
     // Fresh / uncertain → proceed silently.
     let reason = needs_install_reason(&project).or_else(|| {
         members.iter().find_map(|member| {
-            let name = member.manifest.get("name").and_then(|n| n.as_str())?;
-            needs_install_reason(member).map(|reason| format!("{reason} in `{name}`"))
+            let reason = needs_install_reason(member)?;
+            let name = member
+                .manifest
+                .get("name")
+                .and_then(|n| n.as_str())
+                .map_or_else(|| member.root.display().to_string(), str::to_string);
+            Some(format!("{reason} in `{name}`"))
         })
     })?;
     // Defense-in-depth brand pass: the reason strings are nub-native today, but

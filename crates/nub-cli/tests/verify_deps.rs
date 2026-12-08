@@ -388,6 +388,28 @@ fn install_policy_checks_the_selected_workspace_members() {
     assert_eq!(out.code, 0, "{}", out.stderr);
 }
 
+/// Only members that will execute are walked: a stale member without the
+/// script is skipped by `--if-present`, so it must not fail the run.
+#[test]
+fn a_stale_member_without_the_script_does_not_fail_the_run() {
+    let d = tmp("wsnoscript");
+    write(
+        &d.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    write(
+        &d.join("packages/m/package.json"),
+        r#"{"name":"m","version":"1.0.0","dependencies":{"typescript":"^5.0.0"}}"#,
+    );
+    let out = run(
+        &d,
+        &["-r", "run", "--if-present", "test"],
+        &[("NUB_VERIFY_DEPS", "error")],
+    );
+    assert!(!out.stderr.contains(STALE), "{}", out.stderr);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+}
+
 #[test]
 fn env_override_beats_npmrc() {
     // `NUB_VERIFY_DEPS` wins over the `.npmrc` key.

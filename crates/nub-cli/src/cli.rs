@@ -5677,23 +5677,6 @@ fn run_workspace_target(
         return Ok(0);
     }
 
-    // After the zero-match return: a run of nothing leaves a stale tree alone,
-    // as pnpm's does, where the freshness gate could reinstall it. Bins gate here
-    // too: a member's bin lookup fails before its launch could.
-    let selected_projects: Vec<nub_core::workspace::detect::Project> = matched_set
-        .iter()
-        .map(|&idx| nub_core::workspace::detect::Project {
-            root: members[idx].dir.clone(),
-            workspace_root: Some(ws_root.to_path_buf()),
-            manifest: members[idx].manifest.clone(),
-        })
-        .collect();
-    if let Some(code) =
-        crate::verify_deps::gate_with_members(&project.root, &selected_projects, compat_mode)
-    {
-        return Ok(code);
-    }
-
     // pnpm's "Scope:" header (reportScope.ts): how many workspace projects this
     // run touches out of the total. Suppressed for a single selected project
     // (pnpm prints nothing then), and reads "all N" when every project is
@@ -5754,6 +5737,33 @@ fn run_workspace_target(
                 bail!("--resume-from: \"{resume_pkg}\" is not in the selected package set");
             }
         }
+    }
+
+    // After the zero-match return and `--resume-from`: a run of nothing leaves a
+    // stale tree alone, as pnpm's does, where the freshness gate could reinstall
+    // it. The members walked are the ones that will execute — a member without
+    // the script is skipped below, so its tree cannot fail or trigger an
+    // install. Bins gate here too: a member's bin lookup fails before its launch
+    // could.
+    let targets: Vec<nub_core::workspace::detect::Project> = chunks
+        .iter()
+        .flatten()
+        .map(|&idx| &members[idx])
+        .filter(|m| match &target {
+            WorkspaceTarget::Script(script, _) => {
+                nub_core::workspace::scripts::resolve_script(&m.manifest, script).is_some()
+            }
+            WorkspaceTarget::Bin { .. } => true,
+        })
+        .map(|m| nub_core::workspace::detect::Project {
+            root: m.dir.clone(),
+            workspace_root: Some(ws_root.to_path_buf()),
+            manifest: m.manifest.clone(),
+        })
+        .collect();
+    if let Some(code) = crate::verify_deps::gate_with_members(&project.root, &targets, compat_mode)
+    {
+        return Ok(code);
     }
 
     // Resolve concurrency. --parallel defaults to unlimited but
