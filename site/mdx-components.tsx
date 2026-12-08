@@ -8,13 +8,9 @@ import {
 import type { MDXComponents } from 'mdx/types';
 import type { ComponentProps, ReactNode } from 'react';
 import { Bench } from '@/components/code';
-import { ShimDemo } from '@/components/shim-demo';
-import { CompatTable } from '@/components/compat-table';
 import { ToolMatrix } from '@/components/tool-matrix';
 import { ExtensionsTable } from '@/components/extensions-table';
-import { PmSupport } from '@/components/pm-support-table';
 import { InstallTabs } from '@/components/install-tabs';
-import { TypesSetup } from '@/components/types-setup';
 import { NubIntro } from '@/components/nub-intro';
 import { GetStarted } from '@/components/get-started';
 import { SectionHeading } from '@/components/section-heading';
@@ -107,13 +103,9 @@ export function getMDXComponents(components?: MDXComponents): MDXComponents {
     h6: (props: ComponentProps<'h6'>) => <SectionHeading as="h6" {...props} />,
     Callout,
     Bench,
-    ShimDemo,
-    CompatTable,
     ToolMatrix,
     ExtensionsTable,
-    PmSupport,
     InstallTabs,
-    TypesSetup,
     NubIntro,
     GetStarted,
     Figure,
