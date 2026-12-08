@@ -809,6 +809,21 @@ pub(crate) async fn resolve_remote_tarball(
     ))
 }
 
+/// A remote tarball the lockfile already pins, answered from the store:
+/// the index the install saved under `(name, version, integrity)` plus
+/// the `package.json` it points at. `None` on any miss, so the caller
+/// downloads as before.
+pub(crate) fn cached_remote_tarball(
+    store: &aube_store::Store,
+    locked: &aube_lockfile::LockedPackage,
+    tarball: &aube_lockfile::RemoteTarballSource,
+) -> Option<(LocalSource, LocalManifest)> {
+    let index = store.load_index(&locked.name, &locked.version, Some(&tarball.integrity))?;
+    let bytes = std::fs::read(&index.get("package.json")?.store_path).ok()?;
+    let manifest = LocalManifest::parse(&bytes).ok()?;
+    Some((LocalSource::RemoteTarball(tarball.clone()), manifest))
+}
+
 /// Compressed bytes read from the head of a remote tarball when probing
 /// for its manifest. npm-packed tarballs carry `package.json` as the
 /// first entry, so this is generous; a tarball that puts it later just

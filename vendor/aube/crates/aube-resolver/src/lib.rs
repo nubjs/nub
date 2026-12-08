@@ -221,6 +221,11 @@ pub struct Resolver {
     /// explicitly if they want the pnpm list; keeping the list in
     /// one place (`settings.toml`) avoids drift.
     git_shallow_hosts: Vec<String>,
+    /// Content store consulted, read-only, for a remote tarball the
+    /// existing lockfile already pins with an integrity: its manifest is
+    /// read from the stored `package.json` instead of downloading the
+    /// tarball again. `None` (the default) always downloads.
+    store: Option<aube_store::Store>,
     /// pnpm's `peersSuffixMaxLength`. When the peer-ID suffix body on a
     /// `dep_path` (the `(name@version)(…)` portion without its outer
     /// parens) would exceed this many bytes, the post-pass replaces the

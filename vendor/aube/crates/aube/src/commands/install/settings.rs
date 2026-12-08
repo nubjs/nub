@@ -1370,6 +1370,11 @@ pub(crate) fn configure_resolver(
     if let Some(hook) = read_package_hook {
         resolver = resolver.with_read_package_hook(hook);
     }
+    // Read-only: the resolver loads indexes the install saved and writes
+    // nothing, so it skips the writer lease.
+    if let Ok(store) = crate::commands::open_store_for_maintenance_with_ctx(cwd, settings_ctx) {
+        resolver = resolver.with_store(store);
+    }
     resolver
 }
 

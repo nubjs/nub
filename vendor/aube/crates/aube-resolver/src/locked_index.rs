@@ -175,6 +175,24 @@ impl<'a> LockedIndex<'a> {
             })
             .and_then(|pkg| pkg.integrity.clone())
     }
+
+    /// The locked package a remote tarball URL resolved to, when the
+    /// lockfile recorded its integrity.
+    pub fn remote_tarball(
+        &self,
+        name: &str,
+        url: &str,
+    ) -> Option<(&'a LockedPackage, &'a aube_lockfile::RemoteTarballSource)> {
+        self.bucket(name)
+            .iter()
+            .copied()
+            .find_map(|pkg| match &pkg.local_source {
+                Some(LocalSource::RemoteTarball(t)) if t.url == url && !t.integrity.is_empty() => {
+                    Some((pkg, t))
+                }
+                _ => None,
+            })
+    }
 }
 
 fn local_sources_match_for_integrity(old: &LocalSource, new: &LocalSource) -> bool {

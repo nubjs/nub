@@ -21,9 +21,9 @@ use super::fetch::{FetchKey, FetchScheduler, TrustHistory};
 use super::seed::seed_direct_deps;
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
 use crate::local_source::{
-    LocalManifest, dep_path_for, edge_names_a_source, is_non_registry_specifier,
-    probe_remote_tarball_manifest, read_local_manifest, rebase_local, resolve_exec_manifest,
-    resolve_git_source, resolve_remote_tarball, should_block_exotic_subdep,
+    LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source,
+    is_non_registry_specifier, probe_remote_tarball_manifest, read_local_manifest, rebase_local,
+    resolve_exec_manifest, resolve_git_source, resolve_remote_tarball, should_block_exotic_subdep,
     source_matches_declaration,
 };
 use crate::locked_index::LockedIndex;
@@ -2136,6 +2136,16 @@ impl<'a> ResolveDriver<'a> {
                 ),
             ));
         }
+        // A URL the lockfile pins with an integrity, whose bytes the store
+        // still holds, resolves without the network, as a locked registry
+        // package does.
+        let cached_remote = match (&raw_local, &self.resolver.store) {
+            (LocalSource::RemoteTarball(t), Some(store)) => self
+                .locked_index
+                .remote_tarball(&task.name, &t.url)
+                .and_then(|(locked, tarball)| cached_remote_tarball(store, locked, tarball)),
+            _ => None,
+        };
         // For a host-only lockfile, an optional URL tarball whose manifest
         // says it cannot run here is dropped without downloading it:
         // `package.json` comes from the head of the body, which npm packs
@@ -2147,8 +2157,10 @@ impl<'a> ResolveDriver<'a> {
         if let LocalSource::RemoteTarball(t) = &raw_local
             && task.dep_type == DepType::Optional
             && !self.resolver.supported_architectures.accept_all
-            && let Some(probed) =
-                probe_remote_tarball_manifest(&t.url, self.resolver.client.as_ref()).await
+            && let Some(probed) = match &cached_remote {
+                Some((_, manifest)) => Some(manifest.clone()),
+                None => probe_remote_tarball_manifest(&t.url, self.resolver.client.as_ref()).await,
+            }
             && !is_supported(
                 &probed.os,
                 &probed.cpu,
@@ -2198,13 +2210,11 @@ impl<'a> ResolveDriver<'a> {
             // optional whose fetch fails is. A portable lockfile downloads
             // every platform's variant, so without this one unreachable
             // tarball for another platform would fail the whole install.
-            let (resolved_local, manifest) = match resolve_remote_tarball(
-                &task.name,
-                t,
-                self.resolver.client.as_ref(),
-            )
-            .await
-            {
+            let resolved = match cached_remote {
+                Some(hit) => Ok(hit),
+                None => resolve_remote_tarball(&task.name, t, self.resolver.client.as_ref()).await,
+            };
+            let (resolved_local, manifest) = match resolved {
                 Ok(resolved) => resolved,
                 Err(e) if task.dep_type == DepType::Optional => {
                     tracing::warn!(

@@ -48,6 +48,7 @@ impl Resolver {
             keep_importer_pins: false,
             vulnerable_ranges: BTreeMap::new(),
             git_shallow_hosts: Vec::new(),
+            store: None,
             peers_suffix_max_length: 1000,
             dedupe_peer_dependents: true,
             dedupe_peers: false,
@@ -98,6 +99,7 @@ impl Resolver {
                 keep_importer_pins: false,
                 vulnerable_ranges: BTreeMap::new(),
                 git_shallow_hosts: Vec::new(),
+                store: None,
                 peers_suffix_max_length: 1000,
                 dedupe_peer_dependents: true,
                 dedupe_peers: false,
@@ -377,6 +379,13 @@ impl Resolver {
     /// every git dep through the full-fetch path.
     pub fn with_git_shallow_hosts(mut self, hosts: Vec<String>) -> Self {
         self.git_shallow_hosts = hosts;
+        self
+    }
+
+    /// Let a remote tarball the existing lockfile pins with an integrity
+    /// resolve from this store's copy instead of the network.
+    pub fn with_store(mut self, store: aube_store::Store) -> Self {
+        self.store = Some(store);
         self
     }
 }
