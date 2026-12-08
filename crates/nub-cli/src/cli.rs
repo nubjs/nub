@@ -3882,11 +3882,10 @@ fn verify_deps_env_choice(
     }
 }
 
-/// nub's OWN value space, deliberately a subset of pnpm's: `install` and
-/// `prompt` are absent because they exist only on the pnpm-mirroring surfaces
-/// (`.npmrc`, `pnpm-workspace.yaml`), where accepting what the incumbent accepts
-/// is the point. Neither is implemented, so accepting one here would do
-/// something other than what it says — what `nub.jsonc` rejects them for.
+/// nub's OWN value space, the same one `nub.jsonc` takes: pnpm's `prompt` is
+/// absent because nub has no interactive confirm, so accepting it would do
+/// something other than what it says. It still reaches the policy through the
+/// pnpm-mirroring surfaces (`.npmrc`, `pnpm-workspace.yaml`).
 fn parse_verify_deps_env(raw: &str) -> Option<crate::project_config::VerifyDeps> {
     use crate::project_config::VerifyDeps;
 
@@ -3895,6 +3894,7 @@ fn parse_verify_deps_env(raw: &str) -> Option<crate::project_config::VerifyDeps>
         "true" => Some(VerifyDeps::Enabled(true)),
         "warn" => Some(VerifyDeps::Warn),
         "error" => Some(VerifyDeps::Error),
+        "install" => Some(VerifyDeps::Install),
         _ => None,
     }
 }
@@ -16065,13 +16065,14 @@ mod tests {
     }
 
     /// nub's own environment variable accepts only values nub implements — the
-    /// same subset `nub.jsonc` takes. pnpm's `install`/`prompt` reach the policy
-    /// solely through the pnpm-mirroring surfaces.
+    /// same subset `nub.jsonc` takes. pnpm's `prompt` reaches the policy solely
+    /// through the pnpm-mirroring surfaces.
     #[test]
     fn the_verify_deps_variable_accepts_only_the_values_nub_implements() {
         use crate::project_config::VerifyDeps;
         assert_eq!(parse_verify_deps_env("  ERROR "), Some(VerifyDeps::Error));
         assert_eq!(parse_verify_deps_env("warn"), Some(VerifyDeps::Warn));
+        assert_eq!(parse_verify_deps_env("install"), Some(VerifyDeps::Install));
         assert_eq!(
             parse_verify_deps_env("true"),
             Some(VerifyDeps::Enabled(true))
@@ -16083,13 +16084,11 @@ mod tests {
                 "`{off}` disables the gate"
             );
         }
-        for unimplemented in ["install", "prompt"] {
-            assert_eq!(
-                parse_verify_deps_env(unimplemented),
-                None,
-                "`{unimplemented}` is pnpm-only; accepting it would do something other than what it says"
-            );
-        }
+        assert_eq!(
+            parse_verify_deps_env("prompt"),
+            None,
+            "`prompt` is pnpm-only; accepting it would do something other than what it says"
+        );
         assert_eq!(parse_verify_deps_env(""), None);
     }
 }

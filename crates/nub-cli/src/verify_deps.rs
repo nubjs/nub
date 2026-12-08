@@ -21,9 +21,11 @@
 //!
 //! Policy lives in the neutral `.npmrc` key `verify-deps-before-run` (with the
 //! `NUB_VERIFY_DEPS` env override); nub's default is `warn`. That is a
-//! deliberate divergence from the vendored engine's `install` default, wired
-//! through nub's OWN resolution so the engine's default is untouched. Under a
-//! pnpm-**11+** incumbent the key lives SOLELY in
+//! deliberate divergence from the vendored engine's (and pnpm 11's) `install`
+//! default, wired through nub's OWN resolution so the engine's default is
+//! untouched: running an install the user never asked for reshapes a tree
+//! another package manager may own. `install` is honored when set explicitly.
+//! Under a pnpm-**11+** incumbent the key lives SOLELY in
 //! `pnpm-workspace.yaml` — v11 dropped `.npmrc` support for it entirely — so
 //! `resolve_policy` reads whichever home the detected incumbent major actually
 //! uses (see its doc).
@@ -70,12 +72,15 @@ enum Policy {
     Off,
     Warn,
     Error,
+    /// Run `nub install` on a stale tree, then run.
+    Install,
 }
 
 /// The gate. Call at each execution entrypoint with the invocation's cwd and its
 /// compat bit. Returns `Some(exit_code)` when the run must ABORT (policy `error`
-/// on a stale tree), or `None` to proceed — a fresh/uncertain tree, an opt-out,
-/// or a non-fatal warning that has already been printed.
+/// on a stale tree, or a failed `install`), or `None` to proceed — a
+/// fresh/uncertain tree, an opt-out, a non-fatal warning that has already been
+/// printed, or an install that succeeded.
 pub(crate) fn gate(cwd: &Path, compat_mode: bool) -> Option<i32> {
     // `--node` / `NODE_COMPAT` is the zero-augmentation contract; a staleness
     // warning is nub being helpful, so compat mode skips it — and this keeps the
@@ -136,6 +141,20 @@ pub(crate) fn gate(cwd: &Path, compat_mode: bool) -> Option<i32> {
             eprintln!("nub: dependencies are out of date ({reason}). Run `nub install`.");
             Some(1)
         }
+        // Unlike the engine repair, a failed install aborts: the user asked for
+        // an installed tree before the run, and CI is where this is set.
+        Policy::Install => {
+            eprintln!("nub: dependencies are out of date ({reason}). Running `nub install`.");
+            match install_at(install_root(&project)) {
+                Ok(0) => None,
+                // A non-zero code already carried the engine's own diagnostic.
+                Ok(code) => Some(code),
+                Err(e) => {
+                    eprintln!("nub: install failed: {e}");
+                    Some(1)
+                }
+            }
+        }
         // Handled above; kept exhaustive.
         Policy::Off => None,
     }
@@ -192,14 +211,15 @@ fn resolve_policy(project: &Project) -> Policy {
 /// Total, and infallible by construction: every layer that can reach the
 /// snapshot — `nub.jsonc`, the `NUB_VERIFY_DEPS` overlay, the built-in defaults
 /// — parses into [`crate::project_config::VerifyDeps`] first, and pnpm's
-/// `install`/`prompt` are not representable there. Those two survive only on the
-/// pnpm-mirroring surfaces, which resolve through [`parse_policy`] instead.
+/// `prompt` is not representable there. It survives only on the pnpm-mirroring
+/// surfaces, which resolve through [`parse_policy`] instead.
 fn project_config_policy(value: &crate::project_config::VerifyDeps) -> Policy {
     use crate::project_config::VerifyDeps;
     match value {
         VerifyDeps::Enabled(false) => Policy::Off,
         VerifyDeps::Error => Policy::Error,
         VerifyDeps::Enabled(true) | VerifyDeps::Warn => Policy::Warn,
+        VerifyDeps::Install => Policy::Install,
     }
 }
 
@@ -256,16 +276,16 @@ fn workspace_yaml_policy(workspace_root: &Path) -> Option<Policy> {
 /// `pnpm-workspace.yaml`) to a policy. Unknown/empty → `None` (fall through to
 /// the next source, ultimately the `warn` default).
 ///
-/// `install`/`true` map to `warn`: nub deliberately does NOT auto-install before
-/// a run — it will not reshape a tree another PM installed — so it warns
-/// instead. `prompt` maps to `warn` too: nub has no interactive confirm step
-/// here (real pnpm errors on `prompt` in a non-TTY context instead), and `warn`
-/// is the safe, non-blocking approximation.
+/// `prompt` maps to `warn`: nub has no interactive confirm step here (real
+/// pnpm errors on `prompt` in a non-TTY context instead), and `warn` is the
+/// safe, non-blocking approximation. An explicit `install` installs, as it does
+/// under the incumbent.
 fn parse_policy(raw: &str) -> Option<Policy> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "off" | "false" | "0" | "no" | "none" | "skip" => Some(Policy::Off),
-        "warn" | "true" | "install" | "prompt" => Some(Policy::Warn),
+        "warn" | "true" | "prompt" => Some(Policy::Warn),
         "error" => Some(Policy::Error),
+        "install" => Some(Policy::Install),
         _ => None,
     }
 }
@@ -310,10 +330,7 @@ fn repair_engine_mismatch(project: &Project, policy: Policy) {
     // `detect_project` (a whole manifest-tree walk, and a cache miss when the
     // run is invoked from a subdir) on every run of a nub project. Same value
     // `anchor()` computes (`workspace_root.unwrap_or(root)`), zero extra I/O.
-    let anchor = project
-        .workspace_root
-        .clone()
-        .unwrap_or_else(|| project.root.clone());
+    let anchor = install_root(project);
     // Anchored at the install root, matching how the installer resolved the
     // Node it built against (`pm_engine::apply_lifecycle_augmentation`). Only a
     // tree carrying nub's stamp reaches this closure (see `engine_repair_needed`),
@@ -338,24 +355,39 @@ fn repair_engine_mismatch(project: &Project, policy: Policy) {
         "nub: dependencies were installed for {was}, this run uses {now}. \
          Reinstalling — native addons are built per Node major."
     );
-    let flags = crate::pm_engine::InstallFlags {
-        dir: Some(anchor),
-        ..Default::default()
-    };
-    // `-C <dir>` chdirs the process and never restores it (a PM verb exits right
-    // after), but here the RUN still has to happen — from its own cwd, which the
-    // caller may have set explicitly (a workspace member under `nub exec -r`).
-    let restore = std::env::current_dir().ok();
-    let outcome = crate::pm_engine::run_install(flags);
-    if let Some(cwd) = restore {
-        let _ = std::env::set_current_dir(cwd);
-    }
-    match outcome {
+    match install_at(anchor) {
         Ok(0) => {}
         // A non-zero code already carried the engine's own diagnostic.
         Ok(_) => eprintln!("nub: reinstall failed; continuing with the tree as installed."),
         Err(e) => eprintln!("nub: reinstall failed: {e}"),
     }
+}
+
+/// The install root for `project`: the workspace root, else the project root —
+/// what `install_engine::anchor()` computes, from the walk the gate already did.
+fn install_root(project: &Project) -> std::path::PathBuf {
+    project
+        .workspace_root
+        .clone()
+        .unwrap_or_else(|| project.root.clone())
+}
+
+/// A plain `nub install` at `anchor`, the command the warning tells users to
+/// run, with the caller's cwd restored afterwards: `-C <dir>` chdirs the process
+/// and never restores it (a PM verb exits right after), but here the RUN still
+/// has to happen — from its own cwd, which the caller may have set explicitly
+/// (a workspace member under `nub exec -r`).
+fn install_at(anchor: std::path::PathBuf) -> anyhow::Result<i32> {
+    let flags = crate::pm_engine::InstallFlags {
+        dir: Some(anchor),
+        ..Default::default()
+    };
+    let restore = std::env::current_dir().ok();
+    let outcome = crate::pm_engine::run_install(flags);
+    if let Some(cwd) = restore {
+        let _ = std::env::set_current_dir(cwd);
+    }
+    outcome
 }
 
 /// `(engine the tree was built for, engine this run uses)` when they differ.
@@ -640,9 +672,9 @@ mod tests {
         assert_eq!(parse_policy("error"), Some(Policy::Error));
         assert_eq!(parse_policy("off"), Some(Policy::Off));
         assert_eq!(parse_policy("false"), Some(Policy::Off));
-        // `install`/`prompt` are recognized but mapped to `warn`: nub does not
-        // auto-install, nor does it have an interactive confirm step.
-        assert_eq!(parse_policy("install"), Some(Policy::Warn));
+        assert_eq!(parse_policy("install"), Some(Policy::Install));
+        // `prompt` is recognized but mapped to `warn`: nub has no interactive
+        // confirm step.
         assert_eq!(parse_policy("prompt"), Some(Policy::Warn));
         // Case/whitespace-insensitive; unknown falls through to the default.
         assert_eq!(parse_policy("  ERROR "), Some(Policy::Error));
@@ -658,6 +690,7 @@ mod tests {
             Policy::Off
         );
         assert_eq!(project_config_policy(&VerifyDeps::Error), Policy::Error);
+        assert_eq!(project_config_policy(&VerifyDeps::Install), Policy::Install);
         for value in [VerifyDeps::Enabled(true), VerifyDeps::Warn] {
             assert_eq!(project_config_policy(&value), Policy::Warn);
         }

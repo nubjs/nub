@@ -243,6 +243,61 @@ fn npmrc_error_aborts_before_running() {
     );
 }
 
+/// `install` (issue #1190): a stale tree is installed, then the script runs,
+/// and the next run finds the tree fresh. A `file:` dependency keeps the
+/// install offline.
+#[test]
+fn install_policy_installs_a_stale_tree_then_runs() {
+    let d = tmp("install");
+    write(
+        &d.join("package.json"),
+        r#"{"name":"i","version":"1.0.0","scripts":{"build":"echo BUILD_RAN"},"dependencies":{"local":"file:./local"}}"#,
+    );
+    write(
+        &d.join("local/package.json"),
+        r#"{"name":"local","version":"1.0.0"}"#,
+    );
+    write(&d.join("nub.jsonc"), r#"{ "verifyDeps": "install" }"#);
+
+    let out = run(&d, &["run", "build"], &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(
+        out.stderr.contains("Running `nub install`"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        d.join("node_modules/local/package.json").is_file(),
+        "the install must have happened: {}",
+        out.stderr
+    );
+    assert!(out.stdout.contains("BUILD_RAN"), "{}", out.stdout);
+
+    let again = run(&d, &["run", "build"], &[]);
+    assert!(
+        !again.stderr.contains(STALE),
+        "an installed tree must not reinstall: {}",
+        again.stderr
+    );
+    assert!(again.stdout.contains("BUILD_RAN"), "{}", again.stdout);
+}
+
+#[test]
+fn install_policy_aborts_when_the_install_fails() {
+    let d = tmp("installfail");
+    write(
+        &d.join("package.json"),
+        r#"{"name":"f","version":"1.0.0","scripts":{"build":"echo BUILD_RAN"},"dependencies":{"gone":"file:./does-not-exist"}}"#,
+    );
+    let out = run(&d, &["run", "build"], &[("NUB_VERIFY_DEPS", "install")]);
+    assert_ne!(out.code, 0, "a failed install must abort: {}", out.stderr);
+    assert!(
+        !out.stdout.contains("BUILD_RAN"),
+        "script must NOT run: {}",
+        out.stdout
+    );
+}
+
 #[test]
 fn env_override_beats_npmrc() {
     // `NUB_VERIFY_DEPS` wins over the `.npmrc` key.
