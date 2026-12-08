@@ -833,7 +833,7 @@ pub(crate) fn cached_remote_tarball(
     locked: &aube_lockfile::LockedPackage,
     tarball: &aube_lockfile::RemoteTarballSource,
 ) -> Option<(LocalSource, LocalManifest)> {
-    let index = store.load_index(&locked.name, &locked.version, Some(&tarball.integrity))?;
+    let index = store.peek_index(&locked.name, &locked.version, Some(&tarball.integrity))?;
     let bytes = std::fs::read(&index.get("package.json")?.store_path).ok()?;
     let manifest = LocalManifest::parse(&bytes).ok()?;
     Some((LocalSource::RemoteTarball(tarball.clone()), manifest))

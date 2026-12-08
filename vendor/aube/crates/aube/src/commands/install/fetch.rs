@@ -1,7 +1,7 @@
 use super::critical_path::is_likely_native_build;
 use super::git_prepare::{
-    archive_has_path, checkout_build_allowed, checkout_needs_build, prepare_scratch_copy,
-    run_git_dep_prepare,
+    ScratchDir, archive_has_path, checkout_build_allowed, checkout_needs_build,
+    prepare_scratch_copy, run_git_dep_prepare, scratch_from_index,
 };
 #[cfg(test)]
 use super::index_remap::remap_indices_to_contextualized;
@@ -374,36 +374,39 @@ pub(super) async fn import_local_source(
             if build && let Some(g) = hosted_git {
                 let spec = format!("{}#{}", g.url, g.resolved);
                 let integrity = (!t.integrity.is_empty()).then(|| t.integrity.clone());
-                let checkout = match aube_store::codeload_cache_lookup(
+                // The build needs the archive's files on disk: the
+                // extracted checkout if it is still cached, else the bytes
+                // just downloaded, else the store's copy, so a restored
+                // store alone still builds offline.
+                let scratch = match aube_store::codeload_cache_lookup(
                     &g.url,
                     &g.resolved,
                     integrity.as_deref(),
                 ) {
-                    Some((dir, _)) => dir,
-                    None => {
-                        let bytes = match fetched {
-                            Some(bytes) => bytes,
-                            None => fetch_remote_tarball(client, t, local, &chain).await?,
-                        };
-                        tokio::task::spawn_blocking(move || {
-                            aube_store::extract_codeload_tarball(
-                                &bytes,
-                                &g.url,
-                                &g.resolved,
-                                integrity.as_deref(),
-                            )
-                        })
-                        .await
-                        .map_err(|e| miette!("codeload extract task panicked: {e}"))?
-                        .map_err(|e| {
-                            miette!("git dep {spec}: extract codeload archive: {e}{chain}")
-                        })?
-                        .0
-                    }
+                    Some((dir, _)) => prepare_scratch_copy(&dir, &spec)?,
+                    None => match fetched {
+                        Some(bytes) => {
+                            let (dir, _) = tokio::task::spawn_blocking(move || {
+                                aube_store::extract_codeload_tarball(
+                                    &bytes,
+                                    &g.url,
+                                    &g.resolved,
+                                    integrity.as_deref(),
+                                )
+                            })
+                            .await
+                            .map_err(|e| miette!("codeload extract task panicked: {e}"))?
+                            .map_err(|e| {
+                                miette!("git dep {spec}: extract codeload archive: {e}{chain}")
+                            })?;
+                            prepare_scratch_copy(&dir, &spec)?
+                        }
+                        None => scratch_from_index(&index, &spec)?,
+                    },
                 };
-                let index = prepare_git_checkout(
+                let index = build_git_scratch(
                     store,
-                    &checkout,
+                    scratch,
                     &spec,
                     ignore_scripts,
                     git_prepare_depth,
@@ -493,6 +496,27 @@ async fn prepare_git_checkout(
     chain: &str,
 ) -> miette::Result<aube_store::PackageIndex> {
     let scratch = prepare_scratch_copy(checkout, spec)?;
+    build_git_scratch(
+        store,
+        scratch,
+        spec,
+        ignore_scripts,
+        git_prepare_depth,
+        inherited_build_policy,
+        chain,
+    )
+    .await
+}
+
+async fn build_git_scratch(
+    store: &std::sync::Arc<aube_store::Store>,
+    scratch: ScratchDir,
+    spec: &str,
+    ignore_scripts: bool,
+    git_prepare_depth: u32,
+    inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+    chain: &str,
+) -> miette::Result<aube_store::PackageIndex> {
     run_git_dep_prepare(
         scratch.path(),
         spec,

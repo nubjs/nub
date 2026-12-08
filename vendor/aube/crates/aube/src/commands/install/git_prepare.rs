@@ -33,9 +33,61 @@ pub(super) fn prepare_scratch_copy(
     src: &std::path::Path,
     spec: &str,
 ) -> miette::Result<ScratchDir> {
+    let scratch = new_scratch_dir(src, spec)?;
+    copy_checkout(src, scratch.path(), true)
+        .map_err(|e| miette!("git dep {spec}: scratch copy failed: {e}"))?;
+    Ok(scratch)
+}
+
+/// Write a hosted git dep's raw archive, as the store indexed it, into a
+/// fresh temp directory: the source a `prepare` build runs on when the
+/// archive's extracted checkout is no longer cached.
+pub(super) fn scratch_from_index(
+    index: &aube_store::PackageIndex,
+    spec: &str,
+) -> miette::Result<ScratchDir> {
+    let scratch = new_scratch_dir(std::path::Path::new(spec), spec)?;
+    for (rel, file) in index {
+        let rel = std::path::Path::new(rel);
+        if !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(miette!(
+                "git dep {spec}: unsafe path {} in index",
+                rel.display()
+            ));
+        }
+        let to = scratch.path().join(rel);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| miette!("git dep {spec}: create {}: {e}", parent.display()))?;
+        }
+        std::fs::copy(&file.store_path, &to)
+            .map_err(|e| miette!("git dep {spec}: write {}: {e}", to.display()))?;
+        // Store files are read-only; a build may rewrite its sources.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if file.executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(mode))
+                .map_err(|e| miette!("git dep {spec}: chmod {}: {e}", to.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = std::fs::metadata(&to).into_diagnostic()?.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            std::fs::set_permissions(&to, perms).into_diagnostic()?;
+        }
+    }
+    Ok(scratch)
+}
+
+fn new_scratch_dir(seed: &std::path::Path, spec: &str) -> miette::Result<ScratchDir> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     use std::hash::{Hash, Hasher};
-    src.hash(&mut hasher);
+    seed.hash(&mut hasher);
     std::process::id().hash(&mut hasher);
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -52,14 +104,10 @@ pub(super) fn prepare_scratch_copy(
     }
     std::fs::create_dir_all(&dst)
         .map_err(|e| miette!("git dep {spec}: create scratch dir {}: {e}", dst.display()))?;
-
-    // Owning the directory before the fallible copy means a failure
-    // part-way through still removes the partial tree on drop instead
-    // of leaking it under `<tmp>/<tool>-git-prep-*`.
-    let scratch = ScratchDir(dst);
-    copy_checkout(src, scratch.path(), true)
-        .map_err(|e| miette!("git dep {spec}: scratch copy failed: {e}"))?;
-    Ok(scratch)
+    // Owned before the caller's fallible fill, so a failure part-way
+    // through still removes the partial tree on drop instead of leaking
+    // it under `<tmp>/<tool>-git-prep-*`.
+    Ok(ScratchDir(dst))
 }
 
 fn copy_checkout(
@@ -429,6 +477,44 @@ async fn run_prepublish_scripts(dir: &std::path::Path) -> miette::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The store's copy of a hosted archive becomes a writable source
+    /// tree a `prepare` build can run on, exec bits included.
+    #[test]
+    fn scratch_from_index_writes_the_archive_as_a_writable_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::write(src.join("package.json"), "{}").unwrap();
+        std::fs::write(src.join("bin/build.sh"), "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                src.join("bin/build.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let store = aube_store::Store::at(dir.path().join("store"));
+        store.prepare_for_write().unwrap();
+        let index = store.import_directory(&src).unwrap();
+
+        let scratch = scratch_from_index(&index, "github:o/r#abc").unwrap();
+        let script = scratch.path().join("bin/build.sh");
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "#!/bin/sh\n");
+        assert!(scratch.path().join("package.json").is_file());
+        let meta = std::fs::metadata(&script).unwrap();
+        assert!(!meta.permissions().readonly(), "the build may rewrite it");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        }
+        let path = scratch.path().to_path_buf();
+        drop(scratch);
+        assert!(!path.exists(), "the scratch tree is removed on drop");
+    }
 
     /// A range keeps Classic while its bounds still reach below 2.0.0, a
     /// named 1.x prerelease included.
