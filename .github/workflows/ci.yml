@@ -134,6 +134,10 @@ jobs:
               - 'runtime/**'
               - 'scripts/**'
               - 'package.json'
+              # files a script test reads: npm-platform.test.mts drives
+              # npm/nub/platform.js, node27-polyfills.test.mts reads @nubjs/types
+              - 'npm/nub/**'
+              - 'npm/nub-types/**'
               # skip.test.mjs, the cross-runtime harness's skip classifier
               - 'tests/cross-runtime/**'
               # ci-optin.test.mts asserts the opt-in guard over every workflow FILE, so a
