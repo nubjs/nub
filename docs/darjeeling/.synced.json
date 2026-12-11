@@ -1,7 +1,7 @@
 {
   "from": "/Users/colin/Documents/docs-kit",
-  "commit": "37ed6fd",
-  "source": "c2996befde64cb10ed9c8c2b49f78a6eed17f640816048a9581a23eeed86b50e",
+  "commit": "1672fff",
+  "source": "6a6b96e995aa260e5a6efe3eff625cce1cc38156091f172d6a7bd005929eff5f",
   "files": {
     ".gitignore": "1d50fec85be0c6747c1286692aad64c8ddcc9e74e8368d7f5989cfa49d47359c",
     "LICENSE": "c4a29d986bb728a959358e18d51de924920ef876b7c91f471fe0efbf6ae76ad4",
@@ -122,7 +122,7 @@
     "dist/mdx/remark-structure.d.ts": "f25fe6154812b3e41adad978da2e69dbed4d1761f2cbae0788646681903144fd",
     "dist/mdx/remark-structure.js": "fb4738d8704256cbfa77db4e5ac75fbcefcd3e0735af5f4277d7e7800f6d9d5e",
     "dist/mdx/terminal.d.ts": "9545a0392fec37bee4b562abcaed85c506fa3dad91bcdeb04e5ddef596079a86",
-    "dist/mdx/terminal.js": "2d4323b5df6d6c435430c9bf095d8e39dea80ad6dcce40c02ebb1e76c170ce4d",
+    "dist/mdx/terminal.js": "a1852421cd30f8830e18e8fe0250e2aa5a651478530400a3a935c0e082c89b2a",
     "dist/mdx/twoslash-transformer.d.ts": "b69b97e02f9320a1d1127c4ebbcdba4dc7f6ae228a19c78e08a8c5aa9fe2be1d",
     "dist/mdx/twoslash-transformer.js": "18f66347c0f1914faff744eefd929348c9edb35902a9c6862d3fb73afbfebb22",
     "dist/mdx/twoslash.d.ts": "2f21d65e28dc4352bc50b5ed6b6fbcccc25d7e15b3d18eb2dc95ad6246fe5c34",

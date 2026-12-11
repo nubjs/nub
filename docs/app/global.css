@@ -230,10 +230,6 @@
 #nd-page figure.shiki .line.dk-term-out {
   color: var(--dk-term-out);
 }
-/* Output above the first prompt (a captured log, a `# captured:` note) gets neither class. */
-#nd-page figure.shiki code:has(.dk-prompt) .line:not(.dk-term-cmd, .dk-term-out) span {
-  color: var(--dk-term-out);
-}
 #nd-page figure.shiki .line.dk-term-cmd span:not(.dk-prompt) {
   color: var(--nub-code-foreground);
 }

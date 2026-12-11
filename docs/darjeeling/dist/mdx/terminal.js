@@ -35,8 +35,16 @@ function isContinuedCommand(cmd) {
     }
     return quote !== null;
 }
-/** Splits a prompt-bearing block into command lines (`$ ` / continuation `> `), output lines, and any leading preamble. */
-function classifyLines(code) {
+/**
+ * Splits a prompt-bearing block into command lines (`$ `, continuation `> `, or bare continued
+ * lines), output lines, and any leading preamble.
+ *
+ * When `leadingAsOutput` is true (`terminal`, `console`, `ansi`), lines before the first `$ ` are
+ * classified as `'output'` so log preambles render dimmed and are stripped by Copy. Shell languages
+ * (`bash`, `sh`, …) keep them as `'preamble'` so leading comments or setup lines stay highlighted
+ * and copyable.
+ */
+function classifyLines(code, leadingAsOutput) {
     const lines = code.replaceAll('\r\n', '\n').split('\n');
     const classified = [];
     let seenPrompt = false;
@@ -50,15 +58,21 @@ function classifyLines(code) {
             inCommand = true;
             cmdAcc = text;
         }
-        else if (inCommand && line.startsWith('> ') && isContinuedCommand(cmdAcc)) {
-            const text = line.slice(2);
-            classified.push({ kind: 'command', prompt: '> ', text });
-            cmdAcc += '\n' + text;
+        else if (inCommand && isContinuedCommand(cmdAcc)) {
+            if (line.startsWith('> ')) {
+                const text = line.slice(2);
+                classified.push({ kind: 'command', prompt: '> ', text });
+                cmdAcc += '\n' + text;
+            }
+            else {
+                classified.push({ kind: 'command', prompt: '', text: line });
+                cmdAcc += '\n' + line;
+            }
         }
         else {
             inCommand = false;
             cmdAcc = '';
-            classified.push({ kind: seenPrompt ? 'output' : 'preamble', text: line });
+            classified.push({ kind: seenPrompt || leadingAsOutput ? 'output' : 'preamble', text: line });
         }
     }
     return classified;
@@ -80,7 +94,7 @@ export function stripAnsiForMarkdown(lang, body) {
     if (!hasPrompts) {
         return stripAnsi(allowLiteral ? decodeAnsiEscapes(normalized) : normalized);
     }
-    return classifyLines(normalized)
+    return classifyLines(normalized, allowLiteral)
         .map((entry) => {
         if (entry.kind === 'command') {
             return entry.prompt + stripRawAnsi(entry.text);
@@ -294,7 +308,7 @@ export function planTerminalHighlight(shiki, lang, code, codeOptions) {
         }
         return null;
     }
-    const classified = classifyLines(normalizedCode);
+    const classified = classifyLines(normalizedCode, allowLiteralAnsi);
     const anyOutputAnsi = classified.some((entry) => entry.kind !== 'command' && hasAnsiSequence(entry.text, allowLiteralAnsi));
     // If the site registered its own `terminal` grammar (e.g. Reylo's `source.reylo-terminal`) and
     // no output line uses ANSI escape codes, keep the site's grammar intact across the whole block and
@@ -314,8 +328,10 @@ export function planTerminalHighlight(shiki, lang, code, codeOptions) {
                     const entry = classified[i];
                     if (entry.kind === 'command') {
                         addClass(lineNode, 'dk-term-cmd');
-                        const rest = stripLeadingChars(lineNode.children ?? [], entry.prompt.length);
-                        lineNode.children = [promptNode(entry.prompt), ...rest];
+                        if (entry.prompt) {
+                            const rest = stripLeadingChars(lineNode.children ?? [], entry.prompt.length);
+                            lineNode.children = [promptNode(entry.prompt), ...rest];
+                        }
                     }
                     else if (entry.kind === 'output') {
                         addClass(lineNode, 'dk-term-out');
@@ -371,7 +387,9 @@ export function planTerminalHighlight(shiki, lang, code, codeOptions) {
             const lineNode = runLines[i] ?? { type: 'element', tagName: 'span', properties: { class: 'line' }, children: [] };
             if (entry.kind === 'command') {
                 addClass(lineNode, 'dk-term-cmd');
-                lineNode.children = [promptNode(entry.prompt), ...(lineNode.children ?? [])];
+                if (entry.prompt) {
+                    lineNode.children = [promptNode(entry.prompt), ...(lineNode.children ?? [])];
+                }
             }
             else if (entry.kind === 'output') {
                 addClass(lineNode, 'dk-term-out');
