@@ -44,7 +44,6 @@ const VERSION_SURFACES = [
   "crates/nub-launcher/Cargo.lock",
   "crates/nub-native/Cargo.lock",
   "crates/nub-phantom/Cargo.lock",
-  "runtime/version.mjs",
 ];
 
 function write(root: string, file: string, content: string) {
@@ -86,7 +85,6 @@ function fixture({ latest = false, corruptLatest = false, crlfLocks = false } = 
         '[[package]]\nname = "nub-phantom-scan"\nversion = "0.0.0"\n',
     ),
   );
-  write(root, "runtime/version.mjs", 'export const NUB_VERSION = "0.0.0";\n');
   if (latest) {
     write(root, "site/public/schema/latest.json", JSON.stringify({ $id: "https://nubjs.com/schema/latest.json", title: "Nub config" }) + "\n");
   }

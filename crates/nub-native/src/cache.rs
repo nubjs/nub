@@ -45,7 +45,7 @@ use crate::transform::{TransformOptions, transform};
 /// the blake3 + exe-hash era; "3" / the old JS path used SHA-256.)
 const CACHE_SCHEMA: &str = "7";
 const INTEGRITY_LEN: usize = 16;
-/// Lockstep with `runtime/version.mjs` via `make version`; the sole version
+/// Stamped by `make version` with every other version surface; the sole version
 /// component of the key (a new nub release ships any emit change + a rebuilt addon).
 const NUB_VERSION: &str = env!("CARGO_PKG_VERSION");
 

@@ -218,15 +218,14 @@ clean:
 
 # ── npm packaging ───────────────────────────────────────────────────
 
-# Set version across all npm packages + Cargo.toml + runtime/version.mjs. Usage: make version V=0.0.3
-# Portable (node-based, no macOS-only sed). runtime/version.mjs NUB_VERSION must stay in
-# lockstep with the binary version — it is the transpile-cache key, so a stale
-# value would serve stale cached output after an upgrade. The file-stamping body
-# lives in scripts/set-version.mjs; this target adds the Cargo.lock refresh a
-# committed bump wants.
+# Set version across all npm packages + Cargo.toml. Usage: make version V=0.0.3
+# Portable (node-based, no macOS-only sed). nub-native's version is the transpile
+# cache key, so a stale value would serve stale cached output after an upgrade.
+# The file-stamping body lives in scripts/set-version.mjs; this target adds the
+# Cargo.lock refresh a committed bump wants.
 version:
 	@test -n "$(V)" || (echo "Usage: make version V=0.0.3" && exit 1)
-	@echo "Setting version to $(V) across all packages, Cargo.toml, and runtime/version.mjs..."
+	@echo "Setting version to $(V) across all packages and Cargo.toml..."
 	@node scripts/set-version.mjs "$(V)"
 	@cargo update -p nub-cli -p nub-cache-key -p nub-core --precise $(V)
 	@# nub-native is its own workspace (split for panic=abort vs unwind); its
@@ -239,9 +238,9 @@ version:
 	@# nub-phantom-scan by path, and ci.yml checks it --locked, so its lock must
 	@# record the stamped versions too (v0.9.1 shipped without this line and went red).
 	@cd crates/nub-phantom && cargo update -p nub-phantom-core -p nub-phantom-scan --precise $(V)
-	@echo "✓ All packages, Cargo.toml, all four Cargo.lock files, and runtime/version.mjs set to $(V)"
+	@echo "✓ All packages, Cargo.toml and all four Cargo.lock files set to $(V)"
 
-# Verify version consistency across npm packages, Cargo.toml, and version.mjs,
+# Verify version consistency across npm packages and Cargo.toml,
 # AND that @oxc-project/runtime (the emit-helper runtime) is exact-pinned and
 # matches the oxc version compiled into nub-native (Cargo.toml `oxc = "=X.Y.Z"`).
 # The transpiler + parser are now native (crates/nub-native), so oxc-transform /
@@ -300,10 +299,6 @@ version-check:
 			if (!mm) errors.push(m + ': inlined version line not found — it must NOT inherit from the workspace (see the manifest comment)'); \
 			else if (mm[1] !== v) errors.push(m + ' has ' + mm[1] + ', expected ' + v + ' — an inlined version is what spawn.rs hands the preload as process.versions.nub, so a stale one makes the runtime misreport itself'); \
 		} \
-		const version = fs.readFileSync('runtime/version.mjs', 'utf8'); \
-		const pm = version.match(/export const NUB_VERSION = \x22([^\x22]*)\x22/); \
-		if (!pm) errors.push('runtime/version.mjs: NUB_VERSION not found'); \
-		else if (pm[1] !== v) errors.push('runtime/version.mjs NUB_VERSION is ' + pm[1] + ', expected ' + v); \
 		const dev = JSON.parse(fs.readFileSync('package.json', 'utf8')); \
 		const deps = dev.dependencies || {}; \
 		const rt = deps['@oxc-project/runtime']; \
@@ -327,7 +322,7 @@ version-check:
 			if (!isDeepStrictEqual(snapshot, latest)) errors.push(snapshotPath + ' does not equal latest.json modulo \$$id'); \
 		} catch { errors.push('missing or unreadable schema snapshot for ' + pinned); } \
 		if (errors.length) { console.error('Version mismatch:\\n  ' + errors.join('\\n  ')); process.exit(1); } \
-		else { console.log('✓ All npm packages, Cargo.toml, and runtime/version.mjs at v' + v + '; @oxc-project/runtime matches nub-native oxc pin (' + (om ? om[1] : '?') + ')'); }"
+		else { console.log('✓ All npm packages and Cargo.toml at v' + v + '; @oxc-project/runtime matches nub-native oxc pin (' + (om ? om[1] : '?') + ')'); }"
 
 npm-build: build
 	./npm/build-local.sh
