@@ -988,15 +988,14 @@ fn find_similar_package_name(name: &str, corpus: &str) -> Option<PackageNameSugg
         let Some((requested_part, candidate_part)) = comparable_name_parts(name, candidate) else {
             continue;
         };
-        let threshold = if requested_part.len().max(candidate_part.len()) >= 5 {
-            2
-        } else {
-            1
-        };
+        let threshold = edit_limit(requested_part, candidate_part);
         let Some(distance) = bounded_damerau_levenshtein(requested_part, candidate_part, threshold)
         else {
             continue;
         };
+        if !edits_fit_each_word(requested_part, candidate_part) {
+            continue;
+        }
         let suggestion = PackageNameSuggestion {
             name: candidate.to_string(),
             rank: index + 1,
@@ -1010,6 +1009,48 @@ fn find_similar_package_name(name: &str, corpus: &str) -> Option<PackageNameSugg
         }
     }
     best
+}
+
+fn edit_limit(left: &str, right: &str) -> u8 {
+    if left.len().max(right.len()) >= 5 {
+        2
+    } else {
+        1
+    }
+}
+
+/// A name is a run of words joined by `@`, `/`, `-`, `.` and `_`, and the edit
+/// budget only makes sense against the word the edits land in. Measured over the
+/// whole name, two edits in a twelve-character name look like a slip, but in
+/// `@ui-sdk/core` and `@aa-sdk/core` they replace all of `ui`, and in
+/// `eslint-plugin-pug` and `eslint-plugin-vue` all but one letter of `pug`. Those
+/// name different things, not a misspelling of one thing.
+///
+/// So when both names have the same words in the same arrangement, each word
+/// that differs must be within the limit for its own length. A name whose
+/// separators differ (`crossenv` and `cross-env`) has no word-for-word
+/// alignment and keeps the whole-name comparison alone. Measured against the
+/// real corpus, names ranked 50,001 to 100,000 checked against the top 50,000
+/// (every one a legitimate package) go from 131 of a 2,000-name sample flagged
+/// to 101. Of a 50-name sample of published and hand-made typosquats, the only
+/// one it stops flagging is `http-proxy.js`, which had matched `tcp-proxy.js`.
+/// That is a spot check, not a recall guarantee.
+fn edits_fit_each_word(requested: &str, candidate: &str) -> bool {
+    let is_separator = |c: char| matches!(c, '@' | '/' | '-' | '.' | '_');
+    if !requested
+        .chars()
+        .filter(|&c| is_separator(c))
+        .eq(candidate.chars().filter(|&c| is_separator(c)))
+    {
+        return true;
+    }
+    requested
+        .split(is_separator)
+        .zip(candidate.split(is_separator))
+        .all(|(left, right)| {
+            left == right
+                || bounded_damerau_levenshtein(left, right, edit_limit(left, right)).is_some()
+        })
 }
 
 fn comparable_name_parts<'a>(requested: &'a str, candidate: &'a str) -> Option<(&'a str, &'a str)> {
@@ -1700,6 +1741,36 @@ mod tests {
             find_similar_package_name("@type/node", "@types/node\n"),
             Some(PackageNameSuggestion {
                 name: "@types/node".to_string(),
+                rank: 1,
+                distance: 1,
+            })
+        );
+    }
+
+    // Two edits that rewrite a whole short word name a different package, however
+    // long the rest of the name is. A slip inside a word is still caught.
+    #[test]
+    fn similar_name_ignores_a_rewritten_word() {
+        assert_eq!(
+            find_similar_package_name("@ui-sdk/core", "@aa-sdk/core\n"),
+            None
+        );
+        assert_eq!(
+            find_similar_package_name("eslint-plugin-pug", "eslint-plugin-vue\n"),
+            None
+        );
+        assert_eq!(
+            find_similar_package_name("@ab-sdk/coer", "@aa-sdk/core\n"),
+            Some(PackageNameSuggestion {
+                name: "@aa-sdk/core".to_string(),
+                rank: 1,
+                distance: 2,
+            })
+        );
+        assert_eq!(
+            find_similar_package_name("crossenv", "cross-env\n"),
+            Some(PackageNameSuggestion {
+                name: "cross-env".to_string(),
                 rank: 1,
                 distance: 1,
             })
