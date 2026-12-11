@@ -3882,11 +3882,10 @@ fn verify_deps_env_choice(
     }
 }
 
-/// nub's OWN value space, deliberately a subset of pnpm's: `install` and
-/// `prompt` are absent because they exist only on the pnpm-mirroring surfaces
-/// (`.npmrc`, `pnpm-workspace.yaml`), where accepting what the incumbent accepts
-/// is the point. Neither is implemented, so accepting one here would do
-/// something other than what it says — what `nub.jsonc` rejects them for.
+/// nub's OWN value space, the same one `nub.jsonc` takes: pnpm's `prompt` is
+/// absent because nub has no interactive confirm, so accepting it would do
+/// something other than what it says. It still reaches the policy through the
+/// pnpm-mirroring surfaces (`.npmrc`, `pnpm-workspace.yaml`).
 fn parse_verify_deps_env(raw: &str) -> Option<crate::project_config::VerifyDeps> {
     use crate::project_config::VerifyDeps;
 
@@ -3895,6 +3894,7 @@ fn parse_verify_deps_env(raw: &str) -> Option<crate::project_config::VerifyDeps>
         "true" => Some(VerifyDeps::Enabled(true)),
         "warn" => Some(VerifyDeps::Warn),
         "error" => Some(VerifyDeps::Error),
+        "install" => Some(VerifyDeps::Install),
         _ => None,
     }
 }
@@ -5677,14 +5677,6 @@ fn run_workspace_target(
         return Ok(0);
     }
 
-    // After the zero-match return: a run of nothing leaves a stale tree alone,
-    // as pnpm's does, where the freshness gate could reinstall it.
-    if matches!(target, WorkspaceTarget::Script(..))
-        && let Some(code) = crate::verify_deps::gate(&project.root, compat_mode)
-    {
-        return Ok(code);
-    }
-
     // pnpm's "Scope:" header (reportScope.ts): how many workspace projects this
     // run touches out of the total. Suppressed for a single selected project
     // (pnpm prints nothing then), and reads "all N" when every project is
@@ -5745,6 +5737,33 @@ fn run_workspace_target(
                 bail!("--resume-from: \"{resume_pkg}\" is not in the selected package set");
             }
         }
+    }
+
+    // After the zero-match return and `--resume-from`: a run of nothing leaves a
+    // stale tree alone, as pnpm's does, where the freshness gate could reinstall
+    // it. The members walked are the ones that will execute — a member without
+    // the script is skipped below, so its tree cannot fail or trigger an
+    // install. Bins gate here too: a member's bin lookup fails before its launch
+    // could.
+    let targets: Vec<nub_core::workspace::detect::Project> = chunks
+        .iter()
+        .flatten()
+        .map(|&idx| &members[idx])
+        .filter(|m| match &target {
+            WorkspaceTarget::Script(script, _) => {
+                nub_core::workspace::scripts::resolve_script(&m.manifest, script).is_some()
+            }
+            WorkspaceTarget::Bin { .. } => true,
+        })
+        .map(|m| nub_core::workspace::detect::Project {
+            root: m.dir.clone(),
+            workspace_root: Some(ws_root.to_path_buf()),
+            manifest: m.manifest.clone(),
+        })
+        .collect();
+    if let Some(code) = crate::verify_deps::gate_with_members(&project.root, &targets, compat_mode)
+    {
+        return Ok(code);
     }
 
     // Resolve concurrency. --parallel defaults to unlimited but
@@ -8108,6 +8127,9 @@ fn run_exec_with_dlx(
     let force_fetch = dlx_flags.is_some_and(|f| !f.package.is_empty());
 
     if !force_fetch {
+        if let Some(code) = crate::verify_deps::gate_if_installing(&cwd, compat_mode) {
+            return Ok(code);
+        }
         if let Some(bin_path) = nub_core::workspace::scripts::find_bin(bin, &cwd) {
             // A local bin is about to run: gate on dependency freshness (#252).
             // Only here — never on the registry-fetch fallback below, where the
@@ -16065,13 +16087,14 @@ mod tests {
     }
 
     /// nub's own environment variable accepts only values nub implements — the
-    /// same subset `nub.jsonc` takes. pnpm's `install`/`prompt` reach the policy
-    /// solely through the pnpm-mirroring surfaces.
+    /// same subset `nub.jsonc` takes. pnpm's `prompt` reaches the policy solely
+    /// through the pnpm-mirroring surfaces.
     #[test]
     fn the_verify_deps_variable_accepts_only_the_values_nub_implements() {
         use crate::project_config::VerifyDeps;
         assert_eq!(parse_verify_deps_env("  ERROR "), Some(VerifyDeps::Error));
         assert_eq!(parse_verify_deps_env("warn"), Some(VerifyDeps::Warn));
+        assert_eq!(parse_verify_deps_env("install"), Some(VerifyDeps::Install));
         assert_eq!(
             parse_verify_deps_env("true"),
             Some(VerifyDeps::Enabled(true))
@@ -16083,13 +16106,11 @@ mod tests {
                 "`{off}` disables the gate"
             );
         }
-        for unimplemented in ["install", "prompt"] {
-            assert_eq!(
-                parse_verify_deps_env(unimplemented),
-                None,
-                "`{unimplemented}` is pnpm-only; accepting it would do something other than what it says"
-            );
-        }
+        assert_eq!(
+            parse_verify_deps_env("prompt"),
+            None,
+            "`prompt` is pnpm-only; accepting it would do something other than what it says"
+        );
         assert_eq!(parse_verify_deps_env(""), None);
     }
 }

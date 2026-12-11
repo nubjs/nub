@@ -142,7 +142,8 @@
         {
           "enum": [
             "warn",
-            "error"
+            "error",
+            "install"
           ]
         }
       ],

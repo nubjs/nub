@@ -20,7 +20,8 @@ Put `nub.jsonc` at the project root, or the workspace root in a monorepo. Every 
 
   // text | jsonc | json5 | toml | yaml | ts | tsx | jsx
   "loader": { ".graphql": "text" },
-  "verifyDeps": "warn",                    // warn | error | true | false
+  // warn | error | install | true | false
+  "verifyDeps": "warn",
   // paths, conditions, transform defaults; no type checking
   "tsconfig": "./tsconfig.runtime.json",
   "conditions": ["development"],           // matched before "default"
@@ -304,6 +305,7 @@ Check whether installed dependencies may be stale before a run.
 | --- | --- |
 | `"warn"`, `true` | Warn and run (the default) |
 | `"error"` | Stop instead of running |
+| `"install"` | Run `nub install`, then run |
 | `false` | Skip the check |
 
 ### `tsconfig`
