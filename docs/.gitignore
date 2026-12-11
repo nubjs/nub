@@ -2,6 +2,7 @@ node_modules/
 build/
 .vite/
 .vercel/
+.darjeeling/
 !darjeeling/.synced.json
 !darjeeling/.gitignore
 !.gitignore

@@ -13,6 +13,8 @@ export type RouterOptions = {
     root?: string;
     /** Where the build goes: `build`, with the site in `build/client`. */
     buildDirectory?: string;
+    /** Dev-mode inline commenting overlay (default `true` in `vite dev`; always off in production builds). */
+    comments?: boolean;
 };
 /**
  * A route module for the browser: its `loader` taken out, then whatever only the loader used (the

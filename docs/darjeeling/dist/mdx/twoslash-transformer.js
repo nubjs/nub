@@ -19,8 +19,15 @@ import ts from 'typescript';
 const require = createRequire(import.meta.url);
 /** The class a popup and the copy button leave out of what a block copies. */
 const ignoreClass = 'nd-copy-ignore';
-/** TypeScript's checker, made the first time a block needs it and shared by every transformer. */
+/**
+ * TypeScript's checker, made the first time a block needs it and shared by every transformer, and let
+ * go 10 seconds after the last block it checked. It holds a program for each set of compiler options
+ * the blocks use, about 460 MB on Reylo's pages, which a dev server kept for as long as it ran once
+ * it had checked one block its cache on disk had not got: in a new checkout, every block of every
+ * page (2026-12-09). A later block that the cache has not got makes it again, about 0.75 s on Reylo's site.
+ */
 let instance;
+let release;
 /** A block's Twoslash result on disk, under `dir`, by a hash of its code. */
 export function fileSystemTypesCache(dir) {
     const file = (code) => path.join(dir, `${createHash('SHA256').update(code).digest('hex').slice(0, 12)}.json`);
@@ -45,17 +52,21 @@ export function fileSystemTypesCache(dir) {
 /** Shiki's Twoslash transformer, for ./rehype-code.ts, rendering its popups as ../components/twoslash.tsx's. */
 export function transformerTwoslash(options = {}) {
     const { twoslashOptions = {}, rendererRich: rendererOptions, ...rest } = options;
-    const get = () => (instance ??= createTwoslasher({
-        vfsRoot: process.cwd(),
-        tsModule: ts,
-        tsLibDirectory: path.dirname(require.resolve('typescript')),
-        ...twoslashOptions,
-        compilerOptions: {
-            moduleResolution: ts.ModuleResolutionKind.Bundler,
-            baseUrl: undefined,
-            ...twoslashOptions.compilerOptions,
-        },
-    }));
+    const get = () => {
+        clearTimeout(release);
+        release = setTimeout(() => (instance = undefined), 10_000).unref();
+        return (instance ??= createTwoslasher({
+            vfsRoot: process.cwd(),
+            tsModule: ts,
+            tsLibDirectory: path.dirname(require.resolve('typescript')),
+            ...twoslashOptions,
+            compilerOptions: {
+                moduleResolution: ts.ModuleResolutionKind.Bundler,
+                baseUrl: undefined,
+                ...twoslashOptions.compilerOptions,
+            },
+        }));
+    };
     const twoslasher = Object.assign((...args) => get()(...args), { getCacheMap: () => get().getCacheMap() });
     const renderer = rendererRich({
         classExtra: ignoreClass,

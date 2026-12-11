@@ -254,9 +254,11 @@ export function router(options) {
                 const client = this.environment.config.consumer === 'client';
                 if (id === `\0${ROUTES}`)
                     return routesModule(client);
-                if (id === `\0${CLIENT}`)
+                if (id === `\0${CLIENT}`) {
+                    const dev = config.command === 'serve';
+                    const devComments = dev && options.comments !== false;
                     return [
-                        ...(config.command === 'serve'
+                        ...(dev
                             ? [
                                 `import '@vitejs/plugin-react/preamble';`,
                                 // A route module stays a Fast Refresh boundary though it exports \`meta\` and \`links\` beside its component.
@@ -265,9 +267,15 @@ export function router(options) {
                             ]
                             : []),
                         `import { start } from ${JSON.stringify(own('./client.tsx'))};`,
+                        ...(devComments ? [`import { startComments } from ${JSON.stringify(own('../comments/client.ts'))};`] : []),
                         `import { routes, root, base } from ${JSON.stringify(ROUTES)};`,
-                        config.command === 'serve' ? `start({ routes, root, base, dev: true, files: [...files] });` : `start({ routes, root, base, dev: false });`,
+                        dev
+                            ? devComments
+                                ? `start({ routes, root, base, dev: true, files: [...files] }).then(() => startComments({ base }));`
+                                : `start({ routes, root, base, dev: true, files: [...files] });`
+                            : `start({ routes, root, base, dev: false });`,
                     ].join('\n');
+                }
                 if (id === `\0${SERVER}`)
                     return [
                         `import { routes, root, base } from ${JSON.stringify(ROUTES)};`,

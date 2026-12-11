@@ -14,6 +14,9 @@ export const iconShortcuts = {
     sh: 'shellscript',
     shell: 'shellscript',
     zsh: 'shellscript',
+    terminal: 'shellscript',
+    console: 'shellscript',
+    ansi: 'shellscript',
     'c++': 'cpp'
 };
 /** Each icon's SVG, by language; `default` for a language with none of its own. */

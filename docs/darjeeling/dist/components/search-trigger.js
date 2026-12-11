@@ -53,13 +53,16 @@ export function SearchButton({ className }) {
         return null;
     return (_jsx("button", { type: "button", className: className, "aria-label": "Search", "aria-haspopup": "dialog", ...open, children: _jsx(SearchIcon, { size: 18 }) }));
 }
-const typing = (target) => target instanceof HTMLElement && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
+const typing = (event) => {
+    const target = event.composedPath?.()[0] ?? event.target;
+    return target instanceof HTMLElement && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName));
+};
 /** The `/` key opens the search from anywhere on the page but a field being typed in. */
 export function SearchKeys() {
     const { setOpenSearch } = useSearchContext();
     useEffect(() => {
         const onKeyDown = (event) => {
-            if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented || typing(event.target))
+            if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented || typing(event))
                 return;
             event.preventDefault();
             setOpenSearch(true);

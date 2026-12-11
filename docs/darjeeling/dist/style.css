@@ -57,10 +57,20 @@
   --dk-popover-shadow: 0 8px 24px -8px rgb(15 23 42 / 0.18);
   /* The one column of prose, headings, code, tab groups and tables ("The reading measure"). */
   --dk-column: 40rem;
+  /* Terminal transcripts: dimmed default output, SGR 2 faint text, and quieter `$ ` / `> ` prompt,
+     keeping contrast on the card while staying clearly distinct at each step. */
+  --dk-term-out: hsl(0, 0%, 42%);
+  --dk-term-out-dim: hsl(0, 0%, 60%);
+  --dk-term-dim: hsl(0, 0%, 50%);
+  --dk-term-prompt: hsl(0, 0%, 52%);
 }
 
 .dark {
   --dk-popover-shadow: 0 8px 24px -8px rgb(0 0 0 / 0.6);
+  --dk-term-out: hsl(0, 0%, 58%);
+  --dk-term-out-dim: hsl(0, 0%, 40%);
+  --dk-term-dim: hsl(0, 0%, 52%);
+  --dk-term-prompt: hsl(0, 0%, 46%);
 }
 
 .dk-star {
@@ -691,6 +701,41 @@ code {
    `text-indent`, and an inline block would take it as its own first-line indent. */
 #nd-page figure.shiki pre .line * {
   text-indent: 0;
+}
+
+/* ── Terminal transcripts (mdx/terminal.ts) ──────────────────────────────────
+   A terminal or shell block with `$ ` prompts wraps each prompt in `.dk-prompt` (unselectable and
+   omitted on copy) and marks output lines `.dk-term-out`. Plain output spans carry no inline
+   `--shiki-*` foreground so they inherit `--dk-term-out`, while ANSI-colored or grammar-colored
+   spans override `--shiki-light` / `--shiki-dark` inline and stay vivid in both themes. */
+.shiki:not(.not-darjeeling-codeblock *) code .dk-prompt {
+  user-select: none;
+  -webkit-user-select: none;
+  color: var(--dk-term-prompt);
+  --shiki-light: var(--dk-term-prompt);
+  --shiki-dark: var(--dk-term-prompt);
+}
+
+.shiki:not(.not-darjeeling-codeblock *) code .dk-term-out {
+  color: var(--dk-term-out);
+  --shiki-light: var(--dk-term-out);
+  --shiki-dark: var(--dk-term-out);
+}
+
+/* OSC 8 terminal hyperlinks inside code blocks: subtle underline that inherits ANSI styling. */
+.shiki:not(.not-darjeeling-codeblock *) code a.dk-term-link {
+  color: var(--shiki-light);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, currentColor 45%, transparent);
+  text-underline-offset: 2px;
+}
+
+.dark .shiki:not(.not-darjeeling-codeblock *) code a.dk-term-link {
+  color: var(--shiki-dark);
+}
+
+.shiki:not(.not-darjeeling-codeblock *) code a.dk-term-link:hover {
+  text-decoration-color: currentColor;
 }
 
 /* ── Code tabs ───────────────────────────────────────────────────────────────

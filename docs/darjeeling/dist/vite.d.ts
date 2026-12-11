@@ -26,4 +26,4 @@ export type DarjeelingOptions = {
  * Darjeeling's renderer over the site's routes (`docsRoutes()` unless it names its own), and
  * Darjeeling's own for `vite dev`.
  */
-export declare function darjeeling({ routes, root, appDirectory, buildDirectory, ...options }?: DarjeelingOptions): PluginOption[];
+export declare function darjeeling({ routes, root, appDirectory, buildDirectory, comments, ...options }?: DarjeelingOptions): PluginOption[];

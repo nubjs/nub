@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { stripAnsiForMarkdown } from "./terminal.js";
 /**
  * A fenced code block, whole, from its opening fence to its closing one, and the indent both fences
  * share: a block inside a list item is indented to the item's text.
@@ -99,13 +100,13 @@ function cleanBlock(block, id) {
         })
             .join('\n');
     }
-    body = body
+    body = stripAnsiForMarkdown(lang, body
         // Twoslash's directives (`// @noErrors`, `// @hover: …`), queries it has no result for
         // (`//    ^?`) and completions (`^|`).
         .replace(/^[ \t]*\/\/ @\w+.*\n/gm, '')
         .replace(/^[ \t]*\/\/\s*\^[?|][ \t]*\n/gm, '')
         // Shiki's diff and highlight markers.
-        .replace(/[ \t]*\/\/ \[!code [^\]]*\]/g, '');
+        .replace(/[ \t]*\/\/ \[!code [^\]]*\]/g, ''));
     // A tab that names a variant is bold; a file name, as a tab or a title, is code.
     const tab = attribute(meta, 'tab');
     const title = attribute(meta, 'title');
@@ -154,8 +155,8 @@ export function toAgentMarkdown(source, file) {
     }
     out += cleanProse(source.slice(last));
     return (out
-        // A terminal block's colours are escape codes, which an agent reads as noise.
-        .replace(/\x1b\[[0-9;]*m/g, '')
+        // A terminal block's colours and control sequences are noise for an agent.
+        .replace(/\x1b(?:\[[<=>?0-9;:]*[\x20-\x2f]*[\x40-\x7e]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g, '')
         .replace(/\n{3,}/g, '\n\n')
         .trim() + '\n');
 }

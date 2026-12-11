@@ -196,6 +196,18 @@
     font-style: var(--shiki-light-font-style);
   }
 
+  code span[style*='--shiki-light-font-weight'] {
+    font-weight: var(--shiki-light-font-weight);
+  }
+
+  code span[style*='--shiki-light-text-decoration'] {
+    text-decoration: var(--shiki-light-text-decoration);
+  }
+
+  code span[style*='--shiki-light-bg'] {
+    background-color: var(--shiki-light-bg);
+  }
+
   .line {
     position: relative;
     padding-left: var(--padding-left);
@@ -282,6 +294,18 @@
   code span {
     color: var(--shiki-dark);
     font-style: var(--shiki-dark-font-style);
+  }
+
+  code span[style*='--shiki-dark-font-weight'] {
+    font-weight: var(--shiki-dark-font-weight);
+  }
+
+  code span[style*='--shiki-dark-text-decoration'] {
+    text-decoration: var(--shiki-dark-text-decoration);
+  }
+
+  code span[style*='--shiki-dark-bg'] {
+    background-color: var(--shiki-dark-bg);
   }
 }
 

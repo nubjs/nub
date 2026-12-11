@@ -218,32 +218,24 @@
   box-shadow: inset 2px 0 0 rgba(240, 98, 98, 0.6);
 }
 
-/* ```console / shell fences with `$ ` prompts (shiki-console.ts). */
-#nd-page pre .line .console-prompt {
-  color: var(--color-ember) !important;
-  user-select: none;
+/* Terminal transcripts: Darjeeling marks the `$ ` prompt `.dk-prompt`, command lines `.dk-term-cmd`
+   and output `.dk-term-out`. Its colors follow the page's theme, so they are restated for the
+   always-dark panel. */
+#nd-page figure.shiki {
+  --dk-term-prompt: var(--color-ember);
+  --dk-term-out: var(--nub-code-muted);
+  --dk-term-dim: var(--nub-code-muted);
+  --dk-term-out-dim: color-mix(in srgb, var(--nub-code-muted) 70%, var(--nub-code-background));
 }
-#nd-page pre .line[data-cmd] span:not(.console-prompt) {
-  color: var(--nub-code-foreground) !important;
+#nd-page figure.shiki .line.dk-term-out {
+  color: var(--dk-term-out);
 }
-#nd-page pre .line[data-output] span {
-  color: var(--nub-code-muted) !important;
+/* Output above the first prompt (a captured log, a `# captured:` note) gets neither class. */
+#nd-page figure.shiki code:has(.dk-prompt) .line:not(.dk-term-cmd, .dk-term-out) span {
+  color: var(--dk-term-out);
 }
-
-/* ```ansi fences (shiki-ansi.ts). */
-#nd-page code[data-ansi] {
-  --shiki-light-bg: initial;
-  --shiki-dark-bg: initial;
-}
-#nd-page code[data-ansi] span {
-  background-color: var(--shiki-light-bg);
-  font-weight: var(--shiki-light-font-weight);
-  text-decoration: var(--shiki-light-text-decoration);
-}
-.dark #nd-page code[data-ansi] span {
-  background-color: var(--shiki-dark-bg);
-  font-weight: var(--shiki-dark-font-weight);
-  text-decoration: var(--shiki-dark-text-decoration);
+#nd-page figure.shiki .line.dk-term-cmd span:not(.dk-prompt) {
+  color: var(--nub-code-foreground);
 }
 
 /* Keep the code-block inside a Callout on the same dark vesper ground. */

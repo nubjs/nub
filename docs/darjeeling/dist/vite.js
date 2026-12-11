@@ -20,6 +20,7 @@ import vm from 'node:vm';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { frontmatterSchema } from "./collections.js";
+import { commentsPlugin } from "./comments/plugin.js";
 import { router } from "./router/plugin.js";
 import { docsRoutes } from "./routes.js";
 export { frontmatterSchema } from "./collections.js";
@@ -86,7 +87,7 @@ const glob = (dir, eager, name) => `import.meta.glob(${JSON.stringify(`/${dir}/*
  * remark plugin's dependencies) are watched for it too, so an edit to one of them reaches the page in
  * both environments.
  */
-function collections({ mdx, collections: own = {} }) {
+function collections({ mdx, collections: own = {}, comments }) {
     const options = mdx ?? (async (environment) => (await import("./mdx/options.js")).docsMdxOptions(environment));
     const list = [
         { name: 'docs', dir: 'content/docs', schema: frontmatterSchema, mdx: options },
@@ -104,7 +105,7 @@ function collections({ mdx, collections: own = {} }) {
     const compilerFor = (development) => {
         let compiler = compilers.get(development);
         if (!compiler)
-            compilers.set(development, (compiler = import("./mdx/compile.js").then(({ createCompiler }) => createCompiler({ root, development }))));
+            compilers.set(development, (compiler = import("./mdx/compile.js").then(({ createCompiler }) => createCompiler({ root, development, comments: comments !== false }))));
         return compiler;
     };
     const cache = new Map();
@@ -144,7 +145,9 @@ function collections({ mdx, collections: own = {} }) {
         // A page's output also depends on files other than its own (a statement another section
         // defines, captured types): any change Vite sees empties the cache, so the cache only ever
         // shares one compile between the two environments that ask for the same version.
-        watchChange() {
+        watchChange(id) {
+            if (id.split(/[\\/]/).includes('.darjeeling'))
+                return;
             cache.clear();
         },
         transform: {
@@ -408,16 +411,17 @@ function oneVite() {
  * Darjeeling's renderer over the site's routes (`docsRoutes()` unless it names its own), and
  * Darjeeling's own for `vite dev`.
  */
-export function darjeeling({ routes, root, appDirectory, buildDirectory, ...options } = {}) {
+export function darjeeling({ routes, root, appDirectory, buildDirectory, comments, ...options } = {}) {
     return [
         oneVite(),
         siteAlias(),
-        collections(options),
+        collections({ ...options, comments }),
         slim(),
         tailwindcss(),
         react(),
         refreshBoundary(),
         serverExternals(),
-        router({ routes: routes ?? docsRoutes(), root, appDirectory, buildDirectory }),
+        ...(comments === false ? [] : [commentsPlugin()]),
+        router({ routes: routes ?? docsRoutes(), root, appDirectory, buildDirectory, comments }),
     ];
 }

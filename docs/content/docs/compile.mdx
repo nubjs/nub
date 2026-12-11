@@ -556,7 +556,7 @@ The string is spelled exactly like the `NODE_OPTIONS` environment variable, so o
 
 ```console
 $ nub compile app.ts \
-    --node-options "--max-old-space-size=4096 --experimental-vm-modules"
+>     --node-options "--max-old-space-size=4096 --experimental-vm-modules"
 ```
 
 An option that takes a value needs an equals sign — a bare word after a space is a script path to Node, so the build refuses it rather than let the binary run something else. Quote a value containing a space, and repeat the flag to add more.

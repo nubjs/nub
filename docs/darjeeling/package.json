@@ -90,7 +90,7 @@
     "estree-util-value-to-estree": "3.5.0",
     "github-slugger": "2.0.0",
     "hast-util-to-estree": "3.1.3",
-    "js-yaml": "4.1.1",
+    "js-yaml": "4.3.2",
     "mdast-util-from-markdown": "2.1.0",
     "mdast-util-gfm": "3.1.0",
     "mdast-util-mdx": "3.0.0",
@@ -124,7 +124,8 @@
   "bin": {
     "darjeeling-check-links": "./dist/check-links.mjs",
     "darjeeling-check-headings": "./dist/check-headings.mjs",
-    "darjeeling-check-routes": "./dist/check-routes.mjs"
+    "darjeeling-check-routes": "./dist/check-routes.mjs",
+    "darjeeling-comments": "./dist/comments-cli.mjs"
   },
   "license": "MIT",
   "devDependencies": {

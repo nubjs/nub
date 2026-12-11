@@ -9,7 +9,8 @@ import { flushSync } from 'react-dom';
  * provider with the `d` key to switch, and, on a site with search, the search's context and its dialog.
  */
 /** Whether a key press belongs to a field being typed in or an open dialog (the search's). */
-function typing(target) {
+function typing(event) {
+    const target = event.composedPath?.()[0] ?? event.target;
     if (!(target instanceof HTMLElement))
         return false;
     if (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
@@ -23,7 +24,7 @@ function ThemeHotKey() {
     resolved.current = resolvedTheme;
     useEffect(() => {
         const onKeyDown = (event) => {
-            if (event.defaultPrevented || event.isComposing || typing(event.target))
+            if (event.defaultPrevented || event.isComposing || typing(event))
                 return;
             if (event.metaKey || event.ctrlKey || event.altKey || event.key.toLowerCase() !== 'd')
                 return;
