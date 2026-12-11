@@ -9,6 +9,13 @@
       "vetted": "2026-11-04",
       "why": "New experimental flag on the dev line (nodejs/node#63869): lets Node's own type stripping run on TypeScript inside node_modules for packages marked private. Off by default, and crates/nub-core/src/node/feature_matrix.rs carries no band for it, so nub never injects it.",
       "removeWhen": "The snapshot moves to a released Node that carries the flag; the snapshot then records it directly and this entry is inert."
+    },
+    "--experimental-yaml": {
+      "shape": "kBoolean, env=0, default=off",
+      "firstSeen": "v28.0.0-nightly202612114d8f7d5cc6",
+      "vetted": "2026-12-10",
+      "why": "New experimental flag on the dev line (nodejs/node#67157): gates a parse-only node:formats/yaml builtin module. Probed on the nightly: without the flag the module is ERR_UNKNOWN_BUILTIN_MODULE, the flag is allowed in NODE_OPTIONS, and it warns only when the module loads. It does not import .yaml files, so nub's own .yaml imports are unaffected. feature_matrix.rs carries no band for it, so nub never injects it.",
+      "removeWhen": "The snapshot moves to a released Node that carries the flag. Then add an Unflag band for it in feature_matrix.rs from that release, as node:vfs has, and a node:formats/yaml section to the Modern APIs docs page."
     }
   },
   "removed": {
