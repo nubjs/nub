@@ -1032,7 +1032,9 @@ fn edit_limit(left: &str, right: &str) -> u8 {
 /// alignment and keeps the whole-name comparison alone. Measured against the
 /// real corpus, names ranked 50,001 to 100,000 checked against the top 50,000
 /// (every one a legitimate package) go from 131 of a 2,000-name sample flagged
-/// to 101, with no known typosquat missed.
+/// to 101. Of a 50-name sample of published and hand-made typosquats, the only
+/// one it stops flagging is `http-proxy.js`, which had matched `tcp-proxy.js`.
+/// That is a spot check, not a recall guarantee.
 fn edits_fit_each_word(requested: &str, candidate: &str) -> bool {
     let is_separator = |c: char| matches!(c, '@' | '/' | '-' | '.' | '_');
     if !requested
