@@ -115,9 +115,9 @@ hyperfine \
   --warmup "$WARMUP" \
   --runs "$RUNS" \
   --export-json "$OUTFILE" \
-  "cd '$FIXTURE' && $NUB run noop" \
-  "cd '$FIXTURE' && pnpm run noop" \
-  "cd '$FIXTURE' && corepack pnpm run noop"
+  --command-name "nub run" "cd '$FIXTURE' && '$NUB' run noop" \
+  --command-name "pnpm run" "cd '$FIXTURE' && pnpm run noop" \
+  --command-name "corepack pnpm run" "cd '$FIXTURE' && corepack pnpm run noop"
 
 if [[ "$QUIET" -eq 0 ]]; then
   echo ""
