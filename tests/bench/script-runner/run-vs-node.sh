@@ -178,16 +178,16 @@ run_fixture() {  # $1=tag $2=dir
   fi
   local hyperfine_args=(
     --warmup "$WARMUP" --runs "$RUNS" --export-json "$out"
-    --command-name "nub run" "cd '$dir' && '$NUB' run noop"
-    --command-name "node --run" "cd '$dir' && node --run noop"
+    --command-name "nub run" 'cd "$FIXTURE" && "$NUB" run noop'
+    --command-name "node --run" 'cd "$FIXTURE" && node --run noop'
   )
   if [[ "$TOOLS" == "all" ]]; then
     hyperfine_args+=(
-      --command-name "npm run" "cd '$dir' && npm run noop"
-      --command-name "pnpm run" "cd '$dir' && pnpm run noop"
+      --command-name "npm run" 'cd "$FIXTURE" && npm run noop'
+      --command-name "pnpm run" 'cd "$FIXTURE" && pnpm run noop'
     )
   fi
-  hyperfine "${hyperfine_args[@]}"
+  FIXTURE="$dir" NUB="$NUB" hyperfine --shell sh "${hyperfine_args[@]}"
   if [[ "$QUIET" -eq 0 ]]; then
     echo "  [results saved → $out]"
   elif [[ "$SAVE_RESULTS" -eq 1 ]]; then
