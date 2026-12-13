@@ -29,14 +29,14 @@ limactl shell landlock-vm -- bash -lc \
   'uname -srm; . /etc/os-release; echo "$PRETTY_NAME"; df -h "$HOME" /tmp'
 ```
 
-Confirm the source mount before treating it as writable:
+Confirm the source mount before treating it as writable. `<host-home>` is the Mac's home directory and `<host-checkout>` the nub checkout in it; Lima mounts both at the same path in the guest:
 
 ```sh
 limactl shell landlock-vm -- bash -lc \
-  'findmnt -T /Users/colinmcd94/Documents/projects/nub'
+  'findmnt -T <host-checkout>'
 ```
 
-The known Lima mount is read-only. Never build in `/Users/colinmcd94/**`. If the guest disk is full, report it and ask before reclaiming space. Never stop, delete, or clean an existing VM merely to make room.
+The known Lima mount is read-only. Never build in `<host-home>/**`. If the guest disk is full, report it and ask before reclaiming space. Never stop, delete, or clean an existing VM merely to make room.
 
 ## Persistent Lima debugging
 
@@ -44,7 +44,7 @@ Run a short probe synchronously against the exact host source state:
 
 ```sh
 limactl shell landlock-vm -- bash -lc \
-  'cd /Users/colinmcd94/.cache/nub/worktrees/<worktree> && <probe>'
+  'cd <host-home>/.cache/nub/worktrees/<worktree> && <probe>'
 ```
 
 Trace a guest command without modifying the host checkout:
@@ -61,7 +61,7 @@ For a Linux Rust build, copy the exact source state into guest-local storage and
 ```sh
 limactl shell landlock-vm -- bash -lc '
   mkdir -p "$HOME/src" "$HOME/.cache/nub/linux-vm-target"
-  src=/Users/colinmcd94/.cache/nub/worktrees/<worktree>
+  src=<host-home>/.cache/nub/worktrees/<worktree>
   dest="$HOME/src/nub-<slug>"
   rsync -a --delete \
     --exclude .git --exclude target --exclude node_modules \

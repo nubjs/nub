@@ -78,7 +78,7 @@ keyward --reason "nub: stop nub-linux" -- gcloud compute instances stop  nub-lin
 
 ## SSH — user `nub`, a throwaway key per box, and the IP is DYNAMIC
 
-- **User is `nub`** — not `ubuntu`/`nubuser`/`colinmcd94` (all fail `Permission denied (publickey)`).
+- **User is `nub`** — not `ubuntu`, `nubuser` or the Mac's own username (all fail `Permission denied (publickey)`).
 - **Each box has its own throwaway key, at `~/.cache/nub/vm-keys/<name>/id_ed25519`.** There is no shared key: the old `~/.ssh/nub-vm` is gone, so a box that still trusts only it needs a key of its own first (next section). Not under `~/.cache/nub/remote-build/keys/`, whose keys `remote-build --reap` sweeps once their VM is not a listed builder.
 - **Never let a VM connection reach the SSH agent.** The maintainer's ssh config routes every connection through the Keyward agent, where each signature can raise a Touch ID sheet. Pass `-o IdentitiesOnly=yes -o IdentityAgent=none -i "$KEY"` to every `ssh` and `scp`; `IdentitiesOnly` alone still asks the agent.
 - **The external IP changes on every start** (no static IP reserved). Never hardcode it or trust a memory/skill note:
@@ -236,7 +236,7 @@ rm -rf ~/.cache/nub/vm-keys/<name>
 
 ## Auth — Keyward holds the service-account key
 
-The USER credential (`colin@pullfrog.com`) has its refresh token revoked periodically by org session-control policy, so an interactive gcloud sign-in is not durable. A service-account key is exempt, and Keyward keeps it sealed (stored as `GCLOUD_KEY`) and writes it out for one run at a time — there is no key file on disk, and `~/.config/pullfrog/vertex-service-account.json` is gone:
+The maintainer's own Google account credential has its refresh token revoked periodically by org session-control policy, so an interactive gcloud sign-in is not durable. A service-account key is exempt, and Keyward keeps it sealed (stored as `GCLOUD_KEY`) and writes it out for one run at a time — there is no key file on disk, and `~/.config/pullfrog/vertex-service-account.json` is gone:
 
 ```sh
 keyward --reason "nub: list the VMs" -- gcloud compute instances list --project pullfrog
