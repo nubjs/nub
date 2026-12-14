@@ -118,6 +118,8 @@ let fileURLToPath, pathToFileURL, join, dirname, isAbsolute, pathRelative, pathS
 // Required with the builtins, before any user hook exists, and never imported: this
 // module's static graph stays empty (see above). The symlink flags are read then too.
 let nodeOptions, preserveSymlinksAll, preserveSymlinksMain;
+// Set when the runtime V8 flags wait on the grammar: see `armRuntimeV8Flags`.
+let armRuntimeV8FlagsWithBuiltins = false;
 // Nub's N-API addon — the in-process TS/JSX transpiler (`transform`,
 // `transformCached`, `detectModuleInfo`), the tsconfig reader + additive
 // TS-resolver (`loadTsconfig`, `resolveTs`), AND the data-format parsers
@@ -163,6 +165,10 @@ function __ensureBuiltins() {
   // versioned) addon over the CLI's own bundled one.
   if (!nubNative && process.env.__NUB_ADDON_PATH) {
     try { nubNative = __require(process.env.__NUB_ADDON_PATH); } catch {}
+  }
+  if (armRuntimeV8FlagsWithBuiltins) {
+    armRuntimeV8FlagsWithBuiltins = false;
+    armRuntimeV8Flags();
   }
 }
 // Fast tier: getBuiltinModule is present, so acquire everything now (preserves the
@@ -1744,28 +1750,30 @@ export function noteRuntimeV8FlagSource(result) {
   return result;
 }
 
-{
+// A user polarity counts under any spelling V8 reads: `_` for `-`, and `--nox` as
+// well as `--no-x`. That takes the option grammar, which loads with the builtins:
+// already, on the fast tier, and from floor-builtin's setter on the floor, which
+// still runs before Node compiles an eval string.
+function armRuntimeV8Flags() {
   const raw = process.env.__NUB_RUNTIME_V8_FLAGS;
-  if (raw) {
-    const [stampedVersion, ...flags] = raw.split(" ").filter(Boolean);
-    const execArgv = Array.isArray(process.execArgv) ? process.execArgv : [];
-    // A user polarity counts under any spelling (`--no-js_defer_import_eval`). Every
-    // runtime V8 flag is on a Node with getBuiltinModule, where the grammar has
-    // already loaded with the builtins.
-    let armed = [];
-    if (stampedVersion === process.versions.node) {
-      const given = execArgv.map((arg) => typeof arg === "string" ? nodeOptions.optionName(arg) : arg);
-      armed = flags.filter((flag) =>
-        Object.hasOwn(RUNTIME_V8_FLAG_DETECTORS, flag) &&
-        !given.includes(flag) && !given.includes(`--no-${flag.slice(2)}`));
-    }
-    if (armed.length > 0) {
-      pendingRuntimeV8Flags = armed;
-      const evalSource = evalSourceFromExecArgv(execArgv);
-      if (evalSource !== null) noteRuntimeV8FlagSource({ format: "module", source: evalSource });
-    }
+  if (!raw) return;
+  const [stampedVersion, ...flags] = raw.split(" ").filter(Boolean);
+  if (stampedVersion !== process.versions.node) return;
+  const execArgv = Array.isArray(process.execArgv) ? process.execArgv : [];
+  const given = execArgv.map((arg) => typeof arg === "string" ? nodeOptions.optionName(arg) : arg);
+  const userSet = (flag) => {
+    const name = flag.slice(2);
+    return given.includes(flag) || given.includes(`--no-${name}`) || given.includes(`--no${name}`);
+  };
+  const armed = flags.filter((flag) => Object.hasOwn(RUNTIME_V8_FLAG_DETECTORS, flag) && !userSet(flag));
+  if (armed.length > 0) {
+    pendingRuntimeV8Flags = armed;
+    const evalSource = evalSourceFromExecArgv(execArgv);
+    if (evalSource !== null) noteRuntimeV8FlagSource({ format: "module", source: evalSource });
   }
 }
+if (__builtinsReady) armRuntimeV8Flags();
+else armRuntimeV8FlagsWithBuiltins = true;
 
 // ── Transpile ───────────────────────────────────────────────────────
 // Transpile a TS/JSX file to JS, returning `{ format, source, shortCircuit }` in

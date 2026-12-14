@@ -232,14 +232,15 @@ fn probed_v8_flags(
         .collect()
 }
 
-/// Whether `user_argv` already carries `flag` as `--x` or as its `--no-x` negation,
-/// under any spelling (V8 reads `_` as `-` too).
+/// Whether `user_argv` already carries the V8 flag `flag` in either polarity, under any
+/// spelling V8 reads: `_` for `-`, and `--nox` as well as `--no-x`.
 fn user_supplied_either_polarity(user_argv: &[String], flag: &str) -> bool {
     let flag = option_name(flag);
-    let negated = format!("--no-{}", flag.trim_start_matches("--"));
+    let bare = flag.trim_start_matches("--");
+    let negated = [format!("--no-{bare}"), format!("--no{bare}")];
     user_argv.iter().any(|arg| {
         let name = option_name(arg);
-        name == flag || name == negated
+        name == flag || negated.contains(&name)
     })
 }
 
@@ -937,6 +938,7 @@ mod tests {
             flag,
             "--no-js-defer-import-eval",
             "--no-js_defer_import_eval",
+            "--nojs-defer-import-eval",
         ] {
             assert!(
                 runtime_inject_flags(None, &ver, &[supplied.to_string()]).is_empty(),
