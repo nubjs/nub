@@ -2276,7 +2276,15 @@ impl<'a> ResolveDriver<'a> {
                     ..Default::default()
                 })
             };
-            (local, manifest, None)
+            // pnpm and bun record a `file:` tarball's checksum, which is what tells a
+            // rebuilt one apart.
+            let integrity = match &local {
+                LocalSource::Tarball(path) => std::fs::read(self.resolver.project_root.join(path))
+                    .ok()
+                    .map(|bytes| aube_store::sha512_integrity(&bytes)),
+                _ => None,
+            };
+            (local, manifest, integrity)
         };
         let LocalManifest {
             version: real_version,

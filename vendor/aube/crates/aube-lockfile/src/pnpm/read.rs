@@ -655,7 +655,10 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 if let Some(importer_path) = local_importers.get(&local_pkg.dep_path) {
                     ls = rebase_importer_local(ls, importer_path);
                 }
-                if matches!(ls, LocalSource::Git(_) | LocalSource::RemoteTarball(_)) {
+                if matches!(
+                    ls,
+                    LocalSource::Git(_) | LocalSource::RemoteTarball(_) | LocalSource::Tarball(_)
+                ) {
                     local_pkg.integrity = res.integrity.clone();
                 }
                 if let LocalSource::Git(ref mut g) = ls

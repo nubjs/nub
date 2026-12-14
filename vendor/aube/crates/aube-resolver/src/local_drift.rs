@@ -50,6 +50,22 @@ pub struct LocalDependencyContext<'a> {
     pub frozen: bool,
 }
 
+/// Why a `file:` tarball no longer matches the checksum the lockfile records for it, if it
+/// records one. Kept apart from the manifest comparison: every pnpm refuses a changed archive
+/// under `--frozen-lockfile`.
+pub fn local_archive_drift(graph: &LockfileGraph, project_root: &Path) -> Option<String> {
+    graph.packages.values().find_map(|pkg| {
+        let Some(local @ LocalSource::Tarball(path)) = &pkg.local_source else {
+            return None;
+        };
+        let integrity = pkg.integrity.as_deref()?;
+        let bytes = std::fs::read(project_root.join(path)).ok()?;
+        aube_store::verify_integrity(&bytes, integrity)
+            .is_err()
+            .then(|| format!("{} ({}): the archive changed", pkg.name, local.specifier()))
+    })
+}
+
 /// Why a local package's locked dependencies no longer match its manifest, if they don't.
 pub fn local_dependency_drift(
     graph: &LockfileGraph,
@@ -104,19 +120,8 @@ fn package_drift(
         .keys()
         .chain(peer_dependencies_meta.keys())
         .collect();
-    // Peers are resolved against the dependent, so only the declarations are compared.
-    if let Some(peer) = peers
-        .iter()
-        .find(|peer| !pkg.peer_dependencies.contains_key(**peer) && !overridden.contains(**peer))
-    {
-        return Some(format!("peer dependency {peer} was added"));
-    }
-    if let Some(peer) = pkg
-        .peer_dependencies
-        .keys()
-        .find(|peer| !peers.contains(peer) && !overridden.contains(*peer))
-    {
-        return Some(format!("peer dependency {peer} was removed"));
+    if let Some(reason) = peer_drift(pkg, &peer_dependencies, &peer_dependencies_meta, overridden) {
+        return Some(reason);
     }
 
     // A relative path inside a directory package's manifest starts at that directory.
@@ -135,21 +140,34 @@ fn package_drift(
             .dependencies
             .get(name)
             .or_else(|| pkg.optional_dependencies.get(name));
+        let optional = optional_dependencies.contains_key(name);
         match locked {
-            Some(locked)
-                if locks_spec(spec, locked)
-                    && !directory.as_deref().is_some_and(|directory| {
-                        path_moved(graph, name, spec, locked, directory, context.project_root)
-                    }) => {}
-            Some(locked) => {
+            Some(_) if optional != pkg.optional_dependencies.contains_key(name) => {
                 return Some(format!(
-                    "{name}: manifest says {spec}, lockfile says {locked}"
+                    "{name} moved between dependencies and optionalDependencies"
                 ));
+            }
+            // A name the workspace also holds may be linked to the member, whatever the spec.
+            Some(_) if context.workspace_packages.contains(name) => {}
+            Some(locked) => {
+                let child = graph
+                    .packages
+                    .get(&format!("{name}@{locked}"))
+                    .and_then(|child| child.local_source.as_ref());
+                if !locks_spec(spec, locked, child)
+                    || directory.as_deref().is_some_and(|directory| {
+                        path_moved(spec, child, directory, context.project_root)
+                    })
+                {
+                    return Some(format!(
+                        "{name}: manifest says {spec}, lockfile says {locked}"
+                    ));
+                }
             }
             None if spec.starts_with("workspace:")
                 || context.workspace_packages.contains(name)
                 || *name == pkg.name
-                || (context.frozen && optional_dependencies.contains_key(name)) => {}
+                || (context.frozen && optional) => {}
             None => return Some(format!("manifest adds {name}@{spec}")),
         }
     }
@@ -167,35 +185,74 @@ fn package_drift(
         .map(|name| format!("manifest removes {name}"))
 }
 
+/// Peers resolve against the dependent, so only their declarations are compared: the range
+/// (`*` for a peer named in the metadata alone) and whether it is optional.
+fn peer_drift(
+    pkg: &LockedPackage,
+    declared: &BTreeMap<String, String>,
+    meta: &BTreeMap<String, aube_lockfile::PeerDepMeta>,
+    overridden: &BTreeSet<String>,
+) -> Option<String> {
+    let names: BTreeSet<&String> = declared
+        .keys()
+        .chain(meta.keys())
+        .chain(pkg.peer_dependencies.keys())
+        .filter(|name| !overridden.contains(*name))
+        .collect();
+    names.into_iter().find_map(|name| {
+        let range = declared
+            .get(name)
+            .map(String::as_str)
+            .or_else(|| meta.contains_key(name).then_some("*"));
+        match (range, pkg.peer_dependencies.get(name)) {
+            (Some(_), None) => Some(format!("peer dependency {name} was added")),
+            (None, _) => Some(format!("peer dependency {name} was removed")),
+            (Some(range), Some(locked))
+                if range != locked
+                    && !range.starts_with("catalog:")
+                    && !range.starts_with("workspace:") =>
+            {
+                Some(format!("peer dependency {name} changed to {range}"))
+            }
+            _ if meta.get(name).is_some_and(|meta| meta.optional)
+                != pkg
+                    .peer_dependencies_meta
+                    .get(name)
+                    .is_some_and(|meta| meta.optional) =>
+            {
+                Some(format!("peer dependency {name} changed optionality"))
+            }
+            _ => None,
+        }
+    })
+}
+
 /// Whether a `file:` dependency now points somewhere other than the locked entry. `link:`
-/// paths are not compared: the pnpm reader does not rebase a child `link:` the way it was
-/// written.
+/// paths are not compared: pnpm writes a child `link:` relative to the package and nub to the
+/// lockfile, so the two cannot be told apart.
 fn path_moved(
-    graph: &LockfileGraph,
-    name: &str,
     spec: &str,
-    locked: &str,
+    child: Option<&LocalSource>,
     directory: &Path,
     project_root: &Path,
 ) -> bool {
-    let locked_path = graph
-        .packages
-        .get(&format!("{name}@{locked}"))
-        .and_then(|pkg| pkg.local_source.as_ref())
-        .and_then(LocalSource::path);
     if !spec.starts_with("file:") {
         return false;
     }
     let declared = LocalSource::parse(spec, directory)
         .map(|declared| rebase_local(&declared, directory, project_root));
-    match (declared.as_ref().and_then(LocalSource::path), locked_path) {
+    match (
+        declared.as_ref().and_then(LocalSource::path),
+        child.and_then(LocalSource::path),
+    ) {
         (Some(declared), Some(locked)) => normalize_lexical(declared) != normalize_lexical(locked),
         _ => false,
     }
 }
 
-/// Whether the locked value of a dependency edge still answers `spec`.
-fn locks_spec(spec: &str, locked: &str) -> bool {
+/// Whether the locked edge still answers `spec`: its version, or the kind of local source
+/// (`child`) it points at.
+fn locks_spec(spec: &str, locked: &str, child: Option<&LocalSource>) -> bool {
     // `1.2.3(react@18.0.0)` carries its peer context, and an alias `name@1.2.3` its real name.
     let locked = locked.split('(').next().unwrap_or(locked);
     let locked = match locked.rfind('@') {
@@ -203,18 +260,32 @@ fn locks_spec(spec: &str, locked: &str) -> bool {
         _ => locked,
     };
     let locked_is_version = node_semver::Version::parse(locked).is_ok();
-    if ["file:", "link:", "portal:"]
-        .iter()
-        .any(|protocol| spec.starts_with(protocol))
-    {
-        return !locked_is_version;
+    if spec.starts_with("file:") {
+        return !locked_is_version && !matches!(child, Some(LocalSource::Link(_)));
+    }
+    if spec.starts_with("link:") || spec.starts_with("portal:") {
+        return !locked_is_version
+            && !matches!(
+                child,
+                Some(LocalSource::Directory(_) | LocalSource::Tarball(_))
+            );
     }
     let range = strip_alias_prefix(spec);
     // `*` also takes a prerelease here, as a package with no stable release resolves to one.
-    !locked_is_version
-        || matches!(range.trim(), "" | "*" | "latest")
-        || !is_semver_range(range)
-        || version_satisfies(locked, range)
+    let any = matches!(range.trim(), "" | "*" | "latest");
+    if !any && !is_semver_range(range) {
+        return true;
+    }
+    // A registry range over a local copy is a declaration that replaced a path.
+    !matches!(
+        child,
+        Some(
+            LocalSource::Directory(_)
+                | LocalSource::Tarball(_)
+                | LocalSource::Link(_)
+                | LocalSource::Portal(_)
+        )
+    ) && (any || !locked_is_version || version_satisfies(locked, range))
 }
 
 #[cfg(test)]
@@ -227,6 +298,15 @@ mod tests {
         manifest: &str,
         locked: &[(&str, &str)],
         overrides: &[(&str, &str)],
+    ) -> Option<String> {
+        drift_from(manifest, locked, overrides, |_| {})
+    }
+
+    fn drift_from(
+        manifest: &str,
+        locked: &[(&str, &str)],
+        overrides: &[(&str, &str)],
+        edit: impl FnOnce(&mut LockfileGraph),
     ) -> Option<String> {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
@@ -250,6 +330,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        edit(&mut graph);
         let overrides = overrides
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
@@ -277,6 +358,37 @@ mod tests {
         assert!(removed.unwrap().contains("manifest removes a"));
         let peer = drift(r#"{"peerDependencies":{"p":"*"}}"#, &[], &[]);
         assert!(peer.unwrap().contains("peer dependency p was added"));
+    }
+
+    #[test]
+    fn a_dependency_that_changed_kind_is_drift() {
+        // The lockfile records `a` as a required registry dependency and `p` as a `^1` peer.
+        let section = drift(
+            r#"{"optionalDependencies":{"a":"1.0.0"}}"#,
+            &[("a", "1.0.0")],
+            &[],
+        );
+        assert!(section.unwrap().contains("moved between"));
+        let range = drift_from(r#"{"peerDependencies":{"p":">=1"}}"#, &[], &[], |graph| {
+            let dep = graph.packages.get_mut("dep@file+x").unwrap();
+            dep.peer_dependencies.insert("p".into(), "^1".into());
+        });
+        assert!(range.unwrap().contains("changed to >=1"));
+        let source = drift_from(
+            r#"{"dependencies":{"a":"^1.0.0"}}"#,
+            &[("a", "file+y")],
+            &[],
+            |graph| {
+                graph.packages.insert(
+                    "a@file+y".into(),
+                    LockedPackage {
+                        local_source: Some(LocalSource::Directory(PathBuf::from("vendor/a"))),
+                        ..Default::default()
+                    },
+                );
+            },
+        );
+        assert!(source.unwrap().contains("a: manifest says ^1.0.0"));
     }
 
     /// A false positive re-resolves on every install and fails every frozen one, so each

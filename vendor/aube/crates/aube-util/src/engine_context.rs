@@ -213,8 +213,8 @@ pub struct EngineContext {
     pub hoist_meta_only_peers: bool,
 
     /// Whether `--frozen-lockfile` installs a `pnpm-lock.yaml` that no longer
-    /// matches a `file:` package's manifest, as pnpm 9 and 10 do. pnpm 11
-    /// refuses it, which is the default.
+    /// matches a `file:` package's manifest, as pnpm does before 11.28.7.
+    /// Refusing it is the default.
     pub frozen_accepts_local_drift: bool,
 
     /// Whether a list setting's plain `key=value` line in a `.npmrc` file is

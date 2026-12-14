@@ -218,7 +218,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                     && matches!(g.check_catalogs_drift(workspace_catalogs), DriftStatus::Fresh)
                     && matches!(g.check_required_entries(k), DriftStatus::Fresh)
                     && matches!(
-                        local_manifest_drift(g, k, &local_project, false),
+                        local_package_drift(g, k, &local_project, false),
                         DriftStatus::Fresh
                     )
                     && matches!(
@@ -507,7 +507,7 @@ fn package_extensions_drift(
     }
 }
 
-/// The project inputs [`local_manifest_drift`] reads beside the lockfile.
+/// The project inputs [`local_package_drift`] reads beside the lockfile.
 #[derive(Clone, Copy)]
 pub(super) struct LocalDriftProject<'a> {
     pub cwd: &'a Path,
@@ -518,15 +518,17 @@ pub(super) struct LocalDriftProject<'a> {
     pub package_extensions: &'a [aube_resolver::PackageExtension],
 }
 
-/// Drift between a `file:` / `portal:` package's own manifest and its locked
-/// dependencies. The importer comparison sees only the specifier, which reads
-/// the same after the package behind it changes.
+/// Drift between a local package on disk and its locked entry. The importer
+/// comparison sees only the specifier, which reads the same after the package
+/// behind it changes.
 ///
-/// Only the pnpm format (`pnpm-lock.yaml` and `nub.lock`) is compared, because
-/// a re-resolve can answer drift there. Bun keeps the recorded entry when such
-/// a manifest changes, the npm writer does not record a linked directory's
-/// dependency list, and nub does not write classic `yarn.lock`.
-fn local_manifest_drift(
+/// Manifests are compared for the pnpm format (`pnpm-lock.yaml` and
+/// `nub.lock`), because a re-resolve can answer drift there. A rebuilt tarball
+/// is also caught for `bun.lock`, whose checksum bun itself enforces; bun keeps
+/// the recorded entry when only a manifest changes. The npm writer does not
+/// record a linked directory's dependency list, and nub does not write classic
+/// `yarn.lock`.
+fn local_package_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
     project: &LocalDriftProject<'_>,
@@ -539,7 +541,16 @@ fn local_manifest_drift(
         ws_config,
         package_extensions,
     } = *project;
-    if !matches!(kind, LockfileKind::Aube | LockfileKind::Pnpm) {
+    if !matches!(
+        kind,
+        LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun
+    ) {
+        return DriftStatus::Fresh;
+    }
+    if let Some(reason) = aube_resolver::local_archive_drift(graph, cwd) {
+        return DriftStatus::Stale { reason };
+    }
+    if kind == LockfileKind::Bun || frozen && frozen_accepts_local_drift(kind) {
         return DriftStatus::Fresh;
     }
     let mut overrides = manifest.overrides_map();
@@ -573,15 +584,16 @@ pub(super) fn frozen_accepted_local_drift(
     kind: LockfileKind,
     project: &LocalDriftProject<'_>,
 ) -> bool {
+    // Compared as a plain install would, since that is what has to repair it.
     frozen_accepts_local_drift(kind)
         && matches!(
-            local_manifest_drift(graph, kind, project, true),
+            local_package_drift(graph, kind, project, false),
             DriftStatus::Stale { .. }
         )
 }
 
-/// Whether `--frozen-lockfile` installs a lockfile whose local packages have
-/// drifted, as pnpm up to 10 does. pnpm 11 refuses it.
+/// Whether `--frozen-lockfile` installs a lockfile whose local packages'
+/// manifests have drifted, as pnpm does before 11.28.7.
 fn frozen_accepts_local_drift(kind: LockfileKind) -> bool {
     kind == LockfileKind::Pnpm && aube_util::engine_context().frozen_accepts_local_drift
 }
@@ -719,9 +731,8 @@ pub(super) fn select_lockfile_result(
                          help: run without --frozen-lockfile to repair it"
                     ));
                 }
-                if !frozen_accepts_local_drift(kind)
-                    && let DriftStatus::Stale { reason } =
-                        local_manifest_drift(graph, kind, &local_project, true)
+                if let DriftStatus::Stale { reason } =
+                    local_package_drift(graph, kind, &local_project, true)
                 {
                     return Err(miette!(
                         code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
@@ -803,12 +814,9 @@ pub(super) fn select_lockfile_result(
                                         graph,
                                         effective_package_extensions_checksum.as_deref(),
                                     ) {
-                                        DriftStatus::Fresh => local_manifest_drift(
-                                            graph,
-                                            *kind,
-                                            &local_project,
-                                            false,
-                                        ),
+                                        DriftStatus::Fresh => {
+                                            local_package_drift(graph, *kind, &local_project, false)
+                                        }
                                         stale => stale,
                                     },
                                     stale => stale,

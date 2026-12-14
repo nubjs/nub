@@ -197,7 +197,7 @@ pub struct InstallState {
     #[serde(default)]
     pub workspace_selection_recorded: bool,
     /// The install took a `--frozen-lockfile` that no longer matched a local
-    /// package's manifest, as pnpm 9 and 10 do. The next plain install
+    /// package's manifest, as pnpm before 11.28.7 does. The next plain install
     /// must not warm-skip, so that it updates the lockfile.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_drift_accepted: bool,

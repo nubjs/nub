@@ -121,8 +121,12 @@ fn a_change_inside_a_file_dependency_reaches_the_lockfile() {
 }
 
 #[test]
-fn frozen_follows_the_pinned_pnpm_major() {
-    for (pin, accepts) in [("pnpm@10.0.0", true), ("pnpm@11.0.0", false)] {
+fn frozen_follows_the_pinned_pnpm_version() {
+    for (pin, accepts) in [
+        ("pnpm@10.0.0", true),
+        ("pnpm@11.28.6", true),
+        ("pnpm@11.28.7", false),
+    ] {
         let fixture = Fixture::new();
         fixture.write(
             "app/package.json",
@@ -177,6 +181,8 @@ fn a_rebuilt_tarball_is_installed_again() {
     );
 
     pack("module.exports = 'second'\n");
+    // The lockfile records the archive's checksum, so a frozen install refuses the new one.
+    fixture.frozen_refuses();
     fixture.succeeds("app", &["install"]);
     assert!(
         fixture
