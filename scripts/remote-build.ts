@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// remote-build — run a nub Rust build/gate on an ephemeral GCE spot VM instead of
-// the maintainer's Mac.
+// remote-build — run a Nub Rust build or gate on an ephemeral GCE spot VM.
 //
 // Runs under BOTH plain Node (type-stripping) and nub:
 //   node scripts/remote-build.ts --job build
@@ -9,12 +8,8 @@
 // Erasable TypeScript only (no enums/namespaces/parameter-properties) so plain
 // modern `node` runs it with no build step — same constraint as the other scripts/*.ts.
 //
-// WHY THIS EXISTS. The dev host is a 10-core M1 Max saturated by ~20 concurrent agent
-// worktrees. Measured under that load: ~30% of CPU sits IDLE while the load average
-// reads 155, sys time is ~25%, and the disk sustains 3000-4000 tps at 5-6 KB/transfer.
-// The bottleneck is not compute — it is cargo fingerprint/stat churn across a dozen
-// multi-GB target dirs on ONE APFS volume. So the win from going remote is not "more
-// cores", it is that every builder brings its OWN disk.
+// Concurrent builds across worktrees contend for one disk, even when CPU is
+// available. Each remote builder gets its own disk.
 //
 // WHAT GOES REMOTE, AND WHAT MUST NOT. Measured on n2-standard-16 vs the Mac:
 //   warm incremental   8.1s remote vs ~5s local   -> STAYS LOCAL, remote loses
@@ -50,7 +45,7 @@
 // disposable REMOTE VM, which is single-purpose and carries layer 2's hard TTL, so a forgotten
 // job cannot outlive it or contend with anything here. See the DETACHED MODE block below.
 
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,7 +54,24 @@ import { fileURLToPath } from "node:url";
 
 const execFileAsync = promisify(execFile);
 
-const PROJECT = "pullfrog";
+// Pin the target once per run, including signal cleanup. Neither the working
+// directory nor a different checkout passed as --source selects a cloud project.
+let project: string;
+
+export function readProject(root: string): string {
+  const config = spawnSync("git", ["--git-dir=.git", "config", "--local", "--get-all", "nub.gcloudProject"], {
+    cwd: root, encoding: "utf8",
+    // A common directory overrides --git-dir; a config file conflicts with --local.
+    env: { ...process.env, GIT_COMMON_DIR: undefined, GIT_CONFIG: undefined },
+  });
+  if (config.error) throw config.error;
+  const id = config.stdout.replace(/\r?\n$/, "");
+  if (config.status !== 0 || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(id)) {
+    throw new Error("Set one Google Cloud project ID in the builder clone: git config --local --replace-all nub.gcloudProject <project-id>");
+  }
+  return id;
+}
+
 // A single (zone, machine-type) pair is a single point of failure: GCE returns
 // ZONE_RESOURCE_POOL_EXHAUSTED (STOCKOUT) for a specific shape in a specific zone, and
 // spot capacity is exactly where that bites. A 10-way fanout asks for ten instances at
@@ -90,7 +102,9 @@ const NODE_MAJOR = "26";
 const SSH_USER = "nub";
 // One throwaway key per VM, made when the VM is created and deleted with it. Nothing else can
 // reach a builder, and no builder connection ever goes through the login's SSH agent.
-const KEY_ROOT = join(homedir(), ".cache", "nub", "remote-build", "keys");
+// Older launchers sweep every directory under keys/ on --reap. Keep project
+// state outside that tree, even when multiple checkouts share the same home.
+const PROJECTS_ROOT = join(homedir(), ".cache", "nub", "remote-build", "projects");
 // Server-side backstop (layer 2). Generous enough for a cold release build (~7 min) plus
 // sync and toolchain, tight enough that a stray cannot bill for hours.
 const MAX_RUN = "45m";
@@ -146,9 +160,9 @@ the harness timeout (10 min max, 2 min default), which no signal handler can cat
 VM leaks and only the server-side TTL reclaims it.
   -h, --help         Show this help.
 
-Auth: every gcloud call runs as \`keyward --reason … -- gcloud …\`, which releases the
-Google Cloud key for that run (one Touch ID covers ten minutes of this repository's runs).
-Each VM gets its own SSH key under ${KEY_ROOT}, deleted with the VM.
+Project: set the target once per clone with \`git config --local nub.gcloudProject <project-id>\`.
+Auth: every gcloud call runs as \`keyward --reason … -- gcloud …\`.
+Each VM gets its own SSH key under ${PROJECTS_ROOT}/<project>, deleted with the VM.
 
 Cost: spot c3-standard-8 is a few cents per build. A stray cannot outlive ${MAX_RUN}.
 `;
@@ -238,18 +252,11 @@ export function parseArgs(argv: string[]) {
   return a;
 }
 
-// gcloud always runs through Keyward, which holds the service-account key sealed and writes
-// it out for the one run. The USER credential's refresh token is revoked periodically by org
-// session policy, so an interactive login is not durable here; the key is. `reason` is what
-// the Touch ID sheet shows, so it names the job and the VM. Keyward hands gcloud an EMPTY
-// config directory, so nothing saved by `gcloud config set` (account, zone, region) applies:
-// every call names its zone itself, and the project is passed here.
-//
-// A locked screen or a declined sheet fails the call at once with keyward's own message on
-// stderr. Nothing here retries it: the error surfaces through the caller like any other.
+// Keyward starts gcloud with an empty configuration. Each zonal command
+// supplies its own zone; every command targets the same project.
 async function gcloud(reason: string, args: string[], timeoutMs = 180_000) {
   // --quiet: with no terminal to answer it, a yes/no question from gcloud would wait out the timeout.
-  const full = ["--reason", `nub remote-build: ${reason}`, "--", "gcloud", ...args, "--project", PROJECT, "--quiet"];
+  const full = ["--reason", `nub remote-build: ${reason}`, "--", "gcloud", ...args, "--project", project, "--quiet"];
   try {
     const { stdout } = await execFileAsync("keyward", full, {
       maxBuffer: 64 * 1024 * 1024,
@@ -281,9 +288,7 @@ const SSH_OPTS = [
   "-o", "ServerAliveInterval=30",
 ];
 
-// Every connection to a VM offers its own key and nothing else. `IdentityAgent=none` is the
-// load-bearing half: the maintainer's ssh config routes through an agent whose every
-// signature can raise a Touch ID sheet, and `IdentitiesOnly` alone still consults it.
+// Each VM gets only its own key. `IdentitiesOnly` alone still consults the SSH agent.
 export function sshArgs(key: string) {
   return ["-i", key, "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", ...SSH_OPTS];
 }
@@ -293,19 +298,24 @@ export function sshCommand(key: string) {
   return `ssh ${sshArgs(key).join(" ")}`;
 }
 
-export function vmKeyPath(name: string) {
-  return join(KEY_ROOT, name, "id_ed25519");
+function vmDir(target: string, name: string) {
+  if (!/^[a-z][a-z0-9-]{0,62}$/.test(name)) throw new Error("Invalid VM name");
+  return join(PROJECTS_ROOT, target, name);
+}
+
+export function vmKeyPath(target: string, name: string) {
+  return join(vmDir(target, name), "id_ed25519");
 }
 
 // A fresh ed25519 key with no passphrase, private to this user. Instance names are unique, so
 // a leftover key under the same name is a stale one and is replaced (ssh-keygen would
 // otherwise stop to ask about overwriting it).
 function makeVmKey(name: string) {
-  const dir = join(KEY_ROOT, name);
+  const dir = vmDir(project, name);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
-  const key = vmKeyPath(name);
+  const key = vmKeyPath(project, name);
   sh("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key], { stdio: ["ignore", "pipe", "pipe"] });
   chmodSync(key, 0o600);
   chmodSync(`${key}.pub`, 0o600);
@@ -313,7 +323,7 @@ function makeVmKey(name: string) {
 }
 
 function dropVmKey(name: string) {
-  rmSync(join(KEY_ROOT, name), { recursive: true, force: true });
+  rmSync(vmDir(project, name), { recursive: true, force: true });
 }
 
 async function instanceIp(name: string, zone: string) {
@@ -353,7 +363,7 @@ async function waitForSsh(name: string, zone: string, ip: string, key: string, t
 export function instanceCreateArgs(
   name: string,
   pubKey: string,
-  opts: { machine: string; zone: string; onDemand: boolean; fromImage: boolean; terminate: "DELETE" | "STOP" },
+  opts: { project: string; machine: string; zone: string; onDemand: boolean; fromImage: boolean; terminate: "DELETE" | "STOP" },
 ) {
   const args = [
     "compute", "instances", "create", name,
@@ -378,7 +388,7 @@ export function instanceCreateArgs(
     "--max-run-duration", opts.terminate === "STOP" ? BAKE_MAX_RUN : MAX_RUN,
     "--instance-termination-action", opts.terminate,
   );
-  if (opts.fromImage) args.push("--image-family", IMAGE_FAMILY, "--image-project", PROJECT);
+  if (opts.fromImage) args.push("--image-family", IMAGE_FAMILY, "--image-project", opts.project);
   else args.push("--image-family", BASE_IMAGE_FAMILY, "--image-project", BASE_IMAGE_PROJECT);
   if (!opts.onDemand) args.push("--provisioning-model", "SPOT");
   return args;
@@ -416,7 +426,7 @@ async function createInstance(
       try {
         // A long budget: the first disk made from an image that has sat unused took over five
         // minutes, and giving up early leaves a VM booting with its key already deleted.
-        await gcloud(`${opts.why} (${name}, ${machine} in ${zone})`, instanceCreateArgs(name, pubKey, { ...opts, machine, zone }), 480_000);
+        await gcloud(`${opts.why} (${name}, ${machine} in ${zone})`, instanceCreateArgs(name, pubKey, { ...opts, project, machine, zone }), 480_000);
         return { zone, machine, key };
       } catch (e: any) {
         const msg = String(e?.stderr || e?.message || e);
@@ -707,12 +717,12 @@ export function finishedJobExitCode(rc: string) {
 
 async function attachToJob(a: ReturnType<typeof parseArgs>, name: string) {
   // Checked before any gcloud call, so a VM this machine cannot reach costs no Touch ID.
-  const key = vmKeyPath(name);
+  const key = vmKeyPath(project, name);
   if (!existsSync(key)) {
     throw new Error(
       `remote-build: no SSH key for ${name} at ${key}. Each VM's key is made by the --detach ` +
         `that booted it, on that machine, and is deleted with the VM — so ${name} was booted ` +
-        `elsewhere, or has already been collected or reaped.`,
+        `in another project or on another machine, or has already been collected or reaped.`,
     );
   }
   const zone = await findZone(name);
@@ -724,7 +734,7 @@ async function attachToJob(a: ReturnType<typeof parseArgs>, name: string) {
   // process-local counter would restart at 0 each time and `tail -n +1` would re-print the
   // entire transcript on every re-attach — for the agent harness this exists for, that means
   // re-reading thousands of lines into a context window, and it grows with each attempt.
-  const seenFile = join(tmpdir(), `remote-build-seen-${name}`);
+  const seenFile = join(vmDir(project, name), "seen");
   let seen = (existsSync(seenFile) && Number(readFileSync(seenFile, "utf8").trim())) || 0;
   // `final` is load-bearing. A poll can land while the job is mid-write, leaving a PARTIAL
   // last line: printing it as though complete and counting it into `seen` makes the next
@@ -758,8 +768,7 @@ async function attachToJob(a: ReturnType<typeof parseArgs>, name: string) {
       // it has to reach THIS delete too, or `--attach <name> --keep` destroys the very box
       // the operator asked to preserve.
       if (!a.keep) await deleteInstance(name, zone);
-      // Terminal: the offset can never be needed again, so it cleans itself up rather than
-      // accumulating a file per builder in tmp.
+      // A kept VM doesn't need its offset once the job has finished.
       rmSync(seenFile, { force: true });
       return exit;
     }
@@ -858,7 +867,7 @@ async function oneBuild(
   } finally {
     if (created && !a.keep) await deleteInstance(name, zone);
     // A kept VM keeps its key, so the operator can still reach it until its TTL.
-    if (created && a.keep) log(`kept ${name} (${zone}); reach it with: ${sshCommand(vmKeyPath(name))} ${SSH_USER}@<ip>`);
+    if (created && a.keep) log(`kept ${name} (${zone}); reach it with: ${sshCommand(vmKeyPath(project, name))} ${SSH_USER}@<ip>`);
     live.delete(`${name}|${zone}`);
   }
 }
@@ -922,9 +931,11 @@ async function reap(all: boolean) {
   // Keys whose VM no longer exists: a --keep run, or a launcher killed before its delete. The
   // same age gate applies, because a sibling's key exists a little before its VM is listed.
   const listed = new Set(rows.map((r) => r[0]));
-  for (const dir of existsSync(KEY_ROOT) ? readdirSync(KEY_ROOT) : []) {
-    const st = statSync(join(KEY_ROOT, dir), { throwIfNoEntry: false });
-    if (st && !listed.has(dir) && now - st.mtimeMs > maxAgeMs) dropVmKey(dir);
+  const root = join(PROJECTS_ROOT, project);
+  for (const dir of existsSync(root) ? readdirSync(root, { withFileTypes: true }) : []) {
+    if (!dir.isDirectory() || listed.has(dir.name)) continue;
+    const st = statSync(join(root, dir.name), { throwIfNoEntry: false });
+    if (st && now - st.mtimeMs > maxAgeMs) dropVmKey(dir.name);
   }
   const skipped = rows.length - targets.length;
   if (skipped) {
@@ -1068,6 +1079,7 @@ echo "warm target dir: $(du -sh "$CARGO_TARGET_DIR" | cut -f1)"
 
 async function main() {
   const a = parseArgs(process.argv.slice(2));
+  project = readProject(fileURLToPath(new URL("..", import.meta.url)));
   const source = a.source || repoRoot(process.cwd());
   // Read before any VM exists: a typo'd --script path must fail here, not minutes later on
   // a provisioned, synced builder.

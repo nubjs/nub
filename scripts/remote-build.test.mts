@@ -1,5 +1,5 @@
 // Tests for scripts/remote-build.ts — the two contracts that fail SILENTLY if broken,
-// plus arg handling. Pure functions only (no gcloud, no ssh, no VM).
+// plus arg and project handling. No gcloud, ssh, or VM.
 // Run: node --test scripts/remote-build.test.mts
 //
 // The silent-failure modes these exist to pin:
@@ -10,8 +10,35 @@
 //      were real bugs during development.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { parseArgs, jobScript as rawJobScript, instanceCreateArgs, filterSourceFiles, rsyncPushArgs, placementCandidates, isStray, remoteJobCommand, sshArgs, sshCommand, vmKeyPath, bootReason, finishedJobExitCode } from "./remote-build.ts";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseArgs, jobScript as rawJobScript, instanceCreateArgs, filterSourceFiles, rsyncPushArgs, placementCandidates, isStray, remoteJobCommand, sshArgs, sshCommand, vmKeyPath, bootReason, finishedJobExitCode, readProject } from "./remote-build.ts";
+
+void test("builders require exactly one valid project ID in the clone's local config", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "nub-builder-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const env = { ...process.env, GIT_COMMON_DIR: undefined, GIT_CONFIG: undefined };
+  const git = (...args: string[]) => execFileSync("git", ["--git-dir=.git", ...args], { cwd, env });
+  git("init", "-q");
+  assert.throws(() => readProject(cwd), /git config --local .*nub\.gcloudProject/);
+  git("config", "--local", "nub.gcloudProject", " ");
+  assert.throws(() => readProject(cwd), /nub\.gcloudProject/);
+  git("config", "--local", "nub.gcloudProject", "example-builds");
+  const previous = process.env.GIT_CONFIG;
+  try {
+    process.env.GIT_CONFIG = join(cwd, "other-config");
+    assert.equal(readProject(cwd), "example-builds");
+  } finally {
+    if (previous === undefined) delete process.env.GIT_CONFIG;
+    else process.env.GIT_CONFIG = previous;
+  }
+  const nested = mkdtempSync(join(cwd, "copy-"));
+  assert.throws(() => readProject(nested), /nub\.gcloudProject/);
+  git("config", "--local", "--add", "nub.gcloudProject", "other-builds");
+  assert.throws(() => readProject(cwd), /nub\.gcloudProject/);
+});
 
 function jobScript(...args: Parameters<typeof rawJobScript>): string {
   const script = rawJobScript(...args);
@@ -194,7 +221,7 @@ void test("filterSourceFiles drops entries missing from the worktree and de-dupe
 for (const [label, terminate, spot] of [["builder", "DELETE", true], ["image bake", "STOP", false]] as const) {
   void test(`the ${label} VM terminates server-side, so a SIGKILLed launcher cannot orphan it`, () => {
     const args = instanceCreateArgs("v1", "ssh-ed25519 KEY", {
-      machine: "c3-standard-8", zone: "us-central1-a", onDemand: !spot, fromImage: spot, terminate,
+      project: "example-builds", machine: "c3-standard-8", zone: "us-central1-a", onDemand: !spot, fromImage: spot, terminate,
     });
     assert.ok(args.includes("--max-run-duration"), "missing the server-side TTL");
     const idx = args.indexOf("--instance-termination-action");
@@ -211,8 +238,11 @@ for (const [label, terminate, spot] of [["builder", "DELETE", true], ["image bak
 // A builder must DELETE (a merely-stopped VM still bills its disk); the bake must STOP,
 // because the very next thing it does is image that disk.
 void test("a builder deletes itself but the bake only stops, so its disk survives imaging", () => {
-  const b = instanceCreateArgs("b", "K", { machine: "c3-standard-8", zone: "z", onDemand: false, fromImage: true, terminate: "DELETE" });
-  const k = instanceCreateArgs("k", "K", { machine: "c3-standard-8", zone: "z", onDemand: true, fromImage: false, terminate: "STOP" });
+  const target = { project: "example-builds", machine: "c3-standard-8", zone: "z" };
+  const b = instanceCreateArgs("b", "K", { ...target, onDemand: false, fromImage: true, terminate: "DELETE" });
+  const k = instanceCreateArgs("k", "K", { ...target, onDemand: true, fromImage: false, terminate: "STOP" });
+  assert.equal(b[b.indexOf("--image-project") + 1], target.project);
+  assert.equal(k[k.indexOf("--image-project") + 1], "ubuntu-os-cloud");
   assert.equal(b[b.indexOf("--instance-termination-action") + 1], "DELETE");
   assert.equal(k[k.indexOf("--instance-termination-action") + 1], "STOP");
   assert.notEqual(
@@ -339,12 +369,19 @@ void test("the bake and the job prep both grant the vendored-runtime opt-out", (
   );
 });
 
-// The maintainer's ssh config routes every connection through an agent whose signatures can
-// raise a Touch ID sheet. A builder has its own throwaway key, so no connection to one may
+void test("the same VM name in another project has independent state", () => {
+  const name = "nub-builder-x-1-abcd";
+  const key = vmKeyPath("example-builds", name);
+  assert.notEqual(key, vmKeyPath("other-builds", name));
+  assert.ok(key.endsWith(join("projects", "example-builds", name, "id_ed25519")));
+  assert.throws(() => vmKeyPath("example-builds", "../other-builds/" + name), /Invalid VM name/);
+});
+
+// A builder has its own throwaway key, so no connection to one may
 // consult that agent: `IdentitiesOnly` alone does not stop ssh asking it, `IdentityAgent=none`
 // does. rsync's `-e` is a separate string and is checked separately.
 void test("every connection to a VM offers only that VM's key and never asks the SSH agent", () => {
-  const key = vmKeyPath("nub-builder-x-1-abcd");
+  const key = vmKeyPath("example-builds", "nub-builder-x-1-abcd");
   const args = sshArgs(key);
   assert.equal(args[args.indexOf("-i") + 1], key);
   assert.ok(args.includes("IdentityAgent=none"), "must not consult the login's SSH agent");
@@ -354,7 +391,6 @@ void test("every connection to a VM offers only that VM's key and never asks the
   assert.match(e, /^ssh -i \S+ /);
   assert.match(e, /IdentityAgent=none/);
   assert.match(e, /IdentitiesOnly=yes/);
-  assert.match(key, /\/nub-builder-x-1-abcd\/id_ed25519$/, "the key is found by VM name on --attach");
 });
 
 // The pure helpers above say nothing about the call sites. Every place the script spawns ssh
