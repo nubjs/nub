@@ -114,6 +114,10 @@ function __getBuiltin(id) {
 // than at module eval — see the lazy-vs-eager note above.
 let createRequire, __require, module, readFileSync, writeFileSync, mkdirSync, statSync, realpathSync;
 let fileURLToPath, pathToFileURL, join, dirname, isAbsolute, pathRelative, pathSep;
+// Node's option grammar (runtime/node-options.cjs), shared with the CommonJS preloads.
+// Required with the builtins, before any user hook exists, and never imported: this
+// module's static graph stays empty (see above). The symlink flags are read then too.
+let nodeOptions, preserveSymlinksAll, preserveSymlinksMain;
 // Nub's N-API addon — the in-process TS/JSX transpiler (`transform`,
 // `transformCached`, `detectModuleInfo`), the tsconfig reader + additive
 // TS-resolver (`loadTsconfig`, `resolveTs`), AND the data-format parsers
@@ -142,6 +146,11 @@ function __ensureBuiltins() {
   ({ readFileSync, writeFileSync, mkdirSync, statSync, realpathSync } = __getBuiltin("node:fs"));
   ({ fileURLToPath, pathToFileURL } = __getBuiltin("node:url"));
   ({ join, dirname, isAbsolute, relative: pathRelative, sep: pathSep } = __getBuiltin("node:path"));
+  nodeOptions = __require("./node-options.cjs");
+  const startupArgs = nodeOptions.startupArgs();
+  preserveSymlinksAll = nodeOptions.optionEnabled(startupArgs, "preserve-symlinks",
+    process.env.NODE_PRESERVE_SYMLINKS === "1");
+  preserveSymlinksMain = nodeOptions.optionEnabled(startupArgs, "preserve-symlinks-main", false);
   for (const rel of ["./addons/nub-native.node", "../runtime/addons/nub-native.node"]) {
     try { nubNative = __require(fileURLToPath(new URL(rel, import.meta.url))); break; } catch {}
   }
@@ -446,7 +455,7 @@ export function isNodeModules(url) {
 // stays the pure substring test it always was.
 export function isDependency(url) {
   if (!isNodeModules(url)) return false;
-  if (!PRESERVE_SYMLINKS) return true;
+  if (!preserveSymlinks(false)) return true;
   try {
     return isNodeModules(pathToFileURL(realpathSync(fileURLToPath(url))).href);
   } catch {
@@ -524,60 +533,24 @@ export function barePkg(specifier) {
 // for the default, then `NODE_OPTIONS`, then argv, the last `--preserve-symlinks` or
 // `--no-preserve-symlinks` winning; only argv shows up in `execArgv`.
 // `--preserve-symlinks-main` is a different flag that governs only the entry point.
-const PRESERVE_SYMLINKS = nodeOptionValue("preserve-symlinks",
-  process.env.NODE_PRESERVE_SYMLINKS === "1");
-const PRESERVE_SYMLINKS_MAIN = nodeOptionValue("preserve-symlinks-main", false);
-
-function nodeOptionValue(name, initial) {
-  let value = initial;
-  const args = [...nodeOptionsArgs(process.env.NODE_OPTIONS || ""), ...process.execArgv];
-  for (const arg of args) {
-    if (!arg.startsWith("--")) continue;
-    // Node reads `--preserve-symlinks=<anything>` as the bare switch.
-    const eq = arg.indexOf("=");
-    const flag = (eq < 0 ? arg : arg.slice(0, eq)).replace(/_/g, "-");
-    if (flag === `--${name}`) value = true;
-    else if (flag === `--no-${name}`) value = false;
-  }
-  return value;
+function preserveSymlinks(main) {
+  __ensureBuiltins();
+  return main ? preserveSymlinksMain : preserveSymlinksAll;
 }
+
+const LOADER_ONLY_OPTIONS = new Set(["--loader", "--experimental-loader"]);
 
 // Whether the process started with a `--loader` or `--experimental-loader`, on the
 // command line or in `NODE_OPTIONS`.
 export function loaderFlagPresent() {
-  const args = [...nodeOptionsArgs(process.env.NODE_OPTIONS || ""), ...process.execArgv];
-  return args.some((arg) => /^--experimental[-_]loader(?:=|$)|^--loader(?:=|$)/.test(arg));
-}
-
-// `NODE_OPTIONS` split as Node splits it: on spaces, with double quotes grouping and
-// a backslash escaping the next character inside them.
-function nodeOptionsArgs(text) {
-  const args = [];
-  let arg = null;
-  let quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    let c = text[i];
-    if (c === "\\" && quoted && i + 1 < text.length) {
-      c = text[++i];
-    } else if (c === '"') {
-      quoted = !quoted;
-      if (arg === null) arg = "";
-      continue;
-    } else if (c === " " && !quoted) {
-      if (arg !== null) args.push(arg);
-      arg = null;
-      continue;
-    }
-    arg = (arg ?? "") + c;
-  }
-  if (arg !== null) args.push(arg);
-  return args;
+  __ensureBuiltins();
+  return nodeOptions.optionValues(nodeOptions.startupArgs(), LOADER_ONLY_OPTIONS).length > 0;
 }
 
 function resolveTs(specifier, parentPath, lookupPaths) {
   if (!nubNative) return null;
   try {
-    return nubNative.resolveTs(specifier, parentPath || "", RUNTIME_TSCONFIG, PRESERVE_SYMLINKS,
+    return nubNative.resolveTs(specifier, parentPath || "", RUNTIME_TSCONFIG, preserveSymlinks(false),
       lookupPaths ?? undefined);
   } catch {
     return null;
@@ -938,16 +911,12 @@ function packageScopeDir(dir) {
   }
 }
 
+const CONDITIONS_OPTIONS = new Set(["--conditions", "-C"]);
 let userConditionList;
 function userConditions() {
   if (userConditionList) return userConditionList;
-  const args = [...nodeOptionsArgs(process.env.NODE_OPTIONS || ""), ...process.execArgv];
-  userConditionList = [];
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === "--conditions" || arg === "-C") userConditionList.push(args[++i]);
-    else if (arg.startsWith("--conditions=")) userConditionList.push(arg.slice("--conditions=".length));
-  }
+  __ensureBuiltins();
+  userConditionList = nodeOptions.optionValues(nodeOptions.startupArgs(), CONDITIONS_OPTIONS);
   return userConditionList;
 }
 
@@ -1102,7 +1071,7 @@ export function resolveCjsPath(request, parentPath, lookupPaths) {
 // the entry). Node joins a request lexically, so `..` steps out of a link as
 // spelled, and only the file it lands on is realpathed.
 export function cjsRealPath(file, isMain = false) {
-  if (isMain ? PRESERVE_SYMLINKS_MAIN : PRESERVE_SYMLINKS) return file;
+  if (preserveSymlinks(isMain)) return file;
   try {
     return realpathSync(file);
   } catch {

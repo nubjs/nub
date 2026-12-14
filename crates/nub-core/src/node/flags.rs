@@ -367,7 +367,7 @@ fn user_supplied_webstorage_flag(user_argv: &[String], node_options: Option<&str
     };
     user_argv.iter().any(|arg| is_webstorage_flag(arg))
         || node_options.is_some_and(|options| {
-            node_options_tokens(options)
+            split_node_options(options)
                 .iter()
                 .any(|token| is_webstorage_flag(token))
         })
@@ -378,58 +378,10 @@ fn user_supplied_localstorage_file(user_argv: &[String], node_options: Option<&s
         |token: &str| token == "--localstorage-file" || token.starts_with("--localstorage-file=");
     user_argv.iter().any(|arg| is_localstorage_file(arg))
         || node_options.is_some_and(|options| {
-            node_options_tokens(options)
+            split_node_options(options)
                 .iter()
                 .any(|token| is_localstorage_file(token))
         })
-}
-
-/// Split the small NODE_OPTIONS subset these webstorage gates inspect. Node accepts
-/// quoted options, so `split_whitespace` misses a quoted `--no-…` token and splits
-/// quoted storage paths. Keep this deliberately narrow: quotes and backslash
-/// escapes are unwrapped only for recognition; the original NODE_OPTIONS string is
-/// still forwarded to Node unchanged.
-fn node_options_tokens(options: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut token = String::new();
-    let mut quote = None;
-    let mut escaped = false;
-
-    for ch in options.chars() {
-        if escaped {
-            token.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && quote != Some('\'') {
-            escaped = true;
-            continue;
-        }
-        if let Some(delimiter) = quote {
-            if ch == delimiter {
-                quote = None;
-            } else {
-                token.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' => quote = Some(ch),
-            ch if ch.is_whitespace() => {
-                if !token.is_empty() {
-                    tokens.push(std::mem::take(&mut token));
-                }
-            }
-            _ => token.push(ch),
-        }
-    }
-    if escaped {
-        token.push('\\');
-    }
-    if !token.is_empty() {
-        tokens.push(token);
-    }
-    tokens
 }
 
 /// `--test-coverage-exclude=<glob>` landed in Node 22.5.0. Below it the flag does
@@ -1219,9 +1171,7 @@ mod tests {
     fn webstorage_node_options_recognizes_quoted_flags_and_storage_files() {
         let version = v(22, 15, 0);
         for options in [
-            "'--experimental-webstorage'",
             "\"--experimental-webstorage\"",
-            "'--no-experimental-webstorage'",
             "\"--no-experimental-webstorage\"",
         ] {
             assert!(
@@ -1231,8 +1181,8 @@ mod tests {
         }
 
         for options in [
-            "--localstorage-file='/tmp/nub storage'",
             "--localstorage-file=\"/tmp/nub storage\"",
+            "\"--localstorage-file=/tmp/nub storage\"",
         ] {
             assert!(
                 should_inject_experimental_webstorage(&version, &[], Some(options)),

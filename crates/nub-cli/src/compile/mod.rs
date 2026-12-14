@@ -2147,56 +2147,19 @@ fn determine_target(target: Option<&str>, cwd: &Path) -> Result<(VersionPin, Str
     }
 }
 
-/// Split one `NODE_OPTIONS`-style string into the arguments Node would see.
-///
-/// Node's own parser is the specification here, and it is not `split_whitespace`:
-/// a quoted run is ONE argument so a path with a space survives, and a backslash
-/// escapes the next character. Anything else is a spelling that works when the
-/// author tests it in a shell and breaks once it is baked, which is the whole
-/// failure this flag exists to prevent.
+/// Split one `NODE_OPTIONS`-style string into the arguments Node would see, refusing
+/// what Node refuses. Node's own parser is the specification here, and it is not
+/// `split_whitespace`: a quoted run is ONE argument, so a path with a space survives.
 fn split_node_options(raw: &str) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut started = false;
-    let mut quote: Option<char> = None;
-    let mut chars = raw.chars();
-
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some(next) => {
-                    cur.push(next);
-                    started = true;
-                }
-                None => {
-                    bail!("--node-options {raw:?} ends in a lone backslash, which escapes nothing.")
-                }
-            },
-            c if Some(c) == quote => quote = None,
-            '"' | '\'' if quote.is_none() => {
-                quote = Some(c);
-                // An empty quoted run is still an argument.
-                started = true;
-            }
-            c if c.is_whitespace() && quote.is_none() => {
-                if started {
-                    out.push(std::mem::take(&mut cur));
-                    started = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                started = true;
-            }
+    use nub_core::node::spawn::{NodeOptionsErrorKind, parse_node_options};
+    parse_node_options(raw).map_err(|err| match err.kind {
+        NodeOptionsErrorKind::UnterminatedString => {
+            anyhow!("--node-options {raw:?} has an unclosed quote.")
         }
-    }
-    if quote.is_some() {
-        bail!("--node-options {raw:?} has an unclosed quote.");
-    }
-    if started {
-        out.push(cur);
-    }
-    Ok(out)
+        NodeOptionsErrorKind::InvalidEscape => anyhow!(
+            "--node-options {raw:?} ends a quoted run with a lone backslash, which escapes nothing."
+        ),
+    })
 }
 
 /// Validate `--node-options` and hand back the arguments to bake into the
@@ -4803,9 +4766,9 @@ mod tests {
             vec!["--import=/a b/x.mjs", "--no-warnings"]
         );
         assert_eq!(
-            split_node_options(r"--title=one\ two").unwrap(),
-            vec!["--title=one two"],
-            "a backslash escapes the space rather than ending the argument"
+            split_node_options(r#"--title="say \"hi\"""#).unwrap(),
+            vec![r#"--title=say "hi""#],
+            "inside quotes a backslash escapes the next character"
         );
     }
 

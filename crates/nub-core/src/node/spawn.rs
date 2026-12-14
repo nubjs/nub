@@ -3885,25 +3885,60 @@ fn reentrant_node_options(existing: Option<&str>, runtime_options: &[String]) ->
 }
 
 /// `NODE_OPTIONS` read the way Node's `ParseNodeOptionsEnvVar` reads it: only a space
-/// separates tokens, so a tab or newline stays inside one. The inverse of
-/// [`node_options_token`]: inside a double-quoted run a backslash escapes the next
-/// character.
+/// separates tokens, so a tab or newline stays inside one. A double quote opens or
+/// closes a quoted run and adds no character, so `""` adds no argument; inside a
+/// quoted run a backslash takes the next character literally, and outside one it is an
+/// ordinary character. Single quotes mean nothing. The inverse of
+/// [`node_options_token`].
+///
+/// The one NODE_OPTIONS tokenizer: runtime/node-options.cjs is its JavaScript twin, and
+/// `node_options_vectors.json` holds the cases both are checked against, which
+/// `crates/nub-cli/tests/node_options.rs` also checks against Node's own parser.
 ///
 /// Needed because callers that accept a raw NODE_OPTIONS string from OUTSIDE
 /// nub.jsonc (npm's `node-options` npmrc field) must hand `compute_augmentation_env`
 /// one element PER FLAG: it re-quotes every element individually, so pushing
 /// `--a --b` as a single element would emit the one broken token `"--a --b"`.
+///
+/// A string Node refuses yields what was read before the fault; [`parse_node_options`]
+/// reports it instead.
 pub fn split_node_options(value: &str) -> Vec<String> {
+    match parse_node_options(value) {
+        Ok(tokens) | Err(NodeOptionsError { tokens, .. }) => tokens,
+    }
+}
+
+/// Why Node refuses a `NODE_OPTIONS` string, with the tokens read before the fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeOptionsError {
+    pub kind: NodeOptionsErrorKind,
+    pub tokens: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeOptionsErrorKind {
+    /// A quoted run never closes. Node: "invalid value for NODE_OPTIONS (unterminated string)".
+    UnterminatedString,
+    /// A quoted run ends in a backslash. Node: "invalid value for NODE_OPTIONS (invalid escape)".
+    InvalidEscape,
+}
+
+/// [`split_node_options`], refusing what Node refuses.
+pub fn parse_node_options(value: &str) -> Result<Vec<String>, NodeOptionsError> {
     let mut out: Vec<String> = Vec::new();
     let mut in_string = false;
     let mut start_new = true;
     let mut chars = value.chars();
     while let Some(mut c) = chars.next() {
         if c == '\\' && in_string {
-            // A trailing escape is malformed; Node aborts, we simply drop it.
             match chars.next() {
                 Some(next) => c = next,
-                None => break,
+                None => {
+                    return Err(NodeOptionsError {
+                        kind: NodeOptionsErrorKind::InvalidEscape,
+                        tokens: out,
+                    });
+                }
             }
         } else if c == ' ' && !in_string {
             start_new = true;
@@ -3918,7 +3953,13 @@ pub fn split_node_options(value: &str) -> Vec<String> {
         }
         out.last_mut().expect("pushed above").push(c);
     }
-    out
+    if in_string {
+        return Err(NodeOptionsError {
+            kind: NodeOptionsErrorKind::UnterminatedString,
+            tokens: out,
+        });
+    }
+    Ok(out)
 }
 
 /// The `NODE_OPTIONS` `cmd` will start with: its own setting, or else this process's.
@@ -4684,6 +4725,38 @@ mod tests {
             None => panic!("an embed-runtime build must resolve its own preload"),
             #[cfg(not(feature = "embed-runtime"))]
             None => {}
+        }
+    }
+
+    /// The cases runtime/node-options.cjs is held to as well, and which
+    /// crates/nub-cli/tests/node_options.rs checks against Node's own parser.
+    #[test]
+    fn parse_node_options_matches_the_shared_vectors() {
+        let vectors: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("node_options_vectors.json")).unwrap();
+        for case in vectors {
+            let input = case["input"].as_str().unwrap();
+            let tokens: Vec<String> = serde_json::from_value(case["tokens"].clone()).unwrap();
+            let parsed = parse_node_options(input);
+            match case["error"].as_str() {
+                None => assert_eq!(parsed, Ok(tokens.clone()), "{input:?}"),
+                Some(error) => {
+                    let kind = match error {
+                        "unterminated string" => NodeOptionsErrorKind::UnterminatedString,
+                        "invalid escape" => NodeOptionsErrorKind::InvalidEscape,
+                        other => panic!("unknown error {other:?}"),
+                    };
+                    assert_eq!(
+                        parsed,
+                        Err(NodeOptionsError {
+                            kind,
+                            tokens: tokens.clone()
+                        }),
+                        "{input:?}"
+                    );
+                }
+            }
+            assert_eq!(split_node_options(input), tokens, "{input:?}");
         }
     }
 
