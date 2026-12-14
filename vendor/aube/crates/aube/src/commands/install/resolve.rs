@@ -193,6 +193,13 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         } else {
             None
         };
+    let local_project = LocalDriftProject {
+        cwd,
+        manifest,
+        manifests,
+        ws_config,
+        package_extensions: &dependency_policy.package_extensions,
+    };
     let fresh = !(force_resolve || revalidate_release_policy && matches!(mode, FrozenMode::Prefer))
         && matches!(
             parsed,
@@ -211,16 +218,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                     && matches!(g.check_catalogs_drift(workspace_catalogs), DriftStatus::Fresh)
                     && matches!(g.check_required_entries(k), DriftStatus::Fresh)
                     && matches!(
-                        local_manifest_drift(
-                            g,
-                            k,
-                            cwd,
-                            manifest,
-                            manifests,
-                            ws_config,
-                            &dependency_policy.package_extensions,
-                            false
-                        ),
+                        local_manifest_drift(g, k, &local_project, false),
                         DriftStatus::Fresh
                     )
                     && matches!(
@@ -488,8 +486,7 @@ pub(super) struct SelectLockfileInput<'a> {
     /// embedder to catch a packageExtensions edit; see
     /// [`package_extensions_drift`].
     pub effective_package_extensions_checksum: Option<String>,
-    /// The extensions the resolver applies, which [`local_manifest_drift`]
-    /// applies to each local package's manifest before comparing it.
+    /// The extensions the resolver applies, for [`LocalDriftProject`].
     pub package_extensions: &'a [aube_resolver::PackageExtension],
     /// Fold each workspace member's own lockfile into the parsed graph
     /// (`sharedWorkspaceLockfile=false`).
@@ -510,6 +507,17 @@ fn package_extensions_drift(
     }
 }
 
+/// The project inputs [`local_manifest_drift`] reads beside the lockfile.
+#[derive(Clone, Copy)]
+pub(super) struct LocalDriftProject<'a> {
+    pub cwd: &'a Path,
+    pub manifest: &'a aube_manifest::PackageJson,
+    pub manifests: &'a [(String, aube_manifest::PackageJson)],
+    pub ws_config: &'a aube_manifest::workspace::WorkspaceConfig,
+    /// The extensions the resolver applies to each local package's manifest.
+    pub package_extensions: &'a [aube_resolver::PackageExtension],
+}
+
 /// Drift between a `file:` / `portal:` package's own manifest and its locked
 /// dependencies. The importer comparison sees only the specifier, which reads
 /// the same after the package behind it changes.
@@ -521,13 +529,16 @@ fn package_extensions_drift(
 fn local_manifest_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
-    cwd: &Path,
-    manifest: &aube_manifest::PackageJson,
-    manifests: &[(String, aube_manifest::PackageJson)],
-    ws_config: &aube_manifest::workspace::WorkspaceConfig,
-    package_extensions: &[aube_resolver::PackageExtension],
+    project: &LocalDriftProject<'_>,
     frozen: bool,
 ) -> DriftStatus {
+    let LocalDriftProject {
+        cwd,
+        manifest,
+        manifests,
+        ws_config,
+        package_extensions,
+    } = *project;
     if !matches!(kind, LockfileKind::Aube | LockfileKind::Pnpm) {
         return DriftStatus::Fresh;
     }
@@ -560,24 +571,11 @@ fn local_manifest_drift(
 pub(super) fn frozen_accepted_local_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
-    cwd: &Path,
-    manifest: &aube_manifest::PackageJson,
-    manifests: &[(String, aube_manifest::PackageJson)],
-    ws_config: &aube_manifest::workspace::WorkspaceConfig,
-    package_extensions: &[aube_resolver::PackageExtension],
+    project: &LocalDriftProject<'_>,
 ) -> bool {
     frozen_accepts_local_drift(kind)
         && matches!(
-            local_manifest_drift(
-                graph,
-                kind,
-                cwd,
-                manifest,
-                manifests,
-                ws_config,
-                package_extensions,
-                true
-            ),
+            local_manifest_drift(graph, kind, project, true),
             DriftStatus::Stale { .. }
         )
 }
@@ -645,6 +643,13 @@ pub(super) fn select_lockfile_result(
         package_extensions,
         member_lockfiles,
     } = input;
+    let local_project = LocalDriftProject {
+        cwd,
+        manifest,
+        manifests,
+        ws_config,
+        package_extensions,
+    };
     if !lockfile_enabled {
         tracing::debug!("lockfile=false: skipping lockfile parse, re-resolving");
         return Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf())));
@@ -715,16 +720,8 @@ pub(super) fn select_lockfile_result(
                     ));
                 }
                 if !frozen_accepts_local_drift(kind)
-                    && let DriftStatus::Stale { reason } = local_manifest_drift(
-                        graph,
-                        kind,
-                        cwd,
-                        manifest,
-                        manifests,
-                        ws_config,
-                        package_extensions,
-                        true,
-                    )
+                    && let DriftStatus::Stale { reason } =
+                        local_manifest_drift(graph, kind, &local_project, true)
                 {
                     return Err(miette!(
                         code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
@@ -809,11 +806,7 @@ pub(super) fn select_lockfile_result(
                                         DriftStatus::Fresh => local_manifest_drift(
                                             graph,
                                             *kind,
-                                            cwd,
-                                            manifest,
-                                            manifests,
-                                            ws_config,
-                                            package_extensions,
+                                            &local_project,
                                             false,
                                         ),
                                         stale => stale,

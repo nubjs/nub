@@ -1456,11 +1456,13 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             resolve::frozen_accepted_local_drift(
                 graph,
                 *kind,
-                &cwd,
-                &manifest,
-                &manifests,
-                &ws_config_shared,
-                &dependency_policy.package_extensions,
+                &resolve::LocalDriftProject {
+                    cwd: &cwd,
+                    manifest: &manifest,
+                    manifests: &manifests,
+                    ws_config: &ws_config_shared,
+                    package_extensions: &dependency_policy.package_extensions,
+                },
             )
         });
 
