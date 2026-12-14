@@ -147,14 +147,14 @@ fn package_drift(
                     "{name} moved between dependencies and optionalDependencies"
                 ));
             }
-            // A name the workspace also holds may be linked to the member, whatever the spec.
-            Some(_) if context.workspace_packages.contains(name) => {}
             Some(locked) => {
                 let child = graph
                     .packages
                     .get(&format!("{name}@{locked}"))
                     .and_then(|child| child.local_source.as_ref());
-                if !locks_spec(spec, locked, child)
+                // A name the workspace also holds may be linked to the member instead, so
+                // only a `file:` path is held against it.
+                if (!context.workspace_packages.contains(name) && !locks_spec(spec, locked, child))
                     || directory.as_deref().is_some_and(|directory| {
                         path_moved(spec, child, directory, context.project_root)
                     })
@@ -299,13 +299,14 @@ mod tests {
         locked: &[(&str, &str)],
         overrides: &[(&str, &str)],
     ) -> Option<String> {
-        drift_from(manifest, locked, overrides, |_| {})
+        drift_from(manifest, locked, overrides, &[], |_| {})
     }
 
     fn drift_from(
         manifest: &str,
         locked: &[(&str, &str)],
         overrides: &[(&str, &str)],
+        workspace: &[&str],
         edit: impl FnOnce(&mut LockfileGraph),
     ) -> Option<String> {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -340,7 +341,7 @@ mod tests {
             package_extensions: &[],
             overrides: &overrides,
             ignored_optional: &BTreeSet::new(),
-            workspace_packages: &BTreeSet::new(),
+            workspace_packages: &workspace.iter().map(ToString::to_string).collect(),
             frozen: false,
         };
         let result = local_dependency_drift(&graph, &context);
@@ -369,14 +370,21 @@ mod tests {
             &[],
         );
         assert!(section.unwrap().contains("moved between"));
-        let range = drift_from(r#"{"peerDependencies":{"p":">=1"}}"#, &[], &[], |graph| {
-            let dep = graph.packages.get_mut("dep@file+x").unwrap();
-            dep.peer_dependencies.insert("p".into(), "^1".into());
-        });
+        let range = drift_from(
+            r#"{"peerDependencies":{"p":">=1"}}"#,
+            &[],
+            &[],
+            &[],
+            |graph| {
+                let dep = graph.packages.get_mut("dep@file+x").unwrap();
+                dep.peer_dependencies.insert("p".into(), "^1".into());
+            },
+        );
         assert!(range.unwrap().contains("changed to >=1"));
         let source = drift_from(
             r#"{"dependencies":{"a":"^1.0.0"}}"#,
             &[("a", "file+y")],
+            &[],
             &[],
             |graph| {
                 graph.packages.insert(
@@ -389,6 +397,26 @@ mod tests {
             },
         );
         assert!(source.unwrap().contains("a: manifest says ^1.0.0"));
+    }
+
+    #[test]
+    fn a_workspace_member_of_the_same_name_does_not_hide_a_moved_path() {
+        let moved = drift_from(
+            r#"{"dependencies":{"a":"file:../other"}}"#,
+            &[("a", "file+y")],
+            &[],
+            &["a"],
+            |graph| {
+                graph.packages.insert(
+                    "a@file+y".into(),
+                    LockedPackage {
+                        local_source: Some(LocalSource::Directory(PathBuf::from("vendor/a"))),
+                        ..Default::default()
+                    },
+                );
+            },
+        );
+        assert!(moved.unwrap().contains("a: manifest says file:../other"));
     }
 
     /// A false positive re-resolves on every install and fails every frozen one, so each
