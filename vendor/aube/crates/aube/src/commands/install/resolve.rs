@@ -211,6 +211,19 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                     && matches!(g.check_catalogs_drift(workspace_catalogs), DriftStatus::Fresh)
                     && matches!(g.check_required_entries(k), DriftStatus::Fresh)
                     && matches!(
+                        local_manifest_drift(
+                            g,
+                            k,
+                            cwd,
+                            manifest,
+                            manifests,
+                            ws_config,
+                            &dependency_policy.package_extensions,
+                            false
+                        ),
+                        DriftStatus::Fresh
+                    )
+                    && matches!(
                         g.check_patched_dependencies_drift(
                             k,
                             &effective_patch_paths,
@@ -475,6 +488,9 @@ pub(super) struct SelectLockfileInput<'a> {
     /// embedder to catch a packageExtensions edit; see
     /// [`package_extensions_drift`].
     pub effective_package_extensions_checksum: Option<String>,
+    /// The extensions the resolver applies, which [`local_manifest_drift`]
+    /// applies to each local package's manifest before comparing it.
+    pub package_extensions: &'a [aube_resolver::PackageExtension],
     /// Fold each workspace member's own lockfile into the parsed graph
     /// (`sharedWorkspaceLockfile=false`).
     pub member_lockfiles: bool,
@@ -492,6 +508,84 @@ fn package_extensions_drift(
     } else {
         DriftStatus::Fresh
     }
+}
+
+/// Drift between a `file:` / `portal:` package's own manifest and its locked
+/// dependencies. The importer comparison sees only the specifier, which reads
+/// the same after the package behind it changes.
+///
+/// Only the pnpm format (`pnpm-lock.yaml` and `nub.lock`) is compared, because
+/// a re-resolve can answer drift there. Bun keeps the recorded entry when such
+/// a manifest changes, the npm writer does not record a linked directory's
+/// dependency list, and nub does not write classic `yarn.lock`.
+fn local_manifest_drift(
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+    cwd: &Path,
+    manifest: &aube_manifest::PackageJson,
+    manifests: &[(String, aube_manifest::PackageJson)],
+    ws_config: &aube_manifest::workspace::WorkspaceConfig,
+    package_extensions: &[aube_resolver::PackageExtension],
+    frozen: bool,
+) -> DriftStatus {
+    if !matches!(kind, LockfileKind::Aube | LockfileKind::Pnpm) {
+        return DriftStatus::Fresh;
+    }
+    let mut overrides = manifest.overrides_map();
+    overrides.extend(ws_config.overrides.clone());
+    overrides.extend(graph.overrides.clone());
+    let mut ignored_optional = manifest.pnpm_ignored_optional_dependencies();
+    ignored_optional.extend(ws_config.ignored_optional_dependencies.iter().cloned());
+    ignored_optional.extend(graph.ignored_optional_dependencies.iter().cloned());
+    let workspace_packages = manifests
+        .iter()
+        .filter_map(|(_, member)| member.name.clone())
+        .collect();
+    let context = aube_resolver::LocalDependencyContext {
+        project_root: cwd,
+        package_extensions,
+        overrides: &overrides,
+        ignored_optional: &ignored_optional,
+        workspace_packages: &workspace_packages,
+        frozen,
+    };
+    match aube_resolver::local_dependency_drift(graph, &context) {
+        Some(reason) => DriftStatus::Stale { reason },
+        None => DriftStatus::Fresh,
+    }
+}
+
+/// Whether the `--frozen-lockfile` install of `graph` went ahead although a
+/// local package had moved on from it.
+pub(super) fn frozen_accepted_local_drift(
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+    cwd: &Path,
+    manifest: &aube_manifest::PackageJson,
+    manifests: &[(String, aube_manifest::PackageJson)],
+    ws_config: &aube_manifest::workspace::WorkspaceConfig,
+    package_extensions: &[aube_resolver::PackageExtension],
+) -> bool {
+    frozen_accepts_local_drift(kind)
+        && matches!(
+            local_manifest_drift(
+                graph,
+                kind,
+                cwd,
+                manifest,
+                manifests,
+                ws_config,
+                package_extensions,
+                true
+            ),
+            DriftStatus::Stale { .. }
+        )
+}
+
+/// Whether `--frozen-lockfile` installs a lockfile whose local packages have
+/// drifted, as pnpm up to 10 does. pnpm 11 refuses it.
+fn frozen_accepts_local_drift(kind: LockfileKind) -> bool {
+    kind == LockfileKind::Pnpm && aube_util::engine_context().frozen_accepts_local_drift
 }
 
 /// The existing-graph hint handed to the resolver, or `None` to withhold it.
@@ -548,6 +642,7 @@ pub(super) fn select_lockfile_result(
         lockfile_pre_parse,
         revalidate_release_policy,
         effective_package_extensions_checksum,
+        package_extensions,
         member_lockfiles,
     } = input;
     if !lockfile_enabled {
@@ -617,6 +712,24 @@ pub(super) fn select_lockfile_result(
                         code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
                         "lockfile is broken: {reason}\n\
                          help: run without --frozen-lockfile to repair it"
+                    ));
+                }
+                if !frozen_accepts_local_drift(kind)
+                    && let DriftStatus::Stale { reason } = local_manifest_drift(
+                        graph,
+                        kind,
+                        cwd,
+                        manifest,
+                        manifests,
+                        ws_config,
+                        package_extensions,
+                        true,
+                    )
+                {
+                    return Err(miette!(
+                        code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+                        "lockfile is out of date with a local dependency: {reason}\n\
+                         help: run without --frozen-lockfile to update the lockfile"
                     ));
                 }
                 // Same hard-fail for patch-config drift — pnpm rejects
@@ -689,10 +802,22 @@ pub(super) fn select_lockfile_result(
                                     &effective_patch_paths,
                                     &effective_patch_hashes,
                                 ) {
-                                    DriftStatus::Fresh => package_extensions_drift(
+                                    DriftStatus::Fresh => match package_extensions_drift(
                                         graph,
                                         effective_package_extensions_checksum.as_deref(),
-                                    ),
+                                    ) {
+                                        DriftStatus::Fresh => local_manifest_drift(
+                                            graph,
+                                            *kind,
+                                            cwd,
+                                            manifest,
+                                            manifests,
+                                            ws_config,
+                                            package_extensions,
+                                            false,
+                                        ),
+                                        stale => stale,
+                                    },
                                     stale => stale,
                                 },
                                 stale => stale,

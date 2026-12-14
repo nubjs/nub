@@ -1,9 +1,9 @@
 use crate::{Error, PackageIndex, Store, StoredFile};
 use std::path::Path;
 
-/// Deterministic fingerprint of a directory imported as a `file:` package.
+/// Deterministic fingerprint of what a `file:` package points at.
 ///
-/// This deliberately mirrors [`Store::import_directory`]: `.git` and
+/// A tarball is its one file. A directory deliberately mirrors [`Store::import_directory`]: `.git` and
 /// `node_modules` directories are skipped, non-files are ignored, and each
 /// relative path, content hash, and executable bit contributes to the result.
 /// The install freshness check uses it without writing the files to the CAS.
@@ -81,11 +81,22 @@ fn metadata_fingerprint(entries: &[DirectoryFileFingerprint]) -> String {
 }
 
 fn collect_directory_fingerprints(
-    dir: &Path,
+    source: &Path,
     hash_content: bool,
 ) -> Result<Vec<DirectoryFileFingerprint>, Error> {
     let mut entries = Vec::new();
-    collect_directory_fingerprints_recursive(dir, dir, hash_content, &mut entries)?;
+    if source.is_file() {
+        let metadata = std::fs::metadata(source)
+            .map_err(|e| Error::Tar(format!("metadata {}: {e}", source.display())))?;
+        entries.push(fingerprint_file(
+            source,
+            String::new(),
+            &metadata,
+            hash_content,
+        )?);
+    } else {
+        collect_directory_fingerprints_recursive(source, source, hash_content, &mut entries)?;
+    }
     Ok(entries)
 }
 
@@ -118,42 +129,51 @@ fn collect_directory_fingerprints_recursive(
         let metadata = entry
             .metadata()
             .map_err(|e| Error::Tar(format!("metadata {}: {e}", path.display())))?;
-        let content_hash = if hash_content {
-            let content = std::fs::read(&path)
-                .map_err(|e| Error::Tar(format!("read {}: {e}", path.display())))?;
-            Some(blake3::hash(&content).to_hex().to_string())
-        } else {
-            None
-        };
-        #[cfg(unix)]
-        let executable = {
-            use std::os::unix::fs::PermissionsExt;
-            metadata.permissions().mode() & 0o111 != 0
-        };
-        #[cfg(not(unix))]
-        let executable = false;
         let rel = path
             .strip_prefix(base)
             .map_err(|e| Error::Tar(format!("strip_prefix: {e}")))?
             .to_string_lossy()
             .replace('\\', "/");
-        let modified = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-        let (mtime_secs, mtime_nanos) = modified
-            .map(|duration| (duration.as_secs() as i64, duration.subsec_nanos()))
-            .unwrap_or((0, 0));
-        entries.push(DirectoryFileFingerprint {
-            path: rel,
-            content_hash,
-            executable,
-            size: metadata.len(),
-            mtime_secs,
-            mtime_nanos,
-        });
+        entries.push(fingerprint_file(&path, rel, &metadata, hash_content)?);
     }
     Ok(())
+}
+
+fn fingerprint_file(
+    path: &Path,
+    rel: String,
+    metadata: &std::fs::Metadata,
+    hash_content: bool,
+) -> Result<DirectoryFileFingerprint, Error> {
+    let content_hash = if hash_content {
+        let content =
+            std::fs::read(path).map_err(|e| Error::Tar(format!("read {}: {e}", path.display())))?;
+        Some(blake3::hash(&content).to_hex().to_string())
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = false;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+    let (mtime_secs, mtime_nanos) = modified
+        .map(|duration| (duration.as_secs() as i64, duration.subsec_nanos()))
+        .unwrap_or((0, 0));
+    Ok(DirectoryFileFingerprint {
+        path: rel,
+        content_hash,
+        executable,
+        size: metadata.len(),
+        mtime_secs,
+        mtime_nanos,
+    })
 }
 
 impl Store {

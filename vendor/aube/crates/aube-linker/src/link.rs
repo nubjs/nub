@@ -236,14 +236,17 @@ impl Linker {
                 continue;
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
-            // `file:` directories and portals are mutable while their
-            // dep_path is intentionally stable (it identifies the source
-            // path, not one generation of its contents). A full install has
-            // just re-imported the current tree, so replace the existing
+            // `file:` directories, tarballs and portals are mutable while
+            // their dep_path is intentionally stable (it identifies the
+            // source path, not one generation of its contents). A full
+            // install has just re-imported them, so replace the existing
             // materialization instead of treating the path-keyed entry as a
             // cache hit. The install-state warm path prevents this work when
             // the source fingerprint is unchanged.
-            if matches!(local, LocalSource::Directory(_) | LocalSource::Portal(_)) {
+            if matches!(
+                local,
+                LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Portal(_)
+            ) {
                 try_remove_entry(&aube_entry);
                 if aube_entry.exists() {
                     return Err(Error::Io(
@@ -822,7 +825,10 @@ impl Linker {
                 continue;
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
-            if matches!(local, LocalSource::Directory(_) | LocalSource::Portal(_)) {
+            if matches!(
+                local,
+                LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Portal(_)
+            ) {
                 try_remove_entry(&aube_entry);
                 if aube_entry.exists() {
                     return Err(Error::Io(

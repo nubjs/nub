@@ -1203,6 +1203,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 revalidate_release_policy,
                 effective_package_extensions_checksum: effective_package_extensions_checksum
                     .clone(),
+                package_extensions: &dependency_policy.package_extensions,
                 member_lockfiles,
             })? {
                 Ok(_) => {}
@@ -1447,8 +1448,21 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         lockfile_pre_parse: lockfile_pre_parse.as_ref(),
         revalidate_release_policy,
         effective_package_extensions_checksum,
+        package_extensions: &dependency_policy.package_extensions,
         member_lockfiles,
     })?;
+    let local_drift_accepted = matches!(mode, FrozenMode::Frozen)
+        && lockfile_result.as_ref().is_ok_and(|(graph, kind)| {
+            resolve::frozen_accepted_local_drift(
+                graph,
+                *kind,
+                &cwd,
+                &manifest,
+                &manifests,
+                &ws_config_shared,
+                &dependency_policy.package_extensions,
+            )
+        });
 
     // Deprecation messages from freshly-resolved packages. Only the
     // no-lockfile branch below populates this; the lockfile-reuse branch
@@ -3410,6 +3424,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             !has_workspace || link_all_workspace_importers,
             &relinked_importers,
         ),
+        local_drift_accepted,
         dep_selection: opts.dep_selection,
         cli_flags: &opts.cli_flags,
         cached_count,
