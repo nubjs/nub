@@ -9,16 +9,17 @@ use std::path::Path;
 use std::process::Command;
 
 /// Runs under the `node` on `PATH`. Node's parser is reachable with
-/// `--expose-internals` from 26 on; below that only the JavaScript side is checked.
+/// `--expose-internals` from 26.11 on (CI's latest-26 leg); below that only the
+/// JavaScript side is checked.
 const SCRIPT: &str = r#"
 const [grammarPath, vectorsPath] = process.argv.slice(1);
 const grammar = require(grammarPath);
 const vectors = require(vectorsPath);
 let nodeParse = null;
 try { nodeParse = require("internal/options").parseNodeOptionsEnvVar ?? null; } catch {}
-const major = Number(process.versions.node.split(".")[0]);
+const [major, minor] = process.versions.node.split(".").map(Number);
 const failures = [];
-if (!nodeParse && major >= 26) failures.push(`Node ${process.version} no longer exposes parseNodeOptionsEnvVar`);
+if (!nodeParse && (major > 26 || (major === 26 && minor >= 11))) failures.push(`Node ${process.version} no longer exposes parseNodeOptionsEnvVar`);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 for (const { input, tokens, error } of vectors) {
   const ours = grammar.splitNodeOptions(input);

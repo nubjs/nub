@@ -1671,7 +1671,6 @@
       "stdout": "string function 1",
       "since": "22.15.0",
       "nodes": [
-        "22.22.2",
         "24.8.0"
       ]
     }
