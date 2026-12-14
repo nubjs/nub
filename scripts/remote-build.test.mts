@@ -1,5 +1,5 @@
 // Tests for scripts/remote-build.ts — the two contracts that fail SILENTLY if broken,
-// plus arg handling. Pure functions only (no gcloud, no ssh, no VM).
+// plus arg and project handling. No gcloud, ssh, or VM.
 // Run: node --test scripts/remote-build.test.mts
 //
 // The silent-failure modes these exist to pin:
@@ -10,8 +10,28 @@
 //      were real bugs during development.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { parseArgs, jobScript as rawJobScript, instanceCreateArgs, filterSourceFiles, rsyncPushArgs, placementCandidates, isStray, remoteJobCommand, sshArgs, sshCommand, vmKeyPath, bootReason, finishedJobExitCode } from "./remote-build.ts";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseArgs, jobScript as rawJobScript, instanceCreateArgs, filterSourceFiles, rsyncPushArgs, placementCandidates, isStray, remoteJobCommand, sshArgs, sshCommand, vmKeyPath, bootReason, finishedJobExitCode, readProject } from "./remote-build.ts";
+
+void test("builders require exactly one valid project ID in the clone's local config", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "nub-builder-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const env = { ...process.env, GIT_COMMON_DIR: undefined };
+  const git = (...args: string[]) => execFileSync("git", ["--git-dir=.git", ...args], { cwd, env });
+  git("init", "-q");
+  assert.throws(() => readProject(cwd), /git config --local .*nub\.gcloudProject/);
+  git("config", "--local", "nub.gcloudProject", " ");
+  assert.throws(() => readProject(cwd), /nub\.gcloudProject/);
+  git("config", "--local", "nub.gcloudProject", "example-builds");
+  assert.equal(readProject(cwd), "example-builds");
+  const nested = mkdtempSync(join(cwd, "copy-"));
+  assert.throws(() => readProject(nested), /nub\.gcloudProject/);
+  git("config", "--local", "--add", "nub.gcloudProject", "other-builds");
+  assert.throws(() => readProject(cwd), /nub\.gcloudProject/);
+});
 
 function jobScript(...args: Parameters<typeof rawJobScript>): string {
   const script = rawJobScript(...args);
@@ -194,7 +214,7 @@ void test("filterSourceFiles drops entries missing from the worktree and de-dupe
 for (const [label, terminate, spot] of [["builder", "DELETE", true], ["image bake", "STOP", false]] as const) {
   void test(`the ${label} VM terminates server-side, so a SIGKILLed launcher cannot orphan it`, () => {
     const args = instanceCreateArgs("v1", "ssh-ed25519 KEY", {
-      machine: "c3-standard-8", zone: "us-central1-a", onDemand: !spot, fromImage: spot, terminate,
+      project: "example-builds", machine: "c3-standard-8", zone: "us-central1-a", onDemand: !spot, fromImage: spot, terminate,
     });
     assert.ok(args.includes("--max-run-duration"), "missing the server-side TTL");
     const idx = args.indexOf("--instance-termination-action");
@@ -211,8 +231,11 @@ for (const [label, terminate, spot] of [["builder", "DELETE", true], ["image bak
 // A builder must DELETE (a merely-stopped VM still bills its disk); the bake must STOP,
 // because the very next thing it does is image that disk.
 void test("a builder deletes itself but the bake only stops, so its disk survives imaging", () => {
-  const b = instanceCreateArgs("b", "K", { machine: "c3-standard-8", zone: "z", onDemand: false, fromImage: true, terminate: "DELETE" });
-  const k = instanceCreateArgs("k", "K", { machine: "c3-standard-8", zone: "z", onDemand: true, fromImage: false, terminate: "STOP" });
+  const target = { project: "example-builds", machine: "c3-standard-8", zone: "z" };
+  const b = instanceCreateArgs("b", "K", { ...target, onDemand: false, fromImage: true, terminate: "DELETE" });
+  const k = instanceCreateArgs("k", "K", { ...target, onDemand: true, fromImage: false, terminate: "STOP" });
+  assert.equal(b[b.indexOf("--image-project") + 1], target.project);
+  assert.equal(k[k.indexOf("--image-project") + 1], "ubuntu-os-cloud");
   assert.equal(b[b.indexOf("--instance-termination-action") + 1], "DELETE");
   assert.equal(k[k.indexOf("--instance-termination-action") + 1], "STOP");
   assert.notEqual(

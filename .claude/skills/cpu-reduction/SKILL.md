@@ -15,7 +15,7 @@ metadata:
 
 # CPU / disk reduction — clear build & test residue
 
-The maintainer's Mac is 10 CPUs / 64 GiB. Three residue families need different treatment — diagnose by symptom before sweeping.
+Diagnose by symptom before clearing build or test residue:
 
 | Family | Symptom | Cost | Cause |
 | --- | --- | --- | --- |
@@ -31,7 +31,7 @@ The maintainer's Mac is 10 CPUs / 64 GiB. Three residue families need different 
 
 ```sh
 uptime                                   # load; the 1-min figure LAGS — see §7
-sysctl -n hw.ncpu vm.swapusage
+sysctl hw.ncpu hw.memsize vm.swapusage
 memory_pressure | grep -i "free percentage"
 df -h ~/.cache                            # disk — worktree target/ dirs live here
 ps -Ao pid,ppid,pgid,%cpu,%mem,rss,etime,state,comm -r | head -40
@@ -131,7 +131,7 @@ Orphans are `PPID=1`:
 ps -Ao pid=,ppid=,%cpu=,rss=,etime=,command= | awk '$2==1' \
   | grep -Ei 'nvm/versions/node|/bin/tsx|esbuild --service|cache/nub/worktrees|tsc -b -w'
 # what it totals
-ps -Ao ppid=,user=,rss=,command= | awk '$1==1 && $2=="colinmcd94"' \
+ps -Ao ppid=,uid=,rss=,command= | awk -v uid="$(id -u)" '$1==1 && $2==uid' \
   | grep -Ei 'nvm/versions/node|/bin/tsx|esbuild --service|cache/nub/worktrees|tsc -b -w' \
   | awk '{s+=$3; n++} END {printf "count=%d  RSS=%.2f GB\n", n, s/1048576}'
 ```

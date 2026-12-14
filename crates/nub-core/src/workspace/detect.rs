@@ -513,12 +513,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // The pullfrog vector (detect.rs): `workspace_root` also depends on the
-    // PRESENCE of `pnpm-lock.yaml`/`pnpm-workspace.yaml`, not just package.json
-    // mtime/size. An install creating a `pnpm-lock.yaml` (with the
-    // pnpm-workspace.yaml already there) flips the dir into the workspace root —
-    // WITHOUT touching package.json. The memo must invalidate on that, or it
-    // serves a stale `workspace_root: None`.
+    // Adding pnpm-lock.yaml beside pnpm-workspace.yaml can turn a directory
+    // into a workspace root without changing package.json.
     #[test]
     fn pnpm_lock_appearing_invalidates_the_memo() {
         // fixture() writes both package.json AND pnpm-workspace.yaml, but no

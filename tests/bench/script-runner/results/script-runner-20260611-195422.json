@@ -1,7 +1,7 @@
 {
   "results": [
     {
-      "command": "cd '/tmp/nub-script-runner-bench-yvZDch' && /Users/colinmcd94/Documents/projects/dun/target/release/nub run noop",
+      "command": "target/release/nub run noop",
       "mean": 0.060217666146666675,
       "stddev": 0.0012294932007930472,
       "median": 0.06020415248,
@@ -21,7 +21,7 @@
       ]
     },
     {
-      "command": "cd '/tmp/nub-script-runner-bench-yvZDch' && pnpm run noop",
+      "command": "pnpm run noop",
       "mean": 0.4228203748133333,
       "stddev": 0.0033275077688559008,
       "median": 0.42287540248,
@@ -41,7 +41,7 @@
       ]
     },
     {
-      "command": "cd '/tmp/nub-script-runner-bench-yvZDch' && corepack pnpm run noop",
+      "command": "corepack pnpm run noop",
       "mean": 0.4322754441466667,
       "stddev": 0.004793489309884017,
       "median": 0.43480665248,
