@@ -1750,8 +1750,8 @@ export function noteRuntimeV8FlagSource(result) {
   return result;
 }
 
-// A user polarity counts under any spelling V8 reads: `_` for `-`, and `--nox` as
-// well as `--no-x`. That takes the option grammar, which loads with the builtins:
+// A user polarity counts under any spelling V8 reads (`v8Flag`). That takes the
+// option grammar, which loads with the builtins:
 // already, on the fast tier, and from floor-builtin's setter on the floor, which
 // still runs before Node compiles an eval string.
 function armRuntimeV8Flags() {
@@ -1760,12 +1760,13 @@ function armRuntimeV8Flags() {
   const [stampedVersion, ...flags] = raw.split(" ").filter(Boolean);
   if (stampedVersion !== process.versions.node) return;
   const execArgv = Array.isArray(process.execArgv) ? process.execArgv : [];
-  const given = execArgv.map((arg) => typeof arg === "string" ? nodeOptions.optionName(arg) : arg);
-  const userSet = (flag) => {
-    const name = flag.slice(2);
-    return given.includes(flag) || given.includes(`--no-${name}`) || given.includes(`--no${name}`);
-  };
-  const armed = flags.filter((flag) => Object.hasOwn(RUNTIME_V8_FLAG_DETECTORS, flag) && !userSet(flag));
+  const given = [];
+  for (let i = 0; i < execArgv.length; i++) {
+    const flag = nodeOptions.v8Flag(execArgv[i]);
+    if (flag !== null) given.push(flag.name);
+  }
+  const armed = flags.filter((flag) =>
+    Object.hasOwn(RUNTIME_V8_FLAG_DETECTORS, flag) && !given.includes(nodeOptions.v8Flag(flag).name));
   if (armed.length > 0) {
     pendingRuntimeV8Flags = armed;
     const evalSource = evalSourceFromExecArgv(execArgv);

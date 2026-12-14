@@ -3958,6 +3958,22 @@ pub fn option_enabled<S: AsRef<str>>(args: impl IntoIterator<Item = S>, name: &s
     on
 }
 
+/// A V8 flag as V8's own parser reads it (`SplitArgument`, deps/v8/src/flags/flags.cc):
+/// its name, `_` read as `-` and without `--`, and whether it is negated. One or two
+/// leading dashes, and `no` with or without a `-` after it, so `-nojs-x`,
+/// `--no_js_x` and `--no-js-x` all turn `js-x` off. `None` for an argument that is
+/// not a flag. Twin of `v8Flag` in runtime/node-options.cjs.
+pub fn v8_flag(arg: &str) -> Option<(String, bool)> {
+    let rest = arg.strip_prefix('-')?;
+    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    let (rest, negated) = match rest.strip_prefix("no") {
+        Some(after) => (after.strip_prefix(['-', '_']).unwrap_or(after), true),
+        None => (rest, false),
+    };
+    let name = rest.split_once('=').map_or(rest, |(name, _)| name);
+    Some((name.replace('_', "-"), negated))
+}
+
 /// The `NODE_OPTIONS` `cmd` will start with: its own setting, or else this process's.
 fn effective_node_options(cmd: &Command) -> Option<String> {
     match cmd
@@ -4733,6 +4749,13 @@ mod tests {
         for case in vectors["names"].as_array().unwrap() {
             let arg = case["arg"].as_str().unwrap();
             assert_eq!(option_name(arg), case["name"].as_str().unwrap(), "{arg:?}");
+        }
+        for case in vectors["v8"].as_array().unwrap() {
+            let arg = case["arg"].as_str().unwrap();
+            let expected = case["name"]
+                .as_str()
+                .map(|name| (name.to_string(), case["negated"].as_bool().unwrap()));
+            assert_eq!(v8_flag(arg), expected, "{arg:?}");
         }
         for case in vectors["enabled"].as_array().unwrap() {
             let args: Vec<String> = serde_json::from_value(case["args"].clone()).unwrap();

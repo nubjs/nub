@@ -108,6 +108,27 @@ function optionEnabled(args, name, initial) {
   return value;
 }
 
+// A V8 flag as V8's own parser reads it (`SplitArgument`, deps/v8/src/flags/flags.cc):
+// `{ name, negated }`, the name with `_` read as `-` and without `--`. One or two
+// leading dashes, and `no` with or without a `-` after it, so `-nojs-x`,
+// `--no_js_x` and `--no-js-x` all turn `js-x` off. `null` for an argument that is
+// not a flag.
+function v8Flag(arg) {
+  if (typeof arg !== "string" || !StringPrototypeStartsWith(arg, "-")) return null;
+  let rest = StringPrototypeSlice(arg, StringPrototypeStartsWith(arg, "--") ? 2 : 1);
+  let negated = false;
+  if (StringPrototypeStartsWith(rest, "no")) {
+    rest = StringPrototypeSlice(rest, 2);
+    if (StringPrototypeStartsWith(rest, "-") || StringPrototypeStartsWith(rest, "_")) {
+      rest = StringPrototypeSlice(rest, 1);
+    }
+    negated = true;
+  }
+  const eq = StringPrototypeIndexOf(rest, "=");
+  const name = eq < 0 ? rest : StringPrototypeSlice(rest, 0, eq);
+  return { name: StringPrototypeReplaceAll(name, "_", "-"), negated };
+}
+
 // The options that start an async ESM loader. `--loader` is `--experimental-loader`.
 const LOADER_OPTIONS = new Set(["--import", "--loader", "--experimental-loader"]);
 
@@ -117,5 +138,6 @@ module.exports = {
   optionName,
   optionValues,
   optionEnabled,
+  v8Flag,
   LOADER_OPTIONS,
 };

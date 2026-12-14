@@ -1,5 +1,5 @@
 //! Nub reads Node options through one grammar on each side: the launcher's
-//! `split_node_options`, `option_name` and `option_enabled` (Rust), and
+//! `split_node_options`, `option_name`, `option_enabled` and `v8_flag` (Rust), and
 //! runtime/node-options.cjs (every preload, the standalone loader and transform-core).
 //! Both are checked against `node_options_vectors.json`; this test checks the
 //! JavaScript one against those vectors, and the NODE_OPTIONS cases against Node's own
@@ -28,6 +28,10 @@ for (const { arg, name } of vectors.names) {
 for (const { args, name, on } of vectors.enabled) {
   const ours = grammar.optionEnabled(args, name, false);
   if (ours !== on) failures.push(`optionEnabled(${JSON.stringify(args)}, ${JSON.stringify(name)}) = ${ours}`);
+}
+for (const { arg, name, negated } of vectors.v8) {
+  const ours = grammar.v8Flag(arg);
+  if (!same(ours, name === null ? null : { name, negated })) failures.push(`v8Flag(${JSON.stringify(arg)}) = ${JSON.stringify(ours)}`);
 }
 for (const { input, tokens, error } of vectors.split) {
   const ours = grammar.splitNodeOptions(input);

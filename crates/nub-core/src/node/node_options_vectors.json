@@ -176,5 +176,47 @@
       "name": "--preserve-symlinks",
       "on": false
     }
+  ],
+  "v8": [
+    {
+      "arg": "--js-defer-import-eval",
+      "name": "js-defer-import-eval",
+      "negated": false
+    },
+    {
+      "arg": "--no-js-defer-import-eval",
+      "name": "js-defer-import-eval",
+      "negated": true
+    },
+    {
+      "arg": "--no_js_defer_import_eval",
+      "name": "js-defer-import-eval",
+      "negated": true
+    },
+    {
+      "arg": "--nojs-defer-import-eval",
+      "name": "js-defer-import-eval",
+      "negated": true
+    },
+    {
+      "arg": "-nojs-defer-import-eval",
+      "name": "js-defer-import-eval",
+      "negated": true
+    },
+    {
+      "arg": "-no-js-defer-import-eval",
+      "name": "js-defer-import-eval",
+      "negated": true
+    },
+    {
+      "arg": "-js_defer_import_eval=1",
+      "name": "js-defer-import-eval",
+      "negated": false
+    },
+    {
+      "arg": "main.js",
+      "name": null,
+      "negated": null
+    }
   ]
 }

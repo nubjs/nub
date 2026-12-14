@@ -10,7 +10,9 @@
 //! own startup hygiene, not user-facing *features*, so they stay local.
 
 use super::feature_matrix::{self, Mitigation};
-use super::spawn::{node_options_token, option_name, parse_node_options, split_node_options};
+use super::spawn::{
+    node_options_token, option_name, parse_node_options, split_node_options, v8_flag,
+};
 use super::version::NodeVersion;
 
 /// Flags Nub injects on EVERY supported Node version where they are safe.
@@ -233,15 +235,15 @@ fn probed_v8_flags(
 }
 
 /// Whether `user_argv` already carries the V8 flag `flag` in either polarity, under any
-/// spelling V8 reads: `_` for `-`, and `--nox` as well as `--no-x`.
+/// spelling V8 reads (see [`v8_flag`]).
 fn user_supplied_either_polarity(user_argv: &[String], flag: &str) -> bool {
-    let flag = option_name(flag);
-    let bare = flag.trim_start_matches("--");
-    let negated = [format!("--no-{bare}"), format!("--no{bare}")];
-    user_argv.iter().any(|arg| {
-        let name = option_name(arg);
-        name == flag || negated.contains(&name)
-    })
+    let Some((name, _)) = v8_flag(flag) else {
+        return false;
+    };
+    user_argv
+        .iter()
+        .filter_map(|arg| v8_flag(arg))
+        .any(|(given, _)| given == name)
 }
 
 /// Whether the caller that injects experimental Web Storage must also tell its
@@ -939,6 +941,7 @@ mod tests {
             "--no-js-defer-import-eval",
             "--no-js_defer_import_eval",
             "--nojs-defer-import-eval",
+            "-no-js-defer-import-eval",
         ] {
             assert!(
                 runtime_inject_flags(None, &ver, &[supplied.to_string()]).is_empty(),
