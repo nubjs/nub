@@ -62,12 +62,12 @@ keyward --reason "nub: stop $NAME" -- \
 ## SSH
 
 - Connect as `nub`, not the local workstation user.
-- Keep interactive VM keys in `~/.cache/nub/vm-keys/<name>/`, separate from the keys that `remote-build --reap` cleans up.
+- Keep interactive VM keys in `~/.cache/nub/vm-keys/<project>/<zone>/<name>/`, separate from the keys that `remote-build --reap` cleans up. For an older VM, confirm which instance owns the original key before moving it. Never fall back to a key by name alone.
 - Use `-o IdentitiesOnly=yes -o IdentityAgent=none -i "$KEY"` for every `ssh` and `scp` call. The first option alone still consults the SSH agent.
 - **The external IP changes on every start** (no static IP reserved). Never hardcode it or trust a memory/skill note:
   ```sh
-  : "${NAME:?Select an instance}"
-  KEY=~/.cache/nub/vm-keys/$NAME/id_ed25519
+  KEY_DIR="$HOME/.cache/nub/vm-keys/${PROJECT:?}/${ZONE:?}/${NAME:?}"
+  KEY="$KEY_DIR/id_ed25519"
   SSH_OPTS=(-i "$KEY" -o IdentitiesOnly=yes -o IdentityAgent=none
             -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=15)
   IP=$(keyward --reason "nub: look up the address of $NAME" -- \
@@ -83,10 +83,10 @@ keyward --reason "nub: stop $NAME" -- \
 Reuse the key for an existing VM. On a new VM, add its public key to the instance metadata for the `nub` user:
 
 ```sh
-: "${NAME:?Select an instance}"
-KEY=~/.cache/nub/vm-keys/$NAME/id_ed25519
+KEY_DIR="$HOME/.cache/nub/vm-keys/${PROJECT:?}/${ZONE:?}/${NAME:?}"
+KEY="$KEY_DIR/id_ed25519"
 mkdir -p ~/.cache/nub/vm-keys && chmod 700 ~/.cache/nub/vm-keys
-mkdir -p -m 700 "$(dirname "$KEY")"
+mkdir -p -m 700 "$KEY_DIR"
 [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N "" -C "$NAME" -f "$KEY"
 chmod 600 "$KEY" "$KEY.pub"
 keyward --reason "nub: give $NAME a throwaway SSH key" -- \
@@ -131,13 +131,14 @@ Do it in ONE creation, with a startup script that installs sshd *and* provisions
 ```sh
 # The box's throwaway key, made first because the script below carries its public half.
 NAME=nub-win-tmp
-KEY=~/.cache/nub/vm-keys/$NAME/id_ed25519
+KEY_DIR="$HOME/.cache/nub/vm-keys/${PROJECT:?}/${ZONE:?}/${NAME:?}"
+KEY="$KEY_DIR/id_ed25519"
 mkdir -p ~/.cache/nub/vm-keys && chmod 700 ~/.cache/nub/vm-keys
-mkdir -p -m 700 "$(dirname "$KEY")"
+mkdir -p -m 700 "$KEY_DIR"
 [ -f "$KEY" ] || ssh-keygen -q -t ed25519 -N "" -C "$NAME" -f "$KEY"
 chmod 600 "$KEY" "$KEY.pub"
 
-cat > /tmp/win-ssh.ps1 <<PS
+cat > "$KEY_DIR/win-ssh.ps1" <<PS
 Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
 Set-Service -Name sshd -StartupType Automatic
 Start-Service sshd
@@ -157,7 +158,7 @@ PS
 
 # Run from the repo root. NOT optional: this is what powers the box off when it goes idle, and the
 # licence makes this the most expensive box shape in the project. Still delete it when the job is done.
-cat scripts/vm-idle/windows-startup.ps1 >> /tmp/win-ssh.ps1
+cat scripts/vm-idle/windows-startup.ps1 >> "$KEY_DIR/win-ssh.ps1"
 
 keyward --reason "nub: create the Windows VM $NAME" -- \
 gcloud compute instances create "$NAME" \
@@ -166,14 +167,14 @@ gcloud compute instances create "$NAME" \
   --image-family windows-2022 --image-project windows-cloud \
   --boot-disk-size 200GB --boot-disk-type pd-ssd \
   --no-service-account --no-scopes \
-  --metadata-from-file windows-startup-script-ps1=/tmp/win-ssh.ps1
+  --metadata-from-file "windows-startup-script-ps1=$KEY_DIR/win-ssh.ps1"
 ```
 
 - **Budget ~10-15 minutes** from `create` to first successful SSH; first boot plus sysprep is slow, and the startup script runs partway through it. Poll rather than waiting on one attempt.
 - **The default SSH shell is `cmd.exe`, not PowerShell.** A `;`-separated PowerShell one-liner dies with `Invalid argument/option - ';'`. Wrap it: `ssh … 'powershell -NoProfile -Command "…"'`.
 - **Disk: 200 GB.** The image is 50 GB and gcloud warns the root partition may need manual resizing; Server 2022 resized it automatically here (179 GB free on first login). A debug box that builds nub and installs npm trees fills a 50 GB disk.
 - **Read the serial console to confirm the script ran** — `get-serial-port-output … | grep windows-startup-script-ps1` shows each line's output, including `processed file: C:\ProgramData\ssh\administrators_authorized_keys`.
-- **Swapping the key on an EXISTING Windows box is unverified.** Its key lives in `administrators_authorized_keys`, written by the startup script above, not by `ssh-keys` metadata, so the Linux recipe does nothing there. The likely route is to replace the script with one carrying the new public half (`add-metadata … --metadata-from-file windows-startup-script-ps1=/tmp/win-ssh.ps1`) and reboot (`instances reset`), since GCE runs a Windows startup script on every boot and `Set-Content` overwrites the old key — but that has not been run. The measured path is a fresh box from this recipe.
+- **Swapping the key on an existing Windows box is unverified.** The startup script writes `administrators_authorized_keys` on boot. The Linux metadata recipe does not update that file. Use a fresh box for a new key.
 
 ### Running a LONG job (a cargo build) on a Windows box — use a scheduled task, and scp the script
 
@@ -212,9 +213,10 @@ Measured 2026-08-04, and the verdict did not give it away: a build-jail package 
 Delete only the disposable VM created for this job. Remove its key after deletion succeeds:
 
 ```sh
+KEY_DIR="$HOME/.cache/nub/vm-keys/${PROJECT:?}/${ZONE:?}/${NAME:?}"
 keyward --reason "nub: delete $NAME" -- \
   gcloud compute instances delete "${NAME:?}" --zone "${ZONE:?}" --project "${PROJECT:?}" --quiet &&
-  rm -rf "$HOME/.cache/nub/vm-keys/$NAME"
+  rm -f -- "$KEY_DIR/id_ed25519" "$KEY_DIR/id_ed25519.pub" "$KEY_DIR/win-ssh.ps1"
 ```
 
 Run each `gcloud` command directly through `keyward`. Use explicit project and zone flags, not saved defaults. If access is unavailable, follow the local operator instructions rather than signing in or widening permissions.
