@@ -14,7 +14,7 @@ Every performance figure on nubjs.com is a hand-generated SVG, not a charting li
 3. **The legend is left-aligned with the bar column, on its own line under the heading.** Everything at the top of a figure starts at the same x; a right-justified legend under left-justified text reads as misplaced.
 4. **Cut the words.** A heading of two or three words, a muted note of at most a version and the direction, row labels of one or two words. The post or the page supplies the context; the figure supplies the numbers. If a label needs a sentence, the row needs a better name.
 5. **Leave equal, generous side margins.** Size the bar column from the longest label and trailing note (`gutterFor`, `fitRight`), never a fixed gutter or padded labels. Use 56px at the sides and 30px above and below (`PAD_X`, `PAD_Y`). Check the raster: the leftmost label and rightmost note should sit the same distance from the edge.
-6. **A paired chart has no axis, tick marks, or tick labels.** Each group has its own scale, so ticks would not line up. Separate groups with spacing alone (`groupGap`). Put the unit in each bar’s value label (`66 req/s`, `1,763 Mloops/s`).
+6. **A paired chart has no axis, tick marks, or tick labels.** An axis would repeat the values already on the bars. Each group has its own scale, so ticks would not line up. Separate groups with spacing alone (`groupGap`). Put the unit in each bar’s value label (`66 req/s`, `1,763 Mloops/s`).
 
 A chart is the last step, never the first. The number comes from a benchmark under `tests/bench/` that survives the methodology in `AGENTS.md` and the `benchmarking` skill; the chart only draws it. **A figure built on numbers from a loaded machine is worse than no figure**, because it ships a claim nobody will re-check.
 

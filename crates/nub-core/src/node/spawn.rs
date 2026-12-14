@@ -1480,8 +1480,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         //
         // nub ALWAYS injects it on the band where it is the enabling mechanism (Node
         // 22.4 through <25, i.e. `webstorage_flag_needed`), regardless of whether the
-        // user opted into localStorage persistence (the maintainer, 2026-06-15: "a flag
-        // that we inject no matter what"). On that band `sessionStorage` needs ONLY the
+        // user opted into localStorage persistence. On that band sessionStorage needs ONLY the
         // flag (no file) — gating it behind a `--localstorage-file` opt-in wrongly broke
         // out-of-the-box sessionStorage. So inject unconditionally in-band; this makes
         // sessionStorage work everywhere on 22.4–24 and installs the `localStorage`
