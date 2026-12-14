@@ -301,7 +301,7 @@ nub: dependencies may be out of date (`chalk` is not installed).
 Run `nub install`.
 ```
 
-The check reads a tree from any installer, and it also runs before `nub <file>`, `nub exec`, and `nubx`. Nub does not install anything here; run `nub install` when the warning appears.
+The check reads a tree from any installer, and it also runs before `nub <file>`, `nub exec`, and `nubx`.
 
 Set the policy with `verify-deps-before-run` in `.npmrc`:
 
@@ -313,9 +313,10 @@ verify-deps-before-run = warn
 | --- | --- |
 | `warn` | Warn, then run. The default. |
 | `error` | Print the message and refuse to run. |
+| `install` | Run `nub install`, then run. A failed install stops the run. |
 | `off` | Skip the check. |
 
-The pnpm values `install` and `prompt` act as `warn`. A project [`nub.jsonc`](/docs/config) sets the same policy under [`verifyDeps`](/docs/config#verifydeps), where `off` is spelled `false`:
+The pnpm value `prompt` acts as `warn`. A project [`nub.jsonc`](/docs/config) sets the same policy under [`verifyDeps`](/docs/config#verifydeps), where `off` is spelled `false`:
 
 ```jsonc title="nub.jsonc"
 {

@@ -51,7 +51,22 @@ struct Output {
 }
 
 fn run(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(nub_binary());
+    run_as(&nub_binary(), dir, args, envs)
+}
+
+/// `nubx` is argv0 dispatch: the same binary, reached under that name.
+fn nubx_binary() -> PathBuf {
+    let dir = tmp("nubx");
+    let nubx = dir.join(if cfg!(windows) { "nubx.exe" } else { "nubx" });
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(nub_binary(), &nubx).unwrap();
+    #[cfg(windows)]
+    std::fs::copy(nub_binary(), &nubx).unwrap();
+    nubx
+}
+
+fn run_as(binary: &Path, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(binary);
     let home = tmp("home");
     cmd.args(args)
         .current_dir(dir)
@@ -241,6 +256,158 @@ fn npmrc_error_aborts_before_running() {
         "script must NOT run: {}",
         out.stdout
     );
+}
+
+/// `install` (issue #1190): a stale tree is installed, then the script runs,
+/// and the next run finds the tree fresh. A `file:` dependency keeps the
+/// install offline.
+#[test]
+fn install_policy_installs_a_stale_tree_then_runs() {
+    let d = tmp("install");
+    write(
+        &d.join("package.json"),
+        r#"{"name":"i","version":"1.0.0","scripts":{"build":"echo BUILD_RAN"},"dependencies":{"local":"file:./local"}}"#,
+    );
+    write(
+        &d.join("local/package.json"),
+        r#"{"name":"local","version":"1.0.0"}"#,
+    );
+    write(&d.join("nub.jsonc"), r#"{ "verifyDeps": "install" }"#);
+
+    let out = run(&d, &["run", "build"], &[]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(
+        out.stderr.contains("Running `nub install`"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        d.join("node_modules/local/package.json").is_file(),
+        "the install must have happened: {}",
+        out.stderr
+    );
+    assert!(out.stdout.contains("BUILD_RAN"), "{}", out.stdout);
+
+    let again = run(&d, &["run", "build"], &[]);
+    assert!(
+        !again.stderr.contains(STALE),
+        "an installed tree must not reinstall: {}",
+        again.stderr
+    );
+    assert!(again.stdout.contains("BUILD_RAN"), "{}", again.stdout);
+}
+
+#[test]
+fn install_policy_aborts_when_the_install_fails() {
+    let d = tmp("installfail");
+    write(
+        &d.join("package.json"),
+        r#"{"name":"f","version":"1.0.0","scripts":{"build":"echo BUILD_RAN"},"dependencies":{"gone":"file:./does-not-exist"}}"#,
+    );
+    let out = run(&d, &["run", "build"], &[("NUB_VERIFY_DEPS", "install")]);
+    assert_ne!(out.code, 0, "a failed install must abort: {}", out.stderr);
+    assert!(
+        !out.stdout.contains("BUILD_RAN"),
+        "script must NOT run: {}",
+        out.stdout
+    );
+}
+
+/// `nub exec` and `nubx` resolve a local bin before they run, and on a fresh
+/// clone the bin is missing because nothing is installed yet — so `install` has
+/// to install before the lookup rather than after it. The tool's name is one no
+/// registry package has, so a regression fails rather than fetching.
+#[test]
+fn install_policy_installs_before_resolving_a_local_bin() {
+    const TOOL: &str = "nub-test-1190-local-tool";
+    for nubx in [false, true] {
+        let d = tmp("installbin");
+        write(
+            &d.join("package.json"),
+            &format!(
+                r#"{{"name":"b","version":"1.0.0","devDependencies":{{"{TOOL}":"file:./tool"}}}}"#
+            ),
+        );
+        write(
+            &d.join("tool/package.json"),
+            &format!(r#"{{"name":"{TOOL}","version":"1.0.0","bin":{{"{TOOL}":"cli.js"}}}}"#),
+        );
+        write(
+            &d.join("tool/cli.js"),
+            "#!/usr/bin/env node\nconsole.log('TOOL_RAN')\n",
+        );
+        let env = [("NUB_VERIFY_DEPS", "install")];
+        let out = if nubx {
+            run_as(&nubx_binary(), &d, &[TOOL], &env)
+        } else {
+            run(&d, &["exec", TOOL], &env)
+        };
+        let verb = if nubx { "nubx" } else { "exec" };
+        assert!(
+            out.stderr.contains("Running `nub install`"),
+            "{verb}: {}",
+            out.stderr
+        );
+        assert!(out.stdout.contains("TOOL_RAN"), "{verb}: {}", out.stderr);
+        assert_eq!(out.code, 0, "{verb}: {}", out.stderr);
+    }
+}
+
+/// A workspace fan-out checks the selected members, not just the invoking
+/// manifest: here the root declares nothing and the member's script needs its
+/// dependency installed.
+#[test]
+fn install_policy_checks_the_selected_workspace_members() {
+    let d = tmp("installws");
+    write(
+        &d.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    write(&d.join("nub.jsonc"), r#"{ "verifyDeps": "install" }"#);
+    write(
+        &d.join("packages/m/package.json"),
+        r#"{"name":"m","version":"1.0.0","scripts":{"build":"node -e \"require('local');console.log('MEMBER_RAN')\""},"dependencies":{"local":"file:./local"}}"#,
+    );
+    write(
+        &d.join("packages/m/local/package.json"),
+        r#"{"name":"local","version":"1.0.0"}"#,
+    );
+    write(&d.join("packages/m/local/index.js"), "");
+    let out = run(&d, &["-r", "run", "build"], &[]);
+    assert!(
+        out.stderr.contains("Running `nub install`"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stdout.contains("MEMBER_RAN"),
+        "{}\n{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+}
+
+/// Only members that will execute are walked: a stale member without the
+/// script is skipped by `--if-present`, so it must not fail the run.
+#[test]
+fn a_stale_member_without_the_script_does_not_fail_the_run() {
+    let d = tmp("wsnoscript");
+    write(
+        &d.join("package.json"),
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    write(
+        &d.join("packages/m/package.json"),
+        r#"{"name":"m","version":"1.0.0","dependencies":{"typescript":"^5.0.0"}}"#,
+    );
+    let out = run(
+        &d,
+        &["-r", "run", "--if-present", "test"],
+        &[("NUB_VERIFY_DEPS", "error")],
+    );
+    assert!(!out.stderr.contains(STALE), "{}", out.stderr);
+    assert_eq!(out.code, 0, "{}", out.stderr);
 }
 
 #[test]
