@@ -8027,17 +8027,29 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     // surface alone — which is how it regressed. The CLI validator rejects
     // whitespace and NUL but NOT a double quote, so an entry like `--title=a"b`
     // would reach Node's tokenizer unbalanced and abort startup (rc=9) before
-    // the watcher exists.
+    // the watcher exists. An ambient value Node refuses goes last instead, as
+    // written, so none of the quotes after it can pair with its open one and Node
+    // reports the fault itself.
     let nub_augmented = nub_preload_token.is_some();
+    let ambient = sanitized_node_options.filter(|value| !value.is_empty());
+    let refused = ambient
+        .as_deref()
+        .is_some_and(|value| nub_core::node::spawn::parse_node_options(value).is_err());
+    let (ambient_first, ambient_last) = if refused {
+        (None, ambient)
+    } else {
+        (ambient, None)
+    };
     let node_options_parts: Vec<String> = cleanup_token
         .into_iter()
-        .chain(sanitized_node_options.filter(|value| !value.is_empty()))
+        .chain(ambient_first)
         .chain(nub_preload_token)
         .chain(
             runtime_node_options
                 .iter()
                 .map(|option| nub_core::node::spawn::node_option_token(option)),
         )
+        .chain(ambient_last)
         .collect();
     // With nothing left after a lift the variable is still set, to keep the inherited
     // watch flags out of the child.

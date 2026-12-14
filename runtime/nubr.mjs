@@ -41,6 +41,7 @@ import {
   isPowerShell,
   spliceArgs,
 } from "./nubr-escape.mjs";
+import nodeOptions from "./node-options.cjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // Absolute, because a bare specifier never resolves out of a global install and
@@ -295,9 +296,8 @@ function childSafeModes(argv) {
     if (arg === "--watch_path" || arg.startsWith("--watch_path=")) {
       out[at] = arg.replace("--watch_path", "--watch-path");
     }
-    const name = arg.startsWith("--") ? arg.replaceAll("_", "-") : arg;
     const next = argv[at + 1];
-    const takesValue = !arg.includes("=") && VALUE_OPTIONS.has(name);
+    const takesValue = !arg.includes("=") && VALUE_OPTIONS.has(nodeOptions.optionName(arg));
     at += takesValue && next !== undefined && !next.startsWith("-") ? 2 : 1;
   }
   return out;

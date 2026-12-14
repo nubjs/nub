@@ -1749,11 +1749,16 @@ export function noteRuntimeV8FlagSource(result) {
   if (raw) {
     const [stampedVersion, ...flags] = raw.split(" ").filter(Boolean);
     const execArgv = Array.isArray(process.execArgv) ? process.execArgv : [];
-    const armed = stampedVersion === process.versions.node
-      ? flags.filter((flag) =>
-          Object.hasOwn(RUNTIME_V8_FLAG_DETECTORS, flag) &&
-          !execArgv.includes(flag) && !execArgv.includes(`--no-${flag.slice(2)}`))
-      : [];
+    // A user polarity counts under any spelling (`--no-js_defer_import_eval`). Every
+    // runtime V8 flag is on a Node with getBuiltinModule, where the grammar has
+    // already loaded with the builtins.
+    let armed = [];
+    if (stampedVersion === process.versions.node) {
+      const given = execArgv.map((arg) => typeof arg === "string" ? nodeOptions.optionName(arg) : arg);
+      armed = flags.filter((flag) =>
+        Object.hasOwn(RUNTIME_V8_FLAG_DETECTORS, flag) &&
+        !given.includes(flag) && !given.includes(`--no-${flag.slice(2)}`));
+    }
     if (armed.length > 0) {
       pendingRuntimeV8Flags = armed;
       const evalSource = evalSourceFromExecArgv(execArgv);

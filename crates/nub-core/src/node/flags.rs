@@ -232,10 +232,15 @@ fn probed_v8_flags(
         .collect()
 }
 
-/// Whether `user_argv` already carries `flag` as `--x` or as its `--no-x` negation.
+/// Whether `user_argv` already carries `flag` as `--x` or as its `--no-x` negation,
+/// under any spelling (V8 reads `_` as `-` too).
 fn user_supplied_either_polarity(user_argv: &[String], flag: &str) -> bool {
+    let flag = option_name(flag);
     let negated = format!("--no-{}", flag.trim_start_matches("--"));
-    user_argv.iter().any(|arg| arg == flag || *arg == negated)
+    user_argv.iter().any(|arg| {
+        let name = option_name(arg);
+        name == flag || name == negated
+    })
 }
 
 /// Whether the caller that injects experimental Web Storage must also tell its
@@ -928,7 +933,11 @@ mod tests {
             runtime_v8_flags_env_value(&ver, &armed),
             "26.5.0 --js-defer-import-eval"
         );
-        for supplied in [flag, "--no-js-defer-import-eval"] {
+        for supplied in [
+            flag,
+            "--no-js-defer-import-eval",
+            "--no-js_defer_import_eval",
+        ] {
             assert!(
                 runtime_inject_flags(None, &ver, &[supplied.to_string()]).is_empty(),
                 "a user-supplied {supplied} must keep the preload from re-arming the flag"

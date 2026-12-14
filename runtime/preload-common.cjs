@@ -58,7 +58,7 @@ const {
   WeakMapPrototypeGet,
   WeakMapPrototypeSet,
 } = require("./primordials.cjs");
-const { LOADER_OPTIONS, optionValues, splitNodeOptions, startupArgs } = require("./node-options.cjs");
+const { LOADER_OPTIONS, optionName, optionValues, splitNodeOptions, startupArgs } = require("./node-options.cjs");
 
 const compileBootstrap = process[SymbolFor("nub.compile.bootstrap")];
 const getBuiltin = typeof compileBootstrap?.getBuiltin === "function"
@@ -2339,9 +2339,13 @@ function wrapChildProcessCompileCache(cp) {
 // snapshot tests, all of which warm-cache then collect coverage in a child.)
 function coverageActiveInProcess() {
   if (process.env.NODE_V8_COVERAGE) return true;
-  const hasCovFlag = (a) =>
-    typeof a === "string" &&
-    (a === "--experimental-test-coverage" || a.startsWith("--test-coverage"));
+  // By name, so `--experimental_test_coverage` and `=1` count. Node refuses the
+  // switch in NODE_OPTIONS, which carries Nub's own `--test-coverage-exclude`.
+  const hasCovFlag = (a) => {
+    if (typeof a !== "string") return false;
+    const name = optionName(a);
+    return name === "--experimental-test-coverage" || StringPrototypeStartsWith(name, "--test-coverage");
+  };
   return ArrayPrototypeSome(process.execArgv || [], hasCovFlag) || ArrayPrototypeSome(process.argv || [], hasCovFlag);
 }
 
@@ -3185,14 +3189,6 @@ function modeRunsArgvAsProgram(flags) {
     else if (flag === "--no-test") tests = false;
   }
   return !(evaluates && !interactive) && !checks && !tests;
-}
-
-// A token as Node's parser names the option: a `--` option loses its `=value` and
-// reads `_` as `-`. A single-dash option takes no `=`, so it stays as written.
-function optionName(token) {
-  if (!token.startsWith("--")) return token;
-  const equals = token.indexOf("=");
-  return (equals === -1 ? token : token.slice(0, equals)).replace(/_/g, "-");
 }
 
 // The function the facade of a file compiled to CommonJS calls to run it

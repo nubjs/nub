@@ -21,6 +21,10 @@ use std::time::Duration;
 /// The entry the validator lets through: a quote, no whitespace.
 const TITLE: &str = r#"a"b"#;
 
+/// An inherited value Node refuses, and what Node says about it.
+const REFUSED_NODE_OPTIONS: &str = r#"--title "abc --trace-warnings"#;
+const NODE_REFUSAL: &str = "invalid value for NODE_OPTIONS (unterminated string)";
+
 fn nub_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nub"))
 }
@@ -172,7 +176,7 @@ fn node_options_node_refuses_are_refused_on_every_producer() {
     ];
     for (surface, mut command) in surfaces {
         let output = command
-            .env("NODE_OPTIONS", r#"--title "abc --trace-warnings"#)
+            .env("NODE_OPTIONS", REFUSED_NODE_OPTIONS)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -182,7 +186,7 @@ fn node_options_node_refuses_are_refused_on_every_producer() {
             "[{surface}] ran with an unclosed quote in NODE_OPTIONS.\nstdout: {stdout}"
         );
         assert!(
-            stderr.contains("invalid value for NODE_OPTIONS (unterminated string)"),
+            stderr.contains(NODE_REFUSAL),
             "[{surface}] stderr: {stderr}"
         );
     }
@@ -232,4 +236,45 @@ fn quoted_node_option_survives_the_watch_producer() {
         panic!("[nub watch] watched child produced no output — a raw nodeOptions entry aborts it at startup.\nstderr: {stderr}")
     });
     assert_title("nub watch", &line);
+}
+
+/// Watch places its own tokens around the ambient value, and the fixture's quoted
+/// `--title` entry is one a refused value's open quote could pair with. The
+/// supervisor never exits on its own, so this waits for Node's message on stderr.
+#[test]
+fn node_options_node_refuses_are_refused_by_the_watch_producer() {
+    if !host_node_usable() {
+        eprintln!("skipping refused node-options (watch): no usable node on PATH");
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut child = fixture
+        .command()
+        .args(["watch", "probe.js"])
+        .env("NODE_OPTIONS", REFUSED_NODE_OPTIONS)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut lines = std::io::BufReader::new(stderr).lines();
+        let refused = lines
+            .by_ref()
+            .map_while(Result::ok)
+            .any(|line| line.contains(NODE_REFUSAL));
+        let _ = tx.send(refused);
+        for _ in lines {}
+    });
+
+    let refused = rx.recv_timeout(Duration::from_secs(30)).unwrap_or(false);
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        refused && !stdout.contains('{'),
+        "[nub watch] ran with an unclosed quote in NODE_OPTIONS.\nstdout: {stdout}"
+    );
 }
