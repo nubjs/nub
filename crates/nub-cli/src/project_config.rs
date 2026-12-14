@@ -296,19 +296,20 @@ pub(crate) const ENV_FILE_VARLOCK: &str = "varlock";
 /// reserved for adopting a pnpm field verbatim, and the gate is also not "before
 /// run" — it fires on `nub <file>`, `nub exec`, and `nubx` too.
 ///
-/// pnpm's `install` and `prompt` are absent: nub implements neither, and until
-/// 2026-07-29 they parsed here and silently behaved as `warn`, which made the
-/// field mean something other than what it said. Every nub-owned surface now
-/// rejects them. The pnpm-mirroring surfaces still ACCEPT the strings — pnpm's
-/// `verifyDepsBeforeRun` in `.npmrc` / `pnpm-workspace.yaml`, read only under a
-/// pnpm incumbent — but they resolve straight to `Policy::Warn` in
-/// [`crate::verify_deps`] without passing through this enum, so mirroring the
-/// incumbent costs no variant here.
+/// pnpm's `prompt` is absent: nub has no interactive confirm at this gate, and
+/// until 2026-07-29 it parsed here and silently behaved as `warn`, which made
+/// the field mean something other than what it said. The pnpm-mirroring
+/// surfaces still ACCEPT it — pnpm's `verifyDepsBeforeRun` in `.npmrc` /
+/// `pnpm-workspace.yaml`, read only under a pnpm incumbent — but resolve it
+/// straight to a policy in [`crate::verify_deps`] without passing through this
+/// enum. `install` is opt-in only; the default stays `warn`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VerifyDeps {
     Enabled(bool),
     Warn,
     Error,
+    /// Run `nub install` when the tree looks stale, then run.
+    Install,
 }
 
 /// The decorator transform selected by Nub's native config surface.
@@ -1484,23 +1485,25 @@ fn validate_env_file_setting(v: &Value, path: &str) -> Result<EnvFileSetting> {
 fn validate_verify_deps(v: &Value, path: &str) -> Result<VerifyDeps> {
     let unknown = |value: &str, note: &str| ConfigError::Value {
         path: path.into(),
-        message: format!("{note}`{value}` (expected \"warn\", \"error\", or a boolean)"),
+        message: format!(
+            "{note}`{value}` (expected \"warn\", \"error\", \"install\", or a boolean)"
+        ),
     };
     match v {
         Value::Bool(b) => Ok(VerifyDeps::Enabled(*b)),
         Value::String(s) => match s.as_str() {
             "warn" => Ok(VerifyDeps::Warn),
             "error" => Ok(VerifyDeps::Error),
-            // pnpm's two remaining values are refused rather than resolved to
-            // `warn`: nub has neither an auto-install nor an interactive confirm
-            // at this gate, so accepting them would promise a behavior nothing
-            // implements. See [`VerifyDeps`].
-            "install" | "prompt" => Err(unknown(s, "nub does not implement ")),
+            "install" => Ok(VerifyDeps::Install),
+            // Refused rather than resolved to `warn`: nub has no interactive
+            // confirm at this gate, so accepting it would promise a behavior
+            // nothing implements. See [`VerifyDeps`].
+            "prompt" => Err(unknown(s, "nub does not implement ")),
             other => Err(unknown(other, "unknown value ")),
         },
         _ => Err(ConfigError::Type {
             path: path.into(),
-            expected: "a boolean, \"warn\", or \"error\"",
+            expected: "a boolean, \"warn\", \"error\", or \"install\"",
         }),
     }
 }
@@ -2152,6 +2155,7 @@ mod tests {
             (r#"{ "verifyDeps": false }"#, VerifyDeps::Enabled(false)),
             (r#"{ "verifyDeps": "warn" }"#, VerifyDeps::Warn),
             (r#"{ "verifyDeps": "error" }"#, VerifyDeps::Error),
+            (r#"{ "verifyDeps": "install" }"#, VerifyDeps::Install),
         ] {
             assert_eq!(parse(text).verify_deps, Some(expected), "{text}");
         }
@@ -2161,31 +2165,29 @@ mod tests {
         ));
     }
 
-    /// pnpm's `install`/`prompt` parsed and silently behaved as `warn` until
-    /// 2026-07-29. Rejecting them is the whole point, so the message has to name
-    /// the field and say what it will take instead.
+    /// pnpm's `prompt` parsed and silently behaved as `warn` until 2026-07-29.
+    /// Rejecting it is the whole point, so the message has to name the field
+    /// and say what it will take instead.
     #[test]
-    fn verify_deps_rejects_the_values_nub_never_implemented() {
-        for value in ["install", "prompt"] {
-            let err = parse_project_config(&format!(r#"{{ "verifyDeps": "{value}" }}"#))
-                .expect_err(&format!("`{value}` must fail loud"));
-            match err.kind() {
-                ConfigError::Value { path, message } => {
-                    assert_eq!(path, "verifyDeps");
-                    assert!(
-                        message.contains(value)
-                            && message.contains("\"warn\"")
-                            && message.contains("\"error\""),
-                        "{value}: {message}"
-                    );
-                }
-                other => panic!("{value}: expected Value error, got {other:?}"),
+    fn verify_deps_rejects_prompt_which_nub_never_implemented() {
+        let err = parse_project_config(r#"{ "verifyDeps": "prompt" }"#)
+            .expect_err("`prompt` must fail loud");
+        match err.kind() {
+            ConfigError::Value { path, message } => {
+                assert_eq!(path, "verifyDeps");
+                assert!(
+                    message.contains("prompt")
+                        && message.contains("\"warn\"")
+                        && message.contains("\"install\""),
+                    "{message}"
+                );
             }
-            assert!(
-                err.to_string().contains("verifyDeps"),
-                "the rendered error must name the field: {err}"
-            );
+            other => panic!("expected Value error, got {other:?}"),
         }
+        assert!(
+            err.to_string().contains("verifyDeps"),
+            "the rendered error must name the field: {err}"
+        );
     }
 
     #[test]
@@ -2529,8 +2531,8 @@ mod tests {
         }
         assert_eq!(
             enum_values(&schema, "/properties/verifyDeps/oneOf/1/enum"),
-            expected(&["warn", "error"]),
-            "verifyDeps: nub rejects the values it never implemented, so the schema must not offer them"
+            expected(&["warn", "error", "install"]),
+            "verifyDeps: the schema offers exactly the strings the parser accepts"
         );
         assert_eq!(
             enum_values(&schema, "/$defs/envFileSetting/oneOf/1/enum"),

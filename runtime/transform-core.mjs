@@ -190,9 +190,8 @@ for (const key of [
 
 // NOTE: the transpile-cache version component is no longer read here. nub's
 // version is baked into the native addon at compile time (`env!("CARGO_PKG_VERSION")`
-// in nub-native's cache.rs), which `make version` keeps in lockstep with
-// runtime/version.mjs and Cargo.toml — so the cache key's version component lives
-// natively now, and this file no longer needs to read version.mjs.
+// in nub-native's cache.rs), which `make version` keeps in lockstep with every
+// other version surface — so the cache key's version component lives natively.
 
 // ── Constants ───────────────────────────────────────────────────────
 // TS/JSX exts ALWAYS transform (type-stripping is required), so they live in

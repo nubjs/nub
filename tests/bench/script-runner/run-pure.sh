@@ -81,16 +81,16 @@ mkdir -p "$RESULTS_DIR"
 
 HF_ARGS=(
   --warmup "$WARMUP" --runs "$RUNS" --export-json "$OUTFILE"
-  --command-name "nub run"  "cd '$FIXTURE' && '$NUB' run noop"
-  --command-name "pnpm run" "cd '$FIXTURE' && pnpm run noop"
-  --command-name "npm run"  "cd '$FIXTURE' && npm run noop"
+  --command-name "nub run"  'cd "$FIXTURE" && "$NUB" run noop'
+  --command-name "pnpm run" 'cd "$FIXTURE" && pnpm run noop'
+  --command-name "npm run"  'cd "$FIXTURE" && npm run noop'
 )
 if [[ $HAS_BUN -eq 1 ]]; then
   ( cd "$FIXTURE" && bun run noop >/dev/null 2>&1 ) \
-    && HF_ARGS+=( --command-name "bun run" "cd '$FIXTURE' && bun run noop" )
+    && HF_ARGS+=( --command-name "bun run" 'cd "$FIXTURE" && bun run noop' )
 fi
 
-hyperfine "${HF_ARGS[@]}"
+FIXTURE="$FIXTURE" NUB="$NUB" hyperfine --shell sh "${HF_ARGS[@]}"
 if [[ "$QUIET" -eq 0 ]]; then
   echo ""
   echo "  [results saved → $OUTFILE]"

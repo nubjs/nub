@@ -56,11 +56,11 @@ git log "$PREV"..HEAD --oneline               # the full changeset since the las
 ## Step 2 — Version bump
 
 ```bash
-make version V=<ver>      # sets all 10 npm packages + Cargo.toml + runtime/version.mjs in lockstep
+make version V=<ver>      # sets all 10 npm packages + Cargo.toml + Cargo.locks in lockstep
 make version-check        # MUST pass: cross-package consistency + @oxc-project/runtime ↔ nub-native oxc pin
 ```
 
-`make version-check` is the same gate CI's `verify` job runs; a non-zero exit here means the release would fail at CI immediately, so fix it before committing. `make version` also moves `runtime/version.mjs`'s `NUB_VERSION` (the transpile-cache key) — that lockstep is why a bespoke version edit is wrong; always use `make version`.
+`make version-check` is the same gate CI's `verify` job runs; a non-zero exit here means the release would fail at CI immediately, so fix it before committing. `make version` also moves nub-native's version, which is the transpile-cache key — that lockstep is why a bespoke version edit is wrong; always use `make version`.
 
 ## Step 3 — Commit, push, dispatch (the dispatch starts CI)
 
@@ -73,9 +73,9 @@ git commit -m "v<ver>" -- Cargo.lock Cargo.toml \
   crates/nub-core/Cargo.toml \
   crates/nub-native/Cargo.lock crates/nub-native/Cargo.toml \
   crates/nub-launcher/Cargo.lock crates/nub-phantom/Cargo.lock \
-  npm/*/package.json runtime/version.mjs
-git show --stat HEAD      # SANITY: 27 files, all version bumps, nothing else: 19 package.json
-                          # (10 nub + 9 runner), 3 Cargo.toml, 4 Cargo.lock, runtime/version.mjs.
+  npm/*/package.json
+git show --stat HEAD      # SANITY: 26 files, all version bumps, nothing else: 19 package.json
+                          # (10 nub + 9 runner), 3 Cargo.toml, 4 Cargo.lock.
                           # crates/nub-phantom/Cargo.lock is the one that gets missed — its
                           # workspace is excluded from the root, ci.yml checks it `--locked`,
                           # and v0.9.1 shipped without it (main went red, fixed in a follow-up).

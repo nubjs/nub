@@ -122,7 +122,7 @@ pub(crate) const PROJECT_INIT_TEMPLATE: &str = r#"{
   // "jsxFragmentFactory": "Fragment",
   // "decorators": "legacy",
   // "emitDecoratorMetadata": true,
-  // "verifyDeps": "warn", // warn | error | true | false
+  // "verifyDeps": "warn", // warn | error | install | true | false
 
   // installs — layout applies to every project; release age only when Nub is the package manager
   // "install": {
@@ -157,7 +157,7 @@ pub(crate) const GLOBAL_INIT_TEMPLATE: &str = r#"{
   // "jsxFragmentFactory": "Fragment",
   // "decorators": "legacy",
   // "emitDecoratorMetadata": true,
-  // "verifyDeps": "warn", // warn | error | true | false
+  // "verifyDeps": "warn", // warn | error | install | true | false
 
   // installs — personal defaults; release age only where Nub is the package manager
   // "install": {
