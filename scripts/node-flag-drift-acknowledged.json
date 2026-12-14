@@ -3,6 +3,20 @@
   "scope": "Only the exact flags named here are excused, and only in the listed direction. An `added` entry excuses only its exact `shape`, and a `changed` entry only its exact `from` -> `to`. Any other added, removed or changed flag still fails the job loudly.",
   "whyNotJustRefreshTheSnapshot": "snapshot-check feeds snapshot.nodeVersion straight into setup-node, so absorbing a nightly's flag set would re-pin that deterministic gate to a nightly build. The snapshot stays pinned to a released Node; pre-release deltas live here until they ship.",
   "added": {
+    "--experimental-jsonc": {
+      "shape": "kBoolean, env=0, default=off",
+      "firstSeen": "v28.0.0-nightly20261214fadd16c20f",
+      "vetted": "2026-12-13",
+      "why": "Node added node:formats/jsonc for parsing JSON with comments and trailing commas (nodejs/node#68043). The flag does not enable .jsonc file imports. Nub handles those separately and never injects this flag.",
+      "removeWhen": "The snapshot moves to a released Node that carries the flag."
+    },
+    "--experimental-logger": {
+      "shape": "kBoolean, env=0, default=off",
+      "firstSeen": "v28.0.0-nightly20261214fadd16c20f",
+      "vetted": "2026-12-13",
+      "why": "Node added the node:logger builtin for structured logging (nodejs/node#68194). It requires the node: prefix, so bare logger still resolves as a package. Nub never injects this flag.",
+      "removeWhen": "The snapshot moves to a released Node that carries the flag."
+    },
     "--experimental-strip-private-modules": {
       "shape": "kBoolean, env=0, default=off",
       "firstSeen": "v27.0.0-nightly20261020531d28fc36",
