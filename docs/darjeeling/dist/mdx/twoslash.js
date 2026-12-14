@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { defaultHoverInfoProcessor } from '@shikijs/twoslash/core';
+import ts from 'typescript';
 import { errorCard, insertCards } from "./diagnostics.js";
 import { recordQueries } from "./remark-sections.js";
 import { fileSystemTypesCache, transformerTwoslash } from "./twoslash-transformer.js";
@@ -24,10 +25,45 @@ export function mountPackage({ name, root, entries }) {
     }
     return files;
 }
-/** The options every block is checked with; scripts and tests reach Twoslash through these too. */
-export function twoslashOptions({ packages = [], compilerOptions = {} } = {}) {
+/**
+ * TypeScript whose file system also holds `files`, by absolute path: what Twoslash reads through it
+ * finds them as files on disk.
+ */
+function withFiles(files) {
+    const dirs = new Set();
+    for (const file of files.keys()) {
+        for (let dir = path.posix.dirname(file); !dirs.has(dir) && dir !== path.posix.dirname(dir); dir = path.posix.dirname(dir))
+            dirs.add(dir);
+    }
+    const sys = ts.sys;
     return {
-        extraFiles: Object.assign({}, ...packages.map(mountPackage)),
+        ...ts,
+        sys: {
+            ...sys,
+            fileExists: (file) => files.has(file) || sys.fileExists(file),
+            directoryExists: (dir) => dirs.has(dir) || sys.directoryExists(dir),
+            readFile: (file, encoding) => files.get(file) ?? sys.readFile(file, encoding),
+            realpath: (file) => (files.has(file) || dirs.has(file) ? file : (sys.realpath?.(file) ?? file)),
+        },
+    };
+}
+/**
+ * The options every block is checked with; scripts and tests reach Twoslash through these too.
+ *
+ * The mounted packages are files of the file system TypeScript reads, under `root`, so TypeScript
+ * parses each once and every block's program reuses it. As Twoslash's `extraFiles`, which Twoslash
+ * writes into each block's program and empties after it, they were parsed and bound again for every
+ * block: about 1 s a block on Reylo's site, whose mounted package is 44 files and 1.1 MB, so that a
+ * page of 85 blocks took over a minute to compile with no cache on disk, past the 60 s Vite's dev
+ * server gives a module (2026-12-12). Twoslash's own `fsMap` would hold them too, but it takes the
+ * disk away from every block, and with it the site's `node_modules`.
+ */
+export function twoslashOptions({ packages = [], compilerOptions = {} } = {}, root = process.cwd()) {
+    const vfsRoot = root.replace(/\\/g, '/');
+    const files = Object.entries(Object.assign({}, ...packages.map(mountPackage)));
+    return {
+        vfsRoot,
+        tsModule: withFiles(new Map(files.map(([file, text]) => [`${vfsRoot}/${file}`, text]))),
         compilerOptions: {
             // A mounted package's source imports its own modules with their .ts extension; nothing on
             // the site uses Twoslash's emit.
@@ -79,10 +115,11 @@ function lockfile(site) {
  * packages' source, the compiler options, the site's dependencies), so none of it can go stale.
  */
 export function docsTwoslash(options = {}) {
-    const twoslash = twoslashOptions(options);
-    const limit = options.docsLimit ?? 400;
     const site = process.cwd();
-    const key = createHash('sha256').update(JSON.stringify(twoslash)).update(lockfile(site)).digest('hex').slice(0, 12);
+    const twoslash = twoslashOptions(options, site);
+    const limit = options.docsLimit ?? 400;
+    const files = Object.assign({}, ...(options.packages ?? []).map(mountPackage));
+    const key = createHash('sha256').update(JSON.stringify({ files, compilerOptions: twoslash.compilerOptions })).update(lockfile(site)).digest('hex').slice(0, 12);
     const processHoverInfo = (info) => {
         const text = defaultHoverInfoProcessor(info);
         return options.processHoverInfo ? options.processHoverInfo(text) : text;

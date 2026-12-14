@@ -1,3 +1,4 @@
+import ts from 'typescript';
 /**
  * A package to mount into every Twoslash block as `node_modules/<name>`, read from its own source:
  * a content mapper's site types its examples with the package's real types and docs. `root` is the
@@ -20,9 +21,20 @@ export type DocsTwoslashOptions = {
     /** Documentation longer than this many characters is left out of a popup (default 400). */
     docsLimit?: number;
 };
-/** The options every block is checked with; scripts and tests reach Twoslash through these too. */
-export declare function twoslashOptions({ packages, compilerOptions }?: DocsTwoslashOptions): {
-    extraFiles: Record<string, string>;
+/**
+ * The options every block is checked with; scripts and tests reach Twoslash through these too.
+ *
+ * The mounted packages are files of the file system TypeScript reads, under `root`, so TypeScript
+ * parses each once and every block's program reuses it. As Twoslash's `extraFiles`, which Twoslash
+ * writes into each block's program and empties after it, they were parsed and bound again for every
+ * block: about 1 s a block on Reylo's site, whose mounted package is 44 files and 1.1 MB, so that a
+ * page of 85 blocks took over a minute to compile with no cache on disk, past the 60 s Vite's dev
+ * server gives a module (2026-12-12). Twoslash's own `fsMap` would hold them too, but it takes the
+ * disk away from every block, and with it the site's `node_modules`.
+ */
+export declare function twoslashOptions({ packages, compilerOptions }?: DocsTwoslashOptions, root?: string): {
+    vfsRoot: string;
+    tsModule: typeof ts;
     compilerOptions: {
         allowImportingTsExtensions: boolean;
         noEmit: boolean;

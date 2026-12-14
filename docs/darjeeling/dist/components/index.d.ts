@@ -14,6 +14,8 @@ export { defaultMdxComponents } from './mdx-defaults';
 export { prepaintMarks, usePrepaintReady } from './prepaint';
 export { BaseTabs, BaseTabsContent, BaseTabsList, BaseTabsTrigger, type BaseTabsProps } from './tabs';
 export { ThemeSwitch } from './theme-switch';
+export { TOCItems, TOCProvider, TOCScrollArea } from './toc';
+export type { TOCItemType } from './anchors';
 export { useTheme } from 'next-themes';
 export { Popup, PopupContent, PopupTrigger } from './twoslash';
 export { Variant, VariantSwitch, VariantTabs } from './variant-tabs';

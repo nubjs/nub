@@ -21,6 +21,8 @@ export type PageListGroup = {
 };
 /** The page list a site with several pages shows in its left column. */
 export type PageList = {
+    /** Optional header drawn above the page groups (e.g. a product or docs-root switcher). */
+    header?: ReactNode;
     groups: PageListGroup[];
     /** Links away from the docs, under a hairline at the foot of the list. */
     links?: PageListItem[];

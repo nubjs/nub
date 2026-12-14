@@ -120,8 +120,8 @@ function cleanProse(text) {
     return (text
         // MDX comments.
         .replace(/\{\/\*[\s\S]*?\*\/\}\n?/g, '')
-        // A heading's custom id (`### Name [#id]`), which only the HTML anchor reads.
-        .replace(/^(#{1,6}[ \t].*?)[ \t]+\[#[^\]\s]+\][ \t]*$/gm, '$1')
+        // A heading's custom id (`### Name [#id]`) and TOC separator tag (`[toc-sep]`), which only the HTML and TOC read.
+        .replace(/^(#{1,6}[ \t].*?)(?:[ \t]+(?:\[#[^\]\s]+\]|\[toc-sep\]))+[ \t]*$/gm, '$1')
         // A callout as a quote, its title in bold.
         .replace(/<Callout[^>]*?title="([^"]*)"[^>]*>\s*([\s\S]*?)\s*<\/Callout>/g, (_, title, body) => `> **${title}.** ${body.replace(/\n/g, '\n> ')}`)
         .replace(/<Callout[^>]*>\s*([\s\S]*?)\s*<\/Callout>/g, (_, body) => `> ${body.replace(/\n/g, '\n> ')}`)

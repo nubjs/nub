@@ -49,6 +49,11 @@ export function remarkHeading() {
             const props = heading.data.hProperties;
             const last = heading.children.at(-1);
             if (last?.type === 'text') {
+                const sep = withoutTag(last.value, '[toc-sep]');
+                if (sep !== false) {
+                    props['data-dk-toc-sep'] = '';
+                    last.value = sep.trimEnd();
+                }
                 const match = customId.exec(last.value);
                 if (match?.[1]) {
                     props.id = match[1];
@@ -82,6 +87,11 @@ export function rehypeToc() {
             if (typeof id !== 'string')
                 return 'skip';
             let tocOnly = false;
+            let separator = false;
+            if ('data-dk-toc-sep' in element.properties) {
+                separator = true;
+                delete element.properties['data-dk-toc-sep'];
+            }
             const last = element.children[element.children.length - 1];
             if (last.type === 'text') {
                 const noToc = withoutTag(last.value, '[!toc]');
@@ -94,9 +104,14 @@ export function rehypeToc() {
                     tocOnly = true;
                     last.value = only;
                 }
+                const sep = withoutTag(last.value, '[toc-sep]');
+                if (sep !== false) {
+                    separator = true;
+                    last.value = sep;
+                }
             }
             const step = element.properties['data-fd-step'];
-            items.push({ title: element, depth: Number(element.tagName[1]), url: `#${id}`, _step: typeof step === 'number' ? step : undefined });
+            items.push({ title: element, depth: Number(element.tagName[1]), url: `#${id}`, _step: typeof step === 'number' ? step : undefined, separator: separator || undefined });
             if (tocOnly && parent && typeof index === 'number')
                 parent.children.splice(index, 1);
             return 'skip';
@@ -121,6 +136,8 @@ export function rehypeToc() {
             };
             if (typeof item._step === 'number')
                 object.properties.push(property('_step', { type: 'Literal', value: item._step }));
+            if (item.separator)
+                object.properties.push(property('separator', { type: 'Literal', value: true }));
             elements.push(object);
         }
         tree.children.push(mdxExport('toc', { type: 'ArrayExpression', elements }));

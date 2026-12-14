@@ -5,6 +5,7 @@ export type TOCItemType = {
     url: string;
     depth: number;
     _step?: number;
+    separator?: boolean;
 };
 /** An entry's heading, and whether it counts as in view. */
 export type AnchorItem = {

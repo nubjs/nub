@@ -179,8 +179,25 @@ export async function start(site) {
                 setPage(next);
         };
         const router = useMemo(() => {
-            const { meta, links } = headOf({ root: site.root, module: page.module, params: page.params, loaderData: page.loaderData, error: page.error, location: page.location });
-            return { base, location: page.location, meta, links, assets: state.assets, data, dev, navigate: (to, options) => void navigate(to, options), preload };
+            const head = headOf({ root: site.root, module: page.module, params: page.params, loaderData: page.loaderData, error: page.error, location: page.location });
+            let meta = head.meta;
+            // The section link hydrates before the router takes up the address's query. Keep its card
+            // through both renders, without carrying it into a navigation to another page or section.
+            const preview = state.section;
+            if (preview && page.location.pathname === location.pathname && new URLSearchParams((actual ?? page.location).search).get('section') === preview.id) {
+                const tags = new Map(Object.entries(preview.tags));
+                meta = meta.map((tag) => {
+                    const key = String(tag?.property ?? tag?.name);
+                    const content = tags.get(key);
+                    if (content === undefined)
+                        return tag;
+                    tags.delete(key);
+                    return { ...tag, content };
+                });
+                for (const [key, content] of tags)
+                    meta.push({ [key.startsWith('og:') ? 'property' : 'name']: key, content });
+            }
+            return { base, location: page.location, meta, links: head.links, assets: state.assets, data, dev, navigate: (to, options) => void navigate(to, options), preload };
         }, [page]);
         // Once a page is drawn, the window goes where its navigation asked.
         useLayoutEffect(() => {

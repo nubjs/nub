@@ -14,6 +14,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServerModuleRunner, parseAst } from 'vite';
+import { sectionPage } from "../sections.js";
+import { sectionCards } from "./section-cards.js";
 import { dataPath, isStatic, stripBase, trimBase } from "./match.js";
 const ROUTES = 'virtual:darjeeling/routes';
 const CLIENT = 'virtual:darjeeling/client';
@@ -280,6 +282,8 @@ export function router(options) {
                     return [
                         `import { routes, root, base } from ${JSON.stringify(ROUTES)};`,
                         `export { resolve, renderPage, pageData, requestFor } from ${JSON.stringify(own('./server.tsx'))};`,
+                        // Section cards run in the plugin so fonts resolve from Darjeeling, not the temporary server bundle.
+                        `export { default as config } from '@/docs.config';`,
                         `export const site = { routes, root, base };`,
                     ].join('\n');
             },
@@ -329,6 +333,25 @@ export function router(options) {
             // its folder's index.html, and an address with no file gets 404.html, as the host serves them.
             const out = path.resolve(root, buildDirectory, 'client');
             const site = path.join(out, trimBase(server.config.base));
+            const build = path.dirname(out);
+            if (existsSync(path.join(build, 'sections.json'))) {
+                server.middlewares.use(async (req, res, next) => {
+                    try {
+                        const url = new URL(req.url ?? '/', 'http://localhost');
+                        if (!url.searchParams.has('section') || (req.method !== 'GET' && req.method !== 'HEAD'))
+                            return next();
+                        const answer = await sectionPage(new Request(url, { method: req.method }), { buildDirectory: build });
+                        if (answer.status === 404)
+                            return next();
+                        res.statusCode = answer.status;
+                        answer.headers.forEach((value, name) => res.setHeader(name, value));
+                        res.end(Buffer.from(await answer.arrayBuffer()));
+                    }
+                    catch (error) {
+                        next(error);
+                    }
+                });
+            }
             server.middlewares.use(bareBase(server.config.base));
             return () => server.middlewares.use((req, res, next) => {
                 if (req.method !== 'GET' && req.method !== 'HEAD')
@@ -416,6 +439,8 @@ export function router(options) {
     /** Writes every address of every route to build/client, then the 404 page, and takes the server build away. */
     async function prerender(resolved, clientDir, site, serverDir) {
         const entry = (await import(__rewriteRelativeImportExtension(pathToFileURL(path.join(serverDir, 'server.js')).href)));
+        const sections = entry.config.og?.sections;
+        const previews = Object.create(null);
         const manifestFile = path.join(site, '.vite', 'manifest.json');
         const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
         const base = resolved.base;
@@ -460,12 +485,30 @@ export function router(options) {
                 if (answer.status !== 200)
                     throw new Error(`darjeeling: ${address} answered ${answer.status}${answer.error ? `: ${String(answer.error)}` : ''}`);
                 const html = await entry.renderPage(entry.site, answer, assetsOf(route.abs));
+                if (sections) {
+                    const page = (base + address.slice(1)).replace(/\/$/, '') || '/';
+                    previews[page] = await sectionCards(entry.config, address, html, answer.loaderData, (file, png) => write(path.join(site, file), png));
+                }
                 write(path.join(site, address, 'index.html'), html);
                 write(path.join(site, dataPath(address)), entry.pageData(answer));
             }
         };
         // A few at a time: a page's loader waits on files, a link preview on its drawing.
         await Promise.all(Array.from({ length: 4 }, one));
+        const index = path.join(path.dirname(clientDir), 'sections.json');
+        if (sections) {
+            if (sections !== true) {
+                for (const key of Object.keys(sections)) {
+                    const [address, id] = key.split('#');
+                    const page = (base + address.slice(1)).replace(/\/$/, '') || '/';
+                    if (!id || !previews[page]?.[id])
+                        throw new Error(`darjeeling: no visible heading for section card ${key}`);
+                }
+            }
+            write(index, JSON.stringify(Object.fromEntries(Object.keys(previews).sort().map((page) => [page, previews[page]]))));
+        }
+        else
+            rmSync(index, { force: true });
         // The page a static host serves for an address it has no file for: `/404` without the module
         // that starts the router, which on a missing address would find no data for it.
         const missing = path.join(site, '404', 'index.html');

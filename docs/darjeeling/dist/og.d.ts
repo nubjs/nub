@@ -7,6 +7,12 @@ export type OgFont = {
 };
 /** How a site's cards look: `og` in its `docs.config.ts`. Every field is optional. */
 export type OgOptions = {
+    /** Draw cards for all docs headings, or just these page paths (relative to Vite's base) and ids. A title defaults to the heading; backticks mark inline code in an override. */
+    sections?: true | Record<string, {
+        title?: string;
+        name?: string;
+        description?: string;
+    }>;
     /** The logo at the top left, drawn 44px tall, which may differ by page. The site's name in the title's font when none. */
     logo?: (page: OgPage) => ReactNode;
     /** The mark drawn large on the right, as one SVG path in its view box; none when the site gives none. */
@@ -24,13 +30,22 @@ export type OgOptions = {
         background?: string;
         title?: string;
         mark?: string;
+        accent?: string;
     };
+};
+export type OgTitlePart = {
+    text: string;
+    code: boolean;
 };
 /** What a card shows. */
 export type OgPage = {
     /** The page's slug, for `logo`: `''` for the first page. */
     slug: string;
     title: string;
+    /** The rendered heading's inline code, kept separate from the plain title in social metadata. */
+    titleParts?: readonly OgTitlePart[];
+    /** The page and parent headings above a section, in reading order. */
+    breadcrumbs?: readonly string[];
     /** The page's address. */
     url: string;
     /** The site's name, the logo when the site draws none. */

@@ -14,6 +14,7 @@ export { defaultMdxComponents } from './mdx-defaults';
 export { prepaintMarks, usePrepaintReady } from './prepaint';
 export { BaseTabs, BaseTabsContent, BaseTabsList, BaseTabsTrigger } from './tabs';
 export { ThemeSwitch } from './theme-switch';
+export { TOCItems, TOCProvider, TOCScrollArea } from './toc';
 // The theme provider's own hook, so a site reads the context DocsDocument provides, not a second copy of next-themes'.
 export { useTheme } from 'next-themes';
 export { Popup, PopupContent, PopupTrigger } from './twoslash';

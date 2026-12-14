@@ -69,6 +69,10 @@
     "./og": {
       "types": "./dist/og.d.ts",
       "default": "./dist/og.js"
+    },
+    "./sections": {
+      "types": "./dist/sections.d.ts",
+      "default": "./dist/sections.js"
     }
   },
   "files": [

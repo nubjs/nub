@@ -57,6 +57,11 @@ export type Assets = {
 };
 /** What the page embeds for the browser to start from (`<script id="darjeeling-data">`). */
 export type PageState = {
+    /** The host's preview for a section link, on this page only. */
+    section?: {
+        id: string;
+        tags: Record<string, string>;
+    };
     route?: string;
     params: Params;
     loaderData?: unknown;
