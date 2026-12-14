@@ -8,7 +8,7 @@ description: Provision and use Google Cloud VMs for interactive Linux kernel, Wi
 Use the same project as [remote builds](../remote-build/SKILL.md#build-project). From the root of a Nub worktree, list the instances before choosing a VM:
 
 ```sh
-PROJECT=$(env -u GIT_COMMON_DIR git --git-dir=.git config --local --get-all nub.gcloudProject)
+PROJECT=$(env -u GIT_COMMON_DIR -u GIT_CONFIG git --git-dir=.git config --local --get-all nub.gcloudProject)
 keyward --reason "nub: list the VMs" -- \
   gcloud compute instances list --project "${PROJECT:?Set nub.gcloudProject in this clone}"
 ```

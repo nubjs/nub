@@ -19,14 +19,21 @@ import { parseArgs, jobScript as rawJobScript, instanceCreateArgs, filterSourceF
 void test("builders require exactly one valid project ID in the clone's local config", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "nub-builder-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const env = { ...process.env, GIT_COMMON_DIR: undefined };
+  const env = { ...process.env, GIT_COMMON_DIR: undefined, GIT_CONFIG: undefined };
   const git = (...args: string[]) => execFileSync("git", ["--git-dir=.git", ...args], { cwd, env });
   git("init", "-q");
   assert.throws(() => readProject(cwd), /git config --local .*nub\.gcloudProject/);
   git("config", "--local", "nub.gcloudProject", " ");
   assert.throws(() => readProject(cwd), /nub\.gcloudProject/);
   git("config", "--local", "nub.gcloudProject", "example-builds");
-  assert.equal(readProject(cwd), "example-builds");
+  const previous = process.env.GIT_CONFIG;
+  try {
+    process.env.GIT_CONFIG = join(cwd, "other-config");
+    assert.equal(readProject(cwd), "example-builds");
+  } finally {
+    if (previous === undefined) delete process.env.GIT_CONFIG;
+    else process.env.GIT_CONFIG = previous;
+  }
   const nested = mkdtempSync(join(cwd, "copy-"));
   assert.throws(() => readProject(nested), /nub\.gcloudProject/);
   git("config", "--local", "--add", "nub.gcloudProject", "other-builds");
@@ -362,12 +369,19 @@ void test("the bake and the job prep both grant the vendored-runtime opt-out", (
   );
 });
 
-// The maintainer's ssh config routes every connection through an agent whose signatures can
-// raise a Touch ID sheet. A builder has its own throwaway key, so no connection to one may
+void test("the same VM name in another project has independent state", () => {
+  const name = "nub-builder-x-1-abcd";
+  const key = vmKeyPath("example-builds", name);
+  assert.notEqual(key, vmKeyPath("other-builds", name));
+  assert.ok(key.endsWith(join("projects", "example-builds", name, "id_ed25519")));
+  assert.throws(() => vmKeyPath("example-builds", "../other-builds/" + name), /Invalid VM name/);
+});
+
+// A builder has its own throwaway key, so no connection to one may
 // consult that agent: `IdentitiesOnly` alone does not stop ssh asking it, `IdentityAgent=none`
 // does. rsync's `-e` is a separate string and is checked separately.
 void test("every connection to a VM offers only that VM's key and never asks the SSH agent", () => {
-  const key = vmKeyPath("nub-builder-x-1-abcd");
+  const key = vmKeyPath("example-builds", "nub-builder-x-1-abcd");
   const args = sshArgs(key);
   assert.equal(args[args.indexOf("-i") + 1], key);
   assert.ok(args.includes("IdentityAgent=none"), "must not consult the login's SSH agent");
@@ -377,7 +391,6 @@ void test("every connection to a VM offers only that VM's key and never asks the
   assert.match(e, /^ssh -i \S+ /);
   assert.match(e, /IdentityAgent=none/);
   assert.match(e, /IdentitiesOnly=yes/);
-  assert.match(key, /\/nub-builder-x-1-abcd\/id_ed25519$/, "the key is found by VM name on --attach");
 });
 
 // The pure helpers above say nothing about the call sites. Every place the script spawns ssh

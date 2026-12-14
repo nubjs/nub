@@ -61,8 +61,8 @@ let project: string;
 export function readProject(root: string): string {
   const config = spawnSync("git", ["--git-dir=.git", "config", "--local", "--get-all", "nub.gcloudProject"], {
     cwd: root, encoding: "utf8",
-    // An inherited common directory overrides even an explicit --git-dir.
-    env: { ...process.env, GIT_COMMON_DIR: undefined },
+    // A common directory overrides --git-dir; a config file conflicts with --local.
+    env: { ...process.env, GIT_COMMON_DIR: undefined, GIT_CONFIG: undefined },
   });
   if (config.error) throw config.error;
   const id = config.stdout.replace(/\r?\n$/, "");
@@ -102,7 +102,9 @@ const NODE_MAJOR = "26";
 const SSH_USER = "nub";
 // One throwaway key per VM, made when the VM is created and deleted with it. Nothing else can
 // reach a builder, and no builder connection ever goes through the login's SSH agent.
-const KEY_ROOT = join(homedir(), ".cache", "nub", "remote-build", "keys");
+// Older launchers sweep every directory under keys/ on --reap. Keep project
+// state outside that tree, even when multiple checkouts share the same home.
+const PROJECTS_ROOT = join(homedir(), ".cache", "nub", "remote-build", "projects");
 // Server-side backstop (layer 2). Generous enough for a cold release build (~7 min) plus
 // sync and toolchain, tight enough that a stray cannot bill for hours.
 const MAX_RUN = "45m";
@@ -160,7 +162,7 @@ VM leaks and only the server-side TTL reclaims it.
 
 Project: set the target once per clone with \`git config --local nub.gcloudProject <project-id>\`.
 Auth: every gcloud call runs as \`keyward --reason … -- gcloud …\`.
-Each VM gets its own SSH key under ${KEY_ROOT}, deleted with the VM.
+Each VM gets its own SSH key under ${PROJECTS_ROOT}/<project>, deleted with the VM.
 
 Cost: spot c3-standard-8 is a few cents per build. A stray cannot outlive ${MAX_RUN}.
 `;
@@ -296,19 +298,24 @@ export function sshCommand(key: string) {
   return `ssh ${sshArgs(key).join(" ")}`;
 }
 
-export function vmKeyPath(name: string) {
-  return join(KEY_ROOT, name, "id_ed25519");
+function vmDir(target: string, name: string) {
+  if (!/^[a-z][a-z0-9-]{0,62}$/.test(name)) throw new Error("Invalid VM name");
+  return join(PROJECTS_ROOT, target, name);
+}
+
+export function vmKeyPath(target: string, name: string) {
+  return join(vmDir(target, name), "id_ed25519");
 }
 
 // A fresh ed25519 key with no passphrase, private to this user. Instance names are unique, so
 // a leftover key under the same name is a stale one and is replaced (ssh-keygen would
 // otherwise stop to ask about overwriting it).
 function makeVmKey(name: string) {
-  const dir = join(KEY_ROOT, name);
+  const dir = vmDir(project, name);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
-  const key = vmKeyPath(name);
+  const key = vmKeyPath(project, name);
   sh("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", name, "-f", key], { stdio: ["ignore", "pipe", "pipe"] });
   chmodSync(key, 0o600);
   chmodSync(`${key}.pub`, 0o600);
@@ -316,7 +323,7 @@ function makeVmKey(name: string) {
 }
 
 function dropVmKey(name: string) {
-  rmSync(join(KEY_ROOT, name), { recursive: true, force: true });
+  rmSync(vmDir(project, name), { recursive: true, force: true });
 }
 
 async function instanceIp(name: string, zone: string) {
@@ -710,12 +717,12 @@ export function finishedJobExitCode(rc: string) {
 
 async function attachToJob(a: ReturnType<typeof parseArgs>, name: string) {
   // Checked before any gcloud call, so a VM this machine cannot reach costs no Touch ID.
-  const key = vmKeyPath(name);
+  const key = vmKeyPath(project, name);
   if (!existsSync(key)) {
     throw new Error(
       `remote-build: no SSH key for ${name} at ${key}. Each VM's key is made by the --detach ` +
         `that booted it, on that machine, and is deleted with the VM — so ${name} was booted ` +
-        `elsewhere, or has already been collected or reaped.`,
+        `in another project or on another machine, or has already been collected or reaped.`,
     );
   }
   const zone = await findZone(name);
@@ -727,7 +734,7 @@ async function attachToJob(a: ReturnType<typeof parseArgs>, name: string) {
   // process-local counter would restart at 0 each time and `tail -n +1` would re-print the
   // entire transcript on every re-attach — for the agent harness this exists for, that means
   // re-reading thousands of lines into a context window, and it grows with each attempt.
-  const seenFile = join(tmpdir(), `remote-build-seen-${name}`);
+  const seenFile = join(vmDir(project, name), "seen");
   let seen = (existsSync(seenFile) && Number(readFileSync(seenFile, "utf8").trim())) || 0;
   // `final` is load-bearing. A poll can land while the job is mid-write, leaving a PARTIAL
   // last line: printing it as though complete and counting it into `seen` makes the next
@@ -761,8 +768,7 @@ async function attachToJob(a: ReturnType<typeof parseArgs>, name: string) {
       // it has to reach THIS delete too, or `--attach <name> --keep` destroys the very box
       // the operator asked to preserve.
       if (!a.keep) await deleteInstance(name, zone);
-      // Terminal: the offset can never be needed again, so it cleans itself up rather than
-      // accumulating a file per builder in tmp.
+      // A kept VM doesn't need its offset once the job has finished.
       rmSync(seenFile, { force: true });
       return exit;
     }
@@ -861,7 +867,7 @@ async function oneBuild(
   } finally {
     if (created && !a.keep) await deleteInstance(name, zone);
     // A kept VM keeps its key, so the operator can still reach it until its TTL.
-    if (created && a.keep) log(`kept ${name} (${zone}); reach it with: ${sshCommand(vmKeyPath(name))} ${SSH_USER}@<ip>`);
+    if (created && a.keep) log(`kept ${name} (${zone}); reach it with: ${sshCommand(vmKeyPath(project, name))} ${SSH_USER}@<ip>`);
     live.delete(`${name}|${zone}`);
   }
 }
@@ -925,9 +931,11 @@ async function reap(all: boolean) {
   // Keys whose VM no longer exists: a --keep run, or a launcher killed before its delete. The
   // same age gate applies, because a sibling's key exists a little before its VM is listed.
   const listed = new Set(rows.map((r) => r[0]));
-  for (const dir of existsSync(KEY_ROOT) ? readdirSync(KEY_ROOT) : []) {
-    const st = statSync(join(KEY_ROOT, dir), { throwIfNoEntry: false });
-    if (st && !listed.has(dir) && now - st.mtimeMs > maxAgeMs) dropVmKey(dir);
+  const root = join(PROJECTS_ROOT, project);
+  for (const dir of existsSync(root) ? readdirSync(root, { withFileTypes: true }) : []) {
+    if (!dir.isDirectory() || listed.has(dir.name)) continue;
+    const st = statSync(join(root, dir.name), { throwIfNoEntry: false });
+    if (st && now - st.mtimeMs > maxAgeMs) dropVmKey(dir.name);
   }
   const skipped = rows.length - targets.length;
   if (skipped) {

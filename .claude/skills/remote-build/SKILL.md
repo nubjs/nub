@@ -45,7 +45,7 @@ the job's own exit code, or 1 for a job that itself exited 75.
 Set `PROJECT_ID` to the target Google Cloud project ID. Save it once from the root of the clone that contains the script:
 
 ```sh
-env -u GIT_COMMON_DIR git --git-dir=.git config --local nub.gcloudProject "${PROJECT_ID:?}"
+env -u GIT_COMMON_DIR -u GIT_CONFIG git --git-dir=.git config --local nub.gcloudProject "${PROJECT_ID:?}"
 ```
 
 Linked worktrees share the setting. A missing, invalid, or ambiguous value stops the script before it creates a VM. Keep the project unchanged until all detached jobs finish.
@@ -56,7 +56,9 @@ Linked worktrees share the setting. A missing, invalid, or ambiguous value stops
 
 ### Every VM has its own throwaway SSH key
 
-Each VM gets a new ed25519 key at `~/.cache/nub/remote-build/keys/<vm-name>/id_ed25519`. Deleting the VM also deletes the key. With `--keep`, the script prints the SSH command and keeps the key.
+Each VM gets a new ed25519 key at `~/.cache/nub/remote-build/projects/<project>/<vm-name>/id_ed25519`. Deleting the VM also deletes the key. With `--keep`, the script prints the SSH command and keeps the key.
+
+`--attach` and `--reap` use only the configured project's directory. Finish jobs started by an older launcher with that version of the script. Their keys have no project label.
 
 - **`--attach` finds the key by VM name**, so collect a detached job on the machine that ran `--detach`. A missing key fails with a message naming the VM before any gcloud call is made.
 - **Offer only the VM’s key.** Use `-o IdentitiesOnly=yes -o IdentityAgent=none -i <key>` for manual SSH and rsync connections, just as the script does.
@@ -110,7 +112,7 @@ The `--build-image` job prepares the `nub-builder` image family for the configur
 The image only changes on a manual bake. Check its date against the last change to the warm-up commands:
 
 ```sh
-PROJECT=$(env -u GIT_COMMON_DIR git --git-dir=.git config --local --get-all nub.gcloudProject)
+PROJECT=$(env -u GIT_COMMON_DIR -u GIT_CONFIG git --git-dir=.git config --local --get-all nub.gcloudProject)
 keyward --reason "nub: check the nub-builder image date" -- \
   gcloud compute images list --project "${PROJECT:?}" --no-standard-images \
   --format='table(name,family,creationTimestamp)' --sort-by=~creationTimestamp
