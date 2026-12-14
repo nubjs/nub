@@ -131,7 +131,7 @@ Orphans are `PPID=1`:
 ps -Ao pid=,ppid=,%cpu=,rss=,etime=,command= | awk '$2==1' \
   | grep -Ei 'nvm/versions/node|/bin/tsx|esbuild --service|cache/nub/worktrees|tsc -b -w'
 # what it totals
-ps -Ao ppid=,user=,rss=,command= | awk '$1==1 && $2=="colinmcd94"' \
+ps -Ao ppid=,uid=,rss=,command= | awk -v uid="$(id -u)" '$1==1 && $2==uid' \
   | grep -Ei 'nvm/versions/node|/bin/tsx|esbuild --service|cache/nub/worktrees|tsc -b -w' \
   | awk '{s+=$3; n++} END {printf "count=%d  RSS=%.2f GB\n", n, s/1048576}'
 ```

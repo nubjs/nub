@@ -29,14 +29,13 @@ limactl shell landlock-vm -- bash -lc \
   'uname -srm; . /etc/os-release; echo "$PRETTY_NAME"; df -h "$HOME" /tmp'
 ```
 
-Confirm the source mount before treating it as writable:
+Run the Lima examples from the checkout or worktree root on the Mac. Check the mount at that same path in the guest:
 
 ```sh
-limactl shell landlock-vm -- bash -lc \
-  'findmnt -T /Users/colinmcd94/Documents/projects/nub'
+limactl shell landlock-vm -- findmnt -T "$PWD"
 ```
 
-The known Lima mount is read-only. Never build in `/Users/colinmcd94/**`. If the guest disk is full, report it and ask before reclaiming space. Never stop, delete, or clean an existing VM merely to make room.
+The host home is mounted read-only. Never build in that mount. If the guest disk is full, report it and ask before reclaiming space. Never stop, delete, or clean an existing VM merely to make room.
 
 ## Persistent Lima debugging
 
@@ -44,7 +43,7 @@ Run a short probe synchronously against the exact host source state:
 
 ```sh
 limactl shell landlock-vm -- bash -lc \
-  'cd /Users/colinmcd94/.cache/nub/worktrees/<worktree> && <probe>'
+  'cd "$1" && <probe>' _ "$PWD"
 ```
 
 Trace a guest command without modifying the host checkout:
@@ -61,7 +60,7 @@ For a Linux Rust build, copy the exact source state into guest-local storage and
 ```sh
 limactl shell landlock-vm -- bash -lc '
   mkdir -p "$HOME/src" "$HOME/.cache/nub/linux-vm-target"
-  src=/Users/colinmcd94/.cache/nub/worktrees/<worktree>
+  src="$1"
   dest="$HOME/src/nub-<slug>"
   rsync -a --delete \
     --exclude .git --exclude target --exclude node_modules \
@@ -70,7 +69,7 @@ limactl shell landlock-vm -- bash -lc '
   export CARGO_TARGET_DIR="$HOME/.cache/nub/linux-vm-target/<slug>"
   cargo build -p nub-cli --profile fast
   cargo test -p nub-cli --test <test_stem>
-'
+' _ "$PWD"
 ```
 
 Repeat the copy after host edits. Use the exact host worktree under test, a distinct guest target for each branch or probe, and direct Cargo commands because the copied tree intentionally omits Git metadata. Remove only probe-owned files after capturing evidence; do not sweep guest caches or unrelated targets.

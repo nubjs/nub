@@ -111,13 +111,14 @@ fi
 OUTFILE="$RESULTS_DIR/script-runner-${TIMESTAMP}.json"
 mkdir -p "$RESULTS_DIR"
 
-hyperfine \
+# Hyperfine 2 saves the command as well as its name. Expand paths in sh instead.
+FIXTURE="$FIXTURE" NUB="$NUB" hyperfine --shell sh \
   --warmup "$WARMUP" \
   --runs "$RUNS" \
   --export-json "$OUTFILE" \
-  "cd '$FIXTURE' && $NUB run noop" \
-  "cd '$FIXTURE' && pnpm run noop" \
-  "cd '$FIXTURE' && corepack pnpm run noop"
+  --command-name "nub run" 'cd "$FIXTURE" && "$NUB" run noop' \
+  --command-name "pnpm run" 'cd "$FIXTURE" && pnpm run noop' \
+  --command-name "corepack pnpm run" 'cd "$FIXTURE" && corepack pnpm run noop'
 
 if [[ "$QUIET" -eq 0 ]]; then
   echo ""
@@ -131,8 +132,8 @@ echo ""
 # ── Summary ────────────────────────────────────────────────────────────────
 # Parse mean/stddev from JSON using node (always available in this repo).
 node -e "
-const r = require('$OUTFILE').results;
-const [nub, pnpm, cp] = r;
+const r = require(process.argv[1]).results;
+const [nub, pnpm, cp] = r.map(v => v.summary?.time_wall_clock ?? v);
 const ms = v => (v * 1000).toFixed(1);
 const ratio = (a, b) => (a / b).toFixed(2);
 console.log('');
@@ -146,7 +147,7 @@ console.log('    nub vs pnpm:          ' + ratio(pnpm.mean, nub.mean) + 'x faste
 console.log('    nub vs corepack pnpm: ' + ratio(cp.mean, nub.mean) + 'x faster');
 console.log('');
 console.log('  Headline: nub run dispatches scripts in ~' + Math.round(nub.mean * 1000) + 'ms vs pnpm\\'s ~' + Math.round(pnpm.mean * 1000) + 'ms — ' + ratio(pnpm.mean, nub.mean) + 'x faster.');
-"
+" "$OUTFILE"
 
 echo "================================================================"
 echo "  Done."
