@@ -4878,17 +4878,17 @@ mod tests {
         assert!(!flags::should_inject_experimental_webstorage(
             &version,
             &[],
-            Some("'--experimental-webstorage'"),
+            Some("\"--experimental-webstorage\""),
         ));
         assert!(
             !flags::should_neutralize_experimental_webstorage_localstorage(
                 &version,
                 &[],
-                Some("'--experimental-webstorage'"),
+                Some("\"--experimental-webstorage\""),
             )
         );
 
-        let storage_file = "--localstorage-file='/tmp/nub storage.sqlite'";
+        let storage_file = "\"--localstorage-file=/tmp/nub storage.sqlite\"";
         assert!(flags::should_inject_experimental_webstorage(
             &version,
             &[],
