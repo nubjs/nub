@@ -927,7 +927,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         .collect();
     let permission = permission_switch(&permission_flags, &config.node.version);
     let has_permission = permission.is_some();
-    let has_allow_addons = boolean_option(&permission_flags, "--allow-addons");
+    let has_allow_addons = option_enabled(&permission_flags, "--allow-addons");
 
     if let Some(switch) = permission
         && !has_allow_addons
@@ -2529,7 +2529,7 @@ fn permission_switch(flags: &[String], node: &NodeVersion) -> Option<&'static st
     let experimental = (NodeVersion::new(20, 0, 0)..NodeVersion::new(24, 0, 0)).contains(node);
     let mut on = None;
     for flag in flags {
-        match boolean_option_name(flag).as_str() {
+        match option_name(flag).as_str() {
             "--permission" if stable => on = Some("--permission"),
             "--experimental-permission" if experimental => {
                 on = Some("--experimental-permission");
@@ -2542,24 +2542,6 @@ fn permission_switch(flags: &[String], node: &NodeVersion) -> Option<&'static st
     on
 }
 
-/// Whether the boolean Node option `name` is on after Node reads `flags` in
-/// order: the last `name` or its `--no-` form decides.
-fn boolean_option(flags: &[String], name: &str) -> bool {
-    let negated = format!("--no-{}", name.trim_start_matches("--"));
-    flags
-        .iter()
-        .rev()
-        .find_map(|flag| {
-            let flag = boolean_option_name(flag);
-            if flag == name {
-                Some(true)
-            } else {
-                (flag == negated).then_some(false)
-            }
-        })
-        .unwrap_or(false)
-}
-
 /// The directories the user's `--allow-fs-read` flags name, as
 /// [`read_grant_key`]s. The value follows `=` or is the next argument. `*` alone
 /// grants everything and names no directory.
@@ -2567,15 +2549,11 @@ fn user_read_grants(flags: &[String], cwd: &Path) -> Vec<PathBuf> {
     let mut grants = Vec::new();
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
-        let (name, value) = match flag.split_once('=') {
-            Some((name, value)) => (name, Some(value)),
-            None => (flag.as_str(), None),
-        };
-        if name.replace('_', "-") != "--allow-fs-read" {
+        if option_name(flag) != "--allow-fs-read" {
             continue;
         }
-        let value = match value {
-            Some(value) => value,
+        let value = match flag.split_once('=') {
+            Some((_, value)) => value,
             None => match flags.next() {
                 Some(next) => next.as_str(),
                 None => break,
@@ -2606,13 +2584,6 @@ fn read_grant_key(grant: &str, cwd: &Path) -> PathBuf {
         key.pop();
     }
     key
-}
-
-/// The name Node reads a boolean option under. It takes `_` for `-` anywhere in
-/// the name, and ignores a `=value`: `--allow_addons=false` turns `--allow-addons`
-/// on.
-fn boolean_option_name(flag: &str) -> String {
-    flag.split('=').next().unwrap_or(flag).replace('_', "-")
 }
 
 /// Whether this Node has the permission model without `--allow-addons`, which
@@ -3257,17 +3228,11 @@ pub fn force_async_tier_env<'a>(
 /// (`nub` has no separate coverage verb; coverage is engaged solely by that flag,
 /// so detecting it in either channel is the complete trigger.)
 fn coverage_active(user_args: &[String], node_options: Option<&str>) -> bool {
-    let in_argv = user_args
-        .iter()
-        .any(|a| a == "--experimental-test-coverage");
-    let in_opts = node_options
-        .map(|o| {
-            split_node_options(o)
-                .iter()
-                .any(|t| t == "--experimental-test-coverage")
-        })
-        .unwrap_or(false);
-    in_argv || in_opts
+    let inherited = node_options.map(split_node_options).unwrap_or_default();
+    option_enabled(
+        inherited.iter().chain(user_args),
+        "--experimental-test-coverage",
+    )
 }
 
 /// Whether V8 coverage is active for the compile-cache gate — the same
@@ -3337,9 +3302,7 @@ fn user_supplied_coverage_exclude(
     node_options: Option<&str>,
     own_runtime_glob: Option<&str>,
 ) -> bool {
-    let is_exclude = |token: &str| {
-        token == "--test-coverage-exclude" || token.starts_with("--test-coverage-exclude=")
-    };
+    let is_exclude = |token: &str| option_name(token) == "--test-coverage-exclude";
     let is_own = |token: &str| {
         own_runtime_glob.is_some_and(|glob| {
             token
@@ -3772,7 +3735,9 @@ pub fn split_inherited_preloads(value: &str) -> (String, Vec<String>, Vec<String
         v.ends_with(".pnp.cjs") || v.ends_with(".pnp.loader.mjs") || is_nub_preload_entry(&v)
     }
 
-    let tokens = split_node_options(value);
+    let Ok(tokens) = parse_node_options(value) else {
+        return (value.to_string(), Vec::new(), Vec::new());
+    };
     let mut passthrough: Vec<String> = Vec::new();
     let mut requires: Vec<String> = Vec::new();
     let mut imports: Vec<String> = Vec::new();
@@ -3846,7 +3811,7 @@ fn reentrant_node_options(existing: Option<&str>, runtime_options: &[String]) ->
         })?
         .clone();
     let (rest, _, _) = split_inherited_preloads(existing?);
-    let tokens = split_node_options(&rest);
+    let tokens = parse_node_options(&rest).ok()?;
     if tokens.contains(&chain) {
         return None;
     }
@@ -3901,7 +3866,9 @@ fn reentrant_node_options(existing: Option<&str>, runtime_options: &[String]) ->
 /// `--a --b` as a single element would emit the one broken token `"--a --b"`.
 ///
 /// A string Node refuses yields what was read before the fault; [`parse_node_options`]
-/// reports it instead.
+/// reports it instead. Anything that REWRITES an inherited value parses it with that
+/// and leaves a refused one as written, so the child exits 9 with Node's own message
+/// instead of running on a repaired copy.
 pub fn split_node_options(value: &str) -> Vec<String> {
     match parse_node_options(value) {
         Ok(tokens) | Err(NodeOptionsError { tokens, .. }) => tokens,
@@ -3960,6 +3927,35 @@ pub fn parse_node_options(value: &str) -> Result<Vec<String>, NodeOptionsError> 
         });
     }
     Ok(out)
+}
+
+/// An option's name as Node matches it: without its `=value`, and with `_` read as `-`
+/// in a `--` name (`--experimental_loader` is `--experimental-loader`). Twin of
+/// `optionName` in runtime/node-options.cjs; the shared vectors hold the cases.
+pub fn option_name(arg: &str) -> String {
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    if name.starts_with("--") {
+        name.replace('_', "-")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Whether the boolean option `name` (`--` included) is on once Node has read `args`
+/// in order, NODE_OPTIONS before argv: `name` or `name=<anything>` turns it on, its
+/// `--no-` form off, and the last one decides. Twin of `optionEnabled`.
+pub fn option_enabled<S: AsRef<str>>(args: impl IntoIterator<Item = S>, name: &str) -> bool {
+    let negated = format!("--no-{}", name.trim_start_matches("--"));
+    let mut on = false;
+    for arg in args {
+        let flag = option_name(arg.as_ref());
+        if flag == name {
+            on = true;
+        } else if flag == negated {
+            on = false;
+        }
+    }
+    on
 }
 
 /// The `NODE_OPTIONS` `cmd` will start with: its own setting, or else this process's.
@@ -4731,10 +4727,20 @@ mod tests {
     /// The cases runtime/node-options.cjs is held to as well, and which
     /// crates/nub-cli/tests/node_options.rs checks against Node's own parser.
     #[test]
-    fn parse_node_options_matches_the_shared_vectors() {
-        let vectors: Vec<serde_json::Value> =
+    fn the_option_grammar_matches_the_shared_vectors() {
+        let vectors: serde_json::Value =
             serde_json::from_str(include_str!("node_options_vectors.json")).unwrap();
-        for case in vectors {
+        for case in vectors["names"].as_array().unwrap() {
+            let arg = case["arg"].as_str().unwrap();
+            assert_eq!(option_name(arg), case["name"].as_str().unwrap(), "{arg:?}");
+        }
+        for case in vectors["enabled"].as_array().unwrap() {
+            let args: Vec<String> = serde_json::from_value(case["args"].clone()).unwrap();
+            let name = case["name"].as_str().unwrap();
+            let on = case["on"].as_bool().unwrap();
+            assert_eq!(option_enabled(&args, name), on, "{name} after {args:?}");
+        }
+        for case in vectors["split"].as_array().unwrap() {
             let input = case["input"].as_str().unwrap();
             let tokens: Vec<String> = serde_json::from_value(case["tokens"].clone()).unwrap();
             let parsed = parse_node_options(input);
@@ -6678,7 +6684,7 @@ mod tests {
             assert_eq!(switch(flags, version), expected, "{flags:?} on {version:?}");
         }
 
-        let addons = |flags: &[&str]| boolean_option(&args(flags), "--allow-addons");
+        let addons = |flags: &[&str]| option_enabled(flags, "--allow-addons");
         assert!(addons(&["--allow-addons"]));
         assert!(addons(&["--no-allow-addons", "--allow-addons"]));
         assert!(!addons(&["--allow-addons", "--no-allow-addons"]));

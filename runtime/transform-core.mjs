@@ -148,9 +148,9 @@ function __ensureBuiltins() {
   ({ join, dirname, isAbsolute, relative: pathRelative, sep: pathSep } = __getBuiltin("node:path"));
   nodeOptions = __require("./node-options.cjs");
   const startupArgs = nodeOptions.startupArgs();
-  preserveSymlinksAll = nodeOptions.optionEnabled(startupArgs, "preserve-symlinks",
+  preserveSymlinksAll = nodeOptions.optionEnabled(startupArgs, "--preserve-symlinks",
     process.env.NODE_PRESERVE_SYMLINKS === "1");
-  preserveSymlinksMain = nodeOptions.optionEnabled(startupArgs, "preserve-symlinks-main", false);
+  preserveSymlinksMain = nodeOptions.optionEnabled(startupArgs, "--preserve-symlinks-main", false);
   for (const rel of ["./addons/nub-native.node", "../runtime/addons/nub-native.node"]) {
     try { nubNative = __require(fileURLToPath(new URL(rel, import.meta.url))); break; } catch {}
   }

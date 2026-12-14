@@ -93,16 +93,17 @@ function optionValues(args, names) {
   return values;
 }
 
-// A boolean option's state: `--name` (or `--name=<anything>`) turns it on, `--no-name`
-// off, and the last spelling wins.
+// A boolean option's state (`name` spelled with its `--`): `name` or `name=<anything>`
+// turns it on, its `--no-` form off, and the last spelling wins.
 function optionEnabled(args, name, initial) {
+  const negated = `--no-${StringPrototypeSlice(name, 2)}`;
   let value = initial;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (typeof arg !== "string" || !StringPrototypeStartsWith(arg, "--")) continue;
     const flag = optionName(arg);
-    if (flag === `--${name}`) value = true;
-    else if (flag === `--no-${name}`) value = false;
+    if (flag === name) value = true;
+    else if (flag === negated) value = false;
   }
   return value;
 }

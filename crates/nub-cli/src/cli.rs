@@ -4507,26 +4507,16 @@ fn entry_tsconfig_dir(args: &[String], cwd: &Path, node_options: &[String]) -> O
     if real.components().any(|c| c.as_os_str() == "node_modules") {
         return None;
     }
+    // In the order Node reads them: the child's NODE_OPTIONS (the config's options,
+    // then the inherited value), then argv.
     let inherited = env::var("NODE_OPTIONS").unwrap_or_default();
-    let preserve_main = args[..at]
-        .iter()
-        .chain(node_options)
-        .map(String::as_str)
-        .chain(
-            nub_core::node::spawn::split_node_options(&inherited)
-                .iter()
-                .map(String::as_str),
-        )
-        .any(is_preserve_symlinks_main);
+    let inherited = nub_core::node::spawn::split_node_options(&inherited);
+    let preserve_main = nub_core::node::spawn::option_enabled(
+        node_options.iter().chain(&inherited).chain(&args[..at]),
+        "--preserve-symlinks-main",
+    );
     let entry = if preserve_main { joined } else { real };
     entry.parent().map(Path::to_path_buf)
-}
-
-/// Node treats `_` and `-` as the same character in an option name, so
-/// `--preserve_symlinks_main` is the same flag.
-fn is_preserve_symlinks_main(flag: &str) -> bool {
-    flag.strip_prefix("--")
-        .is_some_and(|name| name.replace('_', "-") == "preserve-symlinks-main")
 }
 
 /// Refuse the run when the tsconfig governing `dir` will not parse.

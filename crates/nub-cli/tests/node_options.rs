@@ -1,9 +1,9 @@
-//! Nub reads its process's Node options through one grammar on each side: the
-//! launcher's `split_node_options` (Rust) and runtime/node-options.cjs (every preload,
-//! the standalone loader and transform-core). Both are checked against
-//! `node_options_vectors.json`; this test also checks the JavaScript one against those
-//! vectors, and the vectors against Node's own NODE_OPTIONS parser, so neither copy
-//! nor the cases can drift from Node.
+//! Nub reads Node options through one grammar on each side: the launcher's
+//! `split_node_options`, `option_name` and `option_enabled` (Rust), and
+//! runtime/node-options.cjs (every preload, the standalone loader and transform-core).
+//! Both are checked against `node_options_vectors.json`; this test checks the
+//! JavaScript one against those vectors, and the NODE_OPTIONS cases against Node's own
+//! parser, so neither copy nor the cases can drift from Node.
 
 use std::path::Path;
 use std::process::Command;
@@ -21,7 +21,15 @@ const [major, minor] = process.versions.node.split(".").map(Number);
 const failures = [];
 if (!nodeParse && (major > 26 || (major === 26 && minor >= 11))) failures.push(`Node ${process.version} no longer exposes parseNodeOptionsEnvVar`);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-for (const { input, tokens, error } of vectors) {
+for (const { arg, name } of vectors.names) {
+  const ours = grammar.optionName(arg);
+  if (ours !== name) failures.push(`optionName(${JSON.stringify(arg)}) = ${JSON.stringify(ours)}`);
+}
+for (const { args, name, on } of vectors.enabled) {
+  const ours = grammar.optionEnabled(args, name, false);
+  if (ours !== on) failures.push(`optionEnabled(${JSON.stringify(args)}, ${JSON.stringify(name)}) = ${ours}`);
+}
+for (const { input, tokens, error } of vectors.split) {
   const ours = grammar.splitNodeOptions(input);
   if (!same(ours, tokens)) failures.push(`splitNodeOptions(${JSON.stringify(input)}) = ${JSON.stringify(ours)}`);
   if (!nodeParse) continue;
@@ -36,8 +44,6 @@ const checks = [
   [loaders(grammar.splitNodeOptions('--title "a --import b"')), []],
   [loaders(["--import=./a.mjs", "--experimental_loader", "./b.mjs", "--loader=c"]), ["./a.mjs", "./b.mjs", "c"]],
   [grammar.optionValues(["-r", "./a.cjs", "--require=b"], new Set(["--require", "-r"])), ["./a.cjs", "b"]],
-  [grammar.optionEnabled(["--preserve-symlinks", "--no-preserve-symlinks"], "preserve-symlinks", false), false],
-  [grammar.optionEnabled(["--preserve_symlinks_main=1"], "preserve-symlinks-main", false), true],
 ];
 for (const [actual, expected] of checks) {
   if (!same(actual, expected)) failures.push(`expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);

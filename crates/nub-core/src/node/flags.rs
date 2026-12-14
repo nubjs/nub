@@ -10,7 +10,7 @@
 //! own startup hygiene, not user-facing *features*, so they stay local.
 
 use super::feature_matrix::{self, Mitigation};
-use super::spawn::{node_options_token, split_node_options};
+use super::spawn::{node_options_token, option_name, parse_node_options, split_node_options};
 use super::version::NodeVersion;
 
 /// Flags Nub injects on EVERY supported Node version where they are safe.
@@ -358,30 +358,26 @@ pub fn runtime_v8_flags_env_value(node_version: &NodeVersion, flags: &[&str]) ->
     value
 }
 
+/// The user's Node options in the order Node reads them: NODE_OPTIONS, then argv.
+fn user_flags(user_argv: &[String], node_options: Option<&str>) -> Vec<String> {
+    let mut flags = node_options.map(split_node_options).unwrap_or_default();
+    flags.extend(user_argv.iter().cloned());
+    flags
+}
+
 fn user_supplied_webstorage_flag(user_argv: &[String], node_options: Option<&str>) -> bool {
-    let is_webstorage_flag = |token: &str| {
+    user_flags(user_argv, node_options).iter().any(|flag| {
         matches!(
-            token,
+            option_name(flag).as_str(),
             "--experimental-webstorage" | "--no-experimental-webstorage"
         )
-    };
-    user_argv.iter().any(|arg| is_webstorage_flag(arg))
-        || node_options.is_some_and(|options| {
-            split_node_options(options)
-                .iter()
-                .any(|token| is_webstorage_flag(token))
-        })
+    })
 }
 
 fn user_supplied_localstorage_file(user_argv: &[String], node_options: Option<&str>) -> bool {
-    let is_localstorage_file =
-        |token: &str| token == "--localstorage-file" || token.starts_with("--localstorage-file=");
-    user_argv.iter().any(|arg| is_localstorage_file(arg))
-        || node_options.is_some_and(|options| {
-            split_node_options(options)
-                .iter()
-                .any(|token| is_localstorage_file(token))
-        })
+    user_flags(user_argv, node_options)
+        .iter()
+        .any(|flag| option_name(flag) == "--localstorage-file")
 }
 
 /// `--test-coverage-exclude=<glob>` landed in Node 22.5.0. Below it the flag does
@@ -601,7 +597,10 @@ fn flag_existence_floor(flag: &str) -> Option<NodeVersion> {
 /// NODE_OPTIONS, its value token survives and Node may complain about the stray value
 /// — but the gated flag itself (the exit-9 trigger) is still removed.
 pub fn strip_unsupported_node_options(node_options: &str, node_version: &NodeVersion) -> String {
-    let tokens = split_node_options(node_options);
+    // A value Node refuses goes on as written, so the child reports it.
+    let Ok(tokens) = parse_node_options(node_options) else {
+        return node_options.to_string();
+    };
     let supported = |token: &String| {
         // The flag name is the token up to the first `=` (value form) or the
         // whole token (valueless form). Match the EXACT name against the floor
@@ -628,25 +627,13 @@ pub fn strip_unsupported_node_options(node_options: &str, node_version: &NodeVer
 }
 
 /// Collect all `--no-experimental-*` and other negation flags from
-/// the user's argv and NODE_OPTIONS.
+/// the user's argv and NODE_OPTIONS, by the name Node reads them under.
 fn collect_negations(user_argv: &[String], node_options: Option<&str>) -> Vec<String> {
-    let mut negations = Vec::new();
-
-    for arg in user_argv {
-        if arg.starts_with("--no-experimental-") || arg.starts_with("--no-enable-") {
-            negations.push(arg.clone());
-        }
-    }
-
-    if let Some(opts) = node_options {
-        for token in split_node_options(opts) {
-            if token.starts_with("--no-experimental-") || token.starts_with("--no-enable-") {
-                negations.push(token);
-            }
-        }
-    }
-
-    negations
+    user_flags(user_argv, node_options)
+        .iter()
+        .map(|flag| option_name(flag))
+        .filter(|name| name.starts_with("--no-experimental-") || name.starts_with("--no-enable-"))
+        .collect()
 }
 
 /// Returns true if `negation` negates `flag`.
@@ -1173,16 +1160,18 @@ mod tests {
         for options in [
             "\"--experimental-webstorage\"",
             "\"--no-experimental-webstorage\"",
+            "--no_experimental_webstorage",
         ] {
             assert!(
                 !should_inject_experimental_webstorage(&version, &[], Some(options)),
-                "a quoted user flag must suppress injection: {options}"
+                "a user flag in any spelling Node reads must suppress injection: {options}"
             );
         }
 
         for options in [
             "--localstorage-file=\"/tmp/nub storage\"",
             "\"--localstorage-file=/tmp/nub storage\"",
+            "--localstorage_file=/tmp/store",
         ] {
             assert!(
                 should_inject_experimental_webstorage(&version, &[], Some(options)),

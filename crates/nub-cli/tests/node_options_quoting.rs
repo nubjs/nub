@@ -143,6 +143,51 @@ fn quoted_node_option_survives_every_node_options_producer() {
     assert_surface("nubx", nubx);
 }
 
+/// An inherited `NODE_OPTIONS` that Node refuses stays refused. Each producer used to
+/// re-tokenize it leniently and hand Node a repaired copy, so the program ran (with
+/// an `--import` from inside the unclosed quote) where plain Node exits 9.
+#[test]
+fn node_options_node_refuses_are_refused_on_every_producer() {
+    if !host_node_usable() {
+        eprintln!("skipping refused node-options: no usable node on PATH");
+        return;
+    }
+    let fixture = Fixture::new();
+    let surfaces: [(&str, Command); 3] = [
+        ("nub <file>", {
+            let mut command = fixture.command();
+            command.arg("probe.js");
+            command
+        }),
+        ("nub run", {
+            let mut command = fixture.command();
+            command.args(["run", "probe"]);
+            command
+        }),
+        ("nubx", {
+            let mut command = fixture.command_for(&fixture.nubx);
+            command.arg("probe");
+            command
+        }),
+    ];
+    for (surface, mut command) in surfaces {
+        let output = command
+            .env("NODE_OPTIONS", r#"--title "abc --trace-warnings"#)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && !stdout.contains('{'),
+            "[{surface}] ran with an unclosed quote in NODE_OPTIONS.\nstdout: {stdout}"
+        );
+        assert!(
+            stderr.contains("invalid value for NODE_OPTIONS (unterminated string)"),
+            "[{surface}] stderr: {stderr}"
+        );
+    }
+}
+
 /// `nub watch` gets its own test because it never exits: the assertion is on
 /// the first line the watched child emits, not on an exit status. It is also
 /// the surface that stayed broken after the other three were fixed, so its

@@ -132,7 +132,7 @@ function entryPath() {
   if (typeof process._eval === "string" && !process._forceRepl) return null;
   const main = process.argv[1];
   if (typeof main !== "string" || main === "-" || !isAbsolute(main)) return null;
-  if (optionEnabled(startupArgs(), "preserve-symlinks-main", false)) return main;
+  if (optionEnabled(startupArgs(), "--preserve-symlinks-main", false)) return main;
   try {
     return __require("node:fs").realpathSync(main);
   } catch {

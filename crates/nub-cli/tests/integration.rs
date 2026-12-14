@@ -4286,11 +4286,13 @@ fn the_entry_tsconfig_check_follows_the_real_path_and_skips_dependencies() {
 
         // `--preserve-symlinks-main` keeps Node on the link path, so the check reads
         // the link directory's config, whose `extends` does not resolve from there.
-        // Node accepts `_` for `-` in option names, from argv and NODE_OPTIONS alike.
+        // Node accepts `_` for `-` in option names, from argv and NODE_OPTIONS alike,
+        // and takes `=<anything>` on a boolean as the flag itself.
         let entry = "node_modules/@repro/cli/bin.cjs";
         for (args, env) in [
             (vec!["--preserve-symlinks-main", entry], vec![]),
             (vec!["--preserve_symlinks_main", entry], vec![]),
+            (vec!["--preserve-symlinks-main=1", entry], vec![]),
             (
                 vec![entry],
                 vec![("NODE_OPTIONS", "--preserve_symlinks_main")],
@@ -4306,6 +4308,27 @@ fn the_entry_tsconfig_check_follows_the_real_path_and_skips_dependencies() {
                 stderr.contains("@repro/cli/tsconfig.json"),
                 "{args:?} {env:?}: {stderr}"
             );
+        }
+
+        // The last spelling decides, NODE_OPTIONS before argv: here the flag ends
+        // off, so Node runs the entry from its real path and its config is fine.
+        for (args, env) in [
+            (
+                vec![
+                    "--preserve-symlinks-main",
+                    "--no-preserve-symlinks-main",
+                    entry,
+                ],
+                vec![],
+            ),
+            (
+                vec!["--no-preserve-symlinks-main", entry],
+                vec![("NODE_OPTIONS", "--preserve-symlinks-main")],
+            ),
+        ] {
+            let (stdout, stderr, code) = run_with(&args, &env);
+            assert_eq!(code, Some(0), "{args:?} {env:?}: {stderr}");
+            assert!(stdout.contains("linked-ok"), "{args:?} {env:?}: {stdout}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
