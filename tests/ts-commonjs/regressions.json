@@ -1895,13 +1895,14 @@
         "d.cts": "export const y: number = 41;\n",
         "c.cts": "import { y } from \"./d.cts\";\nexport const x: number = y + 1;\nexport default function f() {\n  return \"def\";\n}\nconsole.log(typeof __dirname);\n",
         "e.cts": "export * from \"./base.cjs\";\nexport const z: number = 7;\n",
-        "main.mts": "import c, { x } from \"./c.cts\";\nimport e from \"./e.cts\";\nimport * as ens from \"./e.cts\";\nimport { createRequire } from \"node:module\";\nconst require = createRequire(import.meta.url);\nconst marker = ens[\"module.exports\"];\nconsole.log(x, c === require(\"./c.cts\"), e.z, typeof c.default, ens.w, marker === undefined || marker === e);\n",
-        "base.cjs": "exports.w = 3;\n"
+        "main.mts": "import c, { x } from \"./c.cts\";\nimport e from \"./e.cts\";\nimport * as ens from \"./e.cts\";\nimport * as fns from \"./f.cts\";\nimport { \"module.exports\" as v } from \"./f.cts\";\nimport { createRequire } from \"node:module\";\nconst require = createRequire(import.meta.url);\nconst marker = ens[\"module.exports\"];\nconsole.log(x, c === require(\"./c.cts\"), e.z, typeof c.default, ens.w, marker === undefined || marker === e);\nconsole.log(v === 5 || v === fns.default, fns.k);\n",
+        "base.cjs": "exports.w = 3;\n",
+        "f.cts": "const value: number = 5;\nexport { value as \"module.exports\" };\nexport const k: number = 1;\n"
       },
       "args": [
         "main.mts"
       ],
-      "stdout": "string\n42 true 7 function 3 true",
+      "stdout": "string\n42 true 7 function 3 true\ntrue 1",
       "since": "20.0.0"
     },
     {

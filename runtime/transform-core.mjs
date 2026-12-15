@@ -1429,13 +1429,12 @@ export function commonJsFacade(url, code) {
   // `module.exports` as the default and, from Node 23, as the `"module.exports"`
   // export, which shadows one a CommonJS star source would forward.
   const cts = extname(url) === ".cts";
-  if (cts || manifest.assign) {
-    lines.push("export default m;");
-    if (nodeMajor >= 23) lines.push('export { m as "module.exports" };');
-  }
+  const marker = (cts || manifest.assign) && nodeMajor >= 23;
+  if (cts || manifest.assign) lines.push("export default m;");
+  if (marker) lines.push('export { m as "module.exports" };');
   if (manifest.assign) return lines.join("\n");
   const names = manifest.names.filter(
-    (name) => typeof name === "string" && !(cts && (name === "default" || name === "module.exports")),
+    (name) => typeof name === "string" && !(cts && name === "default") && !(marker && name === "module.exports"),
   );
   names.forEach((name, i) => {
     lines.push(`const e${i} = m[${JSON.stringify(name)}];`);
