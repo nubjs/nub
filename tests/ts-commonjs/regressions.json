@@ -1595,7 +1595,7 @@
         "main.ts"
       ],
       "stdout": "7",
-      "since": "20.19.0",
+      "since": "22.0.0",
       "loader": "loader-register.cjs"
     },
     {
@@ -1624,7 +1624,7 @@
         "main.ts"
       ],
       "stdout": "1",
-      "since": "20.19.0",
+      "since": "22.1.0",
       "loader": "loader-register.cjs",
       "also": [
         [

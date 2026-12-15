@@ -982,11 +982,19 @@ let nubHooksRegistered = false;
 let commonJsEmit = false;
 // Whether this Node's `require()` loads an ES module (20.19+, 22.12+, or the flag).
 const REQUIRE_ESM = process.features != null && process.features.require_module === true;
-// Whether `Module.prototype._compile(source, filename, "module")` runs the main entry
-// through the ES module loader, as Node's own `.js` handler does for one it detects as
-// an ES module: 20.19+ and 22.1+, require(esm) on or off. Below that the argument is
-// ignored, or a boolean that 20.17, 20.18 and 22.0 trip an internal assertion on.
-const MAIN_RUNS_AS_MODULE = !RegExpPrototypeTest(/^v(?:18|19|21)\.|^v20\.(?:\d|1[0-8])\.|^v22\.0\./, process.version);
+// What `Module.prototype._compile` makes of a third argument: a module format on
+// 20.19+ and 22.1+, a `loadAsESM` boolean on 20.17, 20.18 and 22.0, nothing before
+// 20.17 or on 21. A format string there is a truthy boolean, which loads the file as
+// an ES module, and `"module"` trips an internal assertion.
+const COMPILE_THIRD_ARGUMENT = RegExpPrototypeTest(/^v20\.1[78]\.|^v22\.0\./, process.version)
+  ? "loadAsESM"
+  : RegExpPrototypeTest(/^v(?:18|19|21)\.|^v20\.(?:\d|1[0-6])\./, process.version)
+    ? "ignored"
+    : "format";
+// Whether `_compile(source, filename, "module")` runs the main entry through the ES
+// module loader, as Node's own `.js` handler does for one it detects as an ES module,
+// require(esm) on or off.
+const MAIN_RUNS_AS_MODULE = COMPILE_THIRD_ARGUMENT === "format";
 
 // The directories to search when the caller chose them, or null when Node's defaults
 // stand: the roots of a `require.resolve` `paths` option, or a `module.paths` other
@@ -1964,7 +1972,7 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
   // no handler for falls back to `.js` via `findLongestRegisteredExtension`, so this
   // reproduces plain Node's own error instead of inventing one nub would have to own.
   const nativeJs = module_._extensions[".js"];
-  const COMPILE_AS_COMMONJS = /^v20\.1[78]\./.test(process.version) ? false : "commonjs";
+  const COMPILE_AS_COMMONJS = COMPILE_THIRD_ARGUMENT === "loadAsESM" ? false : "commonjs";
   const compileModule = (mod, filename, source) => {
     if (!esmThroughRequire && !(mod.id === "." && MAIN_RUNS_AS_MODULE)) throw requireEsmError(filename);
     mod._compile(source, filename, "module");
@@ -1996,8 +2004,7 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
     // 22.12–22.14 run their own ES-module syntax detection on a `.ts` it has no rule
     // for, and load `export` in a `"type": "commonjs"` package as an ES module —
     // where every other tier, and Node's own type stripping, follows the package
-    // type and throws. Node versions without the parameter ignore it, and 20.17–20.18
-    // take a `loadAsESM` boolean there, which the string would set.
+    // type and throws.
     mod._compile(source, filename, COMPILE_AS_COMMONJS);
   };
   // Serve a data document the way the ESM load hook's `dataExtsFor` branch does.
