@@ -4507,26 +4507,16 @@ fn entry_tsconfig_dir(args: &[String], cwd: &Path, node_options: &[String]) -> O
     if real.components().any(|c| c.as_os_str() == "node_modules") {
         return None;
     }
+    // In the order Node reads them: the child's NODE_OPTIONS (the config's options,
+    // then the inherited value), then argv.
     let inherited = env::var("NODE_OPTIONS").unwrap_or_default();
-    let preserve_main = args[..at]
-        .iter()
-        .chain(node_options)
-        .map(String::as_str)
-        .chain(
-            nub_core::node::spawn::split_node_options(&inherited)
-                .iter()
-                .map(String::as_str),
-        )
-        .any(is_preserve_symlinks_main);
+    let inherited = nub_core::node::spawn::split_node_options(&inherited);
+    let preserve_main = nub_core::node::spawn::option_enabled(
+        node_options.iter().chain(&inherited).chain(&args[..at]),
+        "--preserve-symlinks-main",
+    );
     let entry = if preserve_main { joined } else { real };
     entry.parent().map(Path::to_path_buf)
-}
-
-/// Node treats `_` and `-` as the same character in an option name, so
-/// `--preserve_symlinks_main` is the same flag.
-fn is_preserve_symlinks_main(flag: &str) -> bool {
-    flag.strip_prefix("--")
-        .is_some_and(|name| name.replace('_', "-") == "preserve-symlinks-main")
 }
 
 /// Refuse the run when the tsconfig governing `dir` will not parse.
@@ -4822,8 +4812,9 @@ fn validate_runtime_node_option(
              \x20\x20Run `nub watch <file>` to watch a file"
         );
     }
+    // The set holds Node's own spellings; `has()` on Node's copy reads `_` as `-`.
     if let Some(accepted) = accepted
-        && !accepted.contains(name)
+        && !accepted.contains(&nub_core::node::spawn::option_name(value))
     {
         // `accepted` is `allowedNodeEnvironmentFlags`, which is NARROWER than the
         // flags Node supports — this field ships through NODE_OPTIONS, and Node
@@ -8056,17 +8047,29 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     // surface alone — which is how it regressed. The CLI validator rejects
     // whitespace and NUL but NOT a double quote, so an entry like `--title=a"b`
     // would reach Node's tokenizer unbalanced and abort startup (rc=9) before
-    // the watcher exists.
+    // the watcher exists. An ambient value Node refuses goes last instead, as
+    // written, so none of the quotes after it can pair with its open one and Node
+    // reports the fault itself.
     let nub_augmented = nub_preload_token.is_some();
+    let ambient = sanitized_node_options.filter(|value| !value.is_empty());
+    let refused = ambient
+        .as_deref()
+        .is_some_and(|value| nub_core::node::spawn::parse_node_options(value).is_err());
+    let (ambient_first, ambient_last) = if refused {
+        (None, ambient)
+    } else {
+        (ambient, None)
+    };
     let node_options_parts: Vec<String> = cleanup_token
         .into_iter()
-        .chain(sanitized_node_options.filter(|value| !value.is_empty()))
+        .chain(ambient_first)
         .chain(nub_preload_token)
         .chain(
             runtime_node_options
                 .iter()
                 .map(|option| nub_core::node::spawn::node_option_token(option)),
         )
+        .chain(ambient_last)
         .collect();
     // With nothing left after a lift the variable is still set, to keep the inherited
     // watch flags out of the child.
@@ -12753,6 +12756,25 @@ mod tests {
             assert!(err.to_string().contains("watch mode"), "{value}: {err}");
         }
         validate_runtime_node_option("--watch-preserve-output", None, &"26.5.0").unwrap();
+    }
+
+    #[test]
+    fn node_options_config_accepts_every_spelling_node_accepts() {
+        let accepted: BTreeSet<String> = ["--max-old-space-size", "--no-warnings", "-r"]
+            .map(String::from)
+            .into();
+        for value in [
+            "--max_old_space_size=100",
+            "--max-old-space-size=100",
+            "--no_warnings",
+            "-r",
+        ] {
+            validate_runtime_node_option(value, Some(&accepted), &"26.13.0")
+                .unwrap_or_else(|err| panic!("{value}: {err}"));
+        }
+        let err = validate_runtime_node_option("--stack_size=99", Some(&accepted), &"26.13.0")
+            .unwrap_err();
+        assert!(err.to_string().contains("`--stack_size`"), "{err}");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Node's own command-line grammar, as far as nub reads a user's Node argv: where
 //! Node's options end and the entry begins, and the mode spellings nub hands on.
 
-use super::spawn::{node_options_token, split_node_options};
+use super::spawn::{node_options_token, option_name, parse_node_options};
 
 /// Every Node option that takes a value, under each name Node accepts for it, so a
 /// separate value is never mistaken for the entry. The union of each release's own
@@ -184,7 +184,7 @@ pub fn child_safe_modes(args: &[String]) -> Vec<String> {
 /// through 22.13 the filter keeps whichever flag follows one it removes, so a second
 /// would make the child a supervisor too.
 pub fn lift_watch_flags(node_options: &str) -> Option<(String, Vec<String>)> {
-    let tokens = split_node_options(node_options);
+    let tokens = parse_node_options(node_options).ok()?;
     let mut rest = Vec::new();
     let mut paths = Vec::new();
     let mut selected = false;
@@ -202,7 +202,7 @@ pub fn lift_watch_flags(node_options: &str) -> Option<(String, Vec<String>)> {
                 );
             }
         } else {
-            selected &= !matches!(option_name(&tokens[at]), "--no-watch" | "--no_watch");
+            selected &= option_name(&tokens[at]) != "--no-watch";
             rest.extend(option.iter().map(|token| node_options_token(token)));
         }
         at += width;
@@ -218,14 +218,7 @@ pub fn lift_watch_flags(node_options: &str) -> Option<(String, Vec<String>)> {
 /// Whether `option` selects watch mode, under any spelling Node accepts.
 /// `--watch-path` implies `--watch`.
 pub fn starts_watch_mode(option: &str) -> bool {
-    matches!(
-        option_name(option),
-        "--watch" | "--watch-path" | "--watch_path"
-    )
-}
-
-fn option_name(option: &str) -> &str {
-    option.split_once('=').map_or(option, |(name, _)| name)
+    matches!(option_name(option).as_str(), "--watch" | "--watch-path")
 }
 
 /// `arg` as Node's filters recognize it, when it selects a mode under another
@@ -262,11 +255,7 @@ fn options_end(args: &[String]) -> usize {
 /// without its `=value` and reads `_` in the name as `-`.
 fn option_width(args: &[String], at: usize) -> usize {
     let arg = &args[at];
-    let name = if arg.starts_with("--") {
-        arg.replace('_', "-")
-    } else {
-        arg.clone()
-    };
+    let name = option_name(arg);
     let takes_value = !arg.contains('=') && VALUE_OPTIONS.contains(&name.as_str());
     match args.get(at + 1) {
         Some(next) if takes_value && !next.starts_with('-') => 2,

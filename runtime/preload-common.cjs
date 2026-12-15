@@ -58,6 +58,7 @@ const {
   WeakMapPrototypeGet,
   WeakMapPrototypeSet,
 } = require("./primordials.cjs");
+const { LOADER_OPTIONS, optionName, optionValues, splitNodeOptions, startupArgs } = require("./node-options.cjs");
 
 const compileBootstrap = process[SymbolFor("nub.compile.bootstrap")];
 const getBuiltin = typeof compileBootstrap?.getBuiltin === "function"
@@ -457,17 +458,7 @@ function cliAsyncLoaderPresent() {
   let present = false;
   try {
     const argv = process.execArgv;
-    if (ArrayIsArray(argv)) {
-      for (const a of argv) {
-        if (typeof a !== "string") continue;
-        if (
-          a === "--loader" || a.startsWith("--loader=") ||
-          a === "--experimental-loader" || a.startsWith("--experimental-loader=") ||
-          a === "--experimental_loader" || a.startsWith("--experimental_loader=") ||
-          a === "--import" || a.startsWith("--import=")
-        ) { present = true; break; }
-      }
-    }
+    if (ArrayIsArray(argv)) present = optionValues(argv, LOADER_OPTIONS).length > 0;
   } catch { /* execArgv unavailable — treat as no loader */ }
   __cliAsyncLoaderCache = present;
   return present;
@@ -521,7 +512,7 @@ function nodeHookComposeBroken() {
 // `--loader`) on this band, and its compat-tier `--import preload.mjs` lives below 22.15
 // (outside the broken band this gates on), so any such flag here is FOREIGN.
 // nub's OWN preload chainer is not a foreign loader. It rides `--import` like one, so
-// a plain regex over NODE_OPTIONS matches it and nub forces ITSELF onto the async
+// a scan for loader flags finds it and nub forces ITSELF onto the async
 // tier — which spawns a loader worker, and Node re-runs every `--require` preload in
 // that worker's realm, so the CJS chain runs twice. Recognise and skip it.
 const NUB_CHAIN_MARKER = /[\\/]\.nub[\\/]preload-chain\./;
@@ -539,14 +530,8 @@ function foreignAsyncLoaderFlagPresent() {
 
 function computeForeignAsyncLoaderFlagPresent() {
   if (cliAsyncLoaderPresent()) return true; // execArgv channel
-  const opts = process.env.NODE_OPTIONS;
-  if (typeof opts !== "string" || opts === "") return false;
-  const re = /(?:^|\s)--(?:experimental[-_])?(?:import|loader)(?:=|\s)("[^"]*"|\S*)/g;
-  for (const match of opts.matchAll(re)) {
-    const value = (match[1] || "").replace(/^"|"$/g, "");
-    if (!NUB_CHAIN_MARKER.test(value)) return true;
-  }
-  return false;
+  const values = optionValues(splitNodeOptions(process.env.NODE_OPTIONS), LOADER_OPTIONS);
+  return ArrayPrototypeSome(values, (value) => !RegExpPrototypeTest(NUB_CHAIN_MARKER, value));
 }
 
 // Should nub auto-select its async loader-worker tier at PRELOAD time because a foreign
@@ -2354,9 +2339,13 @@ function wrapChildProcessCompileCache(cp) {
 // snapshot tests, all of which warm-cache then collect coverage in a child.)
 function coverageActiveInProcess() {
   if (process.env.NODE_V8_COVERAGE) return true;
-  const hasCovFlag = (a) =>
-    typeof a === "string" &&
-    (a === "--experimental-test-coverage" || a.startsWith("--test-coverage"));
+  // By name, so `--experimental_test_coverage` and `=1` count. Node refuses the
+  // switch in NODE_OPTIONS, which carries Nub's own `--test-coverage-exclude`.
+  const hasCovFlag = (a) => {
+    if (typeof a !== "string") return false;
+    const name = optionName(a);
+    return name === "--experimental-test-coverage" || StringPrototypeStartsWith(name, "--test-coverage");
+  };
   return ArrayPrototypeSome(process.execArgv || [], hasCovFlag) || ArrayPrototypeSome(process.argv || [], hasCovFlag);
 }
 
@@ -3081,15 +3070,7 @@ function markerTokens(marker) {
 // foreign.
 function anotherPreloadMayFollow() {
   const ourDir = dirname(__filename);
-  let tokens = "";
-  try {
-    if (ArrayIsArray(process.execArgv)) tokens += process.execArgv.join(" ");
-  } catch { /* execArgv unavailable — the NODE_OPTIONS channel still answers */ }
-  const opts = process.env.NODE_OPTIONS;
-  if (typeof opts === "string") tokens += ` ${opts}`;
-  const re = /(?:^|\s)--(?:experimental[-_])?(?:import|loader)(?:=|\s)("[^"]*"|\S*)/g;
-  for (const match of tokens.matchAll(re)) {
-    const value = (match[1] || "").replace(/^"|"$/g, "");
+  for (const value of optionValues(startupArgs(), LOADER_OPTIONS)) {
     if (value === "") continue;
     let path = value;
     if (path.startsWith("file:")) {
@@ -3208,14 +3189,6 @@ function modeRunsArgvAsProgram(flags) {
     else if (flag === "--no-test") tests = false;
   }
   return !(evaluates && !interactive) && !checks && !tests;
-}
-
-// A token as Node's parser names the option: a `--` option loses its `=value` and
-// reads `_` as `-`. A single-dash option takes no `=`, so it stays as written.
-function optionName(token) {
-  if (!token.startsWith("--")) return token;
-  const equals = token.indexOf("=");
-  return (equals === -1 ? token : token.slice(0, equals)).replace(/_/g, "-");
 }
 
 // The function the facade of a file compiled to CommonJS calls to run it

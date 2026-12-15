@@ -1654,6 +1654,25 @@
         ],
         "E other/t.ts\nR static other/t"
       ]
+    },
+    {
+      "name": "a quoted NODE_OPTIONS value that mentions --import is not a loader",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
+        "main.ts": "import path from \"node:path\";\nconsole.log(typeof __dirname, typeof require, path.sep.length);\n"
+      },
+      "env": {
+        "NODE_OPTIONS": "--title \"a --import b\""
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "string function 1",
+      "since": "22.15.0",
+      "nodes": [
+        "24.8.0"
+      ]
     }
   ]
 }

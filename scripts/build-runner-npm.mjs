@@ -41,6 +41,7 @@ const RUNTIME_FILES = [
   "util/internals.cjs",
   "pnp-util.cjs",
   "primordials.cjs",
+  "node-options.cjs",
   "floor-builtin.mjs",
   "cache-evict.mjs",
   // Reachable only through preload-common.cjs's lazy require, which the

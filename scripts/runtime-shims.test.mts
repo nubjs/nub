@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -189,7 +189,9 @@ function packageRoot(name: string): string {
 function lazyChild(source: string): void {
   const dir = mkdtempSync(join(tmpdir(), 'nub-lazy-unit-'));
   try {
-    for (const name of ['primordials.cjs', 'compile-lazy.cjs', 'compile-lazy-temporal.cjs', 'compile-lazy-temporal.mjs', 'compile-lazy-urlpattern.cjs', 'compile-lazy-float16.cjs', 'preload-common.cjs', 'pnp-util.cjs']) {
+    // Every runtime source file, not a list of the ones these installers need today:
+    // a list misses the next sibling one of them starts to require.
+    for (const name of readdirSync(runtime).filter((n) => /\.[cm]js$/.test(n))) {
       copyFileSync(join(runtime, name), join(dir, name));
     }
     for (const name of ['@js-temporal/polyfill', '@petamoriken/float16', 'urlpattern-polyfill']) {

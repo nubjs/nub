@@ -927,7 +927,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         .collect();
     let permission = permission_switch(&permission_flags, &config.node.version);
     let has_permission = permission.is_some();
-    let has_allow_addons = boolean_option(&permission_flags, "--allow-addons");
+    let has_allow_addons = option_enabled(&permission_flags, "--allow-addons");
 
     if let Some(switch) = permission
         && !has_allow_addons
@@ -2528,7 +2528,7 @@ fn permission_switch(flags: &[String], node: &NodeVersion) -> Option<&'static st
     let experimental = (NodeVersion::new(20, 0, 0)..NodeVersion::new(24, 0, 0)).contains(node);
     let mut on = None;
     for flag in flags {
-        match boolean_option_name(flag).as_str() {
+        match option_name(flag).as_str() {
             "--permission" if stable => on = Some("--permission"),
             "--experimental-permission" if experimental => {
                 on = Some("--experimental-permission");
@@ -2541,24 +2541,6 @@ fn permission_switch(flags: &[String], node: &NodeVersion) -> Option<&'static st
     on
 }
 
-/// Whether the boolean Node option `name` is on after Node reads `flags` in
-/// order: the last `name` or its `--no-` form decides.
-fn boolean_option(flags: &[String], name: &str) -> bool {
-    let negated = format!("--no-{}", name.trim_start_matches("--"));
-    flags
-        .iter()
-        .rev()
-        .find_map(|flag| {
-            let flag = boolean_option_name(flag);
-            if flag == name {
-                Some(true)
-            } else {
-                (flag == negated).then_some(false)
-            }
-        })
-        .unwrap_or(false)
-}
-
 /// The directories the user's `--allow-fs-read` flags name, as
 /// [`read_grant_key`]s. The value follows `=` or is the next argument. `*` alone
 /// grants everything and names no directory.
@@ -2566,15 +2548,11 @@ fn user_read_grants(flags: &[String], cwd: &Path) -> Vec<PathBuf> {
     let mut grants = Vec::new();
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
-        let (name, value) = match flag.split_once('=') {
-            Some((name, value)) => (name, Some(value)),
-            None => (flag.as_str(), None),
-        };
-        if name.replace('_', "-") != "--allow-fs-read" {
+        if option_name(flag) != "--allow-fs-read" {
             continue;
         }
-        let value = match value {
-            Some(value) => value,
+        let value = match flag.split_once('=') {
+            Some((_, value)) => value,
             None => match flags.next() {
                 Some(next) => next.as_str(),
                 None => break,
@@ -2605,13 +2583,6 @@ fn read_grant_key(grant: &str, cwd: &Path) -> PathBuf {
         key.pop();
     }
     key
-}
-
-/// The name Node reads a boolean option under. It takes `_` for `-` anywhere in
-/// the name, and ignores a `=value`: `--allow_addons=false` turns `--allow-addons`
-/// on.
-fn boolean_option_name(flag: &str) -> String {
-    flag.split('=').next().unwrap_or(flag).replace('_', "-")
 }
 
 /// Whether this Node has the permission model without `--allow-addons`, which
@@ -3256,17 +3227,11 @@ pub fn force_async_tier_env<'a>(
 /// (`nub` has no separate coverage verb; coverage is engaged solely by that flag,
 /// so detecting it in either channel is the complete trigger.)
 fn coverage_active(user_args: &[String], node_options: Option<&str>) -> bool {
-    let in_argv = user_args
-        .iter()
-        .any(|a| a == "--experimental-test-coverage");
-    let in_opts = node_options
-        .map(|o| {
-            split_node_options(o)
-                .iter()
-                .any(|t| t == "--experimental-test-coverage")
-        })
-        .unwrap_or(false);
-    in_argv || in_opts
+    let inherited = node_options.map(split_node_options).unwrap_or_default();
+    option_enabled(
+        inherited.iter().chain(user_args),
+        "--experimental-test-coverage",
+    )
 }
 
 /// Whether V8 coverage is active for the compile-cache gate — the same
@@ -3336,9 +3301,7 @@ fn user_supplied_coverage_exclude(
     node_options: Option<&str>,
     own_runtime_glob: Option<&str>,
 ) -> bool {
-    let is_exclude = |token: &str| {
-        token == "--test-coverage-exclude" || token.starts_with("--test-coverage-exclude=")
-    };
+    let is_exclude = |token: &str| option_name(token) == "--test-coverage-exclude";
     let is_own = |token: &str| {
         own_runtime_glob.is_some_and(|glob| {
             token
@@ -3771,7 +3734,9 @@ pub fn split_inherited_preloads(value: &str) -> (String, Vec<String>, Vec<String
         v.ends_with(".pnp.cjs") || v.ends_with(".pnp.loader.mjs") || is_nub_preload_entry(&v)
     }
 
-    let tokens = split_node_options(value);
+    let Ok(tokens) = parse_node_options(value) else {
+        return (value.to_string(), Vec::new(), Vec::new());
+    };
     let mut passthrough: Vec<String> = Vec::new();
     let mut requires: Vec<String> = Vec::new();
     let mut imports: Vec<String> = Vec::new();
@@ -3845,7 +3810,7 @@ fn reentrant_node_options(existing: Option<&str>, runtime_options: &[String]) ->
         })?
         .clone();
     let (rest, _, _) = split_inherited_preloads(existing?);
-    let tokens = split_node_options(&rest);
+    let tokens = parse_node_options(&rest).ok()?;
     if tokens.contains(&chain) {
         return None;
     }
@@ -3884,25 +3849,62 @@ fn reentrant_node_options(existing: Option<&str>, runtime_options: &[String]) ->
 }
 
 /// `NODE_OPTIONS` read the way Node's `ParseNodeOptionsEnvVar` reads it: only a space
-/// separates tokens, so a tab or newline stays inside one. The inverse of
-/// [`node_options_token`]: inside a double-quoted run a backslash escapes the next
-/// character.
+/// separates tokens, so a tab or newline stays inside one. A double quote opens or
+/// closes a quoted run and adds no character, so `""` adds no argument; inside a
+/// quoted run a backslash takes the next character literally, and outside one it is an
+/// ordinary character. Single quotes mean nothing. The inverse of
+/// [`node_options_token`].
+///
+/// The one NODE_OPTIONS tokenizer: runtime/node-options.cjs is its JavaScript twin, and
+/// `node_options_vectors.json` holds the cases both are checked against, which
+/// `crates/nub-cli/tests/node_options.rs` also checks against Node's own parser.
 ///
 /// Needed because callers that accept a raw NODE_OPTIONS string from OUTSIDE
 /// nub.jsonc (npm's `node-options` npmrc field) must hand `compute_augmentation_env`
 /// one element PER FLAG: it re-quotes every element individually, so pushing
 /// `--a --b` as a single element would emit the one broken token `"--a --b"`.
+///
+/// A string Node refuses yields what was read before the fault; [`parse_node_options`]
+/// reports it instead. Anything that REWRITES an inherited value parses it with that
+/// and leaves a refused one as written, so the child exits 9 with Node's own message
+/// instead of running on a repaired copy.
 pub fn split_node_options(value: &str) -> Vec<String> {
+    match parse_node_options(value) {
+        Ok(tokens) | Err(NodeOptionsError { tokens, .. }) => tokens,
+    }
+}
+
+/// Why Node refuses a `NODE_OPTIONS` string, with the tokens read before the fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeOptionsError {
+    pub kind: NodeOptionsErrorKind,
+    pub tokens: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeOptionsErrorKind {
+    /// A quoted run never closes. Node: "invalid value for NODE_OPTIONS (unterminated string)".
+    UnterminatedString,
+    /// A quoted run ends in a backslash. Node: "invalid value for NODE_OPTIONS (invalid escape)".
+    InvalidEscape,
+}
+
+/// [`split_node_options`], refusing what Node refuses.
+pub fn parse_node_options(value: &str) -> Result<Vec<String>, NodeOptionsError> {
     let mut out: Vec<String> = Vec::new();
     let mut in_string = false;
     let mut start_new = true;
     let mut chars = value.chars();
     while let Some(mut c) = chars.next() {
         if c == '\\' && in_string {
-            // A trailing escape is malformed; Node aborts, we simply drop it.
             match chars.next() {
                 Some(next) => c = next,
-                None => break,
+                None => {
+                    return Err(NodeOptionsError {
+                        kind: NodeOptionsErrorKind::InvalidEscape,
+                        tokens: out,
+                    });
+                }
             }
         } else if c == ' ' && !in_string {
             start_new = true;
@@ -3917,7 +3919,58 @@ pub fn split_node_options(value: &str) -> Vec<String> {
         }
         out.last_mut().expect("pushed above").push(c);
     }
-    out
+    if in_string {
+        return Err(NodeOptionsError {
+            kind: NodeOptionsErrorKind::UnterminatedString,
+            tokens: out,
+        });
+    }
+    Ok(out)
+}
+
+/// An option's name as Node matches it: without its `=value`, and with `_` read as `-`
+/// in a `--` name (`--experimental_loader` is `--experimental-loader`). Twin of
+/// `optionName` in runtime/node-options.cjs; the shared vectors hold the cases.
+pub fn option_name(arg: &str) -> String {
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    if name.starts_with("--") {
+        name.replace('_', "-")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Whether the boolean option `name` (`--` included) is on once Node has read `args`
+/// in order, NODE_OPTIONS before argv: `name` or `name=<anything>` turns it on, its
+/// `--no-` form off, and the last one decides. Twin of `optionEnabled`.
+pub fn option_enabled<S: AsRef<str>>(args: impl IntoIterator<Item = S>, name: &str) -> bool {
+    let negated = format!("--no-{}", name.trim_start_matches("--"));
+    let mut on = false;
+    for arg in args {
+        let flag = option_name(arg.as_ref());
+        if flag == name {
+            on = true;
+        } else if flag == negated {
+            on = false;
+        }
+    }
+    on
+}
+
+/// A V8 flag as V8's own parser reads it (`SplitArgument`, deps/v8/src/flags/flags.cc):
+/// its name, `_` read as `-` and without `--`, and whether it is negated. One or two
+/// leading dashes, and `no` with or without a `-` after it, so `-nojs-x`,
+/// `--no_js_x` and `--no-js-x` all turn `js-x` off. `None` for an argument that is
+/// not a flag. Twin of `v8Flag` in runtime/node-options.cjs.
+pub fn v8_flag(arg: &str) -> Option<(String, bool)> {
+    let rest = arg.strip_prefix('-')?;
+    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    let (rest, negated) = match rest.strip_prefix("no") {
+        Some(after) => (after.strip_prefix(['-', '_']).unwrap_or(after), true),
+        None => (rest, false),
+    };
+    let name = rest.split_once('=').map_or(rest, |(name, _)| name);
+    Some((name.replace('_', "-"), negated))
 }
 
 /// The `NODE_OPTIONS` `cmd` will start with: its own setting, or else this process's.
@@ -4686,6 +4739,55 @@ mod tests {
         }
     }
 
+    /// The cases runtime/node-options.cjs is held to as well, and which
+    /// crates/nub-cli/tests/node_options.rs checks against Node's own parser.
+    #[test]
+    fn the_option_grammar_matches_the_shared_vectors() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("node_options_vectors.json")).unwrap();
+        for case in vectors["names"].as_array().unwrap() {
+            let arg = case["arg"].as_str().unwrap();
+            assert_eq!(option_name(arg), case["name"].as_str().unwrap(), "{arg:?}");
+        }
+        for case in vectors["v8"].as_array().unwrap() {
+            let arg = case["arg"].as_str().unwrap();
+            let expected = case["name"]
+                .as_str()
+                .map(|name| (name.to_string(), case["negated"].as_bool().unwrap()));
+            assert_eq!(v8_flag(arg), expected, "{arg:?}");
+        }
+        for case in vectors["enabled"].as_array().unwrap() {
+            let args: Vec<String> = serde_json::from_value(case["args"].clone()).unwrap();
+            let name = case["name"].as_str().unwrap();
+            let on = case["on"].as_bool().unwrap();
+            assert_eq!(option_enabled(&args, name), on, "{name} after {args:?}");
+        }
+        for case in vectors["split"].as_array().unwrap() {
+            let input = case["input"].as_str().unwrap();
+            let tokens: Vec<String> = serde_json::from_value(case["tokens"].clone()).unwrap();
+            let parsed = parse_node_options(input);
+            match case["error"].as_str() {
+                None => assert_eq!(parsed, Ok(tokens.clone()), "{input:?}"),
+                Some(error) => {
+                    let kind = match error {
+                        "unterminated string" => NodeOptionsErrorKind::UnterminatedString,
+                        "invalid escape" => NodeOptionsErrorKind::InvalidEscape,
+                        other => panic!("unknown error {other:?}"),
+                    };
+                    assert_eq!(
+                        parsed,
+                        Err(NodeOptionsError {
+                            kind,
+                            tokens: tokens.clone()
+                        }),
+                        "{input:?}"
+                    );
+                }
+            }
+            assert_eq!(split_node_options(input), tokens, "{input:?}");
+        }
+    }
+
     #[test]
     fn split_node_options_is_the_inverse_of_node_options_token() {
         // One element per FLAG is the contract: `compute_augmentation_env` re-quotes
@@ -4804,17 +4906,17 @@ mod tests {
         assert!(!flags::should_inject_experimental_webstorage(
             &version,
             &[],
-            Some("'--experimental-webstorage'"),
+            Some("\"--experimental-webstorage\""),
         ));
         assert!(
             !flags::should_neutralize_experimental_webstorage_localstorage(
                 &version,
                 &[],
-                Some("'--experimental-webstorage'"),
+                Some("\"--experimental-webstorage\""),
             )
         );
 
-        let storage_file = "--localstorage-file='/tmp/nub storage.sqlite'";
+        let storage_file = "\"--localstorage-file=/tmp/nub storage.sqlite\"";
         assert!(flags::should_inject_experimental_webstorage(
             &version,
             &[],
@@ -6604,7 +6706,7 @@ mod tests {
             assert_eq!(switch(flags, version), expected, "{flags:?} on {version:?}");
         }
 
-        let addons = |flags: &[&str]| boolean_option(&args(flags), "--allow-addons");
+        let addons = |flags: &[&str]| option_enabled(flags, "--allow-addons");
         assert!(addons(&["--allow-addons"]));
         assert!(addons(&["--no-allow-addons", "--allow-addons"]));
         assert!(!addons(&["--allow-addons", "--no-allow-addons"]));

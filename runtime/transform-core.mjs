@@ -114,6 +114,12 @@ function __getBuiltin(id) {
 // than at module eval — see the lazy-vs-eager note above.
 let createRequire, __require, module, readFileSync, writeFileSync, mkdirSync, statSync, realpathSync;
 let fileURLToPath, pathToFileURL, join, dirname, isAbsolute, pathRelative, pathSep;
+// Node's option grammar (runtime/node-options.cjs), shared with the CommonJS preloads.
+// Required with the builtins, before any user hook exists, and never imported: this
+// module's static graph stays empty (see above). The symlink flags are read then too.
+let nodeOptions, preserveSymlinksAll, preserveSymlinksMain;
+// Set when the runtime V8 flags wait on the grammar: see `armRuntimeV8Flags`.
+let armRuntimeV8FlagsWithBuiltins = false;
 // Nub's N-API addon — the in-process TS/JSX transpiler (`transform`,
 // `transformCached`, `detectModuleInfo`), the tsconfig reader + additive
 // TS-resolver (`loadTsconfig`, `resolveTs`), AND the data-format parsers
@@ -142,6 +148,11 @@ function __ensureBuiltins() {
   ({ readFileSync, writeFileSync, mkdirSync, statSync, realpathSync } = __getBuiltin("node:fs"));
   ({ fileURLToPath, pathToFileURL } = __getBuiltin("node:url"));
   ({ join, dirname, isAbsolute, relative: pathRelative, sep: pathSep } = __getBuiltin("node:path"));
+  nodeOptions = __require("./node-options.cjs");
+  const startupArgs = nodeOptions.startupArgs();
+  preserveSymlinksAll = nodeOptions.optionEnabled(startupArgs, "--preserve-symlinks",
+    process.env.NODE_PRESERVE_SYMLINKS === "1");
+  preserveSymlinksMain = nodeOptions.optionEnabled(startupArgs, "--preserve-symlinks-main", false);
   for (const rel of ["./addons/nub-native.node", "../runtime/addons/nub-native.node"]) {
     try { nubNative = __require(fileURLToPath(new URL(rel, import.meta.url))); break; } catch {}
   }
@@ -154,6 +165,10 @@ function __ensureBuiltins() {
   // versioned) addon over the CLI's own bundled one.
   if (!nubNative && process.env.__NUB_ADDON_PATH) {
     try { nubNative = __require(process.env.__NUB_ADDON_PATH); } catch {}
+  }
+  if (armRuntimeV8FlagsWithBuiltins) {
+    armRuntimeV8FlagsWithBuiltins = false;
+    armRuntimeV8Flags();
   }
 }
 // Fast tier: getBuiltinModule is present, so acquire everything now (preserves the
@@ -445,7 +460,7 @@ export function isNodeModules(url) {
 // stays the pure substring test it always was.
 export function isDependency(url) {
   if (!isNodeModules(url)) return false;
-  if (!PRESERVE_SYMLINKS) return true;
+  if (!preserveSymlinks(false)) return true;
   try {
     return isNodeModules(pathToFileURL(realpathSync(fileURLToPath(url))).href);
   } catch {
@@ -523,60 +538,24 @@ export function barePkg(specifier) {
 // for the default, then `NODE_OPTIONS`, then argv, the last `--preserve-symlinks` or
 // `--no-preserve-symlinks` winning; only argv shows up in `execArgv`.
 // `--preserve-symlinks-main` is a different flag that governs only the entry point.
-const PRESERVE_SYMLINKS = nodeOptionValue("preserve-symlinks",
-  process.env.NODE_PRESERVE_SYMLINKS === "1");
-const PRESERVE_SYMLINKS_MAIN = nodeOptionValue("preserve-symlinks-main", false);
-
-function nodeOptionValue(name, initial) {
-  let value = initial;
-  const args = [...nodeOptionsArgs(process.env.NODE_OPTIONS || ""), ...process.execArgv];
-  for (const arg of args) {
-    if (!arg.startsWith("--")) continue;
-    // Node reads `--preserve-symlinks=<anything>` as the bare switch.
-    const eq = arg.indexOf("=");
-    const flag = (eq < 0 ? arg : arg.slice(0, eq)).replace(/_/g, "-");
-    if (flag === `--${name}`) value = true;
-    else if (flag === `--no-${name}`) value = false;
-  }
-  return value;
+function preserveSymlinks(main) {
+  __ensureBuiltins();
+  return main ? preserveSymlinksMain : preserveSymlinksAll;
 }
+
+const LOADER_ONLY_OPTIONS = new Set(["--loader", "--experimental-loader"]);
 
 // Whether the process started with a `--loader` or `--experimental-loader`, on the
 // command line or in `NODE_OPTIONS`.
 export function loaderFlagPresent() {
-  const args = [...nodeOptionsArgs(process.env.NODE_OPTIONS || ""), ...process.execArgv];
-  return args.some((arg) => /^--experimental[-_]loader(?:=|$)|^--loader(?:=|$)/.test(arg));
-}
-
-// `NODE_OPTIONS` split as Node splits it: on spaces, with double quotes grouping and
-// a backslash escaping the next character inside them.
-function nodeOptionsArgs(text) {
-  const args = [];
-  let arg = null;
-  let quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    let c = text[i];
-    if (c === "\\" && quoted && i + 1 < text.length) {
-      c = text[++i];
-    } else if (c === '"') {
-      quoted = !quoted;
-      if (arg === null) arg = "";
-      continue;
-    } else if (c === " " && !quoted) {
-      if (arg !== null) args.push(arg);
-      arg = null;
-      continue;
-    }
-    arg = (arg ?? "") + c;
-  }
-  if (arg !== null) args.push(arg);
-  return args;
+  __ensureBuiltins();
+  return nodeOptions.optionValues(nodeOptions.startupArgs(), LOADER_ONLY_OPTIONS).length > 0;
 }
 
 function resolveTs(specifier, parentPath, lookupPaths) {
   if (!nubNative) return null;
   try {
-    return nubNative.resolveTs(specifier, parentPath || "", RUNTIME_TSCONFIG, PRESERVE_SYMLINKS,
+    return nubNative.resolveTs(specifier, parentPath || "", RUNTIME_TSCONFIG, preserveSymlinks(false),
       lookupPaths ?? undefined);
   } catch {
     return null;
@@ -937,16 +916,12 @@ function packageScopeDir(dir) {
   }
 }
 
+const CONDITIONS_OPTIONS = new Set(["--conditions", "-C"]);
 let userConditionList;
 function userConditions() {
   if (userConditionList) return userConditionList;
-  const args = [...nodeOptionsArgs(process.env.NODE_OPTIONS || ""), ...process.execArgv];
-  userConditionList = [];
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === "--conditions" || arg === "-C") userConditionList.push(args[++i]);
-    else if (arg.startsWith("--conditions=")) userConditionList.push(arg.slice("--conditions=".length));
-  }
+  __ensureBuiltins();
+  userConditionList = nodeOptions.optionValues(nodeOptions.startupArgs(), CONDITIONS_OPTIONS);
   return userConditionList;
 }
 
@@ -1101,7 +1076,7 @@ export function resolveCjsPath(request, parentPath, lookupPaths) {
 // the entry). Node joins a request lexically, so `..` steps out of a link as
 // spelled, and only the file it lands on is realpathed.
 export function cjsRealPath(file, isMain = false) {
-  if (isMain ? PRESERVE_SYMLINKS_MAIN : PRESERVE_SYMLINKS) return file;
+  if (preserveSymlinks(isMain)) return file;
   try {
     return realpathSync(file);
   } catch {
@@ -1774,23 +1749,31 @@ export function noteRuntimeV8FlagSource(result) {
   return result;
 }
 
-{
+// A user polarity counts under any spelling V8 reads (`v8Flag`). That takes the
+// option grammar, which loads with the builtins:
+// already, on the fast tier, and from floor-builtin's setter on the floor, which
+// still runs before Node compiles an eval string.
+function armRuntimeV8Flags() {
   const raw = process.env.__NUB_RUNTIME_V8_FLAGS;
-  if (raw) {
-    const [stampedVersion, ...flags] = raw.split(" ").filter(Boolean);
-    const execArgv = Array.isArray(process.execArgv) ? process.execArgv : [];
-    const armed = stampedVersion === process.versions.node
-      ? flags.filter((flag) =>
-          Object.hasOwn(RUNTIME_V8_FLAG_DETECTORS, flag) &&
-          !execArgv.includes(flag) && !execArgv.includes(`--no-${flag.slice(2)}`))
-      : [];
-    if (armed.length > 0) {
-      pendingRuntimeV8Flags = armed;
-      const evalSource = evalSourceFromExecArgv(execArgv);
-      if (evalSource !== null) noteRuntimeV8FlagSource({ format: "module", source: evalSource });
-    }
+  if (!raw) return;
+  const [stampedVersion, ...flags] = raw.split(" ").filter(Boolean);
+  if (stampedVersion !== process.versions.node) return;
+  const execArgv = Array.isArray(process.execArgv) ? process.execArgv : [];
+  const given = [];
+  for (let i = 0; i < execArgv.length; i++) {
+    const flag = nodeOptions.v8Flag(execArgv[i]);
+    if (flag !== null) given.push(flag.name);
+  }
+  const armed = flags.filter((flag) =>
+    Object.hasOwn(RUNTIME_V8_FLAG_DETECTORS, flag) && !given.includes(nodeOptions.v8Flag(flag).name));
+  if (armed.length > 0) {
+    pendingRuntimeV8Flags = armed;
+    const evalSource = evalSourceFromExecArgv(execArgv);
+    if (evalSource !== null) noteRuntimeV8FlagSource({ format: "module", source: evalSource });
   }
 }
+if (__builtinsReady) armRuntimeV8Flags();
+else armRuntimeV8FlagsWithBuiltins = true;
 
 // ── Transpile ───────────────────────────────────────────────────────
 // Transpile a TS/JSX file to JS, returning `{ format, source, shortCircuit }` in

@@ -1,0 +1,222 @@
+{
+  "split": [
+    {
+      "input": "--max-old-space-size=8192 --trace-warnings",
+      "tokens": [
+        "--max-old-space-size=8192",
+        "--trace-warnings"
+      ]
+    },
+    {
+      "input": "  --a   --b  ",
+      "tokens": [
+        "--a",
+        "--b"
+      ]
+    },
+    {
+      "input": "",
+      "tokens": []
+    },
+    {
+      "input": "   ",
+      "tokens": []
+    },
+    {
+      "input": "--title=\"a b c\" --trace-warnings",
+      "tokens": [
+        "--title=a b c",
+        "--trace-warnings"
+      ]
+    },
+    {
+      "input": "--title \"a --import b\"",
+      "tokens": [
+        "--title",
+        "a --import b"
+      ]
+    },
+    {
+      "input": "\"--require=C:\\\\Users\\\\John Doe\\\\x.cjs\"",
+      "tokens": [
+        "--require=C:\\Users\\John Doe\\x.cjs"
+      ]
+    },
+    {
+      "input": "--title=\"say \\\"hi\\\"\"",
+      "tokens": [
+        "--title=say \"hi\""
+      ]
+    },
+    {
+      "input": "--title \"\" --b",
+      "tokens": [
+        "--title",
+        "--b"
+      ]
+    },
+    {
+      "input": "x\"y\"z",
+      "tokens": [
+        "xyz"
+      ]
+    },
+    {
+      "input": "--a=\"\"",
+      "tokens": [
+        "--a="
+      ]
+    },
+    {
+      "input": "--title=foo\tbar --b",
+      "tokens": [
+        "--title=foo\tbar",
+        "--b"
+      ]
+    },
+    {
+      "input": "--title=one\\ two",
+      "tokens": [
+        "--title=one\\",
+        "two"
+      ]
+    },
+    {
+      "input": "--title 'a b'",
+      "tokens": [
+        "--title",
+        "'a",
+        "b'"
+      ]
+    },
+    {
+      "input": "--title \"x",
+      "tokens": [
+        "--title",
+        "x"
+      ],
+      "error": "unterminated string"
+    },
+    {
+      "input": "--title \"x\\",
+      "tokens": [
+        "--title",
+        "x"
+      ],
+      "error": "invalid escape"
+    }
+  ],
+  "names": [
+    {
+      "arg": "--experimental_loader=./x.mjs",
+      "name": "--experimental-loader"
+    },
+    {
+      "arg": "--preserve_symlinks_main",
+      "name": "--preserve-symlinks-main"
+    },
+    {
+      "arg": "--title=a_b",
+      "name": "--title"
+    },
+    {
+      "arg": "--no_warnings",
+      "name": "--no-warnings"
+    },
+    {
+      "arg": "-r",
+      "name": "-r"
+    },
+    {
+      "arg": "-C=dev",
+      "name": "-C"
+    }
+  ],
+  "enabled": [
+    {
+      "args": [
+        "--preserve-symlinks",
+        "--no-preserve-symlinks"
+      ],
+      "name": "--preserve-symlinks",
+      "on": false
+    },
+    {
+      "args": [
+        "--no-preserve-symlinks",
+        "--preserve-symlinks"
+      ],
+      "name": "--preserve-symlinks",
+      "on": true
+    },
+    {
+      "args": [
+        "--preserve_symlinks_main=1"
+      ],
+      "name": "--preserve-symlinks-main",
+      "on": true
+    },
+    {
+      "args": [
+        "--preserve-symlinks-main",
+        "--title=--no-preserve-symlinks-main"
+      ],
+      "name": "--preserve-symlinks-main",
+      "on": true
+    },
+    {
+      "args": [
+        "--preserve-symlinks"
+      ],
+      "name": "--preserve-symlinks-main",
+      "on": false
+    },
+    {
+      "args": [],
+      "name": "--preserve-symlinks",
+      "on": false
+    }
+  ],
+  "v8": [
+    {
+      "arg": "--js-defer-import-eval",
+      "name": "js-defer-import-eval",
+      "negated": false
+    },
+    {
+      "arg": "--no-js-defer-import-eval",
+      "name": "js-defer-import-eval",
+      "negated": true
+    },
+    {
+      "arg": "--no_js_defer_import_eval",
+      "name": "js-defer-import-eval",
+      "negated": true
+    },
+    {
+      "arg": "--nojs-defer-import-eval",
+      "name": "js-defer-import-eval",
+      "negated": true
+    },
+    {
+      "arg": "-nojs-defer-import-eval",
+      "name": "js-defer-import-eval",
+      "negated": true
+    },
+    {
+      "arg": "-no-js-defer-import-eval",
+      "name": "js-defer-import-eval",
+      "negated": true
+    },
+    {
+      "arg": "-js_defer_import_eval=1",
+      "name": "js-defer-import-eval",
+      "negated": false
+    },
+    {
+      "arg": "main.js",
+      "name": null,
+      "negated": null
+    }
+  ]
+}

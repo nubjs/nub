@@ -54,6 +54,7 @@
     "util/internals.cjs",
     "pnp-util.cjs",
     "primordials.cjs",
+    "node-options.cjs",
     "floor-builtin.mjs",
     "cache-evict.mjs",
     "fetch-serve.cjs",
