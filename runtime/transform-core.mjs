@@ -1298,6 +1298,16 @@ function nodePackageType(dir) {
   }
 }
 
+// `tsc` keeps a `.cts` file's `import()` under node16 through nodenext and preserve;
+// under every other `module`, or none, it makes it a `require()`.
+function keepsDynamicImport(module) {
+  return /^(node\d+|nodenext|preserve)$/i.test(String(module));
+}
+
+function tsconfigModule(filePath) {
+  return getTsconfigForDir(dirname(filePath))?.compilerOptions?.module;
+}
+
 // Map a transpiled file's extension + nearest package.json "type" to the module
 // format Node's loader should use. `.mts`/`.cts` are explicit; an explicit
 // `type` is authoritative; otherwise (ambiguous) we detect from source syntax —
@@ -1321,9 +1331,13 @@ function moduleFormatWithInfo(ext, pkgType, filePath, source) {
   if (ext === ".mts" || ext === ".mjs") return { format: "module", info: null };
   if (ext === ".cts") {
     // `tsc` compiles a `.cts` file's `import`/`export` to the CommonJS its extension
-    // demands, and so does Nub. What CommonJS can't express still fails as written.
+    // demands, and so does Nub. A file whose only module syntax is `import()` runs as
+    // Node runs it, unless its tsconfig names a `module` under which `tsc` makes that
+    // a `require()`. What CommonJS can't express still fails as written.
     const info = detectModuleInfo(filePath, source, langFor(ext));
-    return { format: "commonjs", info, emit: info.hasValueEsmSyntax && !info.blocksCommonjs };
+    const module = info.hasValueEsmSyntax ? undefined : tsconfigModule(filePath);
+    const lowersImport = module !== undefined && !keepsDynamicImport(module) && /\bimport\s*\(/.test(source);
+    return { format: "commonjs", info, emit: (info.hasValueEsmSyntax || lowersImport) && !info.blocksCommonjs };
   }
   if (ext === ".cjs") return { format: "commonjs", info: null };
   if (pkgType === "module") return { format: "module", info: null };
@@ -1860,9 +1874,7 @@ export function loadTranspile(url, ext, source) {
         esModuleInterop: esModuleInteropFor(getTsconfigForDir(dir)),
         verbatimModuleSyntax: co?.verbatimModuleSyntax === true,
         clobber: isDependency(url) ? [] : clobberCommonJs(),
-        // `tsc` keeps a `.cts` file's `import()` under node16 through nodenext and
-        // preserve; under every other `module`, or none, it makes it a `require()`.
-        ...(ext === ".cts" && /^(node\d+|nodenext|preserve)$/i.test(String(co?.module)) ? { keepDynamicImport: true } : {}),
+        ...(ext === ".cts" && keepsDynamicImport(co?.module) ? { keepDynamicImport: true } : {}),
       }
     : undefined;
 

@@ -597,27 +597,32 @@ fn defined_export<'a>(call: &CallExpression<'a>, ctx: &Ctx<'a>) -> Option<&'a st
         .then(|| name.value.as_str())
 }
 
-/// The descriptors Node's export detection reads (cjs-module-lexer): a `value`,
-/// first or after `enumerable: true`, or after `enumerable: true` a getter that only
-/// returns an identifier or a named property of one. Any other getter may run code,
-/// so Node leaves its name out and never calls it.
+/// The descriptors Node's export detection reads (cjs-module-lexer), keys written
+/// as bare names: after an optional `enumerable: true`, a `value: …` whatever
+/// follows it, or a getter that ends the descriptor and only returns an identifier
+/// or a named property of one. Any other getter may run code, so Node leaves its
+/// name out and never calls it.
 fn detected_descriptor(descriptor: &ObjectExpression<'_>) -> bool {
     let property = |i: usize| match descriptor.properties.get(i) {
-        Some(ObjectPropertyKind::ObjectProperty(property)) => Some(&**property),
+        Some(ObjectPropertyKind::ObjectProperty(property))
+            if !property.computed
+                && !property.shorthand
+                && matches!(property.kind, PropertyKind::Init) =>
+        {
+            Some(&**property)
+        }
         _ => None,
     };
-    let named =
-        |i: usize, name: &str| property(i).is_some_and(|p| p.key.is_specific_static_name(name));
-    let enumerable = property(0).is_some_and(|p| {
-        p.key.is_specific_static_name("enumerable")
-            && matches!(&p.value, Expression::BooleanLiteral(b) if b.value)
-    });
-    named(0, "value")
-        || (enumerable && named(1, "value"))
-        || (enumerable
-            && descriptor.properties.len() == 2
-            && named(1, "get")
-            && property(1).is_some_and(|get| plain_getter(&get.value)))
+    let named = |i: usize, name: &str| {
+        property(i)
+            .filter(|p| matches!(&p.key, PropertyKey::StaticIdentifier(key) if key.name == name))
+    };
+    let enumerable = named(0, "enumerable")
+        .is_some_and(|p| !p.method && matches!(&p.value, Expression::BooleanLiteral(b) if b.value));
+    let at = usize::from(enumerable);
+    named(at, "value").is_some_and(|value| !value.method)
+        || (descriptor.properties.len() == at + 1
+            && named(at, "get").is_some_and(|get| plain_getter(&get.value)))
 }
 
 /// `function () { return x; }`, or `return x.y` / `return x["y"]`: no parameters, no
@@ -644,11 +649,15 @@ fn plain_getter(value: &Expression<'_>) -> bool {
     }
     match &ret.argument {
         Some(Expression::Identifier(_)) => true,
-        Some(argument) => argument.as_member_expression().is_some_and(|member| {
-            matches!(member.object(), Expression::Identifier(_))
-                && member.static_property_name().is_some()
-        }),
-        None => false,
+        Some(Expression::StaticMemberExpression(member)) => {
+            !member.optional && matches!(member.object, Expression::Identifier(_))
+        }
+        Some(Expression::ComputedMemberExpression(member)) => {
+            !member.optional
+                && matches!(member.object, Expression::Identifier(_))
+                && matches!(member.expression, Expression::StringLiteral(_))
+        }
+        _ => false,
     }
 }
 
