@@ -217,4 +217,15 @@ function arm(core, { esm = true, cjs = true } = {}) {
   }
 }
 
-module.exports = { arm };
+// Node runs a `--require` preload again in the hook thread a user's `module.register`
+// starts. On 22.15 and later, as in preload.cjs, Nub's async hooks go first in that
+// thread's chain, so they serve the user's hook modules and their imports, which sync
+// hooks there never do, and `require()` there takes the classic path.
+function armHookThread(core) {
+  if (armed.esm || armed.cjs) return;
+  common.registerFirstInHookThread(core, { standaloneLoader: true });
+  common.installCjsRequireHooks(core, true, process.features?.require_module === true);
+  armed.esm = armed.cjs = true;
+}
+
+module.exports = { arm, armHookThread };

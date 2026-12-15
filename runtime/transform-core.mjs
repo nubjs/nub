@@ -2059,6 +2059,13 @@ export function loadData(url, ext) {
   return { format: "module", source: code, responseURL: url, shortCircuit: true };
 }
 
+/// The same document for `require()` where it cannot load an ES module: CommonJS in
+/// the shape require(esm) gives `loadData`'s module, so a file destructures the same
+/// either way.
+export function dataCommonJs(url, ext) {
+  return `module.exports = { __esModule: true, default: ${dataExpression(url, ext)} };\n`;
+}
+
 // Import Text: `import s from "./any.file" with { type: "text" }` → the raw file
 // contents as a default-export string, on ANY extension. This is nub's own
 // implementation of the import-attribute text feature Node standardized upstream

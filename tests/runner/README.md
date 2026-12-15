@@ -20,6 +20,7 @@ TSX=1 tests/runner/run-matrix.sh                        # differential: same fix
 | `worker-main.ts` | a worker thread inheriting the preload and transpiling its own `.ts` entry |
 | `clobber.ts` | a real installed `@js-temporal/polyfill` must load, not the CLI's synthetic global re-export — covers the clear on both tiers |
 | `cache-main.ts` | imported CommonJS retains `require.cache`, `require.extensions` and `require.resolve.paths`, with the package preloaded from argv or from `NODE_OPTIONS` |
+| `register.cjs` | `--require` column only: a TypeScript hook module with an `enum`, registered at run time, loads in Node's hook thread, where the `--require` preload runs again |
 | `foreign-main.mjs` | synchronous resolve/load hooks registered by an earlier preload see the same imported-CommonJS call sequence as plain Node on that version |
 | `foreign-async-main.mjs` | an earlier async preload, and Node's underscore spelling of the user-loader flag, both keep Node's user-loader CommonJS handoff intact |
 | `greet` | `nubr` column only: a `package.json` script whose body is `nubr main.ts`, so it also proves the command is on a script's own `PATH` |

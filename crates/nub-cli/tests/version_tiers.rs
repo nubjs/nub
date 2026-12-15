@@ -379,6 +379,19 @@ fn import_text_works_on_compat_tier() {
     );
 }
 
+/// What `data-loaders-require/main.cjs` prints when every document parses.
+const DATA_REQUIRE_LINES: [&str; 6] = [
+    r#"yaml:{"host":"example.test","port":8080}"#,
+    r#"toml:{"title":"from toml"}"#,
+    r#"jsonc:{"ok":true}"#,
+    r#"txt:"plain text body\n""#,
+    // A null-parsing document reads as `undefined`, matching what `loadData`
+    // emits for the ESM path — reporting `null` here would give one file two
+    // answers depending on how it was loaded.
+    "empty-yaml:undefined",
+    "null-json5:undefined",
+];
+
 /// Data-format `require()` on the COMPAT tier — the CJS twin of the `import`
 /// coverage next door, and the case that had none.
 ///
@@ -406,22 +419,37 @@ fn data_formats_load_through_require_on_the_compat_tier() {
         code, 0,
         "compat-tier data require() must succeed: stderr={stderr}"
     );
-    for expected in [
-        r#"yaml:{"host":"example.test","port":8080}"#,
-        r#"toml:{"title":"from toml"}"#,
-        r#"jsonc:{"ok":true}"#,
-        r#"txt:"plain text body\n""#,
-        // A null-parsing document reads as `undefined`, matching what `loadData`
-        // emits for the ESM path — reporting `null` here would give one file two
-        // answers depending on how it was loaded.
-        "empty-yaml:undefined",
-        "null-json5:undefined",
-    ] {
+    for expected in DATA_REQUIRE_LINES {
         assert!(
             stdout.contains(expected),
             "compat tier require() must parse the document, not compile it as JS \
              (missing {expected:?}): stdout={stdout:?}"
         );
+    }
+}
+
+/// Data-format `require()` on the fast tier with require(esm) turned off. The load
+/// hook's data module is an ES module, which `require()` can't load there, so the
+/// hook answers `require()` with the document as CommonJS instead.
+#[test]
+fn data_formats_load_through_require_with_require_esm_off() {
+    for want in [(22, 15, 0), (26, 5, 0)] {
+        let Some((stdout, stderr, code)) = run_nub_args_against_node(
+            want,
+            "data-loaders-require",
+            &["--no-experimental-require-module", "main.cjs"],
+            Duration::from_secs(60),
+        ) else {
+            eprintln!("skipping: Node {want:?} not installed");
+            continue;
+        };
+        assert_eq!(code, Some(0), "Node {want:?}: stderr={stderr}");
+        for expected in DATA_REQUIRE_LINES {
+            assert!(
+                stdout.contains(expected),
+                "Node {want:?}: missing {expected:?}: stdout={stdout:?}"
+            );
+        }
     }
 }
 

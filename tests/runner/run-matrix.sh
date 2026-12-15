@@ -132,14 +132,14 @@ run_version() {
     run_one "early-sync" node --require ./foreign-sync.cjs --import "$pkg_name" foreign-main.mjs
     run_one "env-sync" env NODE_OPTIONS="-r ./foreign-sync.cjs" node --import "$pkg_name" foreign-main.mjs
   fi
-  for f in main.ts req.cts cache-main.ts; do
+  for f in main.ts req.cts cache-main.ts register.cjs; do
     run_one "--require" node --require "$pkg_name" "$f"
   done
   run_one "own-preload" node --require "$pkg_name" --import "$pkg_name" cache-main.ts
   # Without require(esm) the --require delivery loads its transform core as CommonJS,
   # and finds the addon from the installed package itself.
   if node --no-experimental-require-module -e 0 2>/dev/null; then
-    for f in main.ts req.cts; do
+    for f in main.ts req.cts register.cjs; do
       run_one "no-req-esm" node --no-experimental-require-module --require "$pkg_name" "$f"
     done
   fi

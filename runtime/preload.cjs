@@ -167,11 +167,11 @@ if (hasRegisterHooks && !forceAsyncTier) {
   // 22.18+/24+ this was already the behavior (native-TS → false); now it's uniform.
   // A user's `module.register` starts Node's hook thread, and Node runs the `--require`
   // preloads there too, so Nub's hooks also serve the user's hook modules and their
-  // imports. Through 22.23, 24.11 and 25.1 (`nodeHookComposeBroken`), sync hooks in
-  // that thread find no default step to call, so there Nub's async hooks go first in
-  // the thread's own chain, and `require()` takes the classic CommonJS path, as on
-  // 22.14 and below. The user's preload entries load once those hooks are in.
-  const hookThread = require("node:worker_threads").isInternalThread && common.nodeHookComposeBroken();
+  // imports. From 24.12 and 25.2 that thread loads them past any `registerHooks` hooks,
+  // and before then sync hooks there find no default step to call, so Nub's async hooks
+  // go first in the thread's own chain, and `require()` takes the classic CommonJS path,
+  // as on 22.14 and below. The user's preload entries load once those hooks are in.
+  const hookThread = require("node:worker_threads").isInternalThread === true;
   if (hookThread) {
     common.registerFirstInHookThread(core);
   } else {

@@ -1,11 +1,13 @@
 // Nub's async `module.register` hooks, as a factory over the transform core. Two
 // places run them. The compat tier (Node 18.19–22.14, and a forced-async run) loads
-// them through `preload-async-hooks.mjs` into the loader worker. On 22.15–25.1,
-// `preload.cjs` puts them first in the chain of the hook thread a user's
-// `module.register` starts (`registerFirstInHookThread`), because sync `registerHooks`
-// hooks there find no default step to call before Node 24.12 and 25.2. This file is
-// CommonJS because `require()` there can't load an ES module with relative imports
-// on those releases: it asks the same missing synchronous step.
+// them through `preload-async-hooks.mjs` into the loader worker. On 22.15 and later,
+// the `--require` preloads (`preload.cjs`, `loader-register.cjs`) put them first in
+// the chain of the hook thread a user's `module.register` starts
+// (`registerFirstInHookThread`): from Node 24.12 and 25.2 that thread loads a hook
+// module and its imports past any `registerHooks` hooks, and before then sync hooks
+// there find no default step to call. This file is CommonJS because `require()` there
+// can't load an ES module with relative imports before those releases: it asks the
+// same missing synchronous step.
 //
 // There is NO logic of its own here: resolution + transpilation come verbatim from
 // runtime/transform-core.mjs, the single source of truth shared with the fast path.

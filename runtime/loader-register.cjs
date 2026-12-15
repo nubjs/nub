@@ -10,21 +10,31 @@
 // construction). Where require(esm) is unavailable — `--no-experimental-require-
 // module`, or a Node below 22.12/20.19 — the transform core loads as CommonJS
 // instead and arms the same hooks, as the CLI preload does under that flag.
-try {
-  require("./loader-entry.mjs").arm({ esm: true, cjs: true });
-} catch (err) {
-  // Node re-runs a `--require` preload in the hook worker that `module.register` spawns.
-  // On 22.15-24.11 and 25.0-25.1 a require(esm) with imports reaches that thread's own unimplemented
-  // `resolveSync`. The thread only hosts hooks, so it has nothing to arm.
-  if (err && err.code === "ERR_METHOD_NOT_IMPLEMENTED" &&
-      !require("node:worker_threads").isMainThread) return;
-  if (!err || err.code !== "ERR_REQUIRE_ESM") throw err;
-  if (process.versions.electron) return;
-  // Sets the addon path loader-entry.mjs would have, before the core probes for it.
+const { isInternalThread } = require("node:worker_threads");
+if (isInternalThread && typeof require("node:module").registerHooks === "function") {
+  // Node runs a `--require` preload again in the hook thread a user's
+  // `module.register` starts. The core has no imports, so require(esm) loads it there
+  // even where the thread's own `resolveSync` is a stub (22.15-24.11 and 25.0-25.1).
   require("./loader-platform.cjs").ensureAddonEnv(require);
-  const common = require("./preload-common.cjs");
-  // The same hook thread without require(esm): as above, it arms nothing.
-  if (require("node:worker_threads").isInternalThread && common.nodeHookComposeBroken()) return;
-  const core = common.loadCoreAsCommonJs(require("node:path").join(__dirname, "transform-core.mjs"));
-  require("./loader-arm.cjs").arm(core, { esm: true, cjs: true });
+  require("./loader-arm.cjs").armHookThread(loadCore());
+} else {
+  try {
+    require("./loader-entry.mjs").arm({ esm: true, cjs: true });
+  } catch (err) {
+    if (!err || err.code !== "ERR_REQUIRE_ESM") throw err;
+    if (process.versions.electron) return;
+    // Sets the addon path loader-entry.mjs would have, before the core probes for it.
+    require("./loader-platform.cjs").ensureAddonEnv(require);
+    require("./loader-arm.cjs").arm(loadCore(), { esm: true, cjs: true });
+  }
+}
+
+function loadCore() {
+  const file = require("node:path").join(__dirname, "transform-core.mjs");
+  try {
+    return require(file);
+  } catch (err) {
+    if (!err || err.code !== "ERR_REQUIRE_ESM") throw err;
+    return require("./preload-common.cjs").loadCoreAsCommonJs(file);
+  }
 }
