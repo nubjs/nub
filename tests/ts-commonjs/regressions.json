@@ -1959,18 +1959,19 @@
       "since": "20.0.0"
     },
     {
-      "name": "an ES module imports the names of the module a .cts file's module.exports = require() re-exports",
+      "name": "a .cts file's module.exports = require() runs only when its own code does",
       "files": {
         "package.json": "{}",
         "side.cjs": "globalThis.side = 1;\n",
-        "dep.cjs": "exports.w = 9;\n",
-        "r.cts": "import \"./side.cjs\";\nmodule.exports = require(\"./dep.cjs\");\n",
-        "main.mts": "import r, { w } from \"./r.cts\";\nconsole.log(w, r.w, (globalThis as any).side);\n"
+        "boom.cjs": "throw new Error(\"ran\");\n",
+        "dep.json": "{ \"w\": 9 }\n",
+        "r.cts": "import \"./side.cjs\";\nif ((globalThis as any).never) module.exports = require(\"./boom.cjs\");\nmodule.exports = require(\"./dep.json\");\n",
+        "main.mts": "import r from \"./r.cts\";\nconsole.log(r.w, (globalThis as any).side);\n"
       },
       "args": [
         "main.mts"
       ],
-      "stdout": "9 9 1",
+      "stdout": "9 1",
       "since": "20.0.0"
     },
     {

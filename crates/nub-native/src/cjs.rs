@@ -576,24 +576,6 @@ fn assigned_export<'a>(target: &AssignmentTarget<'a>, ctx: &Ctx<'a>) -> Option<&
         .flatten()
 }
 
-/// The source of a `module.exports = require("x")` the file writes itself, which
-/// Node's export detection reads as a re-export of everything `x` exports.
-fn reexported<'a>(assign: &AssignmentExpression<'a>, ctx: &Ctx<'a>) -> Option<&'a str> {
-    let member = assign.left.as_member_expression()?;
-    if member.static_property_name() != Some("exports")
-        || !is_global(member.object(), "module", ctx)
-    {
-        return None;
-    }
-    let Expression::CallExpression(call) = &assign.right else {
-        return None;
-    };
-    let [Argument::StringLiteral(source)] = &call.arguments[..] else {
-        return None;
-    };
-    is_global(&call.callee, "require", ctx).then(|| source.value.as_str())
-}
-
 /// The name an `Object.defineProperty(exports, "x", …)` the file writes itself gives
 /// the module, when Node's CommonJS export detection reads its descriptor.
 fn defined_export<'a>(call: &CallExpression<'a>, ctx: &Ctx<'a>) -> Option<&'a str> {
@@ -1225,14 +1207,10 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                 *expr = Expression::new_void_0(span, ctx);
             }
             Expression::AssignmentExpression(assign) => {
-                if assign.operator == AssignmentOperator::Assign {
-                    if let Some(name) = assigned_export(&assign.left, ctx) {
-                        self.note_export(name);
-                    } else if let Some(source) = reexported(assign, ctx)
-                        && !self.star_sources.iter().any(|s| s == source)
-                    {
-                        self.star_sources.push(source.to_string());
-                    }
+                if assign.operator == AssignmentOperator::Assign
+                    && let Some(name) = assigned_export(&assign.left, ctx)
+                {
+                    self.note_export(name);
                 }
                 let simple = matches!(assign.left, AssignmentTarget::AssignmentTargetIdentifier(_));
                 // `x = () => {}` names the function `x`; once `x` is `exports.x` the
