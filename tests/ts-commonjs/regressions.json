@@ -166,6 +166,25 @@
       "since": "22.15.0"
     },
     {
+      "name": "a registerHooks() load hook imported before Nub, and an import of CommonJS TypeScript",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\"}}",
+        "pass.mjs": "import { registerHooks } from \"node:module\";\nregisterHooks({ load: (url, context, next) => next(url, context) });\n",
+        "x.cts": "const value: string = \"typed\";\nmodule.exports = value;\n",
+        "z.ts": "const a: string = \"z\";\nmodule.exports = { a };\n",
+        "main.mjs": "import x from \"./x.cts\";\nimport z from \"./z.ts\";\nconsole.log(x, z.a);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "typed z",
+      "env": {
+        "NODE_OPTIONS": "--import ./pass.mjs"
+      },
+      "since": "22.15.0"
+    },
+    {
       "name": "a registerHooks() load hook's edit to a CommonJS TypeScript entry runs",
       "files": {
         "package.json": "{}",

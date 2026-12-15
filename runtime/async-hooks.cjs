@@ -270,9 +270,12 @@ function makeAsyncHooks(core) {
       // module loader, whose `require()` sends every load back through this worker with
       // an import's context, and on 22 releases before 22.23 throws once it has run an
       // ES module. One compiled from `import`s gets the facade that loads it there, and
-      // any other goes back with no source, which Node loads there itself.
+      // any other goes back as `commonjs-sync`, which Node loads there itself. Its source
+      // is only read for export names, but it is never missing: a sync load hook
+      // registered before Nub's sits on this answer, and on a strict release a missing
+      // source throws inside that hook's `next()`.
       const facade = core.forImport(url, result);
-      return facade !== result ? facade : { format: "commonjs", source: null, shortCircuit: true };
+      return facade !== result ? facade : { ...result, format: "commonjs-sync", shortCircuit: true };
     }
     // Project-source plain JS: transpile ONLY when it carries transformable syntax. A
     // no-op plain-JS file returns null and falls through to `nextLoad` — Node's own
