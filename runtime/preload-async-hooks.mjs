@@ -21,8 +21,12 @@
 // OFF any user loader chain, so floor-builtin's static node:module import never leaks
 // — see floor-builtin.mjs. (worker-polyfill is NOT loaded here: this is the dedicated
 // loader worker, not a user realm, so it installs no browser globals.)
-import "./floor-builtin.mjs";
+import { createRequire } from "./floor-builtin.mjs";
 import * as core from "./transform-core.mjs";
-import { makeAsyncHooks } from "./async-hooks.cjs";
+
+// Through `createRequire`, not `import`: with `--experimental-default-type=module`,
+// Node gives an imported CommonJS file a `require()` that asks this thread's ES module
+// loader, whose synchronous resolve is a stub in the hook thread.
+const { makeAsyncHooks } = createRequire(import.meta.url)("./async-hooks.cjs");
 
 export const { initialize, resolve, load } = makeAsyncHooks(core);

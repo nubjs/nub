@@ -748,9 +748,28 @@ function installAsyncTierCjsSource(core = null) {
 function registerLoaderWorker(specifier, parentURL, options) {
   const register = module_.register.__nubRegister ?? module_.register;
   const withFlag = { ...options, data: { ...(options && options.data), userAsyncHooks } };
-  const result = withoutRegisterDeprecation(() => ReflectApply(register, module_, [specifier, parentURL, withFlag]));
+  let result;
+  try {
+    result = withoutRegisterDeprecation(() => ReflectApply(register, module_, [specifier, parentURL, withFlag]));
+  } catch (err) {
+    if (err?.code === "ERR_ACCESS_DENIED" && err.permission === "WorkerThreads") throw hookWorkerDeniedError();
+    throw err;
+  }
   watchUserAsyncHooks();
   return result;
+}
+
+// `module.register` starts Node's hook thread, a worker the permission model refuses
+// without `--allow-worker`.
+function hookWorkerDeniedError() {
+  const err = new Error(
+    `Cannot start Nub's hooks — the permission model blocks worker threads.\n` +
+    `On Node ${process.versions.node}, Nub's hooks run in a worker thread. Add ` +
+    `--allow-worker to the permission flags.`,
+  );
+  err.code = "ERR_ACCESS_DENIED";
+  err.permission = "WorkerThreads";
+  return err;
 }
 
 // In the hook thread a user's `module.register` starts, put Nub's async hooks first in

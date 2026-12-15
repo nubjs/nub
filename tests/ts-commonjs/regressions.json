@@ -1874,6 +1874,140 @@
       "nodes": [
         "24.8.0"
       ]
+    },
+    {
+      "name": "a .cts file's import and export compile to CommonJS",
+      "files": {
+        "package.json": "{}",
+        "d.cts": "export const y: number = 41;\n",
+        "c.cts": "import { y } from \"./d.cts\";\nexport const x: number = y + 1;\nexport default function f() {\n  return \"def\";\n}\nconsole.log(typeof __dirname);\n",
+        "main.cjs": "const c = require(\"./c.cts\");\nconsole.log(c.x, c.default());\n"
+      },
+      "args": [
+        "main.cjs"
+      ],
+      "stdout": "string\n42 def"
+    },
+    {
+      "name": "an ES module's default import of a .cts file written with export is module.exports",
+      "files": {
+        "package.json": "{}",
+        "d.cts": "export const y: number = 41;\n",
+        "c.cts": "import { y } from \"./d.cts\";\nexport const x: number = y + 1;\nexport default function f() {\n  return \"def\";\n}\nconsole.log(typeof __dirname);\n",
+        "e.cts": "export * from \"./base.cjs\";\nexport const z: number = 7;\n",
+        "main.mts": "import c, { x } from \"./c.cts\";\nimport e from \"./e.cts\";\nimport * as ens from \"./e.cts\";\nimport { createRequire } from \"node:module\";\nconst require = createRequire(import.meta.url);\nconst marker = ens[\"module.exports\"];\nconsole.log(x, c === require(\"./c.cts\"), e.z, typeof c.default, ens.w, marker === undefined || marker === e);\n",
+        "base.cjs": "exports.w = 3;\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "string\n42 true 7 function 3 true",
+      "since": "20.0.0"
+    },
+    {
+      "name": "a .cts file's own \"module.exports\" export is its value below Node 23",
+      "files": {
+        "package.json": "{}",
+        "f.cts": "const value: number = 5;\nexport { value as \"module.exports\" };\nexport const k: number = 1;\n",
+        "main.mts": "import * as ns from \"./f.cts\";\nimport { \"module.exports\" as v } from \"./f.cts\";\nconsole.log(typeof v, v === ns.default, ns.k);\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "number false 1",
+      "since": "20.0.0",
+      "before": "23.0.0"
+    },
+    {
+      "name": "a .cts file's \"module.exports\" export is module.exports from Node 23.5, as Node gives it",
+      "files": {
+        "package.json": "{}",
+        "f.cts": "const value: number = 5;\nexport { value as \"module.exports\" };\nexport const k: number = 1;\n",
+        "main.mts": "import * as ns from \"./f.cts\";\nimport { \"module.exports\" as v } from \"./f.cts\";\nconsole.log(typeof v, v === ns.default, ns.k);\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "object true 1",
+      "since": "23.5.0"
+    },
+    {
+      "name": "an ES module imports the names a .cts file assigns to exports itself",
+      "files": {
+        "package.json": "{}",
+        "d.cts": "export const y: number = 41;\n",
+        "g.cts": "import { y } from \"./d.cts\";\nexports.foo = y + 1;\nmodule.exports[\"bar\"] = 3;\nexport const x: number = 2;\n",
+        "main.mts": "import { foo, bar, x } from \"./g.cts\";\nconsole.log(foo, bar, x);\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "42 3 2",
+      "since": "20.0.0"
+    },
+    {
+      "name": "an ES module reads a .cts file's exports as Node does: defineProperty names, __esModule, and getters it reads or skips",
+      "files": {
+        "package.json": "{}",
+        "h.cts": "export const x: number = 1;\nexports.foo = 2;\nObject.defineProperty(exports, \"foo\", { get() { throw new Error(\"boom\"); } });\nObject.defineProperty(exports, \"bar\", { value: 5 });\nconst flags = { enumerable: true };\nObject.defineProperty(exports, \"spread\", { value: 7, ...flags });\nObject.defineProperty(exports, \"baz\", { enumerable: true, get: function () { return x; } });\nlet reads = 0;\nconst counter = {\n  get hit() {\n    reads += 1;\n    return 6;\n  },\n};\nObject.defineProperty(exports, \"lazy\", { get() { reads += 1; return 6; } });\nObject.defineProperty(exports, \"lazyAsync\", { enumerable: true, get: async function () { return counter.hit; } });\nObject.defineProperty(exports, \"lazyStrict\", { enumerable: true, get: function () { \"use strict\"; return counter.hit; } });\nObject.defineProperty(exports, \"plain\", { get() { return x; } });\nObject.defineProperty(exports, \"quoted\", { \"value\": 8 });\nObject.defineProperty(exports, \"computedGet\", { enumerable: true, [\"get\"]: function () { return counter.hit; } });\nObject.defineProperty(exports, \"viaThis\", { get() { return this.bar; } });\nexports.compound += \"x\";\nexport function count(): number {\n  return reads;\n}\n",
+        "main.mts": "import d, { x, bar, baz, spread, plain, viaThis, count } from \"./h.cts\";\nimport * as ns from \"./h.cts\";\nconst skipped = [\"lazy\", \"lazyAsync\", \"lazyStrict\", \"quoted\", \"computedGet\", \"compound\"].filter((k) => k in ns);\nconsole.log(typeof d, x, bar, baz, spread, plain, viaThis, ns.__esModule, count(), skipped.length);\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "object 1 5 1 7 1 5 true 0 0",
+      "since": "20.0.0"
+    },
+    {
+      "name": "a .cts file's module.exports = require() runs only when its own code does",
+      "files": {
+        "package.json": "{}",
+        "side.cjs": "globalThis.side = 1;\n",
+        "boom.cjs": "throw new Error(\"ran\");\n",
+        "dep.json": "{ \"w\": 9 }\n",
+        "r.cts": "import \"./side.cjs\";\nif ((globalThis as any).never) module.exports = require(\"./boom.cjs\");\nmodule.exports = require(\"./dep.json\");\n",
+        "main.mts": "import r from \"./r.cts\";\nconsole.log(r.w, (globalThis as any).side);\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "9 1",
+      "since": "20.0.0"
+    },
+    {
+      "name": "a .cts file whose only module syntax is import() keeps it, unless its tsconfig module makes it a require()",
+      "files": {
+        "package.json": "{}",
+        "node_modules/dual/package.json": "{ \"name\": \"dual\", \"exports\": { \"import\": \"./esm.mjs\", \"require\": \"./cjs.cjs\" } }\n",
+        "node_modules/dual/esm.mjs": "export const which = \"import\";\n",
+        "node_modules/dual/cjs.cjs": "exports.which = \"require\";\n",
+        "d.cts": "exports.dyn = async (): Promise<string> => (await import(\"dual\")).which;\n",
+        "classic/tsconfig.json": "{ \"compilerOptions\": { \"module\": \"commonjs\" } }\n",
+        "classic/d.cts": "exports.dyn = async (): Promise<string> => (await import /* the require entry */ (\"dual\")).which;\n",
+        "main.cjs": "Promise.all([require(\"./d.cts\").dyn(), require(\"./classic/d.cts\").dyn()]).then((v) => console.log(v.join(\" \")));\n"
+      },
+      "args": [
+        "main.cjs"
+      ],
+      "stdout": "import require"
+    },
+    {
+      "name": "a .cts file's import() stays an import() under nodenext, and becomes a require() under esnext, as tsc emits it",
+      "files": {
+        "package.json": "{}",
+        "node_modules/dual/package.json": "{ \"name\": \"dual\", \"exports\": { \"import\": \"./esm.mjs\", \"require\": \"./cjs.cjs\" } }\n",
+        "node_modules/dual/esm.mjs": "export const which = \"import\";\n",
+        "node_modules/dual/cjs.cjs": "exports.which = \"require\";\n",
+        "c.cts": "import { which } from \"dual\";\nexport const stat: string = which;\nexport async function dyn(): Promise<string> {\n  return (await import(\"dual\")).which;\n}\n",
+        "tsconfig.json": "{ \"compilerOptions\": { \"module\": \"nodenext\" } }\n",
+        "classic/tsconfig.json": "{ \"compilerOptions\": { \"module\": \"esnext\", \"moduleResolution\": \"bundler\" } }\n",
+        "classic/c.cts": "import { which } from \"dual\";\nexport const stat: string = which;\nexport async function dyn(): Promise<string> {\n  return (await import(\"dual\")).which;\n}\n",
+        "main.cjs": "const a = require(\"./c.cts\");\nconst b = require(\"./classic/c.cts\");\n(async () => {\n  console.log(a.stat, await a.dyn());\n  console.log(b.stat, await b.dyn());\n})();\n"
+      },
+      "args": [
+        "main.cjs"
+      ],
+      "stdout": "require import\nrequire require"
     }
-  ]
+]
 }

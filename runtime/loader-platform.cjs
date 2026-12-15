@@ -115,7 +115,7 @@ function ensureAddonEnv(requireFromPackage) {
   process.stderr.write(
     `The Nub loader could not find its native addon for ${process.platform}-${process.arch}` +
       ` — the platform package may be missing (optionalDependencies pruned, or an` +
-      ` unsupported platform). TypeScript transpilation is inactive.\n`,
+      ` unsupported platform). TypeScript files can't be compiled without it.\n`,
   );
   return false;
 }

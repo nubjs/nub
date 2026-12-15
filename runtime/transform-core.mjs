@@ -133,6 +133,11 @@ let armRuntimeV8FlagsWithBuiltins = false;
 // package, no static-import graph to route. nub now loads ZERO npm packages
 // internally, so the user ESM loader chain can never observe a nub dependency.
 let nubNative = null;
+// Why the addon didn't load, for the error a compile raises without it.
+let nubNativeError = null;
+function noteAddonError(err) {
+  if (nubNativeError === null || nubNativeError.code === "MODULE_NOT_FOUND") nubNativeError = err;
+}
 
 // Idempotent. Acquires the node: builtins + the native addon. Runs eagerly at module
 // eval on the fast tier (getBuiltinModule present); on the floor it is invoked at the
@@ -154,7 +159,7 @@ function __ensureBuiltins() {
     process.env.NODE_PRESERVE_SYMLINKS === "1");
   preserveSymlinksMain = nodeOptions.optionEnabled(startupArgs, "--preserve-symlinks-main", false);
   for (const rel of ["./addons/nub-native.node", "../runtime/addons/nub-native.node"]) {
-    try { nubNative = __require(fileURLToPath(new URL(rel, import.meta.url))); break; } catch {}
+    try { nubNative = __require(fileURLToPath(new URL(rel, import.meta.url))); break; } catch (err) { noteAddonError(err); }
   }
   // Standalone-loader distribution (`node --import <pkg>`): the addon rides a
   // per-platform npm package rather than a sibling addons/ dir; the loader entry
@@ -164,7 +169,7 @@ function __ensureBuiltins() {
   // probing it first would load the outer loader's (possibly differently-
   // versioned) addon over the CLI's own bundled one.
   if (!nubNative && process.env.__NUB_ADDON_PATH) {
-    try { nubNative = __require(process.env.__NUB_ADDON_PATH); } catch {}
+    try { nubNative = __require(process.env.__NUB_ADDON_PATH); } catch (err) { noteAddonError(err); }
   }
   if (armRuntimeV8FlagsWithBuiltins) {
     armRuntimeV8FlagsWithBuiltins = false;
@@ -1293,6 +1298,16 @@ function nodePackageType(dir) {
   }
 }
 
+// `tsc` keeps a `.cts` file's `import()` under node16 through nodenext and preserve;
+// under every other `module`, or none, it makes it a `require()`.
+function keepsDynamicImport(module) {
+  return /^(node\d+|nodenext|preserve)$/i.test(String(module));
+}
+
+function tsconfigModule(filePath) {
+  return getTsconfigForDir(dirname(filePath))?.compilerOptions?.module;
+}
+
 // Map a transpiled file's extension + nearest package.json "type" to the module
 // format Node's loader should use. `.mts`/`.cts` are explicit; an explicit
 // `type` is authoritative; otherwise (ambiguous) we detect from source syntax —
@@ -1314,7 +1329,18 @@ export function moduleFormatFor(ext, pkgType, filePath, source) {
 // the decorator guard runs its own single parse: still ≤1 detect per file.
 function moduleFormatWithInfo(ext, pkgType, filePath, source) {
   if (ext === ".mts" || ext === ".mjs") return { format: "module", info: null };
-  if (ext === ".cts" || ext === ".cjs") return { format: "commonjs", info: null };
+  if (ext === ".cts") {
+    // `tsc` compiles a `.cts` file's `import`/`export` to the CommonJS its extension
+    // demands, and so does Nub. Any other `.cts` file runs as Node runs it, unless its
+    // tsconfig names a `module` under which `tsc` makes `import()` a `require()`, as a
+    // `.ts` file under `"module": "commonjs"` takes the emit with or without one. What
+    // CommonJS can't express still fails as written.
+    const info = detectModuleInfo(filePath, source, langFor(ext));
+    const module = info.hasValueEsmSyntax ? undefined : tsconfigModule(filePath);
+    const lowersImport = module !== undefined && !keepsDynamicImport(module);
+    return { format: "commonjs", info, emit: (info.hasValueEsmSyntax || lowersImport) && !info.blocksCommonjs };
+  }
+  if (ext === ".cjs") return { format: "commonjs", info: null };
   if (pkgType === "module") return { format: "module", info: null };
   if (tsconfigEmitsCommonJs(ext, pkgType, filePath)) {
     // What CommonJS cannot express (top-level `await`, `import.meta`, import
@@ -1336,6 +1362,7 @@ function moduleFormatWithInfo(ext, pkgType, filePath, source) {
 // overrides both Node's syntax detection (no `"type"`) and an explicit
 // `"type": "commonjs"`, where Node would refuse the `import` outright. `.mts` and
 // `.cts` keep their extension's format, and `node16`/`nodenext` keep Node's rules.
+// A `.cts` file's own `import`/`export` compile the same way on every tier.
 function tsconfigEmitsCommonJs(ext, pkgType, filePath) {
   if (!commonJsEmit || (ext !== ".ts" && ext !== ".tsx") || pkgType === "module") return false;
   const module_ = getTsconfigForDir(dirname(filePath)).compilerOptions?.module;
@@ -1412,13 +1439,25 @@ export function commonJsFacade(url, code) {
   lines.push(after.length === 0
     ? `const m = ${loadFile};`
     : `import m from ${JSON.stringify(`data:text/javascript,${encodeURIComponent(`export default ${loadFile};`)}`)};`);
-  if (manifest.assign) {
-    lines.push("export default m;");
-    return lines.join("\n");
-  }
-  const names = manifest.names.filter((name) => typeof name === "string");
+  // A `.cts` file is CommonJS by its extension, and an `export =` file by its
+  // syntax, so the importer gets what Node gives the importer of `tsc`'s output:
+  // `module.exports` as the default and, from Node 23, as the `"module.exports"`
+  // export, which shadows one a CommonJS star source would forward.
+  const cts = extname(url) === ".cts";
+  const marker = (cts || manifest.assign) && nodeMajor >= 23;
+  if (cts || manifest.assign) lines.push("export default m;");
+  if (marker) lines.push('export { m as "module.exports" };');
+  if (manifest.assign) return lines.join("\n");
+  const names = manifest.names.filter(
+    (name) => typeof name === "string" && !(cts && name === "default") && !(marker && name === "module.exports"),
+  );
+  // The emit's own `__esModule` marker, which Node finds in `tsc`'s output too.
+  if (cts && !names.includes("__esModule")) names.push("__esModule");
+  // Read as Node reads them: once, own properties only, and a getter that throws
+  // leaves its name undefined rather than failing the import.
+  if (names.length > 0) lines.push("const read = (k) => { try { return Object.hasOwn(m, k) ? m[k] : undefined; } catch {} };");
   names.forEach((name, i) => {
-    lines.push(`const e${i} = m[${JSON.stringify(name)}];`);
+    lines.push(`const e${i} = read(${JSON.stringify(name)});`);
     lines.push(`export { e${i} as ${JSON.stringify(name)} };`);
   });
   for (const target of after) lines.push(`export * from ${JSON.stringify(target)};`);
@@ -1438,9 +1477,11 @@ export function isFacade(url, result) {
 }
 
 // The load result an `import` of a transpiled file gets: the facade in place of the
-// CommonJS emit, anything else as it stands.
+// CommonJS emit, anything else as it stands. The facade needs the main thread's
+// loader, which only a process with the emit turned on has; a `.cts` file's emit
+// elsewhere goes to the ES module loader as CommonJS, as it did before.
 export function forImport(url, result) {
-  if (!result || result.format !== "commonjs" || typeof result.source !== "string") return result;
+  if (!commonJsEmit || !result || result.format !== "commonjs" || typeof result.source !== "string") return result;
   const facade = commonJsFacade(url, result.source);
   return facade === null ? result : { format: "module", source: facade, responseURL: url, shortCircuit: true };
 }
@@ -1794,6 +1835,23 @@ else armRuntimeV8FlagsWithBuiltins = true;
 // from extension alone), so a CommonJS-syntax `.ts` is reported `commonjs` — the
 // fix that makes `require()` of a TS file work on the compat tier, where Node's
 // CJS translator loads it via this hook and keys on the returned format.
+// Nub compiles TypeScript with its native addon. Without it, say why the file can't
+// run, rather than failing on a method of `null`; JavaScript still runs.
+function compilerMissingError(filePath) {
+  const reason = nubNativeError?.code === "ERR_DLOPEN_DISABLED"
+    ? "Node has addons turned off: drop --no-addons, or add --allow-addons beside --permission."
+    : nubNativeError !== null && nubNativeError.code !== "MODULE_NOT_FOUND"
+      ? `It failed to load: ${nubNativeError.message}`
+      : "It is missing from this installation.";
+  const err = new Error(
+    `Cannot compile this file — Nub's TypeScript compiler isn't loaded.\n` +
+    `  ${filePath}\n` +
+    `The compiler is a native addon. ${reason}`,
+  );
+  err.code = "ERR_NUB_COMPILER_UNAVAILABLE";
+  return err;
+}
+
 export function loadTranspile(url, ext, source) {
   __ensureBuiltins();
   const filePath = fileURLToPath(url);
@@ -1818,6 +1876,7 @@ export function loadTranspile(url, ext, source) {
         esModuleInterop: esModuleInteropFor(getTsconfigForDir(dir)),
         verbatimModuleSyntax: co?.verbatimModuleSyntax === true,
         clobber: isDependency(url) ? [] : clobberCommonJs(),
+        ...(ext === ".cts" && keepsDynamicImport(co?.module) ? { keepDynamicImport: true } : {}),
       }
     : undefined;
 
@@ -1888,6 +1947,7 @@ export function loadTranspile(url, ext, source) {
   // it is spelled to match THIS host's pathToFileURL, whose escape set widened
   // mid-release-line, so the same file has two valid spellings across hosts.
   // Native derives the band from it and folds that band into the cache key.
+  if (!nubNative) throw compilerMissingError(filePath);
   const result = nubNative.transformCached(
     filePath, source, opts, ext, `${tsconfigHash || ""}\0${runtimeHash}`, pkgType || "", formatByte, getCacheDir() ?? undefined, process.version,
   );
