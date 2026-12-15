@@ -1429,10 +1429,12 @@ function facadeLoad(filePath) {
   return `globalThis[Symbol.for(${JSON.stringify(COMMONJS_LOADER)})](${JSON.stringify(filePath)})`;
 }
 
-// Whether a load result is the facade made for this URL.
+// Whether a load result is the facade made for this URL. Beside a CommonJS star
+// source the load sits in a `data:` module, percent-encoded.
 export function isFacade(url, result) {
-  return result?.format === "module" && typeof result.source === "string" &&
-    result.source.includes(facadeLoad(fileURLToPath(url)));
+  if (!isFileUrl(url) || result?.format !== "module" || typeof result.source !== "string") return false;
+  const load = facadeLoad(fileURLToPath(url));
+  return result.source.includes(load) || result.source.includes(encodeURIComponent(load));
 }
 
 // The load result an `import` of a transpiled file gets: the facade in place of the

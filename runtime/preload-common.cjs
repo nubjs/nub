@@ -46,6 +46,7 @@ const {
   RegExpPrototypeTest,
   Set,
   SetPrototypeAdd,
+  SetPrototypeDelete,
   SetPrototypeHas,
   SharedArrayBuffer,
   String,
@@ -603,10 +604,14 @@ function nodeLoadValidatorStrict() {
 // there. Matching the message is tolerable because this validator exists only on frozen
 // release lines, and a change in its wording fails closed to the crash.
 const ASYNC_TIER_NO_SOURCE = /"source" from the "load" hook but got (undefined|null)\b/;
-// A source a user hook changed, for Nub's classic `require()` to compile in place of
-// the file, keyed by path: `compiled` when it is the CommonJS emit rather than the
-// file's own TypeScript.
-const hookEditedSources = new Map();
+// Beside Nub's classic `require()`, what the user's sync load hooks returned for an
+// import of a file Nub compiles to CommonJS, keyed by path, for the `require()` that
+// import hands the file to: the hooks run once per load, as under Node.
+const hookSources = new Map();
+// Paths Nub's classic `require()` is loading through Node's own handler, so the user's
+// sync load hooks run for it, and the number of those hooks.
+const requiringThroughHooks = new Set();
+let classicUserLoadHooks = 0;
 // `core` is passed where `require()` takes Nub's classic path with the CommonJS
 // compile (`classicRequire` in preload.cjs).
 function installAsyncTierCjsSource(core = null) {
@@ -625,39 +630,31 @@ function installAsyncTierCjsSource(core = null) {
   // A user hook sees what plain Node and Nub's sync hooks show it: `commonjs`, never the
   // `commonjs-sync` beneath it, and for an import of a file compiled to CommonJS, that
   // CommonJS rather than the facade that loads it (`armFacadeHooks` on the sync tier).
-  // Each is restored for Node on the way back out. Node's `.js` handler compiles the
-  // source the hooks returned, but Nub's classic `require()` reads the file, so a
-  // source a hook changed is handed to it.
+  // Each is restored for Node on the way back out, and Nub's classic `require()`, which
+  // the import hands the file to, compiles what the hooks returned (`hookSources`).
   const showCommonjsFormat = (load) => function (url, context, next) {
-    let filled, facade, shown;
+    let filled = false;
+    let facade;
     const result = ReflectApply(load, this, [url, context, (...args) => {
       const inner = ReflectApply(next, undefined, args);
       if (classicRequire && core.isFacade(url, inner)) {
         facade = inner;
         const path = fileURLToPath(url);
-        shown = MapPrototypeGet(hookEditedSources, path)?.source ?? core.loadTranspile(url, pathExtname(path)).source;
-        return { format: "commonjs", source: shown, responseURL: url };
+        const source = MapPrototypeGet(hookSources, path) ?? core.loadTranspile(url, pathExtname(path)).source;
+        return { format: "commonjs", source, responseURL: url };
       }
       if (inner?.format !== "commonjs-sync") return inner;
-      filled = inner;
+      filled = true;
       return { ...inner, format: "commonjs" };
     }]);
-    if (facade !== undefined) {
-      if (result?.format !== "commonjs" || result.source == null) return result;
-      if (result.source !== shown) {
-        MapPrototypeSet(hookEditedSources, fileURLToPath(url), { source: textOf(result.source), compiled: true });
-      }
-      return facade;
-    }
-    if (filled === undefined || result?.format !== "commonjs" || result.source == null) return result;
-    if (classicRequire && result.source !== filled.source) {
-      MapPrototypeSet(hookEditedSources, fileURLToPath(url), { source: textOf(result.source), compiled: compiles(url) });
-    }
-    return { ...result, format: "commonjs-sync" };
+    if ((!filled && facade === undefined) || result?.format !== "commonjs" || result.source == null) return result;
+    if (compiles(url)) MapPrototypeSet(hookSources, fileURLToPath(url), textOf(result.source));
+    return facade ?? { ...result, format: "commonjs-sync" };
   };
   let recovery = null;
   let userLoadHooks = 0;
   const release = () => {
+    if (classicRequire) classicUserLoadHooks--;
     if (--userLoadHooks === 0) {
       recovery.deregister();
       recovery = null;
@@ -666,10 +663,17 @@ function installAsyncTierCjsSource(core = null) {
   module_.registerHooks = function (hooks) {
     if (typeof hooks?.load !== "function") return ReflectApply(orig, this, arguments);
     userLoadHooks++;
+    if (classicRequire) classicUserLoadHooks++;
     // Registered first, because hooks run last-registered first and this one has to
     // sit beneath every user hook.
     recovery ??= ReflectApply(orig, this, [{
       load(url, context, next) {
+        // Nub's classic `require()` asking through Node's handler gets Nub's compile here,
+        // beneath the user's hooks, in place of Node's read of the file.
+        if (classicRequire && isFileUrl(url) && SetPrototypeHas(requiringThroughHooks, fileURLToPath(url))) {
+          const { format, source } = core.loadTranspile(url, pathExtname(fileURLToPath(url)));
+          return { format, source, responseURL: url, shortCircuit: true };
+        }
         let result;
         try {
           result = next(url, context);
@@ -1907,12 +1911,23 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
       const handler = nodeTypeHandlers[pathExtname(filename)] ?? nativeJs;
       return ReflectApply(handler, module_._extensions, [mod, filename]);
     }
-    const edited = MapPrototypeGet(hookEditedSources, filename);
-    if (edited !== undefined) {
-      MapPrototypeDelete(hookEditedSources, filename);
-      if (edited.compiled) return mod._compile(edited.source, filename, COMPILE_AS_COMMONJS);
+    const hooked = MapPrototypeGet(hookSources, filename);
+    if (hooked !== undefined) {
+      MapPrototypeDelete(hookSources, filename);
+      return mod._compile(hooked, filename, COMPILE_AS_COMMONJS);
     }
-    const { source, format } = core.loadTranspile(pathToFileURL(filename).href, pathExtname(filename), edited?.source);
+    // Beside a user's sync load hooks (`installAsyncTierCjsSource`), a `require()` asks
+    // them as Node's own handlers do, through Node's `.js` handler, with Nub's compile
+    // beneath them.
+    if (classicUserLoadHooks > 0) {
+      SetPrototypeAdd(requiringThroughHooks, filename);
+      try {
+        return ReflectApply(nativeJs, module_._extensions, [mod, filename]);
+      } finally {
+        SetPrototypeDelete(requiringThroughHooks, filename);
+      }
+    }
+    const { source, format } = core.loadTranspile(pathToFileURL(filename).href, pathExtname(filename));
     if (format === "module") return compileModule(mod, filename, source);
     // The format is passed, not left for Node to guess: without it, 20.19+ and
     // 22.12–22.14 run their own ES-module syntax detection on a `.ts` it has no rule

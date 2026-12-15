@@ -191,6 +191,49 @@
       "since": "22.15.0"
     },
     {
+      "name": "a registerHooks() load hook edits CommonJS TypeScript that require() or an export * barrel loads",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\"}}",
+        "edit.mjs": "import { registerHooks } from \"node:module\";\nregisterHooks({ load(url, context, nextLoad) { const r = nextLoad(url, context); return /\\/(x\\.cts|barrel\\.ts)$/.test(url) && r.source != null ? { ...r, source: String(r.source).replace(\"typed\", \"edited\") } : r; } });\n",
+        "main.cts": "console.log(require(\"./x.cts\"));\n",
+        "x.cts": "const value: string = \"typed\";\nmodule.exports = value;\n",
+        "main.mjs": "import { v } from \"./barrel.ts\";\nconsole.log(v);\n",
+        "barrel.ts": "export * from \"./leaf.cjs\";\nexport const v: string = \"typed\";\n",
+        "leaf.cjs": "exports.w = 1;\n"
+      },
+      "args": [
+        "--import",
+        "./edit.mjs",
+        "main.cts"
+      ],
+      "stdout": "edited",
+      "also": [
+        [
+          "--import",
+          "./edit.mjs",
+          "main.mjs"
+        ],
+        "edited"
+      ],
+      "since": "22.15.0"
+    },
+    {
+      "name": "a virtual module beside a module.register() loader and a pass-through registerHooks() hook",
+      "files": {
+        "package.json": "{}",
+        "virt.mjs": "import { register, registerHooks } from \"node:module\";\nregister(\"data:text/javascript,\" + encodeURIComponent(`export async function resolve(s, c, n) { return s === \"virtual:x\" ? { url: \"virtual:x\", shortCircuit: true } : n(s, c); }\nexport async function load(u, c, n) { return u === \"virtual:x\" ? { format: \"module\", source: \"export default 'virtual'\", shortCircuit: true } : n(u, c); }`));\nregisterHooks({ load: (url, context, next) => next(url, context) });\n",
+        "main.mjs": "import v from \"virtual:x\";\nconsole.log(v);\n"
+      },
+      "args": [
+        "--import",
+        "./virt.mjs",
+        "main.mjs"
+      ],
+      "stdout": "virtual",
+      "since": "22.15.0"
+    },
+    {
       "name": "an entry exporting a function named fetch runs and exits",
       "files": {
         "package.json": "{}",
