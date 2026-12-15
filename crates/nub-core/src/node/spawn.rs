@@ -1219,34 +1219,22 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
             // skipped when unchanged); small graphs measure at noise, and a stale/
             // incompatible blob is validated-and-rejected by V8, never trusted.
             //
-            // Route it through the SAME strip+sentinel dance as the user-set branch
-            // (not a bare `cmd.env(NODE_COMPILE_CACHE, dir)`). Leaving the dir in the
-            // child env meant EVERY descendant — including a coverage child the user's
-            // test code spawns directly (`spawnSync(execPath, [fixtureWithCoverage])`),
-            // which nub's own spawn path never sees — inherited it and enabled the
-            // cache AT BOOTSTRAP, before any preload could gate it, collapsing that
-            // child's V8 coverage ranges (the test-runner coverage-width snapshot
-            // tests). With the sentinel, NODE_COMPILE_CACHE is absent from the child
-            // env, so nothing boots cache-warm; each nub-preloaded process re-enables
-            // the cache post-bootstrap via reenableUserCompileCache, which SKIPS the
-            // re-enable (and sets NODE_DISABLE_COMPILE_CACHE=1 for its own descendants)
-            // when that process is collecting coverage. Cost: the preload chain itself
-            // is no longer bootstrap-cached on the default path — but that chain was
-            // never the perf target (big user bundles are), and not caching nub's own
-            // modules is strictly better for the R8 pollution invariant too.
-            // Escape hatches unchanged: NODE_COMPILE_CACHE yourself, or
+            // The dir travels in the ownership marker alone, never in
+            // NODE_COMPILE_CACHE: every descendant inherits that variable and Node
+            // enables the cache from it AT BOOTSTRAP, before any preload can gate it,
+            // so a coverage child the program spawns itself
+            // (`spawnSync(execPath, [fixtureWithCoverage])`, which nub's own spawn path
+            // never sees) would collect its coverage with the cache warm. Each
+            // nub-preloaded process reads the marker and enables the cache
+            // post-bootstrap (preload-common.cjs `reenableUserCompileCache`), unless
+            // it is collecting coverage. Cost: the preload chain itself is not
+            // bootstrap-cached on the default path — but that chain was never the perf
+            // target (big user bundles are) — and Node 22.1–22.7, which read the
+            // variable but lack `module.enableCompileCache`, run uncached. Escape
+            // hatches unchanged: NODE_COMPILE_CACHE yourself, or
             // NODE_DISABLE_COMPILE_CACHE=1 (honored by Node).
             cmd.env_remove("NODE_COMPILE_CACHE");
-            let dir = dir.to_str();
-            let sentinel_written = dir.is_some_and(|dir| write_compile_cache_sentinel(dir).is_ok());
-            if sentinel_written {
-                _ccache_guard = Some(CompileCacheSentinelGuard);
-            }
-            mark_augmented(
-                &mut cmd,
-                "NODE_COMPILE_CACHE",
-                dir.filter(|_| sentinel_written).map(OsStr::new),
-            );
+            mark_augmented(&mut cmd, "NODE_COMPILE_CACHE", dir.to_str().map(OsStr::new));
         }
 
         // Dual-channel injection: set NODE_OPTIONS so hardcoded-path `node`

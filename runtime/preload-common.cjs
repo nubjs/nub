@@ -2247,6 +2247,15 @@ function installTemporalLazyGlobal(reqFromRuntime) {
 //      so we skip enabling there.
 // Best-effort throughout: a missing/unreadable sentinel or an enableCompileCache
 // failure just means no user compile cache — strictly safer than the old pollution.
+//
+// Nub's own DEFAULT dir never sits in NODE_COMPILE_CACHE. It travels in the
+// ownership marker the launcher and `nub run` stamp (nubsDefaultCompileCache),
+// which every descendant inherits and Node ignores, so no process boots
+// cache-warm — above all a coverage child the program spawns itself, whose spawn
+// neither spawn.rs nor the child_process wrap below sees when the program is an ES
+// module. Each preloaded process enables the default post-bootstrap, unless it is
+// collecting coverage.
+
 // `os.tmpdir()` without requiring `node:os`. Requiring os at preload pulls
 // `Internal Binding os` + `NativeModule os` into process.moduleLoadList on EVERY
 // startup (test-bootstrap-modules observes this) even though almost no run touches
@@ -2270,6 +2279,24 @@ function compileCacheSentinelPath() {
   return join(tmpdirNoOs(), `nub-ccache-${process.ppid}`);
 }
 
+const CCACHE_MARKER = "__NUB_AUGMENTED_NODE_COMPILE_CACHE";
+const CCACHE_PRESENT_MARKER = `${CCACHE_MARKER}_PRESENT`;
+// NODE_COMPILE_CACHE's slot in `__NUB_COMPAT_PRESENT` (spawn.rs RESTORABLE_VARS).
+const CCACHE_PRESENT_BIT = 1 << 3;
+
+// Nub's default compile-cache dir: the one the launcher's ownership marker records
+// with NODE_COMPILE_CACHE itself unset, where none was set before the outermost
+// augmentation. A user's dir is recorded under the same marker, with its presence
+// bit, and restored from the sentinel. Null for a user's dir or none.
+let nubsCompileCacheDir = null;
+function nubsDefaultCompileCache() {
+  const env = process.env;
+  if (env.NODE_COMPILE_CACHE !== undefined) return null;
+  if ((Number(env[COMPAT_PRESENT_ENV]) || 0) & CCACHE_PRESENT_BIT) return null;
+  if (env[CCACHE_PRESENT_MARKER] !== "1") return null;
+  return env[CCACHE_MARKER] || null;
+}
+
 function restoreCompileCacheEnv() {
   try {
     const { readFileSync, rmSync } = getBuiltin("node:fs");
@@ -2277,6 +2304,7 @@ function restoreCompileCacheEnv() {
     try { rmSync(compileCacheSentinelPath()); } catch {}
     if (value) process.env.NODE_COMPILE_CACHE = value;
   } catch { /* no sentinel: env was never set, or already consumed */ }
+  nubsCompileCacheDir = nubsDefaultCompileCache();
   // Propagate the R8 strip to node grandchildren the user spawns directly (plain
   // node inheriting nub's --require preload + a live NODE_COMPILE_CACHE → it would
   // cache nub's preload chain into the user's dir). The wrap MUST preserve each
@@ -2371,8 +2399,6 @@ function wrapChildProcessCompileCache(cp) {
   // exact absent state, so a later compat boundary restores the captured user
   // value instead of mistaking this removal for a user mutation. Legacy parents
   // carry neither marker and keep their legacy fallback.
-  const CCACHE_MARKER = "__NUB_AUGMENTED_NODE_COMPILE_CACHE";
-  const CCACHE_PRESENT_MARKER = `${CCACHE_MARKER}_PRESENT`;
   const markCompileCacheAbsent = (env) => {
     if (!ObjectHasOwn(env, CCACHE_MARKER) && !ObjectHasOwn(env, CCACHE_PRESENT_MARKER)) return;
     env[CCACHE_MARKER] = "";
@@ -2385,15 +2411,9 @@ function wrapChildProcessCompileCache(cp) {
   //   • EXPLICIT env (options.env carries NODE_COMPILE_CACHE) — strip from it.
   //   • INHERITED env (no options.env, child inherits this process's env) — when
   //     OUR process.env carries a live NODE_COMPILE_CACHE, materialize an explicit
-  //     env from process.env with it removed. This case matters now that the
-  //     DEFAULT (nub-owned) cache also travels via the sentinel and gets restored
-  //     into process.env: a node child the user spawns with NO explicit env would
-  //     otherwise inherit it and enable the cache AT BOOTSTRAP — before any preload
-  //     gate — collapsing that child's V8 coverage if it runs under
-  //     --experimental-test-coverage (the test-runner coverage-width fixtures, which
-  //     are spawned with inherited env). Stripping here makes every node-target
-  //     child boot cache-off; its own preload re-enables the cache post-bootstrap
-  //     via reenableUserCompileCache UNLESS it's collecting coverage.
+  //     env from process.env with it removed; the child's preload restores it from
+  //     the sentinel. Only a user's dir is ever there: Nub's default never sits in
+  //     process.env (nubsDefaultCompileCache).
   const stripFromOptions = (options) => {
     const inheritedDir = process.env.NODE_COMPILE_CACHE;
     const opts = options && typeof options === "object" ? options : {};
@@ -2545,17 +2565,13 @@ function reenableUserCompileCache() {
     }
     // Explicit NODE_COMPILE_CACHE present: the user's choice wins over coverage
     // precision (the maintainer, 2026-06-11) — same tradeoff they'd have on plain node.
-    // Narrow accepted caveat: a nub-DEFAULT dir restored from the sentinel is
-    // indistinguishable from a user dir here; that combination is reachable only
-    // when coverage is invisible to nub's own spawn (e.g. a c8-style grandchild
-    // setting NODE_V8_COVERAGE itself). Simple + documented beats provenance
-    // plumbing through the sentinel.
     try { module_.enableCompileCache(dir); } catch {}
     return;
   }
-  const dir = process.env.NODE_COMPILE_CACHE;
   // "0" is nub's disable signal (see transform-core); anything else is the user's
   // real cache dir, which we re-point Node's compile cache at for THEIR modules.
+  // Without one, Nub's default.
+  const dir = process.env.NODE_COMPILE_CACHE || nubsCompileCacheDir;
   if (!dir || dir === "0") return;
   try { module_.enableCompileCache(dir); } catch {}
 }

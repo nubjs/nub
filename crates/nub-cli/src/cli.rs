@@ -6576,11 +6576,17 @@ fn build_script_command(
     // their V8 blobs instead of reparsing. User-set values are untouched —
     // they're already in the inherited env and this only fills the unset case.
     // Remembered either way: the ownership marker below has to record the value
-    // the child will actually see, ambient or nub-supplied.
+    // the child will actually see, ambient or nub-supplied. When augmenting, Nub's
+    // dir rides that marker alone, as spawn_node hands it over: the script's
+    // preloaded node processes enable it after bootstrap unless they collect
+    // coverage, where NODE_COMPILE_CACHE would warm every one at bootstrap.
+    // Without the preload, only the variable reaches Node.
     let expected_compile_cache = match std::env::var_os("NODE_COMPILE_CACHE") {
         ambient @ Some(_) => ambient,
         None => nub_core::node::spawn::default_compile_cache_dir().inspect(|dir| {
-            command.env("NODE_COMPILE_CACHE", dir);
+            if aug.is_none() {
+                command.env("NODE_COMPILE_CACHE", dir);
+            }
         }),
     };
 
