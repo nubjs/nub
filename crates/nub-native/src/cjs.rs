@@ -576,8 +576,8 @@ fn assigned_export<'a>(target: &AssignmentTarget<'a>, ctx: &Ctx<'a>) -> Option<&
         .flatten()
 }
 
-/// The name an `Object.defineProperty(exports, "x", { value | get … })` the file
-/// writes itself gives the module, as Node's CommonJS export detection reads it.
+/// The name an `Object.defineProperty(exports, "x", …)` the file writes itself gives
+/// the module, when Node's CommonJS export detection reads its descriptor.
 fn defined_export<'a>(call: &CallExpression<'a>, ctx: &Ctx<'a>) -> Option<&'a str> {
     let Expression::StaticMemberExpression(callee) = &call.callee else {
         return None;
@@ -593,14 +593,60 @@ fn defined_export<'a>(call: &CallExpression<'a>, ctx: &Ctx<'a>) -> Option<&'a st
     else {
         return None;
     };
-    let described = descriptor.properties.iter().any(|property| match property {
-        ObjectPropertyKind::ObjectProperty(property) => {
-            property.key.is_specific_static_name("value")
-                || property.key.is_specific_static_name("get")
+    (detected_descriptor(descriptor) && is_exports(target.as_expression()?, ctx))
+        .then(|| name.value.as_str())
+}
+
+/// The descriptors Node's export detection reads (cjs-module-lexer): a `value`,
+/// first or after `enumerable: true`, or after `enumerable: true` a getter that only
+/// returns an identifier or a named property of one. Any other getter may run code,
+/// so Node leaves its name out and never calls it.
+fn detected_descriptor(descriptor: &ObjectExpression<'_>) -> bool {
+    let mut properties = Vec::new();
+    for property in &descriptor.properties {
+        match property {
+            ObjectPropertyKind::ObjectProperty(property) => properties.push(&**property),
+            ObjectPropertyKind::SpreadProperty(_) => return false,
         }
-        ObjectPropertyKind::SpreadProperty(_) => false,
-    });
-    (described && is_exports(target.as_expression()?, ctx)).then(|| name.value.as_str())
+    }
+    let enumerable = |property: &ObjectProperty<'_>| {
+        property.key.is_specific_static_name("enumerable")
+            && matches!(&property.value, Expression::BooleanLiteral(b) if b.value)
+    };
+    match properties[..] {
+        [value, ..] if value.key.is_specific_static_name("value") => true,
+        [first, value, ..] if enumerable(first) && value.key.is_specific_static_name("value") => {
+            true
+        }
+        [first, get] if enumerable(first) && get.key.is_specific_static_name("get") => {
+            plain_getter(&get.value)
+        }
+        _ => false,
+    }
+}
+
+/// `function () { return x; }`, or `return x.y` / `return x["y"]`.
+fn plain_getter(value: &Expression<'_>) -> bool {
+    let Expression::FunctionExpression(function) = value else {
+        return false;
+    };
+    if !function.params.items.is_empty() || function.params.rest.is_some() {
+        return false;
+    }
+    let Some(body) = &function.body else {
+        return false;
+    };
+    let [Statement::ReturnStatement(ret)] = &body.statements[..] else {
+        return false;
+    };
+    match &ret.argument {
+        Some(Expression::Identifier(_)) => true,
+        Some(argument) => argument.as_member_expression().is_some_and(|member| {
+            matches!(member.object(), Expression::Identifier(_))
+                && member.static_property_name().is_some()
+        }),
+        None => false,
+    }
 }
 
 /// `exports` or `module.exports`, the wrapper's own rather than a binding the file
