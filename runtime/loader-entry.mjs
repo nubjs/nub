@@ -185,6 +185,12 @@ export function arm({ esm = true, cjs = true } = {}) {
   // tier decision the CLI preload makes, minus counting ourselves as foreign.
   const foreignLoaderFlagPresent = foreignAsyncLoaderPresent();
   const forceAsync = common.nodeHookComposeBroken() && foreignLoaderFlagPresent;
+  // Composing there, `require()` runs none of Nub's hooks, so it takes the classic path
+  // with the CommonJS compile and the worker hands it every compiled CommonJS import,
+  // as preload.cjs does beside a foreign loader. The compile needs require(esm), and
+  // without it preload.cjs has no transform core and takes neither.
+  const classicRequire =
+    hasSyncHooks && forceAsync && wantEsm && wantCjs && process.features?.require_module === true;
 
   if (wantEsm) {
     if (hasSyncHooks && !forceAsync) {
@@ -201,9 +207,9 @@ export function arm({ esm = true, cjs = true } = {}) {
       // its own thread and finds the addon via the inherited __NUB_ADDON_PATH.
       // The data payload carries the clobber-map clear into that thread's OWN
       // transform-core instance — the clear() above only reaches this realm's.
-      common.installAsyncTierCjsSource();
+      common.installAsyncTierCjsSource(classicRequire ? core : null);
       common.registerLoaderWorker("./preload-async-hooks.mjs", import.meta.url, {
-        data: { standaloneLoader: true },
+        data: { standaloneLoader: true, classicRequire },
       });
       armed.esmMode = "worker";
     }
@@ -216,8 +222,12 @@ export function arm({ esm = true, cjs = true } = {}) {
     // sync tier it does (and the classic shim would shadow native require(esm),
     // throwing bogus ERR_REQUIRE_ESM on ESM `.ts` — see preload.cjs); elsewhere
     // install it unless Node has native TypeScript (mirrors preload.mjs).
-    const classic = armed.esmMode === "sync" ? false : !process.features?.typescript;
-    common.installCjsRequireHooks(core, classic);
+    if (classicRequire) {
+      common.installCjsRequireHooks(core, true, true, true);
+    } else {
+      const classic = armed.esmMode === "sync" ? false : !process.features?.typescript;
+      common.installCjsRequireHooks(core, classic);
+    }
     armed.cjs = true;
   }
 

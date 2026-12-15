@@ -46,6 +46,7 @@ const {
   RegExpPrototypeTest,
   Set,
   SetPrototypeAdd,
+  SetPrototypeDelete,
   SetPrototypeHas,
   SharedArrayBuffer,
   String,
@@ -546,8 +547,23 @@ function computeForeignAsyncLoaderFlagPresent() {
 // cannot be registered from inside another loader's registration on this band). Deliberately
 // conservative: any such flag on the band takes the async tier, even the rare one that
 // registers no loader — a small worker-startup cost on a shrinking Node band, never a crash.
+//
+// An inherited `--import` the launcher folded into its preload chainer counts as the flag
+// would. Folding takes it out of NODE_OPTIONS, so the launch records it in the runtime
+// snapshot every descendant carries, whichever path folded it (a file, a script, an
+// install script, a re-entrant `node`). The launcher routes preloads on the same list
+// (`async_tier_coming` in prepare_preload_chain).
 function shouldAutoAsyncTierAtPreload() {
-  return nodeHookComposeBroken() && foreignAsyncLoaderFlagPresent();
+  return nodeHookComposeBroken() && (foreignAsyncLoaderFlagPresent() || foldedImportPresent());
+}
+
+function foldedImportPresent() {
+  try {
+    const folded = JSONParse(process.env.__NUB_RUNTIME_CONFIG || "{}").foldedImports;
+    return ArrayIsArray(folded) && folded.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 // Does this Node's load validator refuse a missing source for CommonJS? Measured per
@@ -568,7 +584,10 @@ function nodeLoadValidatorStrict() {
 // where plain `node --import` works. Answer that one failure from disk, beneath every
 // user hook, as `commonjs`, which matches plain Node there: `commonjs-sync` would give a
 // real `require.cache` but dies on a required `.cts`, because this tier has no
-// main-thread require shim. Where the validator is permissive the missing source passes
+// main-thread require shim. Beside a foreign loader on the broken-compose band it has
+// one (`classicRequire`), and the loader worker answers a file Nub compiles as
+// `commonjs-sync`, with Nub's compiled CommonJS, shown to user hooks as `commonjs` as
+// below; any other file keeps plain Node's answer. Where the validator is permissive the missing source passes
 // and a hook reading `source` finds nothing, so fill it in, as `commonjs-sync` because
 // plain Node keeps a real `require.cache` on those releases.
 //
@@ -584,29 +603,60 @@ function nodeLoadValidatorStrict() {
 // there. Matching the message is tolerable because this validator exists only on frozen
 // release lines, and a change in its wording fails closed to the crash.
 const ASYNC_TIER_NO_SOURCE = /"source" from the "load" hook but got (undefined|null)\b/;
-function installAsyncTierCjsSource() {
+// Beside Nub's classic `require()`, what the user's sync load hooks returned for an
+// import of a file Nub compiles to CommonJS, keyed by path, for the `require()` that
+// import hands the file to: the hooks run once per load, as under Node.
+const hookSources = new Map();
+// Paths Nub's classic `require()` is loading through Node's own handler, so the user's
+// sync load hooks run for it, and the number of those hooks.
+const requiringThroughHooks = new Set();
+let classicUserLoadHooks = 0;
+// `core` is passed where `require()` takes Nub's classic path with the CommonJS
+// compile (`classicRequire` in preload.cjs).
+function installAsyncTierCjsSource(core = null) {
   if (typeof module_.registerHooks !== "function") return;
+  const classicRequire = core !== null;
   const orig = module_.registerHooks;
   const strict = nodeLoadValidatorStrict();
   const isFileUrl = (url) => typeof url === "string" && StringPrototypeStartsWith(url, "file:");
   const readSource = (url) => getBuiltin("node:fs").readFileSync(fileURLToPath(url));
-  // A user hook expects the `commonjs` that plain Node reports, so it never sees the
-  // `commonjs-sync` beneath it, which is restored for Node on the way back out.
+  const textOf = (source) => (typeof source === "string" ? source : new TextDecoder().decode(source));
+  // Beside Nub's classic `require()`, a file it compiles is shown to hooks as that
+  // CommonJS, as Nub's sync hooks show it, and Node reads its export names from it.
+  const compiles = (url) => classicRequire && !core.isDependency(url) &&
+    SetPrototypeHas(core.TRANSPILE_EXTS, pathExtname(fileURLToPath(url)));
+  const sourceFor = (url) => (compiles(url) ? core.loadTranspile(url, pathExtname(fileURLToPath(url))).source : readSource(url));
+  // A user hook sees what plain Node and Nub's sync hooks show it: `commonjs`, never the
+  // `commonjs-sync` beneath it, and for an import of a file compiled to CommonJS, that
+  // CommonJS rather than the facade that loads it (`armFacadeHooks` on the sync tier).
+  // Each is restored for Node on the way back out, and Nub's classic `require()`, which
+  // the import hands the file to, compiles what the hooks returned (`hookSources`).
   const showCommonjsFormat = (load) => function (url, context, next) {
     let filled = false;
+    let facade;
     const result = ReflectApply(load, this, [url, context, (...args) => {
       const inner = ReflectApply(next, undefined, args);
+      if (classicRequire && core.isFacade(url, inner)) {
+        facade = inner;
+        const path = fileURLToPath(url);
+        const source = MapPrototypeGet(hookSources, path) ?? core.loadTranspile(url, pathExtname(path)).source;
+        return { format: "commonjs", source, responseURL: url };
+      }
       if (inner?.format !== "commonjs-sync") return inner;
       filled = true;
       return { ...inner, format: "commonjs" };
     }]);
-    return filled && result?.format === "commonjs" && result.source != null
-      ? { ...result, format: "commonjs-sync" }
-      : result;
+    if ((!filled && facade === undefined) || result?.format !== "commonjs" || result.source == null) return result;
+    // Kept only for a file Node is about to compile: one already loaded answers from
+    // `require.cache`, and a source kept for it would outlive this load.
+    const path = compiles(url) ? fileURLToPath(url) : undefined;
+    if (path !== undefined && !module_._cache[path]?.loaded) MapPrototypeSet(hookSources, path, textOf(result.source));
+    return facade ?? { ...result, format: "commonjs-sync" };
   };
   let recovery = null;
   let userLoadHooks = 0;
   const release = () => {
+    if (classicRequire) classicUserLoadHooks--;
     if (--userLoadHooks === 0) {
       recovery.deregister();
       recovery = null;
@@ -615,10 +665,17 @@ function installAsyncTierCjsSource() {
   module_.registerHooks = function (hooks) {
     if (typeof hooks?.load !== "function") return ReflectApply(orig, this, arguments);
     userLoadHooks++;
+    if (classicRequire) classicUserLoadHooks++;
     // Registered first, because hooks run last-registered first and this one has to
     // sit beneath every user hook.
     recovery ??= ReflectApply(orig, this, [{
       load(url, context, next) {
+        // Nub's classic `require()` asking through Node's handler gets Nub's compile here,
+        // beneath the user's hooks, in place of Node's read of the file.
+        if (classicRequire && isFileUrl(url) && SetPrototypeHas(requiringThroughHooks, fileURLToPath(url))) {
+          const { format, source } = core.loadTranspile(url, pathExtname(fileURLToPath(url)));
+          return { format, source, responseURL: url, shortCircuit: true };
+        }
         let result;
         try {
           result = next(url, context);
@@ -626,21 +683,25 @@ function installAsyncTierCjsSource() {
           if (strict && err && err.code === "ERR_INVALID_RETURN_PROPERTY_VALUE" &&
               RegExpPrototypeTest(ASYNC_TIER_NO_SOURCE, err.message) &&
               context.format !== "module" && isFileUrl(url)) {
-            return { format: "commonjs", source: readSource(url), shortCircuit: true };
+            return {
+              format: compiles(url) ? "commonjs-sync" : "commonjs",
+              source: sourceFor(url),
+              shortCircuit: true,
+            };
           }
           throw err;
         }
         // A permissive release lets the missing source through, which leaves a user
         // hook that reads or rewrites `source` with nothing where plain Node has bytes.
         if (result && result.format === "commonjs" && result.source == null && isFileUrl(url)) {
-          return { ...result, format: "commonjs-sync", source: readSource(url) };
+          return { ...result, format: "commonjs-sync", source: sourceFor(url) };
         }
         return result;
       },
     }]);
     let handle;
     try {
-      handle = strict
+      handle = strict && !classicRequire
         ? ReflectApply(orig, this, arguments)
         : ReflectApply(orig, this, [{ resolve: hooks.resolve, load: showCommonjsFormat(hooks.load) }]);
     } catch (err) {
@@ -882,9 +943,11 @@ let nubHooksRegistered = false;
 // Whether `.ts` files under `"module": "commonjs"` compile to CommonJS (transform-core
 // `setCommonJsEmit`). The emit's static imports are `require()` calls, which load what
 // an import loaded only where a `require()` runs Nub's hooks, for an ES module's own
-// imports too, which takes `registerHooks` hooks with no classic shim in front of them
-// and a `require()` that loads ES modules. Everywhere else, below Node 22.15 included,
-// such a file runs as an ES module, as it did before the emit.
+// imports too, and loads ES modules. That takes `registerHooks` hooks with no classic
+// shim in front of them, or, beside a foreign loader on the broken-compose band, the
+// classic shim behind a loader worker that keeps compiled CommonJS out of the ES module
+// loader (`installCjsRequireHooks` `compileCommonJs`). Everywhere else, below Node 22.15
+// included, such a file runs as an ES module, as it did before the emit.
 let commonJsEmit = false;
 // Whether this Node's `require()` loads an ES module (20.19+, 22.12+, or the flag).
 const REQUIRE_ESM = process.features != null && process.features.require_module === true;
@@ -1554,15 +1617,20 @@ function requireEsmError(filename) {
 // `require("./esm.ts")`), and the resolve shim below plus the tier's load hook
 // already cover resolution + transpile.
 //
-// `esmThroughRequire`, set only in Node's hook thread (preload.cjs), where the classic
-// path runs on a Node that has require(esm): an ES-module file goes to that, with
-// Nub's transpiled source, as the thread's sync hooks did before it took this path.
+// `esmThroughRequire`, set where the classic path runs on a Node that has require(esm)
+// (Node's hook thread, and the main thread beside a foreign loader on the
+// broken-compose band): an ES-module file goes to that, with Nub's transpiled source,
+// as sync hooks would have handed it.
+//
+// `compileCommonJs`, set beside a foreign loader on that band, where the loader worker
+// hands every compiled CommonJS import to Node's CommonJS loader (async-hooks.cjs
+// `classicRequire`), so this `require()` is the one that runs the emit.
 const NODE_TYPE_STRIPPING = { __proto__: null, ".ts": "loadTS", ".cts": "loadCTS", ".mts": "loadMTS" };
-function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = false) {
+function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = false, compileCommonJs = false) {
   const origResolveFilename = nameInternalFrame(module_._resolveFilename, "_resolveFilename");
   nodeFirst = !withClassicTranspile && typeof module_.registerHooks === "function";
   const requireRunsLoaderHooks = !withClassicTranspile && nubHooksRegistered;
-  commonJsEmit = requireRunsLoaderHooks && REQUIRE_ESM;
+  commonJsEmit = (requireRunsLoaderHooks || compileCommonJs) && REQUIRE_ESM;
   core.setCommonJsEmit(commonJsEmit);
   if (commonJsEmit) installCommonJsLoader(core);
 
@@ -1845,6 +1913,22 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
       const handler = nodeTypeHandlers[pathExtname(filename)] ?? nativeJs;
       return ReflectApply(handler, module_._extensions, [mod, filename]);
     }
+    const hooked = MapPrototypeGet(hookSources, filename);
+    if (hooked !== undefined) {
+      MapPrototypeDelete(hookSources, filename);
+      return mod._compile(hooked, filename, COMPILE_AS_COMMONJS);
+    }
+    // Beside a user's sync load hooks (`installAsyncTierCjsSource`), a `require()` asks
+    // them as Node's own handlers do, through Node's `.js` handler, with Nub's compile
+    // beneath them.
+    if (classicUserLoadHooks > 0) {
+      SetPrototypeAdd(requiringThroughHooks, filename);
+      try {
+        return ReflectApply(nativeJs, module_._extensions, [mod, filename]);
+      } finally {
+        SetPrototypeDelete(requiringThroughHooks, filename);
+      }
+    }
     const { source, format } = core.loadTranspile(pathToFileURL(filename).href, pathExtname(filename));
     if (format === "module") return compileModule(mod, filename, source);
     // The format is passed, not left for Node to guess: without it, 20.19+ and
@@ -1934,7 +2018,13 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
   // `.mjs` is ESM-only; Node registers no require.extensions handler for it, so a
   // `require()` of `.mjs` throws ERR_REQUIRE_ESM as before — we don't override it.
   // (`nativeJs` is captured above, before the TS handlers are registered.)
+  //
+  // `.cjs` gets a wrapper only over a user's own handler. Otherwise a `.cjs` file falls
+  // through to the `.js` one, as under Node, whose CommonJS export pre-parse follows a
+  // re-export (`module.exports = require("./x.cjs")`) only into a file served by the
+  // `.js` handler, so `import { name }` of the re-exporting file finds the name.
   for (const ext of [".js", ".cjs"]) {
+    if (ext === ".cjs" && !ObjectHasOwn(module_._extensions, ext)) continue;
     const origExtension = module_._extensions[ext] || nativeJs;
     const plainJsExtension = (mod, filename) => {
       // (0) The project pointed this extension at a data loader (`{".js":"text"}`),

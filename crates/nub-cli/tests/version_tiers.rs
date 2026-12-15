@@ -864,6 +864,16 @@ fn run_nub_script(
     fixture: &str,
     script: &str,
 ) -> Option<(String, String, i32)> {
+    run_nub_with_env(want, fixture, &["run", script], &[])
+}
+
+/// `nub <args>` in a fixture dir with PATH pinned to the requested Node and `env` added.
+fn run_nub_with_env(
+    want: (u32, u32, u32),
+    fixture: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Option<(String, String, i32)> {
     let bin_dir = find_node_bin_dir(want)?;
     let fixture_path = fixtures_dir().join(fixture);
     let existing = std::env::var_os("PATH").unwrap_or_default();
@@ -872,12 +882,12 @@ fn run_nub_script(
     let new_path = std::env::join_paths(paths).expect("join PATH");
 
     let output = Command::new(nub_binary())
-        .arg("run")
-        .arg(script)
+        .args(args)
         .current_dir(&fixture_path)
         .env("PATH", new_path)
+        .envs(env.iter().copied())
         .output()
-        .expect("failed to spawn nub run");
+        .expect("failed to spawn nub");
     Some((
         String::from_utf8_lossy(&output.stdout).to_string(),
         String::from_utf8_lossy(&output.stderr).to_string(),
@@ -928,6 +938,44 @@ fn force_async_tier_signal_gated_on_broken_band_and_foreign_loader() {
         );
     } else {
         eprintln!("skipping: Node 26.2.0 not installed (fixed-band representative)");
+    }
+}
+
+/// A user's `--import` on the broken band puts Nub's hooks in a loader worker beside the
+/// user's, whether `nub <file>` or a script inherits it (Nub folds it into its preload
+/// chainer, out of `NODE_OPTIONS`) or a parent started with no loader adds it for a
+/// `node` it spawns. The user's load hook then sees the entry, and CommonJS TypeScript
+/// runs as on the sync tier: the `"module": "commonjs"` compile, an extensionless
+/// `require()` of a CommonJS `.ts`, `__dirname`.
+#[test]
+fn a_user_import_on_the_broken_band_reaches_its_hook_and_keeps_commonjs() {
+    let inherited = [("NODE_OPTIONS", "--import ./hook.mjs")];
+    // The `spawn` script's parent inherits nothing; it adds the import for its child.
+    let runs = [
+        (&["p.ts"][..], true),
+        (&["run", "entry"][..], true),
+        (&["run", "spawn"][..], false),
+    ];
+    for (want, hooked) in [((22, 16, 0), true), ((26, 2, 0), false)] {
+        for (args, inherits) in runs {
+            let env: &[(&str, &str)] = if inherits { &inherited } else { &[] };
+            let Some((out, err, code)) = run_nub_with_env(want, "folded-import-tier", args, env)
+            else {
+                eprintln!("skipping: Node {want:?} not installed");
+                break;
+            };
+            assert_eq!(code, 0, "{want:?} {args:?}: stderr={err}");
+            assert!(
+                out.contains("ran lib lib! string"),
+                "{want:?} {args:?}: the CommonJS program must run as on the sync tier: {out:?}"
+            );
+            if hooked {
+                assert!(
+                    err.contains("HOOK p.ts"),
+                    "{want:?} {args:?}: the user's load hook must see the entry: {err:?}"
+                );
+            }
+        }
     }
 }
 

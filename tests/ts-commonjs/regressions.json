@@ -130,7 +130,7 @@
       "stdout": "1 2"
     },
     {
-      "name": "a user loader rewrites a CommonJS TypeScript entry",
+      "name": "a user module.register() load hook and a CommonJS TypeScript entry",
       "files": {
         "package.json": "{}",
         "reg.mjs": "import { register } from \"node:module\";\nregister(\"./h.mjs\", import.meta.url);\n",
@@ -142,9 +142,155 @@
         "./reg.mjs",
         "main.cts"
       ],
-      "stdout": "XFORMED",
+      "stdout": "ORIG",
+      "older": [
+        "22.15.0",
+        "XFORMED"
+      ],
       "since": "20.19.0",
       "worker": true
+    },
+    {
+      "name": "a pass-through registerHooks() load hook beside a typed .cts entry",
+      "files": {
+        "package.json": "{}",
+        "pre.mjs": "import { registerHooks } from \"node:module\";\nregisterHooks({ load(url, context, nextLoad) { return nextLoad(url, context); } });\n",
+        "main.cts": "const value: string = \"typed\";\nconsole.log(value);\n"
+      },
+      "args": [
+        "--import",
+        "./pre.mjs",
+        "main.cts"
+      ],
+      "stdout": "typed",
+      "since": "22.15.0"
+    },
+    {
+      "name": "a registerHooks() load hook imported before Nub, and an import of CommonJS TypeScript",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\"}}",
+        "pass.mjs": "import { registerHooks } from \"node:module\";\nregisterHooks({ load: (url, context, next) => next(url, context) });\n",
+        "x.cts": "const value: string = \"typed\";\nmodule.exports = value;\n",
+        "z.ts": "const a: string = \"z\";\nmodule.exports = { a };\n",
+        "main.mjs": "import x from \"./x.cts\";\nimport z from \"./z.ts\";\nconsole.log(x, z.a);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "typed z",
+      "env": {
+        "NODE_OPTIONS": "--import ./pass.mjs"
+      },
+      "since": "22.15.0"
+    },
+    {
+      "name": "a registerHooks() load hook's edit to a CommonJS TypeScript entry runs",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\"}}",
+        "edit.mjs": "import { registerHooks } from \"node:module\";\nregisterHooks({ load(url, context, nextLoad) { const r = nextLoad(url, context); return /\\/main\\.\\w+$/.test(url) && r.source != null ? { ...r, source: String(r.source).replace(\"typed\", \"hook\") } : r; } });\n",
+        "main.cts": "const value: string = \"typed\";\nconsole.log(value);\n",
+        "main.ts": "const value: string = \"typed\";\nconsole.log(value, typeof module);\nexport {};\n"
+      },
+      "args": [
+        "--import",
+        "./edit.mjs",
+        "main.cts"
+      ],
+      "stdout": "hook",
+      "also": [
+        [
+          "--import",
+          "./edit.mjs",
+          "main.ts"
+        ],
+        "hook object"
+      ],
+      "since": "22.15.0"
+    },
+    {
+      "name": "a registerHooks() load hook edits CommonJS TypeScript that require() or an export * barrel loads",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\"}}",
+        "edit.mjs": "import { registerHooks } from \"node:module\";\nregisterHooks({ load(url, context, nextLoad) { const r = nextLoad(url, context); return /\\/(x\\.cts|barrel\\.ts)$/.test(url) && r.source != null ? { ...r, source: String(r.source).replace(\"typed\", \"edited\") } : r; } });\n",
+        "main.cts": "console.log(require(\"./x.cts\"));\n",
+        "x.cts": "const value: string = \"typed\";\nmodule.exports = value;\n",
+        "main.mjs": "import { v } from \"./barrel.ts\";\nconsole.log(v);\n",
+        "barrel.ts": "export * from \"./leaf.cjs\";\nexport const v: string = \"typed\";\n",
+        "leaf.cjs": "exports.w = 1;\n"
+      },
+      "args": [
+        "--import",
+        "./edit.mjs",
+        "main.cts"
+      ],
+      "stdout": "edited",
+      "also": [
+        [
+          "--import",
+          "./edit.mjs",
+          "main.mjs"
+        ],
+        "edited"
+      ],
+      "since": "22.15.0"
+    },
+    {
+      "name": "a virtual module beside a module.register() loader and a pass-through registerHooks() hook",
+      "files": {
+        "package.json": "{}",
+        "virt.mjs": "import { register, registerHooks } from \"node:module\";\nregister(\"data:text/javascript,\" + encodeURIComponent(`export async function resolve(s, c, n) { return s === \"virtual:x\" ? { url: \"virtual:x\", shortCircuit: true } : n(s, c); }\nexport async function load(u, c, n) { return u === \"virtual:x\" ? { format: \"module\", source: \"export default 'virtual'\", shortCircuit: true } : n(u, c); }`));\nregisterHooks({ load: (url, context, next) => next(url, context) });\n",
+        "main.mjs": "import v from \"virtual:x\";\nconsole.log(v);\n"
+      },
+      "args": [
+        "--import",
+        "./virt.mjs",
+        "main.mjs"
+      ],
+      "stdout": "virtual",
+      "since": "22.15.0"
+    },
+    {
+      "name": "an import of a file already required leaves a later require() of it to read the file",
+      "files": {
+        "package.json": "{}",
+        "pass.mjs": "import { registerHooks } from \"node:module\";\nregisterHooks({ load: (url, context, next) => next(url, context) });\n",
+        "main.cts": "const fs = require(\"node:fs\");\nconst file = __dirname + \"/x.cts\";\nfs.writeFileSync(file, 'module.exports = \"one\" as string;\\n');\nconsole.log(require(\"./x.cts\"));\nimport(\"./x.cts\").then(() => {\n  fs.writeFileSync(file, 'module.exports = \"two\" as string;\\n');\n  delete require.cache[require.resolve(\"./x.cts\")];\n  console.log(require(\"./x.cts\"));\n});\n"
+      },
+      "args": [
+        "--import",
+        "./pass.mjs",
+        "main.cts"
+      ],
+      "stdout": "one\ntwo",
+      "since": "22.15.0"
+    },
+    {
+      "name": "an import names what a .cjs file re-exports from another, and an extensionless require() skips .cjs",
+      "files": {
+        "package.json": "{}",
+        "noop.mjs": "// no-op\n",
+        "barrel.cjs": "module.exports = require('./leaf.cjs');\n",
+        "leaf.cjs": "exports.value = 'leaf';\n",
+        "main.mjs": "import { value } from './barrel.cjs';\nconsole.log(value);\n",
+        "ext.cjs": "let code; try { require(\"./leaf\"); code = \"found\"; } catch (e) { code = e.code; }\nconsole.log(code);\n"
+      },
+      "args": [
+        "--import",
+        "./noop.mjs",
+        "main.mjs"
+      ],
+      "stdout": "leaf",
+      "also": [
+        [
+          "--import",
+          "./noop.mjs",
+          "ext.cjs"
+        ],
+        "MODULE_NOT_FOUND"
+      ]
     },
     {
       "name": "an entry exporting a function named fetch runs and exits",
@@ -1170,7 +1316,7 @@
         "main.ts"
       ],
       "stdout": "1 2 a ran micro a then tick",
-      "worker": false
+      "since": "22.15.0"
     },
     {
       "name": "import() of a YAML or TOML file reads like JSON",
@@ -1611,10 +1757,10 @@
         "main.ts"
       ],
       "stdout": "main true",
-      "worker": false
+      "since": "22.15.0"
     },
     {
-      "name": "a commonjs project beside an --import runs as ES modules where Nub's hooks run in a loader thread",
+      "name": "a commonjs project beside an --import compiles to CommonJS from Node 22.15",
       "files": {
         "package.json": "{}",
         "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
@@ -1628,7 +1774,10 @@
         "main.ts"
       ],
       "stdout": "function 1",
-      "worker": "undefined 1"
+      "older": [
+        "22.15.0",
+        "undefined 1"
+      ]
     },
     {
       "name": "an .mts imports TypeScript through a symlink to a directory outside the project",

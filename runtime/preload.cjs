@@ -205,8 +205,8 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
 } else {
   // ── Async loader-worker tier ──────────────────────────────────────
   // THREE independent entry conditions, and they do NOT share a rationale — the
-  // main-thread CJS require() shim below is installed on exactly ONE of them, so
-  // each is named separately:
+  // main-thread CJS require() shim below is installed on two of them, each its own
+  // way, so each is named separately:
   //
   //   1. `requireEsmDisabled` — `--no-experimental-require-module`. `core` is null
   //      (the require(esm) of transform-core.mjs threw), so the in-thread shim has
@@ -216,11 +216,11 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
   //      require(esm) of THEIR own ES modules still gets Node's native
   //      ERR_REQUIRE_ESM, exactly as the flag promises.
   //   2. `forceAsyncTier` — nub composes with a foreign async loader on a
-  //      broken-compose Node (see above). `registerHooks` EXISTS here, so the
-  //      `!hasRegisterHooks` gate below skips the shim and this entry keeps its
-  //      long-standing behavior: loader-worker `import` coverage, no main-thread
-  //      `_resolveFilename` patch (so no tsconfig-`paths`/PnP/`.ts`-specifier
-  //      resolution from CJS while composing with a foreign loader).
+  //      broken-compose Node (see above). `require()` runs none of Nub's hooks here,
+  //      as in Node's hook thread, so it takes the classic CommonJS path with the
+  //      CommonJS compile, and the loader worker hands every compiled CommonJS import
+  //      to it. Without that path a CommonJS `.ts` lost extensionless and
+  //      tsconfig-`paths` requires, and `"module": "commonjs"` files ran as ES modules.
   //   3. No sync `registerHooks` — an inherited-NODE_OPTIONS 23.0–23.4 grandchild.
   //      `core` IS loaded here and require(esm) works, so the shim's prerequisite is
   //      present and it MUST be installed; see the call below.
@@ -235,12 +235,17 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
   // module.register (require(esm) off, foreign-loader composition, or registerHooks
   // absent outright), so the user has no action to take. See registerLoaderWorker.
   // Entry 1 on Node 28+ has no `module.register` either; see loaderWorkerAvailable.
+  // Entry 2 only: entry 1 has no `core`, and entry 3 no `registerHooks`.
+  const classicRequire = forceAsyncTier && hasRegisterHooks && core !== null;
+  if (classicRequire) common.installCjsRequireHooks(core, true, true, true);
   if (common.loaderWorkerAvailable()) {
-    common.installAsyncTierCjsSource();
+    common.installAsyncTierCjsSource(classicRequire ? core : null);
+    const workerOptions = common.loaderWorkerOptions() ?? {};
+    if (classicRequire) workerOptions.data = { ...workerOptions.data, classicRequire: true };
     common.registerLoaderWorker(
       "./preload-async-hooks.mjs",
       pathToFileURL(__filename).href,
-      common.loaderWorkerOptions(),
+      workerOptions,
     );
   }
 
