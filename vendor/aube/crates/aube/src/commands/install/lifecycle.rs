@@ -73,8 +73,8 @@ pub(crate) async fn run_importer_lifecycle(
 /// every manager), so the caller gates on the incumbent. A directory whose
 /// hooks already run as an importer's — the root and each workspace member,
 /// `importers` here — is excluded; the graph's own importer set is not the
-/// test, because the npm reader keeps every link target as an importer when
-/// the manifest declares no `workspaces`. So is a directory with no
+/// test, because a `file:` directory inside the project is an importer too
+/// (npm installs its dependencies). So is a directory with no
 /// `package.json` to name a script.
 pub(super) async fn run_link_lifecycle_scripts(
     project_dir: &std::path::Path,

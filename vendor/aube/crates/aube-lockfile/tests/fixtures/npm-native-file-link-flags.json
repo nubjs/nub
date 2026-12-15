@@ -1,0 +1,109 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "devDependencies": {
+        "d": "file:./d",
+        "out": "file:../out"
+      },
+      "optionalDependencies": {
+        "o": "file:./o"
+      }
+    },
+    "../out": {
+      "version": "1.0.0",
+      "dev": true,
+      "license": "MIT",
+      "dependencies": {
+        "x": "^1.0.0"
+      },
+      "bin": {
+        "o": "x.js"
+      },
+      "devDependencies": {
+        "z": "^1.0.0"
+      },
+      "engines": {
+        "node": ">=18"
+      },
+      "optionalDependencies": {
+        "y": "^1.0.0"
+      },
+      "peerDependencies": {
+        "p": "*"
+      },
+      "peerDependenciesMeta": {
+        "q": {
+          "optional": true
+        }
+      }
+    },
+    "d": {
+      "version": "1.0.0",
+      "devOptional": true,
+      "license": "ISC",
+      "bin": {
+        "dd": "x.js"
+      },
+      "engines": {
+        "node": ">=18"
+      },
+      "peerDependencies": {
+        "p2": "*"
+      },
+      "peerDependenciesMeta": {
+        "q2": {
+          "optional": true
+        }
+      }
+    },
+    "node_modules/d": {
+      "resolved": "d",
+      "link": true
+    },
+    "node_modules/o": {
+      "resolved": "o",
+      "link": true
+    },
+    "node_modules/out": {
+      "resolved": "../out",
+      "link": true
+    },
+    "node_modules/p2": {
+      "version": "0.7.1",
+      "resolved": "https://registry.npmjs.org/p2/-/p2-0.7.1.tgz",
+      "integrity": "sha512-wJxG87tHPlAO1iwGettkiU4ptoytQDoJSeP+PV8aZVT//ZHlD2H2uMtIPnQG8MXAaGR9OI1o1pqBV1g/fpNgNw==",
+      "devOptional": true,
+      "peer": true,
+      "dependencies": {
+        "poly-decomp": "0.1.1"
+      },
+      "engines": {
+        "node": "*"
+      }
+    },
+    "node_modules/poly-decomp": {
+      "version": "0.1.1",
+      "resolved": "https://registry.npmjs.org/poly-decomp/-/poly-decomp-0.1.1.tgz",
+      "integrity": "sha512-clSDtuC48FR2PL2z/+VIRhfnxC7776GlJgDNAh1ZIqYOiaGqrINB+xGIWQypLgpz6Z/Ht/w7rTFEGFRNuSPOuA==",
+      "devOptional": true,
+      "peer": true,
+      "engines": {
+        "node": "*"
+      }
+    },
+    "o": {
+      "name": "other-o",
+      "version": "2.0.0",
+      "optional": true,
+      "optionalDependencies": {
+        "d": "file:../d"
+      }
+    }
+  }
+}

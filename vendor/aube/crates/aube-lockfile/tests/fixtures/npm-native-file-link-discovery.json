@@ -1,0 +1,73 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {
+        "shared": "file:./shared"
+      }
+    },
+    "node_modules/a": {
+      "resolved": "shared/a",
+      "link": true
+    },
+    "node_modules/is-number": {
+      "version": "6.0.0",
+      "resolved": "https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz",
+      "integrity": "sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/proxy": {
+      "resolved": "shared/proxy",
+      "link": true
+    },
+    "node_modules/shared": {
+      "resolved": "shared",
+      "link": true
+    },
+    "node_modules/z": {
+      "resolved": "shared/z",
+      "link": true
+    },
+    "shared": {
+      "version": "1.0.0",
+      "dependencies": {
+        "proxy": "file:./proxy",
+        "z": "file:./z"
+      }
+    },
+    "shared/a": {
+      "version": "1.0.0",
+      "dependencies": {
+        "is-number": "file:./local"
+      }
+    },
+    "shared/a/local": {
+      "name": "is-number",
+      "version": "2.0.0"
+    },
+    "shared/a/node_modules/is-number": {
+      "resolved": "shared/a/local",
+      "link": true
+    },
+    "shared/proxy": {
+      "version": "1.0.0",
+      "dependencies": {
+        "a": "file:../a"
+      }
+    },
+    "shared/z": {
+      "version": "1.0.0",
+      "dependencies": {
+        "is-number": "6.0.0"
+      }
+    }
+  }
+}

@@ -207,14 +207,22 @@ fn peer_drift(
         .keys()
         .chain(meta.keys())
         .chain(pkg.peer_dependencies.keys())
+        .chain(pkg.peer_dependencies_meta.keys())
         .filter(|name| !overridden.contains(*name))
         .collect();
+    // A peer only `peerDependenciesMeta` names counts on both sides: npm's
+    // lockfile records it there alone, a resolve under `peerDependencies` too.
     names.into_iter().find_map(|name| {
         let range = declared
             .get(name)
             .map(String::as_str)
             .or_else(|| meta.contains_key(name).then_some("*"));
-        match (range, pkg.peer_dependencies.get(name)) {
+        let locked = pkg
+            .peer_dependencies
+            .get(name)
+            .map(String::as_str)
+            .or_else(|| pkg.peer_dependencies_meta.contains_key(name).then_some("*"));
+        match (range, locked) {
             (Some(_), None) => Some(format!("peer dependency {name} was added")),
             (None, _) => Some(format!("peer dependency {name} was removed")),
             (Some(range), Some(locked))
@@ -472,5 +480,22 @@ mod tests {
             &[],
         );
         assert_eq!(bundled, None);
+        // npm records an optional peer that only `peerDependenciesMeta`
+        // names in that map alone.
+        let meta_only = drift_from(
+            r#"{"peerDependenciesMeta":{"p":{"optional":true}}}"#,
+            &[],
+            &[],
+            &[],
+            |graph| {
+                for pkg in graph.packages.values_mut() {
+                    pkg.peer_dependencies_meta.insert(
+                        "p".to_string(),
+                        aube_lockfile::PeerDepMeta { optional: true },
+                    );
+                }
+            },
+        );
+        assert_eq!(meta_only, None);
     }
 }

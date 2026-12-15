@@ -2909,23 +2909,23 @@ fn test_parse_npm_workspace_importers() {
     }));
 }
 
-/// A local directory dependency's target is NOT a workspace importer,
-/// even though npm records it with the same shape as one.
+/// A local directory dependency's target is an importer, as npm installs
+/// its dependencies, but no workspace member.
 ///
 /// npm keys both a member (`packages/app`) and a `file:` target
 /// (`vendor/local`) as a bare path carrying `name`/`version`, and gives
-/// both a `link: true` record. Taking every link target as an importer
-/// registered `vendor/local` as a phantom workspace member, and the
-/// freshness check then rejected the lockfile — `workspace importer
-/// vendor/local is in the lockfile but not in the workspace` — on every
-/// `--frozen-lockfile`, INCLUDING against lockfiles npm itself wrote.
+/// both a `link: true` record. The freshness check must not take
+/// `vendor/local` for a member the workspace lost — `workspace importer
+/// vendor/local is in the lockfile but not in the workspace` — which
+/// rejected every `--frozen-lockfile`, INCLUDING against lockfiles npm
+/// itself wrote.
 ///
-/// The root entry's own `workspaces` patterns are what separate them, so
-/// the fixture below is shaped exactly as npm writes it: a braced pattern
-/// and a negation, to pin that the reader shares the discovery walk's
-/// matching rather than doing something simpler.
+/// The root entry's own `workspaces` patterns are what separate members
+/// from the rest, so the fixture below is shaped exactly as npm writes it:
+/// a braced pattern and a negation, to pin that the reader shares the
+/// discovery walk's matching rather than doing something simpler.
 #[test]
-fn test_parse_npm_local_dep_target_is_not_a_workspace_importer() {
+fn test_parse_npm_local_dep_target_is_not_a_workspace_member() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let content = r#"{
             "name": "root",
@@ -2969,17 +2969,40 @@ fn test_parse_npm_local_dep_target_is_not_a_workspace_importer() {
          install, which is the expensive direction, got {:?}",
         graph.importers.keys().collect::<Vec<_>>()
     );
-    assert!(
-        !graph.importers.contains_key("vendor/local"),
-        "a local dep target must not be registered as a workspace \
-         importer, got {:?}",
-        graph.importers.keys().collect::<Vec<_>>()
+    assert_eq!(
+        graph.file_link_importers().into_iter().collect::<Vec<_>>(),
+        ["vendor/local"],
+        "a local dep target is the importer of a `file:` link"
     );
     assert!(
         !graph.importers.contains_key("packages/skipped"),
         "a negated pattern excludes the member, matching the discovery \
          walk, got {:?}",
         graph.importers.keys().collect::<Vec<_>>()
+    );
+
+    let manifest = |json: &str| serde_json::from_str::<aube_manifest::PackageJson>(json).unwrap();
+    let members = [
+        (
+            ".".to_string(),
+            manifest(
+                r#"{"name":"root","version":"1.0.0","workspaces":["packages/*","tools/{a,b}","!packages/skipped"]}"#,
+            ),
+        ),
+        (
+            "packages/app".to_string(),
+            manifest(
+                r#"{"name":"@w/app","version":"1.0.0","dependencies":{"shared":"file:../../vendor/local"}}"#,
+            ),
+        ),
+        (
+            "tools/b".to_string(),
+            manifest(r#"{"name":"@w/tool","version":"1.0.0"}"#),
+        ),
+    ];
+    assert_eq!(
+        graph.check_drift_workspace(&members, &BTreeMap::new(), &[], &Default::default(), true),
+        DriftStatus::Fresh
     );
 }
 
@@ -4665,5 +4688,1129 @@ fn test_parse_npm_dep_in_two_sections_is_one_importer_row() {
         .filter(|d| d.name == "sdk")
         .collect();
     assert_eq!(app.len(), 1, "one row for the member, not one per section");
-    assert_eq!(app[0].dep_type, DepType::Production);
+    // npm installs an optional dependency in place of a regular one.
+    assert_eq!(app[0].dep_type, DepType::Optional);
+}
+
+/// Lay out an npm project beside its siblings, with `fixture` as its
+/// lockfile. Each of `manifests` is a directory relative to the project
+/// and its `package.json`.
+fn file_link_project(
+    fixture: &str,
+    manifests: &[(&str, &str)],
+) -> (tempfile::TempDir, PathBuf, aube_manifest::PackageJson) {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("app");
+    // Created first: `create_dir_all` drops the trailing `.` of `app/.`.
+    std::fs::create_dir_all(&app).unwrap();
+    for (dir, manifest) in manifests {
+        std::fs::create_dir_all(app.join(dir)).unwrap();
+        std::fs::write(app.join(dir).join("package.json"), manifest).unwrap();
+    }
+    let lockfile = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(fixture);
+    let lockfile = std::fs::read_to_string(lockfile)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let path = app.join("package-lock.json");
+    std::fs::write(&path, lockfile).unwrap();
+    let manifest = aube_manifest::PackageJson::from_path(&app.join("package.json")).unwrap();
+    (tmp, path, manifest)
+}
+
+/// The graph a resolve builds for the project a lockfile was read from: the
+/// root's rows are its own declarations. The reader adds one without a
+/// specifier for each member npm links at the root, which a write from
+/// nothing has to place without.
+fn as_resolved(graph: &LockfileGraph) -> LockfileGraph {
+    let mut graph = graph.clone();
+    if let Some(root) = graph.importers.get_mut(".") {
+        root.retain(|dep| dep.specifier.is_some());
+    }
+    graph
+}
+
+/// The project `npm-native-file-links.json` was written for, by npm 11.20.0:
+/// `dep` links a `file:` child of its own as a devDependency, `util` is a
+/// sibling it depends on, and `../outside` lies beyond the project root.
+const FILE_LINKS: &[(&str, &str)] = &[
+    (
+        ".",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"file:./dep","outside":"file:../outside"}}"#,
+    ),
+    (
+        "dep",
+        r#"{"name":"dep","version":"1.0.0","dependencies":{"util":"file:../util"},"devDependencies":{"leaf":"file:./leaf"}}"#,
+    ),
+    ("dep/leaf", r#"{"name":"leaf","version":"1.0.0"}"#),
+    ("util", r#"{"name":"util","version":"1.0.0"}"#),
+    (
+        "../outside",
+        r#"{"name":"outside","version":"1.0.0","dependencies":{"util":"file:../app/util"}}"#,
+    ),
+];
+
+/// npm installs a `file:` directory inside the project as it does a
+/// workspace member, dev dependencies included, so each one reads back as
+/// an importer. A directory outside the project gets nothing installed,
+/// and the links npm hoists to the root are not the root's dependencies.
+#[test]
+fn test_parse_npm_file_directories_inside_the_project_are_importers() {
+    let (_tmp, path, manifest) = file_link_project("npm-native-file-links.json", FILE_LINKS);
+    let graph = super::read::parse(&path, &manifest).unwrap();
+
+    assert_eq!(
+        graph.importers.keys().collect::<Vec<_>>(),
+        [".", "dep", "dep/leaf", "util"]
+    );
+    let deps = |importer: &str| {
+        let mut deps: Vec<_> = graph.importers[importer]
+            .iter()
+            .map(|dep| (dep.name.as_str(), dep.dep_type))
+            .collect();
+        deps.sort();
+        deps
+    };
+    assert_eq!(
+        deps("."),
+        [
+            ("dep", DepType::Production),
+            ("outside", DepType::Production)
+        ]
+    );
+    assert_eq!(
+        deps("dep"),
+        [("leaf", DepType::Dev), ("util", DepType::Production)]
+    );
+    assert_eq!(
+        graph.file_link_importers().into_iter().collect::<Vec<_>>(),
+        ["dep", "dep/leaf", "util"]
+    );
+
+    let root = path.parent().unwrap();
+    let no_overrides = BTreeMap::new();
+    assert_eq!(
+        graph.check_drift(&manifest, &no_overrides, &[], &Default::default()),
+        DriftStatus::Fresh
+    );
+    assert_eq!(
+        graph.check_file_link_drift(root, &manifest, &no_overrides, &Default::default()),
+        DriftStatus::Fresh
+    );
+    std::fs::write(
+        root.join("dep/package.json"),
+        r#"{"name":"dep","version":"1.0.0","dependencies":{"util":"file:../util"}}"#,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            graph.check_file_link_drift(root, &manifest, &no_overrides, &Default::default()),
+            DriftStatus::Stale { .. }
+        ),
+        "a devDependency dropped from `dep` is drift"
+    );
+}
+
+#[test]
+fn test_write_byte_identical_to_native_npm_with_file_directories() {
+    let (_tmp, path, manifest) = file_link_project("npm-native-file-links.json", FILE_LINKS);
+    let original = std::fs::read_to_string(&path).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    if written != original {
+        panic!(
+            "npm writer drifted from native npm output.\n\n--- expected ---\n{original}\n--- got ---\n{written}"
+        );
+    }
+}
+
+/// npm copies a linked directory's own `package.json` into its entry
+/// (`license`, `bin`, `engines`, peers, and its `name` where that differs
+/// from the directory), and flags it by the edges that reach it: `d` is a
+/// devDependency and an optional dependency of `o`, so `devOptional`, and
+/// so is the peer npm installs for it. Lockfile from npm 11.20.0.
+#[test]
+fn test_write_byte_identical_to_native_npm_with_file_directory_flags() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-flags.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","devDependencies":{"d":"file:./d","out":"file:../out"},"optionalDependencies":{"o":"file:./o"}}"#,
+            ),
+            (
+                "d",
+                r#"{"name":"d","version":"1.0.0","license":"ISC","bin":{"dd":"x.js"},"engines":{"node":">=18"},"peerDependencies":{"p2":"*"},"peerDependenciesMeta":{"q2":{"optional":true}}}"#,
+            ),
+            (
+                "o",
+                r#"{"name":"other-o","version":"2.0.0","optionalDependencies":{"d":"file:../d"}}"#,
+            ),
+            (
+                "../out",
+                r#"{"name":"out","version":"1.0.0","license":"MIT","bin":{"o":"x.js"},"engines":{"node":">=18"},"dependencies":{"x":"^1.0.0"},"devDependencies":{"z":"^1.0.0"},"peerDependencies":{"p":"*"},"peerDependenciesMeta":{"q":{"optional":true}},"optionalDependencies":{"y":"^1.0.0"}}"#,
+            ),
+        ],
+    );
+    let original = std::fs::read_to_string(&path).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    assert_eq!(
+        graph.check_file_link_drift(
+            path.parent().unwrap(),
+            &manifest,
+            &BTreeMap::new(),
+            &Default::default()
+        ),
+        DriftStatus::Fresh,
+        "an optional peer npm records only under peerDependenciesMeta is no drift"
+    );
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    if written != original {
+        panic!(
+            "npm writer drifted from native npm output.\n\n--- expected ---\n{original}\n--- got ---\n{written}"
+        );
+    }
+}
+
+/// npm writes a `file:` tarball as an ordinary package with a `resolved`
+/// of its own, its dependencies hoisted beside it. Written as a link pair,
+/// it lost those dependencies and `npm ci` refused the lockfile.
+#[test]
+fn test_write_emits_file_tarball_as_a_hoisted_package() {
+    let local = LocalSource::Tarball(PathBuf::from("./tar-1.0.0.tgz"));
+    let dep_path = local.dep_path("tar");
+    let mut graph = LockfileGraph::default();
+    graph.packages.insert(
+        dep_path.clone(),
+        LockedPackage {
+            name: "tar".to_string(),
+            version: "1.0.0".to_string(),
+            dep_path: dep_path.clone(),
+            local_source: Some(local),
+            dependencies: [("is-number".to_string(), "6.0.0".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    );
+    graph.packages.insert(
+        "is-number@6.0.0".to_string(),
+        LockedPackage {
+            name: "is-number".to_string(),
+            version: "6.0.0".to_string(),
+            dep_path: "is-number@6.0.0".to_string(),
+            ..Default::default()
+        },
+    );
+    graph.importers.insert(
+        ".".to_string(),
+        vec![DirectDep {
+            name: "tar".to_string(),
+            dep_path,
+            dep_type: DepType::Production,
+            specifier: Some("file:./tar-1.0.0.tgz".to_string()),
+        }],
+    );
+    let manifest = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: [("tar".to_string(), "file:./tar-1.0.0.tgz".to_string())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.path()).unwrap()).unwrap();
+    let packages = doc["packages"].as_object().unwrap();
+    assert_eq!(
+        packages.keys().collect::<Vec<_>>(),
+        ["", "node_modules/is-number", "node_modules/tar"]
+    );
+    assert_eq!(
+        packages["node_modules/tar"]["resolved"],
+        "file:tar-1.0.0.tgz"
+    );
+    assert_eq!(packages["node_modules/is-number"]["version"], "6.0.0");
+
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), serde_json::to_string(&doc).unwrap()).unwrap();
+    let read = parse(tmp.path()).unwrap();
+    assert!(
+        matches!(
+            read.packages
+                .values()
+                .find(|pkg| pkg.name == "tar")
+                .and_then(|pkg| pkg.local_source.as_ref()),
+            Some(LocalSource::Tarball(_))
+        ),
+        "the tarball reads back as one"
+    );
+}
+
+/// npm hoists each workspace member to a root `node_modules/<name>` link,
+/// which the reader keeps as a root row with no specifier. A root that
+/// declares nothing else must still be compared with its manifest: the first
+/// dependency added to it went unnoticed, and the lockfile nub then wrote
+/// lacked it, which `npm ci` refuses. So did a first declaration of a member's
+/// name, and anything declared beside it.
+#[test]
+fn test_npm_workspace_root_gaining_its_first_dependency_is_drift() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        tmp.path(),
+        r#"{
+            "name": "root",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": {
+                "": { "name": "root", "workspaces": ["packages/*"] },
+                "node_modules/a": { "resolved": "packages/a", "link": true },
+                "node_modules/b": { "resolved": "packages/b", "link": true },
+                "node_modules/is-number": { "version": "6.0.0" },
+                "packages/a": { "version": "1.0.0" },
+                "packages/b": {
+                    "version": "1.0.0",
+                    "dependencies": { "is-number": "^6.0.0" }
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let graph = parse(tmp.path()).unwrap();
+    let manifest = |json: &str| serde_json::from_str::<aube_manifest::PackageJson>(json).unwrap();
+    let members = |root: &str| {
+        [
+            (".".to_string(), manifest(root)),
+            (
+                "packages/a".to_string(),
+                manifest(r#"{"name":"a","version":"1.0.0"}"#),
+            ),
+            (
+                "packages/b".to_string(),
+                manifest(r#"{"name":"b","version":"1.0.0","dependencies":{"is-number":"^6.0.0"}}"#),
+            ),
+        ]
+    };
+    let drift = |root: &str| {
+        graph.check_drift_workspace_for_kind(
+            &members(root),
+            &BTreeMap::new(),
+            &[],
+            &Default::default(),
+            true,
+            LockfileKind::Npm,
+        )
+    };
+
+    assert_eq!(
+        drift(r#"{"name":"root","workspaces":["packages/*"]}"#),
+        DriftStatus::Fresh
+    );
+    for added in [
+        r#"{"ms":"2.1.3"}"#,
+        r#"{"b":"file:./packages/b"}"#,
+        r#"{"b":"file:./packages/b","local":"file:./local"}"#,
+    ] {
+        let root =
+            format!(r#"{{"name":"root","workspaces":["packages/*"],"dependencies":{added}}}"#);
+        assert!(
+            matches!(drift(&root), DriftStatus::Stale { .. }),
+            "the root adding {added} reads fresh"
+        );
+    }
+}
+
+/// A root link holds its name at the root: npm nests every other package of
+/// that name under what depends on it, here a linked directory's `^6` and a
+/// registry package's `^3`. Two names for one directory each get a link, and
+/// the directory one entry. Lockfile from npm 11.20.0, built from nothing,
+/// which names that entry for its links' other names; npm's next write drops
+/// the name, and so does a rewrite.
+#[test]
+fn test_write_byte_identical_to_native_npm_with_file_link_names() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-names.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"alias-one":"file:./local","alias-two":"file:./local","is-number":"file:./isn","other":"file:./other","is-odd":"0.1.2"}}"#,
+            ),
+            ("local", r#"{"name":"local","version":"1.0.0"}"#),
+            ("isn", r#"{"name":"is-number","version":"1.0.0"}"#),
+            (
+                "other",
+                r#"{"name":"other","version":"1.0.0","dependencies":{"is-number":"^6.0.0"}}"#,
+            ),
+        ],
+    );
+    let original = std::fs::read_to_string(&path).unwrap();
+    let rewritten = original.replace("      \"name\": \"local\",\n", "");
+    assert_ne!(rewritten, original);
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    for (fresh, expected) in [(false, &rewritten), (true, &original)] {
+        if fresh {
+            std::fs::remove_file(&path).unwrap();
+        }
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        if written != *expected {
+            panic!(
+                "npm writer drifted from native npm output (fresh write: {fresh}).\n\n--- expected ---\n{expected}\n--- got ---\n{written}"
+            );
+        }
+    }
+}
+
+/// A workspace member keeps its name at the root, so a member's `file:` link
+/// under that name nests in the member's own `node_modules`. Lockfile from
+/// npm 11.20.0, built from nothing; its next write drops the linked entry's
+/// name, and so does a rewrite.
+#[test]
+fn test_write_byte_identical_to_native_npm_with_a_member_named_like_a_file_link() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-member-name.json",
+        &[
+            (
+                ".",
+                r#"{"name":"root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+            ),
+            (
+                "packages/a",
+                r#"{"name":"a","version":"1.0.0","dependencies":{"shared":"file:../../local"}}"#,
+            ),
+            ("packages/shared", r#"{"name":"shared","version":"1.0.0"}"#),
+            ("local", r#"{"name":"local","version":"1.0.0"}"#),
+        ],
+    );
+    let original = std::fs::read_to_string(&path).unwrap();
+    let rewritten = original.replace("      \"name\": \"local\",\n", "");
+    assert_ne!(rewritten, original);
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    for (fresh, expected) in [(false, &rewritten), (true, &original)] {
+        let graph = if fresh {
+            std::fs::remove_file(&path).unwrap();
+            as_resolved(&graph)
+        } else {
+            graph.clone()
+        };
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        if written != *expected {
+            panic!(
+                "npm writer drifted from native npm output (fresh write: {fresh}).\n\n--- expected ---\n{expected}\n--- got ---\n{written}"
+            );
+        }
+    }
+}
+
+/// A member's `file:` link back to the workspace root: npm records it with an
+/// empty `resolved`, the root's entry being its target. It is the member's dev
+/// edge alone, and the root stays a project, so a rewrite and a fresh write
+/// both match npm 11.20.0's lockfile.
+#[test]
+fn test_write_byte_identical_to_native_npm_with_a_member_linking_the_root() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-to-root.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","private":true,"workspaces":["packages/*"],"dependencies":{"is-number":"^6.0.0"}}"#,
+            ),
+            (
+                "packages/a",
+                r#"{"name":"a","version":"1.0.0","devDependencies":{"app":"file:../.."}}"#,
+            ),
+        ],
+    );
+    let original = std::fs::read_to_string(&path).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    let names = |importer: &str| -> Vec<(&str, DepType)> {
+        let mut names: Vec<_> = graph.importers[importer]
+            .iter()
+            .map(|dep| (dep.name.as_str(), dep.dep_type))
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(
+        names("."),
+        [
+            ("a", DepType::Production),
+            ("is-number", DepType::Production)
+        ]
+    );
+    assert_eq!(names("packages/a"), [("app", DepType::Dev)]);
+    assert!(graph.file_link_importers().is_empty());
+    for fresh in [false, true] {
+        if fresh {
+            std::fs::remove_file(&path).unwrap();
+        }
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        if written != original {
+            panic!(
+                "npm writer drifted from native npm output (fresh write: {fresh}).\n\n--- expected ---\n{original}\n--- got ---\n{written}"
+            );
+        }
+    }
+}
+
+/// A project that links itself (`"app": "file:."`): npm records the link with
+/// an empty `resolved`, the root's entry being its target, so a rewrite and a
+/// fresh write both match npm 11.20.0's lockfile.
+#[test]
+fn test_write_byte_identical_to_native_npm_with_a_root_linking_itself() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-self.json",
+        &[(
+            ".",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"app":"file:.","is-number":"^6.0.0"}}"#,
+        )],
+    );
+    let original = std::fs::read_to_string(&path).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    let app = graph.importers["."]
+        .iter()
+        .find(|dep| dep.name == "app")
+        .expect("the root's link to itself is a root dependency");
+    assert_eq!(graph.link_importer(app), Some("."));
+    for fresh in [false, true] {
+        if fresh {
+            std::fs::remove_file(&path).unwrap();
+        }
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        if written != original {
+            panic!(
+                "npm writer drifted from native npm output (fresh write: {fresh}).\n\n--- expected ---\n{original}\n--- got ---\n{written}"
+            );
+        }
+    }
+}
+
+/// A member's `file:` dependency on another member under another name: npm
+/// links the member at the root under its own name and again under the alias,
+/// so a rewrite and a fresh write keep both. Lockfile from npm 11.20.0.
+#[test]
+fn test_write_byte_identical_to_native_npm_with_a_member_linked_under_an_alias() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-member-alias.json",
+        &[
+            (
+                ".",
+                r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+            ),
+            (
+                "packages/a",
+                r#"{"name":"a","version":"1.0.0","dependencies":{"alias":"file:../b"}}"#,
+            ),
+            ("packages/b", r#"{"name":"b","version":"2.0.0"}"#),
+        ],
+    );
+    let original = std::fs::read_to_string(&path).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    for fresh in [false, true] {
+        let graph = if fresh {
+            std::fs::remove_file(&path).unwrap();
+            as_resolved(&graph)
+        } else {
+            graph.clone()
+        };
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        if written != original {
+            panic!(
+                "npm writer drifted from native npm output (fresh write: {fresh}).\n\n--- expected ---\n{original}\n--- got ---\n{written}"
+            );
+        }
+    }
+}
+
+/// A `file:` directory linked from inside another one, whose dependency the
+/// root holds at another version: `npm ci` installs nothing under the inner
+/// directory, so npm 11.20.0 placed `leaf`'s `is-odd@3` under the outer
+/// `vendor/shared`, with `is-even`'s `is-odd@0.1.2` at the root. A rewrite
+/// keeps that, and a write from nothing leaves `leaf` its `is-odd@3` where
+/// `npm ci` installs it.
+#[test]
+fn test_write_keeps_a_nested_file_directory_dependency_where_npm_ci_installs_it() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-nested-conflict.json",
+        &[
+            (
+                ".",
+                r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+            ),
+            (
+                "packages/a",
+                r#"{"name":"a","version":"1.0.0","dependencies":{"shared":"file:../../vendor/shared"}}"#,
+            ),
+            (
+                "vendor/shared",
+                r#"{"name":"shared","version":"1.0.0","dependencies":{"leaf":"file:./leaf"},"devDependencies":{"is-even":"1.0.0"}}"#,
+            ),
+            (
+                "vendor/shared/leaf",
+                r#"{"name":"leaf","version":"1.0.0","dependencies":{"is-odd":"^3.0.0"}}"#,
+            ),
+        ],
+    );
+    let original = std::fs::read_to_string(&path).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    for fresh in [false, true] {
+        if fresh {
+            std::fs::remove_file(&path).unwrap();
+        }
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        if !fresh && written != original {
+            panic!(
+                "npm writer drifted from native npm output.\n\n--- expected ---\n{original}\n--- got ---\n{written}"
+            );
+        }
+        assert!(
+            !written.contains("\"vendor/shared/leaf/node_modules/"),
+            "written under the inner directory (fresh write: {fresh}):\n{written}"
+        );
+        let back = super::read::parse(&path, &manifest).unwrap();
+        let is_odd = back.importers["vendor/shared/leaf"]
+            .iter()
+            .find(|dep| dep.name == "is-odd")
+            .map(|dep| dep.dep_path.as_str());
+        assert_eq!(
+            is_odd,
+            Some("is-odd@3.0.1"),
+            "fresh write: {fresh}\n{written}"
+        );
+    }
+}
+
+/// `npm-native-file-link-nested-shadow.json`, written by npm 11.20.0: the root
+/// and `shared` take `is-number@4.0.0`, which `shared` resolves from the root,
+/// and `shared/leaf` takes `6.0.0`. npm keeps `6.0.0` in `shared/leaf`'s own
+/// `node_modules`, since in `shared`'s it would shadow the root's copy for
+/// `shared` itself.
+#[test]
+fn test_write_keeps_a_nested_directory_dependency_from_shadowing_its_host() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-nested-shadow.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"is-number":"4.0.0","shared":"file:./shared"}}"#,
+            ),
+            (
+                "shared",
+                r#"{"name":"shared","version":"1.0.0","dependencies":{"is-number":"4.0.0","leaf":"file:./leaf"}}"#,
+            ),
+            (
+                "shared/leaf",
+                r#"{"name":"leaf","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}"#,
+            ),
+        ],
+    );
+    let original = std::fs::read_to_string(&path).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    for fresh in [false, true] {
+        if fresh {
+            std::fs::remove_file(&path).unwrap();
+        }
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        if written != original {
+            panic!(
+                "npm writer drifted from native npm output (fresh write: {fresh}).\n\n--- expected ---\n{original}\n--- got ---\n{written}"
+            );
+        }
+        let back = super::read::parse(&path, &manifest).unwrap();
+        for (importer, version) in [("shared", "4.0.0"), ("shared/leaf", "6.0.0")] {
+            let is_number = back.importers[importer]
+                .iter()
+                .find(|dep| dep.name == "is-number")
+                .map(|dep| dep.dep_path.clone());
+            assert_eq!(
+                is_number,
+                Some(format!("is-number@{version}")),
+                "{importer} (fresh write: {fresh})"
+            );
+        }
+    }
+}
+
+/// `npm-native-file-link-root-alias.json`, written by npm 11.20.0 from
+/// nothing: the root links member `z` as `shared`, and member `a` links the
+/// directory `local` under the same name. The root's link holds the root slot
+/// and `a`'s nests. npm names `local`'s entry on that first write only.
+#[test]
+fn test_write_keeps_the_root_alias_of_a_member_at_the_root() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-root-alias.json",
+        &[
+            (
+                ".",
+                r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"shared":"file:./packages/z"}}"#,
+            ),
+            (
+                "packages/a",
+                r#"{"name":"a","version":"1.0.0","dependencies":{"shared":"file:../../local"}}"#,
+            ),
+            ("packages/z", r#"{"name":"z","version":"2.0.0"}"#),
+            ("local", r#"{"name":"local","version":"1.0.0"}"#),
+        ],
+    );
+    let original = std::fs::read_to_string(&path).unwrap();
+    let rewritten = original.replace("      \"name\": \"local\",\n", "");
+    assert_ne!(rewritten, original, "the fixture names `local`'s entry");
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    for fresh in [false, true] {
+        let graph = if fresh {
+            std::fs::remove_file(&path).unwrap();
+            as_resolved(&graph)
+        } else {
+            graph.clone()
+        };
+        write(&path, &graph, &manifest).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let expected = if fresh { &original } else { &rewritten };
+        if written != *expected {
+            panic!(
+                "npm writer drifted from native npm output (fresh write: {fresh}).\n\n--- expected ---\n{expected}\n--- got ---\n{written}"
+            );
+        }
+    }
+}
+
+/// `npm-native-file-link-member-slot.json`, written by npm 11.20.0: member
+/// `packages/is-number` links at the root under its name, which the root
+/// never declares, so the registry `is-number@6.0.0` its `file:` directory
+/// `shared` takes stays in `shared`'s own `node_modules`.
+#[test]
+fn test_write_keeps_an_undeclared_member_link_at_the_root() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-member-slot.json",
+        &[
+            (
+                ".",
+                r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"shared":"file:./shared"}}"#,
+            ),
+            (
+                "packages/is-number",
+                r#"{"name":"is-number","version":"1.0.0"}"#,
+            ),
+            (
+                "shared",
+                r#"{"name":"shared","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}"#,
+            ),
+        ],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
+/// `npm-native-file-link-host-link.json`, written by npm 11.20.0: `shared`
+/// links its own directory `local` as `is-number`, in its `node_modules`
+/// since the root holds `is-number@4.0.0`, so the registry `6.0.0` its inner
+/// directory `leaf` takes stays in `leaf`'s.
+#[test]
+fn test_write_keeps_a_nested_directory_dependency_from_replacing_its_host_link() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-host-link.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"is-number":"4.0.0","shared":"file:./shared"}}"#,
+            ),
+            (
+                "shared",
+                r#"{"name":"shared","version":"1.0.0","dependencies":{"is-number":"file:./local","leaf":"file:./leaf"}}"#,
+            ),
+            ("shared/local", r#"{"name":"is-number","version":"2.0.0"}"#),
+            (
+                "shared/leaf",
+                r#"{"name":"leaf","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}"#,
+            ),
+        ],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
+/// `npm-native-file-link-sibling-link.json`, written by npm 11.20.0: inside
+/// `shared`, `other` links its own directory as `is-number` in its own
+/// `node_modules`, which nothing in `shared`'s shadows, so `leaf`'s registry
+/// `6.0.0` still moves up into `shared`'s, where `npm ci` installs it.
+#[test]
+fn test_write_moves_a_nested_directory_dependency_past_a_sibling_link() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-sibling-link.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"is-number":"4.0.0","shared":"file:./shared"}}"#,
+            ),
+            (
+                "shared",
+                r#"{"name":"shared","version":"1.0.0","dependencies":{"leaf":"file:./leaf","other":"file:./other"}}"#,
+            ),
+            (
+                "shared/leaf",
+                r#"{"name":"leaf","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}"#,
+            ),
+            (
+                "shared/other",
+                r#"{"name":"other","version":"1.0.0","dependencies":{"is-number":"file:./local"}}"#,
+            ),
+            (
+                "shared/other/local",
+                r#"{"name":"is-number","version":"2.0.0"}"#,
+            ),
+        ],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
+/// `npm-native-file-link-root-link.json`, written by npm 11.20.0: `shared`
+/// links its own directory as `is-number` from the root, so `leaf`'s registry
+/// `6.0.0` stays in `leaf`'s `node_modules` rather than shadow that link for
+/// `shared`.
+#[test]
+fn test_write_keeps_a_nested_directory_dependency_from_shadowing_a_host_link() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-root-link.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"shared":"file:./shared"}}"#,
+            ),
+            (
+                "shared",
+                r#"{"name":"shared","version":"1.0.0","dependencies":{"is-number":"file:./local","leaf":"file:./leaf"}}"#,
+            ),
+            ("shared/local", r#"{"name":"is-number","version":"2.0.0"}"#),
+            (
+                "shared/leaf",
+                r#"{"name":"leaf","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}"#,
+            ),
+        ],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
+/// `npm-native-file-link-transitive-name.json`, written by npm 11.20.0: the
+/// root's `is-odd` brings `is-number@3.0.0`, which npm places at the root
+/// before `shared`'s link of that name, so the link nests in `shared`'s
+/// `node_modules`.
+#[test]
+fn test_write_places_the_root_tree_before_a_directory_link() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-transitive-name.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"is-odd":"0.1.2","shared":"file:./shared"}}"#,
+            ),
+            (
+                "shared",
+                r#"{"name":"shared","version":"1.0.0","dependencies":{"is-number":"file:./local"}}"#,
+            ),
+            ("shared/local", r#"{"name":"is-number","version":"2.0.0"}"#),
+        ],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
+/// `npm-native-file-link-discovery.json`, written by npm 11.20.0: `shared`
+/// links `proxy` and `z`, and `proxy` links `a`. npm reaches `z` before `a`,
+/// so `z`'s registry `is-number@6.0.0` takes the root and `a`'s link of that
+/// name nests, though `shared/a` sorts first by path.
+#[test]
+fn test_write_takes_file_directories_in_the_order_npm_reaches_them() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-discovery.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"shared":"file:./shared"}}"#,
+            ),
+            (
+                "shared",
+                r#"{"name":"shared","version":"1.0.0","dependencies":{"proxy":"file:./proxy","z":"file:./z"}}"#,
+            ),
+            (
+                "shared/proxy",
+                r#"{"name":"proxy","version":"1.0.0","dependencies":{"a":"file:../a"}}"#,
+            ),
+            (
+                "shared/a",
+                r#"{"name":"a","version":"1.0.0","dependencies":{"is-number":"file:./local"}}"#,
+            ),
+            (
+                "shared/a/local",
+                r#"{"name":"is-number","version":"2.0.0"}"#,
+            ),
+            (
+                "shared/z",
+                r#"{"name":"z","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}"#,
+            ),
+        ],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
+#[test]
+fn test_write_takes_a_level_of_file_directories_in_npm_s_collation() {
+    // npm sorts `a_current` before `a-legacy`, so the registry `is-number` of
+    // the first takes the root and the second's link to its own copy nests.
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-collation.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"shared":"file:./shared"}}"#,
+            ),
+            (
+                "shared",
+                r#"{"name":"shared","version":"1.0.0","dependencies":{"a_current":"file:./a_current","a-legacy":"file:./a-legacy"}}"#,
+            ),
+            (
+                "shared/a_current",
+                r#"{"name":"a_current","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}"#,
+            ),
+            (
+                "shared/a-legacy",
+                r#"{"name":"a-legacy","version":"1.0.0","dependencies":{"is-number":"file:./local"}}"#,
+            ),
+            (
+                "shared/a-legacy/local",
+                r#"{"name":"is-number","version":"2.0.0"}"#,
+            ),
+        ],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
+#[test]
+fn test_a_name_declared_twice_installs_from_the_section_npm_picks() {
+    // npm links `a` to the dev declaration's directory, flagged dev, so
+    // `npm ci --omit=dev` leaves it out.
+    let manifests = [
+        (
+            ".",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"a":"file:./primary"},"devDependencies":{"a":"file:./dev"}}"#,
+        ),
+        ("primary", r#"{"name":"a","version":"1.0.0"}"#),
+        ("dev", r#"{"name":"a","version":"2.0.0"}"#),
+    ];
+    let (_tmp, path, manifest) =
+        file_link_project("npm-native-file-link-dev-section.json", &manifests);
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    let rows: Vec<(&str, DepType, Option<&str>)> = graph.importers["."]
+        .iter()
+        .map(|dep| (dep.name.as_str(), dep.dep_type, graph.link_importer(dep)))
+        .collect();
+    assert_eq!(rows, [("a", DepType::Dev, Some("dev"))]);
+    assert_writes_native_npm(&path, &manifest);
+}
+
+#[test]
+fn test_the_root_s_link_to_a_member_is_installed_whatever_declares_it() {
+    // npm links a member at the root under its own name in every mode,
+    // `--omit=dev` included, however the root declares that name. Another name
+    // linked to the member is an ordinary dependency.
+    let with_dependency = r#"{"name":"a","version":"1.0.0","dependencies":{"is-number":"6.0.0"}}"#;
+    let bare = r#"{"name":"a","version":"1.0.0"}"#;
+    for (fixture, root, member, row) in [
+        (
+            "npm-native-member-dev-only.json",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"devDependencies":{"a":"*"}}"#,
+            with_dependency,
+            vec![("a", DepType::Production)],
+        ),
+        (
+            "npm-native-member-declared-twice.json",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"a":"file:./packages/a"},"devDependencies":{"a":"file:./packages/a"}}"#,
+            bare,
+            vec![("a", DepType::Production)],
+        ),
+        (
+            "npm-native-member-declared-swapped.json",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"a":"file:./other"},"devDependencies":{"a":"file:./packages/a"}}"#,
+            bare,
+            vec![("a", DepType::Production)],
+        ),
+        (
+            "npm-native-member-dev-alias.json",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"devDependencies":{"alias":"file:./packages/a"}}"#,
+            with_dependency,
+            vec![("alias", DepType::Dev), ("a", DepType::Production)],
+        ),
+    ] {
+        let (_tmp, path, manifest) =
+            file_link_project(fixture, &[(".", root), ("packages/a", member)]);
+        let graph = super::read::parse(&path, &manifest).unwrap();
+        let rows: Vec<(&str, DepType, Option<&str>)> = graph.importers["."]
+            .iter()
+            .map(|dep| (dep.name.as_str(), dep.dep_type, graph.link_importer(dep)))
+            .collect();
+        let expected: Vec<_> = row
+            .into_iter()
+            .map(|(name, dep_type)| (name, dep_type, Some("packages/a")))
+            .collect();
+        assert_eq!(rows, expected, "{fixture}");
+        if member == bare {
+            assert_writes_native_npm(&path, &manifest);
+        }
+    }
+}
+
+#[test]
+fn test_write_leaves_out_a_file_directory_another_section_replaces() {
+    // npm installs the optional `a` in place of the regular one, so `old`,
+    // whose own `file:` child does not exist, is never read.
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-superseded.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"a":"file:./old"},"optionalDependencies":{"a":"file:./selected"}}"#,
+            ),
+            (
+                "old",
+                r#"{"name":"a","version":"1.0.0","dependencies":{"child":"file:./child"}}"#,
+            ),
+            (
+                "selected",
+                r#"{"name":"a","version":"2.0.0","dependencies":{"is-number":"6.0.0"}}"#,
+            ),
+        ],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
+#[test]
+fn test_bin_entries_are_written_as_npm_normalizes_them() {
+    // `npm-normalize-package-bin` on the same entries, run under Node 26.
+    let entries = [
+        ("x", "./bin.js"),
+        ("y", "././d.js"),
+        ("z", "lib/../bin/x.js"),
+        ("up", "../x.js"),
+        ("@scope/s", "cli.js"),
+        ("a\\b", "w.js"),
+        ("c:d", "e.js"),
+        ("win", "bin\\win.js"),
+        ("empty", ""),
+        ("dot", "."),
+        ("..", "x.js"),
+        ("trail", "bin/"),
+        ("dbl", "bin//x.js"),
+    ];
+    let written = super::write::npm_bin(entries);
+    let written: Vec<(&str, &str)> = written
+        .iter()
+        .map(|(name, target)| (name.as_ref(), target.as_ref()))
+        .collect();
+    assert_eq!(
+        written,
+        [
+            ("b", "w.js"),
+            ("d", "e.js"),
+            ("dbl", "bin/x.js"),
+            ("s", "cli.js"),
+            ("trail", "bin/"),
+            ("up", "x.js"),
+            ("win", "bin/win.js"),
+            ("x", "bin.js"),
+            ("y", "d.js"),
+            ("z", "bin/x.js"),
+        ]
+    );
+}
+
+/// Rewriting the npm lockfile at `path`, and writing it from nothing out of the
+/// graph a resolve builds, both reproduce it.
+fn assert_writes_native_npm(path: &Path, manifest: &aube_manifest::PackageJson) {
+    let original = std::fs::read_to_string(path).unwrap();
+    let graph = super::read::parse(path, manifest).unwrap();
+    for fresh in [false, true] {
+        let graph = if fresh {
+            std::fs::remove_file(path).unwrap();
+            as_resolved(&graph)
+        } else {
+            graph.clone()
+        };
+        write(path, &graph, manifest).unwrap();
+        let written = std::fs::read_to_string(path).unwrap();
+        if written != original {
+            panic!(
+                "npm writer drifted from native npm output (fresh write: {fresh}).\n\n--- expected ---\n{original}\n--- got ---\n{written}"
+            );
+        }
+    }
+}
+
+proptest::proptest! {
+    /// However a `file:` specifier spells a directory inside the project,
+    /// relative to its declarer, through a detour, or absolute, the reader
+    /// classifies that directory by the link npm records for it: an importer
+    /// of its own, which the declaring row links to. npm writes the specifier
+    /// as declared and the link relative to the project, so comparing the two
+    /// strings missed every spelling but the plain relative one.
+    #[test]
+    fn prop_npm_file_directory_is_classified_by_its_link(
+        target in proptest::collection::vec("[a-z]{1,6}", 1..4),
+        from_member in proptest::bool::ANY,
+        spelling in 0..3u8,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = target.join("/");
+        let declarer = if from_member { "packages/a" } else { "" };
+        let up = "../".repeat(declarer.split('/').filter(|s| !s.is_empty()).count());
+        let first = target.split('/').next().unwrap();
+        let spec = match spelling {
+            0 => format!("file:{up}{target}"),
+            1 => format!("file:./{up}{first}/../{target}"),
+            _ => format!("file:{}", tmp.path().join(&target).display()),
+        };
+        let mut packages = serde_json::json!({
+            "": { "name": "app", "workspaces": ["packages/*"] },
+            "node_modules/shared": { "resolved": target, "link": true },
+            "node_modules/is-number": { "version": "6.0.0" },
+        });
+        packages[&target] =
+            serde_json::json!({ "version": "1.0.0", "dependencies": { "is-number": "^6.0.0" } });
+        packages[declarer]["dependencies"] = serde_json::json!({ "shared": spec });
+        if from_member {
+            packages["node_modules/a"] =
+                serde_json::json!({ "resolved": "packages/a", "link": true });
+            packages["packages/a"]["version"] = serde_json::json!("1.0.0");
+        }
+        let lockfile = serde_json::json!({
+            "name": "app",
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": packages,
+        });
+        let path = tmp.path().join("package-lock.json");
+        std::fs::write(&path, lockfile.to_string()).unwrap();
+        let manifest: aube_manifest::PackageJson =
+            serde_json::from_value(packages[""].clone()).unwrap();
+        let graph = super::read::parse(&path, &manifest).unwrap();
+
+        let importer = if from_member { "packages/a" } else { "." };
+        let shared = graph.importers[importer]
+            .iter()
+            .find(|dep| dep.name == "shared")
+            .expect("the declaration is a row of its declarer");
+        proptest::prop_assert_eq!(graph.link_importer(shared), Some(target.as_str()), "{}", spec);
+        let rows: Vec<&str> = graph.importers[&target]
+            .iter()
+            .map(|dep| dep.name.as_str())
+            .collect();
+        proptest::prop_assert_eq!(rows, ["is-number"], "{}", spec);
+    }
 }
