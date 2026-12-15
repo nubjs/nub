@@ -1583,6 +1583,58 @@
       "loader": "loader-register.cjs"
     },
     {
+      "name": "a CommonJS file with an enum and a paths alias, with require(esm) turned off",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"src/*\"]}}}",
+        "src/x.ts": "enum E {\n  A = 7,\n}\nmodule.exports = { a: E.A };\n",
+        "main.ts": "const { a } = require(\"@lib/x\");\nconst n: number = a;\nconsole.log(n);\n"
+      },
+      "args": [
+        "--no-experimental-require-module",
+        "main.ts"
+      ],
+      "stdout": "7",
+      "since": "22.0.0",
+      "loader": "loader-register.cjs"
+    },
+    {
+      "name": "a CommonJS file with an enum and a paths alias, under the --require loader on a Node without require(esm)",
+      "files": {
+        "package.json": "{}",
+        "tsconfig.json": "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@lib/*\":[\"src/*\"]}}}",
+        "src/x.ts": "enum E {\n  A = 7,\n}\nmodule.exports = { a: E.A };\n",
+        "main.ts": "const { a } = require(\"@lib/x\");\nconst n: number = a;\nconsole.log(n);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "7",
+      "before": "20.19.0",
+      "loader": "loader-register.cjs"
+    },
+    {
+      "name": "an ES module entry outside a module package, under the --require loader",
+      "files": {
+        "package.json": "{}",
+        "lib.ts": "export const v: number = 1;\n",
+        "main.ts": "import { v } from \"./lib\";\nconst n: number = v;\nconsole.log(n);\n"
+      },
+      "args": [
+        "main.ts"
+      ],
+      "stdout": "1",
+      "since": "22.1.0",
+      "loader": "loader-register.cjs",
+      "also": [
+        [
+          "--no-experimental-require-module",
+          "main.ts"
+        ],
+        "1"
+      ]
+    },
+    {
       "name": "an export * with an empty attribute clause reaches an ES importer",
       "files": {
         "package.json": "{}",

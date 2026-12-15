@@ -18,6 +18,7 @@
 const {
   ArrayIsArray,
   ArrayPrototypeIncludes,
+  ArrayPrototypeJoin,
   ArrayPrototypeSome,
   ArrayPrototypePush,
   ArrayPrototypeSplice,
@@ -26,6 +27,7 @@ const {
   Date,
   Int32Array,
   JSONParse,
+  JSONStringify,
   Map,
   MapPrototypeDelete,
   MapPrototypeGet,
@@ -50,6 +52,8 @@ const {
   SetPrototypeHas,
   SharedArrayBuffer,
   String,
+  StringPrototypeReplace,
+  StringPrototypeReplaceAll,
   StringPrototypeSplit,
   StringPrototypeStartsWith,
   SymbolFor,
@@ -749,9 +753,10 @@ function registerLoaderWorker(specifier, parentURL, options) {
   return result;
 }
 
-// In the hook thread a user's `module.register` starts on 22.15–25.1, put Nub's async
-// hooks first in that thread's chain (async-hooks.cjs has why), so Node's chaining
-// holds: a hook registered earlier serves the modules of hooks registered after it.
+// In the hook thread a user's `module.register` starts, put Nub's async hooks first in
+// that thread's chain (async-hooks.cjs has why), so Node's chaining holds: a hook
+// registered earlier serves the modules of hooks registered after it. `data` goes to
+// the hooks' `initialize`, as a `module.register` call's would.
 //
 // Node adds a hook module to the chain only once its import finishes, a few microtasks
 // after this preload returns, while the `--require` preloads after this one (and the
@@ -763,16 +768,26 @@ function registerLoaderWorker(specifier, parentURL, options) {
 // thread serves the main thread or reads a message. They then go through Node's own
 // preload loop, so they still see `module.isPreloading`, and each other's wrappers.
 //
-// `require()` here can't use the thread's ESM default step either, since Node's
-// `resolveSync` is a stub, so CommonJS loads the way it does on 22.14 and below:
+// `require()` here can't use the thread's ESM default step through 24.11 and 25.1,
+// where Node's `resolveSync` is a stub, so on every release CommonJS loads the way it
+// does on 22.14 and below:
 // through `require.extensions` (installCjsRequireHooks's classic path), with
 // Nub-transpiled CommonJS handed to Node as `commonjs-sync`, which Node evaluates
 // with the CommonJS loader, not the ESM translator's `require`.
+// Node's hook thread, where a `--require` preload runs again once a user's
+// `module.register` starts it. 23.5 and 23.6 have no `isInternalThread`; on every
+// release the hook thread is the one thread off the main one with no `parentPort`,
+// which every user Worker has.
+function inNodeHookThread() {
+  const { isInternalThread, isMainThread, parentPort } = getBuiltin("node:worker_threads");
+  return isInternalThread ?? (!isMainThread && parentPort === null);
+}
+
 const HOOK_THREAD_HOOKS = SymbolFor("nub.hookThreadHooks");
 const HOOK_THREAD_MODULE = "data:text/javascript," + encodeURIComponent(
   "const k = Symbol.for('nub.hookThreadHooks'), h = globalThis[k]; delete globalThis[k];" +
   "export const resolve = h.resolve, load = h.load, initialize = h.ready;");
-function registerFirstInHookThread(core) {
+function registerFirstInHookThread(core, data) {
   const protoRequire = module_.prototype.require;
   const chain = userPreloadChain();
   const deferred = chain === null ? [] : [chain];
@@ -802,7 +817,7 @@ function registerFirstInHookThread(core) {
   // This thread exists because the user registered an async hook, so, by the worker
   // tier's rule (`userAsyncHooks`), these hooks map no unbuilt workspace package: the
   // main thread's fallback answers that, after the user's hooks have seen the import.
-  hooks.initialize({ userAsyncHooks: new Int32Array([1]) });
+  hooks.initialize({ ...data, userAsyncHooks: new Int32Array([1]) });
   const resolve = (specifier, context, nextResolve) => {
     if (failure !== null) throw failure.err;
     return hooks.resolve(specifier, context, nextResolve);
@@ -823,39 +838,55 @@ function registerFirstInHookThread(core) {
 function withoutRegisterDeprecation(fn) {
   const realEmitWarning = process.emitWarning;
   let restored = false;
+  let swallowed = null;
   const restore = () => {
     if (restored) return;
     restored = true;
     try { process.emitWarning = realEmitWarning; } catch {}
   };
   try {
+    insideNubRegister = true;
     process.emitWarning = function (warning, ...rest) {
       // Node calls emitWarning(msg, 'DeprecationWarning', 'DEP0205', ...) for the
       // module.register() deprecation. Swallow only that exact code; pass everything
       // else (including any non-DEP0205 deprecation) straight through.
       const code = typeof rest[0] === "object" && rest[0] !== null ? rest[0].code : rest[1];
-      if (code === "DEP0205") return;
+      if (code === "DEP0205") {
+        swallowed = warning;
+        return;
+      }
       return ReflectApply(realEmitWarning, this, [warning, ...rest]);
     };
     return fn();
   } finally {
+    insideNubRegister = false;
     restore();
+    if (swallowed !== null) oweRegisterDeprecation(swallowed);
   }
 }
 
-// Node 28 removed `module.register()` (nodejs/node#67090). The only loader-worker
-// path still reachable there is the one `--no-experimental-require-module` forces,
-// where transform-core cannot load synchronously either, so no hook surface is left
-// at all. Run unhooked rather than die at startup on `register is not a function`:
-// Node's own type stripping still runs erasable TypeScript.
-function loaderWorkerAvailable() {
-  if (typeof module_.register === "function") return true;
-  process.stderr.write(
-    "Nub: TypeScript transforms and resolution hooks are off. " +
-      "--no-experimental-require-module disables require(esm), and this Node has no " +
-      "module.register() to fall back to. Node's built-in type stripping still runs.\n",
-  );
-  return false;
+// Node warns about `module.register()` once per thread, so the warning Nub swallowed
+// above used that once up. The user's first call in the thread raises it instead, as
+// Node would have without Nub's call; Nub's own later calls pass through silently.
+// Node offers no call that leaves its warning unspent, so a reference to `register`
+// taken before Nub's preload ran stays silent in that thread.
+let insideNubRegister = false;
+let owedRegisterDeprecation = null;
+function oweRegisterDeprecation(message) {
+  owedRegisterDeprecation = message;
+  const register = module_.register;
+  if (register.__nubOwesDeprecation) return;
+  const wrapped = function (...args) {
+    if (owedRegisterDeprecation !== null && !insideNubRegister) {
+      const owed = owedRegisterDeprecation;
+      owedRegisterDeprecation = null;
+      process.emitWarning(owed, "DeprecationWarning", "DEP0205");
+    }
+    return ReflectApply(register, this, args);
+  };
+  wrapped.__nubOwesDeprecation = true;
+  try { module_.register = wrapped; } catch {}
+  try { module_.syncBuiltinESMExports(); } catch {}
 }
 
 // Is this error Node's "an async `module.register` loader cannot service a SYNCHRONOUS
@@ -951,6 +982,19 @@ let nubHooksRegistered = false;
 let commonJsEmit = false;
 // Whether this Node's `require()` loads an ES module (20.19+, 22.12+, or the flag).
 const REQUIRE_ESM = process.features != null && process.features.require_module === true;
+// What `Module.prototype._compile` makes of a third argument: a module format on
+// 20.19+ and 22.1+, a `loadAsESM` boolean on 20.17, 20.18 and 22.0, nothing before
+// 20.17 or on 21. A format string there is a truthy boolean, which loads the file as
+// an ES module, and `"module"` trips an internal assertion.
+const COMPILE_THIRD_ARGUMENT = RegExpPrototypeTest(/^v20\.1[78]\.|^v22\.0\./, process.version)
+  ? "loadAsESM"
+  : RegExpPrototypeTest(/^v(?:18|19|21)\.|^v20\.(?:\d|1[0-6])\./, process.version)
+    ? "ignored"
+    : "format";
+// Whether `_compile(source, filename, "module")` runs the main entry through the ES
+// module loader, as Node's own `.js` handler does for one it detects as an ES module,
+// require(esm) on or off.
+const MAIN_RUNS_AS_MODULE = COMPILE_THIRD_ARGUMENT === "format";
 
 // The directories to search when the caller chose them, or null when Node's defaults
 // stand: the roots of a `require.resolve` `paths` option, or a `module.paths` other
@@ -1250,7 +1294,7 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
         const r = core.maybeTranspilePlainJs(url, ext);
         if (r) return r;
       }
-      if (ext in core.dataExtsFor(url)) return core.loadData(url, ext);
+      if (ext in core.dataExtsFor(url)) return loadDataFor(url, ext, context);
       const { readFileSync } = getBuiltin("node:fs");
       const source = readFileSync(path);
       const pkgType = core.getPackageType(dirname(path));
@@ -1269,7 +1313,29 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
   function load(url, context, nextLoad) {
     // The fetch-handler pass may be waiting for Node to start loading the entry.
     noteEntryLoad(url);
-    return core.noteRuntimeV8FlagSource(loadInner(url, context, nextLoad));
+    if (REQUIRE_ESM || context?.importAttributes !== undefined) {
+      return core.noteRuntimeV8FlagSource(loadInner(url, context, nextLoad));
+    }
+    // A `require()`, or a CommonJS entry, with require(esm) off: Node's CommonJS loader
+    // refuses a file labelled `module`, the entry included. An ES module answer Nub made
+    // itself, never one `nextLoad` handed back, goes to it unlabelled, as plain Node
+    // would have it, so an ES module entry is detected and handed to the ES module
+    // loader and a `require()` of one fails as under plain Node.
+    let downstream = false;
+    const result = loadInner(url, context, (...args) => {
+      const answer = ReflectApply(nextLoad, undefined, args);
+      downstream = true;
+      return answer;
+    });
+    if (downstream || result?.format !== "module") return core.noteRuntimeV8FlagSource(result);
+    return core.noteRuntimeV8FlagSource({ ...result, format: context.format });
+  }
+
+  // A data document as an ES module, or as CommonJS for a `require()` (no
+  // `importAttributes`) that can't load an ES module because require(esm) is off.
+  function loadDataFor(url, ext, context) {
+    if (REQUIRE_ESM || context?.importAttributes !== undefined) return core.loadData(url, ext);
+    return { format: "commonjs", source: core.dataCommonJs(url, ext), responseURL: url, shortCircuit: true };
   }
 
   // A file compiled to CommonJS is Node's CommonJS loader's to run: a `require()`
@@ -1393,7 +1459,7 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     }
     // Data-format imports. dataExtsFor pins node_modules to nub's BUILT-IN loaders, so
     // the project's `loader` config can't redefine how a dependency's imports load.
-    if (ext in core.dataExtsFor(url)) return core.loadData(url, ext);
+    if (ext in core.dataExtsFor(url)) return loadDataFor(url, ext, context);
 
     // Fidelity: a `data:` URL whose MIME maps to no module format (e.g.
     // `data:application/x-unknown,…`) must surface Node's ERR_UNKNOWN_MODULE_FORMAT.
@@ -1717,7 +1783,7 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
     nubOwnsExt(pathExtname(filename)) &&
     core.isDependency(pathToFileURL(filename).href);
 
-  const checkedTsTarget = (resolved) => {
+  const checkedTsTarget = (resolved, isMain = false) => {
     // This pre-check stays at RESOLVE time even though `_resolveFilename` also
     // answers `require.resolve()`, for which a path lookup is not a load. Below the
     // Node #60380 fix, `require()` of a transpiled ES module dies inside the
@@ -1732,9 +1798,10 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
     // while still lacking native TS — and the translator crash is present on
     // exactly those versions. A clean error beats an opaque crash, so this stays,
     // except in the hook thread, whose CommonJS loads through the classic loader and
-    // hands an ES module to require(esm) (`esmThroughRequire`).
-    if (withClassicTranspile && !esmThroughRequire && nubOwnsExt(pathExtname(resolved)) &&
-        core.requireTargetIsEsm(resolved, pathExtname(resolved))) {
+    // hands an ES module to require(esm) (`esmThroughRequire`), and for the main
+    // entry, which `compileModule` runs as an ES module.
+    if (withClassicTranspile && !esmThroughRequire && !(isMain && MAIN_RUNS_AS_MODULE) &&
+        nubOwnsExt(pathExtname(resolved)) && core.requireTargetIsEsm(resolved, pathExtname(resolved))) {
       throw requireEsmError(resolved);
     }
     return resolved;
@@ -1792,7 +1859,7 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
     }
     // Keyed by the file's real path, as Node keys what it resolves itself, so a file
     // reached through a symlinked directory and directly is one module.
-    if (resolved) return checkedTsTarget(core.cjsRealPath(resolved, !!isMain));
+    if (resolved) return checkedTsTarget(core.cjsRealPath(resolved, !!isMain), isMain);
     // Yarn PnP (CJS): `.pnp.cjs` already patched THIS function (origResolveFilename)
     // to resolve from PnP's manifest, including zip-stored deps — so we just delegate
     // to it. The one snag is that a registered customization hook makes Node thread a
@@ -1892,7 +1959,9 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
   // target:'es2022' lowering (`using`), tsconfig, source maps, the Stage-3
   // decorator guard, and module-format detection are all identical to the fast
   // tier. The path is already a real TS file (Module._resolveFilename ran first).
-  // A module-format source can't be _compile'd as CJS — same clean error as above.
+  // A module-format source can't be _compile'd as CJS — same clean error as above —
+  // unless it is the main entry, which runs through the ES module loader, whose hooks
+  // transpile it, as Node runs a main `.js` file it detects as an ES module.
   //
   // A dependency's TypeScript is never transpiled — the same invariant the `.js`/
   // `.cjs` handler below states as its case (1). The resolution-side retry keeps
@@ -1903,9 +1972,9 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
   // no handler for falls back to `.js` via `findLongestRegisteredExtension`, so this
   // reproduces plain Node's own error instead of inventing one nub would have to own.
   const nativeJs = module_._extensions[".js"];
-  const COMPILE_AS_COMMONJS = /^v20\.1[78]\./.test(process.version) ? false : "commonjs";
+  const COMPILE_AS_COMMONJS = COMPILE_THIRD_ARGUMENT === "loadAsESM" ? false : "commonjs";
   const compileModule = (mod, filename, source) => {
-    if (!esmThroughRequire) throw requireEsmError(filename);
+    if (!esmThroughRequire && !(mod.id === "." && MAIN_RUNS_AS_MODULE)) throw requireEsmError(filename);
     mod._compile(source, filename, "module");
   };
   const transpileExtension = (mod, filename) => {
@@ -1935,8 +2004,7 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
     // 22.12–22.14 run their own ES-module syntax detection on a `.ts` it has no rule
     // for, and load `export` in a `"type": "commonjs"` package as an ES module —
     // where every other tier, and Node's own type stripping, follows the package
-    // type and throws. Node versions without the parameter ignore it, and 20.17–20.18
-    // take a `loadAsESM` boolean there, which the string would set.
+    // type and throws.
     mod._compile(source, filename, COMPILE_AS_COMMONJS);
   };
   // Serve a data document the way the ESM load hook's `dataExtsFor` branch does.
@@ -1947,9 +2015,7 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
   const dataExtension = (mod, filename, url, ext) => {
     // Compiled from the same expression the ESM path exports, so a NaN, a
     // BigInt or a Date reaches `require()` exactly as it reaches `import`.
-    // `{__esModule, default}` is the shape require(esm) already yields on the
-    // fast tier, so the same file destructures identically on both.
-    mod._compile(`module.exports = { __esModule: true, default: ${core.dataExpression(url, ext)} };`, filename);
+    mod._compile(core.dataCommonJs(url, ext), filename);
   };
 
   // ONE handler, dispatching PER URL rather than per extension — because the
@@ -3522,6 +3588,40 @@ async function importUserPreloadChain() {
   await import(pathToFileURL(chain).href);
 }
 
+// `--no-experimental-require-module` (`--no-require-module` from Node 25) turns off
+// require(esm), which is how a CommonJS preload loads the transform core, an ES
+// module, and Nodes before 20.19 and 22.12 have none. The core has no static imports,
+// and only `export function`, `export async function` and `export const`
+// declarations, so it runs as CommonJS once those and `import.meta.url` are rewritten
+// in place, line for line, keeping its stack lines. It runs in a function of its own,
+// as a module has its own scope, so its top-level names never meet the CommonJS
+// wrapper's (it declares a `module`). Anything else it grows is a SyntaxError here,
+// which the corpus's runs under the flag catch. No format is passed to `_compile`:
+// 20.17 and 20.18 read that argument as `loadAsESM`.
+function loadCoreAsCommonJs(file) {
+  const names = [];
+  let source = StringPrototypeReplace(
+    getBuiltin("node:fs").readFileSync(file, "utf8"),
+    /^export (async function|function|const) ([\w$]+)/gm,
+    (_, kind, name) => {
+      ArrayPrototypePush(names, name);
+      return `${kind} ${name}`;
+    },
+  );
+  source = StringPrototypeReplaceAll(source, "import.meta.url", JSONStringify(pathToFileURL(file).href));
+  const mod = new module_(file, module);
+  mod.filename = file;
+  mod.paths = module_._nodeModulePaths(dirname(file));
+  mod._compile(
+    `module.exports = (function () { "use strict";${source}\nreturn { ${ArrayPrototypeJoin(names, ", ")} };\n})();\n`,
+    file,
+  );
+  // floor-builtin.mjs's job on the ES module side: where `process.getBuiltinModule` is
+  // missing (18.19, 20.11–20.15, 22.0–22.2), the core reaches builtins through this.
+  mod.exports.setBootstrapCreateRequire(module_.createRequire);
+  return mod.exports;
+}
+
 module.exports = {
   installVersionMarker,
   installThreadpoolPolicy,
@@ -3529,7 +3629,7 @@ module.exports = {
   installAsyncTierCjsSource,
   registerLoaderWorker,
   registerFirstInHookThread,
-  loaderWorkerAvailable,
+  inNodeHookThread,
   makeHooks,
   shouldAutoAsyncTierAtPreload,
   // Consumed by the standalone loader entry (loader-entry.mjs), whose foreign-
@@ -3553,4 +3653,5 @@ module.exports = {
   serveIfHandler,
   requireUserPreloadChain,
   importUserPreloadChain,
+  loadCoreAsCommonJs,
 };

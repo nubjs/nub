@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Standalone-runner matrix: pack the runner npm packages from this checkout,
 # install them into a throwaway project, and run every fixture under
-# `node --import <pkg>` (and `--require <pkg>` where the Node supports it) on
+# `node --import <pkg>` and `--require <pkg>` on
 # each requested Node, comparing stdout to fixtures/expected.txt.
 #
 #   tests/runner/run-matrix.sh                       # host node only
@@ -38,14 +38,6 @@ cp -R "$fixtures/." "$work/"
 if [[ "${TSX:-0}" == "1" ]]; then
   (cd "$work" && npm install --no-audit --no-fund --silent tsx)
 fi
-
-# --require delivery goes through require(esm), which needs 20.19+ / 22.12+.
-supports_require() {
-  node -e '
-    const [a, b] = process.versions.node.split(".").map(Number);
-    process.exit((a > 22 || (a === 22 && b >= 12) || (a === 20 && b >= 19)) ? 0 : 1);
-  '
-}
 
 fail=0
 run_one() {  # <label> <argv...>
@@ -140,13 +132,16 @@ run_version() {
     run_one "early-sync" node --require ./foreign-sync.cjs --import "$pkg_name" foreign-main.mjs
     run_one "env-sync" env NODE_OPTIONS="-r ./foreign-sync.cjs" node --import "$pkg_name" foreign-main.mjs
   fi
-  if supports_require; then
-    for f in main.ts req.cts cache-main.ts; do
-      run_one "--require" node --require "$pkg_name" "$f"
+  for f in main.ts req.cts cache-main.ts register.cjs; do
+    run_one "--require" node --require "$pkg_name" "$f"
+  done
+  run_one "own-preload" node --require "$pkg_name" --import "$pkg_name" cache-main.ts
+  # Without require(esm) the --require delivery loads its transform core as CommonJS,
+  # and finds the addon from the installed package itself.
+  if node --no-experimental-require-module -e 0 2>/dev/null; then
+    for f in main.ts req.cts register.cjs; do
+      run_one "no-req-esm" node --no-experimental-require-module --require "$pkg_name" "$f"
     done
-    run_one "own-preload" node --require "$pkg_name" --import "$pkg_name" cache-main.ts
-  else
-    echo "  skip --require (no require(esm) on this Node)"
   fi
   # The `nubr` command over the same fixtures. This is the column that catches an
   # entry-dispatch regression: the fixture package is `type: module`, so a `.ts`

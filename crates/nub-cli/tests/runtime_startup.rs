@@ -55,26 +55,32 @@ fn load_hook_survives_a_deleted_array_iterator() {
     );
 }
 
-/// With require(esm) off and no `module.register()`, both `--require` entries start
-/// the program unhooked instead of dying in the preload. That is Node 28 under
-/// `--no-experimental-require-module`: the flag leaves the preload no synchronous way
-/// to load its transform core, and the loader worker it fell back to is gone. A shim
-/// required first deletes `register` so any Node in the matrix can stand in for 28.
+/// With require(esm) off, both `--require` entries still compile TypeScript: each loads
+/// its transform core as CommonJS rather than giving up the hooks. Where Node has sync
+/// hooks, a shim required first deletes `module.register()` so any Node in the matrix
+/// can stand in for Node 28, which removed it, and neither entry may need it there.
 #[test]
-fn preloads_start_unhooked_without_require_esm_or_module_register() {
+fn preloads_compile_typescript_without_require_esm() {
     let major: u32 = node_version().split('.').next().unwrap().parse().unwrap();
     if major < 22 {
         eprintln!("skipping: Node {major} predates --no-experimental-require-module");
         return;
     }
-    let entry = repo_file("tests/fixtures/runtime-startup/entry.js");
+    let sync_hooks = Command::new("node")
+        .args(["-p", "typeof require('node:module').registerHooks"])
+        .output()
+        .expect("failed to spawn node");
+    let sync_hooks = String::from_utf8_lossy(&sync_hooks.stdout).trim() == "function";
+    let entry = repo_file("tests/fixtures/runtime-startup/enum.ts");
     for preload in ["runtime/preload.cjs", "runtime/loader-register.cjs"] {
-        let output = Command::new("node")
-            .arg("--no-experimental-require-module")
-            .arg("--require")
-            .arg(repo_file(
+        let mut command = Command::new("node");
+        command.arg("--no-experimental-require-module");
+        if sync_hooks {
+            command.arg("--require").arg(repo_file(
                 "tests/fixtures/runtime-startup/no-module-register.cjs",
-            ))
+            ));
+        }
+        let output = command
             .arg("--require")
             .arg(repo_file(preload))
             .arg(&entry)
@@ -92,10 +98,6 @@ fn preloads_start_unhooked_without_require_esm_or_module_register() {
             String::from_utf8_lossy(&output.stdout).trim(),
             r#"{"ok":true}"#,
             "{preload}: stderr: {stderr}"
-        );
-        assert!(
-            stderr.contains("no module.register() to fall back to"),
-            "{preload}: the unhooked start must say why; stderr: {stderr}"
         );
     }
 }

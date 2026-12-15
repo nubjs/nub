@@ -69,7 +69,7 @@ A test runner, a framework CLI, or a deploy script may start `node` itself. Regi
 
 ```sh
 node --import @nubjs/runner app.ts      # ESM hooks + CJS require()
-node --require @nubjs/runner app.ts     # same, as a CJS preload (20.19+)
+node --require @nubjs/runner app.ts     # same, as a CJS preload
 node --import @nubjs/runner/esm app.ts  # ESM hooks only
 
 # a tool that spawns node
@@ -129,6 +129,6 @@ CMD ["--import", "@nubjs/runner", "server.ts"]
 
 ## Node support
 
-Node 18.19 and newer. On Node 22.15+ the hooks register synchronously in-thread through `module.registerHooks()`; on older versions they run in Node's loader worker through `module.register()`. The `--require` form needs `require(esm)`, so below Node 20.19 / 22.12 use `--import`.
+Node 18.19 and newer. On Node 22.15+ the hooks register synchronously in-thread through `module.registerHooks()`; on older versions they run in Node's loader worker through `module.register()`. Before Node 20.19, and on Node 21 and 22.0, the `--require` form can't run an ES module entry outside a `"type": "module"` package. Use `--import` there.
 
 Platform binaries ship as `optionalDependencies` (`@nubjs/runner-*`) for macOS, Linux (glibc and musl), and Windows, on x64 and arm64.

@@ -27,12 +27,9 @@
 // disables require(esm) — including for THIS `--require` CJS preload's own
 // `require("./transform-core.mjs")`, which would otherwise crash the process at
 // startup (ERR_REQUIRE_ESM) before any user code runs. nub's preload must survive
-// that. The fix: detect when sync require(esm) is unavailable and fall back to the
-// compat tier's async loader-worker hooks (`module.register("./preload-async-
-// hooks.mjs")`), which loads transform-core.mjs as a STATIC ESM import inside the
-// worker — a path the flag does not gate. User code still gets Node's own
-// ERR_REQUIRE_ESM for ITS require(esm), exactly as the flag promises; only nub's
-// preload is made robust. (See the require-module corpus cluster:
+// that, so it loads the core as CommonJS there (`loadCoreAsCommonJs`) and keeps the
+// same hooks. User code's own require() of an ES module still fails as it does on
+// plain Node, exactly as the flag promises. (See the require-module corpus cluster:
 // test-cjs-esm-warn, test-disable-require-module-with-detection,
 // test-esm-type-field-errors-2, parallel/test-require-mjs.)
 
@@ -91,10 +88,10 @@ common.claimServeEntry();
 // `--no-experimental-require-module` disables require(esm) globally, so the
 // transform-core require below (and the worker/locks ESM side-effect modules)
 // would throw ERR_REQUIRE_ESM and abort the process before user code. Detect that
-// and load via the async-register fallback instead. We probe by attempting the
-// require and catching ERR_REQUIRE_ESM — robust regardless of how the flag arrived
-// (CLI, NODE_OPTIONS, or a config file), and a no-op cost on the common path where
-// require(esm) works.
+// and load the core as CommonJS instead (`loadCoreAsCommonJs`). We probe by
+// attempting the require and catching ERR_REQUIRE_ESM — robust regardless of how
+// the flag arrived (CLI, NODE_OPTIONS, or a config file), and a no-op cost on the
+// common path where require(esm) works.
 let core = null;
 let requireEsmDisabled = false;
 try {
@@ -105,6 +102,7 @@ try {
 } catch (err) {
   if (err && err.code === "ERR_REQUIRE_ESM") {
     requireEsmDisabled = true;
+    core = common.loadCoreAsCommonJs(require("node:path").join(__dirname, "transform-core.mjs"));
   } else {
     throw err;
   }
@@ -139,8 +137,11 @@ const forceAsyncTier = !!process.env.__NUB_FORCE_ASYNC_TIER || common.shouldAuto
 // the same loader-worker registration the compat tier uses on exactly this band.
 const hasRegisterHooks = typeof module_.registerHooks === "function";
 
-if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
-  // ── Fast tier (sync require(esm) available) ───────────────────────
+if (hasRegisterHooks && !forceAsyncTier) {
+  // ── Fast tier ─────────────────────────────────────────────────────
+  // Without require(esm) too: `require()` of an ES module then fails as on plain
+  // Node, and a file `"module": "commonjs"` would compile to CommonJS stays an ES
+  // module, since that compile needs require(esm).
 
   // ── Watch-mode dependency reporting + hooks ───────────────────────
   const watchReporting = common.installWatchReporting(core);
@@ -166,18 +167,18 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
   // 22.18+/24+ this was already the behavior (native-TS → false); now it's uniform.
   // A user's `module.register` starts Node's hook thread, and Node runs the `--require`
   // preloads there too, so Nub's hooks also serve the user's hook modules and their
-  // imports. Through 22.23, 24.11 and 25.1 (`nodeHookComposeBroken`), sync hooks in
-  // that thread find no default step to call, so there Nub's async hooks go first in
-  // the thread's own chain, and `require()` takes the classic CommonJS path, as on
-  // 22.14 and below. The user's preload entries load once those hooks are in.
-  const hookThread = require("node:worker_threads").isInternalThread && common.nodeHookComposeBroken();
+  // imports. From 24.12 and 25.2 that thread loads them past any `registerHooks` hooks,
+  // and before then sync hooks there find no default step to call, so Nub's async hooks
+  // go first in the thread's own chain, and `require()` takes the classic CommonJS path,
+  // as on 22.14 and below. The user's preload entries load once those hooks are in.
+  const hookThread = common.inNodeHookThread();
   if (hookThread) {
     common.registerFirstInHookThread(core);
   } else {
     const { resolve, load } = common.makeHooks(core, watchReporting);
     module_.registerHooks({ resolve, load });
   }
-  common.installCjsRequireHooks(core, hookThread, hookThread);
+  common.installCjsRequireHooks(core, hookThread, hookThread && !requireEsmDisabled);
   // NOTE: no Yarn `.pnp.loader.mjs` registration. nub's own `resolve` hook already
   // routes PnP specifiers through `pnpapi.resolveRequest` (see makeHooks /
   // installCjsRequireHooks), covering both `import` and `require` of PnP deps.
@@ -204,60 +205,48 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
   if (!hookThread) common.requireUserPreloadChain();
 } else {
   // ── Async loader-worker tier ──────────────────────────────────────
-  // THREE independent entry conditions, and they do NOT share a rationale — the
-  // main-thread CJS require() shim below is installed on two of them, each its own
-  // way, so each is named separately:
+  // TWO independent entry conditions, and they do NOT share a rationale, so each is
+  // named separately:
   //
-  //   1. `requireEsmDisabled` — `--no-experimental-require-module`. `core` is null
-  //      (the require(esm) of transform-core.mjs threw), so the in-thread shim has
-  //      no transform core to call and genuinely cannot be installed. An honest,
-  //      additive degradation: the user opted out of require(esm), and nub's
-  //      `.ts`-via-require() transpile rides on exactly that mechanism. User
-  //      require(esm) of THEIR own ES modules still gets Node's native
-  //      ERR_REQUIRE_ESM, exactly as the flag promises.
-  //   2. `forceAsyncTier` — nub composes with a foreign async loader on a
+  //   1. `forceAsyncTier` — nub composes with a foreign async loader on a
   //      broken-compose Node (see above). `require()` runs none of Nub's hooks here,
   //      as in Node's hook thread, so it takes the classic CommonJS path with the
   //      CommonJS compile, and the loader worker hands every compiled CommonJS import
   //      to it. Without that path a CommonJS `.ts` lost extensionless and
   //      tsconfig-`paths` requires, and `"module": "commonjs"` files ran as ES modules.
-  //   3. No sync `registerHooks` — an inherited-NODE_OPTIONS 23.0–23.4 grandchild.
-  //      `core` IS loaded here and require(esm) works, so the shim's prerequisite is
-  //      present and it MUST be installed; see the call below.
+  //      The compile needs require(esm); without it the classic path transpiles as
+  //      on the compat tier.
+  //   2. No sync `registerHooks` — an inherited-NODE_OPTIONS 23.0–23.4 grandchild.
   //
-  // All three register the SAME hooks the compat tier uses, run in a dedicated loader
+  // Both register the SAME hooks the compat tier uses, run in a dedicated loader
   // worker via `module.register`; that worker imports transform-core.mjs as a static
-  // ESM import (not gated by the flag). `import`-side TS transpiles through those
-  // loader-worker hooks on every one of the three.
+  // ESM import. `import`-side TS transpiles through those loader-worker hooks.
   const { pathToFileURL } = require("node:url");
   // Via the shared helper so Node 26+'s DEP0205 (steering to module.registerHooks) is
-  // not leaked onto the user's stderr — on every entry above nub is forced onto
-  // module.register (require(esm) off, foreign-loader composition, or registerHooks
-  // absent outright), so the user has no action to take. See registerLoaderWorker.
-  // Entry 1 on Node 28+ has no `module.register` either; see loaderWorkerAvailable.
-  // Entry 2 only: entry 1 has no `core`, and entry 3 no `registerHooks`.
-  const classicRequire = forceAsyncTier && hasRegisterHooks && core !== null;
+  // not leaked onto the user's stderr — on both entries above nub is forced onto
+  // module.register (foreign-loader composition, or registerHooks absent outright),
+  // so the user has no action to take. See registerLoaderWorker.
+  const classicRequire = forceAsyncTier && hasRegisterHooks && !requireEsmDisabled;
   if (classicRequire) common.installCjsRequireHooks(core, true, true, true);
-  if (common.loaderWorkerAvailable()) {
-    common.installAsyncTierCjsSource(classicRequire ? core : null);
-    const workerOptions = common.loaderWorkerOptions() ?? {};
-    if (classicRequire) workerOptions.data = { ...workerOptions.data, classicRequire: true };
-    common.registerLoaderWorker(
-      "./preload-async-hooks.mjs",
-      pathToFileURL(__filename).href,
-      workerOptions,
-    );
-  }
+  common.installAsyncTierCjsSource(classicRequire ? core : null);
+  const workerOptions = common.loaderWorkerOptions() ?? {};
+  if (classicRequire) workerOptions.data = { ...workerOptions.data, classicRequire: true };
+  common.registerLoaderWorker(
+    "./preload-async-hooks.mjs",
+    pathToFileURL(__filename).href,
+    workerOptions,
+  );
 
-  // Entry 3 only. `module.register` is ESM-loader-only, so without this a
-  // `require('./x.ts')` on 23.0–23.4 reaches Node raw and dies on the first type
-  // annotation: that band has neither sync `registerHooks` (23.5) nor native type
-  // stripping (unflagged at 23.6). This is the same call preload.mjs makes on the
-  // same band, with the same classic-transpile argument, so a grandchild reached
-  // through inherited NODE_OPTIONS behaves like the compat tier rather than losing
-  // require()'d TS outright. Gated on `core` because entry 1 has none.
-  if (!hasRegisterHooks && core) {
-    common.installCjsRequireHooks(core, !process.features?.typescript);
+  // Entry 2, and entry 1 without require(esm). `module.register` is ESM-loader-only,
+  // so without this a `require('./x.ts')` on 23.0–23.4 reaches Node raw and dies on
+  // the first type annotation: that band has neither sync `registerHooks` (23.5) nor
+  // native type stripping (unflagged at 23.6). This is the same call preload.mjs makes
+  // on the compat tier, so a grandchild reached through inherited NODE_OPTIONS behaves
+  // like the compat tier rather than losing require()'d TS outright. Without
+  // require(esm) Nub's transpile also replaces Node's type stripping, which it would
+  // shadow only to keep Node's require(esm) of an ES module `.ts`.
+  if (!classicRequire) {
+    common.installCjsRequireHooks(core, requireEsmDisabled || !process.features?.typescript);
   }
 
   // Sync, non-require(esm) polyfills still install (none of them require(esm)).
@@ -293,9 +282,8 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
 // overwhelmingly common not-due path now schedules NOTHING (strictly cheaper
 // than before), and on the once-a-day run that IS due the process waits for the
 // eviction it asked for. Placed after the tier branches so the async-loader tier
-// sweeps too — it never did; `core` is null there only when require(esm) is off,
-// which is exactly when there is no core to ask.
-if (core && core.sweepDue()) {
+// sweeps too.
+if (core.sweepDue()) {
   setImmediate(() => {
     try { core.maybeSweepCache(); } catch {}
   });

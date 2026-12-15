@@ -1,6 +1,6 @@
 # Standalone runner harness
 
-End-to-end checks for the standalone runner package (`npm/runner`): the packed tarballs are installed into a throwaway project and each fixture runs three ways — under `node --import <pkg>`, under `--require <pkg>` where the Node has `require(esm)`, and through the package's own `nubr` command — with stdout compared to `fixtures/expected.txt`. Install-from-tarball is the point — the addon discovery, the `@oxc-project/runtime` dependency, the flat package layout, and the `node_modules/.bin` shim are only exercised through a real install, never from the dev tree (where a sibling `runtime/addons/` masks addon-resolution bugs; one shipped that way in the first cut).
+End-to-end checks for the standalone runner package (`npm/runner`): the packed tarballs are installed into a throwaway project and each fixture runs three ways — under `node --import <pkg>`, under `--require <pkg>`, and through the package's own `nubr` command — with stdout compared to `fixtures/expected.txt`. Install-from-tarball is the point — the addon discovery, the `@oxc-project/runtime` dependency, the flat package layout, and the `node_modules/.bin` shim are only exercised through a real install, never from the dev tree (where a sibling `runtime/addons/` masks addon-resolution bugs; one shipped that way in the first cut).
 
 ```sh
 make addon-fast                                         # or any built runtime/addons/nub-native.node
@@ -20,6 +20,7 @@ TSX=1 tests/runner/run-matrix.sh                        # differential: same fix
 | `worker-main.ts` | a worker thread inheriting the preload and transpiling its own `.ts` entry |
 | `clobber.ts` | a real installed `@js-temporal/polyfill` must load, not the CLI's synthetic global re-export — covers the clear on both tiers |
 | `cache-main.ts` | imported CommonJS retains `require.cache`, `require.extensions` and `require.resolve.paths`, with the package preloaded from argv or from `NODE_OPTIONS` |
+| `register.cjs` | `--require` column only: a TypeScript hook module with an `enum`, registered at run time, loads in Node's hook thread, where the `--require` preload runs again |
 | `foreign-main.mjs` | synchronous resolve/load hooks registered by an earlier preload see the same imported-CommonJS call sequence as plain Node on that version |
 | `foreign-async-main.mjs` | an earlier async preload, and Node's underscore spelling of the user-loader flag, both keep Node's user-loader CommonJS handoff intact |
 | `greet` | `nubr` column only: a `package.json` script whose body is `nubr main.ts`, so it also proves the command is on a script's own `PATH` |
@@ -38,6 +39,6 @@ That column is what catches an entry-dispatch regression: because the fixture pr
 
 ## Tiers
 
-The `--import` column is expected green on every supported Node (18.19+): 22.15+ arms sync `module.registerHooks`, older versions the `module.register` loader worker (`preload-async-hooks.mjs`). The `--require` delivery loads the arming logic through `require(esm)` and is skipped below 20.19 / 22.12.
+The `--import` column is expected green on every supported Node (18.19+): 22.15+ arms sync `module.registerHooks`, older versions the `module.register` loader worker (`preload-async-hooks.mjs`). So is the `--require` column: where Node has no `require(esm)`, the delivery loads the transform core as CommonJS.
 
 Known, inherited from the CLI: `require()` of an ESM-syntax `.ts` from a `.cts` crashes on 22.15–22.17 inside Node's translator (`cjsCache.get(...)`, fixed upstream in Node #60380); the CLI fails identically, so the fixtures avoid that shape.

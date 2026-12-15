@@ -29,6 +29,7 @@ const RUNTIME_FILES = [
   "loader-register.cjs",
   "loader-esm.mjs",
   "loader-entry.mjs",
+  "loader-arm.cjs",
   "loader-addon-env.mjs",
   "loader-platform.cjs",
   "transform-core.mjs",

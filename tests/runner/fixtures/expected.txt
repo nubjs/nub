@@ -6,3 +6,4 @@ worker-main.ts=from worker: hello thread blue
 clobber.ts=number
 cache-main.ts=cjs-cache-ok
 greet=hello world red 42
+register.cjs=hello from a TypeScript hook

@@ -69,16 +69,31 @@ fn nodes() -> Vec<(String, Option<PathBuf>)> {
 }
 
 /// `node` and `nub` ended the same way and printed the same thing, and `node` succeeded.
+/// Node 26 warns about `module.register()` once per thread that calls it, and Nub's own
+/// call must not use up the warning a user's call in that thread is owed.
 fn assert_matches_node(node: &Output, nub: &Output, what: &str) {
     let detail = format!(
         "{what}\nnode stderr: {}\nnub stderr: {}",
         String::from_utf8_lossy(&node.stderr),
         String::from_utf8_lossy(&nub.stderr)
     );
+    let warnings = |out: &Output| {
+        String::from_utf8_lossy(&out.stderr)
+            .matches("[DEP0205]")
+            .count()
+    };
     assert!(node.status.success(), "{detail}");
     assert_eq!(
-        (nub.status.code(), String::from_utf8_lossy(&nub.stdout)),
-        (node.status.code(), String::from_utf8_lossy(&node.stdout)),
+        (
+            nub.status.code(),
+            String::from_utf8_lossy(&nub.stdout),
+            warnings(nub)
+        ),
+        (
+            node.status.code(),
+            String::from_utf8_lossy(&node.stdout),
+            warnings(node)
+        ),
         "{detail}"
     );
 }
@@ -252,9 +267,9 @@ fn node_version(node: &Path) -> [u32; 2] {
 }
 
 /// A hook module registered from a `--require` preload is itself loaded in Node's hook
-/// thread, through the hooks Nub registers there. Node 24.12, 25.2 and later load it past
-/// every sync hook, and the async tier below 22.15 registers none there, so only the
-/// releases between run it through Nub. It is TypeScript with an enum, takes a value
+/// thread, which runs no sync hooks for an import, through the async hooks Nub puts first
+/// in that thread's chain on every release with `registerHooks`. The async tier below
+/// 22.15 registers none there. It is TypeScript with an enum, takes a value
 /// through a tsconfig alias, and imports what Node's default load serves: a CommonJS and
 /// an ES module file and package, JSON, a builtin, a `data:` URL and WebAssembly. Its
 /// imports resolve as imports (a dual package's `import` build, an import-only package,
@@ -400,14 +415,10 @@ export async function resolve(specifier: string, context: object, next: Function
         let through_nub = match major {
             22 => minor >= 15,
             23 => minor >= 5,
-            24 => minor < 12,
-            25 => minor < 2,
-            _ => false,
+            _ => major > 23,
         };
         if !through_nub {
-            eprintln!(
-                "skipping the {name} leg: Node {major}.{minor} loads a hook module past sync hooks"
-            );
+            eprintln!("skipping the {name} leg: Node {major}.{minor} has no registerHooks");
             continue;
         }
         for (args, aliased) in [
