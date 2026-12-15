@@ -4812,8 +4812,9 @@ fn validate_runtime_node_option(
              \x20\x20Run `nub watch <file>` to watch a file"
         );
     }
+    // The set holds Node's own spellings; `has()` on Node's copy reads `_` as `-`.
     if let Some(accepted) = accepted
-        && !accepted.contains(name)
+        && !accepted.contains(&nub_core::node::spawn::option_name(value))
     {
         // `accepted` is `allowedNodeEnvironmentFlags`, which is NARROWER than the
         // flags Node supports — this field ships through NODE_OPTIONS, and Node
@@ -12733,6 +12734,25 @@ mod tests {
             assert!(err.to_string().contains("watch mode"), "{value}: {err}");
         }
         validate_runtime_node_option("--watch-preserve-output", None, &"26.5.0").unwrap();
+    }
+
+    #[test]
+    fn node_options_config_accepts_every_spelling_node_accepts() {
+        let accepted: BTreeSet<String> = ["--max-old-space-size", "--no-warnings", "-r"]
+            .map(String::from)
+            .into();
+        for value in [
+            "--max_old_space_size=100",
+            "--max-old-space-size=100",
+            "--no_warnings",
+            "-r",
+        ] {
+            validate_runtime_node_option(value, Some(&accepted), &"26.13.0")
+                .unwrap_or_else(|err| panic!("{value}: {err}"));
+        }
+        let err = validate_runtime_node_option("--stack_size=99", Some(&accepted), &"26.13.0")
+            .unwrap_err();
+        assert!(err.to_string().contains("`--stack_size`"), "{err}");
     }
 
     #[test]
