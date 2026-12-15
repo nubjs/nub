@@ -1895,14 +1895,54 @@
         "d.cts": "export const y: number = 41;\n",
         "c.cts": "import { y } from \"./d.cts\";\nexport const x: number = y + 1;\nexport default function f() {\n  return \"def\";\n}\nconsole.log(typeof __dirname);\n",
         "e.cts": "export * from \"./base.cjs\";\nexport const z: number = 7;\n",
-        "main.mts": "import c, { x } from \"./c.cts\";\nimport e from \"./e.cts\";\nimport * as ens from \"./e.cts\";\nimport * as fns from \"./f.cts\";\nimport { \"module.exports\" as v } from \"./f.cts\";\nimport { createRequire } from \"node:module\";\nconst require = createRequire(import.meta.url);\nconst marker = ens[\"module.exports\"];\nconsole.log(x, c === require(\"./c.cts\"), e.z, typeof c.default, ens.w, marker === undefined || marker === e);\nconsole.log(v === 5 || v === fns.default, fns.k);\n",
-        "base.cjs": "exports.w = 3;\n",
-        "f.cts": "const value: number = 5;\nexport { value as \"module.exports\" };\nexport const k: number = 1;\n"
+        "main.mts": "import c, { x } from \"./c.cts\";\nimport e from \"./e.cts\";\nimport * as ens from \"./e.cts\";\nimport { createRequire } from \"node:module\";\nconst require = createRequire(import.meta.url);\nconst marker = ens[\"module.exports\"];\nconsole.log(x, c === require(\"./c.cts\"), e.z, typeof c.default, ens.w, marker === undefined || marker === e);\n",
+        "base.cjs": "exports.w = 3;\n"
       },
       "args": [
         "main.mts"
       ],
-      "stdout": "string\n42 true 7 function 3 true\ntrue 1",
+      "stdout": "string\n42 true 7 function 3 true",
+      "since": "20.0.0"
+    },
+    {
+      "name": "a .cts file's own \"module.exports\" export is its value below Node 23",
+      "files": {
+        "package.json": "{}",
+        "f.cts": "const value: number = 5;\nexport { value as \"module.exports\" };\nexport const k: number = 1;\n",
+        "main.mts": "import * as ns from \"./f.cts\";\nimport { \"module.exports\" as v } from \"./f.cts\";\nconsole.log(typeof v, v === ns.default, ns.k);\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "number false 1",
+      "since": "20.0.0",
+      "before": "23.0.0"
+    },
+    {
+      "name": "a .cts file's \"module.exports\" export is module.exports from Node 23.5, as Node gives it",
+      "files": {
+        "package.json": "{}",
+        "f.cts": "const value: number = 5;\nexport { value as \"module.exports\" };\nexport const k: number = 1;\n",
+        "main.mts": "import * as ns from \"./f.cts\";\nimport { \"module.exports\" as v } from \"./f.cts\";\nconsole.log(typeof v, v === ns.default, ns.k);\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "object true 1",
+      "since": "23.5.0"
+    },
+    {
+      "name": "an ES module imports the names a .cts file assigns to exports itself",
+      "files": {
+        "package.json": "{}",
+        "d.cts": "export const y: number = 41;\n",
+        "g.cts": "import { y } from \"./d.cts\";\nexports.foo = y + 1;\nmodule.exports[\"bar\"] = 3;\nexport const x: number = 2;\n",
+        "main.mts": "import { foo, bar, x } from \"./g.cts\";\nconsole.log(foo, bar, x);\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "42 3 2",
       "since": "20.0.0"
     },
     {
