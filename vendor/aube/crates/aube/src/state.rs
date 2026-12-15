@@ -791,13 +791,9 @@ fn check_needs_install_compute(
         return Some("no lockfile found".into());
     }
 
-    // A direct `file:` dependency in older state may be an archive, or hold one.
-    if !state.local_archives_hashed
-        && state
-            .layout
-            .as_ref()
-            .is_some_and(|layout| layout.packages.keys().any(|key| key.contains("@file+")))
-    {
+    // Which packages are archives is only known from the lockfile, so every
+    // older state is checked once. Install path only, as above.
+    if cli_flags.is_some() && !state.local_archives_hashed {
         return Some("local archive fingerprints not recorded".to_string());
     }
     let Some(local_directory_hashes) = state.local_directory_hashes.as_mut() else {
