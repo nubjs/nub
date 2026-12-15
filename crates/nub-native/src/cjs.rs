@@ -602,35 +602,35 @@ fn defined_export<'a>(call: &CallExpression<'a>, ctx: &Ctx<'a>) -> Option<&'a st
 /// returns an identifier or a named property of one. Any other getter may run code,
 /// so Node leaves its name out and never calls it.
 fn detected_descriptor(descriptor: &ObjectExpression<'_>) -> bool {
-    let mut properties = Vec::new();
-    for property in &descriptor.properties {
-        match property {
-            ObjectPropertyKind::ObjectProperty(property) => properties.push(&**property),
-            ObjectPropertyKind::SpreadProperty(_) => return false,
-        }
-    }
-    let enumerable = |property: &ObjectProperty<'_>| {
-        property.key.is_specific_static_name("enumerable")
-            && matches!(&property.value, Expression::BooleanLiteral(b) if b.value)
+    let property = |i: usize| match descriptor.properties.get(i) {
+        Some(ObjectPropertyKind::ObjectProperty(property)) => Some(&**property),
+        _ => None,
     };
-    match properties[..] {
-        [value, ..] if value.key.is_specific_static_name("value") => true,
-        [first, value, ..] if enumerable(first) && value.key.is_specific_static_name("value") => {
-            true
-        }
-        [first, get] if enumerable(first) && get.key.is_specific_static_name("get") => {
-            plain_getter(&get.value)
-        }
-        _ => false,
-    }
+    let named =
+        |i: usize, name: &str| property(i).is_some_and(|p| p.key.is_specific_static_name(name));
+    let enumerable = property(0).is_some_and(|p| {
+        p.key.is_specific_static_name("enumerable")
+            && matches!(&p.value, Expression::BooleanLiteral(b) if b.value)
+    });
+    named(0, "value")
+        || (enumerable && named(1, "value"))
+        || (enumerable
+            && descriptor.properties.len() == 2
+            && named(1, "get")
+            && property(1).is_some_and(|get| plain_getter(&get.value)))
 }
 
-/// `function () { return x; }`, or `return x.y` / `return x["y"]`.
+/// `function () { return x; }`, or `return x.y` / `return x["y"]`: no parameters, no
+/// directive, not async or a generator.
 fn plain_getter(value: &Expression<'_>) -> bool {
     let Expression::FunctionExpression(function) = value else {
         return false;
     };
-    if !function.params.items.is_empty() || function.params.rest.is_some() {
+    if function.r#async
+        || function.generator
+        || !function.params.items.is_empty()
+        || function.params.rest.is_some()
+    {
         return false;
     }
     let Some(body) = &function.body else {
@@ -639,6 +639,9 @@ fn plain_getter(value: &Expression<'_>) -> bool {
     let [Statement::ReturnStatement(ret)] = &body.statements[..] else {
         return false;
     };
+    if !body.directives.is_empty() {
+        return false;
+    }
     match &ret.argument {
         Some(Expression::Identifier(_)) => true,
         Some(argument) => argument.as_member_expression().is_some_and(|member| {
