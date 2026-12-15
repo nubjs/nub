@@ -576,6 +576,24 @@ fn assigned_export<'a>(target: &AssignmentTarget<'a>, ctx: &Ctx<'a>) -> Option<&
         .flatten()
 }
 
+/// The source of a `module.exports = require("x")` the file writes itself, which
+/// Node's export detection reads as a re-export of everything `x` exports.
+fn reexported<'a>(assign: &AssignmentExpression<'a>, ctx: &Ctx<'a>) -> Option<&'a str> {
+    let member = assign.left.as_member_expression()?;
+    if member.static_property_name() != Some("exports")
+        || !is_global(member.object(), "module", ctx)
+    {
+        return None;
+    }
+    let Expression::CallExpression(call) = &assign.right else {
+        return None;
+    };
+    let [Argument::StringLiteral(source)] = &call.arguments[..] else {
+        return None;
+    };
+    is_global(&call.callee, "require", ctx).then(|| source.value.as_str())
+}
+
 /// The name an `Object.defineProperty(exports, "x", …)` the file writes itself gives
 /// the module, when Node's CommonJS export detection reads its descriptor.
 fn defined_export<'a>(call: &CallExpression<'a>, ctx: &Ctx<'a>) -> Option<&'a str> {
@@ -625,7 +643,7 @@ fn detected_descriptor(descriptor: &ObjectExpression<'_>) -> bool {
             && named(at, "get").is_some_and(|get| plain_getter(&get.value)))
 }
 
-/// `function () { return x; }`, or `return x.y` / `return x["y"]`: no parameters, no
+/// `function () { return x; }`, or `return x.y` / `return x["y"]`, `this` for `x` too: no parameters, no
 /// directive, not async or a generator.
 fn plain_getter(value: &Expression<'_>) -> bool {
     let Expression::FunctionExpression(function) = value else {
@@ -647,14 +665,21 @@ fn plain_getter(value: &Expression<'_>) -> bool {
     if !body.directives.is_empty() {
         return false;
     }
+    // The lexer reads `this` as one more identifier.
+    let receiver = |expr: &Expression<'_>| {
+        matches!(
+            expr,
+            Expression::Identifier(_) | Expression::ThisExpression(_)
+        )
+    };
     match &ret.argument {
-        Some(Expression::Identifier(_)) => true,
+        Some(argument) if receiver(argument) => true,
         Some(Expression::StaticMemberExpression(member)) => {
-            !member.optional && matches!(member.object, Expression::Identifier(_))
+            !member.optional && receiver(&member.object)
         }
         Some(Expression::ComputedMemberExpression(member)) => {
             !member.optional
-                && matches!(member.object, Expression::Identifier(_))
+                && receiver(&member.object)
                 && matches!(member.expression, Expression::StringLiteral(_))
         }
         _ => false,
@@ -1200,8 +1225,14 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                 *expr = Expression::new_void_0(span, ctx);
             }
             Expression::AssignmentExpression(assign) => {
-                if let Some(name) = assigned_export(&assign.left, ctx) {
-                    self.note_export(name);
+                if assign.operator == AssignmentOperator::Assign {
+                    if let Some(name) = assigned_export(&assign.left, ctx) {
+                        self.note_export(name);
+                    } else if let Some(source) = reexported(assign, ctx)
+                        && !self.star_sources.iter().any(|s| s == source)
+                    {
+                        self.star_sources.push(source.to_string());
+                    }
                 }
                 let simple = matches!(assign.left, AssignmentTarget::AssignmentTargetIdentifier(_));
                 // `x = () => {}` names the function `x`; once `x` is `exports.x` the

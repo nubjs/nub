@@ -1331,12 +1331,13 @@ function moduleFormatWithInfo(ext, pkgType, filePath, source) {
   if (ext === ".mts" || ext === ".mjs") return { format: "module", info: null };
   if (ext === ".cts") {
     // `tsc` compiles a `.cts` file's `import`/`export` to the CommonJS its extension
-    // demands, and so does Nub. A file whose only module syntax is `import()` runs as
-    // Node runs it, unless its tsconfig names a `module` under which `tsc` makes that
-    // a `require()`. What CommonJS can't express still fails as written.
+    // demands, and so does Nub. Any other `.cts` file runs as Node runs it, unless its
+    // tsconfig names a `module` under which `tsc` makes `import()` a `require()`, as a
+    // `.ts` file under `"module": "commonjs"` takes the emit with or without one. What
+    // CommonJS can't express still fails as written.
     const info = detectModuleInfo(filePath, source, langFor(ext));
     const module = info.hasValueEsmSyntax ? undefined : tsconfigModule(filePath);
-    const lowersImport = module !== undefined && !keepsDynamicImport(module) && /\bimport\s*\(/.test(source);
+    const lowersImport = module !== undefined && !keepsDynamicImport(module);
     return { format: "commonjs", info, emit: (info.hasValueEsmSyntax || lowersImport) && !info.blocksCommonjs };
   }
   if (ext === ".cjs") return { format: "commonjs", info: null };
