@@ -167,10 +167,11 @@ common.installTemporalLazyGlobal(__require);
 // ── Compile-cache: re-enable for the USER's modules (R8) ────────────
 // spawn.rs strips NODE_COMPILE_CACHE for every augmented spawn (both tiers), so
 // nub's preload chain is never cached into the user's dir. Re-point the cache at
-// the user's original dir (via the PID-keyed sentinel) so their own modules still
-// cache. `module.enableCompileCache` only exists on Node 22.8+, so on most of the
-// compat tier (< 22.8) this is a safe no-op; it benefits 22.8–22.14 users who set
-// NODE_COMPILE_CACHE. See reenableUserCompileCache for the full rationale.
+// the user's original dir (via the PID-keyed sentinel), or at Nub's default from
+// the ownership marker, so their own modules still cache. `module.enableCompileCache`
+// only exists on Node 22.8+, so on most of the compat tier (< 22.8) this is a safe
+// no-op and those runs go uncached. See reenableUserCompileCache for the full
+// rationale.
 common.reenableUserCompileCache();
 
 // ── Bounded-cache eviction ──────────────────────────────────────────

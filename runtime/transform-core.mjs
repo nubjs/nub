@@ -1624,16 +1624,17 @@ export function maybeSweepCache() {
     return;
   }
   // nub's OWN default V8 compile-cache dir gets the same daily treatment. The
-  // Rust spawn layer creates it and points NODE_COMPILE_CACHE at it for every
-  // augmented run (spawn.rs `default_compile_cache_dir`), it gains an entry per
-  // distinct module path plus a whole subdirectory per Node build, and nothing
-  // ever removed any of it — 6.9 GB across ~594k files after ~12 days on a
-  // working machine. Swept ONLY when NODE_COMPILE_CACHE is exactly nub's own
-  // dir: a dir the USER chose is theirs, and nub must not evict from it.
+  // Rust spawn layer creates it and hands it to every augmented run in the
+  // NODE_COMPILE_CACHE ownership marker (spawn.rs `default_compile_cache_dir`), it
+  // gains an entry per distinct module path plus a whole subdirectory per Node
+  // build, and nothing ever removed any of it — 6.9 GB across ~594k files after
+  // ~12 days on a working machine. Swept ONLY when the dir this process caches in,
+  // NODE_COMPILE_CACHE or else the marker's, is exactly nub's own: a dir the USER
+  // chose is theirs, and nub must not evict from it.
   const root = cacheRoot();
   const ownCompileCache = root ? join(root, "v8-compile-cache") : null;
-  const compileDir =
-    ownCompileCache && process.env.NODE_COMPILE_CACHE === ownCompileCache ? ownCompileCache : null;
+  const inUse = process.env.NODE_COMPILE_CACHE || process.env.__NUB_AUGMENTED_NODE_COMPILE_CACHE;
+  const compileDir = ownCompileCache && inUse === ownCompileCache ? ownCompileCache : null;
   import("./cache-evict.mjs")
     .then((m) => {
       // Below Node 22.3 the module cannot reach `process.getBuiltinModule`; hand it

@@ -1229,9 +1229,10 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
             // post-bootstrap (preload-common.cjs `reenableUserCompileCache`), unless
             // it is collecting coverage. Cost: the preload chain itself is not
             // bootstrap-cached on the default path — but that chain was never the perf
-            // target (big user bundles are). Escape hatches unchanged:
-            // NODE_COMPILE_CACHE yourself, or NODE_DISABLE_COMPILE_CACHE=1 (honored
-            // by Node).
+            // target (big user bundles are) — and Node 22.1–22.7, which read the
+            // variable but lack `module.enableCompileCache`, run uncached. Escape
+            // hatches unchanged: NODE_COMPILE_CACHE yourself, or
+            // NODE_DISABLE_COMPILE_CACHE=1 (honored by Node).
             cmd.env_remove("NODE_COMPILE_CACHE");
             mark_augmented(&mut cmd, "NODE_COMPILE_CACHE", dir.to_str().map(OsStr::new));
         }
