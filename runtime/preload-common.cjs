@@ -984,9 +984,9 @@ let commonJsEmit = false;
 const REQUIRE_ESM = process.features != null && process.features.require_module === true;
 // Whether `Module.prototype._compile(source, filename, "module")` runs the main entry
 // through the ES module loader, as Node's own `.js` handler does for one it detects as
-// an ES module: 20.19+ and 22+, require(esm) on or off. Below that the argument is
-// ignored, or a boolean that 20.17 and 20.18 trip an internal assertion on.
-const MAIN_RUNS_AS_MODULE = !RegExpPrototypeTest(/^v(?:18|19|21)\.|^v20\.(?:\d|1[0-8])\./, process.version);
+// an ES module: 20.19+ and 22.1+, require(esm) on or off. Below that the argument is
+// ignored, or a boolean that 20.17, 20.18 and 22.0 trip an internal assertion on.
+const MAIN_RUNS_AS_MODULE = !RegExpPrototypeTest(/^v(?:18|19|21)\.|^v20\.(?:\d|1[0-8])\.|^v22\.0\./, process.version);
 
 // The directories to search when the caller chose them, or null when Node's defaults
 // stand: the roots of a `require.resolve` `paths` option, or a `module.paths` other
