@@ -584,9 +584,10 @@ function nodeLoadValidatorStrict() {
 // user hook, as `commonjs`, which matches plain Node there: `commonjs-sync` would give a
 // real `require.cache` but dies on a required `.cts`, because this tier has no
 // main-thread require shim. Beside a foreign loader on the broken-compose band it has
-// one (`classicRequire`), and the loader worker's missing source asks for that loader,
-// so there the answer is `commonjs-sync`, shown to user hooks as `commonjs` as below.
-// Where the validator is permissive the missing source passes
+// one (`classicRequire`), and the loader worker's missing source for a file Nub compiles
+// asks for that loader, so such a file is answered as `commonjs-sync`, with Nub's
+// compiled CommonJS, shown to user hooks as `commonjs` as below; any other file keeps
+// plain Node's answer. Where the validator is permissive the missing source passes
 // and a hook reading `source` finds nothing, so fill it in, as `commonjs-sync` because
 // plain Node keeps a real `require.cache` on those releases.
 //
@@ -677,7 +678,7 @@ function installAsyncTierCjsSource(core = null) {
               RegExpPrototypeTest(ASYNC_TIER_NO_SOURCE, err.message) &&
               context.format !== "module" && isFileUrl(url)) {
             return {
-              format: classicRequire ? "commonjs-sync" : "commonjs",
+              format: compiles(url) ? "commonjs-sync" : "commonjs",
               source: sourceFor(url),
               shortCircuit: true,
             };
