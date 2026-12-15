@@ -1246,7 +1246,7 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
         const r = core.maybeTranspilePlainJs(url, ext);
         if (r) return r;
       }
-      if (ext in core.dataExtsFor(url)) return core.loadData(url, ext);
+      if (ext in core.dataExtsFor(url)) return loadDataFor(url, ext, context);
       const { readFileSync } = getBuiltin("node:fs");
       const source = readFileSync(path);
       const pkgType = core.getPackageType(dirname(path));
@@ -1269,11 +1269,10 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       return core.noteRuntimeV8FlagSource(loadInner(url, context, nextLoad));
     }
     // A `require()`, or a CommonJS entry, with require(esm) off: Node's CommonJS loader
-    // refuses a file labelled `module`, the entry included. An answer Nub made itself,
-    // never one `nextLoad` handed back, goes to it as plain Node would have it: a data
-    // document as CommonJS, and anything else unlabelled, so an ES module entry is
-    // detected and handed to the ES module loader and a `require()` of one fails as
-    // under plain Node.
+    // refuses a file labelled `module`, the entry included. An ES module answer Nub made
+    // itself, never one `nextLoad` handed back, goes to it unlabelled, as plain Node
+    // would have it, so an ES module entry is detected and handed to the ES module
+    // loader and a `require()` of one fails as under plain Node.
     let downstream = false;
     const result = loadInner(url, context, (...args) => {
       const answer = ReflectApply(nextLoad, undefined, args);
@@ -1281,11 +1280,14 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       return answer;
     });
     if (downstream || result?.format !== "module") return core.noteRuntimeV8FlagSource(result);
-    const ext = core.extname(url);
-    if (ext in core.dataExtsFor(url)) {
-      return { format: "commonjs", source: core.dataCommonJs(url, ext), responseURL: url, shortCircuit: true };
-    }
     return core.noteRuntimeV8FlagSource({ ...result, format: context.format });
+  }
+
+  // A data document as an ES module, or as CommonJS for a `require()` (no
+  // `importAttributes`) that can't load an ES module because require(esm) is off.
+  function loadDataFor(url, ext, context) {
+    if (REQUIRE_ESM || context?.importAttributes !== undefined) return core.loadData(url, ext);
+    return { format: "commonjs", source: core.dataCommonJs(url, ext), responseURL: url, shortCircuit: true };
   }
 
   // A file compiled to CommonJS is Node's CommonJS loader's to run: a `require()`
@@ -1409,7 +1411,7 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     }
     // Data-format imports. dataExtsFor pins node_modules to nub's BUILT-IN loaders, so
     // the project's `loader` config can't redefine how a dependency's imports load.
-    if (ext in core.dataExtsFor(url)) return core.loadData(url, ext);
+    if (ext in core.dataExtsFor(url)) return loadDataFor(url, ext, context);
 
     // Fidelity: a `data:` URL whose MIME maps to no module format (e.g.
     // `data:application/x-unknown,…`) must surface Node's ERR_UNKNOWN_MODULE_FORMAT.
