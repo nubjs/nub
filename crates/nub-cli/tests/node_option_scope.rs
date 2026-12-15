@@ -193,17 +193,8 @@ fn the_permission_model_starts_with_nubs_runtime_readable() {
         args.push(real_grant.as_str());
     }
     // Before 22.15 Nub's hooks run on a loader worker thread, which the
-    // permission model gates on its own flag. That grant is the user's to make,
-    // and Nub names it when it is missing.
+    // permission model gates on its own flag. That grant is the user's to make.
     if version < (22, 15) {
-        let mut without = args.clone();
-        without.extend(["app.js", "x"]);
-        let (stdout, stderr, code) = run_nub(&dir, &without);
-        assert_ne!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-        assert!(
-            stderr.contains("Add --allow-worker to the permission flags"),
-            "stderr: {stderr}"
-        );
         args.push("--allow-worker");
     }
     args.extend(["app.js", "x"]);
@@ -211,6 +202,46 @@ fn the_permission_model_starts_with_nubs_runtime_readable() {
     let (stdout, stderr, code) = run_nub(&dir, &args);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert_eq!(stdout.trim(), r#"["x"]"#, "stderr: {stderr}");
+}
+
+/// Below 22.15, and beside another loader through 24.11 and 25.1, Nub's hooks run in
+/// Node's hook thread, a worker the permission model refuses without
+/// `--allow-worker`, so Nub names the flag. Node 22.13 starts that thread anyway.
+#[test]
+fn a_refused_hook_thread_names_allow_worker() {
+    let dir = probe_dir("permission-worker");
+    let version = node_version(&probe(&dir, &["probe.js"]));
+    if !has_stable_permission(version) {
+        eprintln!("skipping: Node {version:?} has no --permission");
+        return;
+    }
+    std::fs::write(
+        dir.join("app.js"),
+        "console.log(JSON.stringify(process.argv.slice(2)));\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("side.mjs"), "globalThis.side = true;\n").unwrap();
+    let grant = format!("--allow-fs-read={}", dir.display());
+    let real_grant = format!("--allow-fs-read={}", dir.canonicalize().unwrap().display());
+    let mut args = vec!["--permission", "--allow-addons", grant.as_str()];
+    if cfg!(unix) && real_grant != grant {
+        args.push(real_grant.as_str());
+    }
+    args.extend(["--import", "./side.mjs", "app.js", "x"]);
+
+    let (stdout, stderr, code) = run_nub(&dir, &args);
+    let hook_thread = version < (22, 15)
+        || ((22, 15)..(24, 12)).contains(&version)
+        || ((25, 0)..(25, 2)).contains(&version);
+    if hook_thread && version != (22, 13) {
+        assert_ne!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert!(
+            stderr.contains("Add --allow-worker to the permission flags"),
+            "stderr: {stderr}"
+        );
+    } else {
+        assert_eq!((code, stdout.trim()), (0, r#"["x"]"#), "stderr: {stderr}");
+    }
 }
 
 /// `--no-addons` keeps Node from loading Nub's TypeScript compiler, a native addon.
