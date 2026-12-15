@@ -4156,13 +4156,14 @@ fn prepare_preload_chain(
     // Which channel the CONFIG entries ride. Unchanged from the per-entry router it
     // replaced: a `.cjs`-only list keeps `--require`'s synchronous entry semantics,
     // anything else needs the async channel (and the compat tier is always async).
-    // Folding an inherited `--import` makes nub force the async loader-worker tier on
-    // the broken-compose band (see `force_async_tier_env` in spawn.rs) — and Node
-    // RE-RUNS every `--require` preload inside that worker's realm. So whenever a
-    // loader worker is coming, everything rides the ESM chain, which loader workers
-    // skip. Same rule the compat tier already needs, for the same reason.
+    // A folded inherited `--import` puts the runtime on the async loader-worker tier on
+    // the broken-compose band (`foldedImportPresent` in preload-common.cjs reads this
+    // same list from the snapshot) — and Node RE-RUNS every `--require` preload inside
+    // that worker's realm. So whenever a loader worker is coming, everything rides the
+    // ESM chain, which loader workers skip. Same rule the compat tier already needs,
+    // for the same reason.
     let async_tier_coming = !inherited_imports.is_empty()
-        && nub_core::node::spawn::force_async_tier_env(&node.version, ["--import"], None).is_some();
+        && nub_core::node::spawn::force_async_tier_env(&node.version, ["--import"]).is_some();
     // Mapper registers are `--import` entries, and an explicit entry must register
     // AFTER them to take precedence, so their presence puts the config on the ESM
     // chain too.
@@ -6478,7 +6479,6 @@ fn build_script_command(
         &node.version,
         cmd.split_whitespace()
             .chain(args.iter().map(String::as_str)),
-        env::var("NODE_OPTIONS").ok().as_deref(),
     );
     let aug = nub_core::node::spawn::compute_augmentation_env(
         &nub_binary,
@@ -8410,7 +8410,6 @@ fn apply_exec_augmentation(cmd: &mut std::process::Command, cwd: &Path) -> Resul
     let force_async_tier = nub_core::node::spawn::force_async_tier_env(
         &node.version,
         exec_tokens.iter().map(String::as_str),
-        env::var("NODE_OPTIONS").ok().as_deref(),
     );
     // Exec-path parity with `nub run`/lifecycle: a launched non-node bin (a
     // create-* scaffolder, a tool that shells out) must see the same role-aware

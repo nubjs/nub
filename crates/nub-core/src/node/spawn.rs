@@ -1096,10 +1096,11 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // loader (tsx/ts-node/--import) on a Node whose sync/async hook composition
         // is broken — the sync fast tier would otherwise crash with
         // ERR_METHOD_NOT_IMPLEMENTED (see force_async_tier_env / node_hook_compose_broken).
+        // An inherited `--import` the chainer folds is counted by the runtime, from the
+        // snapshot (`foldedImportPresent` in preload-common.cjs).
         if let Some((k, val)) = force_async_tier_env(
             &config.node.version,
             config.user_args.iter().map(String::as_str),
-            node_options.as_deref(),
         ) {
             cmd.env(k, val);
         }
@@ -3200,22 +3201,12 @@ fn child_hosts_async_loader<'a>(tokens: impl IntoIterator<Item = &'a str>) -> bo
 /// fast tier is safe. Callers set it on the child only when nub is establishing
 /// augmentation (not compat/`--node`, not re-entrant); a re-entrant descendant
 /// inherits the already-set var through the environment.
-///
-/// An `--import` in `inherited_node_options` counts too. Every launch path folds it
-/// into nub's chainer, which takes it out of `NODE_OPTIONS`, and with it the signal
-/// both `child_tokens` and the runtime's own check read. A folded import can still
-/// register a loader (an `--import tsx` is exactly that), so the conservative "any
-/// such flag on the band takes the async tier" policy holds for it (nub#460).
 pub fn force_async_tier_env<'a>(
     node_version: &super::version::NodeVersion,
     child_tokens: impl IntoIterator<Item = &'a str>,
-    inherited_node_options: Option<&str>,
 ) -> Option<(&'static str, &'static str)> {
-    let folded_import =
-        inherited_node_options.is_some_and(|value| !split_inherited_preloads(value).2.is_empty());
-    (node_hook_compose_broken(node_version)
-        && (folded_import || child_hosts_async_loader(child_tokens)))
-    .then_some((FORCE_ASYNC_TIER_ENV, "1"))
+    (node_hook_compose_broken(node_version) && child_hosts_async_loader(child_tokens))
+        .then_some((FORCE_ASYNC_TIER_ENV, "1"))
 }
 
 /// Whether Node's test-runner coverage is active for this invocation — i.e. the
@@ -4992,28 +4983,13 @@ mod tests {
         let fixed = NodeVersion::new(24, 12, 0);
         // Broken band + foreign loader → the signal.
         assert_eq!(
-            force_async_tier_env(&broken, ["tsx", "x.ts"], None),
+            force_async_tier_env(&broken, ["tsx", "x.ts"]),
             Some((FORCE_ASYNC_TIER_ENV, "1"))
         );
         // Broken band, no foreign loader → fast tier (None).
-        assert_eq!(force_async_tier_env(&broken, ["node", "x.js"], None), None);
+        assert_eq!(force_async_tier_env(&broken, ["node", "x.js"]), None);
         // Foreign loader but a fixed Node → no need to force (None).
-        assert_eq!(force_async_tier_env(&fixed, ["tsx", "x.ts"], None), None);
-        // An inherited `--import` nub folds into its chainer counts. One only
-        // mentioned inside a quoted value does not, nor does nub's own chainer.
-        let folded = Some("--title=x --import ./hook.mjs");
-        assert_eq!(
-            force_async_tier_env(&broken, ["node", "x.js"], folded),
-            Some((FORCE_ASYNC_TIER_ENV, "1"))
-        );
-        assert_eq!(force_async_tier_env(&fixed, ["node", "x.js"], folded), None);
-        for inert in [
-            r#"--title "a --import b""#,
-            "--import=file:///p/node_modules/.nub/preload-chain.0123456789abcdef.mjs",
-        ] {
-            let env = force_async_tier_env(&broken, ["node", "x.js"], Some(inert));
-            assert_eq!(env, None, "{inert}");
-        }
+        assert_eq!(force_async_tier_env(&fixed, ["tsx", "x.ts"]), None);
     }
 
     // `ctrl_c::CURRENT_CHILD` is a process-global AtomicU32. The two tests that

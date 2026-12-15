@@ -130,7 +130,7 @@
       "stdout": "1 2"
     },
     {
-      "name": "a user loader rewrites a CommonJS TypeScript entry",
+      "name": "a user module.register() load hook and a CommonJS TypeScript entry",
       "files": {
         "package.json": "{}",
         "reg.mjs": "import { register } from \"node:module\";\nregister(\"./h.mjs\", import.meta.url);\n",
@@ -142,7 +142,11 @@
         "./reg.mjs",
         "main.cts"
       ],
-      "stdout": "XFORMED",
+      "stdout": "ORIG",
+      "older": [
+        "22.15.0",
+        "XFORMED"
+      ],
       "since": "20.19.0",
       "worker": true
     },
@@ -1170,7 +1174,7 @@
         "main.ts"
       ],
       "stdout": "1 2 a ran micro a then tick",
-      "worker": false
+      "since": "22.15.0"
     },
     {
       "name": "import() of a YAML or TOML file reads like JSON",
@@ -1611,10 +1615,10 @@
         "main.ts"
       ],
       "stdout": "main true",
-      "worker": false
+      "since": "22.15.0"
     },
     {
-      "name": "a commonjs project beside an --import runs as ES modules where Nub's hooks run in a loader thread",
+      "name": "a commonjs project beside an --import compiles to CommonJS from Node 22.15",
       "files": {
         "package.json": "{}",
         "tsconfig.json": "{\"compilerOptions\":{\"module\":\"commonjs\",\"target\":\"es2022\",\"esModuleInterop\":true}}",
@@ -1628,7 +1632,10 @@
         "main.ts"
       ],
       "stdout": "function 1",
-      "worker": "undefined 1"
+      "older": [
+        "22.15.0",
+        "undefined 1"
+      ]
     },
     {
       "name": "an .mts imports TypeScript through a symlink to a directory outside the project",

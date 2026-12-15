@@ -546,8 +546,23 @@ function computeForeignAsyncLoaderFlagPresent() {
 // cannot be registered from inside another loader's registration on this band). Deliberately
 // conservative: any such flag on the band takes the async tier, even the rare one that
 // registers no loader — a small worker-startup cost on a shrinking Node band, never a crash.
+//
+// An inherited `--import` the launcher folded into its preload chainer counts as the flag
+// would. Folding takes it out of NODE_OPTIONS, so the launch records it in the runtime
+// snapshot every descendant carries, whichever path folded it (a file, a script, an
+// install script, a re-entrant `node`). The launcher routes preloads on the same list
+// (`async_tier_coming` in prepare_preload_chain).
 function shouldAutoAsyncTierAtPreload() {
-  return nodeHookComposeBroken() && foreignAsyncLoaderFlagPresent();
+  return nodeHookComposeBroken() && (foreignAsyncLoaderFlagPresent() || foldedImportPresent());
+}
+
+function foldedImportPresent() {
+  try {
+    const folded = JSONParse(process.env.__NUB_RUNTIME_CONFIG || "{}").foldedImports;
+    return ArrayIsArray(folded) && folded.length > 0;
+  } catch {
+    return false;
+  }
 }
 
 // Does this Node's load validator refuse a missing source for CommonJS? Measured per
@@ -882,9 +897,11 @@ let nubHooksRegistered = false;
 // Whether `.ts` files under `"module": "commonjs"` compile to CommonJS (transform-core
 // `setCommonJsEmit`). The emit's static imports are `require()` calls, which load what
 // an import loaded only where a `require()` runs Nub's hooks, for an ES module's own
-// imports too, which takes `registerHooks` hooks with no classic shim in front of them
-// and a `require()` that loads ES modules. Everywhere else, below Node 22.15 included,
-// such a file runs as an ES module, as it did before the emit.
+// imports too, and loads ES modules. That takes `registerHooks` hooks with no classic
+// shim in front of them, or, beside a foreign loader on the broken-compose band, the
+// classic shim behind a loader worker that keeps compiled CommonJS out of the ES module
+// loader (`installCjsRequireHooks` `compileCommonJs`). Everywhere else, below Node 22.15
+// included, such a file runs as an ES module, as it did before the emit.
 let commonJsEmit = false;
 // Whether this Node's `require()` loads an ES module (20.19+, 22.12+, or the flag).
 const REQUIRE_ESM = process.features != null && process.features.require_module === true;
@@ -1554,15 +1571,20 @@ function requireEsmError(filename) {
 // `require("./esm.ts")`), and the resolve shim below plus the tier's load hook
 // already cover resolution + transpile.
 //
-// `esmThroughRequire`, set only in Node's hook thread (preload.cjs), where the classic
-// path runs on a Node that has require(esm): an ES-module file goes to that, with
-// Nub's transpiled source, as the thread's sync hooks did before it took this path.
+// `esmThroughRequire`, set where the classic path runs on a Node that has require(esm)
+// (Node's hook thread, and the main thread beside a foreign loader on the
+// broken-compose band): an ES-module file goes to that, with Nub's transpiled source,
+// as sync hooks would have handed it.
+//
+// `compileCommonJs`, set beside a foreign loader on that band, where the loader worker
+// hands every compiled CommonJS import to Node's CommonJS loader (async-hooks.cjs
+// `classicRequire`), so this `require()` is the one that runs the emit.
 const NODE_TYPE_STRIPPING = { __proto__: null, ".ts": "loadTS", ".cts": "loadCTS", ".mts": "loadMTS" };
-function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = false) {
+function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = false, compileCommonJs = false) {
   const origResolveFilename = nameInternalFrame(module_._resolveFilename, "_resolveFilename");
   nodeFirst = !withClassicTranspile && typeof module_.registerHooks === "function";
   const requireRunsLoaderHooks = !withClassicTranspile && nubHooksRegistered;
-  commonJsEmit = requireRunsLoaderHooks && REQUIRE_ESM;
+  commonJsEmit = (requireRunsLoaderHooks || compileCommonJs) && REQUIRE_ESM;
   core.setCommonJsEmit(commonJsEmit);
   if (commonJsEmit) installCommonJsLoader(core);
 

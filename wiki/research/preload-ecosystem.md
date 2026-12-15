@@ -348,7 +348,7 @@ The survey's coexistence playbook, checked against the code:
 
 | Pattern found in the wild | Nub's existing implementation |
 |---|---|
-| `tsx` reads **both** `NODE_OPTIONS` and `execArgv` to pick its tier | `shouldAutoAsyncTierAtPreload()` = `nodeHookComposeBroken() && foreignAsyncLoaderFlagPresent()` ([`preload-common.cjs:280`](../../runtime/preload-common.cjs)), reading both channels, plus the launcher's predictive argv scan |
+| `tsx` reads **both** `NODE_OPTIONS` and `execArgv` to pick its tier | `shouldAutoAsyncTierAtPreload()` = `nodeHookComposeBroken() && (foreignAsyncLoaderFlagPresent() || foldedImportPresent())` ([`preload-common.cjs:555`](../../runtime/preload-common.cjs)), reading both channels plus the inherited `--import`s Nub folded into its preload chainer (recorded in the runtime snapshot), and the launcher's predictive argv scan |
 | Sentinel env var rather than stripping `NODE_OPTIONS` (dd-trace's forced retreat) | `is_reentrant_in`, keying on Nub's own token ([`spawn.rs:809`](../../crates/nub-core/src/node/spawn.rs)). The env-owner path reads two: `__NUB_ENV_OWNER_WRAPPED` on a chain Nub builds, and Varlock's own `__VARLOCK_ENV` for one it did not — a sentinel the *other* tool already publishes also covers launchers you never see |
 | Absolute paths only, never bare/relative specifiers | Nub emits absolute paths and `file://` URLs |
 | Append to a pre-existing `NODE_OPTIONS`, never assign | Nub appends ([`spawn.rs:1086`](../../crates/nub-core/src/node/spawn.rs)) |
@@ -391,3 +391,4 @@ Every revision to this document, with the date and what changed.
 - 2026-08-03 — Confirmed the Next.js repeated-flag defect end-to-end on a real `next@16.3.0` build and filed it upstream as [vercel/next.js#96582](https://github.com/vercel/next.js/issues/96582) with a [hosted reproduction](https://github.com/colinhacks/nextjs-node-options-repro), plus the root-cause analysis on the existing [#77550](https://github.com/vercel/next.js/issues/77550).
 - 2026-08-03 — **Correction to the OTel cost bisection.** The ~1.2 s residual left by `OTEL_METRICS_EXPORTER=none` was attributed to the module load of ~40 instrumentation packages. Re-measured with a positive control and a pinned OTLP port: it is ~1.02 s of **resource detectors** plus only ~0.14 s of module load — turning both off lands at 219 ms. Added the full no-collector/collector-listening matrix and the three-term decomposition, plus the observation that the two dominant terms are decidable before the process starts.
 - 2026-08-28 — Trimmed to the measured findings and current behavior.
+- 2026-12-14 — The tier rule also counts an inherited `--import` Nub folded into its preload chainer, which takes the flag out of `NODE_OPTIONS`.
