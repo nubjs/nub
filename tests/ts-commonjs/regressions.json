@@ -1946,6 +1946,19 @@
       "since": "20.0.0"
     },
     {
+      "name": "an ES module reads a .cts file's exports as Node does: defineProperty names, __esModule, and a getter that throws",
+      "files": {
+        "package.json": "{}",
+        "h.cts": "export const x: number = 1;\nexports.foo = 2;\nObject.defineProperty(exports, \"foo\", { get() { throw new Error(\"boom\"); } });\nObject.defineProperty(exports, \"bar\", { value: 5 });\n",
+        "main.mts": "import d, { x, bar } from \"./h.cts\";\nimport * as ns from \"./h.cts\";\nconsole.log(typeof d, x, bar, ns.__esModule);\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "object 1 5 true",
+      "since": "20.0.0"
+    },
+    {
       "name": "a .cts file's import() stays an import() under nodenext, and becomes a require() under esnext, as tsc emits it",
       "files": {
         "package.json": "{}",

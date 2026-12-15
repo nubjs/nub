@@ -290,7 +290,8 @@ struct CjsTransform<'a> {
     /// already covers; any other `var` declarator of it is a write that needs one.
     covered_declarators: FxHashSet<Span>,
     /// The export shape for the loader (`//# nubCjsExports=`): every name the module
-    /// exports, its own `exports.x` writes included, and the sources of its `export *`.
+    /// exports, its own `exports.x` writes and `Object.defineProperty(exports, …)`
+    /// calls included, and the sources of its `export *`.
     export_names: Vec<String>,
     star_sources: Vec<String>,
     /// Every name the file already uses, plus the ones this pass generated.
@@ -569,14 +570,54 @@ fn reference_symbol(ident: &IdentifierReference<'_>, ctx: &Ctx<'_>) -> Option<Sy
 /// gives the module: Node's CommonJS export detection finds it in `tsc`'s output,
 /// so an ES module's import of it does here too.
 fn assigned_export<'a>(target: &AssignmentTarget<'a>, ctx: &Ctx<'a>) -> Option<&'a str> {
-    let unbound = |expr: &Expression<'a>, name: &str| matches!(expr, Expression::Identifier(id) if id.name == name && reference_symbol(id, ctx).is_none());
     let member = target.as_member_expression()?;
-    let object = member.object();
-    let on_exports = unbound(object, "exports")
-        || object.as_member_expression().is_some_and(|m| {
-            m.static_property_name() == Some("exports") && unbound(m.object(), "module")
-        });
-    on_exports.then(|| member.static_property_name()).flatten()
+    is_exports(member.object(), ctx)
+        .then(|| member.static_property_name())
+        .flatten()
+}
+
+/// The name an `Object.defineProperty(exports, "x", { value | get … })` the file
+/// writes itself gives the module, as Node's CommonJS export detection reads it.
+fn defined_export<'a>(call: &CallExpression<'a>, ctx: &Ctx<'a>) -> Option<&'a str> {
+    let Expression::StaticMemberExpression(callee) = &call.callee else {
+        return None;
+    };
+    if callee.property.name != "defineProperty" || !is_global(&callee.object, "Object", ctx) {
+        return None;
+    }
+    let [
+        target,
+        Argument::StringLiteral(name),
+        Argument::ObjectExpression(descriptor),
+    ] = &call.arguments[..]
+    else {
+        return None;
+    };
+    let described = descriptor.properties.iter().any(|property| match property {
+        ObjectPropertyKind::ObjectProperty(property) => {
+            property.key.is_specific_static_name("value")
+                || property.key.is_specific_static_name("get")
+        }
+        ObjectPropertyKind::SpreadProperty(_) => false,
+    });
+    (described && is_exports(target.as_expression()?, ctx)).then(|| name.value.as_str())
+}
+
+/// `exports` or `module.exports`, the wrapper's own rather than a binding the file
+/// declares.
+fn is_exports(expr: &Expression<'_>, ctx: &Ctx<'_>) -> bool {
+    is_global(expr, "exports", ctx)
+        || expr.as_member_expression().is_some_and(|member| {
+            member.static_property_name() == Some("exports")
+                && is_global(member.object(), "module", ctx)
+        })
+}
+
+fn is_global(expr: &Expression<'_>, name: &str, ctx: &Ctx<'_>) -> bool {
+    let Expression::Identifier(id) = expr else {
+        return false;
+    };
+    id.name == name && reference_symbol(id, ctx).is_none()
 }
 
 fn binding_symbol(ident: &BindingIdentifier<'_>) -> Option<SymbolId> {
@@ -1045,6 +1086,11 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
     }
 
     fn exit_expression(&mut self, expr: &mut Expression<'a>, ctx: &mut Ctx<'a>) {
+        if let Expression::CallExpression(call) = expr
+            && let Some(name) = defined_export(call, ctx)
+        {
+            self.note_export(name);
+        }
         match expr {
             Expression::ImportExpression(import)
                 if !self.keep_dynamic_import

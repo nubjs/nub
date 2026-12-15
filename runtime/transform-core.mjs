@@ -1436,8 +1436,13 @@ export function commonJsFacade(url, code) {
   const names = manifest.names.filter(
     (name) => typeof name === "string" && !(cts && name === "default") && !(marker && name === "module.exports"),
   );
+  // The emit's own `__esModule` marker, which Node finds in `tsc`'s output too.
+  if (cts && !names.includes("__esModule")) names.push("__esModule");
+  // Read as Node reads them: once, own properties only, and a getter that throws
+  // leaves its name undefined rather than failing the import.
+  if (names.length > 0) lines.push("const read = (k) => { try { return Object.hasOwn(m, k) ? m[k] : undefined; } catch {} };");
   names.forEach((name, i) => {
-    lines.push(`const e${i} = m[${JSON.stringify(name)}];`);
+    lines.push(`const e${i} = read(${JSON.stringify(name)});`);
     lines.push(`export { e${i} as ${JSON.stringify(name)} };`);
   });
   for (const target of after) lines.push(`export * from ${JSON.stringify(target)};`);
