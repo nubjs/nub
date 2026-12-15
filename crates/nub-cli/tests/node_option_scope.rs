@@ -206,11 +206,13 @@ fn the_permission_model_starts_with_nubs_runtime_readable() {
 
 /// Below 22.15, and beside another loader through 24.11 and 25.1, Nub's hooks run in
 /// Node's hook thread, a worker the permission model refuses without
-/// `--allow-worker`, so Nub names the flag. Node 22.13 starts that thread anyway.
+/// `--allow-worker`, so Nub names the flag. Node 22.13.0 starts that thread anyway;
+/// 22.13.1 refuses it.
 #[test]
 fn a_refused_hook_thread_names_allow_worker() {
     let dir = probe_dir("permission-worker");
-    let version = node_version(&probe(&dir, &["probe.js"]));
+    let report = probe(&dir, &["probe.js"]);
+    let version = node_version(&report);
     if !has_stable_permission(version) {
         eprintln!("skipping: Node {version:?} has no --permission");
         return;
@@ -233,7 +235,7 @@ fn a_refused_hook_thread_names_allow_worker() {
     let hook_thread = version < (22, 15)
         || ((22, 15)..(24, 12)).contains(&version)
         || ((25, 0)..(25, 2)).contains(&version);
-    if hook_thread && version != (22, 13) {
+    if hook_thread && report["node"] != "22.13.0" {
         assert_ne!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
         assert!(
             stderr.contains("Add --allow-worker to the permission flags"),
