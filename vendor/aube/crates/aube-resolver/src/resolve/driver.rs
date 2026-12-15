@@ -20,6 +20,7 @@ use super::ImporterMemberLinks;
 use super::fetch::{FetchKey, FetchScheduler, TrustHistory};
 use super::seed::seed_direct_deps;
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
+use crate::local_drift::apply_local_manifest_rules;
 use crate::local_source::{
     LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source,
     is_non_registry_specifier, probe_remote_tarball_manifest, read_local_manifest, rebase_local,
@@ -28,8 +29,7 @@ use crate::local_source::{
 };
 use crate::locked_index::LockedIndex;
 use crate::package_ext::{
-    apply_package_extensions, apply_package_extensions_to_deps, pick_catalog_override_spec,
-    pick_override_spec,
+    apply_package_extensions, pick_catalog_override_spec, pick_override_spec,
 };
 use crate::semver_util::{
     AgeGateCause, PickResult, Regime, classify_regime, pick_version, range_resolves_via_dist_tag,
@@ -2276,7 +2276,15 @@ impl<'a> ResolveDriver<'a> {
                     ..Default::default()
                 })
             };
-            (local, manifest, None)
+            // pnpm and bun record a `file:` tarball's checksum, which is what tells a
+            // rebuilt one apart.
+            let integrity = match &local {
+                LocalSource::Tarball(path) => std::fs::read(self.resolver.project_root.join(path))
+                    .ok()
+                    .map(|bytes| aube_store::sha512_integrity(&bytes)),
+                _ => None,
+            };
+            (local, manifest, integrity)
         };
         let LocalManifest {
             version: real_version,
@@ -2328,18 +2336,16 @@ impl<'a> ResolveDriver<'a> {
         // targeting a git dep (e.g. a connector the package require()s at
         // runtime) is dropped and never linked as a sibling under the
         // global virtual store.
-        apply_package_extensions_to_deps(
+        apply_local_manifest_rules(
             &task.name,
             &real_version,
             &mut target_deps,
+            &mut target_optional_deps,
+            &bundled_dependencies,
             &self.resolver.dependency_policy.package_extensions,
+            &self.resolver.ignored_optional_dependencies,
         );
-        aube_registry::drop_optional_overlap(&mut target_deps, &target_optional_deps);
         let bundled: FxHashSet<String> = bundled_dependencies.iter().cloned().collect();
-        target_deps.retain(|name, _| !bundled.contains(name));
-        target_optional_deps.retain(|name, _| {
-            !bundled.contains(name) && !self.resolver.ignored_optional_dependencies.contains(name)
-        });
         // The ranges the manifest declared, which the npm / bun / yarn
         // writers emit on a child entry instead of the resolved pin.
         let declared: BTreeMap<String, String> = target_deps

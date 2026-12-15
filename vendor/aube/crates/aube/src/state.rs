@@ -196,6 +196,14 @@ pub struct InstallState {
     /// then credits it with the root alone, which every install links.
     #[serde(default)]
     pub workspace_selection_recorded: bool,
+    /// The install took a `--frozen-lockfile` that a plain install would update
+    /// for a local package. The next one must not warm-skip, so that it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_drift_accepted: bool,
+    /// `local_directory_hashes` covers `file:` tarballs. Older state covers
+    /// only directories, so it cannot tell a rebuilt archive apart.
+    #[serde(default)]
+    pub local_archives_hashed: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -248,6 +256,10 @@ struct FreshnessState {
     workspace_selection: Option<BTreeSet<String>>,
     #[serde(default)]
     workspace_selection_recorded: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_drift_accepted: bool,
+    #[serde(default)]
+    local_archives_hashed: bool,
 }
 
 /// `(size, mtime)` snapshot used by `R1` mtime fast path. mtime is
@@ -338,6 +350,8 @@ impl From<&InstallState> for FreshnessState {
             deferred_dep_builds: state.deferred_dep_builds.clone(),
             workspace_selection: state.workspace_selection.clone(),
             workspace_selection_recorded: state.workspace_selection_recorded,
+            local_drift_accepted: state.local_drift_accepted,
+            local_archives_hashed: state.local_archives_hashed,
         }
     }
 }
@@ -703,6 +717,11 @@ fn check_needs_install_compute(
         );
     }
 
+    // Only the install path: the tree is what a frozen install was asked for.
+    if cli_flags.is_some() && state.local_drift_accepted {
+        return Some("the lockfile is behind a local dependency".into());
+    }
+
     // Only the install path holds a `--filter` install to its selection.
     // The plain check serves commands that use whatever tree the last
     // install built, which a filtered install leaves usable.
@@ -772,6 +791,11 @@ fn check_needs_install_compute(
         return Some("no lockfile found".into());
     }
 
+    // Which packages are archives is only known from the lockfile, so every
+    // older state is checked once. Install path only, as above.
+    if cli_flags.is_some() && !state.local_archives_hashed {
+        return Some("local archive fingerprints not recorded".to_string());
+    }
     let Some(local_directory_hashes) = state.local_directory_hashes.as_mut() else {
         return Some("local dependency fingerprints not recorded".to_string());
     };
@@ -1133,6 +1157,8 @@ pub struct WriteStateInput<'a> {
     pub deferred_dep_builds: Vec<String>,
     /// See [`InstallState::workspace_selection`].
     pub workspace_selection: Option<BTreeSet<String>>,
+    /// See [`InstallState::local_drift_accepted`].
+    pub local_drift_accepted: bool,
 }
 
 pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(), std::io::Error> {
@@ -1148,6 +1174,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         unreviewed_builds,
         deferred_dep_builds,
         workspace_selection,
+        local_drift_accepted,
     } = input;
 
     let state_path = state_dir(project_dir);
@@ -1229,6 +1256,8 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         deferred_dep_builds: Some(deferred_dep_builds),
         workspace_selection,
         workspace_selection_recorded: true,
+        local_drift_accepted,
+        local_archives_hashed: true,
     };
 
     let fresh_state = FreshnessState::from(&state);
@@ -1312,6 +1341,7 @@ fn collect_local_directory_hashes(
     for pkg in graph.packages.values() {
         let rel = match pkg.local_source.as_ref() {
             Some(aube_lockfile::LocalSource::Directory(rel))
+            | Some(aube_lockfile::LocalSource::Tarball(rel))
             | Some(aube_lockfile::LocalSource::Portal(rel)) => rel,
             _ => continue,
         };
@@ -2958,6 +2988,8 @@ mod tests {
             deferred_dep_builds: Some(Vec::new()),
             workspace_selection: None,
             workspace_selection_recorded: true,
+            local_drift_accepted: false,
+            local_archives_hashed: true,
         };
 
         assert_eq!(
@@ -3527,6 +3559,8 @@ mod tests {
             deferred_dep_builds: Some(Vec::new()),
             workspace_selection: None,
             workspace_selection_recorded: true,
+            local_drift_accepted: false,
+            local_archives_hashed: true,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
         std::fs::write(install_state_file(&state_path), json).expect("state should write");
@@ -3582,6 +3616,8 @@ mod tests {
             deferred_dep_builds: Some(Vec::new()),
             workspace_selection: None,
             workspace_selection_recorded: true,
+            local_drift_accepted: false,
+            local_archives_hashed: true,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
         std::fs::write(install_state_file(&state_path), json).expect("state should write");
@@ -3632,6 +3668,8 @@ mod tests {
             deferred_dep_builds: Some(vec!["esbuild@0.24.0".to_string()]),
             workspace_selection: None,
             workspace_selection_recorded: true,
+            local_drift_accepted: false,
+            local_archives_hashed: true,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
         std::fs::write(install_state_file(&state_path), json).expect("state should write");
@@ -3920,6 +3958,8 @@ mod tests {
             deferred_dep_builds: Some(Vec::new()),
             workspace_selection: None,
             workspace_selection_recorded: true,
+            local_drift_accepted: false,
+            local_archives_hashed: true,
         };
         let reformatted = r#"{
   "name": "x",
@@ -3986,6 +4026,8 @@ mod tests {
             deferred_dep_builds: Some(Vec::new()),
             workspace_selection: None,
             workspace_selection_recorded: true,
+            local_drift_accepted: false,
+            local_archives_hashed: true,
         };
 
         // Every recorded member matches what is on disk → fresh.
@@ -4067,6 +4109,8 @@ mod tests {
             deferred_dep_builds: Some(Vec::new()),
             workspace_selection: None,
             workspace_selection_recorded: true,
+            local_drift_accepted: false,
+            local_archives_hashed: true,
         };
 
         // Every current member was recorded → fresh.
@@ -4127,6 +4171,8 @@ mod tests {
             deferred_dep_builds: Some(Vec::new()),
             workspace_selection: None,
             workspace_selection_recorded: true,
+            local_drift_accepted: false,
+            local_archives_hashed: true,
         };
 
         // Root + apps/server both recorded → fresh (no churn on the root).
@@ -4312,6 +4358,7 @@ mod tests {
                     unreviewed_builds: Vec::new(),
                     deferred_dep_builds: Vec::new(),
                     workspace_selection: None,
+                    local_drift_accepted: false,
                 },
             )
             .expect("state should write");
@@ -4424,6 +4471,8 @@ mod tests {
                 deferred_dep_builds: deferred,
                 workspace_selection: None,
                 workspace_selection_recorded: true,
+                local_drift_accepted: false,
+                local_archives_hashed: true,
             }
         }
 

@@ -69,6 +69,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     /// The importers a `--filter` install linked, `None` for the whole
     /// workspace ([`super::workspace::linked_workspace_selection`]).
     pub(super) workspace_selection: Option<std::collections::BTreeSet<String>>,
+    /// See [`crate::state::InstallState::local_drift_accepted`].
+    pub(super) local_drift_accepted: bool,
     pub(super) dep_selection: DepSelection,
     pub(super) cli_flags: &'a [(String, String)],
     pub(super) cached_count: usize,
@@ -272,6 +274,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         skip_root_lifecycle,
         npm_link_lifecycle,
         workspace_selection,
+        local_drift_accepted,
         dep_selection,
         cli_flags,
         cached_count,
@@ -774,6 +777,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 unreviewed_builds: unreviewed_builds_for_state,
                 deferred_dep_builds,
                 workspace_selection,
+                local_drift_accepted,
             },
         )
         .into_diagnostic()
@@ -1046,6 +1050,7 @@ mod tests {
                 unreviewed_builds: Vec::new(),
                 deferred_dep_builds: Vec::new(),
                 workspace_selection: None,
+                local_drift_accepted: false,
             },
         )
         .expect("state should write");

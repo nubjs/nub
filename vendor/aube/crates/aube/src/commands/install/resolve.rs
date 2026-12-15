@@ -193,6 +193,13 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         } else {
             None
         };
+    let local_project = LocalDriftProject {
+        cwd,
+        manifest,
+        manifests,
+        ws_config,
+        package_extensions: &dependency_policy.package_extensions,
+    };
     let fresh = !(force_resolve || revalidate_release_policy && matches!(mode, FrozenMode::Prefer))
         && matches!(
             parsed,
@@ -210,6 +217,10 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                 )
                     && matches!(g.check_catalogs_drift(workspace_catalogs), DriftStatus::Fresh)
                     && matches!(g.check_required_entries(k), DriftStatus::Fresh)
+                    && matches!(
+                        local_package_drift(g, k, &local_project, false),
+                        DriftStatus::Fresh
+                    )
                     && matches!(
                         g.check_patched_dependencies_drift(
                             k,
@@ -475,6 +486,8 @@ pub(super) struct SelectLockfileInput<'a> {
     /// embedder to catch a packageExtensions edit; see
     /// [`package_extensions_drift`].
     pub effective_package_extensions_checksum: Option<String>,
+    /// The extensions the resolver applies, for [`LocalDriftProject`].
+    pub package_extensions: &'a [aube_resolver::PackageExtension],
     /// Fold each workspace member's own lockfile into the parsed graph
     /// (`sharedWorkspaceLockfile=false`).
     pub member_lockfiles: bool,
@@ -492,6 +505,96 @@ fn package_extensions_drift(
     } else {
         DriftStatus::Fresh
     }
+}
+
+/// The project inputs [`local_package_drift`] reads beside the lockfile.
+#[derive(Clone, Copy)]
+pub(super) struct LocalDriftProject<'a> {
+    pub cwd: &'a Path,
+    pub manifest: &'a aube_manifest::PackageJson,
+    pub manifests: &'a [(String, aube_manifest::PackageJson)],
+    pub ws_config: &'a aube_manifest::workspace::WorkspaceConfig,
+    /// The extensions the resolver applies to each local package's manifest.
+    pub package_extensions: &'a [aube_resolver::PackageExtension],
+}
+
+/// Drift between a local package on disk and its locked entry. The importer
+/// comparison sees only the specifier, which reads the same after the package
+/// behind it changes.
+///
+/// Manifests are compared for the pnpm format (`pnpm-lock.yaml` and
+/// `nub.lock`), because a re-resolve can answer drift there. A rebuilt tarball
+/// is also caught for `bun.lock`, whose checksum bun itself enforces; bun keeps
+/// the recorded entry when only a manifest changes. The npm writer does not
+/// record a linked directory's dependency list, and nub does not write classic
+/// `yarn.lock`.
+fn local_package_drift(
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+    project: &LocalDriftProject<'_>,
+    frozen: bool,
+) -> DriftStatus {
+    let LocalDriftProject {
+        cwd,
+        manifest,
+        manifests,
+        ws_config,
+        package_extensions,
+    } = *project;
+    if !matches!(
+        kind,
+        LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun
+    ) {
+        return DriftStatus::Fresh;
+    }
+    if let Some(reason) = aube_resolver::local_archive_drift(graph, cwd, frozen) {
+        return DriftStatus::Stale { reason };
+    }
+    if kind == LockfileKind::Bun || frozen && frozen_accepts_local_drift(kind) {
+        return DriftStatus::Fresh;
+    }
+    let mut overrides = manifest.overrides_map();
+    overrides.extend(ws_config.overrides.clone());
+    overrides.extend(graph.overrides.clone());
+    let mut ignored_optional = manifest.pnpm_ignored_optional_dependencies();
+    ignored_optional.extend(ws_config.ignored_optional_dependencies.iter().cloned());
+    ignored_optional.extend(graph.ignored_optional_dependencies.iter().cloned());
+    let workspace_packages = manifests
+        .iter()
+        .filter_map(|(_, member)| member.name.clone())
+        .collect();
+    let context = aube_resolver::LocalDependencyContext {
+        project_root: cwd,
+        package_extensions,
+        overrides: &overrides,
+        ignored_optional: &ignored_optional,
+        workspace_packages: &workspace_packages,
+        frozen,
+    };
+    match aube_resolver::local_dependency_drift(graph, &context) {
+        Some(reason) => DriftStatus::Stale { reason },
+        None => DriftStatus::Fresh,
+    }
+}
+
+/// Whether the `--frozen-lockfile` install of `graph` went ahead although a
+/// plain install would update it: the incumbent accepts the drift, or an archive
+/// has no checksum yet.
+pub(super) fn frozen_accepted_local_drift(
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+    project: &LocalDriftProject<'_>,
+) -> bool {
+    matches!(
+        local_package_drift(graph, kind, project, false),
+        DriftStatus::Stale { .. }
+    )
+}
+
+/// Whether `--frozen-lockfile` installs a lockfile whose local packages'
+/// manifests have drifted, as pnpm does before 11.28.7.
+fn frozen_accepts_local_drift(kind: LockfileKind) -> bool {
+    kind == LockfileKind::Pnpm && aube_util::engine_context().frozen_accepts_local_drift
 }
 
 /// The existing-graph hint handed to the resolver, or `None` to withhold it.
@@ -548,8 +651,16 @@ pub(super) fn select_lockfile_result(
         lockfile_pre_parse,
         revalidate_release_policy,
         effective_package_extensions_checksum,
+        package_extensions,
         member_lockfiles,
     } = input;
+    let local_project = LocalDriftProject {
+        cwd,
+        manifest,
+        manifests,
+        ws_config,
+        package_extensions,
+    };
     if !lockfile_enabled {
         tracing::debug!("lockfile=false: skipping lockfile parse, re-resolving");
         return Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf())));
@@ -617,6 +728,15 @@ pub(super) fn select_lockfile_result(
                         code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
                         "lockfile is broken: {reason}\n\
                          help: run without --frozen-lockfile to repair it"
+                    ));
+                }
+                if let DriftStatus::Stale { reason } =
+                    local_package_drift(graph, kind, &local_project, true)
+                {
+                    return Err(miette!(
+                        code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+                        "lockfile is out of date with a local dependency: {reason}\n\
+                         help: run without --frozen-lockfile to update the lockfile"
                     ));
                 }
                 // Same hard-fail for patch-config drift — pnpm rejects
@@ -689,10 +809,15 @@ pub(super) fn select_lockfile_result(
                                     &effective_patch_paths,
                                     &effective_patch_hashes,
                                 ) {
-                                    DriftStatus::Fresh => package_extensions_drift(
+                                    DriftStatus::Fresh => match package_extensions_drift(
                                         graph,
                                         effective_package_extensions_checksum.as_deref(),
-                                    ),
+                                    ) {
+                                        DriftStatus::Fresh => {
+                                            local_package_drift(graph, *kind, &local_project, false)
+                                        }
+                                        stale => stale,
+                                    },
                                     stale => stale,
                                 },
                                 stale => stale,

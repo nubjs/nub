@@ -571,7 +571,7 @@ pub(super) fn build(
                 variants: None,
             }),
             Some(local @ LocalSource::Tarball(_)) => Some(WritableResolution {
-                integrity: None,
+                integrity: pkg.integrity.clone(),
                 git_hosted: false,
                 directory: None,
                 tarball: Some(format!("file:{}", local.pnpm_path())),
@@ -688,7 +688,10 @@ pub(super) fn build(
         // so emit it for `RemoteTarball` too — otherwise a fresh resolve
         // drops the field and drifts from a re-read lockfile (and pnpm).
         let write_version = (url_keyed
-            || matches!(pkg.local_source, Some(LocalSource::RemoteTarball(_))))
+            || matches!(
+                pkg.local_source,
+                Some(LocalSource::RemoteTarball(_) | LocalSource::Tarball(_))
+            ))
         .then(|| pkg.version.clone());
         packages.insert(
             canonical,

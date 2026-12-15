@@ -2,6 +2,7 @@ mod builder;
 mod catalog;
 mod direct_dep_info;
 mod error;
+mod local_drift;
 mod local_source;
 // `locked_index` is an internal lockfile-reuse index. It is only `pub` under
 // the `bench` feature so the `locked_lookup` bench can reach `LockedIndex`;
@@ -26,6 +27,7 @@ pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails, UndatedDetails,
     WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails,
 };
+pub use local_drift::{LocalDependencyContext, local_archive_drift, local_dependency_drift};
 pub use local_source::{
     LocalManifest, read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
 };

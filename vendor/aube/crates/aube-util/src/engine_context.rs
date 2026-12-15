@@ -212,6 +212,11 @@ pub struct EngineContext {
     /// does. An embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
     pub hoist_meta_only_peers: bool,
 
+    /// Whether `--frozen-lockfile` installs a `pnpm-lock.yaml` that no longer
+    /// matches a `file:` package's manifest, as pnpm does before 11.28.7.
+    /// Refusing it is the default.
+    pub frozen_accepts_local_drift: bool,
+
     /// Whether a list setting's plain `key=value` line in a `.npmrc` file is
     /// one element, as npm's `ini` reads it and pnpm keeps it:
     /// `public-hoist-pattern=a,b` is the single pattern `a,b`. An embedder
@@ -515,6 +520,7 @@ impl Default for EngineContext {
             read_pnpm_config_env_registry: false,
             npmrc_settings_allowlist: false,
             hoist_meta_only_peers: true,
+            frozen_accepts_local_drift: false,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
             invocation_dir: None,
