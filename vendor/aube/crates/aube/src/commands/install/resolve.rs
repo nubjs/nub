@@ -578,18 +578,17 @@ fn local_package_drift(
 }
 
 /// Whether the `--frozen-lockfile` install of `graph` went ahead although a
-/// local package had moved on from it.
+/// plain install would update it: the incumbent accepts the drift, or an archive
+/// has no checksum yet.
 pub(super) fn frozen_accepted_local_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
     project: &LocalDriftProject<'_>,
 ) -> bool {
-    // Compared as a plain install would, since that is what has to repair it.
-    frozen_accepts_local_drift(kind)
-        && matches!(
-            local_package_drift(graph, kind, project, false),
-            DriftStatus::Stale { .. }
-        )
+    matches!(
+        local_package_drift(graph, kind, project, false),
+        DriftStatus::Stale { .. }
+    )
 }
 
 /// Whether `--frozen-lockfile` installs a lockfile whose local packages'

@@ -196,9 +196,8 @@ pub struct InstallState {
     /// then credits it with the root alone, which every install links.
     #[serde(default)]
     pub workspace_selection_recorded: bool,
-    /// The install took a `--frozen-lockfile` that no longer matched a local
-    /// package's manifest, as pnpm before 11.28.7 does. The next plain install
-    /// must not warm-skip, so that it updates the lockfile.
+    /// The install took a `--frozen-lockfile` that a plain install would update
+    /// for a local package. The next one must not warm-skip, so that it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_drift_accepted: bool,
 }
