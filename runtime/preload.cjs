@@ -239,7 +239,7 @@ if (hasRegisterHooks && !requireEsmDisabled && !forceAsyncTier) {
   const classicRequire = forceAsyncTier && hasRegisterHooks && core !== null;
   if (classicRequire) common.installCjsRequireHooks(core, true, true, true);
   if (common.loaderWorkerAvailable()) {
-    common.installAsyncTierCjsSource(classicRequire);
+    common.installAsyncTierCjsSource(classicRequire ? core : null);
     const workerOptions = common.loaderWorkerOptions() ?? {};
     if (classicRequire) workerOptions.data = { ...workerOptions.data, classicRequire: true };
     common.registerLoaderWorker(

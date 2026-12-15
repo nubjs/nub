@@ -1404,7 +1404,7 @@ export function commonJsFacade(url, code) {
     return null;
   }
   const filePath = fileURLToPath(url);
-  const loadFile = `globalThis[Symbol.for(${JSON.stringify(COMMONJS_LOADER)})](${JSON.stringify(filePath)})`;
+  const loadFile = facadeLoad(filePath);
   const stars = manifest.assign ? [] : manifest.stars.map((source) => starTarget(source, filePath)).filter(Boolean);
   const first = stars.filter(runsAsEsModule);
   const after = stars.filter((target) => !first.includes(target));
@@ -1423,6 +1423,16 @@ export function commonJsFacade(url, code) {
   });
   for (const target of after) lines.push(`export * from ${JSON.stringify(target)};`);
   return lines.join("\n");
+}
+
+function facadeLoad(filePath) {
+  return `globalThis[Symbol.for(${JSON.stringify(COMMONJS_LOADER)})](${JSON.stringify(filePath)})`;
+}
+
+// Whether a load result is the facade made for this URL.
+export function isFacade(url, result) {
+  return result?.format === "module" && typeof result.source === "string" &&
+    result.source.includes(facadeLoad(fileURLToPath(url)));
 }
 
 // The load result an `import` of a transpiled file gets: the facade in place of the
