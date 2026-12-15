@@ -234,6 +234,46 @@
       "since": "22.15.0"
     },
     {
+      "name": "an import of a file already required leaves a later require() of it to read the file",
+      "files": {
+        "package.json": "{}",
+        "pass.mjs": "import { registerHooks } from \"node:module\";\nregisterHooks({ load: (url, context, next) => next(url, context) });\n",
+        "main.cts": "const fs = require(\"node:fs\");\nconst file = __dirname + \"/x.cts\";\nfs.writeFileSync(file, 'module.exports = \"one\" as string;\\n');\nconsole.log(require(\"./x.cts\"));\nimport(\"./x.cts\").then(() => {\n  fs.writeFileSync(file, 'module.exports = \"two\" as string;\\n');\n  delete require.cache[require.resolve(\"./x.cts\")];\n  console.log(require(\"./x.cts\"));\n});\n"
+      },
+      "args": [
+        "--import",
+        "./pass.mjs",
+        "main.cts"
+      ],
+      "stdout": "one\ntwo",
+      "since": "22.15.0"
+    },
+    {
+      "name": "an import names what a .cjs file re-exports from another, and an extensionless require() skips .cjs",
+      "files": {
+        "package.json": "{}",
+        "noop.mjs": "// no-op\n",
+        "barrel.cjs": "module.exports = require('./leaf.cjs');\n",
+        "leaf.cjs": "exports.value = 'leaf';\n",
+        "main.mjs": "import { value } from './barrel.cjs';\nconsole.log(value);\n",
+        "ext.cjs": "let code; try { require(\"./leaf\"); code = \"found\"; } catch (e) { code = e.code; }\nconsole.log(code);\n"
+      },
+      "args": [
+        "--import",
+        "./noop.mjs",
+        "main.mjs"
+      ],
+      "stdout": "leaf",
+      "also": [
+        [
+          "--import",
+          "./noop.mjs",
+          "ext.cjs"
+        ],
+        "MODULE_NOT_FOUND"
+      ]
+    },
+    {
       "name": "an entry exporting a function named fetch runs and exits",
       "files": {
         "package.json": "{}",

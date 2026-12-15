@@ -648,7 +648,10 @@ function installAsyncTierCjsSource(core = null) {
       return { ...inner, format: "commonjs" };
     }]);
     if ((!filled && facade === undefined) || result?.format !== "commonjs" || result.source == null) return result;
-    if (compiles(url)) MapPrototypeSet(hookSources, fileURLToPath(url), textOf(result.source));
+    // Kept only for a file Node is about to compile: one already loaded answers from
+    // `require.cache`, and a source kept for it would outlive this load.
+    const path = compiles(url) ? fileURLToPath(url) : undefined;
+    if (path !== undefined && !module_._cache[path]?.loaded) MapPrototypeSet(hookSources, path, textOf(result.source));
     return facade ?? { ...result, format: "commonjs-sync" };
   };
   let recovery = null;
@@ -2016,7 +2019,13 @@ function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = 
   // `.mjs` is ESM-only; Node registers no require.extensions handler for it, so a
   // `require()` of `.mjs` throws ERR_REQUIRE_ESM as before — we don't override it.
   // (`nativeJs` is captured above, before the TS handlers are registered.)
+  //
+  // `.cjs` gets a wrapper only over a user's own handler. Otherwise a `.cjs` file falls
+  // through to the `.js` one, as under Node, whose CommonJS export pre-parse follows a
+  // re-export (`module.exports = require("./x.cjs")`) only into a file served by the
+  // `.js` handler, so `import { name }` of the re-exporting file finds the name.
   for (const ext of [".js", ".cjs"]) {
+    if (ext === ".cjs" && !ObjectHasOwn(module_._extensions, ext)) continue;
     const origExtension = module_._extensions[ext] || nativeJs;
     const plainJsExtension = (mod, filename) => {
       // (0) The project pointed this extension at a data loader (`{".js":"text"}`),
