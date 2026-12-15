@@ -547,7 +547,7 @@ fn local_package_drift(
     ) {
         return DriftStatus::Fresh;
     }
-    if let Some(reason) = aube_resolver::local_archive_drift(graph, cwd) {
+    if let Some(reason) = aube_resolver::local_archive_drift(graph, cwd, frozen) {
         return DriftStatus::Stale { reason };
     }
     if kind == LockfileKind::Bun || frozen && frozen_accepts_local_drift(kind) {

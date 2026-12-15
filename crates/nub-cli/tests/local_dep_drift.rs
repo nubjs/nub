@@ -180,13 +180,30 @@ fn a_rebuilt_tarball_is_installed_again() {
             .contains("first")
     );
 
+    // A lockfile written without a checksum still installs frozen, and gets one from the
+    // next install that may write it.
+    let pinned = fixture.read("app/nub.lock");
+    let start = pinned.find("integrity: sha512-").expect("tarball checksum");
+    let end = start + pinned[start..].find(", ").unwrap() + 2;
+    fixture.write("app/nub.lock", &[&pinned[..start], &pinned[end..]].concat());
+    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+
     pack("module.exports = 'second'\n");
+    fixture.succeeds("app", &["install"]);
+    assert!(
+        fixture
+            .read("app/node_modules/dep/index.js")
+            .contains("second")
+    );
+    assert!(fixture.read("app/nub.lock").contains("integrity: sha512-"));
+
+    pack("module.exports = 'third'\n");
     // The lockfile records the archive's checksum, so a frozen install refuses the new one.
     fixture.frozen_refuses();
     fixture.succeeds("app", &["install"]);
     assert!(
         fixture
             .read("app/node_modules/dep/index.js")
-            .contains("second")
+            .contains("third")
     );
 }

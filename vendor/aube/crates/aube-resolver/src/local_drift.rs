@@ -50,19 +50,28 @@ pub struct LocalDependencyContext<'a> {
     pub frozen: bool,
 }
 
-/// Why a `file:` tarball no longer matches the checksum the lockfile records for it, if it
-/// records one. Kept apart from the manifest comparison: every pnpm refuses a changed archive
-/// under `--frozen-lockfile`.
-pub fn local_archive_drift(graph: &LockfileGraph, project_root: &Path) -> Option<String> {
+/// Why a `file:` tarball and the checksum the lockfile records for it disagree. Kept apart
+/// from the manifest comparison: every pnpm refuses a changed archive under
+/// `--frozen-lockfile`. An entry with no checksum passes a frozen install, and is stale to
+/// one that may rewrite the lockfile, so that it gets one.
+pub fn local_archive_drift(
+    graph: &LockfileGraph,
+    project_root: &Path,
+    frozen: bool,
+) -> Option<String> {
     graph.packages.values().find_map(|pkg| {
         let Some(local @ LocalSource::Tarball(path)) = &pkg.local_source else {
             return None;
         };
-        let integrity = pkg.integrity.as_deref()?;
+        // A missing archive fails the fetch with its own error.
         let bytes = std::fs::read(project_root.join(path)).ok()?;
-        aube_store::verify_integrity(&bytes, integrity)
-            .is_err()
-            .then(|| format!("{} ({}): the archive changed", pkg.name, local.specifier()))
+        let reason = match pkg.integrity.as_deref() {
+            Some(integrity) => aube_store::verify_integrity(&bytes, integrity)
+                .is_err()
+                .then_some("the archive changed"),
+            None => (!frozen).then_some("the lockfile records no checksum for the archive"),
+        };
+        reason.map(|reason| format!("{} ({}): {reason}", pkg.name, local.specifier()))
     })
 }
 
@@ -141,6 +150,9 @@ fn package_drift(
             .get(name)
             .or_else(|| pkg.optional_dependencies.get(name));
         let optional = optional_dependencies.contains_key(name);
+        // A name the workspace also holds may bind to the member, except through `file:`,
+        // which always means the path.
+        let may_be_member = context.workspace_packages.contains(name) && !spec.starts_with("file:");
         match locked {
             Some(_) if optional != pkg.optional_dependencies.contains_key(name) => {
                 return Some(format!(
@@ -152,9 +164,7 @@ fn package_drift(
                     .packages
                     .get(&format!("{name}@{locked}"))
                     .and_then(|child| child.local_source.as_ref());
-                // A name the workspace also holds may be linked to the member instead, so
-                // only a `file:` path is held against it.
-                if (!context.workspace_packages.contains(name) && !locks_spec(spec, locked, child))
+                if (!may_be_member && !locks_spec(spec, locked, child))
                     || directory.as_deref().is_some_and(|directory| {
                         path_moved(spec, child, directory, context.project_root)
                     })
@@ -165,7 +175,7 @@ fn package_drift(
                 }
             }
             None if spec.starts_with("workspace:")
-                || context.workspace_packages.contains(name)
+                || may_be_member
                 || *name == pkg.name
                 || (context.frozen && optional) => {}
             None => return Some(format!("manifest adds {name}@{spec}")),
@@ -400,7 +410,15 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_member_of_the_same_name_does_not_hide_a_moved_path() {
+    fn a_workspace_member_of_the_same_name_does_not_hide_a_file_path() {
+        let added = drift_from(
+            r#"{"dependencies":{"a":"file:../other"}}"#,
+            &[],
+            &[],
+            &["a"],
+            |_| {},
+        );
+        assert!(added.unwrap().contains("manifest adds a@file:../other"));
         let moved = drift_from(
             r#"{"dependencies":{"a":"file:../other"}}"#,
             &[("a", "file+y")],
