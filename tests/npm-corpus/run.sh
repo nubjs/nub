@@ -92,8 +92,8 @@ for entry in "${entries[@]}"; do
   clone_log="$WORK/$name.clone.log"
   if ! ( cd "$dir" && export GIT_TERMINAL_PROMPT=0 && git init -q && git remote add origin "https://github.com/$repo.git" \
          && retry git fetch -q --depth 1 origin "$commit" && git checkout -q FETCH_HEAD ) > "$clone_log" 2>&1; then
-    echo "  PIN-RED $repo — fetching $commit failed after 3 attempts:"; tail -5 "$clone_log" | sed 's/^/        /'
-    pinreds=$((pinreds + 1)); RESULTS+=("$repo|PIN-RED|fetch"); continue
+    echo "  PIN-RED $repo — clone at $commit failed:"; tail -5 "$clone_log" | sed 's/^/        /'
+    pinreds=$((pinreds + 1)); RESULTS+=("$repo|PIN-RED|clone"); continue
   fi
   retried=$(grep -c '^retry:' "$clone_log")
   [ "$retried" -eq 0 ] || echo "  (the fetch from github.com passed on attempt $((retried + 1)))"

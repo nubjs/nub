@@ -94,7 +94,7 @@ else
     echo "==> reusing existing clone at $CLONE_DIR (at $PNPM_TAG)"
   else
     echo "==> existing clone is at '${CURRENT_TAG:-unknown}', need '$PNPM_TAG' — re-checking out"
-    if ! retry git -C "$CLONE_DIR" fetch --depth 1 origin "refs/tags/$PNPM_TAG:refs/tags/$PNPM_TAG" 2>/dev/null; then
+    if ! retry git -C "$CLONE_DIR" fetch --depth 1 origin "refs/tags/$PNPM_TAG:refs/tags/$PNPM_TAG"; then
       echo "error: cannot fetch $PNPM_TAG into existing clone at $CLONE_DIR" >&2
       echo "       remove that dir (or unset PNPM_CLONE_DIR) and re-run for a fresh clone." >&2
       exit 2
