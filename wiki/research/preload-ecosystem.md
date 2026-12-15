@@ -353,7 +353,7 @@ The survey's coexistence playbook, checked against the code:
 | Absolute paths only, never bare/relative specifiers | Nub emits absolute paths and `file://` URLs |
 | Append to a pre-existing `NODE_OPTIONS`, never assign | Nub appends ([`spawn.rs:1086`](../../crates/nub-core/src/node/spawn.rs)) |
 | Yarn PnP needs its token installed first | PnP token pushed before Nub's own ([`spawn.rs:1098`](../../crates/nub-core/src/node/spawn.rs)) |
-| `module.register()` DEP0205 on Node 26 | already wrapped and suppressed, with a comment explaining Nub cannot use `registerHooks` on the compat and `--no-experimental-require-module` paths |
+| `module.register()` DEP0205 on Node 26 | already wrapped and suppressed, with a comment explaining Nub cannot use `registerHooks` on the compat tier or beside a foreign loader on the broken-compose band |
 | `NODE_OPTIONS` smuggled through an env file | `ENV_FILE_DENYLIST` — **stricter than Node's own `--env-file`**, which parses and applies it |
 | npm/pnpm `node-options` clobbering | Nub **appends** `npm_config_node_options` to its own augmentation for lifecycle scripts ([`pm_engine/mod.rs:1763`](../../crates/nub-cli/src/pm_engine/mod.rs)) instead of assigning over it |
 
@@ -392,3 +392,4 @@ Every revision to this document, with the date and what changed.
 - 2026-08-03 — **Correction to the OTel cost bisection.** The ~1.2 s residual left by `OTEL_METRICS_EXPORTER=none` was attributed to the module load of ~40 instrumentation packages. Re-measured with a positive control and a pinned OTLP port: it is ~1.02 s of **resource detectors** plus only ~0.14 s of module load — turning both off lands at 219 ms. Added the full no-collector/collector-listening matrix and the three-term decomposition, plus the observation that the two dominant terms are decidable before the process starts.
 - 2026-08-28 — Trimmed to the measured findings and current behavior.
 - 2026-12-14 — The tier rule also counts an inherited `--import` Nub folded into its preload chainer, which takes the flag out of `NODE_OPTIONS`.
+- 2026-12-14 — `--no-experimental-require-module` no longer moves Nub onto `module.register()`: the preloads load the transform core as CommonJS and keep `registerHooks`.

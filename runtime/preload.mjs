@@ -114,15 +114,16 @@ if (__isFastTier) {
   // `await core.ensureParser()` for the ESM-only oxc-parser is gone.)
   // module.register() is ESM-loader-only; augment CommonJS require() on the main
   // thread too. The compat tier has no sync registerHooks, so require()'d `.ts`
-  // MUST be transpiled by the classic require.extensions shim — hence it always
-  // installs (true). KNOWN LIMITATION: on the require(esm)-capable slice of the
+  // MUST be transpiled by the classic require.extensions shim — hence it installs
+  // unless Node strips types itself and can require(esm), the one thing the shim
+  // would take away (below). KNOWN LIMITATION: on the require(esm)-capable slice of the
   // compat tier (22.12–22.14) an explicit `require('./esm-module.ts')` still
   // surfaces ERR_REQUIRE_ESM, because the classic shim shadows native require(esm)
   // and can't delegate to it from inside `_compile`. ESM `.ts` ENTRIES and `import`
   // of ESM `.ts` both work (they ride the ESM loader); only require()-of-ESM-`.ts`
   // is affected — an uncommon pattern. Below 22.12 the error is fully correct
   // (no require(esm) at all). Fast tier (22.15+) has none of this — see preload.cjs.
-  common.installCjsRequireHooks(core, !__hasNativeTs);
+  common.installCjsRequireHooks(core, !__hasNativeTs || process.features?.require_module !== true);
 } else {
   process.stderr.write(
     `Nub requires Node 18.19+ on the 18.x line, or 20.6 or newer, for runtime augmentation; got ${process.versions.node}. Preload is inactive.\n`,
