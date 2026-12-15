@@ -4157,12 +4157,12 @@ fn prepare_preload_chain(
     // replaced: a `.cjs`-only list keeps `--require`'s synchronous entry semantics,
     // anything else needs the async channel (and the compat tier is always async).
     // Folding an inherited `--import` makes nub force the async loader-worker tier on
-    // the broken-compose band (see the folded-import marker in spawn.rs) — and Node
+    // the broken-compose band (see `force_async_tier_env` in spawn.rs) — and Node
     // RE-RUNS every `--require` preload inside that worker's realm. So whenever a
     // loader worker is coming, everything rides the ESM chain, which loader workers
     // skip. Same rule the compat tier already needs, for the same reason.
     let async_tier_coming = !inherited_imports.is_empty()
-        && nub_core::node::spawn::force_async_tier_env(&node.version, ["--import"]).is_some();
+        && nub_core::node::spawn::force_async_tier_env(&node.version, ["--import"], None).is_some();
     // Mapper registers are `--import` entries, and an explicit entry must register
     // AFTER them to take precedence, so their presence puts the config on the ESM
     // chain too.
@@ -4279,13 +4279,16 @@ fn continues_parent_invocation(node: &nub_core::node::discovery::ResolvedNode) -
 /// Windows rejects a raw `C:\...` as an ESM specifier (ERR_UNSUPPORTED_ESM_URL_SCHEME)
 /// where POSIX would have tolerated it.
 ///
+/// The file is named for a hash of its body. Runs in one project can carry different
+/// entries at once (two inherited `--import`s, two workspace members sharing a hoisted
+/// `node_modules` with different mappers), and a long-lived process re-reads its
+/// chainer each time it forks, so a shared name would hand one run the other's
+/// preloads. A re-entrant launch whose chainer differs puts its own in place of the
+/// inherited one.
+///
 /// The first `mapper_entries` entries are tsconfig mapper registers, on the ESM side
 /// only. `mapper_options` is `Some` when the run has any, even if the user's `preload`
-/// lists them all, and such a chain puts a hash of its body in the file name: `preload`
-/// belongs to the root its file is under, but two workspace members can share one
-/// hoisted `node_modules` and list different mappers, and a long-lived process re-reads
-/// its chainer each time it forks, so a shared name would hand it the other member's
-/// plugins. A re-entrant launch also replaces only a hashed chainer.
+/// lists them all.
 ///
 /// Only those entries may fail quietly. A `preload` line is something the user asked
 /// to run, so its failure is theirs to see. Nobody asked for a discovered register on
@@ -4358,17 +4361,15 @@ fn write_preload_chain(
         }
     }
     let extension = if esm { "mjs" } else { "cjs" };
-    let name = if mapper_options.is_some() {
+    let name = {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         body.hash(&mut hasher);
         format!("preload-chain.{:016x}.{extension}", hasher.finish())
-    } else {
-        format!("preload-chain.{extension}")
     };
     let path = dir.join(&name);
-    // Write via a sibling temp file so a concurrent nub in the same project can never
-    // observe a half-written chainer. The counter is for `run -r`, whose members
+    // Write via a sibling temp file so a concurrent nub writing the same chainer can
+    // never observe a half-written one. The counter is for `run -r`, whose members
     // build their options on threads of ONE process, so the pid alone can collide.
     static NEXT_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let tmp = dir.join(format!(
@@ -6477,6 +6478,7 @@ fn build_script_command(
         &node.version,
         cmd.split_whitespace()
             .chain(args.iter().map(String::as_str)),
+        env::var("NODE_OPTIONS").ok().as_deref(),
     );
     let aug = nub_core::node::spawn::compute_augmentation_env(
         &nub_binary,
@@ -8408,6 +8410,7 @@ fn apply_exec_augmentation(cmd: &mut std::process::Command, cwd: &Path) -> Resul
     let force_async_tier = nub_core::node::spawn::force_async_tier_env(
         &node.version,
         exec_tokens.iter().map(String::as_str),
+        env::var("NODE_OPTIONS").ok().as_deref(),
     );
     // Exec-path parity with `nub run`/lifecycle: a launched non-node bin (a
     // create-* scaffolder, a tool that shells out) must see the same role-aware
@@ -12736,6 +12739,26 @@ mod tests {
         assert!(
             merged.is_empty(),
             "--no-env-file must suppress both auto-discovery and explicit --env-file; got {merged:?}"
+        );
+    }
+
+    #[test]
+    fn preload_chainers_with_different_entries_never_share_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |entry: &str| {
+            write_preload_chain(dir.path(), true, &[entry.to_string()], 0, None)
+                .unwrap()
+                .unwrap()
+        };
+        let a = write("/hooks/a.mjs");
+        let b = write("/hooks/b.mjs");
+        assert_ne!(a, b);
+        let body = |path: &PathBuf| std::fs::read_to_string(path).unwrap();
+        assert!(body(&a).contains("/hooks/a.mjs") && body(&b).contains("/hooks/b.mjs"));
+        assert_eq!(
+            write("/hooks/a.mjs"),
+            a,
+            "the same entries reuse their file"
         );
     }
 

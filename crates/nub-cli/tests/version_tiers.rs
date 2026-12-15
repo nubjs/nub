@@ -864,6 +864,15 @@ fn run_nub_script(
     fixture: &str,
     script: &str,
 ) -> Option<(String, String, i32)> {
+    run_nub_script_with_env(want, fixture, script, &[])
+}
+
+fn run_nub_script_with_env(
+    want: (u32, u32, u32),
+    fixture: &str,
+    script: &str,
+    env: &[(&str, &str)],
+) -> Option<(String, String, i32)> {
     let bin_dir = find_node_bin_dir(want)?;
     let fixture_path = fixtures_dir().join(fixture);
     let existing = std::env::var_os("PATH").unwrap_or_default();
@@ -876,6 +885,7 @@ fn run_nub_script(
         .arg(script)
         .current_dir(&fixture_path)
         .env("PATH", new_path)
+        .envs(env.iter().copied())
         .output()
         .expect("failed to spawn nub run");
     Some((
@@ -910,6 +920,16 @@ fn force_async_tier_signal_gated_on_broken_band_and_foreign_loader() {
         assert!(
             plain.contains("FORCE=unset"),
             "a plain script must keep the sync fast tier on the broken band: {plain:?}"
+        );
+        // An inherited `--import` counts as the script's own would. Nub folds it into
+        // its preload chainer, so the script's `node` never sees the flag itself.
+        let inherited = [("NODE_OPTIONS", "--import ./loader.mjs")];
+        let (out, err, c) =
+            run_nub_script_with_env((22, 16, 0), "force-async-tier", "plain", &inherited).unwrap();
+        assert_eq!(c, 0, "stderr={err}");
+        assert!(
+            out.contains("FORCE=1"),
+            "an inherited --import on the broken band must force the async tier: {out:?}"
         );
     } else {
         eprintln!("skipping: Node 22.16.0 not installed (broken-band representative)");
