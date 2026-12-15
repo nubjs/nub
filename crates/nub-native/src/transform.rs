@@ -136,6 +136,9 @@ pub struct CjsTransformOptions {
     pub es_module_interop: bool,
     /// tsconfig `verbatimModuleSyntax`: keep every import, `import {} from "x"` too.
     pub verbatim_module_syntax: Option<bool>,
+    /// Leave `import()` an `import()`, as `tsc` does in a `.cts` file under
+    /// `node16`/`nodenext`.
+    pub keep_dynamic_import: Option<bool>,
     /// Packages Nub answers with a runtime global, and the expression a `require()`
     /// of each becomes (transform-core `CLOBBER_MAP`).
     pub clobber: Option<Vec<CjsClobber>>,
@@ -506,6 +509,7 @@ impl Compiler {
             .map(|o| CjsOptions {
                 es_module_interop: o.es_module_interop,
                 verbatim_module_syntax: o.verbatim_module_syntax.unwrap_or(false),
+                keep_dynamic_import: o.keep_dynamic_import.unwrap_or(false),
                 clobber: o
                     .clobber
                     .unwrap_or_default()

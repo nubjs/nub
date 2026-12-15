@@ -1889,18 +1889,36 @@
       "stdout": "string\n42 def"
     },
     {
-      "name": "an ES module imports a name from a .cts file written with export",
+      "name": "an ES module's default import of a .cts file written with export is module.exports",
       "files": {
         "package.json": "{}",
         "d.cts": "export const y: number = 41;\n",
         "c.cts": "import { y } from \"./d.cts\";\nexport const x: number = y + 1;\nexport default function f() {\n  return \"def\";\n}\nconsole.log(typeof __dirname);\n",
-        "main.mts": "import { x } from \"./c.cts\";\nconsole.log(x);\n"
+        "e.cts": "export const z: number = 7;\n",
+        "main.mts": "import c, { x } from \"./c.cts\";\nimport e from \"./e.cts\";\nimport { createRequire } from \"node:module\";\nconst require = createRequire(import.meta.url);\nconsole.log(x, c === require(\"./c.cts\"), e.z, typeof c.default);\n"
       },
       "args": [
         "main.mts"
       ],
-      "stdout": "string\n42",
+      "stdout": "string\n42 true 7 function",
       "since": "20.0.0"
+    },
+    {
+      "name": "a .cts file's import() takes a package's import entry, unless the tsconfig says commonjs",
+      "files": {
+        "package.json": "{}",
+        "node_modules/dual/package.json": "{ \"name\": \"dual\", \"exports\": { \"import\": \"./esm.mjs\", \"require\": \"./cjs.cjs\" } }\n",
+        "node_modules/dual/esm.mjs": "export const which = \"import\";\n",
+        "node_modules/dual/cjs.cjs": "exports.which = \"require\";\n",
+        "c.cts": "import { which } from \"dual\";\nexport const stat: string = which;\nexport async function dyn(): Promise<string> {\n  return (await import(\"dual\")).which;\n}\n",
+        "classic/tsconfig.json": "{ \"compilerOptions\": { \"module\": \"commonjs\" } }\n",
+        "classic/c.cts": "import { which } from \"dual\";\nexport const stat: string = which;\nexport async function dyn(): Promise<string> {\n  return (await import(\"dual\")).which;\n}\n",
+        "main.cjs": "const a = require(\"./c.cts\");\nconst b = require(\"./classic/c.cts\");\n(async () => {\n  console.log(a.stat, await a.dyn());\n  console.log(b.stat, await b.dyn());\n})();\n"
+      },
+      "args": [
+        "main.cjs"
+      ],
+      "stdout": "require import\nrequire require"
     }
 ]
 }

@@ -1368,10 +1368,10 @@ export function setCommonJsEmit(on) {
 // CommonJS emit? Decided by the same `moduleFormatWithInfo` call loadTranspile makes.
 export function emitsCommonJs(url) {
   const ext = extname(url);
-  if (ext !== ".ts" && ext !== ".tsx" && ext !== ".cts") return false;
+  if (ext !== ".ts" && ext !== ".tsx") return false;
   const filePath = fileURLToPath(url);
-  const pkgType = ext === ".cts" ? undefined : getPackageType(dirname(filePath));
-  if (ext !== ".cts" && !tsconfigEmitsCommonJs(ext, pkgType, filePath)) return false;
+  const pkgType = getPackageType(dirname(filePath));
+  if (!tsconfigEmitsCommonJs(ext, pkgType, filePath)) return false;
   let source;
   try { source = readFileSync(filePath, "utf8"); } catch { return false; }
   return moduleFormatWithInfo(ext, pkgType, filePath, source).emit === true;
@@ -1428,7 +1428,11 @@ export function commonJsFacade(url, code) {
     lines.push("export default m;");
     return lines.join("\n");
   }
-  const names = manifest.names.filter((name) => typeof name === "string");
+  // A `.cts` file is CommonJS by its extension, so its importer gets what Node gives
+  // the importer of `tsc`'s output: `module.exports` as the default, beside the names.
+  const cts = extname(url) === ".cts";
+  if (cts) lines.push("export default m;");
+  const names = manifest.names.filter((name) => typeof name === "string" && !(cts && name === "default"));
   names.forEach((name, i) => {
     lines.push(`const e${i} = m[${JSON.stringify(name)}];`);
     lines.push(`export { e${i} as ${JSON.stringify(name)} };`);
@@ -1848,6 +1852,9 @@ export function loadTranspile(url, ext, source) {
         esModuleInterop: esModuleInteropFor(getTsconfigForDir(dir)),
         verbatimModuleSyntax: co?.verbatimModuleSyntax === true,
         clobber: isDependency(url) ? [] : clobberCommonJs(),
+        // `tsc` keeps a `.cts` file's `import()` under node16/nodenext, the modes `.cts`
+        // is written for; only `"module": "commonjs"` makes it a `require()`.
+        ...(ext === ".cts" && String(co?.module).toLowerCase() !== "commonjs" ? { keepDynamicImport: true } : {}),
       }
     : undefined;
 

@@ -76,6 +76,7 @@ type Ctx<'a> = TraverseCtx<'a, ()>;
 pub struct CjsOptions {
     pub es_module_interop: bool,
     pub verbatim_module_syntax: bool,
+    pub keep_dynamic_import: bool,
     pub clobber: Vec<(String, String)>,
 }
 
@@ -278,6 +279,7 @@ struct CjsTransform<'a> {
     shape: ModuleShape,
     interop: bool,
     verbatim: bool,
+    keep_dynamic_import: bool,
     /// Package → the expression its `require()` becomes (see `CjsOptions::clobber`).
     clobber: FxHashMap<String, String>,
     /// What the emit writes for the wrapper's `exports` and `require`: those names,
@@ -322,6 +324,7 @@ impl<'a> CjsTransform<'a> {
             shape,
             interop: options.es_module_interop,
             verbatim: options.verbatim_module_syntax,
+            keep_dynamic_import: options.keep_dynamic_import,
             clobber: options.clobber.into_iter().collect(),
             exports_name: "exports",
             require_name: "require",
@@ -1030,7 +1033,9 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
     fn exit_expression(&mut self, expr: &mut Expression<'a>, ctx: &mut Ctx<'a>) {
         match expr {
             Expression::ImportExpression(import)
-                if import.phase.is_none() && import.options.is_none() =>
+                if !self.keep_dynamic_import
+                    && import.phase.is_none()
+                    && import.options.is_none() =>
             {
                 let span = import.span;
                 // A package Nub answers with a runtime global is that global here too,

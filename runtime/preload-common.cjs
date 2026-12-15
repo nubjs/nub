@@ -765,8 +765,7 @@ function hookWorkerDeniedError() {
   const err = new Error(
     `Cannot start Nub's hooks — the permission model blocks worker threads.\n` +
     `On Node ${process.versions.node}, Nub's hooks run in a worker thread. Add ` +
-    `--allow-worker to the permission flags` +
-    `${typeof module_.registerHooks === "function" ? "" : ", or run on Node 22.15 or later"}.`,
+    `--allow-worker to the permission flags.`,
   );
   err.code = "ERR_ACCESS_DENIED";
   err.permission = "WorkerThreads";
