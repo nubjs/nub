@@ -1,6 +1,7 @@
 //! How `nub <file>` reads the Node command line it is handed: an argument after
 //! the entry belongs to the program, even when it is spelled like one of Node's
-//! flags, and Node's permission model can start with Nub's runtime readable.
+//! flags, Node's permission model can start with Nub's runtime readable, and a flag
+//! that keeps Nub's addon or hook thread out says so.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -192,8 +193,17 @@ fn the_permission_model_starts_with_nubs_runtime_readable() {
         args.push(real_grant.as_str());
     }
     // Before 22.15 Nub's hooks run on a loader worker thread, which the
-    // permission model gates on its own flag. That grant is the user's to make.
+    // permission model gates on its own flag. That grant is the user's to make,
+    // and Nub names it when it is missing.
     if version < (22, 15) {
+        let mut without = args.clone();
+        without.extend(["app.js", "x"]);
+        let (stdout, stderr, code) = run_nub(&dir, &without);
+        assert_ne!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert!(
+            stderr.contains("Add --allow-worker to the permission flags"),
+            "stderr: {stderr}"
+        );
         args.push("--allow-worker");
     }
     args.extend(["app.js", "x"]);
@@ -201,6 +211,59 @@ fn the_permission_model_starts_with_nubs_runtime_readable() {
     let (stdout, stderr, code) = run_nub(&dir, &args);
     assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
     assert_eq!(stdout.trim(), r#"["x"]"#, "stderr: {stderr}");
+}
+
+/// `--no-addons` keeps Node from loading Nub's TypeScript compiler, a native addon.
+/// JavaScript still runs, and a TypeScript file says why it can't.
+#[test]
+fn no_addons_runs_javascript_and_names_the_flag_for_typescript() {
+    let dir = tmp_dir("no-addons");
+    std::fs::write(dir.join("app.js"), "console.log(\"js ran\");\n").unwrap();
+    std::fs::write(
+        dir.join("app.ts"),
+        "const n: number = 1;\nconsole.log(n);\n",
+    )
+    .unwrap();
+
+    let (stdout, stderr, code) = run_nub(&dir, &["--no-addons", "app.js"]);
+    assert_eq!((code, stdout.trim()), (0, "js ran"), "stderr: {stderr}");
+
+    let (stdout, stderr, code) = run_nub(&dir, &["--no-addons", "app.ts"]);
+    assert_ne!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stderr.contains("Nub's TypeScript compiler isn't loaded") && stderr.contains("--no-addons"),
+        "stderr: {stderr}"
+    );
+}
+
+/// `--experimental-default-type=module` (20.10 through 22.x) gives a CommonJS file
+/// imported in Node's hook thread a `require()` that thread can't serve, which Nub's
+/// own hooks there must not depend on. The side `--import` puts them there on 22.15
+/// and later too, where another loader moves Nub's hooks to that thread.
+#[test]
+fn typescript_runs_with_the_default_type_flag() {
+    let dir = probe_dir("default-type");
+    let version = node_version(&probe(&dir, &["probe.js"]));
+    if !((20, 10)..(23, 0)).contains(&version) {
+        eprintln!("skipping: Node {version:?} has no --experimental-default-type");
+        return;
+    }
+    std::fs::write(dir.join("side.mjs"), "globalThis.side = true;\n").unwrap();
+    std::fs::write(
+        dir.join("app.ts"),
+        "enum E {\n  A = 1,\n}\nconsole.log(E.A);\n",
+    )
+    .unwrap();
+    let (stdout, stderr, code) = run_nub(
+        &dir,
+        &[
+            "--experimental-default-type=module",
+            "--import",
+            "./side.mjs",
+            "app.ts",
+        ],
+    );
+    assert_eq!((code, stdout.trim()), (0, "1"), "stderr: {stderr}");
 }
 
 /// Nub grants read access to its install directory for its own runtime. Node 20

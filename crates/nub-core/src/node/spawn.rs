@@ -936,7 +936,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         if permission_model_lacks_allow_addons(&config.node.version) {
             anyhow::bail!(
                 "nub: {switch} blocks Nub's native addon on Node {}\n\
-                 \x20\x20Nub's transpiler uses a native addon (oxc-transform), and Node's\n\
+                 \x20\x20Nub's TypeScript compiler is a native addon, and Node's\n\
                  \x20\x20--allow-addons flag exists only from 20.12 and 21.6.\n\
                  \x20\x20Use --node to run without Nub's augmentation, or a newer Node.",
                 config.node.version
@@ -944,7 +944,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         }
         anyhow::bail!(
             "nub: {switch} requires --allow-addons\n\
-             \x20\x20Nub's transpiler uses a native addon (oxc-transform).\n\
+             \x20\x20Nub's TypeScript compiler is a native addon.\n\
              \x20\x20Add --allow-addons to your Node permission flags,\n\
              \x20\x20or use --node to run without Nub's augmentation."
         );

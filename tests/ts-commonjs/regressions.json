@@ -1874,6 +1874,33 @@
       "nodes": [
         "24.8.0"
       ]
+    },
+    {
+      "name": "a .cts file's import and export compile to CommonJS",
+      "files": {
+        "package.json": "{}",
+        "d.cts": "export const y: number = 41;\n",
+        "c.cts": "import { y } from \"./d.cts\";\nexport const x: number = y + 1;\nexport default function f() {\n  return \"def\";\n}\nconsole.log(typeof __dirname);\n",
+        "main.cjs": "const c = require(\"./c.cts\");\nconsole.log(c.x, c.default());\n"
+      },
+      "args": [
+        "main.cjs"
+      ],
+      "stdout": "string\n42 def"
+    },
+    {
+      "name": "an ES module imports a name from a .cts file written with export",
+      "files": {
+        "package.json": "{}",
+        "d.cts": "export const y: number = 41;\n",
+        "c.cts": "import { y } from \"./d.cts\";\nexport const x: number = y + 1;\nexport default function f() {\n  return \"def\";\n}\nconsole.log(typeof __dirname);\n",
+        "main.mts": "import { x } from \"./c.cts\";\nconsole.log(x);\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "string\n42",
+      "since": "20.0.0"
     }
-  ]
+]
 }

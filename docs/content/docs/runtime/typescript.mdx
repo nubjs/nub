@@ -113,6 +113,8 @@ import path from "node:path";
 const publicDir = path.join(__dirname, "public");
 ```
 
+A `.cts` file is always CommonJS, so its `import` and `export` compile this way on every Node version, with no tsconfig setting.
+
 These files stay ES modules:
 
 - files under a package.json with `"type": "module"`
