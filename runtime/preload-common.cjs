@@ -182,30 +182,6 @@ function unknownDataUrlFormat(url) {
   return dataUrlMimeToFormat(mime) === null;
 }
 
-// Node's default load of a `data:` URL, where the hook thread's default step is a stub
-// (the load hook's recovery): the format from the MIME type as above, and the body
-// percent-decoded byte by byte, then base64-decoded for `;base64`, as WHATWG's data:
-// URL processor does. A load URL is serialized, so its body is ASCII.
-function loadDataUrl(url, context) {
-  const m = /^([^/]+\/[^;,]+)(?:[^,]*?)(;base64)?,([\s\S]*)$/.exec(url.slice(5));
-  if (m === null) return null;
-  const body = m[3];
-  const bytes = [];
-  for (let i = 0; i < body.length; i++) {
-    const hex = body[i] === "%" ? body.slice(i + 1, i + 3) : "";
-    if (RegExpPrototypeTest(/^[0-9a-f]{2}$/i, hex)) {
-      ArrayPrototypePush(bytes, parseInt(hex, 16));
-      i += 2;
-    } else {
-      ArrayPrototypePush(bytes, body.charCodeAt(i));
-    }
-  }
-  const { Buffer } = getBuiltin("node:buffer");
-  let source = Buffer.from(bytes);
-  if (m[2]) source = Buffer.from(StringPrototypeReplace(source.toString("latin1"), /[\t\n\f\r ]/g, ""), "base64");
-  return { format: context?.format ?? dataUrlMimeToFormat(m[1]), source, shortCircuit: true };
-}
-
 // Yarn PnP API handle, fetched lazily via Node's `module.findPnpApi`. `.pnp.cjs`
 // (injected by the Rust spawn layer via --require, ahead of nub's preload) sets
 // `process.versions.pnp` and installs `findPnpApi`, which returns the pnpapi object
@@ -798,6 +774,15 @@ function registerLoaderWorker(specifier, parentURL, options) {
 // through `require.extensions` (installCjsRequireHooks's classic path), with
 // Nub-transpiled CommonJS handed to Node as `commonjs-sync`, which Node evaluates
 // with the CommonJS loader, not the ESM translator's `require`.
+// Node's hook thread, where a `--require` preload runs again once a user's
+// `module.register` starts it. 23.5 and 23.6 have no `isInternalThread`; on every
+// release the hook thread is the one thread off the main one with no `parentPort`,
+// which every user Worker has.
+function inNodeHookThread() {
+  const { isInternalThread, isMainThread, parentPort } = getBuiltin("node:worker_threads");
+  return isInternalThread ?? (!isMainThread && parentPort === null);
+}
+
 const HOOK_THREAD_HOOKS = SymbolFor("nub.hookThreadHooks");
 const HOOK_THREAD_MODULE = "data:text/javascript," + encodeURIComponent(
   "const k = Symbol.for('nub.hookThreadHooks'), h = globalThis[k]; delete globalThis[k];" +
@@ -883,6 +868,8 @@ function withoutRegisterDeprecation(fn) {
 // Node warns about `module.register()` once per thread, so the warning Nub swallowed
 // above used that once up. The user's first call in the thread raises it instead, as
 // Node would have without Nub's call; Nub's own later calls pass through silently.
+// Node offers no call that leaves its warning unspent, so a reference to `register`
+// taken before Nub's preload ran stays silent in that thread.
 let insideNubRegister = false;
 let owedRegisterDeprecation = null;
 function oweRegisterDeprecation(message) {
@@ -1500,9 +1487,8 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       // ERR_METHOD_NOT_IMPLEMENTED. Recover by loading the module ourselves: read source
       // from disk and derive the format from the URL/extension (the same source-of-truth
       // nub's own transpile path uses), so the synchronous module-job gets real source
-      // instead of crashing. A `data:` URL is decoded as Node's default load decodes it;
-      // other non-file URLs and the no-format case fall through to a re-throw (we can't
-      // synthesize those here). Re-throw anything that isn't the stub.
+      // instead of crashing. node:/data:/non-file URLs and the no-format case fall through
+      // to a re-throw (we can't synthesize those here). Re-throw anything that isn't the stub.
       if (isAsyncLoaderSyncStub(err) && typeof url === "string") {
         // Builtins: hand back the `builtin` format with no source — Node loads them
         // natively (a `node:`-scheme module the default load would have returned builtin for).
@@ -1511,10 +1497,6 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
         }
         if (url.startsWith("file:")) {
           const recovered = loadViaDisk(url, ext, context);
-          if (recovered) return recovered;
-        }
-        if (url.startsWith("data:")) {
-          const recovered = loadDataUrl(url, context);
           if (recovered) return recovered;
         }
       }
@@ -3640,6 +3622,7 @@ module.exports = {
   installAsyncTierCjsSource,
   registerLoaderWorker,
   registerFirstInHookThread,
+  inNodeHookThread,
   makeHooks,
   shouldAutoAsyncTierAtPreload,
   // Consumed by the standalone loader entry (loader-entry.mjs), whose foreign-

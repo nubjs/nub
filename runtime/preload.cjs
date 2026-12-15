@@ -171,7 +171,7 @@ if (hasRegisterHooks && !forceAsyncTier) {
   // and before then sync hooks there find no default step to call, so Nub's async hooks
   // go first in the thread's own chain, and `require()` takes the classic CommonJS path,
   // as on 22.14 and below. The user's preload entries load once those hooks are in.
-  const hookThread = require("node:worker_threads").isInternalThread === true;
+  const hookThread = common.inNodeHookThread();
   if (hookThread) {
     common.registerFirstInHookThread(core);
   } else {
