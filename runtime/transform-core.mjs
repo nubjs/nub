@@ -1424,15 +1424,19 @@ export function commonJsFacade(url, code) {
   lines.push(after.length === 0
     ? `const m = ${loadFile};`
     : `import m from ${JSON.stringify(`data:text/javascript,${encodeURIComponent(`export default ${loadFile};`)}`)};`);
-  if (manifest.assign) {
-    lines.push("export default m;");
-    return lines.join("\n");
-  }
-  // A `.cts` file is CommonJS by its extension, so its importer gets what Node gives
-  // the importer of `tsc`'s output: `module.exports` as the default, beside the names.
+  // A `.cts` file is CommonJS by its extension, and an `export =` file by its
+  // syntax, so the importer gets what Node gives the importer of `tsc`'s output:
+  // `module.exports` as the default and, from Node 23, as the `"module.exports"`
+  // export, which shadows one a CommonJS star source would forward.
   const cts = extname(url) === ".cts";
-  if (cts) lines.push("export default m;");
-  const names = manifest.names.filter((name) => typeof name === "string" && !(cts && name === "default"));
+  if (cts || manifest.assign) {
+    lines.push("export default m;");
+    if (nodeMajor >= 23) lines.push('export { m as "module.exports" };');
+  }
+  if (manifest.assign) return lines.join("\n");
+  const names = manifest.names.filter(
+    (name) => typeof name === "string" && !(cts && (name === "default" || name === "module.exports")),
+  );
   names.forEach((name, i) => {
     lines.push(`const e${i} = m[${JSON.stringify(name)}];`);
     lines.push(`export { e${i} as ${JSON.stringify(name)} };`);
@@ -1852,9 +1856,9 @@ export function loadTranspile(url, ext, source) {
         esModuleInterop: esModuleInteropFor(getTsconfigForDir(dir)),
         verbatimModuleSyntax: co?.verbatimModuleSyntax === true,
         clobber: isDependency(url) ? [] : clobberCommonJs(),
-        // `tsc` keeps a `.cts` file's `import()` under node16/nodenext, the modes `.cts`
-        // is written for; only `"module": "commonjs"` makes it a `require()`.
-        ...(ext === ".cts" && String(co?.module).toLowerCase() !== "commonjs" ? { keepDynamicImport: true } : {}),
+        // `tsc` keeps a `.cts` file's `import()` under node16 through nodenext and
+        // preserve; under every other `module`, or none, it makes it a `require()`.
+        ...(ext === ".cts" && /^(node\d+|nodenext|preserve)$/i.test(String(co?.module)) ? { keepDynamicImport: true } : {}),
       }
     : undefined;
 

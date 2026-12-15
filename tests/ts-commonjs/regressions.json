@@ -1894,24 +1894,26 @@
         "package.json": "{}",
         "d.cts": "export const y: number = 41;\n",
         "c.cts": "import { y } from \"./d.cts\";\nexport const x: number = y + 1;\nexport default function f() {\n  return \"def\";\n}\nconsole.log(typeof __dirname);\n",
-        "e.cts": "export const z: number = 7;\n",
-        "main.mts": "import c, { x } from \"./c.cts\";\nimport e from \"./e.cts\";\nimport { createRequire } from \"node:module\";\nconst require = createRequire(import.meta.url);\nconsole.log(x, c === require(\"./c.cts\"), e.z, typeof c.default);\n"
+        "e.cts": "export * from \"./base.cjs\";\nexport const z: number = 7;\n",
+        "main.mts": "import c, { x } from \"./c.cts\";\nimport e from \"./e.cts\";\nimport * as ens from \"./e.cts\";\nimport { createRequire } from \"node:module\";\nconst require = createRequire(import.meta.url);\nconst marker = ens[\"module.exports\"];\nconsole.log(x, c === require(\"./c.cts\"), e.z, typeof c.default, ens.w, marker === undefined || marker === e);\n",
+        "base.cjs": "exports.w = 3;\n"
       },
       "args": [
         "main.mts"
       ],
-      "stdout": "string\n42 true 7 function",
+      "stdout": "string\n42 true 7 function 3 true",
       "since": "20.0.0"
     },
     {
-      "name": "a .cts file's import() takes a package's import entry, unless the tsconfig says commonjs",
+      "name": "a .cts file's import() stays an import() under nodenext, and becomes a require() under esnext, as tsc emits it",
       "files": {
         "package.json": "{}",
         "node_modules/dual/package.json": "{ \"name\": \"dual\", \"exports\": { \"import\": \"./esm.mjs\", \"require\": \"./cjs.cjs\" } }\n",
         "node_modules/dual/esm.mjs": "export const which = \"import\";\n",
         "node_modules/dual/cjs.cjs": "exports.which = \"require\";\n",
         "c.cts": "import { which } from \"dual\";\nexport const stat: string = which;\nexport async function dyn(): Promise<string> {\n  return (await import(\"dual\")).which;\n}\n",
-        "classic/tsconfig.json": "{ \"compilerOptions\": { \"module\": \"commonjs\" } }\n",
+        "tsconfig.json": "{ \"compilerOptions\": { \"module\": \"nodenext\" } }\n",
+        "classic/tsconfig.json": "{ \"compilerOptions\": { \"module\": \"esnext\", \"moduleResolution\": \"bundler\" } }\n",
         "classic/c.cts": "import { which } from \"dual\";\nexport const stat: string = which;\nexport async function dyn(): Promise<string> {\n  return (await import(\"dual\")).which;\n}\n",
         "main.cjs": "const a = require(\"./c.cts\");\nconst b = require(\"./classic/c.cts\");\n(async () => {\n  console.log(a.stat, await a.dyn());\n  console.log(b.stat, await b.dyn());\n})();\n"
       },
