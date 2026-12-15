@@ -182,6 +182,30 @@ function unknownDataUrlFormat(url) {
   return dataUrlMimeToFormat(mime) === null;
 }
 
+// Node's default load of a `data:` URL, where the hook thread's default step is a stub
+// (the load hook's recovery): the format from the MIME type as above, and the body
+// percent-decoded byte by byte, then base64-decoded for `;base64`, as WHATWG's data:
+// URL processor does. A load URL is serialized, so its body is ASCII.
+function loadDataUrl(url, context) {
+  const m = /^([^/]+\/[^;,]+)(?:[^,]*?)(;base64)?,([\s\S]*)$/.exec(url.slice(5));
+  if (m === null) return null;
+  const body = m[3];
+  const bytes = [];
+  for (let i = 0; i < body.length; i++) {
+    const hex = body[i] === "%" ? body.slice(i + 1, i + 3) : "";
+    if (RegExpPrototypeTest(/^[0-9a-f]{2}$/i, hex)) {
+      ArrayPrototypePush(bytes, parseInt(hex, 16));
+      i += 2;
+    } else {
+      ArrayPrototypePush(bytes, body.charCodeAt(i));
+    }
+  }
+  const { Buffer } = getBuiltin("node:buffer");
+  let source = Buffer.from(bytes);
+  if (m[2]) source = Buffer.from(StringPrototypeReplace(source.toString("latin1"), /[\t\n\f\r ]/g, ""), "base64");
+  return { format: context?.format ?? dataUrlMimeToFormat(m[1]), source, shortCircuit: true };
+}
+
 // Yarn PnP API handle, fetched lazily via Node's `module.findPnpApi`. `.pnp.cjs`
 // (injected by the Rust spawn layer via --require, ahead of nub's preload) sets
 // `process.versions.pnp` and installs `findPnpApi`, which returns the pnpapi object
@@ -829,24 +853,53 @@ function registerFirstInHookThread(core, data) {
 function withoutRegisterDeprecation(fn) {
   const realEmitWarning = process.emitWarning;
   let restored = false;
+  let swallowed = null;
   const restore = () => {
     if (restored) return;
     restored = true;
     try { process.emitWarning = realEmitWarning; } catch {}
   };
   try {
+    insideNubRegister = true;
     process.emitWarning = function (warning, ...rest) {
       // Node calls emitWarning(msg, 'DeprecationWarning', 'DEP0205', ...) for the
       // module.register() deprecation. Swallow only that exact code; pass everything
       // else (including any non-DEP0205 deprecation) straight through.
       const code = typeof rest[0] === "object" && rest[0] !== null ? rest[0].code : rest[1];
-      if (code === "DEP0205") return;
+      if (code === "DEP0205") {
+        swallowed = warning;
+        return;
+      }
       return ReflectApply(realEmitWarning, this, [warning, ...rest]);
     };
     return fn();
   } finally {
+    insideNubRegister = false;
     restore();
+    if (swallowed !== null) oweRegisterDeprecation(swallowed);
   }
+}
+
+// Node warns about `module.register()` once per thread, so the warning Nub swallowed
+// above used that once up. The user's first call in the thread raises it instead, as
+// Node would have without Nub's call; Nub's own later calls pass through silently.
+let insideNubRegister = false;
+let owedRegisterDeprecation = null;
+function oweRegisterDeprecation(message) {
+  owedRegisterDeprecation = message;
+  const register = module_.register;
+  if (register.__nubOwesDeprecation) return;
+  const wrapped = function (...args) {
+    if (owedRegisterDeprecation !== null && !insideNubRegister) {
+      const owed = owedRegisterDeprecation;
+      owedRegisterDeprecation = null;
+      process.emitWarning(owed, "DeprecationWarning", "DEP0205");
+    }
+    return ReflectApply(register, this, args);
+  };
+  wrapped.__nubOwesDeprecation = true;
+  try { module_.register = wrapped; } catch {}
+  try { module_.syncBuiltinESMExports(); } catch {}
 }
 
 // Is this error Node's "an async `module.register` loader cannot service a SYNCHRONOUS
@@ -1447,8 +1500,9 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       // ERR_METHOD_NOT_IMPLEMENTED. Recover by loading the module ourselves: read source
       // from disk and derive the format from the URL/extension (the same source-of-truth
       // nub's own transpile path uses), so the synchronous module-job gets real source
-      // instead of crashing. node:/data:/non-file URLs and the no-format case fall through
-      // to a re-throw (we can't synthesize those here). Re-throw anything that isn't the stub.
+      // instead of crashing. A `data:` URL is decoded as Node's default load decodes it;
+      // other non-file URLs and the no-format case fall through to a re-throw (we can't
+      // synthesize those here). Re-throw anything that isn't the stub.
       if (isAsyncLoaderSyncStub(err) && typeof url === "string") {
         // Builtins: hand back the `builtin` format with no source — Node loads them
         // natively (a `node:`-scheme module the default load would have returned builtin for).
@@ -1457,6 +1511,10 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
         }
         if (url.startsWith("file:")) {
           const recovered = loadViaDisk(url, ext, context);
+          if (recovered) return recovered;
+        }
+        if (url.startsWith("data:")) {
+          const recovered = loadDataUrl(url, context);
           if (recovered) return recovered;
         }
       }

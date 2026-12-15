@@ -69,16 +69,31 @@ fn nodes() -> Vec<(String, Option<PathBuf>)> {
 }
 
 /// `node` and `nub` ended the same way and printed the same thing, and `node` succeeded.
+/// Node 26 warns about `module.register()` once per thread that calls it, and Nub's own
+/// call must not use up the warning a user's call in that thread is owed.
 fn assert_matches_node(node: &Output, nub: &Output, what: &str) {
     let detail = format!(
         "{what}\nnode stderr: {}\nnub stderr: {}",
         String::from_utf8_lossy(&node.stderr),
         String::from_utf8_lossy(&nub.stderr)
     );
+    let warnings = |out: &Output| {
+        String::from_utf8_lossy(&out.stderr)
+            .matches("[DEP0205]")
+            .count()
+    };
     assert!(node.status.success(), "{detail}");
     assert_eq!(
-        (nub.status.code(), String::from_utf8_lossy(&nub.stdout)),
-        (node.status.code(), String::from_utf8_lossy(&node.stdout)),
+        (
+            nub.status.code(),
+            String::from_utf8_lossy(&nub.stdout),
+            warnings(nub)
+        ),
+        (
+            node.status.code(),
+            String::from_utf8_lossy(&node.stdout),
+            warnings(node)
+        ),
         "{detail}"
     );
 }
