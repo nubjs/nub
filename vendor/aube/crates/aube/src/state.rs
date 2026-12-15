@@ -200,6 +200,10 @@ pub struct InstallState {
     /// for a local package. The next one must not warm-skip, so that it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_drift_accepted: bool,
+    /// `local_directory_hashes` covers `file:` tarballs. Older state covers
+    /// only directories, so it cannot tell a rebuilt archive apart.
+    #[serde(default)]
+    pub local_archives_hashed: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -254,6 +258,8 @@ struct FreshnessState {
     workspace_selection_recorded: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_drift_accepted: bool,
+    #[serde(default)]
+    local_archives_hashed: bool,
 }
 
 /// `(size, mtime)` snapshot used by `R1` mtime fast path. mtime is
@@ -345,6 +351,7 @@ impl From<&InstallState> for FreshnessState {
             workspace_selection: state.workspace_selection.clone(),
             workspace_selection_recorded: state.workspace_selection_recorded,
             local_drift_accepted: state.local_drift_accepted,
+            local_archives_hashed: state.local_archives_hashed,
         }
     }
 }
@@ -784,6 +791,15 @@ fn check_needs_install_compute(
         return Some("no lockfile found".into());
     }
 
+    // A direct `file:` dependency in older state may be an archive, or hold one.
+    if !state.local_archives_hashed
+        && state
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout.packages.keys().any(|key| key.contains("@file+")))
+    {
+        return Some("local archive fingerprints not recorded".to_string());
+    }
     let Some(local_directory_hashes) = state.local_directory_hashes.as_mut() else {
         return Some("local dependency fingerprints not recorded".to_string());
     };
@@ -1245,6 +1261,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         workspace_selection,
         workspace_selection_recorded: true,
         local_drift_accepted,
+        local_archives_hashed: true,
     };
 
     let fresh_state = FreshnessState::from(&state);
@@ -2976,6 +2993,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            local_archives_hashed: true,
         };
 
         assert_eq!(
@@ -3546,6 +3564,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            local_archives_hashed: true,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
         std::fs::write(install_state_file(&state_path), json).expect("state should write");
@@ -3602,6 +3621,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            local_archives_hashed: true,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
         std::fs::write(install_state_file(&state_path), json).expect("state should write");
@@ -3653,6 +3673,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            local_archives_hashed: true,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
         std::fs::write(install_state_file(&state_path), json).expect("state should write");
@@ -3942,6 +3963,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            local_archives_hashed: true,
         };
         let reformatted = r#"{
   "name": "x",
@@ -4009,6 +4031,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            local_archives_hashed: true,
         };
 
         // Every recorded member matches what is on disk → fresh.
@@ -4091,6 +4114,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            local_archives_hashed: true,
         };
 
         // Every current member was recorded → fresh.
@@ -4152,6 +4176,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            local_archives_hashed: true,
         };
 
         // Root + apps/server both recorded → fresh (no churn on the root).
@@ -4451,6 +4476,7 @@ mod tests {
                 workspace_selection: None,
                 workspace_selection_recorded: true,
                 local_drift_accepted: false,
+                local_archives_hashed: true,
             }
         }
 
