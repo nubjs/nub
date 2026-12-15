@@ -151,6 +151,21 @@
       "worker": true
     },
     {
+      "name": "a pass-through registerHooks() load hook beside a typed .cts entry",
+      "files": {
+        "package.json": "{}",
+        "pre.mjs": "import { registerHooks } from \"node:module\";\nregisterHooks({ load(url, context, nextLoad) { return nextLoad(url, context); } });\n",
+        "main.cts": "const value: string = \"typed\";\nconsole.log(value);\n"
+      },
+      "args": [
+        "--import",
+        "./pre.mjs",
+        "main.cts"
+      ],
+      "stdout": "typed",
+      "since": "22.15.0"
+    },
+    {
       "name": "an entry exporting a function named fetch runs and exits",
       "files": {
         "package.json": "{}",

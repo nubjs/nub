@@ -583,7 +583,10 @@ function nodeLoadValidatorStrict() {
 // where plain `node --import` works. Answer that one failure from disk, beneath every
 // user hook, as `commonjs`, which matches plain Node there: `commonjs-sync` would give a
 // real `require.cache` but dies on a required `.cts`, because this tier has no
-// main-thread require shim. Where the validator is permissive the missing source passes
+// main-thread require shim. Beside a foreign loader on the broken-compose band it has
+// one (`classicRequire`), and the loader worker's missing source asks for that loader,
+// so there the answer is `commonjs-sync`, shown to user hooks as `commonjs` as below.
+// Where the validator is permissive the missing source passes
 // and a hook reading `source` finds nothing, so fill it in, as `commonjs-sync` because
 // plain Node keeps a real `require.cache` on those releases.
 //
@@ -599,7 +602,7 @@ function nodeLoadValidatorStrict() {
 // there. Matching the message is tolerable because this validator exists only on frozen
 // release lines, and a change in its wording fails closed to the crash.
 const ASYNC_TIER_NO_SOURCE = /"source" from the "load" hook but got (undefined|null)\b/;
-function installAsyncTierCjsSource() {
+function installAsyncTierCjsSource(classicRequire = false) {
   if (typeof module_.registerHooks !== "function") return;
   const orig = module_.registerHooks;
   const strict = nodeLoadValidatorStrict();
@@ -641,7 +644,11 @@ function installAsyncTierCjsSource() {
           if (strict && err && err.code === "ERR_INVALID_RETURN_PROPERTY_VALUE" &&
               RegExpPrototypeTest(ASYNC_TIER_NO_SOURCE, err.message) &&
               context.format !== "module" && isFileUrl(url)) {
-            return { format: "commonjs", source: readSource(url), shortCircuit: true };
+            return {
+              format: classicRequire ? "commonjs-sync" : "commonjs",
+              source: readSource(url),
+              shortCircuit: true,
+            };
           }
           throw err;
         }
@@ -655,7 +662,7 @@ function installAsyncTierCjsSource() {
     }]);
     let handle;
     try {
-      handle = strict
+      handle = strict && !classicRequire
         ? ReflectApply(orig, this, arguments)
         : ReflectApply(orig, this, [{ resolve: hooks.resolve, load: showCommonjsFormat(hooks.load) }]);
     } catch (err) {
