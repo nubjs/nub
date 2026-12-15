@@ -459,12 +459,14 @@ fn reaches_builtin(source: &str, is_target: fn(&str) -> bool) -> bool {
     use oxc_allocator::Allocator;
     use oxc_ast::ast::{
         AssignmentExpression, AssignmentTarget, CallExpression, ExportAllDeclaration,
-        ExportNamedDeclaration, Expression, ImportDeclaration, MemberExpression,
-        VariableDeclarator,
+        ExportNamedDeclaration, Expression, IdentifierReference, ImportDeclaration,
+        MemberExpression, VariableDeclarator,
     };
     use oxc_ast_visit::{Visit, walk};
     use oxc_parser::Parser;
+    use oxc_semantic::{Scoping, SemanticBuilder, SymbolId};
     use oxc_span::SourceType;
+    use std::collections::HashSet;
 
     /// A no-substitution template literal is as static as a string literal, and
     /// the minifier emits both.
@@ -506,15 +508,13 @@ fn reaches_builtin(source: &str, is_target: fn(&str) -> bool) -> bool {
     /// `require` under any casing, a name bound to one of those, the three property
     /// names that stand in for one, and the require a `createRequire` call returns —
     /// and leaves `logger.info("cluster")` alone.
-    fn resolves_builtin(callee: &Expression<'_>, aliases: &BTreeSet<String>) -> bool {
+    fn resolves_builtin(callee: &Expression<'_>, aliases: &Aliases<'_>) -> bool {
         match callee.get_inner_expression() {
             // `aliases` is what closes the one shape the name test cannot reach:
             // `const load = require` rebinds it under a name that says nothing, and
             // the emitted chunk then reads `load("child_process")`. See
             // [`require_aliases`].
-            Expression::Identifier(id) => {
-                names_require(&id.name) || aliases.contains(id.name.as_str())
-            }
+            Expression::Identifier(id) => names_require(&id.name) || aliases.contains(id),
             // `createRequire(import.meta.url)("cluster")`: the require is the value a
             // call produced, so the callee is itself a call. ANY call, deliberately.
             // Requiring the inner callee to name `createRequire` was tried and
@@ -545,7 +545,7 @@ fn reaches_builtin(source: &str, is_target: fn(&str) -> bool) -> bool {
 
     struct Visitor<'s> {
         is_target: fn(&str) -> bool,
-        aliases: &'s BTreeSet<String>,
+        aliases: &'s Aliases<'s>,
         found: bool,
     }
 
@@ -587,8 +587,31 @@ fn reaches_builtin(source: &str, is_target: fn(&str) -> bool) -> bool {
         }
     }
 
-    /// Every local name this chunk binds to a require, directly or through another
-    /// such name.
+    fn symbol_of(scoping: &Scoping, id: &IdentifierReference<'_>) -> Option<SymbolId> {
+        id.reference_id
+            .get()
+            .and_then(|reference| scoping.get_reference(reference).symbol_id())
+    }
+
+    /// The bindings this chunk makes a require. See [`require_aliases`].
+    struct Aliases<'s> {
+        scoping: &'s Scoping,
+        symbols: HashSet<SymbolId>,
+        /// A name assigned with no declaration in scope has no symbol to key on.
+        globals: BTreeSet<String>,
+    }
+
+    impl Aliases<'_> {
+        fn contains(&self, id: &IdentifierReference<'_>) -> bool {
+            match symbol_of(self.scoping, id) {
+                Some(symbol) => self.symbols.contains(&symbol),
+                None => self.globals.contains(id.name.as_str()),
+            }
+        }
+    }
+
+    /// Every binding this chunk makes a require, directly or through another such
+    /// binding.
     ///
     /// `resolves_builtin` recognizes a require by its NAME, which covers every
     /// renaming that keeps the word — `__require`, `require$1`, `__nubCjsRequire`.
@@ -599,23 +622,33 @@ fn reaches_builtin(source: &str, is_target: fn(&str) -> bool) -> bool {
     /// substring search it was caught by accident, because the specifier's own
     /// letters were in the file.
     ///
+    /// Keyed by SYMBOL, not by name, because the minifier reuses short names in
+    /// every scope. Each CommonJS wrapper opens `let e = __nubCjsRequire`, and a
+    /// setter elsewhere in the same chunk read `function (e) { La = e }`; keyed by
+    /// name, that made every `La` in the chunk a require, Nub's own bundled
+    /// `getBuiltin("node:child_process")` included, and an edit that moved the
+    /// minifier's names was enough to decline the single-executable container.
+    ///
     /// One pass in source order is enough for the chained case. A binding can only
     /// alias a name declared before it — the reverse is a temporal-dead-zone error
     /// at run time — so `const a = require; const b = a;` adds `a` before `b` is
     /// reached, and nothing needs a second pass.
-    fn require_aliases(program: &oxc_ast::ast::Program<'_>) -> BTreeSet<String> {
-        struct Collect {
-            names: BTreeSet<String>,
+    fn require_aliases<'s>(
+        program: &oxc_ast::ast::Program<'_>,
+        scoping: &'s Scoping,
+    ) -> Aliases<'s> {
+        struct Collect<'s> {
+            aliases: Aliases<'s>,
         }
 
-        impl Collect {
+        impl Collect<'_> {
             /// Whether an initializer hands back a require: the builtin under any
-            /// name the bundler gave it, one of the property spellings, or a name
-            /// already known to be one.
+            /// name the bundler gave it, one of the property spellings, or a
+            /// binding already known to be one.
             fn is_require(&self, expr: &Expression<'_>) -> bool {
                 match expr.get_inner_expression() {
                     Expression::Identifier(id) => {
-                        names_require(&id.name) || self.names.contains(id.name.as_str())
+                        names_require(&id.name) || self.aliases.contains(id)
                     }
                     other => other
                         .as_member_expression()
@@ -623,15 +656,22 @@ fn reaches_builtin(source: &str, is_target: fn(&str) -> bool) -> bool {
                         .is_some_and(|property| matches!(property, "require" | "createRequire")),
                 }
             }
+
+            fn add(&mut self, symbol: Option<SymbolId>, name: &str) {
+                match symbol {
+                    Some(symbol) => self.aliases.symbols.insert(symbol),
+                    None => self.aliases.globals.insert(name.to_string()),
+                };
+            }
         }
 
-        impl<'a> Visit<'a> for Collect {
+        impl<'a> Visit<'a> for Collect<'_> {
             fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
                 if let Some(init) = &it.init
                     && self.is_require(init)
-                    && let Some(name) = it.id.get_identifier_name()
+                    && let Some(binding) = it.id.get_binding_identifier()
                 {
-                    self.names.insert(name.to_string());
+                    self.add(binding.symbol_id.get(), &binding.name);
                 }
                 walk::walk_variable_declarator(self, it);
             }
@@ -640,17 +680,21 @@ fn reaches_builtin(source: &str, is_target: fn(&str) -> bool) -> bool {
                 if self.is_require(&it.right)
                     && let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
                 {
-                    self.names.insert(id.name.to_string());
+                    self.add(symbol_of(self.aliases.scoping, id), &id.name);
                 }
                 walk::walk_assignment_expression(self, it);
             }
         }
 
         let mut collect = Collect {
-            names: BTreeSet::new(),
+            aliases: Aliases {
+                scoping,
+                symbols: HashSet::new(),
+                globals: BTreeSet::new(),
+            },
         };
         collect.visit_program(program);
-        collect.names
+        collect.aliases
     }
 
     let allocator = Allocator::default();
@@ -658,7 +702,8 @@ fn reaches_builtin(source: &str, is_target: fn(&str) -> bool) -> bool {
     if parsed.panicked {
         return false;
     }
-    let aliases = require_aliases(&parsed.program);
+    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+    let aliases = require_aliases(&parsed.program, semantic.scoping());
     let mut visitor = Visitor {
         is_target,
         aliases: &aliases,
@@ -1035,6 +1080,36 @@ mod tests {
             sea_decline_of("const load = makeLoader;load(\"child_process\");"),
             None,
             "a name bound to something that is not a require resolves nothing"
+        );
+        assert_eq!(
+            sea_decline_of("load = require;load(\"child_process\").fork(m);"),
+            Some(Decline::ChildProcessReentry),
+            "a global assigned with no declaration is an alias too"
+        );
+    }
+
+    /// The minifier reuses short names in every scope, so an alias is a binding and
+    /// never a letter. Nub's own bundled runtime has this shape: `e` is a require in
+    /// one CommonJS wrapper and a parameter in another, and the `La` the second
+    /// assigns is not the `La` the third calls.
+    #[test]
+    fn an_alias_is_a_binding_and_not_a_name_the_minifier_reused() {
+        assert_eq!(
+            sea_decline_of(
+                "var a=(function(){let e=__nubCjsRequire;return e(`node:fs`)});\
+                 var b=(function(){let La=null;function s(e){La=e}return s});\
+                 var c=(function(){let La=g;La(`node:child_process`)});"
+            ),
+            None,
+            "a require bound in one scope makes nothing else of its name a require"
+        );
+        assert_eq!(
+            sea_decline_of(
+                "var a=(function(){let e=__nubCjsRequire;\
+                 return function(){let La=e;La(`node:child_process`).fork(m)}});"
+            ),
+            Some(Decline::ChildProcessReentry),
+            "an alias of the require in a scope nested inside it still declines"
         );
     }
 
