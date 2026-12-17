@@ -11,10 +11,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { parseArgs, jobScript as rawJobScript, instanceCreateArgs, filterSourceFiles, rsyncPushArgs, placementCandidates, isStray, remoteJobCommand, sshArgs, sshCommand, vmKeyPath, bootReason, finishedJobExitCode, readProject } from "./remote-build.ts";
+import { dirname, join } from "node:path";
+import { parseArgs, jobScript as rawJobScript, instanceCreateArgs, filterSourceFiles, rsyncPushArgs, placementCandidates, isStray, remoteJobCommand, sshArgs, sshCommand, vmKeyPath, bootReason, finishedJobExitCode, readProject, planSync, parsePoll, pollCommand } from "./remote-build.ts";
 
 void test("builders require exactly one valid project ID in the clone's local config", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "nub-builder-"));
@@ -67,12 +67,14 @@ void test("placement does not duplicate the preferred machine when it is also a 
 // macOS ships openrsync (2.6.9-compatible). An rsync-3.x-only flag fails the entire sync,
 // and it cost a full image bake to find. This pins the flag set to what 2.6.9 accepts.
 void test("rsync push uses no rsync-3.x-only flags (macOS ships openrsync 2.6.9)", () => {
-  const args = rsyncPushArgs("/tmp/list.txt", "/src", "1.2.3.4", "ssh -i k");
+  const args = rsyncPushArgs("/tmp/list.txt", "/src", "1.2.3.4", "src/", "ssh -i k");
   for (const banned of ["--delete-missing-args", "--info", "--outbuf", "--mkpath", "--atimes"]) {
     assert.ok(!args.includes(banned), `${banned} is rsync 3.x only and breaks on macOS`);
   }
   assert.ok(args.some((a) => a.startsWith("--files-from=")), "must use the allowlist, not an --exclude blocklist");
   assert.ok(!args.some((a) => a.startsWith("--exclude")), "a blocklist makes rsync walk ~99 GB of gitignored tree and time out");
+  assert.ok(args.includes("--stats"), "upload() counts the bytes --stats reports");
+  assert.ok(args.includes("--bwlimit=96"), "each upload slot is capped at 96 KiB/s");
 });
 
 void test("parseArgs defaults to a spot clippy run with fanout 1", () => {
@@ -210,7 +212,7 @@ void test("the remote job runs from a FILE, never from stdin", () => {
 });
 
 void test("filterSourceFiles drops entries missing from the worktree and de-dupes the union", () => {
-  const listed = ["a.rs", "gone.rs", "a.rs", "tests/node-suite/x.js", "b.rs"].join("\n");
+  const listed = ["a.rs", "gone.rs", "a.rs", "tests/node-suite/x.js", "b.rs"];
   const out = filterSourceFiles(listed, (f) => f !== "gone.rs");
   assert.deepEqual(out, ["a.rs", "b.rs"], "a deleted-but-tracked file aborts the whole rsync");
 });
@@ -263,7 +265,7 @@ void test("reap treats only VMs older than the bake TTL as stray", () => {
 
 void test("filterSourceFiles drops the node-suite submodule and keeps everything else", () => {
   const out = filterSourceFiles(
-    ["Cargo.toml", "crates/nub-cli/src/main.rs", "tests/node-suite/test/x.js", "tests/pnp/run.sh", ""].join("\n"),
+    ["Cargo.toml", "crates/nub-cli/src/main.rs", "tests/node-suite", "tests/node-suite/test/x.js", "tests/pnp/run.sh", ""],
   );
   assert.deepEqual(out, ["Cargo.toml", "crates/nub-cli/src/main.rs", "tests/pnp/run.sh"]);
 });
@@ -401,7 +403,12 @@ void test("every ssh spawn uses sshArgs, and gcloud only ever runs through keywa
   const spawns = [...src.matchAll(/execFile(?:Async)?\(\s*"ssh",\s*\[([^\]]*)\]/g)];
   assert.ok(spawns.length >= 3, `found only ${spawns.length} ssh spawns — the parse broke`);
   for (const [, argList] of spawns) assert.match(argList, /\.\.\.sshArgs\(key\)/, `ssh spawned without sshArgs: [${argList}]`);
-  assert.match(src, /rsyncPushArgs\([^)]*sshCommand\(key\)\)/, "rsync's -e must come from sshCommand");
+  // Every push to a VM takes its -e from sshCommand and goes through upload(): a slot, --bwlimit,
+  // and the byte count the ceiling holds. The definition's parameter list holds type annotations.
+  const pushes = [...src.matchAll(/rsyncPushArgs\(([^)]*)\)/g)].filter((m) => !m[1].includes(":"));
+  assert.ok(pushes.length >= 3, `found only ${pushes.length} rsync pushes — the parse broke`);
+  for (const [, argList] of pushes) assert.match(argList, /sshCommand\(key$/, `rsync's -e must come from sshCommand: (${argList})`);
+  assert.equal([...src.matchAll(/upload\(rsyncPushArgs\(/g)].length, pushes.length, "an rsync push that skips upload() escapes the slots and the ceiling");
   assert.doesNotMatch(src, /\.\.\.SSH_OPTS,\s*`/, "a bare SSH_OPTS spread skips IdentityAgent=none");
   assert.doesNotMatch(src, /execFile(?:Async|Sync)?\(\s*"gcloud"/, "gcloud must run as `keyward -- gcloud`");
   assert.match(src, /execFileAsync\("keyward", full/);
@@ -418,4 +425,105 @@ void test("--attach reports a finished job with its own code, never the still-ru
   assert.equal(finishedJobExitCode("0"), 0);
   assert.equal(finishedJobExitCode("101"), 101);
   assert.equal(finishedJobExitCode("75"), 1, "a job's own 75 must not read as still running");
+});
+
+// The delta sync, end to end with no VM: a base commit, a worktree edited every way a thread edits
+// one, planned as a job plans it, then applied as a VM applies it, from a `file://` fetch in place of
+// GitHub. The manifest is the proof a job relies on, so this pins both halves: the delta hashes as a
+// full sync does, and a difference the delta missed would fail the job rather than build a wrong tree.
+// `--self-test` runs the same on the real tree, with rsync and the upload slots, on the dev machine.
+void test("a delta applied as a VM applies it hashes as a full sync does, and a planted difference does not", (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "nub-sync-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const repo = join(tmp, "repo");
+  mkdirSync(repo);
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], {
+      cwd: repo,
+      encoding: "utf8",
+      env: { ...process.env, GIT_COMMON_DIR: undefined, GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_INDEX_FILE: undefined },
+    }).trim();
+  const put = (path: string, body: string) => {
+    mkdirSync(dirname(join(repo, path)), { recursive: true });
+    writeFileSync(join(repo, path), body);
+  };
+  git("init", "-q");
+  put(".gitignore", "/target/\n");
+  for (const f of ["committed.txt", "staged.txt", "unstaged.txt", "removed.txt", "mode.sh", "becomes-link.txt", "untouched.txt"]) put(f, `${f}\n`);
+  for (const f of ["gone/a.txt", "gone/b.txt", "gone/deeper/c.txt"]) put(f, `${f}\n`);
+  git("add", "-A");
+  // Where nub's submodule sits: a gitlink, which checks out on the VM as an empty directory.
+  git("update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},tests/node-suite`);
+  git("commit", "-q", "--no-verify", "-m", "base");
+  const base = git("rev-parse", "HEAD");
+  git("remote", "add", "origin", "git@github.com:nubjs/nub.git");
+  git("update-ref", "refs/remotes/origin/main", base);
+
+  put("committed.txt", "committed.txt\na commit GitHub lacks\n");
+  git("commit", "-q", "--no-verify", "-am", "head");
+  put("staged.txt", "staged.txt\nstaged\n");
+  git("add", "staged.txt");
+  put("unstaged.txt", "unstaged.txt\nunstaged\n");
+  rmSync(join(repo, "removed.txt"));
+  rmSync(join(repo, "gone"), { recursive: true });
+  chmodSync(join(repo, "mode.sh"), 0o755);
+  rmSync(join(repo, "becomes-link.txt"));
+  symlinkSync("untouched.txt", join(repo, "becomes-link.txt"));
+  put("new/deeper/note.txt", "an untracked file\n");
+  put("target/ignored.bin", "ignored\n");
+
+  const plan = planSync(repo, join(tmp, "plan"), join(tmp, "up"), "delta");
+  assert.equal(plan.base, base, "the base is where HEAD meets origin/main");
+  assert.deepEqual([...plan.send].sort(), ["becomes-link.txt", "committed.txt", "mode.sh", "new/deeper/note.txt", "staged.txt", "unstaged.txt"]);
+  assert.deepEqual([...plan.deleted].sort(), ["gone/a.txt", "gone/b.txt", "gone/deeper/c.txt", "removed.txt"], "a gitlink is no file to delete");
+  assert.ok(!plan.files.includes("target/ignored.bin") && !plan.files.includes("tests/node-suite"));
+
+  const home = join(tmp, "home");
+  cpSync(join(tmp, "up"), home, { recursive: true });
+  const vm = (...args: string[]) => execFileSync("bash", ["sync/sync.sh", ...args], { cwd: home, env: { ...process.env, HOME: home }, encoding: "utf8" }).trim();
+  assert.equal(vm("base", base, `file://${join(repo, ".git")}`), "base");
+  // What rsync -a does with the send list: content, mode and symlinks.
+  for (const f of plan.send) {
+    const from = join(repo, f);
+    const to = join(home, "src", f);
+    mkdirSync(dirname(to), { recursive: true });
+    rmSync(to, { force: true });
+    if (lstatSync(from).isSymbolicLink()) symlinkSync(readlinkSync(from), to);
+    else {
+      copyFileSync(from, to);
+      chmodSync(to, lstatSync(from).mode & 0o777);
+    }
+  }
+  assert.equal(vm("verify"), plan.hash, "the VM's tree must hash as a full sync of the worktree does");
+  appendFileSync(join(home, "src", "untouched.txt"), "\n");
+  assert.notEqual(vm("verify"), plan.hash, "a byte the delta did not carry must fail the job");
+  assert.equal(vm("base", base, `file://${join(repo, ".git")}`), "base");
+  mkdirSync(join(home, "src", "left-behind"));
+  assert.notEqual(vm("verify"), plan.hash, "an empty directory a full sync would not make must fail the job");
+
+  // A base the remote cannot serve leaves an empty tree for the whole-tree upload.
+  assert.equal(vm("base", "0".repeat(40), `file://${join(repo, ".git")}`), "nobase");
+  assert.deepEqual(execFileSync("ls", ["-A", join(home, "src")], { encoding: "utf8" }), "");
+});
+
+void test("a sync with no base GitHub has sends the whole tree", (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "nub-sync-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  writeFileSync(join(repo, "a.txt"), "a\n");
+  const plan = planSync(repo, join(repo, ".plan"), join(repo, ".up"), "delta");
+  assert.equal(plan.base, "");
+  assert.match(plan.why, /origin is unset/);
+  assert.deepEqual(plan.send, plan.files);
+});
+
+// One ssh per poll reads the rc and then the log. A poll that lands mid-write must hold back the
+// partial last line until the next poll; a poll that sees the rc has the whole log and prints it all.
+void test("an --attach poll holds back a partial line until the job has finished", () => {
+  assert.match(pollCommand(41), /cat \$HOME\/remote-build-job\.rc.*; tail -n \+42 \$HOME\/remote-build-job\.log/);
+  assert.deepEqual(parsePoll("rc=\none\ntwo\npart"), { rc: "", lines: ["one", "two"] });
+  assert.deepEqual(parsePoll("rc=\none\n"), { rc: "", lines: ["one"] });
+  assert.deepEqual(parsePoll("rc=\n"), { rc: "", lines: [] });
+  assert.deepEqual(parsePoll("rc=0\none\nlast"), { rc: "0", lines: ["one", "last"] });
+  assert.deepEqual(parsePoll("rc=101\none\n"), { rc: "101", lines: ["one"] });
 });

@@ -31,6 +31,7 @@ nub scripts/remote-build.ts --job adhoc --script f.sh    # build nub, then run Y
 nub scripts/remote-build.ts --fanout 10 --job clippy     # 10 builders at once
 nub scripts/remote-build.ts --reap                       # delete stray builder VMs
 nub scripts/remote-build.ts --build-image                # re-bake the golden image (rare)
+nub scripts/remote-build.ts --self-test                  # check the sync locally; no VM, nothing sent
 ```
 
 **Driving this from an agent harness? Use `--detach`, then `--attach`.** A foreground run is
@@ -64,6 +65,22 @@ Each VM gets a new ed25519 key at `~/.cache/nub/remote-build/projects/<project>/
 - **Offer only the VM’s key.** Use `-o IdentitiesOnly=yes -o IdentityAgent=none -i <key>` for manual SSH and rsync connections, just as the script does.
 - **`--reap` also sweeps leftover keys**: any key directory older than 90 minutes whose VM is no longer listed (a `--keep` run, or a launcher SIGKILLed before its delete).
 
+## What a job uploads
+
+Every job's upload leaves through the dev machine's one upload link, which everything else on the machine shares. So the VM takes the tree from GitHub, and the machine sends only what differs.
+
+- **The base is where `HEAD` meets `origin/main`.** The VM fetches it shallowly into `~/base.git`, outside the tree, and checks it out into `~/src`. The machine sends commits since, staged and unstaged edits, and untracked files that aren't ignored. The VM deletes the base's paths the tree lacks.
+- **Both sides hash a manifest before the job starts.** It covers every path, its kind (file, executable, symlink, empty directory) and its content. A mismatch fails the job and names the paths.
+- **A base GitHub can't serve sends the whole tree.** This happens when origin isn't `nubjs/nub` or `HEAD` shares no commit with `origin/main`. `--full-sync` forces it.
+- **Every upload runs in one of 4 slots, at 96 KiB/s each.** The slots are `lockf` locks on files in `~/.cache/remote-build-upload-slots/`, shared with other projects' remote-build scripts, so the cap is machine-wide. The kernel frees a slot when its holder exits. Never delete those files: one removed while held lets a second upload into its slot.
+- **Each sync fails if rsync sends more than its plan named.** The log line `… sent from this machine` gives the bytes.
+
+A whole-tree sync is 3,741 files, 139 MB raw and about 50 MB compressed. A worktree a few edits from `main` sends a few kilobytes.
+
+After changing the sync, run `--self-test`. It needs no VM and sends nothing. It plans and applies two worktrees of `origin/main`, one with a thread's kind of edits and one merge batch, and checks that each plans at most 256 KB and hashes as a full sync does. It also checks that the slots hold under contention. `scripts/remote-build.test.mts` checks the same delta on a synthetic repository in CI.
+
+`--attach` polls the job over one SSH connection per poll.
+
 ## What goes remote, and what must NOT
 
 Measured, `n2-standard-16` vs the Mac:
@@ -83,7 +100,7 @@ Measured, `n2-standard-16` vs the Mac:
 
 ## Gotchas
 
-- **macOS ships openrsync ("2.6.9 compatible"), not rsync 3.x.** Any 3.x-only flag fails the whole sync. Sync uses a `--files-from` **allowlist** built from `git ls-files`; an `--exclude` blocklist makes rsync walk ~99 GB of gitignored tree and time out at 120s.
+- **macOS ships openrsync ("2.6.9 compatible"), not rsync 3.x.** Any 3.x-only flag fails the whole sync. Sync uses a `--files-from` **allowlist** built from `git ls-files`; an `--exclude` blocklist makes rsync walk ~99 GB of gitignored tree and time out at 120s. The VM deletes stale paths itself, so no rsync deletion flag is needed.
 - **A builder can silently degrade the binary three ways** — `aube-resolver/build.rs` ships an *empty primer* (falling back to network packument fetches, exit 0) if `node` is missing, if `generate-primer.mjs` fails to spawn, or if it exits non-zero. The job script’s `command -v node` check catches only the first, and that is deliberate: it does **not** set `AUBE_REQUIRE_PRIMER=1`. That guard protects a *shipped binary*, which is why `release.yml` sets it and `ci.yml` does not — a lint or test gate ships nothing. Setting it here made every remote job die in `build.rs`, because the primer JSON is gitignored (so the `git ls-files`-driven sync cannot carry it) and regenerating it needs the networked registry crawl only the release pipeline runs.
 - **Under `--all-features`, `crates/nub-core/build.rs` panics** unless `runtime/addons/nub-native.node` is staged AND the vendored `runtime/node_modules` are present. The job script stages a placeholder addon and grants `NUB_ALLOW_INCOMPLETE_RUNTIME=1`, as CI's clippy job does — a gate ships nothing, so it opts out rather than vendoring npm packages onto the builder. The image bake carries the same grant; without it the warm-up legs fail best-effort and publish a cold image.
 - **`cmake` is mandatory** on the builder — `libz-ng-sys` fails ~35s in without it.

@@ -44,11 +44,16 @@
 // launcher, and is not reaped by the harness. `--detach` is not that: it detaches on the
 // disposable REMOTE VM, which is single-purpose and carries layer 2's hard TTL, so a forgotten
 // job cannot outlive it or contend with anything here. See the DETACHED MODE block below.
+//
+// THE UPLOAD IS THE OTHER SHARED RESOURCE. Every byte a job sends leaves through this
+// machine's one upload link, so a job takes its tree from GitHub and sends only what differs
+// from it, under a machine-wide bandwidth cap. See WHAT A JOB UPLOADS below.
 
-import { execFile, execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
@@ -147,6 +152,9 @@ Options:
   --machine <type>   GCE machine type (default: ${MACHINE_TYPE}).
   --on-demand        Use on-demand rather than spot provisioning.
   --keep             Do not delete the VM on exit (debugging; it still self-deletes at ${MAX_RUN}).
+  --full-sync        Send the whole tree from this machine rather than fetching its base from GitHub.
+  --self-test        Check the sync here, with no VM and nothing sent, then exit. Run it after
+                     changing the sync.
   --build-image      Bake the golden image, then exit.
   --reap             Delete builder VMs older than 90m (definitionally stray), then exit.
   --reap-all         Delete EVERY builder VM, including live ones owned by other agents.
@@ -177,6 +185,8 @@ export function parseArgs(argv: string[]) {
     machine: MACHINE_TYPE,
     onDemand: false,
     keep: false,
+    fullSync: false,
+    selfTest: false,
     buildImage: false,
     reap: false,
     reapAll: false,
@@ -196,6 +206,8 @@ export function parseArgs(argv: string[]) {
     else if (v === "--machine") a.machine = argv[++i];
     else if (v === "--on-demand") a.onDemand = true;
     else if (v === "--keep") a.keep = true;
+    else if (v === "--full-sync") a.fullSync = true;
+    else if (v === "--self-test") a.selfTest = true;
     else if (v === "--build-image") a.buildImage = true;
     else if (v === "--reap") a.reap = true;
     else if (v === "--reap-all") a.reapAll = true;
@@ -463,45 +475,301 @@ async function deleteInstance(name: string, zone: string) {
   }
 }
 
-// rsync MUST be driven by an ALLOWLIST built from `git ls-files`. An --exclude blocklist
-// makes rsync walk the entire ~99 GB working tree (target/, node_modules/, .repos/) just to
-// decide what to skip, and it times out. The allowlist never touches those paths at all:
-// measured 2.2s for the full ~107 MB payload, 0.8s for a few-file delta.
-// tests/node-suite is a populated submodule (~795 MB) and is dropped explicitly.
-// `git ls-files` alone lists the INDEX. Two failure modes follow, and the first is the
-// worst output a build tool can produce: an unstaged NEW file is never synced, so the
-// remote lints/builds a tree WITHOUT your change and reports success. The second: a
-// tracked file deleted in the worktree is still listed, and rsync aborts the entire sync
-// when it cannot open it. So union in untracked-but-not-ignored files, and drop entries
-// that no longer exist (openrsync 2.6.9 has no --ignore-missing-args).
-export function filterSourceFiles(lsFilesOutput: string, exists: (f: string) => boolean = () => true) {
-  const seen = new Set<string>();
-  return lsFilesOutput
-    .split("\n")
-    .filter((f) => f && !f.startsWith("tests/node-suite"))
-    .filter((f) => (seen.has(f) ? false : (seen.add(f), true)))
-    .filter((f) => exists(f));
+// WHAT A JOB UPLOADS. Every byte a job sends leaves through this machine's one upload link,
+// which pages, SSH sessions and every other agent's jobs share. Sending the whole tracked tree
+// (3,741 files, 139 MB, about 50 MB once rsync compresses it) from dozens of jobs at once kept
+// that link full for most of an hour. So a VM takes its tree from GitHub, over Google's network,
+// and this machine sends only what differs:
+//   - The base is where HEAD meets origin/main, a commit GitHub has, since main is never
+//     rewritten. The VM fetches it shallowly into ~/base.git, outside the tree, so ~/src holds
+//     no .git, as a full sync left none, and checks it out into ~/src.
+//   - This machine sends the paths that differ from the base: commits since, staged and
+//     unstaged edits, and untracked files that are not ignored. The VM deletes the base's paths
+//     this tree lacks, then the directories that leaves empty.
+//   - Before the job starts, both sides hash a manifest of the tree, every path with its kind
+//     and content: this machine's over exactly what a full sync sends, the VM's over every path
+//     ~/src holds. A mismatch fails the job and names the paths.
+//   - A base GitHub cannot serve sends the whole tree, as every job did before; so does
+//     --full-sync.
+// Two checks keep it small. Each sync counts what rsync reports sending and fails past what its
+// plan named, so a later change cannot quietly go back to sending the whole tree. And
+// `--self-test` holds the common case to COMMON_CASE_BUDGET and proves the delta hashes as a
+// full sync does, with no VM.
+//
+// The file list is an ALLOWLIST from `git ls-files`. An --exclude blocklist makes rsync walk
+// the whole ~99 GB working tree (target/, node_modules/, .repos/) to decide what to skip, and it
+// times out. `git ls-files` alone lists the INDEX, so an unstaged NEW file would never be synced
+// and the remote would build a tree WITHOUT the change and report success: untracked files that
+// are not ignored are unioned in. A tracked file deleted in the worktree is dropped, since rsync
+// aborts the whole sync when it cannot open one (openrsync 2.6.9 has no --ignore-missing-args).
+// tests/node-suite is a populated submodule (~795 MB) no job reads, and is dropped too.
+export function filterSourceFiles(listed: string[], exists: (f: string) => boolean = () => true) {
+  return [...new Set(listed)].filter((f) => f && !f.startsWith("tests/node-suite") && exists(f));
 }
 
-// macOS ships openrsync ("rsync version 2.6.9 compatible"), NOT rsync 3.x, so any
-// 3.x-only flag fails the whole sync — `--delete-missing-args` cost a full image bake
-// before this was caught. No deletion flag is needed anyway: every builder boots fresh
-// from the golden image, whose bake removes ~/src, so there is never anything stale on
-// the far side to delete. Keep this list 2.6.9-safe.
-export function rsyncPushArgs(listFile: string, source: string, ip: string, sshCmd: string) {
-  return ["-az", `--files-from=${listFile}`, "-e", sshCmd, `${source}/`, `${SSH_USER}@${ip}:~/src/`];
+const REPO_URL = "https://github.com/nubjs/nub";
+// What rsync sends past the files themselves: its protocol, and its file list.
+const RSYNC_OVERHEAD = 64 * 1024;
+const RSYNC_PER_FILE = 256;
+// The most a job plans to send in the common case, a worktree a few edits from a commit GitHub
+// has. `--self-test` holds both of its cases to it.
+const COMMON_CASE_BUDGET = 256 * 1024;
+// Every upload runs under --bwlimit in one of UPLOAD_SLOTS slots, so all of them together stay
+// under 4 × 96 = 384 KiB/s and interactive traffic keeps the rest of the link. A delta holds a
+// slot for a second or two. The slot directory is outside nub's own state on purpose: other
+// projects' remote builds over the same link take the same slots, which makes the cap
+// machine-wide, so keep the path, the count and the rate in step with theirs.
+const UPLOAD_KIBPS = 96;
+const UPLOAD_SLOTS = 4;
+const UPLOAD_SLOT_DIR = join(homedir(), ".cache", "remote-build-upload-slots");
+// What every sync sends first, from the plan's `up` directory into the VM's $HOME.
+const SYNC_CONTROL = ["sync/sync.sh", "sync/manifest.mjs", "sync/deleted"];
+
+// The VM's half of a sync, run from $HOME. src/ is the tree; sync/ holds what this machine sent.
+export const SYNC_SH = String.raw`#!/usr/bin/env bash
+# base <commit> <url>: check the commit out into src/ from a shallow fetch into base.git/, outside
+# the tree, then delete what sync/deleted lists and the directories that leaves empty. Prints
+# base, or nobase (and leaves src/ empty) when the fetch fails.
+# verify: print the hash of src/'s manifest, and write the manifest to sync/vm-manifest.txt.
+set -euo pipefail
+cd "$HOME"
+case "$1" in
+  base)
+    rm -rf src base.git base.index
+    mkdir src
+    git init -q --bare base.git
+    limit=""
+    if command -v timeout > /dev/null; then limit="timeout 300"; fi
+    if ! $limit git --git-dir=base.git fetch -q --depth=1 --no-tags "$3" "$2" 2> sync/fetch.log; then
+      echo nobase
+      cat sync/fetch.log >&2
+      rm -rf src base.git
+      mkdir src
+      exit 0
+    fi
+    GIT_DIR=base.git GIT_WORK_TREE=src GIT_INDEX_FILE="$HOME/base.index" git read-tree "$2"
+    GIT_DIR=base.git GIT_WORK_TREE=src GIT_INDEX_FILE="$HOME/base.index" git checkout-index -a -f
+    rm -f base.index
+    while IFS= read -r -d '' path; do rm -f -- "src/$path"; done < sync/deleted
+    # Also takes the submodule's gitlink, which checks out as an empty directory a full sync never makes.
+    find src -mindepth 1 -type d -empty -delete
+    echo base
+    ;;
+  verify)
+    node sync/manifest.mjs src sync/vm-manifest.txt
+    ;;
+esac
+`;
+
+// One manifest, run by node on both sides: here over the paths a full sync would send, on the VM
+// over every path its tree holds, empty directories included, which a full sync never makes. Each
+// line is a path's kind (f a file, x an executable one, l a symlink, d an empty directory), the
+// SHA-256 of its content or link target, and the path, sorted. It writes the manifest to argv[3]
+// and prints its hash.
+export const MANIFEST_MJS = String.raw`import { createHash } from "node:crypto";
+import { lstatSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const [root, out, list] = process.argv.slice(2);
+const sha = (data) => createHash("sha256").update(data).digest("hex");
+const paths = [];
+const walk = (rel) => {
+  const entries = readdirSync(join(root, rel), { withFileTypes: true });
+  if (rel && !entries.length) paths.push(rel);
+  for (const e of entries) (e.isDirectory() ? walk : (p) => paths.push(p))(rel ? rel + "/" + e.name : e.name);
+};
+if (list) paths.push(...readFileSync(list, "utf8").split("\0").filter(Boolean));
+else walk("");
+const lines = [...new Set(paths)].sort().map((p) => {
+  const full = join(root, p);
+  const st = lstatSync(full);
+  if (st.isSymbolicLink()) return "l " + sha(readlinkSync(full)) + " " + p;
+  if (st.isDirectory()) return "d " + sha("") + " " + p;
+  return (st.mode & 0o100 ? "x " : "f ") + sha(readFileSync(full)) + " " + p;
+});
+const text = lines.join("\n") + "\n";
+writeFileSync(out, text);
+process.stdout.write(sha(text) + "\n");
+`;
+
+export type SyncPlan = { base: string; why: string; files: string[]; send: string[]; deleted: string[]; filesBytes: number; sendBytes: number; hash: string };
+
+const nulList = (out: string) => out.split("\0").filter(Boolean);
+
+function bytesOf(root: string, paths: string[]) {
+  let total = 0;
+  for (const p of paths) total += lstatSync(join(root, p)).size;
+  return total;
 }
 
-function syncSource(source: string, ip: string, key: string) {
-  const listed = sh("git", ["ls-files", "--cached", "--others", "--exclude-standard", "--deduplicate"], { cwd: source });
-  const files = filterSourceFiles(listed, (f) => existsSync(join(source, f)));
-  const listFile = join(tmpdir(), `remote-build-files-${process.pid}-${Math.random().toString(36).slice(2)}.txt`);
-  writeFileSync(listFile, files.join("\n") + "\n");
+const kb = (bytes: number) => (bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(bytes / 1024)} KB`);
+
+function git(source: string, args: string[]) {
+  return sh("git", args, { cwd: source, stdio: ["ignore", "pipe", "pipe"] });
+}
+
+// None when origin is not nub's repository on GitHub or HEAD shares no commit with origin/main:
+// the base must be a commit the VM can fetch from REPO_URL.
+export function findBase(source: string): { base: string; why: string } {
+  let origin = "";
   try {
-    sh("rsync", rsyncPushArgs(listFile, source, ip, sshCommand(key)));
-  } finally {
-    rmSync(listFile, { force: true });
+    origin = git(source, ["remote", "get-url", "origin"]).trim();
+  } catch {}
+  if (!/github\.com[/:]nubjs\/nub(\.git)?\/?$/.test(origin)) return { base: "", why: `origin is ${origin || "unset"}, not ${REPO_URL}` };
+  try {
+    return { base: git(source, ["merge-base", "HEAD", "refs/remotes/origin/main"]).trim(), why: "" };
+  } catch {
+    return { base: "", why: "HEAD shares no commit with origin/main" };
   }
+}
+
+// What a sync of `source` sends. `dir` gets the lists rsync reads and this side's manifest; `up`,
+// which goes to the VM's $HOME, gets SYNC_CONTROL.
+export function planSync(source: string, dir: string, up: string, mode: "delta" | "full"): SyncPlan {
+  for (const d of [dir, join(up, "sync")]) {
+    rmSync(d, { recursive: true, force: true });
+    mkdirSync(d, { recursive: true });
+  }
+  const files = filterSourceFiles(
+    nulList(git(source, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"])),
+    (f) => lstatSync(join(source, f), { throwIfNoEntry: false }) !== undefined,
+  );
+  const { base, why } = mode === "full" ? { base: "", why: "--full-sync" } : findBase(source);
+  let send = files;
+  let deleted: string[] = [];
+  if (base) {
+    const listed = new Set(files);
+    // A path git counts as unchanged from the base is not sent; the manifest proves it. Submodules
+    // are ignored: diffing tests/node-suite would walk its whole checkout, and none of it is sent.
+    const changed = new Set([
+      ...nulList(git(source, ["diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=all", "--name-only", "-z", base, "--"])),
+      ...nulList(git(source, ["ls-files", "-z", "--others", "--exclude-standard"])),
+    ]);
+    send = files.filter((f) => changed.has(f));
+    // Blobs only. The submodule's gitlink is no file to delete, and the VM's sweep of empty
+    // directories removes the empty directory it checks out as.
+    deleted = nulList(git(source, ["ls-tree", "-r", "-z", base])).flatMap((entry) => {
+      const tab = entry.indexOf("\t");
+      const path = entry.slice(tab + 1);
+      return entry.slice(0, tab).split(" ")[1] === "blob" && !listed.has(path) ? [path] : [];
+    });
+  }
+  // openrsync reads newline-separated lists (rsync 2.6.9 flags only); no path here holds a newline.
+  writeFileSync(join(dir, "files.txt"), `${files.join("\n")}\n`);
+  writeFileSync(join(dir, "send.txt"), `${send.join("\n")}\n`);
+  writeFileSync(join(dir, "files.z"), files.map((f) => `${f}\0`).join(""));
+  writeFileSync(join(up, "sync", "deleted"), deleted.map((f) => `${f}\0`).join(""));
+  writeFileSync(join(up, "sync", "sync.sh"), SYNC_SH);
+  writeFileSync(join(up, "sync", "manifest.mjs"), MANIFEST_MJS);
+  const hash = execFileSync(process.execPath, [join(up, "sync", "manifest.mjs"), source, join(dir, "manifest.txt"), join(dir, "files.z")], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  }).trim();
+  return { base, why, files, send, deleted, filesBytes: bytesOf(source, files), sendBytes: bytesOf(source, send), hash };
+}
+
+// macOS ships openrsync ("rsync version 2.6.9 compatible"), NOT rsync 3.x, so any 3.x-only flag
+// fails the whole sync — `--delete-missing-args` cost a full image bake before this was caught.
+// The VM deletes stale paths itself (SYNC_SH), so no deletion flag is needed. Keep this list
+// 2.6.9-safe. `--stats` is what upload() counts; `--bwlimit` is the per-slot cap.
+export function rsyncPushArgs(listFile: string, from: string, ip: string, dest: string, sshCmd: string) {
+  return ["-az", "--stats", `--bwlimit=${UPLOAD_KIBPS}`, `--files-from=${listFile}`, "-e", sshCmd, `${from}/`, `${SSH_USER}@${ip}:${dest}`];
+}
+
+// Runs a command, an upload, in one of the machine's UPLOAD_SLOTS slots, under `lockf`: a flock on
+// the slot's file, which the kernel releases when the holder exits however it ends, so no slot
+// outlives its upload and nothing reads, ages or reclaims a lock by hand. -k keeps the files, and
+// nothing deletes them: one removed while held would let a second upload into its slot. A first
+// pass takes any free slot; after that it waits two seconds at a time on each in turn.
+export async function admitted(cmd: string, args: string[], slots = UPLOAD_SLOT_DIR, log: (s: string) => void = () => {}) {
+  mkdirSync(slots, { recursive: true });
+  const first = Math.floor(Math.random() * UPLOAD_SLOTS);
+  for (let attempt = 0; ; attempt++) {
+    if (attempt === UPLOAD_SLOTS) log(`waiting for one of ${UPLOAD_SLOTS} upload slots, which other jobs hold`);
+    const slot = join(slots, `slot-${(first + attempt) % UPLOAD_SLOTS}`);
+    try {
+      return await execFileAsync("lockf", ["-k", "-t", attempt < UPLOAD_SLOTS ? "0" : "2", slot, cmd, ...args], { maxBuffer: 64 * 1024 * 1024 });
+    } catch (e: any) {
+      if (e?.code === "ENOENT") throw new Error("remote-build: lockf is not on PATH; every upload runs under it (macOS ships /usr/bin/lockf).");
+      // EX_TEMPFAIL, lockf's own "already locked": no rsync exit code is 75.
+      if (!(e?.code === 75 && /already locked/.test(String(e?.stderr)))) throw e;
+    }
+  }
+}
+
+// What one sync has sent its VM, and what its plan named, which syncSource holds the one to the other.
+type Sent = { bytes: number; planned: number; files: number };
+
+// Every byte a sync sends goes through here: rsync in a slot, under --bwlimit, counted from
+// --stats. A dropped connection is tried once more, since rsync sends only what the VM lacks.
+async function upload(args: string[], sent: Sent, planned: number, files: number, log: (s: string) => void) {
+  const run = () => admitted("rsync", args, UPLOAD_SLOT_DIR, log);
+  const { stdout } = await run().catch(async (e: any) => {
+    log(`an upload failed (${String(e?.stderr || e?.message || e).trim().split("\n").pop()}); trying it once more`);
+    await new Promise((r) => setTimeout(r, 5000));
+    return run();
+  });
+  const bytes = Number(String(stdout).match(/^sent (\d+) bytes/m)?.[1]);
+  if (!Number.isFinite(bytes)) throw new Error(`rsync printed no byte count:\n${String(stdout).slice(-400)}`);
+  sent.bytes += bytes;
+  sent.planned += planned;
+  sent.files += files;
+}
+
+function manifestDiff(ours: string, theirs: string) {
+  const parse = (text: string) => new Map(text.split("\n").filter(Boolean).map((l) => [l.slice(l.indexOf(" ", 2) + 1), l.slice(0, l.indexOf(" ", 2))]));
+  const a = parse(ours);
+  const b = parse(theirs);
+  const out: string[] = [];
+  for (const [p, v] of a) if (b.get(p) !== v) out.push(`${b.has(p) ? "differs" : "missing on the VM"}: ${p}`);
+  for (const p of b.keys()) if (!a.has(p)) out.push(`only on the VM: ${p}`);
+  return out;
+}
+
+// Puts `source`'s tree in the VM's ~/src (a delta, or whole with "full") and proves it holds
+// exactly what a full sync would have put there.
+async function syncSource(name: string, source: string, ip: string, key: string, mode: "delta" | "full", log: (s: string) => void) {
+  const started = Date.now();
+  const dir = join(vmDir(project, name), "sync");
+  const up = join(vmDir(project, name), "up");
+  const plan = planSync(source, dir, up, mode);
+  const sent: Sent = { bytes: 0, planned: 0, files: 0 };
+  const controlList = join(dir, "up.txt");
+  writeFileSync(controlList, `${SYNC_CONTROL.join("\n")}\n`);
+  await upload(rsyncPushArgs(controlList, up, ip, "", sshCommand(key)), sent, bytesOf(up, SYNC_CONTROL), SYNC_CONTROL.length, log);
+  let how = "";
+  if (plan.base) {
+    try {
+      const out = (await ssh(ip, key, `bash sync/sync.sh base ${plan.base} ${REPO_URL}`, 600_000)).trim();
+      if (out === "base") how = `a delta from ${plan.base.slice(0, 10)}, ${plan.send.length} file${plan.send.length === 1 ? "" : "s"} sent and ${plan.deleted.length} deleted`;
+      else log(`GitHub served no ${plan.base.slice(0, 10)}, so the whole tree goes`);
+    } catch (e: any) {
+      log(`checking ${plan.base.slice(0, 10)} out on the VM failed (${String(e?.stderr || e?.message || e).trim().split("\n").pop()}), so the whole tree goes`);
+      await ssh(ip, key, "rm -rf src base.git && mkdir src");
+    }
+  } else if (mode === "delta") log(`no base GitHub has (${plan.why}), so the whole tree goes`);
+  if (how) {
+    const sendList = join(dir, "send.txt");
+    if (plan.send.length) await upload(rsyncPushArgs(sendList, source, ip, "src/", sshCommand(key)), sent, plan.sendBytes, plan.send.length, log);
+  } else {
+    how = `the whole tree, ${plan.files.length} files`;
+    const fileList = join(dir, "files.txt");
+    await upload(rsyncPushArgs(fileList, source, ip, "src/", sshCommand(key)), sent, plan.filesBytes, plan.files.length, log);
+  }
+  const theirs = (await ssh(ip, key, "bash sync/sync.sh verify", 300_000)).trim();
+  if (theirs !== plan.hash) {
+    const vmManifest = await ssh(ip, key, "cat sync/vm-manifest.txt", 120_000).catch(() => "");
+    const diff = manifestDiff(readFileSync(join(dir, "manifest.txt"), "utf8"), vmManifest);
+    throw new Error(
+      `remote-build: the VM's tree is not what a full sync sends (${how}):\n  ${diff.slice(0, 20).join("\n  ")}` +
+        `${diff.length > 20 ? `\n  and ${diff.length - 20} more` : ""}\nRun the job again with --full-sync, and look at the sync in remote-build.ts.`,
+    );
+  }
+  // What rsync reported sending, held to the bytes of the files the plan named plus rsync's own
+  // overhead: the check that keeps a later change from quietly sending more, a whole tree above all.
+  const ceiling = sent.planned + RSYNC_OVERHEAD + RSYNC_PER_FILE * sent.files;
+  log(`synced in ${((Date.now() - started) / 1000).toFixed(0)}s: ${how}, and the VM's tree hashed alike; ${kb(sent.bytes)} sent from this machine`);
+  if (sent.bytes > ceiling) throw new Error(`remote-build: this sync sent ${sent.bytes} bytes, past the ${ceiling} its plan allows: something uploads more than syncSource planned`);
+  return plan;
 }
 
 // Two prerequisites a fresh clone does not satisfy, both of which fail in confusing ways:
@@ -715,6 +983,26 @@ export function finishedJobExitCode(rc: string) {
   return code === EX_STILL_RUNNING ? 1 : code;
 }
 
+// One connection per poll, since each is a handshake on the same upload link the sync spares.
+// The rc file is read BEFORE the log, and the job writes it only after closing the log, so a
+// poll that sees an rc has read the whole log.
+export function pollCommand(seen: number) {
+  return `printf 'rc=%s\\n' "$(cat ${JOB_RC} 2>/dev/null)"; tail -n +${seen + 1} ${JOB_LOG} 2>/dev/null || true`;
+}
+
+// The log lines a poll may print, and the job's rc ("" while it runs). While the job runs, the
+// last element is dropped unconditionally: a poll can land mid-write, and printing a PARTIAL
+// line and counting it into `seen` would make the next poll resume past it, losing the rest of
+// that line. Once the job has exited, what remains is complete and must be printed, or the last
+// line of every job would vanish.
+export function parsePoll(stdout: string) {
+  const nl = stdout.indexOf("\n");
+  const rc = (nl < 0 ? stdout : stdout.slice(0, nl)).replace(/^rc=/, "").trim();
+  const lines = nl < 0 ? [] : stdout.slice(nl + 1).split("\n");
+  if (lines.length && (rc === "" || lines[lines.length - 1] === "")) lines.pop();
+  return { rc, lines };
+}
+
 async function attachToJob(a: ReturnType<typeof parseArgs>, name: string) {
   // Checked before any gcloud call, so a VM this machine cannot reach costs no Touch ID.
   const key = vmKeyPath(project, name);
@@ -736,26 +1024,12 @@ async function attachToJob(a: ReturnType<typeof parseArgs>, name: string) {
   // re-reading thousands of lines into a context window, and it grows with each attempt.
   const seenFile = join(vmDir(project, name), "seen");
   let seen = (existsSync(seenFile) && Number(readFileSync(seenFile, "utf8").trim())) || 0;
-  // `final` is load-bearing. A poll can land while the job is mid-write, leaving a PARTIAL
-  // last line: printing it as though complete and counting it into `seen` makes the next
-  // window resume past it, so the rest of that line is lost forever. While polling, drop the
-  // trailing element unconditionally and let the next window re-read the line whole. On the
-  // terminal pass the job has exited, so whatever remains is complete and must be printed or
-  // the last line of every job would vanish.
-  const drain = async (final: boolean) => {
-    const out = await ssh(ip, key, `tail -n +${seen + 1} ${JOB_LOG} 2>/dev/null || true`);
-    const lines = out.split("\n");
-    if (lines.length && (!final || lines[lines.length - 1] === "")) lines.pop();
+  for (;;) {
+    const { rc, lines } = parsePoll(await ssh(ip, key, pollCommand(seen)));
     for (const l of lines) process.stdout.write(`[r] ${l}\n`);
     seen += lines.length;
     writeFileSync(seenFile, String(seen));
-  };
-  for (;;) {
-    await drain(false);
-
-    const rc = (await ssh(ip, key, `cat ${JOB_RC} 2>/dev/null || true`)).trim();
     if (rc !== "") {
-      await drain(true);
       const secs = ((Date.now() - t0) / 1000).toFixed(0);
       process.stdout.write(`remote-build: job finished rc=${rc} after +${secs}s attached\n`);
       const exit = finishedJobExitCode(rc);
@@ -785,7 +1059,9 @@ async function attachToJob(a: ReturnType<typeof parseArgs>, name: string) {
 
 async function startDetached(a: ReturnType<typeof parseArgs>, source: string, live: Set<string>, scriptB64 = "") {
   const name = `nub-builder-${Date.now().toString(36)}-1-${Math.random().toString(36).slice(2, 6)}`;
+  const t0 = Date.now();
   const log = (s: string) => process.stdout.write(`[1] ${s}\n`);
+  const since = () => `+${((Date.now() - t0) / 1000).toFixed(0)}s`;
   log(`creating ${name} (${a.machine}${a.onDemand ? "" : ", spot"})`);
   const placement = await createInstance(
     name,
@@ -802,10 +1078,10 @@ async function startDetached(a: ReturnType<typeof parseArgs>, source: string, li
   try {
     const ip = await instanceIp(name, zone);
     await waitForSsh(name, zone, ip, key, 240_000);
-    log(`ssh up at ${ip} on ${zone}/${placement.machine}`);
-    syncSource(source, ip, key);
-    log("source synced");
+    log(`ssh up at ${ip} on ${zone}/${placement.machine} (${since()})`);
+    await syncSource(name, source, ip, key, a.fullSync ? "full" : "delta", log);
     await startDetachedJob(ip, key, jobScript(a.job, a.profile, scriptB64)!);
+    log(`job started (${since()})`);
   } catch (e) {
     if (!a.keep) await deleteInstance(name, zone);
     live.delete(`${name}|${zone}`);
@@ -852,7 +1128,7 @@ async function oneBuild(
     await waitForSsh(name, zone, ip, key, 240_000);
     log(`ssh up at ${ip} on ${zone}/${placement.machine} (+${((Date.now() - t0) / 1000).toFixed(0)}s)`);
 
-    syncSource(source, ip, key);
+    await syncSource(name, source, ip, key, a.fullSync ? "full" : "delta", log);
     log(`source synced (+${((Date.now() - t0) / 1000).toFixed(0)}s)`);
 
     await runJob(ip, key, jobScript(a.job, a.profile, scriptB64)!, (l) => log(l));
@@ -930,6 +1206,8 @@ async function reap(all: boolean) {
   const targets = all ? rows : rows.filter((r) => isStray(r[2], now, maxAgeMs));
   // Keys whose VM no longer exists: a --keep run, or a launcher killed before its delete. The
   // same age gate applies, because a sibling's key exists a little before its VM is listed.
+  // Only VM state under PROJECTS_ROOT. The upload slots' lock files live elsewhere and nothing
+  // removes them: one removed while held would let a second upload into its slot.
   const listed = new Set(rows.map((r) => r[0]));
   const root = join(PROJECTS_ROOT, project);
   for (const dir of existsSync(root) ? readdirSync(root, { withFileTypes: true }) : []) {
@@ -992,8 +1270,9 @@ echo '. "$HOME/.cargo/env"' >> ~/.bashrc
     await runJob(ip, key, provision, (l) => process.stdout.write(`  ${l}\n`));
 
     // Warm the crate registry + dependency artifacts from a real checkout so a booted
-    // builder starts with the expensive dependency graph already compiled.
-    syncSource(source, ip, key);
+    // builder starts with the expensive dependency graph already compiled. Provisioning has
+    // installed git and node by now, so the bake takes the delta sync too.
+    await syncSource(name, source, ip, key, a.fullSync ? "full" : "delta", (l) => process.stdout.write(`  ${l}\n`));
     // CARGO_TARGET_DIR must live OUTSIDE ~/src, which this step deletes at the end — that
     // is the entire point of warming it — and must match PREPARE's, or builders silently
     // start cold against an image that advertises warm artifacts.
@@ -1049,7 +1328,8 @@ cargo test -p nub-cli --features compile --bin nub compile:: --no-run || echo "W
 # jobScript("test")'s FIRST command, verbatim — without it the test job cold-compiles that
 # whole graph.
 (cd crates/nub-native && cargo build) || echo "WARM-WARN: addon warm-up failed"
-rm -rf ~/src
+# The sync's base clone and helpers go with the tree: a builder's sync makes its own.
+rm -rf ~/src ~/base.git ~/sync
 # Fail the bake if the warm compile produced nothing. Without this a truncated or skipped
 # warm step publishes a cold image that looks identical to a warm one until every builder
 # is mysteriously slow.
@@ -1077,10 +1357,163 @@ echo "warm target dir: $(du -sh "$CARGO_TARGET_DIR" | cut -f1)"
   }
 }
 
+// --self-test: the sync's promises, checked here with no VM and nothing sent. Two worktrees of
+// origin/main's head are each planned as a job plans them, then applied as a VM applies them,
+// from a shallow fetch of this repository in place of GitHub. One is edited as a thread edits
+// (a commit of its own, staged and unstaged changes, deletions down to an emptied directory, a
+// new mode, a file turned symlink, new text and binary files, and ignored and locally excluded
+// files that must stay here), the other is a merge batch. Each must plan at most
+// COMMON_CASE_BUDGET, its tree must hash as a full sync's does, and a planted byte or a leftover
+// empty directory must then not. Last, the upload slots: twelve uploads started at once, while
+// every slot is held by a process that is then killed, must all finish, never more than
+// UPLOAD_SLOTS at a time.
+async function selfTest(source: string) {
+  const say = (line: string) => process.stdout.write(`remote-build: ${line}\n`);
+  const common = git(source, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
+  const root = resolve(common, "..");
+  const tip = git(root, ["rev-parse", "refs/remotes/origin/main"]).trim();
+  const state = join(homedir(), ".cache", "nub", "remote-build");
+  mkdirSync(state, { recursive: true });
+  const work = mkdtempSync(join(state, "self-test-"));
+  const trees: string[] = [];
+  let failed = 0;
+  const check = (ok: boolean, what: string) => {
+    say(`${ok ? "ok  " : "FAIL"}  ${what}`);
+    if (!ok) failed += 1;
+  };
+  const run = (cwd: string, args: string[], env: Record<string, string> = {}) =>
+    execFileSync("git", ["-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8", env: { ...process.env, ...env }, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }).trim();
+  // A commit of `parent` with `files` rewritten, made without a worktree, as a pull request's head.
+  const commitOf = (parent: string, files: Record<string, string>, message: string) => {
+    const index = join(work, `index-${Math.random().toString(36).slice(2)}`);
+    run(root, ["read-tree", parent], { GIT_INDEX_FILE: index });
+    for (const [path, body] of Object.entries(files)) {
+      const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: root, input: body, encoding: "utf8" }).trim();
+      run(root, ["update-index", "--add", "--cacheinfo", `100644,${blob},${path}`], { GIT_INDEX_FILE: index });
+    }
+    const tree = run(root, ["write-tree"], { GIT_INDEX_FILE: index });
+    rmSync(index, { force: true });
+    return run(root, ["commit-tree", tree, "-p", parent, "-m", message]);
+  };
+  const worktree = (label: string, commit: string) => {
+    const tree = join(homedir(), ".cache", "nub", "worktrees", `remote-build-self-test-${process.pid}-${label}`);
+    trees.push(tree);
+    run(root, ["worktree", "add", "-q", "--detach", tree, commit]);
+    return tree;
+  };
+  try {
+    const entries = nulList(run(root, ["ls-tree", "-r", "-z", tip])).map((e) => {
+      const tab = e.indexOf("\t");
+      return { mode: e.slice(0, tab).split(" ")[0], path: e.slice(tab + 1) };
+    });
+    const regular = entries.filter((e) => e.mode === "100644").map((e) => e.path);
+    const docs = regular.filter((f) => f.endsWith(".md") && !f.startsWith(".") && !f.startsWith("tests/")).slice(0, 4);
+    const scripts = regular.filter((f) => /^scripts\/[^/]+\.ts$/.test(f)).slice(0, 2);
+    const perDir = new Map<string, number>();
+    for (const f of regular) {
+      const dir = f.match(/^(tests\/[^/]+\/[^/]+)\//)?.[1];
+      if (dir && !dir.startsWith("tests/node-suite")) perDir.set(dir, (perDir.get(dir) ?? 0) + 1);
+    }
+    const gone = [...perDir].find(([, n]) => n >= 3)?.[0];
+    if (docs.length < 4 || scripts.length < 2 || !gone) throw new Error("the self-test found too few files of each kind on origin/main to edit");
+
+    const edited = worktree("edits", tip);
+    const append = (f: string, line: string) => writeFileSync(join(edited, f), `${readFileSync(join(edited, f), "utf8")}${line}\n`);
+    append(docs[0], "A line committed on this branch.");
+    run(edited, ["add", docs[0]]);
+    run(edited, ["update-ref", "HEAD", run(edited, ["commit-tree", run(edited, ["write-tree"]), "-p", "HEAD", "-m", "test: a commit GitHub lacks"])]);
+    append(docs[1], "A staged line.");
+    run(edited, ["add", docs[1]]);
+    append(docs[1], "And an unstaged one after it.");
+    append(docs[2], "An unstaged line.");
+    rmSync(join(edited, docs[3]));
+    rmSync(join(edited, gone), { recursive: true });
+    chmodSync(join(edited, scripts[0]), 0o755);
+    rmSync(join(edited, scripts[1]));
+    symlinkSync(`../${docs[2]}`, join(edited, scripts[1]));
+    mkdirSync(join(edited, "self-test-new", "deeper"), { recursive: true });
+    writeFileSync(join(edited, "self-test-new", "deeper", "note.txt"), "an untracked file\n");
+    writeFileSync(join(edited, "self-test-new", "blob.bin"), randomBytes(4096));
+    mkdirSync(join(edited, "target"), { recursive: true });
+    writeFileSync(join(edited, "target", "ignored.bin"), randomBytes(1024));
+    // Matched only by .git/info/exclude, which a worktree shares with its repository.
+    writeFileSync(join(edited, ".claude", "first-run"), "excluded by .git/info/exclude\n");
+    const expected = [docs[0], docs[1], docs[2], scripts[0], scripts[1], "self-test-new/deeper/note.txt", "self-test-new/blob.bin"].sort();
+
+    const headA = commitOf(run(root, ["rev-parse", `${tip}~3`]), { "self-test-a.txt": "the first pull request\n" }, "test: a");
+    // B rewrites a file main has not touched since B's parent, so that the batch merges clean.
+    const since = new Set(run(root, ["diff", "--name-only", `${tip}~8`, tip]).split("\n"));
+    const rewritten = regular.find((f) => f.endsWith(".md") && !since.has(f))!;
+    const headB = commitOf(run(root, ["rev-parse", `${tip}~8`]), { "self-test-b.txt": "the second pull request\n", [rewritten]: "a pull request's rewrite\n" }, "test: b");
+    let batchHead = tip;
+    for (const head of [headA, headB]) {
+      batchHead = run(root, ["commit-tree", run(root, ["merge-tree", "--write-tree", "--no-messages", batchHead, head]).split("\n")[0], "-p", batchHead, "-p", head, "-m", "test: a merge batch"]);
+    }
+    const batch = worktree("batch", batchHead);
+
+    const cases = [
+      ["a thread's edits", edited, expected],
+      ["a merge batch", batch, ["self-test-a.txt", "self-test-b.txt", rewritten].sort()],
+    ] as const;
+    for (const [i, [label, tree, sends]] of cases.entries()) {
+      const dir = join(work, `case-${i}`, "plan");
+      const up = join(work, `case-${i}`, "up");
+      const plan = planSync(tree, dir, up, "delta");
+      check(plan.base === tip, `${label}: the base is origin/main's head, ${plan.base.slice(0, 10)}`);
+      check(JSON.stringify([...plan.send].sort()) === JSON.stringify(sends), `${label}: sends exactly ${sends.length} files (${plan.send.length}: ${plan.send.join(", ")})`);
+      const planned = plan.sendBytes + bytesOf(up, SYNC_CONTROL);
+      check(planned <= COMMON_CASE_BUDGET, `${label}: plans ${kb(planned)}, within ${kb(COMMON_CASE_BUDGET)}, where the whole tree is ${kb(plan.filesBytes)} in ${plan.files.length} files`);
+      // The VM's side, in a home of its own: the same script, fetching from this repository instead of GitHub.
+      const home = join(work, `case-${i}`, "home");
+      mkdirSync(home);
+      execFileSync("rsync", ["-a", `${up}/`, `${home}/`]);
+      const vm = (args: string[]) =>
+        execFileSync("bash", ["sync/sync.sh", ...args], { cwd: home, env: { ...process.env, HOME: home }, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).trim();
+      check(vm(["base", plan.base, `file://${common}`]) === "base", `${label}: the base checks out from a shallow fetch, with ${plan.deleted.length} deleted`);
+      if (plan.send.length) execFileSync("rsync", ["-a", `--files-from=${join(dir, "send.txt")}`, `${tree}/`, `${home}/src/`]);
+      check(vm(["verify"]) === plan.hash, `${label}: the delta hashes as this side's manifest does`);
+      const full = join(work, `case-${i}`, "full");
+      execFileSync("rsync", ["-a", `--files-from=${join(dir, "files.txt")}`, `${tree}/`, `${full}/`]);
+      const fullHash = execFileSync(process.execPath, [join(home, "sync", "manifest.mjs"), full, join(work, `case-${i}`, "full.txt")], { encoding: "utf8" }).trim();
+      check(fullHash === plan.hash, `${label}: a full sync hashes alike`);
+      appendFileSync(join(home, "src", plan.files.find((f) => !plan.send.includes(f) && lstatSync(join(tree, f)).isFile())!), "\n");
+      check(vm(["verify"]) !== plan.hash, `${label}: a changed byte is caught`);
+      mkdirSync(join(home, "src", "self-test-empty"));
+      check(vm(["verify"]) !== plan.hash, `${label}: an empty directory left behind is caught`);
+    }
+
+    // The slots: every one held by a process killed a second in, while twelve uploads start at once.
+    const slots = join(work, "slots");
+    const held = join(work, "held");
+    mkdirSync(held);
+    mkdirSync(slots);
+    const holders = Array.from({ length: UPLOAD_SLOTS }, (_, i) => spawn("lockf", ["-k", "-t", "0", join(slots, `slot-${i}`), "sleep", "60"], { detached: true, stdio: "ignore" }));
+    await new Promise((r) => setTimeout(r, 500));
+    const started = Date.now();
+    const killer = setTimeout(() => holders.forEach((h) => process.kill(-h.pid!, "SIGKILL")), 1000);
+    const task = String.raw`touch "$1/$2"; ls "$1" | wc -l >> "$3"; sleep 0.3; rm "$1/$2"`;
+    const results = await Promise.allSettled(Array.from({ length: 12 }, (_, i) => admitted("sh", ["-c", task, "sh", held, `u${i}`, join(work, "counts")], slots)));
+    clearTimeout(killer);
+    const peak = Math.max(...readFileSync(join(work, "counts"), "utf8").split("\n").filter(Boolean).map(Number));
+    const seconds = (Date.now() - started) / 1000;
+    check(results.every((r) => r.status === "fulfilled") && seconds < 20, `slots: twelve uploads started at once all finish, in ${seconds.toFixed(1)}s, after their slots' holders are killed`);
+    check(peak <= UPLOAD_SLOTS, `slots: at most ${UPLOAD_SLOTS} uploads at a time (${peak} at the peak)`);
+  } finally {
+    for (const tree of trees) spawnSync("git", ["worktree", "remove", "--force", tree], { cwd: root, stdio: "ignore" });
+    rmSync(work, { recursive: true, force: true });
+  }
+  say(failed ? `self-test FAILED: ${failed} check${failed === 1 ? "" : "s"}` : "self-test passed");
+  process.exitCode = failed ? 1 : 0;
+}
+
 async function main() {
+  // Reading a worktree's state never writes its index, which in the shared checkout other agents hold.
+  process.env.GIT_OPTIONAL_LOCKS = "0";
   const a = parseArgs(process.argv.slice(2));
+  const source = a.source ? resolve(a.source) : repoRoot(process.cwd());
+  // Needs no VM and so no project.
+  if (a.selfTest) return selfTest(source);
   project = readProject(fileURLToPath(new URL("..", import.meta.url)));
-  const source = a.source || repoRoot(process.cwd());
   // Read before any VM exists: a typo'd --script path must fail here, not minutes later on
   // a provisioned, synced builder.
   let scriptB64 = "";
