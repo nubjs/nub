@@ -1,38 +1,18 @@
 // Dev-only Vite plugin for inline prose comments: serves `/__darjeeling/comments` under strict
 // localhost security, persists user comments in `.darjeeling/comments.json`, and polls
-// `.darjeeling/comments-agent.json` for agent resolutions to push live over Vite's WebSocket.
+// `.darjeeling/comments-agent.json` for agent resolutions and clears, applying the clears to
+// `comments.json` and pushing both live over Vite's WebSocket.
 // `apply: 'serve'` ensures it is completely absent from `vite build` and `vite preview`.
 import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { stripBase } from "../router/match.js";
+import { commentState, normalizePathname } from "./state.js";
+import { AGENT_FILE, COMMENTS_FILE, SERVER_FILE, fileSignature, readAgent, readComments, writeAtomic } from "./store.js";
 const ENDPOINT = '/__darjeeling/comments';
 const MAX_BODY = 1_048_576; // 1 MB
 const POLL_MS = 500;
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
-async function readJson(file, fallback) {
-    try {
-        return JSON.parse(await readFile(file, 'utf8'));
-    }
-    catch {
-        return fallback;
-    }
-}
-async function writeAtomic(file, data) {
-    await mkdir(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-    await rename(tmp, file);
-}
-async function fileSig(file) {
-    try {
-        const info = await stat(file);
-        return `${info.mtimeMs}:${info.size}`;
-    }
-    catch {
-        return '0:0';
-    }
-}
 function readBody(req, limit) {
     return new Promise((resolve, reject) => {
         let size = 0;
@@ -67,12 +47,6 @@ function allowedHostsFor(server, config) {
         hosts.add('[::1]');
     }
     return hosts;
-}
-function normalizePathname(value) {
-    const cleaned = value.trim();
-    if (!cleaned || cleaned === '/')
-        return '/';
-    return cleaned.startsWith('/') ? cleaned.replace(/\/+$/, '') || '/' : `/${cleaned.replace(/\/+$/, '')}`;
 }
 function parseQuote(value) {
     if (!value || typeof value !== 'object')
@@ -139,25 +113,9 @@ export function commentsPlugin() {
         },
         configureServer(server) {
             const storeDir = path.join(root, '.darjeeling');
-            const commentsFile = path.join(storeDir, 'comments.json');
-            const agentFile = path.join(storeDir, 'comments-agent.json');
-            const readComments = async () => {
-                const raw = await readJson(commentsFile, { version: 1, comments: [] });
-                if (Array.isArray(raw))
-                    return raw;
-                if (raw && typeof raw === 'object' && Array.isArray(raw.comments)) {
-                    return raw.comments;
-                }
-                return [];
-            };
-            const readAgent = async () => {
-                const raw = await readJson(agentFile, {});
-                return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-            };
-            const snapshot = async () => {
-                const [comments, agent] = await Promise.all([readComments(), readAgent()]);
-                return { comments, agent };
-            };
+            const commentsFile = path.join(storeDir, COMMENTS_FILE);
+            const agentFile = path.join(storeDir, AGENT_FILE);
+            const serverFile = path.join(storeDir, SERVER_FILE);
             // Serialize mutations to `.darjeeling/comments.json` so concurrent writes never race.
             let writeQueue = Promise.resolve();
             const mutate = (fn) => {
@@ -165,28 +123,67 @@ export function commentsPlugin() {
                 writeQueue = next.then(() => undefined, () => undefined);
                 return next;
             };
+            // Both files as the browser should see them. A comment the agent cleared (`darjeeling-comments
+            // clear`) is deleted from `comments.json` here, by the file's owner, and an agent entry whose
+            // comment is gone is left out (the CLI prunes it from its own file).
+            const snapshot = () => mutate(async () => {
+                const [comments, agent] = await Promise.all([readComments(storeDir), readAgent(storeDir)]);
+                const kept = comments.filter((c) => commentState(c, agent[c.id]) !== 'cleared');
+                if (kept.length !== comments.length)
+                    await writeAtomic(commentsFile, { version: 1, comments: kept });
+                return { comments: kept, agent: Object.fromEntries(kept.filter((c) => agent[c.id]).map((c) => [c.id, agent[c.id]])) };
+            });
             const broadcast = async () => {
                 const payload = await snapshot();
                 server.ws.send('darjeeling:comments-update', payload);
             };
-            // Poll `.darjeeling/comments-agent.json` mtime/size every 500ms while any WS client is connected.
-            // Polling avoids macOS `fs.watch` blind spots under `~/Documents`.
+            // Poll `.darjeeling/comments-agent.json` mtime/size every 500ms, whether or not a browser is
+            // connected, so an agent's clear reaches `comments.json` while the CLI waits for it. Polling
+            // avoids macOS `fs.watch` blind spots under `~/Documents`.
             let lastAgentSig = null;
+            let polling = false;
             const poll = setInterval(async () => {
-                if (server.ws.clients.size === 0)
+                if (polling)
                     return;
-                const sig = await fileSig(agentFile);
-                if (lastAgentSig === null) {
+                polling = true;
+                try {
+                    const sig = await fileSignature(agentFile);
+                    if (sig === lastAgentSig)
+                        return;
                     lastAgentSig = sig;
-                    return;
+                    await broadcast();
                 }
-                if (sig !== lastAgentSig) {
-                    lastAgentSig = sig;
-                    await broadcast().catch(() => { });
+                catch {
+                    // Ignore a file caught mid-write; the next tick reads it whole.
+                }
+                finally {
+                    polling = false;
                 }
             }, POLL_MS);
             poll.unref();
-            server.httpServer?.once('close', () => clearInterval(poll));
+            // `server.json` tells the CLI a dev server is applying its changes, and where.
+            let record = null;
+            server.httpServer?.once('listening', () => {
+                const addr = server.httpServer?.address();
+                if (!addr || typeof addr !== 'object')
+                    return;
+                record = { pid: process.pid, origin: `http://localhost:${addr.port}` };
+                void writeAtomic(serverFile, record).catch(() => { });
+            });
+            // Synchronously, since Vite exits as soon as the server has closed.
+            server.httpServer?.once('close', () => {
+                clearInterval(poll);
+                if (!record)
+                    return;
+                try {
+                    const current = JSON.parse(readFileSync(serverFile, 'utf8'));
+                    if (current.pid === record.pid && current.origin === record.origin)
+                        rmSync(serverFile, { force: true });
+                }
+                catch {
+                    // Already gone, or replaced by another dev server's.
+                }
+            });
             server.middlewares.use(async (req, res, next) => {
                 const url = req.originalUrl ?? req.url ?? '/';
                 const route = matchRoute(url, config.base);
@@ -231,7 +228,7 @@ export function commentsPlugin() {
                         const headingId = typeof parsed.headingId === 'string' && parsed.headingId.trim() ? parsed.headingId.trim() : undefined;
                         const source = parseSource(parsed.source);
                         const created = await mutate(async () => {
-                            const comments = await readComments();
+                            const comments = await readComments(storeDir);
                             let id = `c_${randomBytes(4).toString('hex')}`;
                             while (comments.some((c) => c.id === id))
                                 id = `c_${randomBytes(4).toString('hex')}`;
@@ -264,7 +261,7 @@ export function commentsPlugin() {
                             return sendJson(res, 400, { error: 'invalid json' });
                         }
                         const updated = await mutate(async () => {
-                            const comments = await readComments();
+                            const comments = await readComments(storeDir);
                             const target = comments.find((c) => c.id === route.id);
                             if (!target)
                                 return null;
@@ -289,7 +286,7 @@ export function commentsPlugin() {
                         // Drain any optional body within the 1 MB cap.
                         await readBody(req, MAX_BODY);
                         const removed = await mutate(async () => {
-                            const comments = await readComments();
+                            const comments = await readComments(storeDir);
                             const index = comments.findIndex((c) => c.id === route.id);
                             if (index === -1)
                                 return false;

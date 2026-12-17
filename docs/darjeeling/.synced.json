@@ -1,7 +1,7 @@
 {
-  "from": "/Users/colin/Documents/docs-kit",
-  "commit": "a6e8e47",
-  "source": "c29e4c7fb7a69c37505397a15acd4d2bfdd8e4f3217301a34782ccf2f2c7279d",
+  "from": "/Users/colin/Documents/docs-kit/.frizz/worktrees/pick-a6e8e47",
+  "commit": "76982af",
+  "source": "78178a938a365efc259fc99f0bba510f2426421ecd22685e55d2d40682397599",
   "files": {
     ".gitignore": "1d50fec85be0c6747c1286692aad64c8ddcc9e74e8368d7f5989cfa49d47359c",
     "LICENSE": "c4a29d986bb728a959358e18d51de924920ef876b7c91f471fe0efbf6ae76ad4",
@@ -19,14 +19,19 @@
     "dist/comments/anchor.d.ts": "e569121897a95e1a325e191b798f2686a2bd038fc659fd670cf8a01e0d22ba17",
     "dist/comments/anchor.js": "c54a57b32fc12a9f826b406126f0273057f512af3587739d883528bc9e1493fe",
     "dist/comments/client.d.ts": "4998b4a6ecdbfa98fe6bbc5141a9130bfabdc889e60f2678596d2c9c4999723c",
-    "dist/comments/client.js": "52ddd29edcf29a174dc3342e84d766f13c90db4ee6864b89933b93a88cc9da41",
+    "dist/comments/client.js": "2d0a02aec249828bfae272fc23c7afa366c15a255691cae5bba12eb2dc719e22",
     "dist/comments/plugin.d.ts": "44447516577fb87b81d53fc0eb33498a1f3a5785be5f0bc7f0c510b7d8bec5fb",
-    "dist/comments/plugin.js": "4d3c6872cfdba26651e1fdffbd8ee35090ec15e3605172719068c3c0815b6284",
+    "dist/comments/plugin.js": "66261d49a2a003afb5913f1a67fdec66d9b7d42aafa6045b612b225f5149e5b2",
     "dist/comments/remark-source.d.ts": "cb0d8e2479a607d8e97f551042d710052a7b9fb2b87f9725d60bbe05bd0cb5b6",
     "dist/comments/remark-source.js": "da001d0a1249acb5b32f57dcb7d193d64da119ff502dc4ac062e2616fd61b4b4",
-    "dist/comments/types.d.ts": "b750eb4413de55b8ceece80c6c51c47c133b08f1617fc32c42299270cb79dcfa",
+    "dist/comments/state.d.ts": "ba6a1c7bbcda4148d76439e3ed2cf54202459a51e7f5b56dc9761efa6b6960fe",
+    "dist/comments/state.js": "2ce6ac38995910ca3e6aeb07213d9dd50a4b237b5c522f548e5c9396d28b7fca",
+    "dist/comments/store.d.ts": "a22a7ecc78779040723e266bda5448a9992fe24d3f629b849bd17041d80b2fd5",
+    "dist/comments/store.js": "846eb96feb15c194e8a8272b7d5edafdf657aaf2f2ed0c6786f594f691bb4232",
+    "dist/comments/types.d.ts": "a237a6d6170ee8456f554372ba15e9a0801d027545cee73765ce87b0570f962c",
     "dist/comments/types.js": "efb1b3d08509a28b383984835e74b4fa7fdfd625c4aea10c3bfd8b3b8d3b7e31",
-    "dist/comments-cli.mjs": "db695198669dcb8380ad176209dfc4d0a38eae2fdc4ea73eb463efa77a7da70b",
+    "dist/comments-cli.d.ts": "43e818adf60173644896298637f47b01d5819b17eda46eaa32d0c7d64724d012",
+    "dist/comments-cli.js": "e17523b43b0919f870249dcbd9091fd297ad430b0a6d87e0e1843e10e0558b3d",
     "dist/components/accordion.d.ts": "a3fa7104a1657df7855b8f4a377912d6953cb37159844667c464d6bddeaf3764",
     "dist/components/accordion.js": "8b3785db99ddc106c7809141d5a34546c2060d7687f6f0dd1e05e7dd8428576c",
     "dist/components/agent-prompt.d.ts": "85f5b8b339c70e4be87335beab798713ea5436c911beb4ddfa2fad1fb990e384",
@@ -189,7 +194,7 @@
     "dist/typography.js": "a2828de3963db4e5bf0b7f8267c55a01966014d17d99006ebba277fefa610208",
     "dist/vite.d.ts": "d75248c915b9a37b23902d347d136a857a543426f5038b2ce74649e5d01d1ff4",
     "dist/vite.js": "d3c472429d19d87a86d9f071c70f81ec770d7e538f2e1da84bf1dd0860d62f5d",
-    "package.json": "e06e360f82d259e65b9ea7c1ea87c864a554ce30506bbc04eeaa4028313cd264",
+    "package.json": "049533a1738b3f31e55e82cbbf1f78aaf4cb70623a9032cbc07cff14aaa1f277",
     "sync.mjs": "08288d940ff9035a3bfdb46e8a89c2b39b1bb7c748d3b0f8794a05c16f77a441"
   }
 }

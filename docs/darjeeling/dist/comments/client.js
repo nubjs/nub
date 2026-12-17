@@ -3,10 +3,18 @@
 // `comments !== false`. Never included in production builds (`vite build`).
 import { stripBase, trimBase, withBase } from "../router/match.js";
 import { anchorPageComments, captureSelection, ensureHighlightStyles, formatSource, hitTestComments, syncHighlights, } from "./anchor.js";
+import { commentState, currentResolution, formatForAgent, normalizePathname } from "./state.js";
 const ROOT_ID = 'darjeeling-comments-root';
 const FOCUS_STORAGE_KEY = 'darjeeling-comments-focus';
 const HISTORY_PATCHED = '__darjeelingCommentsHistoryPatched';
 const CLEANUP_KEY = '__darjeelingCommentsCleanup';
+/**
+ * The key that turns the current selection into a comment, drawn on the selection pill. A bare letter,
+ * since a browser claims only chords for itself (Chrome on macOS takes ⌘⇧M for its profile menu, and
+ * ⌘⇧C and ⌘⌥C for Inspect), and one Darjeeling's own keys (`/` and ⌘K for search, `d` for the theme)
+ * don't use. It acts only while text outside a field is selected.
+ */
+const COMMENT_KEY = { key: 'c', code: 'KeyC', label: 'C' };
 const ICON_COMMENT = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 7.5a5 5 0 0 1-5 5 5.3 5.3 0 0 1-2.2-.48L2.5 13.25l1.15-3.25A4.9 4.9 0 0 1 3 7.5a5 5 0 0 1 5.5-5 5 5 0 0 1 5 5Z"/></svg>`;
 const ICON_CLOSE = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.25 4.25 11.75 11.75M11.75 4.25l-7.5 7.5"/></svg>`;
 const ICON_COPY = `<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="6" width="8" height="8" rx="1.5"/><path d="M3.5 11H3a1.5 1.5 0 0 1-1.5-1.5v-6A1.5 1.5 0 0 1 3 2h6a1.5 1.5 0 0 1 1.5 1.5V4"/></svg>`;
@@ -28,8 +36,8 @@ const SHADOW_CSS = `
 
 .dk-root {
   --dk-c-accent: var(--dk-accent, #d97706);
-  --dk-c-font: var(--font-text, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
-  --dk-c-mono: var(--font-code, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  --dk-c-font: var(--font-text, ui-sans-serif), ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --dk-c-mono: var(--font-code, ui-monospace), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --dk-c-bg: #ffffff;
   --dk-c-bg-subtle: #f6f6f7;
   --dk-c-bg-hover: #efefef;
@@ -117,7 +125,8 @@ button:focus-visible {
   align-items: center;
   gap: 6px;
   height: 30px;
-  padding: 0 11px 0 9px;
+  /* 5px on the right sets the key's ring 6px inside the pill's edge, as above and below it. */
+  padding: 0 5px 0 9px;
   border-radius: 9999px;
   background: var(--dk-c-bg);
   color: var(--dk-c-text);
@@ -138,6 +147,31 @@ button:focus-visible {
 .dk-sel-pill svg {
   flex-shrink: 0;
   color: var(--dk-c-accent);
+  /* Level with the label's cap band, which sits 0.3px above the line box's centre. */
+  transform: translateY(-0.3px);
+}
+
+/* The comment key, drawn at the pill's end */
+.dk-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9999px;
+  border: 1px solid var(--dk-c-border);
+  background: var(--dk-c-bg-subtle);
+  color: var(--dk-c-muted);
+  font-family: var(--dk-c-font);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+/* With the pill's 6px gap, 8.2px of ink from the label, as the icon sits from it. */
+.dk-sel-pill .dk-kbd {
+  margin-left: 2px;
 }
 
 /* Bottom-right corner launcher */
@@ -582,54 +616,32 @@ button:focus-visible {
   color: var(--dk-c-red);
 }
 `;
-function normalizePathname(value) {
-    const cleaned = value.trim();
-    if (!cleaned || cleaned === '/')
-        return '/';
-    return cleaned.startsWith('/') ? cleaned.replace(/\/+$/, '') || '/' : `/${cleaned.replace(/\/+$/, '')}`;
-}
 function escapeHtml(text) {
     return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
-function formatForAgent(comments, agent) {
-    const sorted = [...comments].sort((a, b) => {
-        const fa = a.source?.file ?? '\uffff';
-        const fb = b.source?.file ?? '\uffff';
-        if (fa !== fb)
-            return fa.localeCompare(fb);
-        return (a.source?.startLine ?? 0) - (b.source?.startLine ?? 0);
-    });
-    const byFile = new Map();
-    for (const c of sorted) {
-        const key = c.source?.file ?? '(no source location)';
-        const list = byFile.get(key) ?? [];
-        list.push(c);
-        byFile.set(key, list);
-    }
-    const sections = [];
-    for (const [file, list] of byFile) {
-        const lines = [`## ${file}`];
-        for (const c of list) {
-            const loc = c.source ? `${c.source.file}:${c.source.startLine}-${c.source.endLine}` : c.pathname;
-            const res = agent[c.id];
-            const status = c.resolved ? ' [resolved]' : res ? ` [${res.status}]` : '';
-            lines.push('');
-            lines.push(`### ${loc} (\`${c.id}\`) — \`${c.pathname}\`${status}`);
-            const quoteLine = [c.quote.prefix ? `…${c.quote.prefix.trimStart()}` : '', `**${c.quote.exact}**`, c.quote.suffix ? `${c.quote.suffix.trimEnd()}…` : ''].filter(Boolean).join('');
-            lines.push(`> ${quoteLine.replace(/\n+/g, ' ')}`);
-            lines.push('');
-            lines.push(c.body);
-            if (res?.note) {
-                lines.push('');
-                lines.push(`_Agent (${res.status}): ${res.note}_`);
-            }
-        }
-        sections.push(lines.join('\n'));
-    }
-    return sections.join('\n\n') + '\n';
-}
 function isMac() {
     return typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent);
+}
+/** Whether a key press is typing into a field, where the comment key is just a letter. */
+function typing(e) {
+    const target = e.composedPath()[0];
+    if (!(target instanceof HTMLElement))
+        return false;
+    return target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
+}
+/** The badge a comment's state wears in the popover and the drawer. */
+function stateBadge(state) {
+    if (state === 'resolved')
+        return '<span class="dk-badge dk-badge-resolved">Resolved</span>';
+    if (state === 'addressed')
+        return '<span class="dk-badge dk-badge-addressed">Addressed</span>';
+    if (state === 'wontfix')
+        return '<span class="dk-badge dk-badge-wontfix">Won\'t fix</span>';
+    return '';
+}
+/** The agent's reply to a comment, shown while it answers the comment as it stands or the comment is resolved. */
+function agentReply(comment, resolution) {
+    return currentResolution(comment, resolution) ?? (comment.resolved ? resolution : undefined);
 }
 function patchHistoryOnce() {
     const win = window;
@@ -750,7 +762,8 @@ export function startComments({ base = '/' } = {}) {
             if (draft)
                 draftRanges.push(draft.captured.range);
             for (const c of pageComments()) {
-                if (c.resolved && c.id !== activeCommentId)
+                const state = commentState(c, agent[c.id]);
+                if ((state === 'resolved' || state === 'cleared') && c.id !== activeCommentId)
                     continue;
                 const range = anchored.get(c.id);
                 if (!range)
@@ -758,10 +771,10 @@ export function startComments({ base = '/' } = {}) {
                 if (c.id === activeCommentId || c.id === hoveredId) {
                     active.push(range);
                 }
-                else if (agent[c.id]?.status === 'addressed') {
+                else if (state === 'addressed') {
                     addressed.push(range);
                 }
-                else if (!c.resolved) {
+                else {
                     open.push(range);
                 }
             }
@@ -826,8 +839,9 @@ export function startComments({ base = '/' } = {}) {
             btn.type = 'button';
             btn.className = 'dk-sel-pill';
             btn.setAttribute('data-dk-ui', 'selection-pill');
-            btn.title = isMac() ? 'Add comment (⌘⇧M)' : 'Add comment (Ctrl+Shift+M)';
-            btn.innerHTML = `${ICON_COMMENT}<span>Comment</span>`;
+            btn.title = `Add a comment (${COMMENT_KEY.label})`;
+            btn.innerHTML = `${ICON_COMMENT}<span>Comment</span><kbd class="dk-kbd" aria-hidden="true">${COMMENT_KEY.label}</kbd>`;
+            btn.setAttribute('aria-keyshortcuts', COMMENT_KEY.label);
             btn.addEventListener('mousedown', (e) => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -926,17 +940,11 @@ export function startComments({ base = '/' } = {}) {
                 refreshHighlights();
                 return;
             }
-            const res = agent[comment.id];
+            const res = agentReply(comment, agent[comment.id]);
             const isEditing = editing?.id === comment.id;
             const isUnanchored = comment.pathname === pathname && !anchored.has(comment.id);
             const sourceText = formatSource(comment.source) || comment.pathname;
-            const badges = [];
-            if (comment.resolved)
-                badges.push('<span class="dk-badge dk-badge-resolved">Resolved</span>');
-            else if (res?.status === 'addressed')
-                badges.push('<span class="dk-badge dk-badge-addressed">Addressed</span>');
-            else if (res?.status === 'wontfix')
-                badges.push('<span class="dk-badge dk-badge-wontfix">Won\'t fix</span>');
+            const badges = [stateBadge(commentState(comment, agent[comment.id]))];
             if (isUnanchored)
                 badges.push('<span class="dk-badge dk-badge-unanchored">Unanchored</span>');
             const pop = document.createElement('div');
@@ -1122,21 +1130,15 @@ export function startComments({ base = '/' } = {}) {
             }
             const listEl = drawer.querySelector('.dk-drawer-list');
             if (filtered.length === 0) {
-                listEl.innerHTML = `<div class="dk-empty">Highlight any text on the page to leave a comment, or press ${isMac() ? '⌘⇧M' : 'Ctrl+Shift+M'}.</div>`;
+                listEl.innerHTML = `<div class="dk-empty">Select any text on the page and press <kbd class="dk-kbd">${COMMENT_KEY.label}</kbd> to leave a comment.</div>`;
             }
             else {
                 for (const comment of filtered) {
-                    const res = agent[comment.id];
+                    const res = agentReply(comment, agent[comment.id]);
                     const onThisPage = comment.pathname === pathname;
                     const isUnanchored = onThisPage && !anchored.has(comment.id);
                     const sourceText = formatSource(comment.source) || comment.pathname;
-                    const badges = [];
-                    if (comment.resolved)
-                        badges.push('<span class="dk-badge dk-badge-resolved">Resolved</span>');
-                    else if (res?.status === 'addressed')
-                        badges.push('<span class="dk-badge dk-badge-addressed">Addressed</span>');
-                    else if (res?.status === 'wontfix')
-                        badges.push('<span class="dk-badge dk-badge-wontfix">Won\'t fix</span>');
+                    const badges = [stateBadge(commentState(comment, agent[comment.id]))];
                     if (isUnanchored)
                         badges.push('<span class="dk-badge dk-badge-unanchored">Unanchored</span>');
                     const card = document.createElement('div');
@@ -1445,10 +1447,15 @@ export function startComments({ base = '/' } = {}) {
             }
         };
         const onKeyDown = (e) => {
-            if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'm') {
+            // The layout's own C, or on a layout without Latin letters (Cyrillic, Greek, Hebrew), the key where C sits.
+            const letter = e.key.toLowerCase();
+            const isComment = letter === COMMENT_KEY.key || (!/^[a-z]$/.test(letter) && e.code === COMMENT_KEY.code);
+            const commentKey = isComment && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
+            if (commentKey && !e.defaultPrevented && !e.isComposing && !e.repeat && !typing(e) && !draft && !drawerOpen) {
                 const sel = window.getSelection();
                 if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
-                    const captured = captureSelection(sel.getRangeAt(0));
+                    const range = sel.getRangeAt(0);
+                    const captured = host.contains(range.startContainer) || host.contains(range.endContainer) ? null : captureSelection(range);
                     if (captured) {
                         e.preventDefault();
                         openDraft(captured);

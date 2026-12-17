@@ -129,7 +129,7 @@
     "darjeeling-check-links": "./dist/check-links.mjs",
     "darjeeling-check-headings": "./dist/check-headings.mjs",
     "darjeeling-check-routes": "./dist/check-routes.mjs",
-    "darjeeling-comments": "./dist/comments-cli.mjs"
+    "darjeeling-comments": "./dist/comments-cli.js"
   },
   "license": "MIT",
   "devDependencies": {
