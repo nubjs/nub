@@ -1,7 +1,7 @@
 {
   "from": "/Users/colin/Documents/docs-kit/.frizz/worktrees/pick-a6e8e47",
-  "commit": "76982af",
-  "source": "78178a938a365efc259fc99f0bba510f2426421ecd22685e55d2d40682397599",
+  "commit": "ebfd251",
+  "source": "c62d5f47c007313bb4649e4e652fed07ab0f0e17f0233f0d489b80e9ab93f070",
   "files": {
     ".gitignore": "1d50fec85be0c6747c1286692aad64c8ddcc9e74e8368d7f5989cfa49d47359c",
     "LICENSE": "c4a29d986bb728a959358e18d51de924920ef876b7c91f471fe0efbf6ae76ad4",
@@ -19,7 +19,7 @@
     "dist/comments/anchor.d.ts": "e569121897a95e1a325e191b798f2686a2bd038fc659fd670cf8a01e0d22ba17",
     "dist/comments/anchor.js": "c54a57b32fc12a9f826b406126f0273057f512af3587739d883528bc9e1493fe",
     "dist/comments/client.d.ts": "4998b4a6ecdbfa98fe6bbc5141a9130bfabdc889e60f2678596d2c9c4999723c",
-    "dist/comments/client.js": "2d0a02aec249828bfae272fc23c7afa366c15a255691cae5bba12eb2dc719e22",
+    "dist/comments/client.js": "83efa7562c2e6108005c9e85ebe6aa5f0d1917e8c4acf189b2485175d63fe23d",
     "dist/comments/plugin.d.ts": "44447516577fb87b81d53fc0eb33498a1f3a5785be5f0bc7f0c510b7d8bec5fb",
     "dist/comments/plugin.js": "66261d49a2a003afb5913f1a67fdec66d9b7d42aafa6045b612b225f5149e5b2",
     "dist/comments/remark-source.d.ts": "cb0d8e2479a607d8e97f551042d710052a7b9fb2b87f9725d60bbe05bd0cb5b6",

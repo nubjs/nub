@@ -125,7 +125,7 @@ button:focus-visible {
   align-items: center;
   gap: 6px;
   height: 30px;
-  /* 5px on the right sets the key's ring 6px inside the pill's edge, as above and below it. */
+  /* 5px on the right leaves 6px between the key and the pill's edge, as above and below it. */
   padding: 0 5px 0 9px;
   border-radius: 9999px;
   background: var(--dk-c-bg);
