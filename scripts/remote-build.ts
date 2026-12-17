@@ -629,8 +629,11 @@ export function planSync(source: string, dir: string, up: string, mode: "delta" 
     rmSync(d, { recursive: true, force: true });
     mkdirSync(d, { recursive: true });
   }
+  // Untracked files are listed once: the walk that finds them is the slow part in a checkout
+  // beside a large ignored target/.
+  const untracked = nulList(git(source, ["ls-files", "-z", "--others", "--exclude-standard"]));
   const files = filterSourceFiles(
-    nulList(git(source, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"])),
+    [...nulList(git(source, ["ls-files", "-z", "--cached"])), ...untracked],
     (f) => lstatSync(join(source, f), { throwIfNoEntry: false }) !== undefined,
   );
   const { base, why } = mode === "full" ? { base: "", why: "--full-sync" } : findBase(source);
@@ -642,7 +645,7 @@ export function planSync(source: string, dir: string, up: string, mode: "delta" 
     // are ignored: diffing tests/node-suite would walk its whole checkout, and none of it is sent.
     const changed = new Set([
       ...nulList(git(source, ["diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=all", "--name-only", "-z", base, "--"])),
-      ...nulList(git(source, ["ls-files", "-z", "--others", "--exclude-standard"])),
+      ...untracked,
     ]);
     send = files.filter((f) => changed.has(f));
     // Blobs only. The submodule's gitlink is no file to delete, and the VM's sweep of empty
