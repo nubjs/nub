@@ -354,6 +354,8 @@ impl<'a> ResolveDriver<'a> {
         seed_direct_deps(
             manifests,
             &resolver.ignored_optional_dependencies,
+            resolver.section_precedence,
+            &resolver.workspace_members,
             resolver.auto_install_peers,
             &mut queue,
             &mut importers,
@@ -2259,6 +2261,21 @@ impl<'a> ResolveDriver<'a> {
             // every downstream consumer can resolve it with a single
             // `project_root.join(rel)`.
             let local = rebase_local(&raw_local, &importer_root, &self.resolver.project_root);
+            // A directory npm links: its own dependencies belong to the
+            // importer at its path, which the caller supplied.
+            let local = match local {
+                LocalSource::Directory(path) => match crate::npm_links::linked_directory_path(
+                    &raw_local,
+                    &importer_root,
+                    &self.resolver.project_root,
+                ) {
+                    Some(key) if self.resolver.linked_directories.contains(&key) => {
+                        LocalSource::Link(key.into())
+                    }
+                    _ => LocalSource::Directory(path),
+                },
+                other => other,
+            };
             let manifest = if matches!(local, LocalSource::Exec(_)) {
                 if self.resolver.ignore_scripts {
                     return Err(Error::Registry(

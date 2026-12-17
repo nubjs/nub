@@ -473,7 +473,13 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             .wrap_err("failed to register project with global virtual store")?;
     }
 
-    let stats = if has_workspace {
+    // An npm `file:` directory is an importer too, outside any workspace.
+    let links_importers = has_workspace
+        || graph_for_link
+            .importers
+            .keys()
+            .any(|path| path != "." && aube_linker::is_physical_importer(path));
+    let stats = if links_importers {
         linker
             .link_workspace(cwd, graph_for_link, package_indices, ws_dirs)
             .map_err(|error| (error, "failed to link workspace node_modules"))

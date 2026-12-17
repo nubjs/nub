@@ -1,75 +1,65 @@
 use crate::ResolveTask;
-use aube_lockfile::{DepType, DirectDep};
+use aube_lockfile::{DepType, DirectDep, SectionPrecedence};
 use aube_manifest::PackageJson;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-/// Seed the BFS queue with direct deps from every importer manifest.
-///
-/// When a package is declared in more than one section
-/// (`dependencies` + `devDependencies`, etc.) we keep only the
-/// highest-priority entry — `optionalDependencies` > `dependencies` >
-/// `devDependencies` > auto-installed `peerDependencies` — matching
-/// pnpm's `getWantedDependencies`, which silently drops the
-/// lower-priority duplicates on resolve. Optional outranks the rest
-/// for the reason `aube_registry::drop_optional_overlap` gives, so a
-/// name in `ignoredOptionalDependencies` gets no edge even when
-/// `dependencies` lists it too, as pnpm's optional-dependency remover
-/// deletes it from both. Without this the same name gets pushed into the
-/// importer's `DirectDep` list twice (once per section), and the
-/// linker's parallel step 2 races to create the same
-/// `node_modules/<name>` symlink from two tasks, producing an
-/// `EEXIST` on the loser.
+/// Seed the BFS queue with direct deps from every importer manifest, each
+/// declared name once, from the section `precedence` installs it from. Under
+/// npm's, the root links every member under its name: a declaration of that
+/// name is the link, whatever its specifier, and a member the root does not
+/// declare gets the unspecified production row the npm reader records for it.
 pub(super) fn seed_direct_deps(
     manifests: &[(String, PackageJson)],
     ignored_optional_dependencies: &BTreeSet<String>,
+    precedence: SectionPrecedence,
+    workspace_members: &BTreeMap<String, String>,
     auto_install_peers: bool,
     queue: &mut VecDeque<ResolveTask>,
     importers: &mut BTreeMap<String, Vec<DirectDep>>,
 ) {
     for (importer_path, manifest) in manifests {
         importers.insert(importer_path.clone(), Vec::new());
-        let optional = |name: &String| manifest.optional_dependencies.contains_key(name);
-
-        for (name, range) in &manifest.dependencies {
-            if optional(name) {
-                continue;
-            }
-            queue.push_back(ResolveTask::root(
-                name.clone(),
-                range.clone(),
-                DepType::Production,
-                importer_path.clone(),
-            ));
+        for name in manifest
+            .optional_dependencies
+            .keys()
+            .filter(|name| ignored_optional_dependencies.contains(*name))
+        {
+            tracing::debug!(
+                "ignoring optional dependency {name} (pnpm.ignoredOptionalDependencies)"
+            );
         }
-        for (name, range) in &manifest.dev_dependencies {
-            let shadowed = if optional(name) {
-                !ignored_optional_dependencies.contains(name)
-            } else {
-                manifest.dependencies.contains_key(name)
-            };
-            if shadowed {
-                continue;
+        let links_members = importer_path == "." && precedence == SectionPrecedence::Npm;
+        let member = move |name: &str| workspace_members.get(name).filter(|_| links_members);
+        let mut linked_members = BTreeSet::new();
+        for (name, range, dep_type) in aube_lockfile::declared_dependencies(
+            manifest,
+            ignored_optional_dependencies,
+            precedence,
+            move |name| member(name).is_some(),
+        ) {
+            let mut task =
+                ResolveTask::root(name.clone(), range.clone(), dep_type, importer_path.clone());
+            // npm's link to a member ignores the specifier.
+            if let Some(path) = member(name.as_str()) {
+                task.range = format!("link:{path}");
+                linked_members.insert(name.as_str());
             }
-            queue.push_back(ResolveTask::root(
-                name.clone(),
-                range.clone(),
-                DepType::Dev,
-                importer_path.clone(),
-            ));
+            queue.push_back(task);
         }
-        for (name, range) in &manifest.optional_dependencies {
-            if ignored_optional_dependencies.contains(name) {
-                tracing::debug!(
-                    "ignoring optional dependency {name} (pnpm.ignoredOptionalDependencies)"
+        if links_members {
+            for (name, path) in workspace_members {
+                if linked_members.contains(name.as_str()) {
+                    continue;
+                }
+                let mut task = ResolveTask::root(
+                    name.clone(),
+                    format!("link:{path}"),
+                    DepType::Production,
+                    importer_path.clone(),
                 );
-                continue;
+                task.original_specifier = None;
+                queue.push_back(task);
             }
-            queue.push_back(ResolveTask::root(
-                name.clone(),
-                range.clone(),
-                DepType::Optional,
-                importer_path.clone(),
-            ));
         }
         if auto_install_peers {
             for (name, range) in &manifest.peer_dependencies {
@@ -77,6 +67,7 @@ pub(super) fn seed_direct_deps(
                     || manifest.dependencies.contains_key(name)
                     || manifest.dev_dependencies.contains_key(name)
                     || manifest.optional_dependencies.contains_key(name)
+                    || member(name).is_some()
                 {
                     continue;
                 }

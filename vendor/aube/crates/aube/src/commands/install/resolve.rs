@@ -523,11 +523,14 @@ pub(super) struct LocalDriftProject<'a> {
 /// behind it changes.
 ///
 /// Manifests are compared for the pnpm format (`pnpm-lock.yaml` and
-/// `nub.lock`), because a re-resolve can answer drift there. A rebuilt tarball
-/// is also caught for `bun.lock`, whose checksum bun itself enforces; bun keeps
-/// the recorded entry when only a manifest changes. The npm writer does not
-/// record a linked directory's dependency list, and nub does not write classic
-/// `yarn.lock`.
+/// `nub.lock`), because a re-resolve can answer drift there, and for
+/// `package-lock.json`, where npm links a `file:` directory and records its
+/// sections under its path, so each directory inside the project is compared
+/// as an importer of its own. A rebuilt tarball is caught for these and for
+/// `bun.lock`, whose checksum bun itself enforces; bun keeps the recorded entry
+/// when only a manifest changes. `npm ci` installs a rebuilt tarball without a
+/// word, so under `package-lock.json` only a plain install updates its
+/// checksum. nub does not write classic `yarn.lock`.
 fn local_package_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
@@ -541,17 +544,28 @@ fn local_package_drift(
         ws_config,
         package_extensions,
     } = *project;
-    if !matches!(
-        kind,
-        LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun
-    ) {
+    let npm = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
+    if !npm
+        && !matches!(
+            kind,
+            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun
+        )
+    {
         return DriftStatus::Fresh;
     }
-    if let Some(reason) = aube_resolver::local_archive_drift(graph, cwd, frozen) {
+    if !(npm && frozen)
+        && let Some(reason) = aube_resolver::local_archive_drift(graph, cwd, frozen)
+    {
         return DriftStatus::Stale { reason };
     }
     if kind == LockfileKind::Bun || frozen && frozen_accepts_local_drift(kind) {
         return DriftStatus::Fresh;
+    }
+    if npm
+        && let stale @ DriftStatus::Stale { .. } =
+            graph.check_file_link_drift(cwd, manifest, &ws_config.overrides, &Default::default())
+    {
+        return stale;
     }
     let mut overrides = manifest.overrides_map();
     overrides.extend(ws_config.overrides.clone());

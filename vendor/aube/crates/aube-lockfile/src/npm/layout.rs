@@ -1,8 +1,6 @@
 use crate::{DirectDep, LockedPackage};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::raw::InstallPathInfo;
-
 /// Resolve a transitive dep name from the perspective of a package at
 /// `pkg_install_path` using npm's nested-resolution walk: look first inside
 /// the package's own `node_modules`, then walk up each ancestor's
@@ -16,10 +14,21 @@ use super::raw::InstallPathInfo;
 /// both `test` and `test/installation`). Jumping straight to the root
 /// missed it and made every frozen install of that lockfile read as
 /// `manifest adds diff@^9.0.0`.
-pub(super) fn resolve_nested(
+pub(super) fn resolve_nested<V>(
     pkg_install_path: &str,
     dep_name: &str,
-    install_paths: &BTreeMap<String, InstallPathInfo>,
+    install_paths: &BTreeMap<String, V>,
+) -> Option<String> {
+    resolve_nested_by(pkg_install_path, dep_name, |path| {
+        install_paths.contains_key(path)
+    })
+}
+
+/// [`resolve_nested`] over the install paths `holds` answers for.
+pub(super) fn resolve_nested_by(
+    pkg_install_path: &str,
+    dep_name: &str,
+    holds: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let mut base = pkg_install_path.to_string();
     loop {
@@ -28,7 +37,7 @@ pub(super) fn resolve_nested(
         } else {
             format!("{base}/node_modules/{dep_name}")
         };
-        if install_paths.contains_key(&candidate) {
+        if holds(&candidate) {
             return Some(candidate);
         }
         if base.is_empty() {
@@ -133,6 +142,18 @@ pub(crate) fn build_hoist_tree(
     roots: &[DirectDep],
     preferred_roots: Option<&BTreeMap<String, String>>,
 ) -> BTreeMap<Vec<String>, String> {
+    build_hoist_tree_reserving(canonical, roots, preferred_roots, &BTreeSet::new())
+}
+
+/// [`build_hoist_tree`] with the root slots of `reserved` held: the names of
+/// the root's own links, which the tree does not place but which nothing else
+/// may take, so a package of the same name nests under its dependent instead.
+pub(crate) fn build_hoist_tree_reserving(
+    canonical: &BTreeMap<String, &LockedPackage>,
+    roots: &[DirectDep],
+    preferred_roots: Option<&BTreeMap<String, String>>,
+    reserved: &BTreeSet<String>,
+) -> BTreeMap<Vec<String>, String> {
     let mut placed: BTreeMap<Vec<String>, String> = BTreeMap::new();
     let mut queue: VecDeque<(Vec<String>, String)> = VecDeque::new();
 
@@ -145,6 +166,11 @@ pub(crate) fn build_hoist_tree(
         if placed.insert(segs.clone(), key.clone()).is_none() {
             queue.push_back((segs, key));
         }
+    }
+    // An empty key matches no package, so a child of that name is shadowed
+    // at the root and nests; the holds are dropped from the result.
+    for name in reserved {
+        placed.entry(vec![name.clone()]).or_default();
     }
 
     // npm preserves an existing valid top-level placement when an install
@@ -220,6 +246,7 @@ pub(crate) fn build_hoist_tree(
         }
     }
 
+    placed.retain(|_, key| !key.is_empty());
     placed
 }
 

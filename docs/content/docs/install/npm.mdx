@@ -128,6 +128,8 @@ The default `node_modules` layout is isolated, and npm's `install-strategy`, `gl
 node-linker=hoisted
 ```
 
+A `file:` directory dependency is linked rather than copied, as npm does it. When the directory is inside the project, its dependencies go into its own `node_modules`, dev dependencies included.
+
 Dependency build scripts are denied by default, unlike npm. Curated packages that pass the [default-trust floor](/docs/install#default-trust-floor) build automatically. Any other build script fails the install with [`ERR_NUB_IGNORED_BUILDS`](/docs/install#unapproved-build-scripts) until `nub approve-builds` approves or denies it.
 
 ## Gaps
