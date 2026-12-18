@@ -16,9 +16,9 @@
       "allowedVersions": "<=0.1.0"
     },
     {
-      "description": "yamlpatch and yamlpath 1.28+ require Rust 1.97 transitively, above the project MSRV.",
+      "description": "yamlpath 1.28+ requires Rust 1.97 transitively, above the project MSRV.",
       "matchManagers": ["cargo"],
-      "matchPackageNames": ["yamlpatch", "yamlpath"],
+      "matchPackageNames": ["yamlpath"],
       "allowedVersions": "<1.28.0"
     },
     {
