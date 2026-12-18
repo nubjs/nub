@@ -505,7 +505,7 @@ Dependencies can declare `preinstall`, `install`, and `postinstall` scripts. Nub
 nub approve-builds                # approve packages, then build them
 nub add --allow-build=<pkg> <pkg> # pre-approve as you add it
 nub rebuild                       # re-run already-approved scripts
-nub install --ignore-scripts      # skip dependency build scripts
+nub install --ignore-scripts      # skip project and dependency scripts
 ```
 
 Approving builds runs the approved packages' scripts in the same invocation, as pnpm does. No follow-up install is needed.
