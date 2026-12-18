@@ -1386,6 +1386,9 @@ pub enum Error {
     #[error("failed to parse {0}: {1}")]
     #[diagnostic(code(ERR_AUBE_MANIFEST_YAML_PARSE))]
     YamlParse(std::path::PathBuf, String),
+    #[error("failed to update {0}: {1}")]
+    #[diagnostic(code(ERR_AUBE_MANIFEST_YAML_PARSE))]
+    YamlEdit(std::path::PathBuf, String),
 }
 
 /// JSON parse failure with enough info for `miette`'s `fancy` handler to

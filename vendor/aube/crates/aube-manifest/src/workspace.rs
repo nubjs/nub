@@ -1,17 +1,16 @@
 //! Workspace-level configuration (`pnpm-workspace.yaml` /
 //! `aube-workspace.yaml`) read + write.
 //!
-//! Split into four submodules:
+//! Split into five submodules:
 //! - [`config`] — typed `WorkspaceConfig`, parsing, in-memory caches,
 //!   and the `config_write_target` rule.
 //! - [`edits`] — generic yaml/json edit helpers shared by every
 //!   workspace-level mutation.
 //! - [`mutations`] — the domain-specific mutations: `allowBuilds`
 //!   and `patchedDependencies`.
-//! - `yaml_patch` — optional comment-preserving diff-and-apply on top
-//!   of `yamlpatch`, with a manual injector for new sub-mappings (which
-//!   `yamlpatch::Op::Add` mishandles). Enabled by the
-//!   `workspace-yaml-preserve` feature.
+//! - `yaml_render` — how settings are written as YAML.
+//! - `yaml_patch` — optional comment-preserving edits of an existing file.
+//!   Enabled by the `workspace-yaml-preserve` feature.
 //!
 //! The submodules are private; the public API is re-exported from
 //! this module so callers continue to use `aube_manifest::workspace::X`.
@@ -23,6 +22,7 @@ mod edits;
 mod mutations;
 #[cfg(feature = "workspace-yaml-preserve")]
 mod yaml_patch;
+mod yaml_render;
 
 pub use config::{
     ConfigWriteTarget, JailBuildPermission, SupportedArchitectures, WorkspaceConfig,
@@ -618,7 +618,7 @@ updateConfig:
     #[cfg(feature = "workspace-yaml-preserve")]
     #[test]
     fn edit_workspace_yaml_preserves_comments_around_unchanged_keys() {
-        // The whole point of going through yamlpatch: a structural
+        // The whole point of patching the source: a structural
         // change to one key must not strip comments attached to keys
         // the closure didn't touch. Without a comment-preserving
         // backend, the previous yaml_serde round-trip would erase
@@ -762,10 +762,7 @@ patchedDependencies:
     fn edit_workspace_yaml_adds_nested_mapping_under_existing_parent() {
         // Same shape as the top-level case below, but the new
         // sub-mapping (`my-catalog`) lands under an *existing*
-        // `catalogs:` block. yamlpatch's Op::Add mishandles this by
-        // collapsing nested indentation; the helper has to fall
-        // through to direct injection to keep the YAML structurally
-        // valid.
+        // `catalogs:` block, one level deeper than its siblings.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pnpm-workspace.yaml");
         std::fs::write(&path, "catalogs:\n  evens:\n    is-even: ^1.0.0\n").unwrap();
@@ -871,11 +868,7 @@ patchedDependencies:
     fn edit_workspace_yaml_replaces_scalar_with_nested_mapping() {
         // Greptile follow-up: when a key changes from a scalar value
         // (or any non-mapping shape) to a non-empty sub-mapping, the
-        // raw `Op::Replace` path through yamlpatch strips nested
-        // indentation. The diff plumbing has to split the change into
-        // a Remove + manual injection so the new sub-mapping's
-        // children land at the canonical column rather than aliased
-        // to the parent's.
+        // children go on lines of their own below the key.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pnpm-workspace.yaml");
         std::fs::write(&path, "shamefullyHoist: true\nplaceholder: legacy\n").unwrap();
