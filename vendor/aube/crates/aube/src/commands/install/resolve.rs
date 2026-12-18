@@ -73,7 +73,6 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub pnpmfile: Option<&'a Path>,
     pub minimum_release_age_override: Option<u64>,
     pub ws_package_versions: &'a HashMap<String, String>,
-    pub ignore_scripts: bool,
     pub write_lockfile: bool,
     pub rewrite_lockfile: bool,
     pub prog_ref: Option<&'a InstallProgress>,
@@ -110,7 +109,6 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         pnpmfile,
         minimum_release_age_override,
         ws_package_versions,
-        ignore_scripts,
         write_lockfile,
         rewrite_lockfile,
         prog_ref,
@@ -311,7 +309,6 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
             target_lockfile_kind: lockfile_enabled.then_some(write_kind),
             dependency_policy: dependency_policy.clone(),
             cache_full_packuments: true,
-            ignore_scripts,
         },
         read_package_hook,
     )

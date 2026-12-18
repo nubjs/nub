@@ -13,7 +13,8 @@ use super::settings::{
     resolve_verify_store_integrity,
 };
 use crate::commands::{
-    packument_cache_dir, resolve_virtual_store_dir, resolve_virtual_store_dir_max_length,
+    LifecycleScripts, packument_cache_dir, resolve_virtual_store_dir,
+    resolve_virtual_store_dir_max_length,
 };
 use crate::progress::InstallProgress;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
@@ -50,7 +51,7 @@ pub(super) async fn import_local_source(
     project_root: &std::path::Path,
     local: &aube_lockfile::LocalSource,
     client: Option<&std::sync::Arc<aube_registry::client::RegistryClient>>,
-    ignore_scripts: bool,
+    scripts: LifecycleScripts,
     git_prepare_depth: u32,
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
     git_shallow_hosts: &[String],
@@ -81,7 +82,7 @@ pub(super) async fn import_local_source(
             Ok(Some(index))
         }
         LocalSource::Exec(_) => {
-            if ignore_scripts {
+            if scripts.ignored() {
                 return Err(miette!(
                     "{} requires executing its generator, but scripts are disabled{chain}",
                     local.specifier()
@@ -297,7 +298,7 @@ pub(super) async fn import_local_source(
             let manifest = aube_manifest::PackageJson::from_path(&pkg_root.join("package.json"));
             let build = match &manifest {
                 Ok(manifest)
-                    if !ignore_scripts
+                    if !scripts.ignored()
                         && checkout_needs_build(manifest, |p| pkg_root.join(p).exists()) =>
                 {
                     checkout_build_allowed(inherited_build_policy.as_deref(), local, manifest)?
@@ -309,7 +310,7 @@ pub(super) async fn import_local_source(
                     store,
                     &pkg_root,
                     &spec,
-                    ignore_scripts,
+                    scripts,
                     git_prepare_depth,
                     inherited_build_policy,
                     &chain,
@@ -357,7 +358,7 @@ pub(super) async fn import_local_source(
             // build, under the same gate. The manifest is read from the
             // just-imported index so a dep with nothing to build costs
             // one small file read, not an extract.
-            let hosted_git = if ignore_scripts {
+            let hosted_git = if scripts.ignored() {
                 None
             } else {
                 t.as_hosted_git_source()
@@ -416,7 +417,7 @@ pub(super) async fn import_local_source(
                     store,
                     scratch,
                     &spec,
-                    ignore_scripts,
+                    scripts,
                     git_prepare_depth,
                     inherited_build_policy,
                     &chain,
@@ -498,7 +499,7 @@ async fn prepare_git_checkout(
     store: &std::sync::Arc<aube_store::Store>,
     checkout: &std::path::Path,
     spec: &str,
-    ignore_scripts: bool,
+    scripts: LifecycleScripts,
     git_prepare_depth: u32,
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
     chain: &str,
@@ -508,7 +509,7 @@ async fn prepare_git_checkout(
         store,
         scratch,
         spec,
-        ignore_scripts,
+        scripts,
         git_prepare_depth,
         inherited_build_policy,
         chain,
@@ -545,7 +546,7 @@ async fn build_git_scratch(
     store: &std::sync::Arc<aube_store::Store>,
     scratch: ScratchDir,
     spec: &str,
-    ignore_scripts: bool,
+    scripts: LifecycleScripts,
     git_prepare_depth: u32,
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
     chain: &str,
@@ -553,7 +554,7 @@ async fn build_git_scratch(
     run_git_dep_prepare(
         scratch.path(),
         spec,
-        ignore_scripts,
+        scripts,
         git_prepare_depth,
         inherited_build_policy,
     )
@@ -590,7 +591,7 @@ pub(in crate::commands) async fn fetch_packages(
     store: &std::sync::Arc<aube_store::Store>,
     client: std::sync::Arc<aube_registry::client::RegistryClient>,
     progress: Option<&InstallProgress>,
-    ignore_scripts: bool,
+    scripts: LifecycleScripts,
     git_prepare_depth: u32,
     git_shallow_hosts: Vec<String>,
 ) -> miette::Result<(BTreeMap<String, aube_store::PackageIndex>, usize, usize)> {
@@ -636,7 +637,7 @@ pub(in crate::commands) async fn fetch_packages(
         /*already_linked_shortcut=*/ None,
         /*force_index_dep_paths=*/ &std::collections::BTreeSet::new(),
         virtual_store_dir_max_length,
-        ignore_scripts,
+        scripts,
         network_concurrency,
         verify_integrity,
         strict_integrity,
@@ -698,7 +699,7 @@ pub(super) async fn fetch_packages_with_root<F>(
     // need an index even when their prior GVS entry still exists.
     force_index_dep_paths: &std::collections::BTreeSet<String>,
     virtual_store_dir_max_length: usize,
-    ignore_scripts: bool,
+    scripts: LifecycleScripts,
     network_concurrency: Option<usize>,
     verify_integrity: bool,
     strict_integrity: bool,
@@ -925,7 +926,7 @@ where
             project_root,
             local,
             client_slot.as_ref(),
-            ignore_scripts,
+            scripts,
             git_prepare_depth,
             inherited_build_policy.clone(),
             &git_shallow_hosts,
@@ -1617,7 +1618,7 @@ mod tests {
                 dir.path(),
                 &local,
                 None,
-                true,
+                crate::commands::LifecycleScripts::OFF,
                 0,
                 None,
                 &[],
