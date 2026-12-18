@@ -3,7 +3,7 @@ use miette::{Context, IntoDiagnostic, miette};
 use super::bin_linking::materialized_pkg_dir;
 use super::node_gyp_bootstrap;
 use super::side_effects_cache::{
-    SideEffectsCacheConfig, SideEffectsCacheEntry, SideEffectsCacheRestore,
+    SideEffectsCacheConfig, SideEffectsCacheEntry, SideEffectsCacheRestore, build_ended,
 };
 
 /// Run a lifecycle hook of one importer — the root or a workspace member —
@@ -628,6 +628,16 @@ pub(crate) struct DepLifecycleOutcome {
     pub unbuilt: Vec<String>,
 }
 
+/// The packages [`run_dep_lifecycle_scripts`] looks at.
+#[derive(Clone, Copy)]
+pub(crate) enum BuildCandidates<'a> {
+    All,
+    Only(&'a std::collections::BTreeSet<String>),
+    /// Every package, where those outside the set are the same as in the last
+    /// install and were built by it. The marker beside each has to say so.
+    Changed(&'a std::collections::BTreeSet<String>),
+}
+
 /// Walk every linked dependency, check its `package.json` for
 /// lifecycle scripts, and run the ones the policy allows. Runs
 /// `preinstall` → `install` → `postinstall` per package in that order;
@@ -654,10 +664,8 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     placements: Option<&aube_linker::HoistedPlacements>,
     side_effects_cache: SideEffectsCacheConfig<'_>,
     jail_policy: &JailBuildPolicy,
-    // `Some` enables install-delta mode: only current graph entries
-    // whose dep_path changed since the prior install are eligible.
-    // Policy still gates those packages below.
-    selected_dep_paths: Option<&std::collections::BTreeSet<String>>,
+    // Policy still gates these packages below.
+    candidates: BuildCandidates<'_>,
     // `Some` enables selective mode (`rebuild <name>`): only deps whose
     // in-tree `name` (the alias when one is configured) is in the set are
     // eligible. The policy still gates them, as in pnpm 12. `None` is the
@@ -678,7 +686,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         git_repository_key: Option<String>,
         package_dir: std::path::PathBuf,
         manifest: aube_manifest::PackageJson,
-        cache_entry: Option<SideEffectsCacheEntry>,
+        cache_entry: SideEffectsCacheEntry,
         /// Graph key, kept so the optional-only classification and the
         /// build-phase assignment below resolve per job without re-walking
         /// the graph.
@@ -691,11 +699,12 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     let mut floor_trusted: Vec<String> = Vec::new();
     let mut unbuilt: Vec<String> = Vec::new();
     for (dep_path, pkg) in &graph.packages {
-        if let Some(selected) = selected_dep_paths
-            && !selected.contains(dep_path)
-        {
-            continue;
-        }
+        let unchanged = match candidates {
+            BuildCandidates::All => false,
+            BuildCandidates::Only(only) if !only.contains(dep_path) => continue,
+            BuildCandidates::Only(_) => false,
+            BuildCandidates::Changed(changed) => !changed.contains(dep_path),
+        };
         // A linked directory is a symlink to its source, never a store
         // entry, so it is not a dependency build: the on-disk check below
         // could only ever warn for it (and did, under an allow-all policy).
@@ -764,6 +773,9 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 package_dir.display()
             );
             unbuilt.push(pkg.source_approval_key().unwrap_or_else(|| pkg.spec_key()));
+            continue;
+        }
+        if unchanged && build_ended(&package_dir, &pkg.name)? {
             continue;
         }
         // With the global virtual store on Windows, changing directory through
@@ -836,10 +848,8 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         if !aube_scripts::has_dep_lifecycle_work(&package_dir, &dep_manifest) {
             continue;
         }
-        let cache_entry = side_effects_cache
-            .location()
-            .map(|loc| SideEffectsCacheEntry::new(loc, &pkg.name, &pkg.version, &package_dir))
-            .transpose()?;
+        let cache_entry =
+            SideEffectsCacheEntry::new(side_effects_cache, &pkg.name, &pkg.version, &package_dir)?;
         if via_floor {
             floor_trusted.push(pkg.spec_key());
         }
@@ -1002,9 +1012,8 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     }
     let project_dir = project_dir.to_path_buf();
     let modules_dir_name = modules_dir_name.to_string();
-    let should_restore_side_effects_cache = side_effects_cache.should_restore();
     let should_save_side_effects_cache = side_effects_cache.should_save();
-    let overwrite_side_effects_cache = side_effects_cache.overwrite_existing();
+    let runs_again = side_effects_cache.runs_again();
     let jail_policy = std::sync::Arc::new((*jail_policy).clone());
     // A required build's failure stops every LATER phase from starting, and
     // nothing else: the jobs already past the gate in the failing job's own
@@ -1058,9 +1067,8 @@ pub(crate) async fn run_dep_lifecycle_scripts(
             }
             let result: miette::Result<DepLifecycleOutcome> = async {
                 let _permit = sem.acquire().await.unwrap();
-                if should_restore_side_effects_cache
-                    && let Some(cache_entry) = job.cache_entry.clone()
-                {
+                if !runs_again {
+                    let cache_entry = job.cache_entry.clone();
                     let package_dir = job.package_dir.clone();
                     let restore_result = tokio::task::spawn_blocking(move || {
                         cache_entry.restore_if_available(&package_dir)
@@ -1191,13 +1199,15 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                     })
                     .await;
                 }
-                if should_save_side_effects_cache
-                    && ran_here > 0
-                    && let Some(cache_entry) = job.cache_entry.clone()
                 {
+                    let cache_entry = job.cache_entry.clone();
                     let package_dir = job.package_dir.clone();
                     let save_result = tokio::task::spawn_blocking(move || {
-                        cache_entry.save(&package_dir, overwrite_side_effects_cache)
+                        if should_save_side_effects_cache && ran_here > 0 {
+                            cache_entry.save(&package_dir, runs_again)
+                        } else {
+                            cache_entry.record_built(&package_dir)
+                        }
                     })
                     .await
                     .map_err(|e| {
@@ -1223,8 +1233,12 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 })
             }
             .await;
-            if result.is_err() && !job_optional {
-                abort_after_phase.fetch_min(job.phase, std::sync::atomic::Ordering::AcqRel);
+            if result.is_err() {
+                if job_optional {
+                    job.cache_entry.record_failed();
+                } else {
+                    abort_after_phase.fetch_min(job.phase, std::sync::atomic::Ordering::AcqRel);
+                }
             }
             result
         });
@@ -1254,10 +1268,9 @@ pub(crate) async fn run_dep_lifecycle_scripts(
             // Deliberately ONE-SHOT, which is the trade this fix makes.
             // Returning `Ok` lets `run_finalize_phase` reach
             // `state::write_state`, which the pre-fix `?` short-circuit never
-            // did. `delta::fingerprint` hashes resolve identity only and
-            // records nothing about build success, so the next install finds
-            // no delta and skips the package at the `selected_dep_paths` guard
-            // above — the warning does not repeat. That matches pnpm exactly
+            // did. `delta::fingerprint` hashes resolve identity only, so the next
+            // install finds no delta, and `record_failed` left a marker that
+            // ends the matter for it — the warning does not repeat. That matches pnpm exactly
             // (measured: a second `pnpm install` over a failed optional build
             // is silent), though npm does re-run the build every install. The
             // retry the pre-fix code appeared to offer was only a side effect

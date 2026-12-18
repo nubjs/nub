@@ -36,30 +36,44 @@ pub(crate) struct SideEffectsCacheLocation<'a> {
     pub(crate) node_version: Option<&'a str>,
 }
 
+/// Every build leaves its marker beside the package, with the cache disabled
+/// too: the marker is also how a later install knows that the package is built.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SideEffectsCacheConfig<'a> {
-    Disabled,
+    Disabled {
+        node_version: Option<&'a str>,
+    },
     RestoreOnly(SideEffectsCacheLocation<'a>),
     RestoreAndSave(SideEffectsCacheLocation<'a>),
     SaveOnlyOverwrite(SideEffectsCacheLocation<'a>),
+    /// [`Self::SaveOnlyOverwrite`] without a cache to write.
+    RunAgain {
+        node_version: Option<&'a str>,
+    },
 }
 
 impl<'a> SideEffectsCacheConfig<'a> {
-    pub(super) fn location(self) -> Option<SideEffectsCacheLocation<'a>> {
+    fn root(self) -> Option<&'a std::path::Path> {
         match self {
-            Self::Disabled => None,
+            Self::Disabled { .. } | Self::RunAgain { .. } => None,
             Self::RestoreOnly(loc) | Self::RestoreAndSave(loc) | Self::SaveOnlyOverwrite(loc) => {
-                Some(loc)
+                Some(loc.root)
             }
         }
     }
 
-    pub(super) fn should_restore(self) -> bool {
-        matches!(self, Self::RestoreOnly(_) | Self::RestoreAndSave(_))
+    fn node_version(self) -> Option<&'a str> {
+        match self {
+            Self::Disabled { node_version } | Self::RunAgain { node_version } => node_version,
+            Self::RestoreOnly(loc) | Self::RestoreAndSave(loc) | Self::SaveOnlyOverwrite(loc) => {
+                loc.node_version
+            }
+        }
     }
 
-    pub(super) fn overwrite_existing(self) -> bool {
-        matches!(self, Self::SaveOnlyOverwrite(_))
+    /// Whether scripts run again over a package that is built already.
+    pub(super) fn runs_again(self) -> bool {
+        matches!(self, Self::SaveOnlyOverwrite(_) | Self::RunAgain { .. })
     }
 
     pub(super) fn should_save(self) -> bool {
@@ -73,7 +87,8 @@ pub(super) struct SideEffectsCacheEntry {
     engine: String,
     input_hash: String,
     marker_path: std::path::PathBuf,
-    path: std::path::PathBuf,
+    /// `None` when the cache is off.
+    path: Option<std::path::PathBuf>,
 }
 
 struct SideEffectsMarker {
@@ -108,7 +123,7 @@ pub(super) enum SideEffectsCacheRestore {
 
 impl SideEffectsCacheEntry {
     pub(super) fn new(
-        location: SideEffectsCacheLocation<'_>,
+        config: SideEffectsCacheConfig<'_>,
         name: &str,
         version: &str,
         package_dir: &std::path::Path,
@@ -118,7 +133,7 @@ impl SideEffectsCacheEntry {
         // so it can never stand in for the engine. Reuse the virtual
         // store's own engine name rather than a second spelling of it, so
         // the two caches segregate on identical axes.
-        let engine = match location.node_version {
+        let engine = match config.node_version() {
             Some(v) => aube_lockfile::graph_hash::engine_name_default(v).0,
             None => aube_lockfile::graph_hash::platform_name(),
         };
@@ -143,11 +158,11 @@ impl SideEffectsCacheEntry {
         let safe_name = name.replace('/', "__");
         Ok(Self {
             already_applied,
-            path: location
-                .root
-                .join(format!("{safe_name}@{version}"))
-                .join(&engine)
-                .join(&input_hash),
+            path: config.root().map(|root| {
+                root.join(format!("{safe_name}@{version}"))
+                    .join(&engine)
+                    .join(&input_hash)
+            }),
             engine,
             input_hash,
             marker_path,
@@ -165,17 +180,17 @@ impl SideEffectsCacheEntry {
         if self.already_applied {
             tracing::debug!(
                 "side-effects-cache: already applied {}",
-                self.path.display()
+                package_dir.display()
             );
             return Ok(SideEffectsCacheRestore::AlreadyApplied);
         }
-        if !self.path.is_dir() {
+        let Some(path) = self.path.as_ref().filter(|path| path.is_dir()) else {
             return Ok(SideEffectsCacheRestore::Miss);
-        }
-        copy_dir(&self.path, package_dir, CopyMode::HardlinkOrCopy).wrap_err_with(|| {
+        };
+        copy_dir(path, package_dir, CopyMode::HardlinkOrCopy).wrap_err_with(|| {
             format!(
                 "failed to restore side effects cache from {}",
-                self.path.display()
+                path.display()
             )
         })?;
         // Build output is locally compiled, so on macOS it is ad-hoc
@@ -189,8 +204,8 @@ impl SideEffectsCacheEntry {
         // the entry is written. Walk-driven because this output was
         // never in a package index. No-op off macOS.
         aube_linker::strip_quarantine_from_tree(package_dir);
-        self.write_marker(package_dir)?;
-        tracing::debug!("side-effects-cache: restored {}", self.path.display());
+        self.record_built(package_dir)?;
+        tracing::debug!("side-effects-cache: restored {}", path.display());
         Ok(SideEffectsCacheRestore::Restored)
     }
 
@@ -199,47 +214,46 @@ impl SideEffectsCacheEntry {
         package_dir: &std::path::Path,
         overwrite_existing: bool,
     ) -> miette::Result<()> {
-        if self.path.is_dir() {
+        self.record_built(package_dir)?;
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if path.is_dir() {
             if overwrite_existing {
-                std::fs::remove_dir_all(&self.path)
+                std::fs::remove_dir_all(path)
                     .into_diagnostic()
-                    .wrap_err_with(|| format!("failed to remove {}", self.path.display()))?;
+                    .wrap_err_with(|| format!("failed to remove {}", path.display()))?;
             } else {
-                self.write_marker(package_dir)?;
                 return Ok(());
             }
         }
-        let parent = self.path.parent().ok_or_else(|| {
+        let parent = path.parent().ok_or_else(|| {
             miette!(
                 "invalid side effects cache path has no parent: {}",
-                self.path.display()
+                path.display()
             )
         })?;
         std::fs::create_dir_all(parent)
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to create {}", parent.display()))?;
         sweep_stale_side_effects_tmp_dirs(parent);
-        self.write_marker(package_dir)?;
 
         let tmp = parent.join(format!(
             "{SIDE_EFFECTS_CACHE_TMP_PREFIX}{}",
             aube_util::fs_atomic::unique_token()
         ));
         copy_dir(package_dir, &tmp, CopyMode::Copy).wrap_err_with(|| {
-            format!(
-                "failed to write side effects cache into {}",
-                self.path.display()
-            )
+            format!("failed to write side effects cache into {}", path.display())
         })?;
-        match aube_util::fs_atomic::rename_with_retry(&tmp, &self.path) {
+        match aube_util::fs_atomic::rename_with_retry(&tmp, path) {
             Ok(()) => {
-                tracing::debug!("side-effects-cache: saved {}", self.path.display());
+                tracing::debug!("side-effects-cache: saved {}", path.display());
                 Ok(())
             }
-            Err(e) if self.path.is_dir() => {
+            Err(e) if path.is_dir() => {
                 tracing::debug!(
                     "side-effects-cache: cache appeared while saving {}: {e}",
-                    self.path.display()
+                    path.display()
                 );
                 let _ = std::fs::remove_dir_all(&tmp);
                 Ok(())
@@ -248,12 +262,13 @@ impl SideEffectsCacheEntry {
                 let _ = std::fs::remove_dir_all(&tmp);
                 Err(e)
                     .into_diagnostic()
-                    .wrap_err_with(|| format!("failed to publish {}", self.path.display()))
+                    .wrap_err_with(|| format!("failed to publish {}", path.display()))
             }
         }
     }
 
-    fn write_marker(&self, package_dir: &std::path::Path) -> miette::Result<()> {
+    /// Leave the marker that says this package is built.
+    pub(super) fn record_built(&self, package_dir: &std::path::Path) -> miette::Result<()> {
         let output_hash = hash_dir_for_side_effects_cache(package_dir)?;
         write_side_effects_marker(
             &self.marker_path,
@@ -262,6 +277,20 @@ impl SideEffectsCacheEntry {
             &output_hash,
         )
     }
+
+    /// Leave a marker that says a build was tried and the install went on
+    /// without it. It vouches for nothing, so an install that has this package
+    /// to build tries again, and the next one here does not.
+    pub(super) fn record_failed(&self) {
+        let _ = aube_util::fs_atomic::atomic_write(&self.marker_path, b"failed\n");
+    }
+}
+
+/// Whether the build of a package ended, however it ended. A package that was
+/// put in place again, after the shared store lost it or the project moved, has
+/// no marker and still needs its build.
+pub(super) fn build_ended(package_dir: &std::path::Path, name: &str) -> miette::Result<bool> {
+    Ok(side_effects_marker_path(package_dir, name)?.exists())
 }
 
 fn sweep_stale_side_effects_tmp_dirs(parent: &std::path::Path) {
@@ -413,6 +442,11 @@ fn hash_dir_inner(
             .wrap_err_with(|| format!("failed to relativize {}", path.display()))?
             .to_string_lossy()
             .replace('\\', "/");
+        // Nub's own links to the commands of bundled packages, which come and
+        // go without the package changing.
+        if rel == "node_modules/.bin" {
+            continue;
+        }
         let meta = std::fs::symlink_metadata(&path)
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to stat {}", path.display()))?;
@@ -585,7 +619,7 @@ mod tests {
         node_version: Option<&str>,
     ) -> SideEffectsCacheEntry {
         SideEffectsCacheEntry::new(
-            SideEffectsCacheLocation { root, node_version },
+            SideEffectsCacheConfig::RestoreAndSave(SideEffectsCacheLocation { root, node_version }),
             "p",
             "1.0.0",
             package_dir,
@@ -598,7 +632,7 @@ mod tests {
         package_dir: &std::path::Path,
         node_version: Option<&str>,
     ) -> std::path::PathBuf {
-        entry(root, package_dir, node_version).path
+        entry(root, package_dir, node_version).path.unwrap()
     }
 
     fn package_fixture(root: &std::path::Path) -> std::path::PathBuf {
@@ -810,6 +844,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_build_has_ended_but_vouches_for_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = package_fixture(dir.path());
+        assert!(!build_ended(&pkg, "p").unwrap());
+
+        entry(dir.path(), &pkg, None).record_failed();
+
+        assert!(build_ended(&pkg, "p").unwrap());
+        assert!(matches!(
+            entry(dir.path(), &pkg, None)
+                .restore_if_available(&pkg)
+                .unwrap(),
+            SideEffectsCacheRestore::Miss
+        ));
+    }
+
+    /// Nub links the commands of bundled packages there, before or after the
+    /// build and differently from one release to the next.
+    #[test]
+    fn linked_commands_are_not_package_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = package_fixture(dir.path());
+        let root = dir.path().join("cache");
+        std::fs::create_dir_all(pkg.join("node_modules/bundled")).unwrap();
+        entry(&root, &pkg, None).save(&pkg, false).unwrap();
+
+        std::fs::create_dir(pkg.join("node_modules/.bin")).unwrap();
+        std::fs::write(pkg.join("node_modules/.bin/tool"), "").unwrap();
+
+        assert!(entry(&root, &pkg, None).already_applied);
+    }
+
+    #[test]
     fn applied_marker_survives_reusable_cache_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let pkg = package_fixture(dir.path());
@@ -821,7 +888,7 @@ mod tests {
         std::fs::remove_dir_all(&cache).unwrap();
 
         let reread = entry(&cache, &pkg, Some("26.5.0"));
-        assert!(!reread.path.exists());
+        assert!(!reread.path.as_ref().unwrap().exists());
         assert!(matches!(
             reread.restore_if_available(&pkg).unwrap(),
             SideEffectsCacheRestore::AlreadyApplied
