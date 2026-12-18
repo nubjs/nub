@@ -1669,6 +1669,7 @@ pub fn read_state_layout_linker(project_dir: &Path) -> Option<InstallLayoutMode>
 pub struct TreeChange {
     mark: PathBuf,
     name: String,
+    began: std::time::SystemTime,
     after_unfinished: bool,
 }
 
@@ -1688,8 +1689,13 @@ impl TreeChange {
         Ok(Self {
             mark,
             name,
+            began: std::time::SystemTime::now(),
             after_unfinished,
         })
+    }
+
+    pub fn began(&self) -> std::time::SystemTime {
+        self.began
     }
 
     /// Whether the tree already held an unfinished change.

@@ -59,8 +59,13 @@ pub fn remove_published_dir(path: &Path) -> std::io::Result<()> {
         "{STAGING_PREFIX}{}",
         aube_util::fs_atomic::unique_token()
     ));
-    with_transient_retry(|| std::fs::rename(path, &aside))?;
+    rename_dir(path, &aside)?;
     remove_dir_all_with_retry(&aside)
+}
+
+/// Rename a directory to a name that nothing has.
+pub fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    with_transient_retry(|| std::fs::rename(from, to))
 }
 
 /// Whether a Windows filesystem error is the transient

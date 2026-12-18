@@ -264,6 +264,17 @@ pub fn release_lock(lock: &LockToken) {
     with_state_mut(|state| state.held_locks.retain(|held| held != lock));
 }
 
+/// A token that every script spawned from here carries.
+pub fn lock_token() -> LockToken {
+    with_state_mut(|state| {
+        if state.held_locks.is_empty() {
+            state.held_locks.push(LockToken::without_lock());
+        }
+    });
+    let held = script_settings_state().held_locks.pop();
+    held.expect("a lock is held from here on")
+}
+
 fn with_state_mut(change: impl Fn(&mut ScriptSettingsState)) {
     let apply = |slot: &std::sync::RwLock<ScriptSettingsState>| {
         change(
