@@ -87,7 +87,9 @@ pub(crate) fn workspace_patterns(project_dir: &Path) -> Result<Vec<String>, Erro
     if aube_manifest::workspace::workspace_yaml_existing(project_dir).is_some() {
         let config = WorkspaceConfig::load(project_dir).map_err(|e| match e {
             aube_manifest::Error::Io(p, e) => Error::Io(p, e),
-            aube_manifest::Error::YamlParse(p, e) => Error::Parse(p, e),
+            aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
+                Error::Parse(p, e)
+            }
             aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
         })?;
         return Ok(config.packages);
@@ -108,7 +110,9 @@ pub fn find_workspace_packages_with_options(
 ) -> Result<Vec<PathBuf>, Error> {
     let config = WorkspaceConfig::load(project_dir).map_err(|e| match e {
         aube_manifest::Error::Io(p, e) => Error::Io(p, e),
-        aube_manifest::Error::YamlParse(p, e) => Error::Parse(p, e),
+        aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
+            Error::Parse(p, e)
+        }
         aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
     })?;
 
@@ -556,7 +560,9 @@ fn package_json_workspace_patterns(project_dir: &Path) -> Result<Vec<String>, Er
     let pkg = aube_manifest::PackageJson::from_path(&path).map_err(|e| match e {
         aube_manifest::Error::Io(p, e) => Error::Io(p, e),
         aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
-        aube_manifest::Error::YamlParse(p, e) => Error::Parse(p, e),
+        aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
+            Error::Parse(p, e)
+        }
     })?;
     Ok(pkg
         .workspaces
