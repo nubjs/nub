@@ -20,6 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct FinalizePhaseInput<'a> {
     pub(super) cwd: &'a std::path::Path,
+    pub(super) tree_change: state::TreeChange,
+    /// This run is inside one of the scripts of another install of the project.
+    pub(super) nested: bool,
     pub(super) settings_ctx: &'a aube_settings::ResolveCtx<'a>,
     pub(super) store: &'a aube_store::Store,
     pub(super) graph: &'a aube_lockfile::LockfileGraph,
@@ -237,6 +240,8 @@ fn select_previously_unreviewed_now_allowed(
 pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette::Result<()> {
     let FinalizePhaseInput {
         cwd,
+        tree_change,
+        nested,
         settings_ctx,
         store,
         graph,
@@ -588,7 +593,10 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     deferred_dep_builds.sort();
     deferred_dep_builds.dedup();
 
-    if !virtual_store_only && workspace_selection.is_none() {
+    // A script that ran another install in this project left that one's tree, and
+    // that one's state with it.
+    let describes_tree = tree_change.is_latest();
+    if describes_tree && !virtual_store_only && workspace_selection.is_none() {
         state::write_linked_graph(cwd, graph_for_link)
             .into_diagnostic()
             .wrap_err("failed to record the linked graph")?;
@@ -601,7 +609,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // per-package hashes: they would describe the whole graph to the
     // next install's delta passes, which would then skip linking and
     // building what this one never touched.
-    if !virtual_store_only && !dep_selection.is_filtered() {
+    if describes_tree && !virtual_store_only && !dep_selection.is_filtered() {
         let phase_start = std::time::Instant::now();
         let scoped = workspace_selection.is_some();
         // Fingerprint every package in the final graph so the next
@@ -785,12 +793,9 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         phase_timings.record("state", phase_start.elapsed());
     }
 
-    // The tree now matches the state just written, so the next hoisted
-    // install may reuse placements. Deliberately after the state write: if
-    // that failed we bailed above and the sentinel stays, which costs a
-    // wipe-and-refill next time rather than trusting a tree we cannot
-    // describe.
-    state::clear_link_in_progress(cwd);
+    // After the state write: if that failed we bailed above, and the tree
+    // stays marked rather than trusted as one we cannot describe.
+    tree_change.finish(nested);
 
     // 8a. Sweep orphaned `.aube/<dep_path>` entries older than
     //     `modulesCacheMaxAge`. The "in use" set is built from the

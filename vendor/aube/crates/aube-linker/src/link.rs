@@ -1,8 +1,6 @@
 use tracing::trace;
 
-use crate::patches::{
-    applied_patches_sidecar_name, reconcile_patched_entries, write_applied_patches,
-};
+use crate::patches::{reconcile_patched_entries, record_applied_patches};
 use crate::pool::with_link_pool;
 use crate::sweep::{
     EntryState, classify_entry_state, classify_local_entry_state, is_physical_importer, mkdirp,
@@ -458,13 +456,7 @@ impl Linker {
         // driver's responsibility to skip in this mode.
         if self.virtual_store_only {
             self.link_hidden_hoist(&aube_dir, graph)?;
-            if let Err(e) = write_applied_patches(&nm, &curr_applied) {
-                let sidecar = applied_patches_sidecar_name();
-                tracing::error!(
-                    code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                    "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-                );
-            }
+            record_applied_patches(&nm, &curr_applied);
             return Ok(stats);
         }
 
@@ -579,13 +571,7 @@ impl Linker {
         // root-level symlinks even on name clashes.
         self.link_hidden_hoist(&aube_dir, graph)?;
 
-        if let Err(e) = write_applied_patches(&nm, &curr_applied) {
-            let sidecar = applied_patches_sidecar_name();
-            tracing::error!(
-                code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-            );
-        }
+        record_applied_patches(&nm, &curr_applied);
         Ok(stats)
     }
 
@@ -1028,13 +1014,7 @@ impl Linker {
                 }
             }
             self.link_hidden_hoist(&aube_dir, graph)?;
-            if let Err(e) = write_applied_patches(&root_nm, &curr_applied) {
-                let sidecar = applied_patches_sidecar_name();
-                tracing::error!(
-                    code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                    "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-                );
-            }
+            record_applied_patches(&root_nm, &curr_applied);
             return Ok(stats);
         }
 
@@ -1307,13 +1287,7 @@ impl Linker {
         // here is sufficient for the whole workspace.
         self.link_hidden_hoist(&aube_dir, graph)?;
 
-        if let Err(e) = write_applied_patches(&root_nm, &curr_applied) {
-            let sidecar = applied_patches_sidecar_name();
-            tracing::error!(
-                code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-            );
-        }
+        record_applied_patches(&root_nm, &curr_applied);
         Ok(stats)
     }
 

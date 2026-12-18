@@ -3462,6 +3462,38 @@ fn patch_change_rewrites_project_local_entries_under_gvs() {
     }
 }
 
+// A link that fails after it rewrote an entry never reaches the record of what
+// it applied. The patch going back to what the record says must still rewrite it.
+#[test]
+fn a_patch_reverted_after_a_failed_link_is_reverted_in_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let (store, indices) = setup_store_with_files(dir.path());
+    let graph = make_graph();
+    let patch = "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'foo';\n\\ No newline at end of file\n+module.exports = 'patched';\n\\ No newline at end of file\n";
+    let link = |patches: crate::Patches| {
+        Linker::new_with_gvs(&store, LinkStrategy::Copy, false)
+            .with_hoist(false)
+            .with_patches(patches)
+            .link_all(&project_dir, &graph, &indices)
+    };
+    let nm = project_dir.join("node_modules");
+    let foo = || std::fs::read_to_string(nm.join("foo/index.js")).unwrap();
+    link(Default::default()).unwrap();
+
+    let bar = &indices["bar@2.0.0"]["index.js"].store_path;
+    let hidden = dir.path().join("hidden");
+    std::fs::rename(bar, &hidden).unwrap();
+    std::fs::remove_dir_all(nm.join(".aube/bar@2.0.0")).unwrap();
+    link([("foo@1.0.0".to_string(), patch.to_string())].into()).unwrap_err();
+    assert_eq!(foo(), "module.exports = 'patched';");
+
+    std::fs::rename(&hidden, bar).unwrap();
+    link(Default::default()).unwrap();
+    assert_eq!(foo(), "module.exports = 'foo';");
+}
+
 // A sidecar from a linker that skipped the wipe under the global store may
 // record a patch its entry never received, or one it did receive that has
 // since been removed. Either way an old-format record must not be trusted:

@@ -43,6 +43,8 @@ pub(super) fn resolve_node_linker(
 
 pub(super) struct LinkPhaseInput<'a> {
     pub(super) cwd: &'a std::path::Path,
+    /// The tree holds what an install that never finished left of it.
+    pub(super) after_unfinished: bool,
     /// Whether to record this project in the store registry once the link
     /// succeeds. False for the `dlx` scratch project, which is deleted on
     /// exit — see `InstallOptions::register_in_store`.
@@ -107,13 +109,14 @@ pub(super) struct LinkPhaseOutput {
 /// wipe this replaces.
 fn reusable_hoisted_placements(
     cwd: &std::path::Path,
+    after_unfinished: bool,
     graph: &aube_lockfile::LockfileGraph,
     patch_hashes: &BTreeMap<String, String>,
     modules_dir_name: &str,
 ) -> aube_linker::ReusableHoisted {
     use crate::state::InstallLayoutMode;
 
-    if !crate::state::link_completed_cleanly(cwd) {
+    if after_unfinished {
         tracing::debug!("hoisted: previous link did not complete; refusing to reuse placements");
         return Default::default();
     }
@@ -146,6 +149,7 @@ fn reusable_hoisted_placements(
 pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPhaseOutput> {
     let LinkPhaseInput {
         cwd,
+        after_unfinished,
         register_in_store,
         settings_ctx,
         store,
@@ -452,14 +456,15 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     //
     // Only computed for hoisted, so the isolated default pays nothing.
     if matches!(node_linker, aube_linker::NodeLinker::Hoisted) {
-        let reusable =
-            reusable_hoisted_placements(cwd, graph_for_link, &patch_hashes, modules_dir_name);
+        let reusable = reusable_hoisted_placements(
+            cwd,
+            after_unfinished,
+            graph_for_link,
+            &patch_hashes,
+            modules_dir_name,
+        );
         linker = linker.with_reusable_hoisted(reusable);
     }
-
-    // From here until the install finishes, the tree on disk is not
-    // trustworthy. Cleared in `finalize`.
-    crate::state::mark_link_in_progress(cwd);
 
     // The sweep lock is already held for this whole install — taken in
     // `run_inner` before the fetch phase, which publishes store entries of

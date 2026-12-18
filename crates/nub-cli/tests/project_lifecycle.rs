@@ -379,3 +379,116 @@ fn a_project_script_can_run_nub_in_its_own_project() {
         assert_eq!(runs, 1, "nested {args} in {sub} ran the project's scripts");
     }
 }
+
+/// The install state describes the last install that finished. One that failed
+/// after it relinked the tree, followed by putting `package.json` back, leaves
+/// that state matching every input while `node_modules` holds the other tree.
+#[test]
+fn an_install_that_failed_is_not_up_to_date_once_its_edit_is_reverted() {
+    let f = Fixture::new("unfinished");
+    let manifest = |dep: &str, postinstall: &str| {
+        serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": { "dep": format!("file:./{dep}") },
+            "scripts": { "postinstall": postinstall, "hi": "echo hi" },
+        })
+        .to_string()
+    };
+    for dep in ["one", "two"] {
+        local_dep(&f.dir.join(dep));
+        std::fs::write(f.dir.join(dep).join("which"), dep).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = f.command(".", args).output().expect("failed to spawn nub");
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+    let installed = || std::fs::read_to_string(f.dir.join("node_modules/dep/which")).unwrap();
+
+    std::fs::write(f.dir.join("package.json"), manifest("one", "exit 0")).unwrap();
+    assert!(run(&["install"]).0);
+    let lockfile = std::fs::read(f.dir.join("nub.lock")).unwrap();
+    let (_, settled) = run(&["install"]);
+    assert!(settled.contains("Already up to date"), "control: {settled}");
+
+    std::fs::write(f.dir.join("package.json"), manifest("two", "exit 1")).unwrap();
+    assert!(!run(&["install"]).0, "the postinstall fails");
+    assert_eq!(installed(), "two", "the failed install changed the tree");
+
+    std::fs::write(f.dir.join("package.json"), manifest("one", "exit 0")).unwrap();
+    std::fs::write(f.dir.join("nub.lock"), lockfile).unwrap();
+    let (_, ran) = run(&["run", "hi"]);
+    assert!(ran.contains("did not finish"), "nub run: {ran}");
+    let (_, healed) = run(&["install"]);
+    assert_eq!(installed(), "one", "nub install: {healed}");
+
+    let (_, ran) = run(&["run", "hi"]);
+    assert!(!ran.contains("out of date"), "nub run, healed: {ran}");
+    let (_, settled) = run(&["install"]);
+    assert!(settled.contains("Already up to date"), "healed: {settled}");
+}
+
+/// A script that installs leaves its own tree, so its own state must stay too.
+/// The outer install's would match the old inputs once the script's edit is
+/// reverted, over a `node_modules` that holds the script's version.
+#[test]
+fn a_tree_that_a_script_changed_keeps_the_state_of_that_change() {
+    for linker in ["isolated", "hoisted"] {
+        let f = Fixture::new("nested-state");
+        for dep in ["one", "two"] {
+            local_dep(&f.dir.join(dep));
+            std::fs::write(f.dir.join(dep).join("which"), dep).unwrap();
+        }
+        std::fs::write(f.dir.join(".npmrc"), format!("node-linker={linker}\n")).unwrap();
+        std::fs::write(
+            f.dir.join("nest.js"),
+            "if (!process.env.LC_NEST) process.exit(0);\n\
+             const args = ['add', 'dep@file:./two'];\n\
+             const nested = require('child_process').spawnSync(\n\
+             process.env.LC_NEST, args, { stdio: 'inherit' });\n\
+             process.exit(nested.status ?? 1);\n",
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": { "dep": "file:./one" },
+            "scripts": { "postinstall": "node nest.js" },
+        });
+        let inputs = ["package.json", "nub.lock"].map(|name| f.dir.join(name));
+        std::fs::write(&inputs[0], manifest.to_string()).unwrap();
+        let install = |nest: bool| {
+            let mut cmd = f.command(".", &["install"]);
+            if nest {
+                cmd.env("LC_NEST", nub_binary());
+            }
+            let out = cmd.output().expect("failed to spawn nub");
+            assert!(out.status.success(), "{linker}: {out:?}");
+            String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+        };
+        let installed = || std::fs::read_to_string(f.dir.join("node_modules/dep/which")).unwrap();
+
+        install(false);
+        let before = inputs.clone().map(|path| std::fs::read(path).unwrap());
+        std::fs::remove_dir_all(f.dir.join("node_modules")).unwrap();
+        install(true);
+        assert_eq!(installed(), "two", "{linker}: the script's install");
+        let settled = install(false);
+        assert!(
+            settled.contains("Already up to date"),
+            "{linker}: {settled}"
+        );
+
+        for (path, text) in inputs.iter().zip(before) {
+            std::fs::write(path, text).unwrap();
+        }
+        let reverted = install(false);
+        assert_eq!(installed(), "one", "{linker}: {reverted}");
+    }
+}

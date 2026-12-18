@@ -12,6 +12,7 @@ const LICENSE_STATE_FILE_NAME: &str = "licenses.json";
 const HOISTED_PLACEMENTS_FILE_NAME: &str = "hoisted-placements.json";
 const DEP_SELECTION_FILE_NAME: &str = "dep-selection.json";
 const LINKED_IMPORTERS_FILE_NAME: &str = "linked-importers.json";
+const UNFINISHED_FILE_NAME: &str = "link-in-progress";
 
 /// The install-state directory name, `.<name>-state`. Standalone aube:
 /// `.aube-state`.
@@ -601,6 +602,9 @@ fn check_needs_install_compute(
     // No state directory = never installed (or `rm -rf <modulesDir>` wiped it).
     let _diag_read =
         aube_util::diag::Span::new(aube_util::diag::Category::Frozen, "read_state_file");
+    if state_path.join(UNFINISHED_FILE_NAME).exists() {
+        return Some("the last install did not finish".into());
+    }
     let mut state = match read_or_migrate_fresh_state(&state_path) {
         Some(s) => s,
         None => return Some("install state not found".into()),
@@ -1653,44 +1657,75 @@ pub fn read_state_layout_linker(project_dir: &Path) -> Option<InstallLayoutMode>
     Some(read_state(&state_dir(project_dir))?.layout?.linker)
 }
 
-/// Name of the sentinel that marks a link phase as IN PROGRESS.
-fn link_sentinel(project_dir: &Path) -> PathBuf {
-    state_dir(project_dir).join("link-in-progress")
+/// A change to `node_modules` that has not finished.
+///
+/// The install state describes the last install that finished, so it says
+/// nothing about a later one that was killed while it changed the tree. Nothing
+/// may read the state as a description of the tree while this mark exists.
+///
+/// A script of the install can run another install in the project. The mark then
+/// holds the name of the last one that began, or [`DESCRIBED`] once that one
+/// wrote its state. The outer install's state would describe a tree that is gone.
+pub struct TreeChange {
+    mark: PathBuf,
+    name: String,
+    after_unfinished: bool,
 }
 
-/// Mark the tree as mid-link. Called before the linker is allowed to
-/// mutate `node_modules`, and cleared only once the install finishes.
-///
-/// This exists because the install state alone cannot answer "is the tree
-/// on disk intact?". State is rewritten at the END of a successful install
-/// and removed only on `--force` / a GVS switch, so state written by a
-/// SUCCESSFUL install outlives a LATER install that died partway through
-/// relinking. Anything keying reuse on state alone would then treat a
-/// half-materialized package directory as complete — the same class of bug
-/// as nubjs/nub#552, arrived at from the other side.
-///
-/// Best-effort: a sentinel we fail to write just means the next install
-/// declines to reuse and does the full wipe-and-refill, which is exactly
-/// today's behavior. Failing the install over it would be worse.
-pub fn mark_link_in_progress(project_dir: &Path) {
-    let path = link_sentinel(project_dir);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+const DESCRIBED: &str = "described";
+
+impl TreeChange {
+    /// Mark the tree before the first change to it. Fails when it can't, since
+    /// the change would otherwise be one that nothing can tell was cut short.
+    pub fn begin(project_dir: &Path) -> std::io::Result<Self> {
+        let mark = state_dir(project_dir).join(UNFINISHED_FILE_NAME);
+        if let Some(parent) = mark.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let after_unfinished = mark.exists();
+        let name = aube_util::fs_atomic::unique_token();
+        std::fs::write(&mark, &name)?;
+        Ok(Self {
+            mark,
+            name,
+            after_unfinished,
+        })
     }
-    let _ = std::fs::write(&path, b"");
+
+    /// Whether the tree already held an unfinished change.
+    pub fn after_unfinished(&self) -> bool {
+        self.after_unfinished
+    }
+
+    /// Whether no other install changed the tree since this one began.
+    pub fn is_latest(&self) -> bool {
+        std::fs::read_to_string(&self.mark).is_ok_and(|name| name == self.name)
+    }
+
+    /// The tree is what the state says. `nested` is for a run inside one of the
+    /// scripts of the install whose change this is, which that install finishes.
+    /// A nested run that was cut short keeps its mark.
+    pub fn finish(self, nested: bool) {
+        let described = std::fs::read_to_string(&self.mark).is_ok_and(|name| name == DESCRIBED);
+        if !(described || self.is_latest()) {
+            return;
+        }
+        let _ = if nested && self.after_unfinished {
+            std::fs::write(&self.mark, DESCRIBED)
+        } else {
+            std::fs::remove_file(&self.mark)
+        };
+    }
 }
 
-/// Clear the mid-link sentinel. Called once the install has completed and
-/// the tree is known to match the state written alongside it.
-pub fn clear_link_in_progress(project_dir: &Path) {
-    let _ = std::fs::remove_file(link_sentinel(project_dir));
-}
-
-/// Whether the last link phase ran to completion. `false` means either a
-/// link is in flight or one died partway, and in both cases nothing on
-/// disk may be reused.
-pub fn link_completed_cleanly(project_dir: &Path) -> bool {
-    !link_sentinel(project_dir).exists()
+/// When the change to the tree that never finished began, for a reader that has
+/// no settings to find the state with. `state_parent` is the directory the state
+/// directory lives in.
+pub fn unfinished_change_since(state_parent: &Path) -> Option<std::time::SystemTime> {
+    let mark = state_parent
+        .join(state_dir_name())
+        .join(UNFINISHED_FILE_NAME);
+    mark.metadata().ok()?.modified().ok()
 }
 
 /// Read the unreviewed-builds spec keys recorded by the last
@@ -1718,9 +1753,21 @@ pub fn read_state_deferred_dep_builds(project_dir: &Path) -> Option<Vec<String>>
 }
 
 /// Remove the install state directory. Missing state is not an error.
+///
+/// What says the tree is current goes first: a removal cut short may not leave
+/// it without the mark that the tree is unfinished.
 pub fn remove_state(project_dir: &Path) -> Result<(), std::io::Error> {
     let state_path = state_dir(project_dir);
     let result = if state_path.is_dir() {
+        for path in [
+            fresh_state_file(&state_path),
+            install_state_file(&state_path),
+        ] {
+            match std::fs::remove_file(path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+        }
         std::fs::remove_dir_all(state_path)
     } else {
         std::fs::remove_file(state_path)
