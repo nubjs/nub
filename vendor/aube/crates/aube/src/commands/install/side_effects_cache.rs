@@ -222,18 +222,9 @@ impl SideEffectsCacheEntry {
         self.write_marker(package_dir)?;
 
         let tmp = parent.join(format!(
-            "{SIDE_EFFECTS_CACHE_TMP_PREFIX}{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            "{SIDE_EFFECTS_CACHE_TMP_PREFIX}{}",
+            aube_util::fs_atomic::unique_token()
         ));
-        if tmp.exists() {
-            std::fs::remove_dir_all(&tmp)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to remove {}", tmp.display()))?;
-        }
         copy_dir(package_dir, &tmp, CopyMode::Copy).wrap_err_with(|| {
             format!(
                 "failed to write side effects cache into {}",
