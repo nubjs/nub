@@ -290,7 +290,13 @@ pub(crate) fn sweep_stale_top_level_entries(
             if let Ok(inner) = std::fs::read_dir(&scope_dir) {
                 for inner_entry in inner.flatten() {
                     let inner_name = inner_entry.file_name();
-                    let full = format!("{}/{}", name_str, inner_name.to_string_lossy());
+                    let inner_name = inner_name.to_string_lossy();
+                    // Not a package: what Nub keeps beside one, such as the
+                    // marker of its build.
+                    if inner_name.starts_with('.') {
+                        continue;
+                    }
+                    let full = format!("{name_str}/{inner_name}");
                     if !preserve.contains(full.as_str()) {
                         try_remove_entry(&inner_entry.path());
                     }
@@ -487,6 +493,21 @@ pub(crate) fn reconcile_dir_link(link_path: &Path, expected_target: &Path) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scope_keeps_what_is_kept_beside_its_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = dir.path().join("@acme");
+        for name in ["kept", "stale", ".kept-marker"] {
+            std::fs::create_dir_all(scope.join(name)).unwrap();
+        }
+
+        sweep_stale_top_level_entries(dir.path(), &["@acme/kept"].into(), None);
+
+        assert!(scope.join("kept").exists());
+        assert!(scope.join(".kept-marker").exists());
+        assert!(!scope.join("stale").exists());
+    }
 
     #[test]
     fn project_sweep_keeps_this_run_and_names_it_did_not_write() {

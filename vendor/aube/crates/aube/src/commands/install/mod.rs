@@ -60,8 +60,8 @@ pub use frozen::{FrozenMode, FrozenOverride, GlobalVirtualStoreFlags};
 pub(crate) use gvs::detect_existing_global_virtual_store;
 use index_remap::{remap_indices_to_contextualized, strip_peer_context_suffix};
 pub(crate) use lifecycle::{
-    JailBuildPolicy, build_policy_from_manifest_sources, run_dep_lifecycle_scripts,
-    run_importer_lifecycle,
+    BuildCandidates, JailBuildPolicy, build_policy_from_manifest_sources,
+    run_dep_lifecycle_scripts, run_importer_lifecycle,
 };
 use lifecycle::{
     resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script,

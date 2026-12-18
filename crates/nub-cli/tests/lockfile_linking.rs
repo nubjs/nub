@@ -1590,3 +1590,35 @@ fn a_binding_in_both_dependency_maps_with_no_matching_version_is_skipped() {
         );
     }
 }
+
+/// The shared store is a cache. An entry it lost comes back as the package was
+/// published, so its build is owed again though nothing in the project changed.
+#[test]
+fn a_package_put_back_in_the_shared_store_is_built_again() {
+    let registry = Registry::start(&[Package {
+        spec: "addon@1.0.0",
+        builds: true,
+        ..Default::default()
+    }]);
+    for npmrc in ["", "side-effects-cache=false\n"] {
+        let project = registry.project();
+        let registry_line = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{registry_line}{npmrc}"));
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0", "private": true,
+                "dependencies": { "addon": "1.0.0" }, "allowScripts": { "addon": true },
+            })
+            .to_string(),
+        );
+        let built = project.dir.join("node_modules/addon/built");
+        project.nub_shared_store(&["install"]);
+        assert!(built.exists(), "control: the build is allowed to run");
+
+        std::fs::remove_dir_all(project.home.join("cache")).unwrap();
+        project.nub_shared_store(&["install"]);
+
+        assert!(built.exists(), "{npmrc:?}: the package was left unbuilt");
+    }
+}
