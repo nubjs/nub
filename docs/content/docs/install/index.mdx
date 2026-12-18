@@ -571,7 +571,13 @@ Members run in dependency order, each after the members it depends on. The root'
 | `nub add <pkg>` in a workspace | `preinstall`, `install`, `postinstall`, in the root and the project you add to |
 | `nub add <pkg>` in a single project, `nub update <pkg>`, `nub rebuild` | none |
 
-`--ignore-scripts` skips all of them.
+Pass `--ignore-scripts` to skip them for one command, or disable project hooks and dependency builds in `.npmrc`:
+
+```ini title=".npmrc"
+ignore-scripts=true
+```
+
+Override it for one run with `--ignore-scripts=false`.
 
 ### Build failures
 
