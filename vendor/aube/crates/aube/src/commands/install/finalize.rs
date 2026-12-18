@@ -795,7 +795,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
 
     // After the state write: if that failed we bailed above, and the tree
     // stays marked rather than trusted as one we cannot describe.
-    tree_change.finish(nested);
+    tree_change.finish(nested, !virtual_store_only);
 
     // 8a. Sweep orphaned `.aube/<dep_path>` entries older than
     //     `modulesCacheMaxAge`. The "in use" set is built from the

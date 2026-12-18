@@ -1704,8 +1704,12 @@ impl TreeChange {
 
     /// The tree is what the state says. `nested` is for a run inside one of the
     /// scripts of the install whose change this is, which that install finishes.
-    /// A nested run that was cut short keeps its mark.
-    pub fn finish(self, nested: bool) {
+    /// A nested run that was cut short keeps its mark. So does a change that was
+    /// there before a run that records nothing (`recorded`).
+    pub fn finish(self, nested: bool, recorded: bool) {
+        if self.after_unfinished && !recorded {
+            return;
+        }
         let described = std::fs::read_to_string(&self.mark).is_ok_and(|name| name == DESCRIBED);
         if !(described || self.is_latest()) {
             return;

@@ -433,6 +433,50 @@ fn an_install_that_failed_is_not_up_to_date_once_its_edit_is_reverted() {
     assert!(settled.contains("Already up to date"), "healed: {settled}");
 }
 
+/// A `virtualStoreOnly` install links no tree and records none, so it cannot
+/// settle what the install before it left unfinished.
+#[test]
+fn a_store_only_install_does_not_settle_an_unfinished_tree() {
+    let f = Fixture::new("store-only");
+    for dep in ["one", "two"] {
+        local_dep(&f.dir.join(dep));
+        std::fs::write(f.dir.join(dep).join("which"), dep).unwrap();
+    }
+    let write = |file: &str, text: &str| std::fs::write(f.dir.join(file), text).unwrap();
+    let manifest = |dep: &str, postinstall: &str| {
+        write(
+            "package.json",
+            &serde_json::json!({
+                "name": "app",
+                "version": "1.0.0",
+                "private": true,
+                "dependencies": { "dep": format!("file:./{dep}") },
+                "scripts": { "postinstall": postinstall },
+            })
+            .to_string(),
+        );
+    };
+    let install = || f.command(".", &["install"]).output().unwrap();
+    let installed = || std::fs::read_to_string(f.dir.join("node_modules/dep/which")).unwrap();
+
+    manifest("one", "exit 0");
+    assert!(install().status.success());
+    let lockfile = std::fs::read_to_string(f.dir.join("nub.lock")).unwrap();
+
+    manifest("two", "exit 1");
+    assert!(!install().status.success(), "the postinstall fails");
+    assert_eq!(installed(), "two", "the failed install changed the tree");
+    write(".npmrc", "virtualStoreOnly=true\n");
+    let store_only = install();
+    assert!(store_only.status.success(), "{store_only:?}");
+
+    std::fs::remove_file(f.dir.join(".npmrc")).unwrap();
+    manifest("one", "exit 0");
+    write("nub.lock", &lockfile);
+    let healed = install();
+    assert_eq!(installed(), "one", "{healed:?}");
+}
+
 /// A script that installs leaves its own tree, so its own state must stay too.
 /// The outer install's would match the old inputs once the script's edit is
 /// reverted, over a `node_modules` that holds the script's version.
