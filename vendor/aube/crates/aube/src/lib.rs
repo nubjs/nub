@@ -34,6 +34,8 @@ mod tool_shims;
 mod update_check;
 mod version;
 
+pub use state::unfinished_change_since;
+
 use argv::{extract_config_overrides, lift_per_subcommand_flags, rewrite_multicall_argv};
 use miette::{Context, IntoDiagnostic};
 use startup::{

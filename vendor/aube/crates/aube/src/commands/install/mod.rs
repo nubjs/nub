@@ -620,7 +620,8 @@ async fn run_scoped(
     cwd: std::path::PathBuf,
     lock: &super::project_lock::ProjectLock,
 ) -> miette::Result<()> {
-    if lock.is_nested() {
+    let nested = lock.is_nested();
+    if nested {
         // This run is part of one of the project's own scripts, and the run
         // that started it runs the rest. Starting them again here, as npm,
         // pnpm, Yarn and Bun do, never ends for a `postinstall` that installs,
@@ -632,7 +633,7 @@ async fn run_scoped(
     // Box the large install state machine before stacking task-local scopes.
     // Keeping it inline overflowed a Tokio worker stack in the parallel-install
     // regression test once runtime and script-settings scopes were added.
-    let install = Box::pin(run_inner(opts, cwd));
+    let install = Box::pin(run_inner(opts, cwd, nested));
     control::scope(
         control,
         crate::runtime::scope(aube_scripts::scope(
@@ -643,7 +644,11 @@ async fn run_scoped(
     .await
 }
 
-async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Result<()> {
+async fn run_inner(
+    opts: InstallOptions,
+    cwd: std::path::PathBuf,
+    nested: bool,
+) -> miette::Result<()> {
     opts.control.check_cancelled()?;
     aube_scripts::set_output_reporter(opts.control.script_output_reporter());
     let mode = opts.mode;
@@ -3346,6 +3351,9 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     if let Some(reset) = pending_mode_reset {
         reset.reset(&[store.store_v1_dir(), store.virtual_store_dir()])?;
     }
+    let tree_change = crate::state::TreeChange::begin(&cwd)
+        .into_diagnostic()
+        .wrap_err("failed to mark the install as unfinished")?;
     crate::state::remove_linked_graph(&cwd);
     let link::LinkPhaseOutput {
         stats,
@@ -3357,6 +3365,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         managed_bin_links,
     } = link::run_link_phase(link::LinkPhaseInput {
         cwd: &cwd,
+        after_unfinished: tree_change.after_unfinished(),
         register_in_store: opts.register_in_store,
         settings_ctx: &settings_ctx,
         store: store.as_ref(),
@@ -3400,6 +3409,8 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     }
     let finalized = finalize::run_finalize_phase(finalize::FinalizePhaseInput {
         cwd: &cwd,
+        tree_change,
+        nested,
         settings_ctx: &settings_ctx,
         store: store.as_ref(),
         graph: &graph,
