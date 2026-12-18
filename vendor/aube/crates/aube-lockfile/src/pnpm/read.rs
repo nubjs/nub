@@ -4,8 +4,8 @@ use super::dep_path::{
     strip_patch_hash_suffix, version_to_dep_path,
 };
 use super::raw::{
-    RawBinSpec, RawDepSpec, RawPnpmLockfile, RawRuntimeVariant, local_source_from_resolution,
-    parse_raw_lockfile,
+    RawBinSpec, RawDepSpec, RawPackageInfo, RawPnpmLockfile, RawRuntimeVariant,
+    local_source_from_resolution, parse_raw_lockfile,
 };
 use crate::{
     CatalogEntry, DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph,
@@ -643,11 +643,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                     })
                     .collect();
             }
-            if let Some(snap) = snap
-                && let Some(bundled) = snap.bundled_dependencies.clone()
-            {
-                local_pkg.bundled_dependencies = bundled;
-            }
+            local_pkg.bundled_dependencies = RawPackageInfo::bundled(pkg_info, snap);
             if let Some(pkg_info) = pkg_info
                 && let Some(ref res) = pkg_info.resolution
                 && let Some(mut ls) = local_source_from_resolution(res)
@@ -810,9 +806,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         rewrite_snapshot_alias_deps(&mut dependencies, &mut alias_remaps);
         rewrite_snapshot_alias_deps(&mut optional_dependencies, &mut alias_remaps);
         dependencies.extend(optional_dependencies.clone());
-        let bundled_dependencies = snapshot
-            .and_then(|s| s.bundled_dependencies.clone())
-            .unwrap_or_default();
+        let bundled_dependencies = RawPackageInfo::bundled(pkg_info, snapshot);
         let optional = snapshot.and_then(|s| s.optional).unwrap_or(false);
         let transitive_peer_dependencies = snapshot
             .and_then(|s| s.transitive_peer_dependencies.clone())

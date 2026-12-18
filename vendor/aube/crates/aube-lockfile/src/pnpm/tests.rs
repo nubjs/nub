@@ -2430,6 +2430,43 @@ fn overrides_round_trip_through_pnpm_lock_yaml() {
     assert_eq!(reparsed.overrides.get("foo").unwrap(), "npm:bar@^2");
 }
 
+/// pnpm lists a package's bundled dependencies on its `packages:` entry. Nub
+/// links their commands from that list, and used to look for it only on the
+/// snapshot, where its own lockfiles had it.
+#[test]
+fn bundled_dependencies_stay_where_pnpm_puts_them() {
+    let list = "    bundledDependencies:\n      - node-pre-gyp\n      - '@s/a'\n";
+    let lockfile = |package: &str, snapshot: &str| {
+        format!(
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
+             excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      \
+             grpc:\n        specifier: 1.24.11\n        version: 1.24.11\n\npackages:\n\n  \
+             grpc@1.24.11:\n    resolution: {{integrity: sha512-grpc}}\n{package}\nsnapshots:\n\n  \
+             grpc@1.24.11:{snapshot}\n"
+        )
+    };
+    let current = lockfile(list, " {}");
+    let from_older_nub = lockfile("", &format!("\n{}", list.trim_end()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    for source in [&current, &from_older_nub] {
+        std::fs::write(&path, source).unwrap();
+        let graph = parse(&path).unwrap();
+        assert_eq!(
+            graph.packages["grpc@1.24.11"].bundled_dependencies,
+            ["node-pre-gyp", "@s/a"],
+            "{source}"
+        );
+        write(&path, &graph, &PackageJson::default()).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written == current, "from:\n{source}\nwrote:\n{written}");
+    }
+
+    let everything = current.replace(list, "    bundledDependencies: true\n");
+    std::fs::write(&path, everything).unwrap();
+    parse(&path).expect("pnpm also records `true`");
+}
+
 /// Top-level blocks must follow pnpm's `sortLockfileKeys` ROOT_KEYS
 /// order: `catalogs:` → `overrides:` → … → `patchedDependencies:`.
 /// pnpm writes `catalogs:` right after `settings:` (before `overrides:`)
