@@ -4,8 +4,8 @@ use super::bin_linking::{
 };
 use super::dep_selection::DepSelection;
 use super::lifecycle::{
-    JailBuildPolicy, run_dep_lifecycle_scripts, run_importer_lifecycle, run_link_lifecycle_scripts,
-    trash_failed_optional_links, unreviewed_dep_builds,
+    BuildCandidates, JailBuildPolicy, run_dep_lifecycle_scripts, run_importer_lifecycle,
+    run_link_lifecycle_scripts, trash_failed_optional_links, unreviewed_dep_builds,
 };
 use super::side_effects_cache::{
     SideEffectsCacheConfig, SideEffectsCacheLocation, side_effects_cache_root,
@@ -136,11 +136,11 @@ fn lifecycle_delta_filter(
         return None;
     }
     // The filter's premise is "content hash unchanged ⇒ this package still has
-    // whatever its build left behind". That premise is upheld on the linker
-    // side: the hoisted pass reuses a placement whenever the driver can prove
-    // it unchanged (see `reusable_hoisted_placements`), and reports whatever it
-    // wiped and refilled instead, which is `refilled` here and is rebuilt. The
-    // two halves have to stay in step; loosening either one silently deletes
+    // whatever its build left behind". For a package directory that is put in
+    // place whole, the build's marker goes with the directory, and the runner
+    // looks for it (`BuildCandidates::Changed`). The hoisted pass refills a
+    // directory under a marker that stays, so it reports what it refilled,
+    // which is `refilled` here and is rebuilt. Loosening that silently deletes
     // build output (nubjs/nub#610).
     let prior_policy_hash = state::read_state_dep_build_policy_hash(cwd)?;
     if prior_policy_hash != dep_build_policy_hash {
@@ -431,7 +431,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                     SideEffectsCacheConfig::RestoreAndSave(location)
                 }
             })
-            .unwrap_or(SideEffectsCacheConfig::Disabled);
+            .unwrap_or(SideEffectsCacheConfig::Disabled { node_version });
         let lifecycle_outcome = run_dep_lifecycle_scripts(
             cwd,
             modules_dir_name,
@@ -445,7 +445,9 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             placements_ref,
             side_effects_cache,
             jail_policy,
-            lifecycle_delta_filter.as_ref(),
+            lifecycle_delta_filter
+                .as_ref()
+                .map_or(BuildCandidates::All, BuildCandidates::Changed),
             None,
         )
         .await?;
