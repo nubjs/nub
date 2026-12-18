@@ -2082,16 +2082,14 @@ fn unshare_one_file(path: &Path, mode: u32) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     // `parent` is the caller's own node_modules, and a crashed run leaves this
-    // temp behind (hence the cleanup below), so the leaf is brand-scoped to the
-    // active embedder rather than hardcoded.
+    // temp behind, so the leaf is brand-scoped to the active embedder rather
+    // than hardcoded.
     let tmp = parent.join(format!(
         ".{}-unshare-{}-{}.tmp",
         aube_util::prog(),
-        std::process::id(),
+        aube_util::fs_atomic::unique_token(),
         file_name
     ));
-    // Best-effort cleanup of a leftover temp from a crashed prior run.
-    let _ = std::fs::remove_file(&tmp);
     std::fs::write(&tmp, &bytes)?;
     // Restore the original mode, including the +x bit, so executables
     // stay executable. The fresh inode owner is always us, so it is

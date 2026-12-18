@@ -4,20 +4,40 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-pub fn sibling_tempdir(final_path: &Path) -> PathBuf {
+/// 64 bits from the OS, drawn once per process. `RandomState` is std's only
+/// door to the OS random source.
+fn process_nonce() -> &'static str {
+    use std::hash::{BuildHasher, RandomState};
+    static NONCE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("{:016x}", RandomState::new().hash_one(())));
+    &NONCE
+}
+
+/// `<nonce>-<counter>`: a name part no other process picks, for staging paths.
+///
+/// Never build one from the pid. Containers that share a cache volume each have
+/// a pid 1, and a restarted container gets its old pids back, so a staging
+/// directory left by a killed run would be picked up as if it were new.
+pub fn unique_token() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
+    format!("{}-{n}", process_nonce())
+}
+
+/// Whether [`unique_token`] produced `token` in this process.
+pub fn is_own_token(token: &str) -> bool {
+    token
+        .strip_prefix(process_nonce())
+        .is_some_and(|rest| rest.starts_with('-'))
+}
+
+pub fn sibling_tempdir(final_path: &Path) -> PathBuf {
     let mut name: OsString = final_path
         .file_name()
         .map(OsString::from)
         .unwrap_or_else(|| OsString::from("aube-tmp"));
-    name.push(format!(".tmp.{pid}.{nanos}.{n}"));
+    name.push(format!(".tmp.{}", unique_token()));
     match final_path.parent() {
         Some(parent) => parent.join(name),
         None => PathBuf::from(name),
@@ -223,6 +243,21 @@ mod tests {
         let b = sibling_tempdir(base);
         assert_ne!(a, b);
         assert_eq!(a.parent(), b.parent());
+    }
+
+    /// Two containers on one cache volume share pids, so a pid in the token
+    /// would let them pick the same name.
+    #[test]
+    fn unique_token_is_random_and_recognized_by_its_own_process() {
+        let (a, b) = (unique_token(), unique_token());
+        assert_ne!(a, b);
+        let (nonce, _) = a.split_once('-').unwrap();
+        assert_eq!(nonce.len(), 16);
+        assert_ne!(
+            u64::from_str_radix(nonce, 16).ok(),
+            Some(std::process::id().into())
+        );
+        assert!(is_own_token(&a) && !is_own_token("0123456789abcdef-0"));
     }
 
     #[test]
