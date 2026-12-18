@@ -16,9 +16,10 @@ import { fileURLToPath } from "node:url";
 const repo = process.env.NUB_INSTALLER_DIR ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const windows = process.platform === "win32";
 const STALL_SECONDS = 3;
-// Three attempts at the rewritten limit, plus curl's own five-second averaging
-// window and the waits between attempts, with room for a slow runner.
-const DEADLINE_MS = 60_000;
+// An installer still running after this has hung. Three attempts at the rewritten
+// limit end within 30 seconds; the rest is for Windows PowerShell 5.1 to start,
+// which takes 40 to 60 seconds on GitHub's Windows ARM image.
+const DEADLINE_MS = 120_000;
 
 const shells = windows
   ? [

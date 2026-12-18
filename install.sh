@@ -10,7 +10,7 @@ set -euo pipefail
 
 # Windows: delegate to PowerShell
 if [[ ${OS:-} = Windows_NT ]]; then
-    powershell -c "irm https://raw.githubusercontent.com/nubjs/nub/main/install.ps1 | iex"
+    powershell -c "irm -TimeoutSec 60 https://raw.githubusercontent.com/nubjs/nub/main/install.ps1 | iex"
     exit $?
 fi
 

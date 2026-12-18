@@ -22,10 +22,12 @@ switch ($Arch) {
 # is dropped and tried again, twice. The limit is on silence and never on total
 # time, so a slow download that keeps moving runs to the end.
 #
-# Invoke-WebRequest can't do this everywhere. Its -TimeoutSec stops counting once
-# the headers arrive on Windows PowerShell 5.1 and on pwsh before 7.4, so a
-# download that stalls partway waits forever, and a caller with a fallback (the
-# setup-node action) never reaches it. Its retry count covers HTTP errors only.
+# Invoke-WebRequest can't do this everywhere. Left alone, a server that never
+# answers holds it forever, and so does a download that stalls partway on pwsh
+# (five minutes on Windows PowerShell 5.1). Its -TimeoutSec stops counting once the
+# headers arrive, the parameter that doesn't is new in pwsh 7.4, and its retry
+# count covers HTTP errors only. A caller with a fallback (the setup-node action)
+# never reached it.
 $StallSeconds = 60
 
 function Save-NubDownload {
