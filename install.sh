@@ -105,6 +105,27 @@ if [[ "$target" == darwin-x64 ]]; then
     fi
 fi
 
+# --- Downloads ---
+
+tmp_dir=$(mktemp -d) || error "Failed to create a temp directory"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+# Save a URL to a file. A connection that sends nothing for this long is dead: it
+# is dropped and tried again, twice. The limit is on silence and never on total
+# time, so a slow download that keeps moving runs to the end. Without it curl
+# waits on a stalled transfer forever, and a caller with a fallback (the
+# setup-node action) never reaches it.
+#
+# Every flag here is in curl 7.12.3 (2004). --retry-connrefused and
+# --retry-all-errors are not, and a curl too old for a flag refuses to run.
+stall_seconds=60
+download() {
+    curl --fail --location --connect-timeout 30 \
+        --speed-limit 1 --speed-time "$stall_seconds" --retry 2 "$@"
+}
+
+retry_hint="Check your connection and run the installer again, or install from npm: npm install -g @nubjs/nub"
+
 # --- Version ---
 
 version=${1:-latest}
@@ -114,7 +135,10 @@ if [[ "$version" == latest ]]; then
     # GITHUB_TOKEN use the anonymous path unchanged.
     api_auth=()
     [[ -n "${GITHUB_TOKEN:-}" ]] && api_auth=(-H "Authorization: token ${GITHUB_TOKEN}")
-    version=$(curl -fsSL ${api_auth[@]+"${api_auth[@]}"} "https://api.github.com/repos/nubjs/nub/releases/latest" | grep '"tag_name"' | sed -E 's/.*"v(.*)".*/\1/') || version=""
+    download --silent --show-error ${api_auth[@]+"${api_auth[@]}"} --output "$tmp_dir/latest.json" \
+        "https://api.github.com/repos/nubjs/nub/releases/latest" ||
+        error "Failed to look up the latest nub release. $retry_hint"
+    version=$(grep '"tag_name"' "$tmp_dir/latest.json" | sed -E 's/.*"v(.*)".*/\1/') || version=""
     if [[ -z "$version" ]]; then
         error "Failed to determine latest version"
     fi
@@ -153,14 +177,13 @@ archive_name="nub-${target}.tar.gz"
 url="https://github.com/nubjs/nub/releases/download/${release_tag}/${archive_name}"
 checksum_url="${url}.sha256"
 
-tmp_archive=$(mktemp) || error "Failed to create temp file"
-tmp_checksum=$(mktemp) || { rm -f "$tmp_archive"; error "Failed to create temp file"; }
-trap 'rm -f "$tmp_archive" "$tmp_checksum"' EXIT
+tmp_archive="$tmp_dir/$archive_name"
+tmp_checksum="$tmp_archive.sha256"
 
-curl --fail --location --progress-bar --output "$tmp_archive" "$url" ||
-    error "Failed to download nub from: $url"
-curl --fail --location --progress-bar --output "$tmp_checksum" "$checksum_url" ||
-    error "Failed to download checksum from: $checksum_url"
+download --progress-bar --output "$tmp_archive" "$url" ||
+    error "Failed to download nub from: $url. $retry_hint"
+download --progress-bar --output "$tmp_checksum" "$checksum_url" ||
+    error "Failed to download checksum from: $checksum_url. $retry_hint"
 
 # The sidecar detects corrupt, truncated, stale-cache, or mismatched assets. It
 # is not an independent authenticity check because both files share an origin.

@@ -16,6 +16,67 @@ switch ($Arch) {
     default { Write-Error "Unsupported architecture: $Arch"; exit 1 }
 }
 
+# --- Downloads ---
+
+# Save $Url to $OutFile. A connection that sends nothing for this long is dead: it
+# is dropped and tried again, twice. The limit is on silence and never on total
+# time, so a slow download that keeps moving runs to the end.
+#
+# Invoke-WebRequest can't do this everywhere. Its -TimeoutSec stops counting once
+# the headers arrive on Windows PowerShell 5.1 and on pwsh before 7.4, so a
+# download that stalls partway waits forever, and a caller with a fallback (the
+# setup-node action) never reaches it. Its retry count covers HTTP errors only.
+$StallSeconds = 60
+$RetryHint = "Check your connection and run the installer again, or install from npm: npm install -g @nubjs/nub"
+
+function Save-NubDownload {
+    param([string] $Url, [string] $OutFile, [hashtable] $Headers = @{})
+
+    for ($attempt = 1; ; $attempt++) {
+        $request = [System.Net.WebRequest]::Create($Url)
+        $request.UserAgent = "nub-installer"  # GitHub's API refuses a request with none
+        foreach ($name in $Headers.Keys) { $request.Headers[$name] = $Headers[$name] }
+        $file = $null
+        try {
+            $response = $request.GetResponseAsync()
+            $file = [System.IO.File]::Create($OutFile)
+            $copy = $null
+            $received = 0
+            $lastData = [DateTime]::UtcNow
+            # Poll, so Ctrl+C still works: PowerShell can't interrupt a .NET call.
+            while (-not ($copy -and $copy.IsCompleted)) {
+                if (-not $copy -and $response.IsCompleted) {
+                    $copy = $response.GetAwaiter().GetResult().GetResponseStream().CopyToAsync($file)
+                    $lastData = [DateTime]::UtcNow
+                }
+                if ($file.Position -ne $received) {
+                    $received = $file.Position
+                    $lastData = [DateTime]::UtcNow
+                }
+                if (([DateTime]::UtcNow - $lastData).TotalSeconds -ge $StallSeconds) {
+                    throw "no data for $StallSeconds seconds"
+                }
+                Start-Sleep -Milliseconds 50
+            }
+            $null = $copy.GetAwaiter().GetResult()
+            return
+        } catch {
+            $status = [int] $_.Exception.GetBaseException().Response.StatusCode
+            $refused = $status -ge 400 -and $status -lt 500 -and $status -notin 408, 429
+            if ($refused -or $attempt -ge 3) {
+                throw "Failed to download ${Url}: $($_.Exception.GetBaseException().Message). $RetryHint"
+            }
+            Write-Host "Download failed ($($_.Exception.GetBaseException().Message)). Trying again..."
+            Start-Sleep -Seconds $attempt
+        } finally {
+            # Releases the connection too: 5.1 allows two per host, so an attempt
+            # that kept its own would block the third.
+            $request.Abort()
+            if ($file) { $file.Dispose() }
+        }
+    }
+}
+
 # --- Version ---
 $Version = if ($args.Count -gt 0) { $args[0] } else { "latest" }
 if ($Version -eq "latest") {
@@ -24,7 +85,13 @@ if ($Version -eq "latest") {
     # GITHUB_TOKEN use the anonymous path unchanged.
     $apiHeaders = @{}
     if ($env:GITHUB_TOKEN) { $apiHeaders["Authorization"] = "token $env:GITHUB_TOKEN" }
-    $Release = Invoke-RestMethod "https://api.github.com/repos/nubjs/nub/releases/latest" -Headers $apiHeaders
+    $TmpLatest = Join-Path $env:TEMP "nub-latest-$PID.json"
+    try {
+        Save-NubDownload "https://api.github.com/repos/nubjs/nub/releases/latest" $TmpLatest $apiHeaders
+        $Release = [System.IO.File]::ReadAllText($TmpLatest) | ConvertFrom-Json
+    } finally {
+        if (Test-Path $TmpLatest) { Remove-Item -Force $TmpLatest }
+    }
     $Version = $Release.tag_name -replace "^v", ""
 }
 $ReleaseTag = "v$Version"
@@ -55,13 +122,13 @@ Write-Host "Downloading from $Url..."
 
 $TmpZip = Join-Path $env:TEMP "nub-$Target-$PID.zip"
 $TmpChecksum = Join-Path $env:TEMP "nub-$Target-$PID.zip.sha256"
-# Suppress the per-chunk progress bar — it re-renders on every received byte
-# and dominates the total download time in PowerShell.
+# Expand-Archive redraws its progress bar for every entry, which dominates its
+# running time in PowerShell.
 $prevProgressPreference = $ProgressPreference
 try {
     $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest -Uri $Url -OutFile $TmpZip -UseBasicParsing
-    Invoke-WebRequest -Uri $ChecksumUrl -OutFile $TmpChecksum -UseBasicParsing
+    Save-NubDownload $Url $TmpZip
+    Save-NubDownload $ChecksumUrl $TmpChecksum
 
     # The sidecar detects corrupt, truncated, stale-cache, or mismatched assets. It
     # is not an independent authenticity check because both files share an origin.

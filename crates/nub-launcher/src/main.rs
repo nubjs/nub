@@ -41,6 +41,7 @@ use nub_core::node::{
     discovery, flags, spawn,
     version::{NodeVersion, VersionPin},
 };
+use nub_core::version_management::download::{CURL_STALL_ARGS, WGET_STALL_ARGS};
 use nub_core::version_management::{extract_verified_node_archive, parse_target_spec};
 use ui::FirstRun;
 
@@ -2348,7 +2349,7 @@ fn download_via_commands(
     if let Some(curl) = curl {
         let mut cmd = Command::new(curl);
         hidden::apply(&mut cmd);
-        cmd.args(["-fSL", "--retry", "2"]);
+        cmd.arg("-fSL").args(CURL_STALL_ARGS);
         if muted {
             cmd.arg("-s");
         }
@@ -2361,6 +2362,7 @@ fn download_via_commands(
     if let Some(wget) = wget {
         let mut cmd = Command::new(wget);
         hidden::apply(&mut cmd);
+        cmd.args(WGET_STALL_ARGS);
         if muted {
             cmd.arg("-q");
         }

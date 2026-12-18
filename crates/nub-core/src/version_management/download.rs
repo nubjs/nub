@@ -50,6 +50,31 @@ impl Auth {
 const MAX_ATTEMPTS: u32 = 3;
 const RETRY_BACKOFF: Duration = Duration::from_millis(400);
 
+/// How long a connection may send nothing before it counts as dead and the
+/// attempt fails. The limit is on silence, never on total time: a slow download
+/// that keeps moving runs to the end. It is the package manager's
+/// `fetchStallTimeout` default, and install.sh and install.ps1 use the same one.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// [`STALL_TIMEOUT`] and [`MAX_ATTEMPTS`] as `curl` flags, for the downloads that
+/// run `curl` instead of [`client`]. Left alone, curl waits on a silent
+/// connection forever. Every flag is in curl 7.12.3 (2004); a curl too old for
+/// one refuses to run, which rules out `--retry-all-errors` (7.71).
+pub const CURL_STALL_ARGS: [&str; 8] = [
+    "--connect-timeout",
+    "30",
+    "--speed-limit",
+    "1",
+    "--speed-time",
+    "60",
+    "--retry",
+    "2",
+];
+
+/// The same for `wget`, in the short spellings GNU wget and BusyBox share. GNU
+/// wget's own defaults are 15 minutes of silence and 20 attempts.
+pub const WGET_STALL_ARGS: [&str; 4] = ["-T", "60", "-t", "3"];
+
 /// Blocking HTTP client: rustls (no OpenSSL), native roots so corporate MITM CAs
 /// keep working, and `HTTP(S)_PROXY` / `NO_PROXY` honored for free by reqwest.
 ///
@@ -63,11 +88,19 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(400);
 /// scheme guard. `attempt.stop()` hands the 3xx back as the response, which
 /// `error_for_status` passes, so every request through this client also goes
 /// through [`refuse_downgrade`].
+///
+/// The blocking client's `timeout` bounds the wait for the response head and then
+/// each read of the body, so it is the stall limit. `text()` and `bytes()` are
+/// one read under it, which would cap the whole body: read the body instead.
 fn client() -> Result<reqwest::blocking::Client> {
+    client_with_stall_timeout(STALL_TIMEOUT)
+}
+
+fn client_with_stall_timeout(stall: Duration) -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .user_agent(concat!("nub/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(600))
+        .timeout(stall)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
@@ -241,9 +274,11 @@ fn try_fetch_text(
     }
     let resp = req.send().map_err(Attempt::from_send)?;
     let resp = resp.error_for_status().map_err(Attempt::from_status)?;
-    let resp = refuse_downgrade(resp)?;
-    resp.text()
-        .map_err(|e| Attempt::transient(anyhow::Error::new(e)))
+    let mut resp = refuse_downgrade(resp)?;
+    let mut body = Vec::new();
+    resp.read_to_end(&mut body)
+        .map_err(|e| Attempt::transient(anyhow::Error::new(e).context("reading response body")))?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// A failed attempt plus whether the retry loop should try again. `status` is
@@ -799,6 +834,72 @@ not-a-valid-hash  node-v22.13.0-win-x64.zip
             sha256_file(&f).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Serve one connection: read the request, then write `chunks` with `gap`
+    /// before each, and hold the socket open without sending anything else.
+    fn serve(chunks: Vec<String>, gap: Duration) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0u8; 4096]);
+            for chunk in chunks {
+                std::thread::sleep(gap);
+                if socket.write_all(chunk.as_bytes()).is_err() {
+                    return;
+                }
+            }
+            // Returns once the client hangs up.
+            let _ = socket.read(&mut [0u8; 1]);
+        });
+        url
+    }
+
+    #[test]
+    fn a_silent_connection_fails_as_transient_and_a_slow_one_finishes() {
+        let stall = Duration::from_millis(500);
+        let client = client_with_stall_timeout(stall).unwrap();
+        let dir = std::env::temp_dir().join(format!("nub-dl-stall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("file");
+        let head = "HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\n".to_string();
+        let at_once = Duration::ZERO;
+
+        for (case, chunks) in [
+            ("never answers", vec![]),
+            ("stops partway", vec![format!("{head}half")]),
+        ] {
+            let started = std::time::Instant::now();
+            let text = try_fetch_text(&client, &serve(chunks.clone(), at_once), None, None)
+                .expect_err(case);
+            assert!(text.transient, "{case}: text fetch must retry");
+            let file = try_download(
+                &client,
+                &serve(chunks, at_once),
+                &dest,
+                None,
+                &mut |_, _| {},
+            )
+            .expect_err(case);
+            assert!(file.transient, "{case}: download must retry");
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{case}: took {:?}",
+                started.elapsed()
+            );
+        }
+
+        // Longer than the limit in total, never silent for that long.
+        let mut slow = vec![head];
+        slow.extend("complete".chars().map(String::from));
+        let gap = stall / 4;
+        let text = try_fetch_text(&client, &serve(slow.clone(), gap), None, None);
+        assert_eq!(text.map_err(|e| e.error).unwrap(), "complete");
+        let file = try_download(&client, &serve(slow, gap), &dest, None, &mut |_, _| {});
+        file.map_err(|e| e.error).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"complete");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

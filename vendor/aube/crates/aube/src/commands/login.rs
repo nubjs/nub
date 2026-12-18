@@ -145,6 +145,9 @@ async fn web_login(registry: &str) -> miette::Result<String> {
 
     let client = aube_util::http::with_webpki_root_fallback(reqwest::Client::builder())
         .user_agent(aube_util::embedder().user_agent)
+        // The five-minute limit below is checked between requests, so a
+        // registry that stops answering one would outlast it.
+        .read_timeout(Duration::from_secs(60))
         .build()
         .into_diagnostic()
         .map_err(|e| miette!("failed to build http client: {e}"))?;
