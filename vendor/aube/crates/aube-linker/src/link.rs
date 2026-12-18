@@ -127,7 +127,7 @@ impl Linker {
 
         // Reclaim space from prior aborted installs. A crash or
         // Ctrl+C between materialize_into and the atomic rename
-        // leaves `.tmp-<pid>-*` dirs in the virtual store. Sweep
+        // leaves `.tmp-*` dirs in the virtual store. Sweep
         // them now so the current install starts clean.
         sweep_stale_tmp_dirs(&aube_dir);
 
@@ -261,7 +261,7 @@ impl Linker {
                 stats.packages_cached += 1;
                 crate::quarantine::strip_cached_entry(&aube_entry, &pkg.name, index);
             } else {
-                // Staged through `.tmp-<pid>-<id>` + atomic rename rather than
+                // Staged through `.tmp-*` + atomic rename rather than
                 // written straight into the final entry. A direct write that
                 // fails partway leaves a half-populated `<dep_path>/` behind —
                 // and the `exists()` gate above then reports that package as
@@ -762,7 +762,7 @@ impl Linker {
         mkdirp(&root_nm)?;
 
         // Mirrors `link_all`. A crash or Ctrl+C between materialize and the
-        // atomic rename strands a `.tmp-<pid>-*` dir, and nothing else
+        // atomic rename strands a `.tmp-*` dir, and nothing else
         // reclaims them — `link_workspace` was missing this sweep entirely, so
         // its staged materializations leaked one per aborted install.
         sweep_stale_tmp_dirs(&aube_dir);

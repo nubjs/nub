@@ -81,8 +81,7 @@ fn seed_entry(root: &Path, devdir: &Path, version: &str) -> Option<PathBuf> {
         return complete(&entry).then_some(entry);
     }
     std::fs::create_dir_all(devdir).ok()?;
-    let stage = devdir.join(format!(".{version}.nub-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&stage);
+    let stage = devdir.join(format!(".{version}.nub-{}", crate::rand_suffix()));
     let staged = copy_tree(&root.join("include"), &stage.join("include"))
         .and_then(|()| {
             std::fs::write(

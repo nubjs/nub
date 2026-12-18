@@ -2792,7 +2792,7 @@ fn build_node_blob(
             // truncated blob behind for the next one to read as complete.
             if let Some(dir) = cached.parent() {
                 let _ = std::fs::create_dir_all(dir);
-                let tmp = cached.with_extension(format!("zst.{}.tmp", std::process::id()));
+                let tmp = cached.with_extension(format!("zst.{}.tmp", nub_core::rand_suffix()));
                 if std::fs::write(&tmp, &blob).is_err() || std::fs::rename(&tmp, &cached).is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }

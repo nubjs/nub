@@ -1119,7 +1119,7 @@ fn edit_manifest(
     let target =
         std::fs::canonicalize(&path).with_context(|| format!("resolving {}", path.display()))?;
     let target_dir = target.parent().unwrap_or(&dir);
-    let tmp = target_dir.join(format!(".package.json.nub-{}.tmp", std::process::id()));
+    let tmp = target_dir.join(format!(".package.json.nub-{}.tmp", crate::rand_suffix()));
     std::fs::write(&tmp, &serialized).with_context(|| format!("writing {}", tmp.display()))?;
     if let Err(e) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);

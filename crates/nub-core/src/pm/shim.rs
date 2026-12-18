@@ -1516,7 +1516,7 @@ fn replace_profile_atomically(path: &Path, contents: &str, tag: &str) -> Result<
     let tmp = target.with_file_name(format!(
         "{}.nub-{tag}-{}",
         target.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
+        crate::rand_suffix()
     ));
     std::fs::write(&tmp, contents).with_context(|| format!("writing {}", tmp.display()))?;
     if let Ok(meta) = std::fs::metadata(&target) {
