@@ -596,8 +596,8 @@ fn prewarm_host_filter_inputs(
 
 pub async fn run(opts: InstallOptions) -> miette::Result<()> {
     let cwd = resolve_project_cwd(&opts)?;
-    let _lock = super::take_project_lock(&cwd)?;
-    run_scoped(opts, cwd).await
+    let lock = super::take_project_lock(&cwd)?;
+    run_scoped(opts, cwd, &lock).await
 }
 
 /// Run install while reusing a project lock owned by an outer command.
@@ -612,10 +612,22 @@ pub(crate) async fn run_with_project_lock(
 ) -> miette::Result<()> {
     let cwd = lock.project_dir().to_path_buf();
     opts.project_dir = Some(cwd.clone());
-    run_scoped(opts, cwd).await
+    run_scoped(opts, cwd, lock).await
 }
 
-async fn run_scoped(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Result<()> {
+async fn run_scoped(
+    mut opts: InstallOptions,
+    cwd: std::path::PathBuf,
+    lock: &super::project_lock::ProjectLock,
+) -> miette::Result<()> {
+    if lock.is_nested() {
+        // This run is part of one of the project's own scripts, and the run
+        // that started it runs the rest. Starting them again here, as npm,
+        // pnpm, Yarn and Bun do, never ends for a `postinstall` that installs,
+        // unless the script itself stops it.
+        opts.skip_root_lifecycle = true;
+        opts.run_dev_preinstall = false;
+    }
     let control = opts.control.clone();
     // Box the large install state machine before stacking task-local scopes.
     // Keeping it inline overflowed a Tokio worker stack in the parallel-install
@@ -623,7 +635,10 @@ async fn run_scoped(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Re
     let install = Box::pin(run_inner(opts, cwd));
     control::scope(
         control,
-        crate::runtime::scope(aube_scripts::scope(crate::dep_chain::scope(install))),
+        crate::runtime::scope(aube_scripts::scope(
+            lock.token(),
+            crate::dep_chain::scope(install),
+        )),
     )
     .await
 }

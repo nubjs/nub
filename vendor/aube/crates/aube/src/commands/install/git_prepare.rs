@@ -332,19 +332,21 @@ pub(super) async fn run_git_dep_prepare(
         .push(("strictDepBuilds".to_string(), "false".to_string()));
     let spec = spec.to_string();
     let dir = clone_dir.to_path_buf();
+    // The outer install waits for these scripts too, on another thread.
+    let outer = aube_scripts::CurrentScope::capture();
     tokio::task::spawn_blocking(move || -> miette::Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .into_diagnostic()
             .wrap_err("failed to build nested git prepare runtime")?;
-        runtime.block_on(async move {
+        runtime.block_on(outer.run(async move {
             run(opts).await?;
             if !ignore_scripts {
                 run_prepublish_scripts(&dir).await?;
             }
             Ok::<(), miette::Report>(())
-        })
+        }))
     })
     .await
     .into_diagnostic()
