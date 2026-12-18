@@ -111,12 +111,15 @@ async function install({ exe, script }, scenario, version = "9.9.9") {
   // Windows PowerShell 5.1 reads a file with no byte-order mark in the ANSI code page.
   fs.writeFileSync(copy, windows ? `\uFEFF${source}` : source);
 
+  const env = { ...process.env };
+  // CI starts this from pwsh, whose module path hides Get-FileHash from 5.1.
+  if (exe === "powershell.exe") delete env.PSModulePath;
   const args = windows ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", copy] : [copy];
   const started = Date.now();
   const child = spawn(exe, [...args, version], {
     detached: !windows,
     env: {
-      ...process.env,
+      ...env,
       HOME: home,
       USERPROFILE: home,
       TMPDIR: temp,
