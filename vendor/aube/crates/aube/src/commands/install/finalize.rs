@@ -8,7 +8,7 @@ use super::lifecycle::{
     run_link_lifecycle_scripts, trash_failed_optional_links, unreviewed_dep_builds,
 };
 use super::side_effects_cache::{
-    SideEffectsCacheConfig, SideEffectsCacheLocation, side_effects_cache_root,
+    SideEffectsCacheConfig, SideEffectsCacheLocation, forget_unbuilt, side_effects_cache_root,
 };
 use super::summary::{print_direct_dependency_summary, should_print_human_install_summary};
 use super::sweep::sweep_orphaned_aube_entries;
@@ -364,6 +364,14 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         }
     }
 
+    for dep_path in &stats.hoisted_refilled {
+        if let Some(pkg) = graph_for_link.packages.get(dep_path)
+            && let Some(package_dir) = placements_ref.and_then(|p| p.package_dir(dep_path))
+        {
+            forget_unbuilt(package_dir, &pkg.name)?;
+        }
+    }
+
     let dep_build_policy_hash = dep_build_policy_hash(
         build_policy,
         default_trust_floor,
@@ -448,6 +456,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             lifecycle_delta_filter
                 .as_ref()
                 .map_or(BuildCandidates::All, BuildCandidates::Changed),
+            Some(tree_change.began()),
             None,
         )
         .await?;

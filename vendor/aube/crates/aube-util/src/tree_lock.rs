@@ -23,17 +23,43 @@ pub struct LockToken(Arc<TokenInner>);
 #[derive(Debug)]
 struct TokenInner {
     token: String,
-    lock: PathBuf,
+    /// `None` for a run that holds no lock yet.
+    lock: Option<PathBuf>,
     held: OnceLock<Option<File>>,
 }
 
 impl LockToken {
+    fn new(token: String, lock: Option<&Path>) -> Self {
+        Self(Arc::new(TokenInner {
+            token,
+            lock: lock.map(Path::to_path_buf),
+            held: OnceLock::new(),
+        }))
+    }
+
+    /// A token for a run that starts without a lock, for [`Self::try_lock`].
+    pub fn without_lock() -> Self {
+        Self::new(crate::fs_atomic::unique_token(), None)
+    }
+
+    /// Try one more lock for the run this token stands for. Its scripts pass that
+    /// one too, those that run already among them.
+    pub fn try_lock(&self, path: &Path) -> io::Result<Attempt> {
+        let mut attempt = TreeLock::try_acquire(path)?;
+        if let Attempt::Acquired(lock) = &mut attempt {
+            lock.token = Self::new(self.0.token.clone(), Some(path));
+            lock.token.publish();
+        }
+        Ok(attempt)
+    }
+
     /// Hold the token's file and return the token. Done for the first script and
     /// not on acquire, because most installs spawn none.
     fn publish(&self) -> &str {
         self.0.held.get_or_init(|| {
-            sweep_dead_tokens(&self.0.lock);
-            let path = token_file(&self.0.lock, &self.0.token);
+            let lock = self.0.lock.as_ref()?;
+            sweep_dead_tokens(lock);
+            let path = token_file(lock, &self.0.token);
             let held = open(&path).and_then(|file| Ok(file.try_lock().map(|()| file)?));
             held.inspect_err(|e| tracing::debug!("cannot hold {}: {e}", path.display()))
                 .ok()
@@ -99,11 +125,7 @@ impl TreeLock {
     fn new(file: File, path: &Path) -> Self {
         Self {
             _file: file,
-            token: LockToken(Arc::new(TokenInner {
-                token: crate::fs_atomic::unique_token(),
-                lock: path.to_path_buf(),
-                held: OnceLock::new(),
-            })),
+            token: LockToken::new(crate::fs_atomic::unique_token(), Some(path)),
         }
     }
 
@@ -116,8 +138,8 @@ impl Drop for TreeLock {
     /// The token stops passing before the lock is free for the next holder.
     fn drop(&mut self) {
         let token = &self.token.0;
-        if let Some(Some(held)) = token.held.get() {
-            let _ = std::fs::remove_file(token_file(&token.lock, &token.token));
+        if let (Some(Some(held)), Some(lock)) = (token.held.get(), &token.lock) {
+            let _ = std::fs::remove_file(token_file(lock, &token.token));
             let _ = held.unlock();
         }
     }
@@ -235,6 +257,21 @@ mod tests {
         drop(first);
         let _second = acquire(&path);
         assert!(!passes(&path, &token));
+    }
+
+    /// A script starts with the tokens of that moment, and its install goes on to
+    /// build other packages.
+    #[test]
+    fn a_script_passes_a_lock_its_run_takes_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = acquire(&dir.path().join("project.lock"));
+        let token = project.token().publish().to_string();
+
+        let path = dir.path().join("package.lock");
+        let later = project.token().try_lock(&path).unwrap();
+        assert!(passes(&path, &token));
+        drop(later);
+        assert!(!token_file(&path, &token).exists());
     }
 
     /// A killed holder cannot remove its token's file, and a script of its own may

@@ -255,6 +255,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                     super::install::BuildCandidates::All,
                     super::install::BuildCandidates::Only,
                 ),
+                None,
                 selected.as_ref(),
             )
             .await?;
