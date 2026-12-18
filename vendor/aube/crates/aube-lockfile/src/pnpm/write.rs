@@ -2,7 +2,7 @@ use super::dep_path::{
     dep_path_tail, parse_dep_path, peerless_dep_path, rewrite_peer_suffix, strip_patch_hash_suffix,
     version_to_dep_path,
 };
-use super::format::reformat_for_pnpm_parity;
+use super::format::to_pnpm_yaml;
 use crate::{DepType, Error, LocalSource, LockfileGraph, link_from_importer};
 use aube_manifest::PackageJson;
 use serde::Serialize;
@@ -66,8 +66,7 @@ mod tests {
 /// Write a LockfileGraph as pnpm-lock.yaml v9 format.
 pub fn write(path: &Path, graph: &LockfileGraph, manifest: &PackageJson) -> Result<(), Error> {
     let Built { lockfile, .. } = build(path, graph, manifest)?;
-    let yaml = yaml_serde::to_string(&lockfile).map_err(|e| Error::parse(path, e.to_string()))?;
-    let mut yaml = reformat_for_pnpm_parity(&yaml);
+    let mut yaml = to_pnpm_yaml(&lockfile).map_err(|e| Error::parse(path, e.to_string()))?;
     // The env document (pnpm 11+'s package-manager pin) belongs to the
     // package-manager sync, not to this writer: carry the one on disk
     // across, as pnpm's `save_value_to_path` does.
@@ -1314,15 +1313,12 @@ struct WritablePackageInfo {
     /// after `resolution:` when the package declared any engines —
     /// minus entries whose value is exactly `*`, which pnpm drops (so a
     /// manifest's `engines: {node: '*'}` yields no `engines:` line).
-    /// Emitted as a block map here — `reformat_for_pnpm_parity` flips it
-    /// to flow form to match pnpm byte-for-byte.
     #[serde(skip_serializing_if = "Option::is_none")]
     engines: Option<BTreeMap<String, String>>,
     // pnpm v9 emits `cpu`, then `os`, then `libc` after `engines` and
     // before `hasBin` (see pnpm's `sortLockfileKeys` ORDERED_KEYS:
     // cpu=6, os=7, libc=8). Keep this order to stay byte-identical with
-    // pnpm-written lockfiles for native packages. `reformat_for_pnpm_parity`
-    // flips each of these block sequences to flow form (`cpu: [arm64]`).
+    // pnpm-written lockfiles for native packages.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cpu: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
