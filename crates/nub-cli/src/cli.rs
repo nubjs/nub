@@ -9536,13 +9536,12 @@ fn extract_release_archive(archive: &Path, target: &str, dest: &Path) -> Result<
 /// works for both. Every curl this binary runs is this one, so none can be
 /// without the limits that stop it waiting on a stalled connection forever.
 pub(crate) fn curl_download(url: &str, dest: &Path) -> Result<()> {
-    let status = std::process::Command::new("curl")
-        .args(["--fail", "--silent", "--show-error", "--location"])
-        .args(nub_core::version_management::download::CURL_STALL_ARGS)
+    let mut curl = std::process::Command::new("curl");
+    curl.args(["--fail", "--silent", "--show-error", "--location"])
         .arg("--output")
         .arg(dest)
-        .arg(url)
-        .status()
+        .arg(url);
+    let status = nub_core::version_management::download::run_curl(&mut curl)
         .context("failed to invoke curl")?;
     if !status.success() {
         bail!("curl exited with failure downloading {url}");
@@ -9550,9 +9549,8 @@ pub(crate) fn curl_download(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// [`curl_download`] into memory, by way of a file: curl retries a stalled
-/// transfer by starting it over, which truncates a file but would append the
-/// second copy to a pipe.
+/// [`curl_download`] into memory, by way of a file, which a retried transfer
+/// starts over. A pipe would keep the first attempt's half.
 fn curl_fetch(url: &str) -> Result<Vec<u8>> {
     let dir = tempfile::tempdir().context("creating a temp directory")?;
     let file = dir.path().join("body");

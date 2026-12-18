@@ -20,6 +20,7 @@ const STALL_SECONDS = 3;
 // limit end within 30 seconds; the rest is for Windows PowerShell 5.1 to start,
 // which takes 40 to 60 seconds on GitHub's Windows ARM image.
 const DEADLINE_MS = 120_000;
+const UNREACHABLE = "nub.invalid";
 
 const shells = windows
   ? [
@@ -57,7 +58,8 @@ after(() => {
 });
 
 async function respond(req, res) {
-  const [, scenario, ...rest] = req.url.split("/");
+  // A request sent through a proxy names its whole URL.
+  const [, scenario, ...rest] = new URL(req.url, origin).pathname.split("/");
   const file = rest.at(-1);
   requests.push(`${scenario} ${file}`);
   const first = seen(scenario, file) === 1;
@@ -83,7 +85,9 @@ async function respond(req, res) {
       }
       return res.end();
     case "busy":
-      return first ? res.writeHead(503).end() : send();
+      return first ? res.writeHead(503, { "retry-after": 3600 }).end() : send();
+    case "proxied":
+      return req.headers.host === UNREACHABLE ? send() : res.writeHead(404).end();
     case "missing":
       return res.writeHead(404).end();
   }
@@ -100,14 +104,18 @@ async function install({ exe, script }, scenario, version = "9.9.9") {
   const temp = path.join(home, "tmp");
   fs.mkdirSync(temp, { recursive: true });
   let source = fs.readFileSync(path.join(repo, script), "utf8");
+  const host = scenario === "proxied" ? `http://${UNREACHABLE}` : origin;
   for (const [url, local] of [
-    ["https://github.com/nubjs/nub/releases/download", `${origin}/${id}`],
-    ["https://api.github.com/repos/nubjs/nub/releases/latest", `${origin}/${id}/latest`],
+    ["https://github.com/nubjs/nub/releases/download", `${host}/${id}`],
+    ["https://api.github.com/repos/nubjs/nub/releases/latest", `${host}/${id}/latest`],
   ]) {
     assert.equal(source.split(url).length, 2, `${script} names ${url} once`);
     source = source.replace(url, local);
   }
   source = source.replace(/^(stall_seconds=|\$StallSeconds = )\d+$/m, `$1${STALL_SECONDS}`);
+  // A profile can turn strict mode on, which makes a missing property an error.
+  if (windows) source = `Set-StrictMode -Version Latest\n${source}`;
+  if (scenario === "proxied") source = `$PSDefaultParameterValues["*:Proxy"] = "${origin}"\n${source}`;
   const copy = path.join(home, script);
   // Windows PowerShell 5.1 reads a file with no byte-order mark in the ANSI code page.
   fs.writeFileSync(copy, windows ? `\uFEFF${source}` : source);
@@ -190,11 +198,17 @@ for (const shell of shells) {
       assert.equal(run.count("archive"), 1, run.output);
     });
 
-    test("a busy server is retried, a missing release is not", async () => {
+    test("a busy server is retried without waiting as long as it asks, a missing release is not", async () => {
       const [busy, missing] = await Promise.all([install(shell, "busy"), install(shell, "missing")]);
       assert.equal(busy.status, 0, busy.output);
       assert.notEqual(missing.status, 0, missing.output);
       assert.equal(missing.count("archive"), 1, missing.output);
+    });
+
+    test("a proxy set as Invoke-WebRequest's default is used", { skip: !windows && "PowerShell only" }, async () => {
+      const run = await install(shell, "proxied", "latest");
+      assert.equal(run.status, 0, run.output);
+      assert.ok(run.installed, run.output);
     });
   });
 }

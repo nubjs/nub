@@ -517,9 +517,14 @@ runs:
         case "$alias_spec" in
           lts/*|node|latest|current)
             index="${NODEJS_ORG_MIRROR:-https://nodejs.org/dist}/index.json"
-            # Drop a connection that sends nothing for a minute, as install.sh does.
-            want="$(curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 --retry 3 "$index" \
-              | grep -oE '"version":"v[0-9]+\.[0-9]+\.[0-9]+"|"lts":("[A-Za-z]+"|false)' \
+            # Drop a connection that sends nothing for a minute, and retry without
+            # curl's --retry, as install.sh does and explains.
+            releases="$(mktemp)"
+            for pause in 1 2 0; do
+              curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 -o "$releases" "$index" && break
+              : > "$releases"; sleep "$pause"
+            done
+            want="$(grep -oE '"version":"v[0-9]+\.[0-9]+\.[0-9]+"|"lts":("[A-Za-z]+"|false)' "$releases" \
               | awk -v spec="$alias_spec" '
                   # No early exit: under pipefail a closed pipe would fail grep and erase the match.
                   /^"version"/ { v = $0; sub(/^"version":"v/, "", v); sub(/"$/, "", v); next }

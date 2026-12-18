@@ -116,12 +116,25 @@ trap 'rm -rf "$tmp_dir"' EXIT
 # waits on a stalled transfer forever, and a caller with a fallback (the
 # setup-node action) never reaches it.
 #
-# Every flag here is in curl 7.12.3 (2004). --retry-connrefused and
-# --retry-all-errors are not, and a curl too old for a flag refuses to run.
+# curl's own --retry would wait as long as a busy server's Retry-After says to.
+# --retry-max-time refuses that wait, but curl 8.14 to 8.23 then exit 0 with
+# nothing downloaded.
 stall_seconds=60
 download() {
-    curl --fail --location --connect-timeout 30 \
-        --speed-limit 1 --speed-time "$stall_seconds" --retry 2 "$@"
+    local attempt status
+    for attempt in 1 2 3; do
+        status=$(curl --fail --location --connect-timeout 30 \
+            --speed-limit 1 --speed-time "$stall_seconds" --write-out '%{http_code}' "$@") && return
+        case $status in
+            408 | 429) ;;
+            4??) return 1 ;;  # Refused, such as a version that doesn't exist.
+        esac
+        if [[ $attempt != 3 ]]; then
+            echo "Download failed. Retrying..." >&2
+            sleep "$attempt"
+        fi
+    done
+    return 1
 }
 
 npm_hint="try installing via npm: npm install -g @nubjs/nub"

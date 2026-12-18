@@ -41,7 +41,7 @@ use nub_core::node::{
     discovery, flags, spawn,
     version::{NodeVersion, VersionPin},
 };
-use nub_core::version_management::download::{CURL_STALL_ARGS, WGET_STALL_ARGS};
+use nub_core::version_management::download::{WGET_STALL_ARGS, run_curl};
 use nub_core::version_management::{extract_verified_node_archive, parse_target_spec};
 use ui::FirstRun;
 
@@ -2349,11 +2349,11 @@ fn download_via_commands(
     if let Some(curl) = curl {
         let mut cmd = Command::new(curl);
         hidden::apply(&mut cmd);
-        cmd.arg("-fSL").args(CURL_STALL_ARGS);
+        cmd.arg("-fSL");
         if muted {
             cmd.arg("-s");
         }
-        match cmd.arg("-o").arg(dest).arg(url).status() {
+        match run_curl(cmd.arg("-o").arg(dest).arg(url)) {
             Ok(status) if status.success() => return Ok(()),
             Ok(status) => failures.push(format!("curl failed to download {url} ({status})")),
             Err(error) => failures.push(format!("running curl: {error}")),

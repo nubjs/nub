@@ -30,12 +30,26 @@ switch ($Arch) {
 # never reached it.
 $StallSeconds = 60
 
+function Get-WebRequestDefault([string] $Name) {
+    foreach ($key in $PSDefaultParameterValues.Keys) {
+        if ("Invoke-WebRequest:$Name" -like $key) { return $PSDefaultParameterValues[$key] }
+    }
+}
+
 function Save-NubDownload {
     param([string] $Url, [string] $OutFile, [hashtable] $Headers = @{})
 
     for ($attempt = 1; ; $attempt++) {
         $request = [System.Net.WebRequest]::Create($Url)
         $request.UserAgent = "nub-installer"  # GitHub's API refuses a request with none
+        # A company network may set its proxy only as a default for Invoke-WebRequest.
+        $proxy = Get-WebRequestDefault "Proxy"
+        if ($proxy) {
+            $request.Proxy = New-Object System.Net.WebProxy $proxy
+            $credential = Get-WebRequestDefault "ProxyCredential"
+            if ($credential) { $request.Proxy.Credentials = $credential.GetNetworkCredential() }
+            elseif (Get-WebRequestDefault "ProxyUseDefaultCredentials") { $request.Proxy.UseDefaultCredentials = $true }
+        }
         foreach ($name in $Headers.Keys) { $request.Headers[$name] = $Headers[$name] }
         $file = $null
         try {
@@ -62,17 +76,19 @@ function Save-NubDownload {
             $null = $copy.GetAwaiter().GetResult()
             return
         } catch {
-            $status = [int] $_.Exception.GetBaseException().Response.StatusCode
+            $cause = $_.Exception.GetBaseException()
+            $status = 0
+            if ($cause -is [System.Net.WebException] -and $cause.Response) { $status = [int] $cause.Response.StatusCode }
             $refused = $status -ge 400 -and $status -lt 500 -and $status -notin 408, 429
-            $reason = $_.Exception.GetBaseException().Message.TrimEnd(".")
+            $reason = $cause.Message.TrimEnd(".")
             if ($refused -or $attempt -ge 3) {
                 throw "Failed to download $Url - $reason. Try installing via npm: npm install -g @nubjs/nub"
             }
             Write-Host "Download failed - $reason. Retrying..."
             Start-Sleep -Seconds $attempt
         } finally {
-            # Releases the connection too: 5.1 allows two per host, so an attempt
-            # that kept its own would block the third.
+            # 5.1 allows two connections per host, so an attempt that kept its own
+            # would block the third.
             $request.Abort()
             if ($file) { $file.Dispose() }
         }

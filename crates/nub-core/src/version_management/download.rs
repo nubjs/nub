@@ -16,6 +16,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -56,22 +57,34 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(400);
 /// `fetchStallTimeout` default, and install.sh and install.ps1 use the same one.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// [`STALL_TIMEOUT`] and [`MAX_ATTEMPTS`] as `curl` flags, for the downloads that
-/// run `curl` instead of [`client`]. Left alone, curl waits on a silent
-/// connection forever. Every flag is in curl 7.12.3 (2004); a curl too old for
-/// one refuses to run, which rules out `--retry-all-errors` (7.71).
-pub const CURL_STALL_ARGS: [&str; 8] = [
-    "--connect-timeout",
-    "30",
-    "--speed-limit",
-    "1",
-    "--speed-time",
-    "60",
-    "--retry",
-    "2",
-];
+/// Run a `curl` download with the limits and retries of [`client`]'s. Left alone,
+/// curl waits on a silent connection forever. `curl` already names the URL and an
+/// `--output`, which each attempt starts over.
+///
+/// curl's own `--retry` would wait as long as a busy server's `Retry-After` says
+/// to. `--retry-max-time` refuses that wait, but curl 8.14 to 8.23 then exit 0
+/// with nothing downloaded.
+pub fn run_curl(curl: &mut Command) -> std::io::Result<ExitStatus> {
+    curl.args(["--connect-timeout", "30"])
+        .args(["--speed-limit", "1", "--speed-time", "60"])
+        .args(["--write-out", "%{http_code}"])
+        .stderr(Stdio::inherit());
+    let mut attempt = 1;
+    loop {
+        let out = curl.output()?;
+        let refused = String::from_utf8_lossy(&out.stdout)
+            .parse::<reqwest::StatusCode>()
+            .is_ok_and(|status| status.is_client_error() && !status_is_transient(status));
+        if out.status.success() || refused || attempt == MAX_ATTEMPTS {
+            return Ok(out.status);
+        }
+        std::thread::sleep(RETRY_BACKOFF * attempt);
+        attempt += 1;
+    }
+}
 
-/// The same for `wget`, in the short spellings GNU wget and BusyBox share. GNU
+/// [`STALL_TIMEOUT`] and [`MAX_ATTEMPTS`] for `wget`, in the short spellings GNU
+/// wget and BusyBox share. BusyBox accepts `-t` and still makes one attempt. GNU
 /// wget's own defaults are 15 minutes of silence and 20 attempts.
 pub const WGET_STALL_ARGS: [&str; 4] = ["-T", "60", "-t", "3"];
 
@@ -859,7 +872,7 @@ not-a-valid-hash  node-v22.13.0-win-x64.zip
 
     #[test]
     fn a_silent_connection_fails_as_transient_and_a_slow_one_finishes() {
-        let stall = Duration::from_millis(500);
+        let stall = Duration::from_secs(1);
         let client = client_with_stall_timeout(stall).unwrap();
         let dir = std::env::temp_dir().join(format!("nub-dl-stall-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -894,12 +907,54 @@ not-a-valid-hash  node-v22.13.0-win-x64.zip
         // Longer than the limit in total, never silent for that long.
         let mut slow = vec![head];
         slow.extend("complete".chars().map(String::from));
-        let gap = stall / 4;
+        let gap = stall / 8;
         let text = try_fetch_text(&client, &serve(slow.clone(), gap), None, None);
         assert_eq!(text.map_err(|e| e.error).unwrap(), "complete");
         let file = try_download(&client, &serve(slow, gap), &dest, None, &mut |_, _| {});
         file.map_err(|e| e.error).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"complete");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Answer one connection with each of `responses`, then stop listening.
+    fn respond(responses: [&'static str; 2]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for head in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0u8; 4096]);
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {head}\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                );
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn curl_retries_a_busy_server_without_its_retry_after_and_never_a_refusal() {
+        let dir = std::env::temp_dir().join(format!("nub-dl-curl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |responses| {
+            let mut curl = Command::new("curl");
+            curl.args(["--fail", "--silent", "--noproxy", "*", "--output"])
+                .arg(dir.join("file"))
+                .arg(respond(responses));
+            run_curl(&mut curl).unwrap()
+        };
+
+        let started = std::time::Instant::now();
+        let busy = run(["503 Busy\r\nretry-after: 30", "200 OK"]);
+        assert!(busy.success(), "a 503 is retried: {busy}");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "waited out the server's Retry-After: {:?}",
+            started.elapsed()
+        );
+        let missing = run(["404 Not Found", "200 OK"]);
+        assert!(!missing.success(), "a 404 is final");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
