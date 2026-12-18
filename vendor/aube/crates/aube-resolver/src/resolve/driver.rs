@@ -1785,7 +1785,7 @@ impl<'a> ResolveDriver<'a> {
         // (from lockfile, skipping this code path) also
         // knows to avoid the sibling symlinks — see the
         // `.dependencies` write-through downstream.
-        let bundled_names: FxHashSet<String> = version_meta
+        let bundled_names: Vec<String> = version_meta
             .bundled_dependencies
             .as_ref()
             .map(|b| {
@@ -1812,11 +1812,7 @@ impl<'a> ResolveDriver<'a> {
                 os: version_meta.os.iter().cloned().collect(),
                 cpu: version_meta.cpu.iter().cloned().collect(),
                 libc: version_meta.libc.iter().cloned().collect(),
-                bundled_dependencies: {
-                    let mut v: Vec<String> = bundled_names.iter().cloned().collect();
-                    v.sort();
-                    v
-                },
+                bundled_dependencies: bundled_names.clone(),
                 tarball_url,
                 registry_git_hosted,
                 // Re-derived by finalize_resolved_graph's named-registry pass.
@@ -2017,7 +2013,7 @@ impl<'a> ResolveDriver<'a> {
             |name| {
                 version_meta.dependencies.contains_key(name)
                     || version_meta.optional_dependencies.contains_key(name)
-                    || bundled_names.contains(name)
+                    || bundled_names.iter().any(|bundled| bundled == name)
             },
             &dep_path,
             &child_ancestors,
@@ -2429,11 +2425,7 @@ impl<'a> ResolveDriver<'a> {
                     os: os.clone(),
                     cpu: cpu.clone(),
                     libc: libc.clone(),
-                    bundled_dependencies: {
-                        let mut v = bundled_dependencies;
-                        v.sort();
-                        v
-                    },
+                    bundled_dependencies,
                     declared_dependencies: declared,
                     declared_dependencies_known: true,
                     ..Default::default()

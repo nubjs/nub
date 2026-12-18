@@ -725,6 +725,7 @@ pub(super) fn build(
                 has_bin: !pkg.bin.is_empty(),
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_meta,
+                bundled_dependencies: pkg.bundled_dependencies.clone(),
                 alias_of: (!native_pnpm_aliases)
                     .then(|| pkg.alias_of.clone())
                     .flatten(),
@@ -797,6 +798,7 @@ pub(super) fn build(
                 has_bin: pin.has_bin,
                 peer_dependencies: None,
                 peer_dependencies_meta: None,
+                bundled_dependencies: Vec::new(),
                 alias_of: None,
             },
         );
@@ -885,11 +887,6 @@ pub(super) fn build(
                     Some(pkg.transitive_peer_dependencies.clone())
                 },
                 optional: if pkg.optional { Some(true) } else { None },
-                bundled_dependencies: if pkg.bundled_dependencies.is_empty() {
-                    None
-                } else {
-                    Some(pkg.bundled_dependencies.clone())
-                },
             },
         );
     }
@@ -904,7 +901,6 @@ pub(super) fn build(
                 optional_dependencies: None,
                 transitive_peer_dependencies: None,
                 optional: None,
-                bundled_dependencies: None,
             },
         );
     }
@@ -1344,6 +1340,10 @@ struct WritablePackageInfo {
     peer_dependencies: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peer_dependencies_meta: Option<BTreeMap<String, WritablePeerDepMeta>>,
+    /// Last, because pnpm's key order names `bundleDependencies` and so sorts
+    /// this spelling after every key it knows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    bundled_dependencies: Vec<String>,
     /// Real registry name for npm-alias deps. Aube-specific extension
     /// (pnpm encodes aliases in the snapshot key itself — e.g.
     /// `odd-alias@npm:is-odd@3.0.1` — but aube keys by `alias@version`
@@ -1360,10 +1360,7 @@ struct WritableSnapshot {
     // Order mirrors pnpm's `LockfilePackageSnapshot` emit order
     // (dependencies → optionalDependencies → transitivePeerDependencies
     // → optional) so a parse-then-write round-trip stays diff-clean
-    // against pnpm's own output. `bundledDependencies` is not in pnpm's
-    // snapshot schema (lives on `LockfilePackageInfo`, pre-existing
-    // aube quirk) — placed last so it does not split the pnpm-
-    // canonical block.
+    // against pnpm's own output.
     #[serde(skip_serializing_if = "Option::is_none")]
     dependencies: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1372,6 +1369,4 @@ struct WritableSnapshot {
     transitive_peer_dependencies: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     optional: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bundled_dependencies: Option<Vec<String>>,
 }
