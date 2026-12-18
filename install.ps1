@@ -27,7 +27,6 @@ switch ($Arch) {
 # download that stalls partway waits forever, and a caller with a fallback (the
 # setup-node action) never reaches it. Its retry count covers HTTP errors only.
 $StallSeconds = 60
-$RetryHint = "Check your connection and run the installer again, or install from npm: npm install -g @nubjs/nub"
 
 function Save-NubDownload {
     param([string] $Url, [string] $OutFile, [hashtable] $Headers = @{})
@@ -63,10 +62,11 @@ function Save-NubDownload {
         } catch {
             $status = [int] $_.Exception.GetBaseException().Response.StatusCode
             $refused = $status -ge 400 -and $status -lt 500 -and $status -notin 408, 429
+            $reason = $_.Exception.GetBaseException().Message.TrimEnd(".")
             if ($refused -or $attempt -ge 3) {
-                throw "Failed to download ${Url}: $($_.Exception.GetBaseException().Message). $RetryHint"
+                throw "Failed to download $Url - $reason. Try installing via npm: npm install -g @nubjs/nub"
             }
-            Write-Host "Download failed ($($_.Exception.GetBaseException().Message)). Trying again..."
+            Write-Host "Download failed - $reason. Retrying..."
             Start-Sleep -Seconds $attempt
         } finally {
             # Releases the connection too: 5.1 allows two per host, so an attempt

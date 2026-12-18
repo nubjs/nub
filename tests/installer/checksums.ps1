@@ -31,13 +31,15 @@ param(
     [int]$NoModifyPath
 )
 $ErrorActionPreference = "Stop"
-function global:Invoke-WebRequest {
-    param(
-        [uri]$Uri,
-        [string]$OutFile,
-        [switch]$UseBasicParsing
-    )
-    $Name = [System.IO.Path]::GetFileName($Uri.AbsolutePath)
+# The installer with its downloader swapped for a copy out of $Assets.
+# stalls.test.mjs covers the real one.
+$Source = Get-Content -Raw -LiteralPath $Installer
+$Real = "function Save-NubDownload {"
+if (-not $Source.Contains($Real)) { throw "install.ps1 no longer defines Save-NubDownload" }
+$Source = $Source.Replace($Real, "function Save-NubDownloadReal {")
+function Save-NubDownload {
+    param([uri]$Url, [string]$OutFile)
+    $Name = [System.IO.Path]::GetFileName($Url.AbsolutePath)
     Copy-Item -LiteralPath (Join-Path $Assets $Name) -Destination $OutFile -Force
 }
 $env:USERPROFILE = $HomeDir
@@ -48,7 +50,7 @@ if ($NoModifyPath) {
 } else {
     $env:NUB_NO_MODIFY_PATH = $null
 }
-& $Installer 9.9.9
+& ([scriptblock]::Create($Source)) 9.9.9
 '@ | Set-Content -LiteralPath $Wrapper -Encoding utf8
 
     function Invoke-Case {

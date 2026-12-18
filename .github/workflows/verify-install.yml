@@ -6,7 +6,7 @@ name: Verify install scripts
 # no publish step required. Complements the release's `Test install` jobs, which
 # only exercise `npm install -g` and never touch the curl/irm script path.
 #
-# Four guarantees enforced here beyond a basic smoke:
+# Five guarantees enforced here beyond a basic smoke:
 #   1. drift-guard: site/public/install.{sh,ps1} must be byte-for-byte identical to
 #      root install.{sh,ps1} (catches stale site-served copies before they reach users).
 #   2. nubx: every job asserts nubx exists AND runs after install (argv[0] dispatch is
@@ -16,6 +16,8 @@ name: Verify install scripts
 #      on macos-15.
 #   4. checksum ordering: local fixtures prove malformed or mismatched sidecars fail
 #      before the existing install is removed or the archive is extracted.
+#   5. stalls: a local server that goes silent proves every download fails or
+#      recovers, on bash, Windows PowerShell 5.1 and pwsh, instead of hanging.
 
 on:
   workflow_dispatch:
@@ -39,6 +41,7 @@ on:
       - site/public/install.ps1
       - tests/installer/checksums.sh
       - tests/installer/checksums.ps1
+      - tests/installer/stalls.test.mjs
       - .github/workflows/verify-install.yml
   pull_request:
     # PR CI is opt-in — request a run with `gh pr edit <n> --add-label ci`. Rationale: ci.yml.
@@ -50,6 +53,7 @@ on:
       - site/public/install.ps1
       - tests/installer/checksums.sh
       - tests/installer/checksums.ps1
+      - tests/installer/stalls.test.mjs
       - .github/workflows/verify-install.yml
 
 concurrency:
@@ -101,6 +105,8 @@ jobs:
       - name: Verify checksum handling against local fixtures
         shell: pwsh
         run: pwsh -NoProfile -File tests/installer/checksums.ps1
+      - name: Verify that a stalled download ends
+        run: node --test tests/installer/stalls.test.mjs
       - name: Install via install.ps1 (the real `irm | iex` path)
         shell: pwsh
         env:
@@ -299,6 +305,8 @@ jobs:
       - name: Verify checksum handling against local fixtures
         shell: bash
         run: bash tests/installer/checksums.sh
+      - name: Verify that a stalled download ends
+        run: node --test tests/installer/stalls.test.mjs
       - name: Run tests/installer/run.sh
         shell: bash
         env:

@@ -124,7 +124,7 @@ download() {
         --speed-limit 1 --speed-time "$stall_seconds" --retry 2 "$@"
 }
 
-retry_hint="Check your connection and run the installer again, or install from npm: npm install -g @nubjs/nub"
+npm_hint="try installing via npm: npm install -g @nubjs/nub"
 
 # --- Version ---
 
@@ -137,7 +137,7 @@ if [[ "$version" == latest ]]; then
     [[ -n "${GITHUB_TOKEN:-}" ]] && api_auth=(-H "Authorization: token ${GITHUB_TOKEN}")
     download --silent --show-error ${api_auth[@]+"${api_auth[@]}"} --output "$tmp_dir/latest.json" \
         "https://api.github.com/repos/nubjs/nub/releases/latest" ||
-        error "Failed to look up the latest nub release. $retry_hint"
+        error "Failed to look up the latest Nub release - $npm_hint"
     version=$(grep '"tag_name"' "$tmp_dir/latest.json" | sed -E 's/.*"v(.*)".*/\1/') || version=""
     if [[ -z "$version" ]]; then
         error "Failed to determine latest version"
@@ -181,9 +181,9 @@ tmp_archive="$tmp_dir/$archive_name"
 tmp_checksum="$tmp_archive.sha256"
 
 download --progress-bar --output "$tmp_archive" "$url" ||
-    error "Failed to download nub from: $url. $retry_hint"
+    error "Failed to download Nub from $url - $npm_hint"
 download --progress-bar --output "$tmp_checksum" "$checksum_url" ||
-    error "Failed to download checksum from: $checksum_url. $retry_hint"
+    error "Failed to download checksum from $checksum_url - $npm_hint"
 
 # The sidecar detects corrupt, truncated, stale-cache, or mismatched assets. It
 # is not an independent authenticity check because both files share an origin.
