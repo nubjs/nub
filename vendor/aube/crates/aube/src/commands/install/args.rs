@@ -50,9 +50,9 @@ pub struct InstallArgs {
     /// Skip running `.pnpmfile.mjs` / `.pnpmfile.cjs` hooks for this install.
     #[usage(long)]
     pub ignore_pnpmfile: bool,
-    /// Skip lifecycle scripts (no-op; aube already skips by default).
-    #[usage(long)]
-    pub ignore_scripts: bool,
+    /// Skip all lifecycle scripts, the project's own and its dependencies'.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_scripts: Option<bool>,
     /// Read and write the lockfile in the given directory.
     ///
     /// Instead of placing the lockfile alongside `package.json`, the
@@ -243,6 +243,7 @@ impl InstallArgs {
                 "true".to_string(),
             ));
         }
+        out.extend(crate::commands::ignore_scripts_flag(self.ignore_scripts));
         // `--fix-lockfile` is a distinct `FrozenMode::Fix` state, not a
         // `frozen-lockfile=false` shorthand — don't leak it into the
         // settings bag; `into_options` routes it directly.
@@ -293,7 +294,6 @@ impl InstallArgs {
             global_pnpmfile: self.global_pnpmfile,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
-            ignore_scripts: self.ignore_scripts,
             dry_run: self.dry_run,
             lockfile_only: self.lockfile_only,
             rewrite_lockfile: self.fix_lockfile,
@@ -406,10 +406,6 @@ pub struct InstallOptions {
     /// an argumentless `aube update`, which runs it before the lockfile
     /// changes, as pnpm does. The chained install then skips it.
     pub root_preinstall_already_ran: bool,
-    /// `--ignore-scripts`: skip root lifecycle scripts (`preinstall`,
-    /// `install`, `postinstall`, `prepare`) *and* every dependency's
-    /// lifecycle scripts, regardless of `allowBuilds`.
-    pub ignore_scripts: bool,
     /// `--dry-run`: resolve dependencies and report the planned lockfile
     /// shape without writing lockfiles, node_modules, install state, or
     /// lifecycle outputs.
@@ -497,7 +493,7 @@ pub struct InstallOptions {
     /// `add`, `remove`, `dedupe`, `dlx`, patch tooling, the
     /// `ensure_installed` auto-install before `run`/`test` — must skip
     /// them so a chained `aube add foo` doesn't re-run an expensive root
-    /// postinstall on every invocation. Independent of `ignore_scripts`,
+    /// postinstall on every invocation. Independent of `ignoreScripts`,
     /// which also skips dep scripts. `with_mode()` defaults to `true`
     /// (chained-call constructor). The exceptions are argumentless
     /// `aube install` (`InstallArgs::into_options`), argumentless
@@ -582,6 +578,15 @@ impl ProjectStages {
 }
 
 impl InstallOptions {
+    /// Record the command's `--ignore-scripts[=bool]`. There is no field for
+    /// it: the install resolves `ignoreScripts`, flag included, from its
+    /// settings context, so `None` (and a caller that never calls this) leaves
+    /// the answer to the project's configuration rather than to "run them".
+    pub fn set_ignore_scripts(&mut self, flag: Option<bool>) {
+        self.cli_flags
+            .extend(crate::commands::ignore_scripts_flag(flag));
+    }
+
     /// Construct with the given frozen mode and all other flags at their
     /// defaults. Used by commands that chain into install (`add`, `remove`,
     /// `update`, `ensure_installed`) where none of the install-specific flags
@@ -598,7 +603,6 @@ impl InstallOptions {
             global_pnpmfile: None,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
-            ignore_scripts: false,
             dry_run: false,
             lockfile_only: false,
             merge_git_branch_lockfiles: false,

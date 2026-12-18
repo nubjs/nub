@@ -216,6 +216,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                 preserved: None,
             })?;
             super::install::run_dep_lifecycle_scripts(
+                super::LifecycleScripts::REQUESTED,
                 &cwd,
                 &modules_dir_name,
                 &aube_dir,

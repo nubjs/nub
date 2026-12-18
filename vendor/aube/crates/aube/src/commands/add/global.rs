@@ -20,6 +20,7 @@ pub(super) struct GlobalAddOptions {
     pub(super) pnpmfile: Option<std::path::PathBuf>,
     pub(super) global_pnpmfile: Option<std::path::PathBuf>,
     pub(super) ignore_pnpmfile: bool,
+    pub(super) ignore_scripts: Option<bool>,
 }
 
 /// `aube add -g <pkg>...` — install into an isolated global install dir
@@ -147,6 +148,7 @@ async fn run_global_inner(
         pnpmfile,
         global_pnpmfile,
         ignore_pnpmfile,
+        ignore_scripts,
     } = options;
 
     // Seed a minimal package.json so the resolver has a project to work
@@ -195,7 +197,7 @@ async fn run_global_inner(
         save_exact: true,
         global: false,
         save_optional: false,
-        ignore_scripts: false,
+        ignore_scripts,
         no_save: false,
         save_peer: false,
         save_types: false,

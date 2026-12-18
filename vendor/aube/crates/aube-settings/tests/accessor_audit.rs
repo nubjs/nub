@@ -1,31 +1,22 @@
-//! Workspace-level audit for generated typed setting accessors.
+//! Workspace-level audit: every declared setting has a reader.
 //!
-//! Background: `values::resolved` in this crate lives in a `pub mod`
-//! of a library crate. `pub fn`s in a `pub mod` of a lib crate are
-//! treated as reachable from the crate's public API, so rustc's
-//! `dead_code` lint never fires on unused accessors. Dropping the
-//! module-level `#[allow(dead_code)]` — an otherwise tempting
-//! cleanup — does nothing.
+//! `values::resolved` in this crate lives in a `pub mod` of a library crate,
+//! so rustc's `dead_code` lint never fires on an unused accessor, and a setting
+//! can be declared, documented, listed by `config list` and read by nothing.
+//! This test recovers that lint at `cargo test` time, for the whole table:
 //!
-//! This test recovers the intent (an unused setting should surface
-//! loudly) at `cargo test` time instead of compile time: for every
-//! `SettingMeta` with a supported scalar type, it verifies that
-//! *some* workspace `.rs` file outside `aube-settings` references
-//! the generated `resolved::<name>` accessor. Settings honored
-//! through other pathways (direct env reads, `NpmConfig` string
-//! lookups, accepted-for-parity no-ops) opt out with
-//! `typedAccessorUnused = true` in `settings.toml`.
+//! - a setting is read through its generated `resolved::<name>` accessor, or
+//! - `settings.toml` says who reads it instead, one `readBy` entry per declared
+//!   source, and the code each entry names is really there.
 //!
-//! Diagnostic on failure names the offending settings and suggests
-//! the two legal fixes: wire a `resolved::<name>(...)` caller, or
-//! set `typedAccessorUnused = true` with a comment explaining how
-//! the setting *is* honored. That turns "I forgot to plumb the new
-//! setting through" into a CI failure with a pointer to the call
-//! site that's missing.
+//! The second half is per source and checked against the code because prose was
+//! not enough: `ignoreScripts` carried an opt-out flag and a comment naming
+//! two readers, neither of which existed, so a project that turned scripts off
+//! in `.npmrc` still ran them.
 
 // `all_unfiltered`, not `all`: this audit is about the TABLE, so it must see
 // every entry regardless of which ones a given embedder declares inert.
-use aube_settings::meta::{SettingMeta, all_unfiltered};
+use aube_settings::meta::{ReadBy, SettingMeta, all_unfiltered};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -75,6 +66,38 @@ fn collect_rs_files(dir: &Path, skip_src: &Path, skip_file: &Path, out: &mut Vec
     }
 }
 
+/// A source file with its comment lines dropped: a reader that only a comment
+/// mentions is the failure this audit exists to catch.
+fn code_without_comments(path: &Path) -> String {
+    let Ok(source) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let mut code = String::with_capacity(source.len());
+    for line in source.lines() {
+        if !line.trim_start().starts_with("//") {
+            code.push_str(line);
+            code.push('\n');
+        }
+    }
+    code
+}
+
+/// Every `.rs` file outside the accessors' own crate sources, as one string.
+fn workspace_code() -> String {
+    let root = workspace_root();
+    let crates_dir = root.join("crates");
+    let self_src = crates_dir.join("aube-settings").join("src");
+    let self_file = root.join(file!());
+    let mut files = Vec::new();
+    collect_rs_files(&crates_dir, &self_src, &self_file, &mut files);
+    assert!(
+        !files.is_empty(),
+        "walked {} and found no .rs files — workspace layout assumption is wrong",
+        crates_dir.display()
+    );
+    files.iter().map(|f| code_without_comments(f)).collect()
+}
+
 /// Mirror `build.rs::snake_case` exactly. Keeping this duplicated
 /// (rather than re-exported from the build script) is deliberate: if
 /// someone changes the generator's conversion rule, this test should
@@ -103,24 +126,10 @@ fn snake_case(name: &str) -> String {
     out
 }
 
-/// A setting has a generated typed accessor iff its `type` is one of
-/// the scalar kinds the build script supports. Kept in lockstep with
-/// the match in `build.rs::generate_resolved_accessors` — types not
-/// listed here (`object`) produce no accessor, so there's
-/// nothing for the audit to check.
-fn has_typed_accessor(type_: &str) -> bool {
-    matches!(
-        type_,
-        "bool" | "string" | "path" | "url" | "int" | "list<string>"
-    ) || type_.starts_with('"')
-}
-
 /// Search `corpus` for a `resolved::<accessor>` call, treating the
 /// accessor name as a whole identifier rather than a substring. A
 /// plain `corpus.contains("resolved::ci")` would match
-/// `resolved::ci_timeout` and hide a real missing-caller regression
-/// (or falsely flag `typedAccessorUnused` as stale for the shorter
-/// name). We require the character immediately following the
+/// `resolved::ci_timeout` and hide a real missing-caller regression. We require the character immediately following the
 /// accessor name to be something that can't continue a Rust
 /// identifier — end-of-input, whitespace, `(`, `,`, `;`, `)`, `:`
 /// (for path separators in rarer forms like `resolved::foo::bar`),
@@ -135,135 +144,117 @@ fn corpus_has_accessor_call(corpus: &str, accessor: &str) -> bool {
     )
 }
 
-#[test]
-fn every_setting_has_a_typed_accessor_caller() {
-    let root = workspace_root();
-    let crates_dir = root.join("crates");
-    let self_src = root.join("crates").join("aube-settings").join("src");
-    let self_file = root.join(file!());
+/// The source kinds `settings.toml` declares for a setting, by their TOML name.
+fn declared_sources(s: &SettingMeta) -> BTreeSet<&'static str> {
+    [
+        ("cli", s.cli_flags),
+        ("env", s.env_vars),
+        ("npmrc", s.npmrc_keys),
+        ("workspaceYaml", s.workspace_yaml_keys),
+    ]
+    .into_iter()
+    .filter(|(_, spellings)| !spellings.is_empty())
+    .map(|(source, _)| source)
+    .collect()
+}
 
-    let mut files = Vec::new();
-    collect_rs_files(&crates_dir, &self_src, &self_file, &mut files);
-    assert!(
-        !files.is_empty(),
-        "walked {} and found no .rs files — workspace layout assumption is wrong",
-        crates_dir.display()
-    );
-
-    // One big corpus + one pass per accessor is O(settings * corpus_bytes),
-    // which is fine at current workspace size (~100 settings, a few MB of
-    // Rust). If this ever gets slow, switch to a single regex pass over
-    // the corpus.
-    let mut corpus = String::new();
-    for f in &files {
-        if let Ok(s) = fs::read_to_string(f) {
-            corpus.push_str(&s);
-            corpus.push('\n');
-        }
+/// What is wrong with how `s` says it is read, given the workspace's code and
+/// a lookup for one file's code.
+fn reader_problems(s: &SettingMeta, corpus: &str, code_of: impl Fn(&str) -> String) -> Vec<String> {
+    let accessor = snake_case(s.name);
+    let name = s.name;
+    let has_caller = corpus_has_accessor_call(corpus, &accessor);
+    if s.read_by.is_empty() {
+        return if has_caller {
+            Vec::new()
+        } else {
+            vec![format!(
+                "{name}: nothing calls resolved::{accessor}() and no `readBy` names another reader"
+            )]
+        };
     }
-
-    let mut missing: Vec<String> = Vec::new();
-    // BTreeSet to stably dedupe + sort the report; accessor names are
-    // unique today but de-duping keeps the output readable if two
-    // settings ever happen to snake_case-collapse.
-    let mut reported: BTreeSet<String> = BTreeSet::new();
-
-    for s in all_unfiltered() {
-        if s.typed_accessor_unused {
-            continue;
-        }
-        if !has_typed_accessor(s.type_) {
-            continue;
-        }
-        let accessor = snake_case(s.name);
-        // Match the qualified call form the codebase uses everywhere:
-        // `aube_settings::resolved::<name>(...)`, `resolved::<name>(...)`
-        // (after a `use aube_settings::resolved`), or the
-        // `super::resolved::<name>` bounce. All three end in
-        // `resolved::<name>`, so that probe is the least-brittle
-        // marker. A bare `<name>(` would catch more but collide with
-        // unrelated local helpers. `corpus_has_accessor_call` enforces
-        // a word boundary after `accessor` so `resolved::ci` doesn't
-        // get a spurious hit from a future `resolved::ci_timeout`.
-        if !corpus_has_accessor_call(&corpus, &accessor) && reported.insert(accessor.clone()) {
-            missing.push(format!(
-                "  - {name:<36} → resolved::{accessor}()",
-                name = s.name
+    let mut problems = Vec::new();
+    if has_caller {
+        problems.push(format!(
+            "{name}: resolved::{accessor}() has a caller, so `readBy` is out of date; drop it"
+        ));
+    }
+    let declared = declared_sources(s);
+    let named: BTreeSet<&str> = s.read_by.iter().map(|(source, _)| *source).collect();
+    if declared != named {
+        problems.push(format!(
+            "{name}: declares sources {declared:?} but `readBy` covers {named:?}"
+        ));
+    }
+    for (source, reader) in s.read_by {
+        if let ReadBy::Code { file, code } = reader
+            && !code_of(file).contains(code)
+        {
+            problems.push(format!(
+                "{name}: `readBy.{source}` names `{code}`, which is not in crates/{file}"
             ));
         }
     }
-
-    if !missing.is_empty() {
-        panic!(
-            "\n\
-             Settings in settings.toml with no call to their generated \
-             `resolved::<name>` accessor anywhere in the workspace ({n} total):\n\
-             {list}\n\n\
-             Fix one of two ways:\n  \
-             1. Wire a real caller (typical path for a newly-added setting).\n  \
-             2. Set `typedAccessorUnused = true` in settings.toml with a comment \
-             explaining how the setting *is* honored — e.g. read directly through \
-             env at startup, looked up by string key in `NpmConfig`, or accepted \
-             for pnpm parity with no behavior.\n\n\
-             See `crates/aube-settings/tests/accessor_audit.rs` for the full check \
-             logic, and `SettingMeta::typed_accessor_unused` for the schema.\n",
-            n = missing.len(),
-            list = missing.join("\n")
-        );
-    }
+    problems
 }
 
-/// Belt-and-braces: also verify that the opt-out flag is only set on
-/// settings that genuinely have no typed-accessor call site. If
-/// someone flips `typedAccessorUnused = true` and *then* adds a
-/// caller, the flag is now lying — flag that too so the two stay in
-/// sync. Mirrors the main test's grep but inverted.
 #[test]
-fn typed_accessor_unused_flag_is_accurate() {
-    let root = workspace_root();
-    let crates_dir = root.join("crates");
-    let self_src = root.join("crates").join("aube-settings").join("src");
-    let self_file = root.join(file!());
-
-    let mut files = Vec::new();
-    collect_rs_files(&crates_dir, &self_src, &self_file, &mut files);
-
-    let mut corpus = String::new();
-    for f in &files {
-        if let Ok(s) = fs::read_to_string(f) {
-            corpus.push_str(&s);
-            corpus.push('\n');
-        }
-    }
-
-    let mut stale: Vec<&SettingMeta> = Vec::new();
-    for s in all_unfiltered() {
-        if !s.typed_accessor_unused {
-            continue;
-        }
-        if !has_typed_accessor(s.type_) {
-            // Nothing to be stale about — setting has no accessor
-            // regardless. Flag is harmless here; ignore.
-            continue;
-        }
-        let accessor = snake_case(s.name);
-        if corpus_has_accessor_call(&corpus, &accessor) {
-            stale.push(s);
-        }
-    }
-
+fn every_setting_has_a_reader() {
+    let corpus = workspace_code();
+    let crates_dir = workspace_root().join("crates");
+    let code_of = |file: &str| code_without_comments(&crates_dir.join(file));
+    let problems: Vec<String> = all_unfiltered()
+        .iter()
+        .flat_map(|s| reader_problems(s, &corpus, code_of))
+        .collect();
     assert!(
-        stale.is_empty(),
-        "\nSettings marked `typedAccessorUnused = true` that now *do* have a \
-         `resolved::<name>` caller ({} stale):\n{}\n\nDrop the flag — the opt-out \
-         is no longer accurate.\n",
-        stale.len(),
-        stale
-            .iter()
-            .map(|s| format!("  - {} → resolved::{}()", s.name, snake_case(s.name)))
-            .collect::<Vec<_>>()
-            .join("\n")
+        problems.is_empty(),
+        "\n{}\n\nRead the setting through `aube_settings::resolved::<name>(ctx)`, or say in \
+         settings.toml who reads each source instead: `readBy.<source> = {{ file, code }}`, or \
+         `{{ nothing = \"why\" }}` for one that is accepted and inert.\n",
+        problems.join("\n")
     );
+}
+
+/// The audit reports each way a setting can lose its reader. `ignoreScripts`
+/// shipped as the second case, with a comment standing in for the code.
+#[test]
+fn the_audit_catches_a_setting_without_a_reader() {
+    let setting = |read_by| SettingMeta {
+        read_by,
+        ..*all_unfiltered()
+            .iter()
+            .find(|s| s.name == "ignoreScripts")
+            .expect("ignoreScripts is declared")
+    };
+    const READER: ReadBy = ReadBy::Code {
+        file: "reader.rs",
+        code: "read_it()",
+    };
+    const ALL: &[(&str, ReadBy)] = &[
+        ("cli", READER),
+        ("env", READER),
+        ("npmrc", READER),
+        ("workspaceYaml", READER),
+    ];
+    let problems = |read_by, corpus: &str, file: &str| {
+        reader_problems(&setting(read_by), corpus, |_| file.to_string())
+    };
+
+    assert_eq!(problems(&[], "", "").len(), 1, "no accessor, no readBy");
+    assert_eq!(problems(ALL, "", "").len(), 4, "the named code is gone");
+    assert_eq!(
+        problems(&ALL[..1], "", "read_it()").len(),
+        1,
+        "a source left out"
+    );
+    assert_eq!(
+        problems(ALL, "resolved::ignore_scripts(ctx)", "read_it()").len(),
+        1,
+        "an accessor caller makes readBy stale"
+    );
+    assert!(problems(ALL, "", "read_it()").is_empty());
+    assert!(problems(&[], "resolved::ignore_scripts(ctx)", "").is_empty());
 }
 
 /// Lock in the word-boundary behavior of `corpus_has_accessor_call`

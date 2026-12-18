@@ -1303,7 +1303,8 @@ pub struct InstallFlags {
     pub fix_lockfile: bool,
     pub prod: bool,
     pub dev: bool,
-    pub ignore_scripts: bool,
+    /// `--ignore-scripts[=bool]`; `None` leaves it to the setting.
+    pub ignore_scripts: Option<bool>,
     /// `--pnpmfile` / `--global-pnpmfile` / `--ignore-pnpmfile`. An explicitly
     /// named path is the documented way to run hooks in a project whose
     /// incumbent is not pnpm — the scope warning in `pm_engine::mod` tells the
@@ -1343,7 +1344,8 @@ pub struct InstallFlags {
 pub struct CiFlags {
     pub prod: bool,
     pub dev: bool,
-    pub ignore_scripts: bool,
+    /// `--ignore-scripts[=bool]`; `None` leaves it to the setting.
+    pub ignore_scripts: Option<bool>,
     pub no_optional: bool,
     pub registry: Option<String>,
     pub dir: Option<std::path::PathBuf>,
@@ -1756,7 +1758,6 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
             flags.dev,
             dep.no_optional || flags.no_optional,
         ),
-        ignore_scripts: flags.ignore_scripts,
         dangerously_allow_all_builds: flags.allow_all_builds,
         build_policy_override: config
             .scripts_disabled
@@ -1769,7 +1770,9 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
             aube_registry::NetworkMode::Online
         },
         strict_no_lockfile: true,
-        cli_flags: Vec::new(),
+        cli_flags: aube::commands::ignore_scripts_flag(flags.ignore_scripts)
+            .into_iter()
+            .collect(),
         env_snapshot: super::env_snapshot(),
         // `nub ci` is the argumentless-install shape: the projects' lifecycle
         // hooks run, `pnpm:devPreinstall` included, as `aube ci` sets them.

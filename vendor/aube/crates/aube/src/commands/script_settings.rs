@@ -4,6 +4,55 @@ use miette::{Context, IntoDiagnostic};
 
 use super::FileSources;
 
+/// Whether a command may run lifecycle scripts: a project's own hooks, a
+/// dependency's build, a git dependency's `prepare`.
+///
+/// Every runner takes one, and [`Self::resolve`] is the only reader of
+/// `ignoreScripts`, so a command cannot start a script without asking the
+/// setting. `--ignore-scripts[=false]` is that setting's command-line source
+/// ([`ignore_scripts_flag`]), not a second switch beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LifecycleScripts {
+    ignored: bool,
+}
+
+impl LifecycleScripts {
+    /// For work that never runs scripts, whatever the configuration says.
+    pub(crate) const OFF: Self = Self { ignored: true };
+
+    /// For `rebuild`, which is itself the request to run them: pnpm's does
+    /// not read the setting.
+    pub(crate) const REQUESTED: Self = Self { ignored: false };
+
+    pub(crate) fn resolve(ctx: &aube_settings::ResolveCtx<'_>) -> Self {
+        Self {
+            ignored: aube_settings::resolved::ignore_scripts(ctx),
+        }
+    }
+
+    /// For a command that runs hooks outside the install pipeline, given its
+    /// `--ignore-scripts`. `.npmrc` is layered from the workspace root down to
+    /// `cwd`; the workspace file sits at the root alone.
+    pub(crate) fn for_cwd(cwd: &Path, flag: Option<bool>) -> Self {
+        let root = crate::dirs::find_workspace_root(cwd);
+        let files = FileSources::load(cwd);
+        let raw_workspace =
+            aube_manifest::workspace::load_raw(root.as_deref().unwrap_or(cwd)).unwrap_or_default();
+        let cli: Vec<_> = ignore_scripts_flag(flag).into_iter().collect();
+        Self::resolve(&files.ctx(&raw_workspace, aube_settings::values::process_env(), &cli))
+    }
+
+    pub(crate) fn ignored(self) -> bool {
+        self.ignored
+    }
+}
+
+/// `--ignore-scripts[=bool]` as an entry of the CLI bag settings resolve from.
+/// `None` when the flag was not given, so the other sources decide.
+pub fn ignore_scripts_flag(flag: Option<bool>) -> Option<(String, String)> {
+    flag.map(|ignore| ("ignore-scripts".to_string(), ignore.to_string()))
+}
+
 pub(crate) fn configure_script_settings(
     cwd: &Path,
     ctx: &aube_settings::ResolveCtx<'_>,

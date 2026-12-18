@@ -6,6 +6,7 @@ use super::side_effects_cache::{
     BuildRecord, BuildTurn, SideEffectsCacheConfig, SideEffectsCacheRestore, build_ended,
     readable_dir,
 };
+use crate::commands::LifecycleScripts;
 
 /// Run a lifecycle hook of one importer — the root or a workspace member —
 /// with the member's `.bin` chain up to the workspace root on `PATH`, plus
@@ -16,6 +17,7 @@ use super::side_effects_cache::{
 /// importer, since "root" was what a member's failing `prepare` used to be
 /// reported as.
 pub(crate) async fn run_importer_lifecycle(
+    scripts: LifecycleScripts,
     workspace_root: &std::path::Path,
     importer_dir: &std::path::Path,
     importer_path: &str,
@@ -24,7 +26,7 @@ pub(crate) async fn run_importer_lifecycle(
     hook: aube_scripts::LifecycleHook,
 ) -> miette::Result<()> {
     let script_name = hook.script_name();
-    if !manifest.scripts.contains_key(script_name) {
+    if scripts.ignored() || !manifest.scripts.contains_key(script_name) {
         return Ok(());
     }
     let label = if importer_path == "." {
@@ -78,6 +80,7 @@ pub(crate) async fn run_importer_lifecycle(
 /// the manifest declares no `workspaces`. So is a directory with no
 /// `package.json` to name a script.
 pub(super) async fn run_link_lifecycle_scripts(
+    scripts: LifecycleScripts,
     project_dir: &std::path::Path,
     modules_dir_name: &str,
     graph: &aube_lockfile::LockfileGraph,
@@ -88,6 +91,9 @@ pub(super) async fn run_link_lifecycle_scripts(
         dep_paths: Vec<String>,
         manifest: aube_manifest::PackageJson,
         optional: bool,
+    }
+    if scripts.ignored() {
+        return Ok(LinkLifecycleOutcome::default());
     }
     let optional_only = aube_resolver::platform::optional_only_packages(graph);
     let mut links: std::collections::BTreeMap<std::path::PathBuf, LinkTarget> =
@@ -159,6 +165,7 @@ pub(super) async fn run_link_lifecycle_scripts(
             }
             let label = path.to_string_lossy();
             let result = run_importer_lifecycle(
+                scripts,
                 project_dir,
                 &project_dir.join(path),
                 &label,
@@ -257,6 +264,7 @@ pub(super) fn trash_failed_optional_links(
 /// lifecycle enum. Keeping the spawn and error path here makes the special
 /// hook behave exactly like the ordinary root lifecycle.
 pub(super) async fn run_root_lifecycle_script(
+    scripts: LifecycleScripts,
     project_dir: &std::path::Path,
     modules_dir_name: &str,
     manifest: &aube_manifest::PackageJson,
@@ -264,7 +272,7 @@ pub(super) async fn run_root_lifecycle_script(
 ) -> miette::Result<()> {
     // Only announce when the hook is actually defined, so projects without
     // lifecycle scripts don't get noise in their install output.
-    if !manifest.scripts.contains_key(script_name) {
+    if scripts.ignored() || !manifest.scripts.contains_key(script_name) {
         return Ok(());
     }
     tracing::debug!("Running {script_name} script...");
@@ -650,6 +658,7 @@ pub(crate) enum BuildCandidates<'a> {
 /// linked dir inside the virtual store.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_dep_lifecycle_scripts(
+    scripts: LifecycleScripts,
     project_dir: &std::path::Path,
     modules_dir_name: &str,
     aube_dir: &std::path::Path,
@@ -675,6 +684,9 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     // default install path: every dep is eligible.
     selected_names: Option<&std::collections::HashSet<String>>,
 ) -> miette::Result<DepLifecycleOutcome> {
+    if scripts.ignored() {
+        return Ok(DepLifecycleOutcome::default());
+    }
     // Pass 1 (serial, cheap): walk the graph, keep only the packages
     // the policy allows AND that actually define at least one dep
     // lifecycle hook in their on-disk `package.json`. Filtering up front

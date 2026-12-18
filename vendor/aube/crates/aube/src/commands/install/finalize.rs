@@ -64,7 +64,7 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) side_effects_cache_setting: bool,
     pub(super) side_effects_cache_readonly_setting: bool,
     pub(super) strict_dep_builds_setting: bool,
-    pub(super) ignore_scripts: bool,
+    pub(super) scripts: crate::commands::LifecycleScripts,
     pub(super) skip_root_lifecycle: bool,
     /// The lockfile read was npm's, so a `file:` directory link carries
     /// npm's link build pass ([`run_link_lifecycle_scripts`]).
@@ -275,7 +275,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         side_effects_cache_setting,
         side_effects_cache_readonly_setting,
         strict_dep_builds_setting,
-        ignore_scripts,
+        scripts,
         skip_root_lifecycle,
         npm_link_lifecycle,
         workspace_selection,
@@ -315,7 +315,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             node_linker,
             has_workspace,
             virtual_store_only,
-            ignore_scripts,
+            ignore_scripts: scripts.ignored(),
             has_any_allow_rule: build_policy.has_any_allow_rule(),
             floor_may_allow_any: default_trust_floor.may_allow_any(),
             preserved: Some(&preserved),
@@ -378,7 +378,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         node_version,
         &aube_scripts::resolved_shell_id(),
     );
-    let lifecycle_delta_filter = if ignore_scripts {
+    let lifecycle_delta_filter = if scripts.ignored() {
         None
     } else {
         lifecycle_delta_filter(
@@ -421,7 +421,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // itself has no allow rules, so it keeps the phase alive too.
     let mut builds_not_attempted: Vec<String> = Vec::new();
     if super::default_trust::dep_build_scripts_may_run(
-        ignore_scripts,
+        scripts.ignored(),
         build_policy.has_any_allow_rule(),
         default_trust_floor.may_allow_any(),
     ) && !virtual_store_only
@@ -441,6 +441,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             })
             .unwrap_or(SideEffectsCacheConfig::Disabled { node_version });
         let lifecycle_outcome = run_dep_lifecycle_scripts(
+            scripts,
             cwd,
             modules_dir_name,
             aube_dir,
@@ -487,11 +488,16 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // 7a. npm's link build pass, between the dependency builds and the
     //     root's own hooks, where npm runs it. Same gates as 7b, minus the
     //     root-lifecycle skip: a link target is not the root.
-    if npm_link_lifecycle && !ignore_scripts && !virtual_store_only {
+    if npm_link_lifecycle && !scripts.ignored() && !virtual_store_only {
         let phase_start = std::time::Instant::now();
-        let outcome =
-            run_link_lifecycle_scripts(cwd, modules_dir_name, graph_for_link, lifecycle_manifests)
-                .await?;
+        let outcome = run_link_lifecycle_scripts(
+            scripts,
+            cwd,
+            modules_dir_name,
+            graph_for_link,
+            lifecycle_manifests,
+        )
+        .await?;
         phase_timings.record("link_lifecycle", phase_start.elapsed());
         if !outcome.failed_optional.is_empty() {
             // A failed optional link leaves the tree, its bins with it, and
@@ -528,7 +534,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     //     `node_modules/.bin`, which doesn't exist in that mode.
     //     A hook that's not defined in package.json is a silent no-op.
     //     A hook that exits non-zero fails the install (fail-fast, matching pnpm).
-    if !ignore_scripts && !virtual_store_only && !skip_root_lifecycle {
+    if !scripts.ignored() && !virtual_store_only && !skip_root_lifecycle {
         let phase_start = std::time::Instant::now();
         let include_dev = !dep_selection.prod_only();
         let mut projects: Vec<_> = project_hook_importers.iter().collect();
@@ -545,6 +551,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                     continue;
                 }
                 run_importer_lifecycle(
+                    scripts,
                     cwd,
                     &project_dir,
                     importer_path,
@@ -579,7 +586,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // The same walk also separates out the builds this run deferred for
     // a reason it invented rather than one the config decided — see
     // `UnreviewedScan::deferred`.
-    let scan = if !ignore_scripts && !virtual_store_only {
+    let scan = if !scripts.ignored() && !virtual_store_only {
         unreviewed_dep_builds(
             aube_dir,
             graph_for_link,
@@ -776,7 +783,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 package_content_hashes,
                 graph_lthash,
                 package_subtree_hashes,
-                dep_build_policy_hash: if ignore_scripts {
+                dep_build_policy_hash: if scripts.ignored() {
                     String::new()
                 } else {
                     dep_build_policy_hash

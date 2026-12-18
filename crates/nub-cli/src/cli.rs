@@ -1495,8 +1495,8 @@ pub enum Command {
         dev: bool,
 
         /// Skip all lifecycle scripts (root and dependency).
-        #[usage(long)]
-        ignore_scripts: bool,
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        ignore_scripts: Option<bool>,
 
         /// Run this pnpmfile instead of the project's own one. Relative
         /// paths resolve against the project root. Naming a path this way
@@ -1591,8 +1591,8 @@ pub enum Command {
         dev: bool,
 
         /// Skip all lifecycle scripts (root and dependency).
-        #[usage(long)]
-        ignore_scripts: bool,
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        ignore_scripts: Option<bool>,
 
         /// Skip optionalDependencies.
         #[usage(long)]
@@ -11922,11 +11922,9 @@ enum ShimPlan {
     /// `npm ci` / `npm install` under `nub pm shim --route-installs`: run the
     /// install on nub's engine, in this process (`nub ci` / `nub install
     /// --no-frozen-lockfile` with npm's flags translated, every lifecycle
-    /// script allowed as npm allows them). `ignore_scripts` is npm's
-    /// effective value: the command line, else its config.
+    /// script allowed as npm allows them).
     EngineInstall {
         route: nub_core::pm::shim::NpmEngineInstall,
-        ignore_scripts: bool,
     },
 }
 
@@ -11964,20 +11962,14 @@ fn run_pm_shim(invoked: nub_core::pm::shim::ShimName, args: &[String]) -> Result
             Ok(1)
         }
         ShimPlan::Exec { program, args, env } => exec_program(&program, &args, &env),
-        ShimPlan::EngineInstall {
-            route,
-            ignore_scripts,
-        } => run_shim_engine_install(route, ignore_scripts),
+        ShimPlan::EngineInstall { route } => run_shim_engine_install(route),
     }
 }
 
 /// The routed install: the corepack-style notice names what runs in place of
 /// npm, then the engine runs in-process exactly as `nub ci` / `nub install`
 /// would from this cwd.
-fn run_shim_engine_install(
-    route: nub_core::pm::shim::NpmEngineInstall,
-    ignore_scripts: bool,
-) -> Result<i32> {
+fn run_shim_engine_install(route: nub_core::pm::shim::NpmEngineInstall) -> Result<i32> {
     use nub_core::pm::shim::NpmInstallVerb;
     // npm hands every lifecycle script `NODE_ENV=production` exactly when
     // dev dependencies are effectively omitted (`buildOmitList` in npm's
@@ -12003,7 +11995,7 @@ fn run_shim_engine_install(
     match route.verb {
         NpmInstallVerb::Ci => crate::pm_engine::run_ci(crate::pm_engine::CiFlags {
             prod: route.prod,
-            ignore_scripts,
+            ignore_scripts: route.ignore_scripts,
             no_optional: route.no_optional,
             allow_all_builds: true,
             npm_lifecycle: true,
@@ -12012,7 +12004,7 @@ fn run_shim_engine_install(
         NpmInstallVerb::Install => crate::pm_engine::run_install(crate::pm_engine::InstallFlags {
             no_frozen_lockfile: true,
             prod: route.prod,
-            ignore_scripts,
+            ignore_scripts: route.ignore_scripts,
             no_optional: route.no_optional,
             allow_all_builds: true,
             npm_lifecycle: true,
@@ -12119,14 +12111,7 @@ fn shim_plan_at(
     {
         let root = shim_lockfile_root(cwd);
         if root.join("package-lock.json").is_file() || root.join("npm-shrinkwrap.json").is_file() {
-            // The command line outranks npm's config, as it does for npm.
-            let ignore_scripts = route
-                .ignore_scripts
-                .unwrap_or_else(|| shim::npm_ignore_scripts_configured(&root));
-            return Ok(ShimPlan::EngineInstall {
-                route,
-                ignore_scripts,
-            });
+            return Ok(ShimPlan::EngineInstall { route });
         }
     }
 
@@ -15303,13 +15288,7 @@ mod tests {
         )
         .unwrap();
         match top_level_plan(ShimName::Npm, &ci, &dir, true).unwrap() {
-            ShimPlan::EngineInstall {
-                route,
-                ignore_scripts,
-            } => {
-                assert_eq!(route.verb, NpmInstallVerb::Ci);
-                assert!(!ignore_scripts, "no config and no flag: scripts run");
-            }
+            ShimPlan::EngineInstall { route } => assert_eq!(route.verb, NpmInstallVerb::Ci),
             other => {
                 panic!("an opted-in npm ci with an npm lockfile runs on the engine, got {other:?}")
             }
@@ -15321,25 +15300,6 @@ mod tests {
             ),
             "without the opt-in the real npm runs"
         );
-        // npm's config decides when the command line is silent, and the
-        // command line wins when it is not.
-        std::fs::write(dir.join(".npmrc"), "ignore-scripts=true\n").unwrap();
-        assert!(matches!(
-            top_level_plan(ShimName::Npm, &ci, &dir, true).unwrap(),
-            ShimPlan::EngineInstall {
-                ignore_scripts: true,
-                ..
-            }
-        ));
-        let explicit = vec!["ci".to_string(), "--ignore-scripts=false".to_string()];
-        assert!(matches!(
-            top_level_plan(ShimName::Npm, &explicit, &dir, true).unwrap(),
-            ShimPlan::EngineInstall {
-                ignore_scripts: false,
-                ..
-            }
-        ));
-        std::fs::remove_file(dir.join(".npmrc")).unwrap();
         // A pinned npm still routes the install; the pin governs npm's other verbs.
         std::fs::write(
             dir.join("package.json"),
