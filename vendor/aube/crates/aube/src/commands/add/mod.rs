@@ -29,7 +29,8 @@ pub struct AddToProjectOptions {
     /// Save packages to `peerDependencies`. Combine with [`Self::save_dev`]
     /// to install the peer locally for development as well.
     pub save_peer: bool,
-    /// Skip root and dependency lifecycle scripts regardless of project policy.
+    /// Skip root and dependency lifecycle scripts regardless of project
+    /// policy. `false` leaves it to the project's `ignoreScripts` setting.
     pub ignore_scripts: bool,
     /// Ignore install freshness state and re-resolve/relink the project.
     pub force: bool,
@@ -189,7 +190,7 @@ pub(crate) async fn add_to_project_with_overrides(
         Ok(()) => {
             let mut install_options = install::InstallOptions::with_mode(install::FrozenMode::Fix);
             install_options.project_dir = Some(project_dir.to_path_buf());
-            install_options.ignore_scripts = options.ignore_scripts;
+            install_options.set_ignore_scripts(options.ignore_scripts.then_some(true));
             install_options.run_dev_preinstall = true;
             install_options.script_command = "add";
             apply_add_lifecycle(&mut install_options, &[project_dir.to_path_buf()])?;
@@ -333,8 +334,14 @@ pub struct AddArgs {
     #[usage(long)]
     pub ignore_pnpmfile: bool,
     /// Skip root and approved dependency lifecycle scripts.
-    #[usage(long, hide)]
-    pub ignore_scripts: bool,
+    #[usage(
+        long,
+        hide,
+        value_name = "BOOL",
+        require_equals,
+        default_missing = "true"
+    )]
+    pub ignore_scripts: Option<bool>,
     /// Resolve and write the lockfile (and `package.json`), but skip
     /// linking `node_modules`.
     ///
@@ -563,6 +570,7 @@ pub async fn run(
                 pnpmfile: pnpmfile.map(absolutise),
                 global_pnpmfile: global_pnpmfile.map(absolutise),
                 ignore_pnpmfile,
+                ignore_scripts,
             },
             lockfile,
             network,
@@ -725,7 +733,7 @@ pub async fn run(
             install::FrozenMode::Fix,
         ));
         apply_dangerously_allow_all_builds(&mut install_opts, dangerously_allow_all_builds);
-        install_opts.ignore_scripts = ignore_scripts;
+        install_opts.set_ignore_scripts(ignore_scripts);
         install_opts.run_dev_preinstall = true;
         install_opts.script_command = "add";
         apply_add_lifecycle(&mut install_opts, std::slice::from_ref(&cwd))?;

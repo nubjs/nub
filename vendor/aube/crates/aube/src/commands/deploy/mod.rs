@@ -358,7 +358,6 @@ pub async fn run(
             // chained after one — it runs the hook itself.
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
-            ignore_scripts: false,
             dry_run: false,
             lockfile_only: false,
             merge_git_branch_lockfiles: false,

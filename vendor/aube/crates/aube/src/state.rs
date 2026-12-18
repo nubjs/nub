@@ -759,8 +759,16 @@ fn check_needs_install_compute(
         return Some(reason);
     }
 
+    // Empty after an install that ignored scripts: its builds never ran, so
+    // the tree is incomplete for an install that would run them, and current
+    // for one that would not. Without the second half a project whose config
+    // ignores scripts could never be up to date.
     if state.dep_build_policy_hash.is_empty() {
-        return Some("dependency build policy state is missing".into());
+        let cli = cli_flags.unwrap_or_default();
+        let resolve = crate::commands::LifecycleScripts::resolve;
+        if !crate::commands::with_settings_ctx_and_cli(project_dir, cli, resolve).ignored() {
+            return Some("the previous install did not run dependency builds".into());
+        }
     }
 
     let _diag_layout =

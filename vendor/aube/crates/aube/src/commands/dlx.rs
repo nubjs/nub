@@ -445,9 +445,7 @@ fn dlx_install_options(allow_build: &[String]) -> InstallOptions {
         // `allowedBuildDependencies=["*"]` in ~/.npmrc (common for
         // convenience) gets every dlx'd package running arbitrary
         // postinstall code. That is how supply chain attacks land.
-        opts.ignore_scripts = true;
-        opts.cli_flags
-            .push(("ignore-scripts".to_string(), "true".to_string()));
+        opts.set_ignore_scripts(Some(true));
     } else {
         // The isolated dlx allowlist should skip unapproved transitive
         // builds, not fail the one-off command because the user's project
@@ -767,7 +765,6 @@ mod tests {
     #[test]
     fn dlx_install_skips_scripts_by_default() {
         let opts = dlx_install_options(&[]);
-        assert!(opts.ignore_scripts);
         assert!(
             opts.cli_flags
                 .iter()
@@ -779,7 +776,6 @@ mod tests {
     fn dlx_install_allows_scripts_when_builds_are_approved() {
         let allow_build = vec!["esbuild".to_string()];
         let opts = dlx_install_options(&allow_build);
-        assert!(!opts.ignore_scripts);
         assert!(opts.build_policy_override.is_some());
         assert!(
             opts.cli_flags

@@ -323,7 +323,7 @@ mod reentrancy_tests {
     fn explicit_options(project_dir: &std::path::Path) -> InstallOptions {
         let mut options = InstallOptions::with_mode(FrozenMode::Prefer);
         options.project_dir = Some(project_dir.to_path_buf());
-        options.ignore_scripts = true;
+        options.set_ignore_scripts(Some(true));
         options.skip_root_lifecycle = true;
         options.network_mode = aube_registry::NetworkMode::Offline;
         options
@@ -808,7 +808,8 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         )
         .await?;
     }
-    if !opts.ignore_scripts {
+    let scripts = super::LifecycleScripts::resolve(&settings_ctx);
+    if !scripts.ignored() {
         super::configure_script_settings(&cwd, &settings_ctx, Some(opts.script_command));
     }
 
@@ -941,14 +942,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         && !opts.dep_selection.prod_only()
         && opts.project_stages != ProjectStages::Npm
     {
-        run_dev_preinstall(
-            &cwd,
-            opts.ignore_scripts,
-            opts.dry_run,
-            lockfile_only_effective,
-            None,
-        )
-        .await?;
+        run_dev_preinstall(scripts, &cwd, opts.dry_run, lockfile_only_effective, None).await?;
     }
 
     // 1b. The root project's `preinstall`, before anything is resolved or
@@ -966,7 +960,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         .find(|(importer_path, _)| importer_path == ".")
         .filter(|_| {
             !opts.dry_run
-                && !opts.ignore_scripts
+                && !scripts.ignored()
                 && !lockfile_only_effective
                 && !opts.skip_root_lifecycle
                 && !opts.root_preinstall_already_ran
@@ -976,6 +970,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     if let Some((_, root_manifest)) = early_root {
         let phase_start = std::time::Instant::now();
         run_importer_lifecycle(
+            scripts,
             &cwd,
             &cwd,
             ".",
@@ -1251,7 +1246,6 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             pnpmfile: opts.pnpmfile.as_deref(),
             minimum_release_age_override: opts.minimum_release_age_override,
             ws_package_versions: &ws_package_versions,
-            ignore_scripts: opts.ignore_scripts,
             write_lockfile: !opts.dry_run,
             prog_ref,
         })
@@ -1615,7 +1609,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     /*already_linked_shortcut=*/ None,
                     /*force_index_dep_paths=*/ &Default::default(),
                     virtual_store_dir_max_length,
-                    opts.ignore_scripts,
+                    scripts,
                     network_concurrency_setting,
                     verify_store_integrity_setting,
                     strict_store_integrity_setting,
@@ -1836,7 +1830,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 .then_some(&lock_virtual_store_plan),
                 &lock_project_local_dep_paths,
                 virtual_store_dir_max_length,
-                opts.ignore_scripts,
+                scripts,
                 network_concurrency_setting,
                 verify_store_integrity_setting,
                 strict_store_integrity_setting,
@@ -2014,7 +2008,6 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     target_lockfile_kind: lockfile_enabled.then_some(write_kind),
                     dependency_policy: dependency_policy.clone(),
                     cache_full_packuments: true,
-                    ignore_scripts: opts.ignore_scripts,
                 },
                 read_package_hook,
             )
@@ -2032,7 +2025,6 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             let fetch_progress = prog.clone();
             let fetch_project_root = cwd.clone();
             let fetch_local_client = tarball_client.clone();
-            let fetch_ignore_scripts = opts.ignore_scripts;
             let fetch_git_prepare_depth = opts.git_prepare_depth;
             let fetch_inherited_build_policy = inherited_build_policy_for_git_prepare.clone();
             let fetch_verify_integrity = verify_store_integrity_setting;
@@ -2227,7 +2219,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                             &fetch_project_root,
                             local,
                             Some(&fetch_local_client),
-                            fetch_ignore_scripts,
+                            scripts,
                             fetch_git_prepare_depth,
                             fetch_inherited_build_policy.clone(),
                             &fetch_git_shallow_hosts,
@@ -3136,7 +3128,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                         .then_some(&materialize_virtual_store_plan),
                         &project_local_dep_paths,
                         virtual_store_dir_max_length,
-                        opts.ignore_scripts,
+                        scripts,
                         network_concurrency_setting,
                         verify_store_integrity_setting,
                         strict_store_integrity_setting,
@@ -3364,7 +3356,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         has_workspace,
         dep_selection_filtered: opts.dep_selection.is_filtered(),
         workspace_filter_empty: opts.workspace_filter.is_empty(),
-        ignore_scripts: opts.ignore_scripts,
+        ignore_scripts: scripts.ignored(),
         floor_may_allow_any: default_trust_floor.may_allow_any(),
         prog_ref,
         phase_timings: &mut phase_timings,
@@ -3418,7 +3410,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         side_effects_cache_setting,
         side_effects_cache_readonly_setting,
         strict_dep_builds_setting,
-        ignore_scripts: opts.ignore_scripts,
+        scripts,
         skip_root_lifecycle: opts.skip_root_lifecycle,
         npm_link_lifecycle: matches!(source_kind_before, Some(aube_lockfile::LockfileKind::Npm)),
         workspace_selection: workspace::linked_workspace_selection(
@@ -3698,13 +3690,13 @@ fn has_explicit_store_dir_override(cli_flags: &[(String, String)]) -> bool {
 /// Kept as a command-level boundary because `update` resolves before chaining
 /// into the install pipeline and must invoke the same hook before its resolver.
 pub(crate) async fn run_dev_preinstall(
+    scripts: super::LifecycleScripts,
     project_dir: &std::path::Path,
-    ignore_scripts: bool,
     dry_run: bool,
     lockfile_only: bool,
     initialize_environment_for: Option<&str>,
 ) -> miette::Result<()> {
-    if ignore_scripts || dry_run || lockfile_only {
+    if scripts.ignored() || dry_run || lockfile_only {
         return Ok(());
     }
     let root_dir =
@@ -3716,6 +3708,7 @@ pub(crate) async fn run_dev_preinstall(
     let root_manifest = super::load_manifest_or_default(&root_dir)?;
     let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&root_dir);
     run_root_lifecycle_script(
+        scripts,
         &root_dir,
         &modules_dir_name,
         &root_manifest,
@@ -3728,12 +3721,12 @@ pub(crate) async fn run_dev_preinstall(
 /// lockfile itself before chaining an install (`update`). pnpm runs it
 /// before resolution, so a failing guard leaves the lockfile untouched.
 pub(crate) async fn run_root_preinstall(
+    scripts: super::LifecycleScripts,
     project_dir: &std::path::Path,
-    ignore_scripts: bool,
     lockfile_only: bool,
     command: &str,
 ) -> miette::Result<()> {
-    if ignore_scripts || lockfile_only {
+    if scripts.ignored() || lockfile_only {
         return Ok(());
     }
     let root_dir =
@@ -3750,6 +3743,7 @@ pub(crate) async fn run_root_preinstall(
     super::configure_script_settings_for_cwd(&root_dir, Some(command))?;
     let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&root_dir);
     run_importer_lifecycle(
+        scripts,
         &root_dir,
         &root_dir,
         ".",

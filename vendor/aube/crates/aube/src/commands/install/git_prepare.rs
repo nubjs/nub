@@ -1,6 +1,7 @@
 use miette::{Context, IntoDiagnostic, miette};
 
 use super::{FrozenMode, InstallOptions, run};
+use crate::commands::LifecycleScripts;
 
 /// Unique-per-call scratch directory that `rm -rf`s itself on drop.
 /// Used to run a git dep's `prepare` script without mutating the
@@ -294,17 +295,15 @@ const GIT_PREPARE_MAX_DEPTH: u32 = 4;
 /// its `prepublish`/`prepack`/`publish` scripts, before the caller
 /// snapshots the tree via `aube pack`.
 ///
-/// `ignore_scripts` is forwarded from the outer install so a user
-/// who passed `--ignore-scripts` for security/reproducibility
-/// reasons doesn't have the git dep's full root lifecycle sequence
-/// execute regardless — the caller is expected to *skip* calling
-/// this function entirely under `--ignore-scripts`, but we still
-/// forward the flag as a belt-and-suspenders defense in case a
-/// nested install reaches this path through some other code path.
+/// Callers skip this entirely when the outer install ignores scripts; the
+/// answer is forwarded all the same, so a nested install reached some other
+/// way stays off too. When scripts are on, the nested install still resolves
+/// `ignoreScripts` for itself, so a checkout whose own `.npmrc` turns them
+/// off keeps its `prepare` off, as under pnpm.
 pub(super) async fn run_git_dep_prepare(
     clone_dir: &std::path::Path,
     spec: &str,
-    ignore_scripts: bool,
+    scripts: LifecycleScripts,
     depth: u32,
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
 ) -> miette::Result<()> {
@@ -315,7 +314,7 @@ pub(super) async fn run_git_dep_prepare(
     }
     let mut opts = InstallOptions::with_mode(super::super::chained_frozen_mode(FrozenMode::Prefer));
     opts.project_dir = Some(clone_dir.to_path_buf());
-    opts.ignore_scripts = ignore_scripts;
+    opts.set_ignore_scripts(scripts.ignored().then_some(true));
     opts.git_prepare_depth = depth + 1;
     opts.inherited_build_policy = inherited_build_policy;
     // Override the chained-call default: this nested install's "root" IS
@@ -340,10 +339,7 @@ pub(super) async fn run_git_dep_prepare(
             .wrap_err("failed to build nested git prepare runtime")?;
         runtime.block_on(async move {
             run(opts).await?;
-            if !ignore_scripts {
-                run_prepublish_scripts(&dir).await?;
-            }
-            Ok::<(), miette::Report>(())
+            run_prepublish_scripts(scripts, &dir).await
         })
     })
     .await
@@ -448,7 +444,10 @@ fn yarn_spec_is_berry(spec: &str) -> Option<bool> {
 
 /// Run the `prepublish`/`prepack`/`publish` scripts the checkout declares,
 /// in that order, as pnpm does once its nested install is done.
-async fn run_prepublish_scripts(dir: &std::path::Path) -> miette::Result<()> {
+async fn run_prepublish_scripts(
+    scripts: LifecycleScripts,
+    dir: &std::path::Path,
+) -> miette::Result<()> {
     let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
         .map_err(miette::Report::new)?;
     let modules_dir_name = crate::commands::resolve_modules_dir_name_for_cwd(dir);
@@ -467,8 +466,14 @@ async fn run_prepublish_scripts(dir: &std::path::Path) -> miette::Result<()> {
             vec![script.to_string()]
         };
         for stage in stages.iter().filter(|stage| has_script(&manifest, stage)) {
-            super::lifecycle::run_root_lifecycle_script(dir, &modules_dir_name, &manifest, stage)
-                .await?;
+            super::lifecycle::run_root_lifecycle_script(
+                scripts,
+                dir,
+                &modules_dir_name,
+                &manifest,
+                stage,
+            )
+            .await?;
         }
     }
     Ok(())

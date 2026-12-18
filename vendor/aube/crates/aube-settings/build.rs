@@ -29,18 +29,14 @@ struct SettingDef {
     docs: String,
     #[serde(default)]
     sources: Sources,
-    /// Opt-out escape hatch for the workspace-level accessor audit
-    /// (`crates/aube-settings/tests/accessor_audit.rs`). Set to `true`
-    /// when `implemented = true` but nothing calls the generated typed
-    /// accessor — e.g. the setting is read via `std::env::var` behind a
-    /// hand-rolled `LazyLock`, through `NpmConfig`'s string-keyed
-    /// lookup, or it's an accepted-for-parity no-op that changes no
-    /// behavior. Add a comment next to the flag explaining *why* it's
-    /// unused so reviewers don't have to guess. Leave unset (the
-    /// default `false`) for every setting whose behavior is driven by
-    /// a `resolved::<name>` call — the audit then enforces the wiring.
-    #[serde(default, rename = "typedAccessorUnused")]
-    typed_accessor_unused: bool,
+    /// Who reads each declared source, for a setting nothing reads through its
+    /// generated `resolved::<name>` accessor: the registry client's string
+    /// lookups, a typed field, an object merge. Keyed by source (`cli`, `env`,
+    /// `npmrc`, `workspaceYaml`). Every source must be listed, because the
+    /// usual way for one to rot is a reader that covers only its neighbour.
+    /// Checked against the code by `tests/accessor_audit.rs`.
+    #[serde(default, rename = "readBy")]
+    read_by: BTreeMap<String, ReadByDef>,
     /// Marks a setting as part of the npm-shared `.npmrc` surface: npm
     /// (and yarn / pnpm) also read this key from `.npmrc`, so
     /// `aube config set` writes it there to keep the multi-tool
@@ -89,6 +85,14 @@ struct SettingDef {
     explicit_accessor: bool,
     #[serde(default)]
     examples: Vec<String>,
+}
+
+/// One `readBy` entry: the code that reads the source, or why nothing does.
+#[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ReadByDef {
+    Code { file: String, code: String },
+    Nothing { nothing: String },
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -164,12 +168,21 @@ fn main() {
         )
         .unwrap();
         writeln!(out, "        examples: {},", slice_lit(&def.examples)).unwrap();
-        writeln!(
-            out,
-            "        typed_accessor_unused: {},",
-            def.typed_accessor_unused
-        )
-        .unwrap();
+        writeln!(out, "        read_by: &[").unwrap();
+        for (source, reader) in &def.read_by {
+            let reader = match reader {
+                ReadByDef::Code { file, code } => {
+                    format!(
+                        "ReadBy::Code {{ file: {}, code: {} }}",
+                        lit(file),
+                        lit(code)
+                    )
+                }
+                ReadByDef::Nothing { nothing } => format!("ReadBy::Nothing({})", lit(nothing)),
+            };
+            writeln!(out, "            ({}, {reader}),", lit(source)).unwrap();
+        }
+        writeln!(out, "        ],").unwrap();
         writeln!(out, "        npm_shared: {},", def.npm_shared).unwrap();
         writeln!(out, "        layout: {},", def.layout).unwrap();
         writeln!(out, "        managed_policy: {},", lit(&def.managed_policy)).unwrap();

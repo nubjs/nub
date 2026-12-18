@@ -82,8 +82,14 @@ pub struct UpdateArgs {
     ///
     /// Skips the root `pnpm:devPreinstall` hook and all approved
     /// dependency build scripts in the chained install.
-    #[usage(long, hide)]
-    pub ignore_scripts: bool,
+    #[usage(
+        long,
+        hide,
+        value_name = "BOOL",
+        require_equals,
+        default_missing = "true"
+    )]
+    pub ignore_scripts: Option<bool>,
     /// Internal recursive-update marker: the workspace root hook already ran.
     #[usage(skip)]
     dev_preinstall_already_run: bool,
@@ -244,17 +250,11 @@ async fn run_inner(
     }
     let lock = super::take_install_project_lock(&cwd)?;
     if !args.dev_preinstall_already_run {
-        install::run_dev_preinstall(
-            &cwd,
-            args.ignore_scripts,
-            false,
-            args.lockfile_only,
-            Some("update"),
-        )
-        .await?;
+        let scripts = super::LifecycleScripts::for_cwd(&cwd, args.ignore_scripts);
+        install::run_dev_preinstall(scripts, &cwd, false, args.lockfile_only, Some("update"))
+            .await?;
         if runs_project_lifecycle(&args) {
-            install::run_root_preinstall(&cwd, args.ignore_scripts, args.lockfile_only, "update")
-                .await?;
+            install::run_root_preinstall(scripts, &cwd, args.lockfile_only, "update").await?;
         }
     }
     let manifest_path = cwd.join("package.json");
@@ -920,7 +920,8 @@ async fn run_inner(
             None => (None, Vec::new()),
         };
     let (workspace_package_versions, workspace_member_dirs) = workspace_members(&cwd)?;
-    let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs)?;
+    let mut resolver =
+        super::build_resolver(&cwd, &manifest, workspace_catalogs, args.ignore_scripts)?;
     if let Some(host) = read_package_host {
         resolver = resolver
             .with_read_package_hook(Box::new(host) as Box<dyn aube_resolver::ReadPackageHook>);
@@ -2058,17 +2059,10 @@ async fn run_filtered(
         super::no_projects_matched(&root, filter, super::NoMatchReport::Scope)?;
         return Ok(None);
     }
-    install::run_dev_preinstall(
-        &root,
-        args.ignore_scripts,
-        false,
-        args.lockfile_only,
-        Some("update"),
-    )
-    .await?;
+    let scripts = super::LifecycleScripts::for_cwd(&root, args.ignore_scripts);
+    install::run_dev_preinstall(scripts, &root, false, args.lockfile_only, Some("update")).await?;
     if runs_project_lifecycle(&args) {
-        install::run_root_preinstall(&root, args.ignore_scripts, args.lockfile_only, "update")
-            .await?;
+        install::run_root_preinstall(scripts, &root, args.lockfile_only, "update").await?;
     }
     args.dev_preinstall_already_run = true;
     let shared_workspace_lockfile = resolve_shared_workspace_lockfile(&root)?;
@@ -2284,7 +2278,7 @@ fn chained_install_options(args: &UpdateArgs) -> install::InstallOptions {
     chained.ignore_pnpmfile = args.ignore_pnpmfile;
     chained.pnpmfile = args.pnpmfile.clone();
     chained.global_pnpmfile = args.global_pnpmfile.clone();
-    chained.ignore_scripts = args.ignore_scripts;
+    chained.set_ignore_scripts(args.ignore_scripts);
     chained.script_command = "update";
     // Fresh update resolutions should receive the same live OSV check
     // whether the install is per-project or deferred to the workspace root.

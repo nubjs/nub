@@ -237,8 +237,7 @@ pub enum NpmInstallVerb {
 pub struct NpmEngineInstall {
     pub verb: NpmInstallVerb,
     /// `--ignore-scripts[=bool]` as given on the command line; `None` when
-    /// absent, so the caller can fall back to npm's config
-    /// ([`npm_ignore_scripts_configured`]) — the command line outranks it.
+    /// absent, so the engine falls back to the configured `ignore-scripts`.
     pub ignore_scripts: Option<bool>,
     /// Dev dependencies effectively omitted: `--omit=dev`, `--production`,
     /// `--only=prod`, or `NODE_ENV=production`, unless `--include=dev` or
@@ -364,24 +363,6 @@ pub fn npm_install_route(args: &[String], node_env_production: bool) -> Option<N
         prod: omit_dev && !include_dev,
         no_optional: omit_optional && !include_optional,
     })
-}
-
-/// npm's effective `ignore-scripts` outside the command line: the
-/// environment (`npm_config_ignore_scripts`, any letter case, as npm reads
-/// it) outranks the project `.npmrc`, which outranks the user's. A routed
-/// install honors it because npm would have, and the routed path otherwise
-/// runs every build script.
-pub fn npm_ignore_scripts_configured(project_root: &Path) -> bool {
-    // `vars_os`: `std::env::vars` panics on any non-UTF-8 variable in the
-    // environment, whatever its name.
-    if let Some((_, v)) = std::env::vars_os().find(|(k, _)| {
-        k.to_str()
-            .is_some_and(|k| k.eq_ignore_ascii_case("npm_config_ignore_scripts"))
-    }) {
-        return v.to_str().is_some_and(|v| matches!(v.trim(), "true" | "1"));
-    }
-    crate::workspace::scripts::npmrc_value(project_root, "ignore-scripts")
-        .is_some_and(|v| matches!(v.as_str(), "true" | "1"))
 }
 
 /// Whether this shim invocation was spawned by an already-running package
