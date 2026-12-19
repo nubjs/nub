@@ -57,9 +57,9 @@ pub enum DiscoveryError {
     /// state a read-only lookup cannot answer, since a run downloads the latest
     /// release here ([`discover_or_provision_node`]).
     #[error(
-        "no Node found: no pin, no node on PATH, and none in nub's cache\n\
-         \x20\x20Running a file downloads the latest Node. To fetch it now: nub node install latest\n\
-         \x20\x20To choose a version for this project: nub node pin <version>"
+        "no Node found (no pin, no node on PATH, none in nub's cache)\n\
+         \x20\x20Install latest: nub node install latest (running a file downloads it)\n\
+         \x20\x20Pin a version:  nub node pin <version>"
     )]
     NoNodeOnPath,
 
@@ -198,18 +198,18 @@ fn format_node_executable_failure(
     )
 }
 
-/// The `nub node install` command the `PinnedNotFound` remedy prints. A concrete
-/// version, major or major.minor is named, since `nub node install <spec>`
-/// resolves exactly those; anything else — a range, which that form rejects and
-/// the shell would misread (`>=20 <23`), or an alias — gets the bare command,
-/// which resolves the project's own pin. Public so the CLI's status-path rewrite
-/// of this error prints the same command.
 fn shell_version_line(shell_version: Option<&str>) -> String {
     shell_version
         .map(|v| format!("  Active shell Node: {v} (does not satisfy pin)\n"))
         .unwrap_or_default()
 }
 
+/// The `nub node install` command the `PinnedNotFound` remedy prints. A concrete
+/// version, major or major.minor is named, since `nub node install <spec>`
+/// resolves exactly those; anything else — a range, which that form rejects and
+/// the shell would misread (`>=20 <23`), or an alias — gets the bare command,
+/// which resolves the project's own pin. Public so the CLI's status-path rewrite
+/// of this error prints the same command.
 pub fn pinned_install_command(pin: &str) -> String {
     let named = matches!(
         pin.parse::<VersionPin>(),

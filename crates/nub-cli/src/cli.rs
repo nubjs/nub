@@ -12562,7 +12562,7 @@ fn resolution_source(cwd: &Path, node: &nub_core::node::discovery::ResolvedNode)
         return source.to_string();
     }
     if node.cache_fallback {
-        return "nub's cache (newest version; no pin and no node on PATH)".to_string();
+        return "nub's cache (newest — no pin, no node on PATH)".to_string();
     }
     match nub_core::node::discovery::resolve_pin_chain(cwd) {
         Ok(chain) => match chain.pin {

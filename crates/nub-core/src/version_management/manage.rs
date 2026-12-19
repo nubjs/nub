@@ -233,16 +233,16 @@ fn ls_with(store: &Path, active: Option<NodeVersion>) -> Vec<LsEntry> {
 
 /// Remove `version` from nub's cache. `version` is the literal spec the user
 /// typed; it must name a concrete cached version (`X.Y.Z`). Errors when the
-/// version isn't cached, or when the cwd currently resolves to it (removing the
+/// version isn't cached, or when the cwd's pin resolves to it (removing the
 /// live version would break the current project's runs).
 ///
-/// The unpinned fallback to the newest cached version is not guarded. With no
-/// pin, every directory resolves to it, so the guard's remedy (change the pin or
-/// cd elsewhere) could not be followed; removing it moves the next unpinned run
-/// to the next cached version, or to a download of the latest.
+/// Only a pinned resolution is guarded. Unpinned, the cwd runs the `node` on
+/// PATH, which a store removal does not touch, or the newest cached version,
+/// which every unpinned directory resolves to; either way the guard's remedy
+/// (change the pin, or cd elsewhere) could not be followed.
 pub fn uninstall(version_spec: &str, store: &Path, cwd: &Path) -> Result<NodeVersion> {
     let active = resolved_node(cwd)
-        .filter(|node| !node.cache_fallback)
+        .filter(|node| node.pin_source.is_some())
         .map(|node| node.version);
     uninstall_with(version_spec, store, active)
 }
