@@ -4099,3 +4099,50 @@ fn a_classic_manifest_keeps_a_repeated_dependency_in_one_section() {
         crate::DriftStatus::Fresh
     );
 }
+
+/// A `resolutions` entry that sends a package to a local folder: Yarn 1
+/// records the dependency's own pattern with `version "0.0.0"` and no
+/// `resolved`, beside the folder's block (typescript-eslint v6 sends its
+/// `@swc/core-*` platform packages to `link:./tools/dummypkg`).
+#[test]
+fn a_classic_resolution_to_a_local_folder_links_the_folder() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"# yarn lockfile v1
+
+"@s/parent@1.0.0":
+  version "1.0.0"
+  resolved "https://registry.example.com/@s/parent/-/parent-1.0.0.tgz"
+  optionalDependencies:
+    "@s/plat" "1.3.55"
+
+"@s/plat@1.3.55":
+  version "0.0.0"
+  uid ""
+
+"@s/plat@link:./tools/dummy":
+  version "0.0.0"
+  uid ""
+"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let mut manifest = make_manifest(&[("@s/parent", "1.0.0")], &[]);
+    manifest.extra.insert(
+        "resolutions".into(),
+        serde_json::json!({ "@s/plat": "link:./tools/dummy" }),
+    );
+    let graph = parse(tmp.path(), &manifest).unwrap();
+
+    let parent = &graph.packages["@s/parent@1.0.0"];
+    let target = format!("@s/plat@{}", parent.optional_dependencies["@s/plat"]);
+    assert_eq!(
+        graph.packages[&target].local_source,
+        Some(LocalSource::Link(PathBuf::from("./tools/dummy")))
+    );
+    assert!(
+        graph
+            .packages
+            .values()
+            .all(|p| p.local_source.is_some() || p.name != "@s/plat"),
+        "no registry @s/plat to fetch: {:?}",
+        graph.packages.keys().collect::<Vec<_>>()
+    );
+}

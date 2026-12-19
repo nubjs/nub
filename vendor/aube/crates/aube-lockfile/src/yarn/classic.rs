@@ -30,6 +30,7 @@ pub(super) fn parse_classic_str(
     let strict = aube_util::embedder().strict_unsupported_source;
     let mut unsupported: BTreeMap<String, crate::UnsupportedSpec> = BTreeMap::new();
     let mut skipped_optional: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let local_resolutions = local_resolutions(manifest);
 
     for block in &blocks {
         let version = block
@@ -80,6 +81,15 @@ pub(super) fn parse_classic_str(
                     break;
                 }
             }
+        }
+        // A dependency that a `resolutions` entry sends to a local folder is
+        // recorded under its own pattern with no `resolved`: the folder is in
+        // the resolution.
+        if classic_src == ClassicSource::Registry
+            && resolved.is_none()
+            && let Some(target) = local_resolutions.get(&name)
+        {
+            classic_src = classic_local_source(&format!("{name}@{target}"), &name, None);
         }
         let local_source = match classic_src {
             ClassicSource::Registry => None,
@@ -636,6 +646,46 @@ fn http_url_host(url: &str) -> Option<String> {
             .map_or(host_port, |(host, _)| host)
             .to_ascii_lowercase(),
     )
+}
+
+/// The root's `resolutions` that send a package to a local folder, by package
+/// name. Yarn 1 keys a resolution by a dependency path (`parent/**/name`),
+/// whose last segment, with its scope, is the name. A name sent to two
+/// different places is left out.
+fn local_resolutions(manifest: &aube_manifest::PackageJson) -> BTreeMap<String, String> {
+    let Some(serde_json::Value::Object(rules)) = manifest.extra.get("resolutions") else {
+        return BTreeMap::new();
+    };
+    let mut targets: BTreeMap<String, Option<&str>> = BTreeMap::new();
+    for (path, target) in rules {
+        let Some(target) = target.as_str() else {
+            continue;
+        };
+        if !["link:", "file:", "portal:"]
+            .iter()
+            .any(|p| target.starts_with(p))
+        {
+            continue;
+        }
+        let mut segments = path.rsplit('/');
+        let last = segments.next().unwrap_or_default();
+        let name = match segments.next() {
+            Some(scope) if scope.starts_with('@') => format!("{scope}/{last}"),
+            _ => last.to_string(),
+        };
+        targets
+            .entry(name)
+            .and_modify(|t| {
+                if *t != Some(target) {
+                    *t = None;
+                }
+            })
+            .or_insert(Some(target));
+    }
+    targets
+        .into_iter()
+        .filter_map(|(name, target)| Some((name, target?.to_string())))
+        .collect()
 }
 
 /// Extract the package name from a spec like `foo@^1.0.0` or `@scope/pkg@^1.0.0`.

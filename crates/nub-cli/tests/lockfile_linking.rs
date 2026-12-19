@@ -1883,3 +1883,34 @@ fn a_yarn_1_dependency_repeated_as_a_dev_dependency_installs_as_yarn_1_reads_it(
     };
     assert_eq!(member.load("b"), "b 1.0.0");
 }
+
+/// Yarn 1 records a dependency that `resolutions` sends to a local folder
+/// under the dependency's own pattern, with no tarball. The install links the
+/// folder instead of fetching version 0.0.0 from the registry.
+#[test]
+fn a_yarn_1_resolution_to_a_local_folder_installs_the_folder() {
+    let registry = Registry::start(&[Package {
+        spec: "parent@1.0.0",
+        dependencies: &["plat@1.3.55"],
+        source: "module.exports = require('plat')",
+        ..Default::default()
+    }]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+        "resolutions": { "plat": "link:./dummy" },
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    let lock = std::fs::read_to_string(project.dir.join("yarn.lock")).unwrap();
+    project.write(
+        "yarn.lock",
+        &format!(
+            "{lock}\nplat@1.3.55:\n  version \"0.0.0\"\n  uid \"\"\n\n\"plat@link:./dummy\":\n  version \"0.0.0\"\n  uid \"\"\n"
+        ),
+    );
+    std::fs::create_dir_all(project.dir.join("dummy")).unwrap();
+    project.write("dummy/package.json", r#"{"name":"plat","version":"0.0.0"}"#);
+    project.write("dummy/index.js", "module.exports = 'dummy'");
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("parent"), "dummy");
+}
