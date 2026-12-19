@@ -536,3 +536,22 @@ fn a_tree_that_a_script_changed_keeps_the_state_of_that_change() {
         assert_eq!(installed(), "one", "{linker}: {reverted}");
     }
 }
+
+/// Every project's lock is in one directory under the temp directory, which the
+/// first user of the machine may have made for themselves. A directory this user
+/// cannot write to stands in for theirs.
+#[cfg(unix)]
+#[test]
+fn an_install_gets_past_a_lock_directory_it_cannot_write_to() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("foreign-locks");
+    project(&f.dir, "app", serde_json::json!({}));
+    let temp = f.dir.with_file_name("tmp");
+    std::fs::create_dir_all(temp.join("fslock")).unwrap();
+    std::fs::set_permissions(temp.join("fslock"), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let mut install = f.command(".", &["install"]);
+    let out = install.env("TMPDIR", &temp).output().unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+}
