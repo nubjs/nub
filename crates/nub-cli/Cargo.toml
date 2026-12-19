@@ -270,6 +270,9 @@ url = "2.5"
 # under the same headroom budget; unconstrained boxes keep rayon's default.
 rayon = "1"
 
+[dev-dependencies]
+nub-core = { path = "../nub-core", features = ["test-support"] }
+
 [target.'cfg(unix)'.dependencies]
 # fd-level capture of the engine's raw println/eprintln hint lines so the
 # brand rewrite can reach them (pm_engine/install_family.rs::with_fd_captured).

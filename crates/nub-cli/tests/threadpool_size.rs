@@ -263,7 +263,6 @@ fn env_file_value_beats_the_installed_default_under_run() {
 #[cfg(unix)]
 #[test]
 fn env_file_value_survives_exec_of_a_non_node_bin() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("package.json"),
@@ -274,14 +273,12 @@ fn env_file_value_survives_exec_of_a_non_node_bin() {
     let bin_dir = dir.path().join("node_modules").join(".bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let bin = bin_dir.join("pool-echo");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &bin,
         r#"#!/bin/sh
 echo "{\"size\":\"$UV_THREADPOOL_SIZE\"}"
 "#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let from_file = first_json_line(
         dir.path(),
         &["--env-file=custom.env", "exec", "pool-echo"],

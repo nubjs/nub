@@ -13,7 +13,6 @@
 #![cfg(unix)]
 
 use std::io::BufRead;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -70,8 +69,10 @@ impl Fixture {
         // A `#!/usr/bin/env node` bin is what re-enters nub's `node` PATH shim,
         // which is the only channel augmentation reaches a launched tool through.
         let bin = project.join("node_modules/.bin/probe");
-        std::fs::write(&bin, "#!/usr/bin/env node\nrequire('../../probe.js');\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        nub_core::test_support::write_executable(
+            &bin,
+            "#!/usr/bin/env node\nrequire('../../probe.js');\n",
+        );
 
         Self {
             xdg_config: temp.path().join("config"),

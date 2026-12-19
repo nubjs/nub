@@ -34,6 +34,9 @@ repository = "https://github.com/nubjs/nub"
 # `ruzstd` (pure-Rust decode at runtime) ships in the binary; `zstd`/`tar`/`sha2`
 # (encode + key-hash at build time) are build-deps that never reach the binary.
 embed-runtime = ["dep:ruzstd", "dep:zstd", "dep:tar", "dep:sha2", "dep:blake3"]
+# Exposes `test_support` to dependents' tests; enabled only from their
+# `[dev-dependencies]`, so no shipped build compiles it.
+test-support = []
 
 [dependencies]
 anyhow = "1"
