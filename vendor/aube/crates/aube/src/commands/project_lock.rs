@@ -46,10 +46,10 @@ impl Drop for ProjectLock {
 
 /// Take an advisory lock on the current project's `node_modules/`.
 ///
-/// The lock is keyed off the canonical path of `node_modules` (hashed into
-/// `$TMPDIR/fslock/`, where released versions look too), so multiple `aube`
-/// invocations against the same project — even via different relative paths or
-/// symlinks, and by different users — serialize correctly.
+/// The lock is keyed off the canonical path of `node_modules` (hashed into a
+/// file in `$TMPDIR` that every user shares), so multiple `aube` invocations
+/// against the same project — even via different relative paths or symlinks,
+/// and by different users — serialize correctly.
 ///
 /// Returns a no-op guard when `AUBE_NO_LOCK` is active. A command that chains
 /// into another one in this process must pass the returned guard along rather

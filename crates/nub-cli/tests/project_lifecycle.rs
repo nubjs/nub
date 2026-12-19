@@ -551,8 +551,8 @@ fn a_tree_that_a_script_changed_keeps_the_state_of_that_change() {
     }
 }
 
-/// Every project's lock is in one directory under the temp directory, which the
-/// first user of the machine may have made for themselves. A directory this user
+/// Released versions keep project locks in `fslock/` under the temp directory,
+/// made by the first user of the machine for themselves. A directory this user
 /// cannot write to stands in for theirs.
 #[cfg(unix)]
 #[test]
