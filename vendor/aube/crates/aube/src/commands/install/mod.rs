@@ -129,8 +129,8 @@ use startup::{
 };
 use summary::print_already_up_to_date;
 use workspace::{
-    discover_workspace_plan, filter_graph_to_importers, filter_graph_to_workspace_selection,
-    merge_member_lockfile_graphs, per_project_write_selection, project_hook_importers,
+    discover_workspace_plan, filter_graph_to_importers, merge_member_lockfile_graphs,
+    per_project_write_selection, project_hook_importers, workspace_selection_importers,
     write_per_project_lockfiles,
 };
 
@@ -3420,7 +3420,9 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         strict_dep_builds_setting,
         ignore_scripts: opts.ignore_scripts,
         skip_root_lifecycle: opts.skip_root_lifecycle,
-        npm_link_lifecycle: matches!(source_kind_before, Some(aube_lockfile::LockfileKind::Npm)),
+        npm_link_lifecycle: settings::links_file_directories(
+            lockfile_enabled.then_some(write_kind),
+        ),
         workspace_selection: workspace::linked_workspace_selection(
             per_project_write_selection.as_ref(),
             !has_workspace || link_all_workspace_importers,
@@ -3642,7 +3644,7 @@ fn filter_graph_for_install(
     scope: &LinkScope,
     log_dropped_packages: bool,
 ) -> miette::Result<aube_lockfile::LockfileGraph> {
-    let mut filtered = if opts.dep_selection.is_filtered() {
+    let selected = if opts.dep_selection.is_filtered() {
         let sel = opts.dep_selection;
         // `--no-optional` omits optional dependencies at every depth, not
         // only the importer's own: readers mirror a package's optional
@@ -3671,21 +3673,43 @@ fn filter_graph_for_install(
         graph.clone()
     };
 
-    if !opts.workspace_filter.is_empty() {
-        filtered = filter_graph_to_workspace_selection(
+    // A `file:` directory npm links is not a project of its own: it is
+    // installed through the edge that links it, so it goes with the projects
+    // that still reach it once the selection has dropped what it drops.
+    let members: std::collections::BTreeSet<String> = workspace_packages
+        .iter()
+        .filter_map(|dir| crate::commands::workspace_importer_path(cwd, dir).ok())
+        .collect();
+    let linked: std::collections::BTreeSet<&str> = graph
+        .file_link_importers()
+        .into_iter()
+        .filter(|path| !members.contains(*path))
+        .collect();
+    let projects = if !opts.workspace_filter.is_empty() {
+        workspace_selection_importers(
             cwd,
             workspace_packages,
-            &filtered,
+            &selected,
             &opts.workspace_filter,
             &scope.relinked_importers,
-        )?;
+        )?
     } else if scope.root_only {
         let mut keep = scope.relinked_importers.clone();
         keep.insert(".".to_string());
-        filtered = filter_graph_to_importers(&filtered, &keep);
+        keep
+    } else {
+        selected
+            .importers
+            .keys()
+            .filter(|path| !linked.contains(path.as_str()))
+            .cloned()
+            .collect()
+    };
+    let keep = selected.reach_linked_importers(projects, &linked);
+    if selected.importers.keys().all(|path| keep.contains(path)) {
+        return Ok(selected);
     }
-
-    Ok(filtered)
+    Ok(filter_graph_to_importers(&selected, &keep))
 }
 
 fn has_explicit_store_dir_override(cli_flags: &[(String, String)]) -> bool {

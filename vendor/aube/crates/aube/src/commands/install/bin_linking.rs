@@ -266,7 +266,7 @@ impl BinProvider {
                 pkg_owns_bin(bin_name, &self.pkg_name).cmp(&pkg_owns_bin(bin_name, &other.pkg_name))
             })
             .then_with(|| other.aliased.cmp(&self.aliased))
-            .then_with(|| compare_pkg_names(&self.pkg_name, &other.pkg_name))
+            .then_with(|| aube_util::pkg::locale_compare(&self.pkg_name, &other.pkg_name))
             .then_with(|| self.version.cmp(&other.version))
     }
 }
@@ -281,27 +281,6 @@ fn pkg_owns_bin(bin_name: &str, pkg_name: &str) -> bool {
             "pn" | "pnpx" | "pnx" => matches!(pkg_name, "pnpm" | "@pnpm/exe"),
             _ => false,
         }
-}
-
-/// `String.prototype.localeCompare` over the characters npm names use, which is
-/// what pnpm's tie-break calls: punctuation before digits before letters, letters
-/// case-insensitive, lowercase first on an otherwise equal name.
-fn compare_pkg_names(left: &str, right: &str) -> std::cmp::Ordering {
-    fn collation_key(byte: u8) -> (u8, u8) {
-        match byte {
-            b'_' => (0, 0),
-            b'-' => (1, 0),
-            b'.' => (2, 0),
-            b'@' => (3, 0),
-            b'/' => (4, 0),
-            b'0'..=b'9' => (5, byte),
-            _ => (6, byte.to_ascii_lowercase()),
-        }
-    }
-    left.bytes()
-        .map(collation_key)
-        .cmp(right.bytes().map(collation_key))
-        .then_with(|| right.cmp(left))
 }
 
 /// The winner of every bin name offered for one `.bin` directory.
@@ -878,46 +857,45 @@ pub(super) fn link_all_bins(input: LinkAllBinsInput<'_>) -> miette::Result<Manag
         )?;
     }
 
-    if has_workspace {
-        for (importer_path, deps) in &graph.importers {
-            if importer_path == "." || !aube_linker::is_physical_importer(importer_path) {
-                continue;
-            }
-            let pkg_dir = project_dir.join(importer_path);
-            let bin_dir = pkg_dir.join(modules_dir_name).join(".bin");
-            link_importer_dep_bins(
-                project_dir,
+    // Every importer, not only a member: an npm `file:` directory's own
+    // scripts find its dependencies' bins here.
+    for (importer_path, deps) in &graph.importers {
+        if importer_path == "." || !aube_linker::is_physical_importer(importer_path) {
+            continue;
+        }
+        let pkg_dir = project_dir.join(importer_path);
+        let bin_dir = pkg_dir.join(modules_dir_name).join(".bin");
+        link_importer_dep_bins(
+            project_dir,
+            &bin_dir,
+            deps,
+            aube_dir,
+            graph,
+            virtual_store_dir_max_length,
+            placements,
+            shim_opts,
+            &mut pkg_json_cache,
+            ws_dirs_for_bins,
+            &mut ws_pkg_json_cache,
+            &mut managed,
+            preserved,
+        )?;
+        if let Some((_, member_manifest)) = manifests.iter().find(|(path, _)| path == importer_path)
+            && let Some(bin) = member_manifest.extra.get("bin")
+        {
+            let self_shim_opts = aube_linker::BinShimOptions {
+                prefer_symlinked_executables: Some(false),
+                ..shim_opts
+            };
+            link_importer_own_bins(
                 &bin_dir,
-                deps,
-                aube_dir,
-                graph,
-                virtual_store_dir_max_length,
-                placements,
-                shim_opts,
-                &mut pkg_json_cache,
-                ws_dirs_for_bins,
-                &mut ws_pkg_json_cache,
+                &pkg_dir,
+                member_manifest.name.as_deref(),
+                bin,
+                self_shim_opts,
                 &mut managed,
                 preserved,
             )?;
-            if let Some((_, member_manifest)) =
-                manifests.iter().find(|(path, _)| path == importer_path)
-                && let Some(bin) = member_manifest.extra.get("bin")
-            {
-                let self_shim_opts = aube_linker::BinShimOptions {
-                    prefer_symlinked_executables: Some(false),
-                    ..shim_opts
-                };
-                link_importer_own_bins(
-                    &bin_dir,
-                    &pkg_dir,
-                    member_manifest.name.as_deref(),
-                    bin,
-                    self_shim_opts,
-                    &mut managed,
-                    preserved,
-                )?;
-            }
         }
     }
 
@@ -2197,47 +2175,6 @@ mod tests {
         let bin = project.path().join("node_modules/.bin");
         assert!(bin.join("mkdirp").exists(), "the package's own name links");
         assert!(!bin.join("mk").exists(), "the alias is not a bin name");
-    }
-
-    #[test]
-    fn package_name_order_matches_locale_compare() {
-        // `Array.prototype.sort` with `localeCompare`, run under Node 26.
-        let sorted = [
-            "_x",
-            "-x",
-            ".x",
-            "@a/b",
-            "@x",
-            "/x",
-            "0x",
-            "7zip",
-            "a_b",
-            "a-b",
-            "a.b",
-            "a@b",
-            "a/b",
-            "a1",
-            "A1",
-            "ab",
-            "ax",
-            "Ax",
-            "foo",
-            "foo_bar",
-            "foo-bar",
-            "foo.bar",
-            "foo1",
-            "foobar",
-            "jsonstream",
-            "JSONStream",
-        ];
-        for pair in sorted.windows(2) {
-            assert!(
-                compare_pkg_names(pair[0], pair[1]).is_lt(),
-                "{} must sort before {}",
-                pair[0],
-                pair[1]
-            );
-        }
     }
 
     /// THE PARITY REPRO. A dep with only `directories.bin` (no `bin`)

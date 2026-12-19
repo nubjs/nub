@@ -2,6 +2,16 @@ use super::version_from_dep_path;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::BTreeMap;
 
+/// Whether an install writing `kind` links a `file:` directory as npm does,
+/// rather than copying it. The resolver and the lifecycle pass that builds
+/// linked directories both read this, so a link never misses its build.
+pub(crate) fn links_file_directories(kind: Option<aube_lockfile::LockfileKind>) -> bool {
+    matches!(
+        kind,
+        Some(aube_lockfile::LockfileKind::Npm | aube_lockfile::LockfileKind::NpmShrinkwrap)
+    )
+}
+
 /// Curated manifest repairs shipped by Yarn and pnpm for standalone aube.
 ///
 /// Keep these out of `packageExtensionsChecksum`: updates to bundled
@@ -1366,7 +1376,13 @@ pub(crate) fn configure_resolver(
         .with_project_root(cwd.to_path_buf())
         .with_ignore_scripts(ignore_scripts)
         .with_dependency_policy(dependency_policy)
-        .with_git_shallow_hosts(git_shallow_hosts);
+        .with_git_shallow_hosts(git_shallow_hosts)
+        .with_npm_links(links_file_directories(target_lockfile_kind))
+        .with_section_precedence(
+            target_lockfile_kind
+                .map(aube_lockfile::SectionPrecedence::of)
+                .unwrap_or_default(),
+        );
     if let Some(hook) = read_package_hook {
         resolver = resolver.with_read_package_hook(hook);
     }

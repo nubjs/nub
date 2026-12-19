@@ -627,7 +627,14 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             let graph_lthash = hex::encode(delta::lthash_of(&package_content_hashes).digest());
             (package_content_hashes, package_subtree_hashes, graph_lthash)
         };
-        let package_json_hashes = state::collect_package_json_hashes_from_manifests(cwd, manifests);
+        let mut package_json_hashes =
+            state::collect_package_json_hashes_from_manifests(cwd, manifests);
+        // An npm `file:` directory's manifest feeds the lockfile as a member's
+        // does, so an edit to it must miss the warm path too.
+        package_json_hashes.extend(state::collect_package_json_hashes(
+            cwd,
+            graph.file_link_importers(),
+        ));
         // One parse for every prior-install field this block consumes.
         // The per-field accessors each re-parse the full O(graph) state
         // file; on a large monorepo that was four parses of the same

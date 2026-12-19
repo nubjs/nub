@@ -1,5 +1,6 @@
 use crate::{
-    DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, dep_type_label, override_match,
+    DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, SectionPrecedence,
+    dep_type_label, override_match,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +23,104 @@ fn declare_dep_type<'a>(
 }
 
 impl LockfileGraph {
+    /// The importers a `file:` dependency links to. npm installs the
+    /// dependencies of a linked directory inside the project, so its readers
+    /// and its resolve record that directory as an importer, which no
+    /// workspace lists. The root stays a project even when a member links
+    /// back to it.
+    pub fn file_link_importers(&self) -> BTreeSet<&str> {
+        self.importers
+            .values()
+            .flatten()
+            .filter(|dep| {
+                dep.specifier
+                    .as_deref()
+                    .is_some_and(|spec| spec.starts_with("file:"))
+            })
+            .filter_map(|dep| self.link_importer(dep))
+            .filter(|importer| *importer != ".")
+            .collect()
+    }
+
+    /// The importer `dep` links to, when it is a link to one.
+    pub fn link_importer(&self, dep: &DirectDep) -> Option<&str> {
+        match &self.packages.get(&dep.dep_path)?.local_source {
+            Some(link @ LocalSource::Link(_)) => {
+                let path = aube_util::path::normalize_dep_path(&link.path_posix());
+                self.importers
+                    .get_key_value(&path)
+                    .map(|(importer, _)| importer.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// `projects`, and each importer of `linked` they still link to,
+    /// followed through that importer's own links.
+    pub fn reach_linked_importers(
+        &self,
+        projects: BTreeSet<String>,
+        linked: &BTreeSet<&str>,
+    ) -> BTreeSet<String> {
+        let mut reached = projects;
+        let mut queue: Vec<String> = reached.iter().cloned().collect();
+        while let Some(importer) = queue.pop() {
+            for dep in self.importers.get(&importer).into_iter().flatten() {
+                if let Some(target) = self.link_importer(dep)
+                    && linked.contains(target)
+                    && reached.insert(target.to_string())
+                {
+                    queue.push(target.to_string());
+                }
+            }
+        }
+        reached
+    }
+
+    /// Compare each importer a `file:` dependency links to against the
+    /// `package.json` in its directory, the way a workspace member is
+    /// compared against its own. No workspace lists these, so
+    /// [`check_drift_workspace`](Self::check_drift_workspace) never reaches
+    /// them. Overrides are the root's, as for a member.
+    pub fn check_file_link_drift(
+        &self,
+        project_root: &std::path::Path,
+        root_manifest: &aube_manifest::PackageJson,
+        workspace_overrides: &BTreeMap<String, String>,
+        workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> DriftStatus {
+        let file_links = self.file_link_importers();
+        if file_links.is_empty() {
+            return DriftStatus::Fresh;
+        }
+        let mut effective = resolve_catalog_refs_in_overrides(
+            &merge_manifest_and_workspace_overrides(root_manifest, workspace_overrides),
+            workspace_catalogs,
+        );
+        root_manifest.resolve_override_refs(&mut effective);
+        let no_members = std::collections::HashSet::new();
+        for importer in file_links {
+            let Ok(manifest) = aube_manifest::PackageJson::from_path(
+                &project_root.join(importer).join("package.json"),
+            ) else {
+                return DriftStatus::Stale {
+                    reason: format!("{importer}/package.json can no longer be read"),
+                };
+            };
+            match self.check_drift_for_importer_with_workspace_links(
+                importer,
+                &manifest,
+                &effective,
+                &no_members,
+                Some(LockfileKind::Npm),
+            ) {
+                DriftStatus::Fresh => continue,
+                stale => return stale,
+            }
+        }
+        DriftStatus::Fresh
+    }
+
     /// Compare this lockfile's root importer against a single manifest.
     ///
     /// Mirrors pnpm's `prefer-frozen-lockfile` check: a lockfile is "fresh" iff
@@ -71,7 +170,7 @@ impl LockfileGraph {
             workspace_overrides,
             workspace_ignored_optional,
             workspace_catalogs,
-            true,
+            None,
         )
     }
 
@@ -88,7 +187,7 @@ impl LockfileGraph {
             workspace_overrides,
             workspace_ignored_optional,
             workspace_catalogs,
-            kind_records_resolution_metadata(kind),
+            Some(kind),
         )
     }
 
@@ -116,7 +215,7 @@ impl LockfileGraph {
             workspace_ignored_optional,
             workspace_catalogs,
             is_workspace_install,
-            true,
+            None,
         )
     }
 
@@ -135,7 +234,7 @@ impl LockfileGraph {
             workspace_ignored_optional,
             workspace_catalogs,
             is_workspace_install,
-            kind_records_resolution_metadata(kind),
+            Some(kind),
         )
     }
 
@@ -145,14 +244,14 @@ impl LockfileGraph {
         workspace_overrides: &BTreeMap<String, String>,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
-        check_resolution_metadata: bool,
+        kind: Option<LockfileKind>,
     ) -> DriftStatus {
         let mut effective = resolve_catalog_refs_in_overrides(
             &merge_manifest_and_workspace_overrides(manifest, workspace_overrides),
             workspace_catalogs,
         );
         manifest.resolve_override_refs(&mut effective);
-        if check_resolution_metadata
+        if kind.is_none_or(kind_records_resolution_metadata)
             && let Some(reason) = self.resolution_metadata_drift_reason(
                 manifest,
                 workspace_overrides,
@@ -162,7 +261,7 @@ impl LockfileGraph {
         {
             return DriftStatus::Stale { reason };
         }
-        self.check_drift_for_importer(".", manifest, &effective)
+        self.check_drift_for_importer(".", manifest, &effective, kind)
     }
 
     fn check_drift_workspace_with_options(
@@ -172,7 +271,7 @@ impl LockfileGraph {
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         is_workspace_install: bool,
-        check_resolution_metadata: bool,
+        kind: Option<LockfileKind>,
     ) -> DriftStatus {
         // Override drift is checked once at the workspace level, against
         // the root manifest. Workspace-package manifests may declare
@@ -185,7 +284,7 @@ impl LockfileGraph {
                     workspace_catalogs,
                 );
                 root_manifest.resolve_override_refs(&mut effective);
-                if check_resolution_metadata
+                if kind.is_none_or(kind_records_resolution_metadata)
                     && let Some(reason) = self.resolution_metadata_drift_reason(
                         root_manifest,
                         workspace_overrides,
@@ -210,6 +309,7 @@ impl LockfileGraph {
                 manifest,
                 &effective_overrides,
                 &workspace_link_names,
+                kind,
             ) {
                 DriftStatus::Fresh => continue,
                 stale => return stale,
@@ -236,8 +336,11 @@ impl LockfileGraph {
         if is_workspace_install {
             let current_importers: std::collections::HashSet<&str> =
                 manifests.iter().map(|(p, _)| p.as_str()).collect();
+            let file_links = self.file_link_importers();
             for importer_path in self.importers.keys() {
-                if !current_importers.contains(importer_path.as_str()) {
+                if !current_importers.contains(importer_path.as_str())
+                    && !file_links.contains(importer_path.as_str())
+                {
                     return DriftStatus::Stale {
                         reason: format!(
                             "workspace importer {importer_path} is in the lockfile but not in the workspace"
@@ -606,12 +709,14 @@ impl LockfileGraph {
         importer_path: &str,
         manifest: &aube_manifest::PackageJson,
         effective_overrides: &BTreeMap<String, String>,
+        kind: Option<LockfileKind>,
     ) -> DriftStatus {
         self.check_drift_for_importer_with_workspace_links(
             importer_path,
             manifest,
             effective_overrides,
             &std::collections::HashSet::new(),
+            kind,
         )
     }
 
@@ -621,7 +726,9 @@ impl LockfileGraph {
         manifest: &aube_manifest::PackageJson,
         effective_overrides: &BTreeMap<String, String>,
         workspace_link_names: &std::collections::HashSet<&str>,
+        kind: Option<LockfileKind>,
     ) -> DriftStatus {
+        let specifies_every_declaration = kind_specifies_every_declaration(kind);
         let label = if importer_path == "." {
             String::new()
         } else {
@@ -649,7 +756,15 @@ impl LockfileGraph {
         // manifest dep read as added against the empty locked specs (Stale),
         // while a depless importer still reads Fresh (nothing to add —
         // matches a `workspace:*` link with no deps).
-        if !importer_deps.is_empty() && importer_deps.iter().all(|d| d.specifier.is_none()) {
+        //
+        // A format that specifies every declaration never takes the skip: a
+        // row without a specifier there records no declaration at all (npm's
+        // reader adds one for each member npm hoists to the root), so it says
+        // nothing about what the manifest gained.
+        if !specifies_every_declaration
+            && !importer_deps.is_empty()
+            && importer_deps.iter().all(|d| d.specifier.is_none())
+        {
             return DriftStatus::Fresh;
         }
         let lockfile_specs: BTreeMap<&str, &str> = importer_deps
@@ -731,14 +846,31 @@ impl LockfileGraph {
                     .map(|(k, v)| (k, v, false, DepType::Production)),
             );
 
+        // A declaration another section replaces resolves nothing, and the
+        // formats that leave it out record no row for it.
+        let precedence = kind.map(SectionPrecedence::of).unwrap_or_default();
+        let root = importer_path == ".";
+        let resolved: BTreeMap<&str, DepType> =
+            crate::declared_dependencies(manifest, ignored, precedence, |name| {
+                root && workspace_link_names.contains(name)
+            })
+            .map(|(name, _, section)| (name.as_str(), section))
+            .collect();
+        let omits_replaced = kind_omits_replaced_declarations(kind);
         for (name, spec, is_optional, section) in manifest_deps {
             // A name declared in several sections has a row per section; match
             // this declaration against ITS row before falling back.
-            if lockfile_specs_by_section
-                .get(&(name.as_str(), section))
-                .is_some_and(|locked| *locked == spec)
-            {
-                continue;
+            match lockfile_specs_by_section.get(&(name.as_str(), section)) {
+                Some(locked) if *locked == spec => continue,
+                None if omits_replaced
+                    && (manifest.dependencies.contains_key(name)
+                        || manifest.dev_dependencies.contains_key(name)
+                        || manifest.optional_dependencies.contains_key(name))
+                    && resolved.get(name.as_str()) != Some(&section) =>
+                {
+                    continue;
+                }
+                _ => {}
             }
             match lockfile_specs.get(name.as_str()) {
                 None => {
@@ -875,6 +1007,13 @@ impl LockfileGraph {
             let Some(expected) = manifest_dep_types.get(dep.name.as_str()) else {
                 continue;
             };
+            // A format with one row per name records it under the section the
+            // name is installed from, which decides whether `--prod` keeps it.
+            let installed_from = resolved
+                .get(dep.name.as_str())
+                .filter(|_| omits_replaced)
+                .map(std::slice::from_ref);
+            let expected = installed_from.unwrap_or(expected.as_slice());
             if !expected.contains(&dep.dep_type) {
                 let declared = expected
                     .iter()
@@ -1131,6 +1270,27 @@ fn kind_records_resolution_metadata(kind: LockfileKind) -> bool {
         kind,
         LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun
     )
+}
+
+/// pnpm and aube record a name declared in several sections only under the one
+/// it is installed from, and so does npm's reader, one row per name; bun records
+/// every declaration.
+fn kind_omits_replaced_declarations(kind: Option<LockfileKind>) -> bool {
+    matches!(
+        kind,
+        Some(
+            LockfileKind::Aube
+                | LockfileKind::Pnpm
+                | LockfileKind::Npm
+                | LockfileKind::NpmShrinkwrap
+        )
+    )
+}
+
+/// npm records the specifier of every dependency a project declares, so a row
+/// its reader leaves without one is no declaration.
+fn kind_specifies_every_declaration(kind: Option<LockfileKind>) -> bool {
+    matches!(kind, Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap))
 }
 
 /// True for importer specifiers that point at a local on-disk source
@@ -1773,7 +1933,7 @@ mod drift_tests {
                         name: "lodash".into(),
                         dep_path: "lodash@4.17.21".into(),
                         dep_type: DepType::Production,
-                        specifier: None,
+                        specifier: Some("^4.17.0".into()),
                     }],
                 );
                 m
@@ -2782,6 +2942,129 @@ mod drift_tests {
             ),
             DriftStatus::Stale { .. }
         ));
+    }
+
+    #[test]
+    fn drift_checks_only_the_section_that_replaces_the_others() {
+        // A name declared in several sections is installed from one of them,
+        // and pnpm's lockfile and npm's reader record only that row.
+        let graph = |section: DepType, spec: &str| {
+            let mut importers = BTreeMap::new();
+            importers.insert(
+                ".".to_string(),
+                vec![DirectDep {
+                    name: "foo".into(),
+                    dep_path: "foo@2.0.0".into(),
+                    dep_type: section,
+                    specifier: Some(spec.into()),
+                }],
+            );
+            LockfileGraph {
+                importers,
+                packages: BTreeMap::new(),
+                ..Default::default()
+            }
+        };
+        let check = |graph: &LockfileGraph, other: (&str, &str), kind: LockfileKind| {
+            let mut manifest = make_manifest(&[("foo", "^1")]);
+            let (section, spec) = other;
+            let into = match section {
+                "dev" => &mut manifest.dev_dependencies,
+                _ => &mut manifest.optional_dependencies,
+            };
+            into.insert("foo".into(), spec.into());
+            graph.check_drift_workspace_for_kind(
+                &[(".".to_string(), manifest)],
+                &BTreeMap::new(),
+                &[],
+                &BTreeMap::new(),
+                true,
+                kind,
+            )
+        };
+
+        // pnpm installs the optional one.
+        let pnpm = graph(DepType::Optional, "^2");
+        assert_eq!(
+            check(&pnpm, ("optional", "^2"), LockfileKind::Pnpm),
+            DriftStatus::Fresh
+        );
+        assert!(matches!(
+            check(&pnpm, ("optional", "^3"), LockfileKind::Pnpm),
+            DriftStatus::Stale { .. }
+        ));
+        // npm installs the dev one.
+        let npm = graph(DepType::Dev, "^2");
+        assert_eq!(
+            check(&npm, ("dev", "^2"), LockfileKind::Npm),
+            DriftStatus::Fresh
+        );
+        assert!(matches!(
+            check(&npm, ("dev", "^3"), LockfileKind::Npm),
+            DriftStatus::Stale { .. }
+        ));
+        // bun records every declaration, so one it lacks was added since.
+        let bun = graph(DepType::Production, "^1");
+        assert!(matches!(
+            check(&bun, ("dev", "^2"), LockfileKind::Bun),
+            DriftStatus::Stale { .. }
+        ));
+    }
+
+    #[test]
+    fn drift_stale_when_only_the_section_installed_from_moves() {
+        // Declaring `foo` in `devDependencies` too moves npm's install of it
+        // there, so `--prod` must leave it out, though no specifier changed.
+        let mut importers = BTreeMap::new();
+        importers.insert(
+            ".".to_string(),
+            vec![DirectDep {
+                name: "foo".into(),
+                dep_path: "foo@1.0.0".into(),
+                dep_type: DepType::Production,
+                specifier: Some("^1".into()),
+            }],
+        );
+        let graph = LockfileGraph {
+            importers,
+            ..Default::default()
+        };
+        let mut manifest = make_manifest(&[("foo", "^1")]);
+        manifest.dev_dependencies.insert("foo".into(), "^1".into());
+        let check = |manifests: &[(String, PackageJson)]| {
+            graph.check_drift_workspace_for_kind(
+                manifests,
+                &BTreeMap::new(),
+                &[],
+                &BTreeMap::new(),
+                true,
+                LockfileKind::Npm,
+            )
+        };
+        assert!(matches!(
+            check(&[(".".to_string(), manifest.clone())]),
+            DriftStatus::Stale { .. }
+        ));
+
+        // Unless `foo` is a member, which npm's root links in every mode.
+        let mut member = make_manifest(&[]);
+        member.name = Some("foo".into());
+        let mut graph = graph.clone();
+        graph.importers.insert("packages/foo".into(), Vec::new());
+        assert_eq!(
+            graph.check_drift_workspace_for_kind(
+                &[
+                    (".".to_string(), manifest),
+                    ("packages/foo".to_string(), member)
+                ],
+                &BTreeMap::new(),
+                &[],
+                &BTreeMap::new(),
+                true,
+                LockfileKind::Npm,
+            ),
+            DriftStatus::Fresh
+        );
     }
 
     #[test]

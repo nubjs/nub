@@ -48,6 +48,36 @@ impl Resolver {
         existing: Option<&LockfileGraph>,
         workspace_packages: &HashMap<String, String>,
     ) -> Result<LockfileGraph, Error> {
+        // The `file:` directories found below are linked where they are
+        // declared, so only the caller's importers are members.
+        self.workspace_members = self
+            .workspace_member_importers
+            .iter()
+            .map(|(name, path)| (name.clone(), path.clone()))
+            .chain(
+                manifests
+                    .iter()
+                    .filter_map(|(path, manifest)| Some((manifest.name.clone()?, path.clone()))),
+            )
+            .filter(|(_, path)| path != ".")
+            .collect();
+        let with_linked;
+        let manifests = if self.npm_links {
+            let found = crate::npm_linked_directories(
+                &self.project_root,
+                manifests,
+                &self.workspace_members,
+            );
+            self.linked_directories = found.links;
+            if found.importers.is_empty() {
+                manifests
+            } else {
+                with_linked = [manifests, &found.importers].concat();
+                &with_linked
+            }
+        } else {
+            manifests
+        };
         // Run `readPackage` over each importer's own manifest before
         // seeding, matching pnpm — which fires the hook on workspace
         // project manifests, not just resolved registry packages. This

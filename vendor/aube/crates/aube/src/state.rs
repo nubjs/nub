@@ -2411,9 +2411,19 @@ pub fn collect_package_json_hashes_from_manifests(
     project_dir: &Path,
     manifests: &[(String, aube_manifest::PackageJson)],
 ) -> BTreeMap<String, String> {
-    manifests
+    collect_package_json_hashes(project_dir, manifests.iter().map(|(rel, _)| rel.as_str()))
+}
+
+/// [`collect_package_json_hashes_from_manifests`] for importers named by path.
+pub fn collect_package_json_hashes<'a>(
+    project_dir: &Path,
+    importers: impl IntoIterator<Item = &'a str>,
+) -> BTreeMap<String, String> {
+    importers
+        .into_iter()
+        .collect::<Vec<_>>()
         .par_iter()
-        .filter_map(|(rel, _)| {
+        .filter_map(|&rel| {
             let pkg_json = if rel == "." {
                 project_dir.join("package.json")
             } else {

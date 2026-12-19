@@ -1,5 +1,6 @@
 use crate::{DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
@@ -14,7 +15,28 @@ struct WriteNpmLockfile<'a> {
     #[serde(rename = "lockfileVersion")]
     lockfile_version: u32,
     requires: bool,
+    #[serde(serialize_with = "serialize_in_npm_order")]
     packages: BTreeMap<String, WriteNpmPackage<'a>>,
+}
+
+/// A map in npm's key order. `json-stringify-nice` sorts every object's keys
+/// with `localeCompare('en')`, which puts `string_decoder` before
+/// `string-width`, where a `BTreeMap`'s byte order puts it after.
+struct NpmOrder<'m, K, V>(&'m BTreeMap<K, V>);
+
+impl<K: AsRef<str> + Serialize, V: Serialize> Serialize for NpmOrder<'_, K, V> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut entries: Vec<_> = self.0.iter().collect();
+        entries.sort_by(|(a, _), (b, _)| aube_util::pkg::locale_compare(a.as_ref(), b.as_ref()));
+        serializer.collect_map(entries)
+    }
+}
+
+fn serialize_in_npm_order<S: serde::Serializer, K: AsRef<str> + Serialize, V: Serialize>(
+    map: &BTreeMap<K, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    NpmOrder(map).serialize(serializer)
 }
 
 // The fields a `packages` entry can carry. The *declaration* order here
@@ -54,7 +76,7 @@ struct WriteNpmPackage<'a> {
     /// required on the next install. Only the `optional` key is
     /// meaningful; other fields npm may add elsewhere aren't modeled.
     peer_dependencies_meta: BTreeMap<&'a str, WriteNpmPeerDepMeta>,
-    bin: BTreeMap<&'a str, &'a str>,
+    bin: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
     engines: BTreeMap<&'a str, &'a str>,
     os: Vec<String>,
     cpu: Vec<String>,
@@ -198,31 +220,37 @@ impl Serialize for WriteNpmPackage<'_> {
         // --- object keys ---
         // preferred (swKeyOrder): dependencies
         if !self.dependencies.is_empty() {
-            map.serialize_entry("dependencies", &self.dependencies)?;
+            map.serialize_entry("dependencies", &NpmOrder(&self.dependencies))?;
         }
         // remaining object keys, alphabetical: bin, devDependencies,
         // engines, funding, optionalDependencies, peerDependencies,
         // peerDependenciesMeta
         if !self.bin.is_empty() {
-            map.serialize_entry("bin", &self.bin)?;
+            map.serialize_entry("bin", &NpmOrder(&self.bin))?;
         }
         if !self.dev_dependencies.is_empty() {
-            map.serialize_entry("devDependencies", &self.dev_dependencies)?;
+            map.serialize_entry("devDependencies", &NpmOrder(&self.dev_dependencies))?;
         }
         if !self.engines.is_empty() {
-            map.serialize_entry("engines", &self.engines)?;
+            map.serialize_entry("engines", &NpmOrder(&self.engines))?;
         }
         if let Some(v) = &self.funding {
             map.serialize_entry("funding", v)?;
         }
         if !self.optional_dependencies.is_empty() {
-            map.serialize_entry("optionalDependencies", &self.optional_dependencies)?;
+            map.serialize_entry(
+                "optionalDependencies",
+                &NpmOrder(&self.optional_dependencies),
+            )?;
         }
         if !self.peer_dependencies.is_empty() {
-            map.serialize_entry("peerDependencies", &self.peer_dependencies)?;
+            map.serialize_entry("peerDependencies", &NpmOrder(&self.peer_dependencies))?;
         }
         if !self.peer_dependencies_meta.is_empty() {
-            map.serialize_entry("peerDependenciesMeta", &self.peer_dependencies_meta)?;
+            map.serialize_entry(
+                "peerDependenciesMeta",
+                &NpmOrder(&self.peer_dependencies_meta),
+            )?;
         }
         // The object half of the split described above — `workspaces`
         // sorts alphabetically among the object keys, i.e. last.
@@ -237,9 +265,8 @@ impl Serialize for WriteNpmPackage<'_> {
 /// The root project's `license` and `bin`, normalized the way npm normalizes
 /// them into the root importer entry (verified against npm 11.17): an object
 /// `license` collapses to its `type`, a string `bin` expands to
-/// `{ <name-without-scope>: <path> }`, and every bin path sheds its leading
-/// `./` segments — npm writes `"./a.js"` and `"././d.js"` alike as `d.js`,
-/// so leaving them on churns the lockfile against npm's own output.
+/// `{ <name-without-scope>: <path> }`, and every bin entry is normalized as
+/// [`npm_bin`] does for every package.
 ///
 /// Both are read out of [`aube_manifest::PackageJson::extra`], the flattened
 /// catch-all, rather than promoted to typed fields — nothing else in aube
@@ -252,41 +279,24 @@ impl Serialize for WriteNpmPackage<'_> {
 /// from an npm lockfile), so there is nothing to mirror.
 fn root_manifest_metadata(
     manifest: &aube_manifest::PackageJson,
-) -> (Option<&str>, BTreeMap<&str, &str>) {
+) -> (Option<&str>, BTreeMap<Cow<'_, str>, Cow<'_, str>>) {
     let license = manifest.extra.get("license").and_then(|v| match v {
         serde_json::Value::String(s) => Some(s.as_str()),
         serde_json::Value::Object(o) => o.get("type").and_then(|t| t.as_str()),
         _ => None,
     });
 
-    // Repeated rather than single: npm collapses `././d.js` all the way to
-    // `d.js`. Prefix-stripping keeps the result a borrow of the manifest.
-    fn strip_dot_slash(mut path: &str) -> &str {
-        while let Some(rest) = path.strip_prefix("./") {
-            path = rest;
-        }
-        path
-    }
-
-    let mut bin: BTreeMap<&str, &str> = BTreeMap::new();
-    match manifest.extra.get("bin") {
-        Some(serde_json::Value::Object(entries)) => {
-            for (target, path) in entries {
-                if let Some(path) = path.as_str() {
-                    bin.insert(target.as_str(), strip_dot_slash(path));
-                }
-            }
-        }
+    let bin = match manifest.extra.get("bin") {
+        Some(serde_json::Value::Object(entries)) => npm_bin(
+            entries
+                .iter()
+                .filter_map(|(name, path)| Some((name.as_str(), path.as_str()?))),
+        ),
         Some(serde_json::Value::String(path)) => {
-            if let Some(name) = manifest.name.as_deref() {
-                bin.insert(
-                    name.rsplit('/').next().unwrap_or(name),
-                    strip_dot_slash(path.as_str()),
-                );
-            }
+            npm_bin(manifest.name.as_deref().map(|name| (name, path.as_str())))
         }
-        _ => {}
-    }
+        _ => BTreeMap::new(),
+    };
 
     (license, bin)
 }
@@ -333,11 +343,12 @@ struct WriteNpmPeerDepMeta {
 ///  - Registry `resolved` tarball URLs are emitted when they were
 ///    present in the parsed graph. Graphs synthesized without
 ///    `tarball_url` fall back to npm's tolerated no-`resolved` form.
-///  - Path-backed local source entries (`file:`, `link:`) aren't
-///    emitted yet. Git and remote-tarball sources emit their pinned
-///    `resolved:` URL.
-///    Workspace `link:` packages are emitted as importer entries plus
-///    a root `node_modules/<name>` link record.
+///  - Git, remote-tarball and `file:` tarball sources emit their pinned
+///    `resolved:`. A linked directory (a workspace member, or a `file:`
+///    directory inside the project) is emitted as an importer entry plus
+///    a `node_modules/<name>` link record; any other directory as the
+///    link pair alone, its entry copied from its `package.json` when one
+///    can be read.
 pub fn write(
     path: &Path,
     graph: &LockfileGraph,
@@ -347,10 +358,13 @@ pub fn write(
     // lookups from parent deps resolve to one canonical entry even if
     // the graph has several contextualized variants.
     let mut canonical = crate::build_canonical_map(graph);
+    // npm writes these as ordinary package entries with a `resolved:` of their
+    // own, a `file:` tarball included, so they join the hoisted tree under
+    // their dep path.
     for pkg in graph.packages.values().filter(|pkg| {
         matches!(
             pkg.local_source,
-            Some(LocalSource::Git(_) | LocalSource::RemoteTarball(_))
+            Some(LocalSource::Git(_) | LocalSource::RemoteTarball(_) | LocalSource::Tarball(_))
         )
     }) {
         canonical
@@ -377,7 +391,6 @@ pub fn write(
         .importers
         .keys()
         .filter(|p| p.as_str() != ".")
-        .filter(|p| workspace_package_for_importer(graph, p).is_none())
         .map(|p| {
             let m =
                 aube_manifest::PackageJson::from_path(&project_dir.join(p).join("package.json"))
@@ -385,6 +398,23 @@ pub fn write(
             (p.as_str(), m)
         })
         .collect();
+    // The importers `file:` dependencies link to, which npm writes as
+    // linked directories rather than members. A member another one names
+    // by `file:` stays a member.
+    let member_patterns = manifest
+        .workspaces
+        .as_ref()
+        .map(|workspaces| workspaces.patterns().to_vec())
+        .unwrap_or_default();
+    let file_links: BTreeSet<&str> = graph
+        .file_link_importers()
+        .into_iter()
+        .filter(|path| {
+            member_patterns.is_empty()
+                || !aube_workspace::matches_member_patterns(path, &member_patterns)
+        })
+        .collect();
+    let links = LinkEntries::new(graph, path, project_dir, &file_links);
 
     // A required peer the root or a member declares, and nothing else
     // provides, is entered on its importer as a production direct dep —
@@ -432,20 +462,17 @@ pub fn write(
     // answered by complement: a package escapes the flag iff it stays
     // reachable when the BFS refuses to cross edges of that type.
     let roots = graph.importers.get(".").cloned().unwrap_or_default();
-    let all_roots: Vec<DirectDep> = graph
-        .importers
-        .values()
-        .flat_map(|deps| deps.iter().cloned())
-        .collect();
-    let any_reach = reachable_without(&canonical, &all_roots, &[], true);
-    let non_dev_reach = reachable_without(&canonical, &all_roots, &[DepType::Dev], true);
-    let non_opt_reach = reachable_without(&canonical, &all_roots, &[DepType::Optional], true);
-    let prod_reach = reachable_without(
-        &canonical,
-        &all_roots,
-        &[DepType::Dev, DepType::Optional],
-        true,
-    );
+    let reach = |excluded: &[DepType]| {
+        let roots: Vec<DirectDep> = reached_direct_deps(graph, &file_links, excluded)
+            .into_iter()
+            .cloned()
+            .collect();
+        reachable_without(&canonical, &roots, excluded, true)
+    };
+    let any_reach = reach(&[]);
+    let non_dev_reach = reach(&[DepType::Dev]);
+    let non_opt_reach = reach(&[DepType::Optional]);
+    let prod_reach = reach(&[DepType::Dev, DepType::Optional]);
     // `peer: true` is the fourth flag: a package no path reaches without
     // crossing a peer edge — an importer's own synthesized peer included.
     let declared_roots: Vec<DirectDep> = graph
@@ -472,8 +499,28 @@ pub fn write(
     // hoisted joins the roots at that version: the rewrite then keeps npm's
     // placement instead of nesting the dep, and its subtree, under the
     // member. A fresh write, with no file to prefer, still nests.
-    let mut root_names: BTreeSet<String> =
-        root_tree_roots.iter().map(|dep| dep.name.clone()).collect();
+    // The root's own links hold their names at the root, and so does each
+    // member, linked there under its own name whether or not the root
+    // declares it: npm places a package of the same name under whatever
+    // depends on it instead.
+    let root_links: BTreeSet<String> = roots
+        .iter()
+        .map(|dep| dep.name.as_str())
+        .chain(
+            graph
+                .importers
+                .keys()
+                .filter(|path| path.as_str() != "." && !file_links.contains(path.as_str()))
+                .filter_map(|path| importer_name(graph, &member_manifests, path)),
+        )
+        .filter(|name| !root_tree_roots.iter().any(|placed| placed.name == *name))
+        .map(str::to_string)
+        .collect();
+    let mut root_names: BTreeSet<String> = root_tree_roots
+        .iter()
+        .map(|dep| dep.name.clone())
+        .chain(root_links.iter().cloned())
+        .collect();
     for (_, importer_roots) in graph.importers.iter().filter(|(p, _)| *p != ".") {
         for dep in non_link_roots(graph, importer_roots) {
             let key = super::canonical_key_from_dep_path(&dep.dep_path);
@@ -482,7 +529,40 @@ pub fn write(
             }
         }
     }
-    let tree = super::build_hoist_tree(&canonical, &root_tree_roots, Some(&preferred_roots));
+    // npm hoists a `file:` directory's dependencies to the root as it does
+    // the root's own, on a fresh write too: they resolve from there through
+    // the directory's real path. Nesting them under the directory is not
+    // equivalent, since `npm ci` installs nothing listed under a directory
+    // linked from inside another linked one (`dep/leaf/node_modules`). A name
+    // the root already holds at another version, or held in the existing
+    // file, stays with the directory. npm takes the directories in the order
+    // it reaches them, so one found sooner keeps a name it links from the
+    // packages of those found later, though not from the root's own: its tree
+    // places those first.
+    for importer in file_link_discovery_order(graph, &file_links) {
+        for dep in &graph.importers[importer] {
+            if is_npm_link(graph, dep) {
+                root_names.insert(dep.name.clone());
+                continue;
+            }
+            let key = super::canonical_key_from_dep_path(&dep.dep_path);
+            if preferred_roots
+                .get(&dep.name)
+                .is_some_and(|held| *held != key)
+            {
+                continue;
+            }
+            if root_names.insert(dep.name.clone()) {
+                root_tree_roots.push(dep.clone());
+            }
+        }
+    }
+    let tree = super::build_hoist_tree_reserving(
+        &canonical,
+        &root_tree_roots,
+        Some(&preferred_roots),
+        &root_links,
+    );
     // For the npm writer, re-key the tree by install_path strings.
     let mut placed: BTreeMap<String, String> = tree
         .into_iter()
@@ -505,7 +585,7 @@ pub fn write(
             name: manifest.name.as_deref(),
             version: manifest.version.as_deref(),
             license: root_license,
-            dependencies: borrow_map(&manifest.dependencies),
+            dependencies: npm_dependencies(manifest),
             dev_dependencies: borrow_map(&manifest.dev_dependencies),
             optional_dependencies: borrow_map(&manifest.optional_dependencies),
             peer_dependencies: borrow_map(&manifest.peer_dependencies),
@@ -520,7 +600,7 @@ pub fn write(
         },
     );
 
-    // `file:` local directory/tarball deps (`npm install file:../foo`)
+    // `file:` local directory deps (`npm install file:../foo`)
     // surface in npm's lockfile as a pair, exactly like workspace links:
     // a `<path>: { name, version }` package entry keyed by the on-disk
     // path, plus a `node_modules/<name>: { resolved: "<path>", link: true }`
@@ -533,7 +613,31 @@ pub fn write(
     // The root importer's own local deps always take the root slot, so
     // they need no reservation set; the members' do, and theirs is built
     // below once the member identities are known.
-    emit_file_dep_links(graph, &roots, ".", &Default::default(), &mut packages);
+    emit_file_dep_links(
+        graph,
+        &links,
+        &roots,
+        ".",
+        &Default::default(),
+        &mut packages,
+    );
+    // The root's links to the members and `file:` directories it installs are
+    // written with them below; record them now, so a link of the same name
+    // from elsewhere sees the root slot taken whichever is written first.
+    for dep in &roots {
+        if let Some(target) = graph.link_importer(dep)
+            && target != "."
+        {
+            packages.insert(
+                format!("node_modules/{}", dep.name),
+                WriteNpmPackage {
+                    resolved: Some(target.to_string()),
+                    link: true,
+                    ..Default::default()
+                },
+            );
+        }
+    }
 
     // Every name that will end up owning a root `node_modules/<name>`
     // entry, gathered before the member loop writes anything: each
@@ -567,26 +671,44 @@ pub fn write(
                 .importers
                 .keys()
                 .filter(|p| p.as_str() != ".")
-                .filter_map(|p| {
-                    workspace_package_for_importer(graph, p)
-                        .map(|pkg| pkg.name.as_str())
-                        .or_else(|| {
-                            member_manifests
-                                .get(p.as_str())
-                                .and_then(|m| m.name.as_deref())
-                        })
-                })
+                .filter_map(|p| importer_name(graph, &member_manifests, p))
                 .map(str::to_string),
         )
         .collect();
 
+    // The names workspace members link under at the root, with their paths:
+    // a link of the same name to anything else leaves the root to them.
+    let member_links: BTreeMap<&str, &str> = graph
+        .importers
+        .keys()
+        .filter(|path| path.as_str() != "." && !file_links.contains(path.as_str()))
+        .filter_map(|path| {
+            importer_name(graph, &member_manifests, path).map(|name| (name, path.as_str()))
+        })
+        .collect();
+
+    // Links to the root itself, from a member or from the root: npm writes
+    // their records with an empty `resolved`, the root's own entry being the
+    // target.
+    for key in importer_link_paths(graph, ".", "", &placed, &member_links, &packages) {
+        packages.insert(
+            key,
+            WriteNpmPackage {
+                resolved: Some(String::new()),
+                link: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    // A `file:` directory linked from inside another one moves what it can
+    // into the outermost, once every link is written, since a link can hold
+    // or shadow the name it would move under.
+    let mut hoists = Vec::new();
     for (importer_path, importer_roots) in graph.importers.iter().filter(|(path, _)| *path != ".") {
         let linked = workspace_package_for_importer(graph, importer_path);
         let disk_manifest = member_manifests.get(importer_path.as_str());
-        let member_name = linked
-            .map(|p| p.name.as_str())
-            .or(disk_manifest.and_then(|m| m.name.as_deref()));
-        let Some(member_name) = member_name else {
+        let Some(member_name) = importer_name(graph, &member_manifests, importer_path) else {
             // No identity anywhere (no link package, no/anonymous
             // manifest on disk) — can't emit a coherent member entry.
             continue;
@@ -622,8 +744,16 @@ pub fn write(
         // carries one, `packages/puppeteer` does not), measured on real
         // lockfiles; always writing it churns every plainly named member.
         let dir_name = importer_path.rsplit('/').next().unwrap_or(importer_path);
-        packages.insert(
-            importer_path.clone(),
+        let entry = if file_links.contains(importer_path.as_str()) {
+            // A `file:` directory's entry is npm's for a linked directory,
+            // copied from its `package.json` and flagged by what reaches it.
+            WriteNpmPackage {
+                dependencies,
+                dev_dependencies,
+                optional_dependencies,
+                ..links.entry(importer_path, member_name, member_version, disk_manifest)
+            }
+        } else {
             WriteNpmPackage {
                 name: (member_name != dir_name).then_some(member_name),
                 version: member_version,
@@ -632,26 +762,54 @@ pub fn write(
                 optional_dependencies,
                 peer_dependencies,
                 ..Default::default()
-            },
+            }
+        };
+        packages.insert(importer_path.clone(), entry);
+        // A member always links at the root under its own name, and a
+        // `file:` directory does not. Either is linked as well wherever an
+        // edge to it resolves, under the name that edge gives it.
+        let mut link_keys = importer_link_paths(
+            graph,
+            importer_path,
+            importer_path,
+            &placed,
+            &member_links,
+            &packages,
         );
-        packages.insert(
-            format!("node_modules/{member_name}"),
-            WriteNpmPackage {
-                resolved: Some(importer_path.clone()),
-                link: true,
-                ..Default::default()
-            },
-        );
+        if !file_links.contains(importer_path.as_str()) {
+            link_keys.insert(format!("node_modules/{member_name}"));
+        }
+        for key in link_keys {
+            packages.insert(
+                key,
+                WriteNpmPackage {
+                    resolved: Some(importer_path.clone()),
+                    link: true,
+                    ..Default::default()
+                },
+            );
+        }
 
         emit_file_dep_links(
             graph,
+            &links,
             importer_roots,
             importer_path,
             &root_claimed,
             &mut packages,
         );
 
-        let workspace_tree_roots = non_link_roots(graph, importer_roots);
+        // A dependency the root holds at the same version went there with its
+        // subtree. Building this tree from it as well placed its transitives
+        // under the importer, where one the root holds at another version
+        // shadowed what a directory linked inside this one resolves.
+        let workspace_tree_roots: Vec<DirectDep> = non_link_roots(graph, importer_roots)
+            .into_iter()
+            .filter(|dep| {
+                placed.get(&format!("node_modules/{}", dep.name))
+                    != Some(&super::canonical_key_from_dep_path(&dep.dep_path))
+            })
+            .collect();
         let workspace_tree = super::build_hoist_tree(&canonical, &workspace_tree_roots, None);
         // Skip subtrees whose top-level segment is already hoisted to
         // `node_modules/<name>` at the same canonical version: Node's
@@ -669,14 +827,40 @@ pub fn write(
             })
             .map(|(segs, _)| segs[0].clone())
             .collect();
+        let mut tops = BTreeSet::new();
         for (segs, canonical_key) in workspace_tree {
             if redundant_tops.contains(&segs[0]) {
                 continue;
+            }
+            if segs.len() == 1 {
+                tops.insert(segs[0].clone());
             }
             let install_path =
                 format!("{importer_path}/{}", super::segments_to_install_path(&segs));
             placed.entry(install_path).or_insert(canonical_key);
         }
+        if file_links.contains(importer_path.as_str())
+            && let Some(host) = graph
+                .importers
+                .keys()
+                .filter(|other| {
+                    other.as_str() != "." && importer_path.starts_with(&format!("{other}/"))
+                })
+                .min_by_key(|other| other.len())
+        {
+            hoists.push((importer_path, host, tops));
+        }
+    }
+    let links: BTreeMap<String, String> = packages
+        .iter()
+        .filter(|(_, entry)| entry.link)
+        .map(|(path, entry)| {
+            let resolved = entry.resolved.as_deref().unwrap_or_default();
+            (path.clone(), format!("link:{resolved}"))
+        })
+        .collect();
+    for (importer, host, tops) in hoists {
+        hoist_into_host(&mut placed, &links, graph, &canonical, importer, host, tops);
     }
 
     for (install_path, canonical_key) in &placed {
@@ -818,12 +1002,7 @@ pub fn write(
                 optional_dependencies: optional_deps,
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_deps_meta,
-                bin: pkg
-                    .bin
-                    .iter()
-                    .filter(|(k, _)| !k.is_empty())
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect(),
+                bin: npm_bin(pkg.bin.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
                 engines: pkg
                     .engines
                     .iter()
@@ -909,6 +1088,204 @@ fn preferred_root_placements(
     preferred
 }
 
+/// The entry npm writes under a linked directory's path. It carries the
+/// directory's own `name` only where that differs from the directory's
+/// basename, and npm's `dev` / `optional` / `devOptional` flags, which follow
+/// the edges that reach the directory: an importer's devDependencies reach
+/// it as dev, at any depth, since npm installs a linked directory's dev
+/// dependencies too.
+struct LinkEntries {
+    /// Linked directories that are no importer, which still get their
+    /// manifest's sections on their entry, as npm records them.
+    manifests: BTreeMap<String, aube_manifest::PackageJson>,
+    /// The names each directory is linked under.
+    aliases: BTreeMap<String, BTreeSet<String>>,
+    /// Whether a lockfile is being written from nothing.
+    fresh: bool,
+    any: BTreeSet<String>,
+    non_dev: BTreeSet<String>,
+    non_optional: BTreeSet<String>,
+    production: BTreeSet<String>,
+}
+
+impl LinkEntries {
+    fn new(
+        graph: &LockfileGraph,
+        lockfile: &Path,
+        project_dir: &Path,
+        file_links: &BTreeSet<&str>,
+    ) -> Self {
+        let manifests = graph
+            .packages
+            .values()
+            .filter_map(|pkg| match &pkg.local_source {
+                Some(local @ (LocalSource::Link(_) | LocalSource::Directory(_))) => {
+                    Some(npm_file_dep_path(&local.path_posix()))
+                }
+                _ => None,
+            })
+            .filter(|path| !graph.importers.contains_key(path))
+            .filter_map(|path| {
+                let manifest = aube_manifest::PackageJson::from_path(
+                    &project_dir.join(&path).join("package.json"),
+                )
+                .ok()?;
+                Some((path, manifest))
+            })
+            .collect();
+        let mut aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for dep in graph.importers.values().flatten() {
+            if let Some(local @ (LocalSource::Link(_) | LocalSource::Directory(_))) = graph
+                .packages
+                .get(&dep.dep_path)
+                .and_then(|pkg| pkg.local_source.as_ref())
+            {
+                aliases
+                    .entry(npm_file_dep_path(&local.path_posix()))
+                    .or_default()
+                    .insert(dep.name.clone());
+            }
+        }
+        let fresh = !lockfile.exists();
+        let reach = |excluded: &[DepType]| -> BTreeSet<String> {
+            reached_direct_deps(graph, file_links, excluded)
+                .into_iter()
+                .filter_map(
+                    |dep| match graph.packages.get(&dep.dep_path)?.local_source {
+                        Some(ref local @ (LocalSource::Link(_) | LocalSource::Directory(_))) => {
+                            Some(npm_file_dep_path(&local.path_posix()))
+                        }
+                        _ => None,
+                    },
+                )
+                .collect()
+        };
+        Self {
+            manifests,
+            aliases,
+            fresh,
+            any: reach(&[]),
+            non_dev: reach(&[DepType::Dev]),
+            non_optional: reach(&[DepType::Optional]),
+            production: reach(&[DepType::Dev, DepType::Optional]),
+        }
+    }
+
+    /// `(dev, optional, devOptional)` for the directory at `path`.
+    fn flags(&self, path: &str) -> (bool, bool, bool) {
+        if !self.any.contains(path) {
+            return (false, false, false);
+        }
+        let dev = !self.non_dev.contains(path);
+        let optional = !self.non_optional.contains(path);
+        let dev_optional = !self.production.contains(path) && !dev && !optional;
+        (dev, optional, dev_optional)
+    }
+
+    fn entry<'a>(
+        &'a self,
+        path: &str,
+        name: &'a str,
+        version: Option<&'a str>,
+        manifest: Option<&'a aube_manifest::PackageJson>,
+    ) -> WriteNpmPackage<'a> {
+        let name = manifest.and_then(|m| m.name.as_deref()).unwrap_or(name);
+        let dir_name = path.rsplit('/').next().unwrap_or(path);
+        // npm names the entry when the package goes by another name than its
+        // directory. Building a lockfile from nothing, it also does when a link
+        // to the directory uses another name, and drops that on its next write.
+        let renamed = name != dir_name
+            || self.fresh
+                && self
+                    .aliases
+                    .get(path)
+                    .is_some_and(|aliases| aliases.iter().any(|alias| alias != name));
+        let (dev, optional, dev_optional) = self.flags(path);
+        let mut entry = WriteNpmPackage {
+            name: renamed.then_some(name),
+            version,
+            dev,
+            optional,
+            dev_optional,
+            ..Default::default()
+        };
+        // The rest of what npm copies from the directory's `package.json`.
+        if let Some(manifest) = manifest {
+            (entry.license, entry.bin) = root_manifest_metadata(manifest);
+            entry.engines = borrow_map(&manifest.engines);
+            entry.peer_dependencies = borrow_map(&manifest.peer_dependencies);
+            if let Some(meta) = manifest
+                .extra
+                .get("peerDependenciesMeta")
+                .and_then(|meta| meta.as_object())
+            {
+                entry.peer_dependencies_meta = meta
+                    .iter()
+                    .map(|(peer, meta)| {
+                        let optional = meta
+                            .get("optional")
+                            .and_then(|optional| optional.as_bool())
+                            .unwrap_or(false);
+                        (peer.as_str(), WriteNpmPeerDepMeta { optional })
+                    })
+                    .collect();
+            }
+        }
+        entry
+    }
+}
+
+/// The direct dependencies npm counts as reached from the root without
+/// crossing an edge of the `excluded` types. A member's are roots of their
+/// own. A `file:` directory's are reached only through an edge that reaches
+/// the directory, so a directory only a devDependency reaches makes its own
+/// dependencies dev too, as npm flags them.
+fn reached_direct_deps<'g>(
+    graph: &'g LockfileGraph,
+    file_links: &BTreeSet<&'g str>,
+    excluded: &[DepType],
+) -> Vec<&'g DirectDep> {
+    let mut queue: Vec<&str> = graph
+        .importers
+        .keys()
+        .map(String::as_str)
+        .filter(|path| !file_links.contains(path))
+        .collect();
+    let mut seen: BTreeSet<&str> = queue.iter().copied().collect();
+    let mut reached = Vec::new();
+    while let Some(importer) = queue.pop() {
+        for dep in graph.importers.get(importer).into_iter().flatten() {
+            if excluded.contains(&dep.dep_type) {
+                continue;
+            }
+            reached.push(dep);
+            if let Some(target) = graph.link_importer(dep)
+                && file_links.contains(target)
+                && seen.insert(target)
+            {
+                queue.push(target);
+            }
+        }
+    }
+    reached
+}
+
+/// The name an importer other than the root goes by: its `package.json`'s,
+/// else a link package's at its path. A member some project also links under
+/// an alias has a link package of each name, so a link alone cannot tell.
+fn importer_name<'a>(
+    graph: &'a LockfileGraph,
+    member_manifests: &'a BTreeMap<&str, aube_manifest::PackageJson>,
+    importer_path: &str,
+) -> Option<&'a str> {
+    member_manifests
+        .get(importer_path)
+        .and_then(|manifest| manifest.name.as_deref())
+        .or_else(|| {
+            workspace_package_for_importer(graph, importer_path).map(|pkg| pkg.name.as_str())
+        })
+}
+
 fn workspace_package_for_importer<'a>(
     graph: &'a LockfileGraph,
     importer_path: &str,
@@ -921,28 +1298,245 @@ fn workspace_package_for_importer<'a>(
     })
 }
 
+/// `npm ci` installs nothing under a `file:` directory linked from inside
+/// another linked directory, so npm places what such a directory installs in
+/// the outermost importer holding it, `host`, where Node still finds it, as
+/// long as nothing else resolves differently: the host, the directories inside
+/// it and the packages under them may each resolve a moved name only as
+/// before or to the version they depend on. Moves each of `importer`'s
+/// top-level packages, with its subtree, into the host on those terms, until
+/// none moves, since a package can follow only once what it resolves from
+/// has. What cannot move stays in the importer's `node_modules`, as with npm.
+///
+/// `links` holds every link record, by path, as `link:<resolved>`: a link
+/// takes its path as a package does, and an importer's link dependency must
+/// resolve to the same record afterwards.
+fn hoist_into_host(
+    placed: &mut BTreeMap<String, String>,
+    links: &BTreeMap<String, String>,
+    graph: &LockfileGraph,
+    canonical: &BTreeMap<String, &LockedPackage>,
+    importer: &str,
+    host: &str,
+    mut tops: BTreeSet<String>,
+) {
+    let scope = format!("{host}/");
+    // What each importer and package in the host resolves each of its
+    // dependencies to, beside the version it depends on. A link dependency
+    // wants no version, so it may only resolve as before.
+    let resolutions = |placed: &BTreeMap<String, String>| {
+        let importers = graph
+            .importers
+            .iter()
+            .filter(|(path, _)| *path == host || path.starts_with(&scope))
+            .flat_map(|(path, deps)| {
+                deps.iter().map(move |dep| {
+                    let wanted = if is_npm_link(graph, dep) {
+                        String::new()
+                    } else {
+                        super::canonical_key_from_dep_path(&dep.dep_path)
+                    };
+                    (path.clone(), dep.name.clone(), wanted)
+                })
+            });
+        let packages = placed
+            .range(scope.clone()..)
+            .take_while(|(path, _)| path.starts_with(&scope))
+            .filter_map(|(path, key)| Some((path, *canonical.get(key)?)))
+            .flat_map(|(path, pkg)| {
+                pkg.dependencies.iter().map(move |(name, value)| {
+                    let wanted = super::child_canonical_key(name, value);
+                    (path.clone(), name.clone(), wanted)
+                })
+            })
+            .filter(|(_, _, wanted)| canonical.contains_key(wanted));
+        importers
+            .chain(packages)
+            .map(|(consumer, name, wanted)| {
+                let resolved = super::layout::resolve_nested_by(&consumer, &name, |path| {
+                    placed.contains_key(path) || links.contains_key(path)
+                })
+                .and_then(|path| placed.get(&path).or_else(|| links.get(&path)).cloned());
+                ((consumer, name), (resolved, wanted))
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut moved = true;
+    while moved {
+        moved = false;
+        for top in tops.clone() {
+            let from = format!("{importer}/node_modules/{top}");
+            let to = format!("{host}/node_modules/{top}");
+            let held = placed.get(&to).or_else(|| links.get(&to)).cloned();
+            let Some(key) = placed.get(&from).cloned() else {
+                tops.remove(&top);
+                continue;
+            };
+            if held.as_ref().is_some_and(|held| *held != key) {
+                continue;
+            }
+            let before = resolutions(placed);
+            let subtree: Vec<(String, String)> = placed
+                .range(from.clone()..)
+                .take_while(|(path, _)| path.starts_with(&from))
+                .filter(|(path, _)| {
+                    path[from.len()..].is_empty() || path[from.len()..].starts_with('/')
+                })
+                .map(|(path, key)| (path.clone(), key.clone()))
+                .collect();
+            for (path, _) in &subtree {
+                placed.remove(path);
+            }
+            // A host already holding the same version serves the importer
+            // as it is, so the importer's copy only goes.
+            let relocated: Vec<String> = if held.is_none() {
+                subtree
+                    .iter()
+                    .map(|(path, key)| {
+                        let path = format!("{to}{}", &path[from.len()..]);
+                        placed.insert(path.clone(), key.clone());
+                        path
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let intact =
+                resolutions(placed)
+                    .into_iter()
+                    .all(|((consumer, name), (resolved, wanted))| {
+                        let consumer = match consumer.strip_prefix(&to) {
+                            Some(rest)
+                                if held.is_none() && (rest.is_empty() || rest.starts_with('/')) =>
+                            {
+                                format!("{from}{rest}")
+                            }
+                            _ => consumer.clone(),
+                        };
+                        resolved.as_ref() == Some(&wanted)
+                            || before
+                                .get(&(consumer, name))
+                                .is_some_and(|(was, _)| *was == resolved)
+                    });
+            if intact {
+                tops.remove(&top);
+                moved = true;
+            } else {
+                for path in relocated {
+                    placed.remove(&path);
+                }
+                placed.extend(subtree);
+            }
+        }
+    }
+}
+
+/// The `file:` directories in `file_links` in the order npm reaches them:
+/// through the links to them, a level at a time from the root and the members
+/// it links, in npm's path collation within a level, and any it cannot reach
+/// last.
+fn file_link_discovery_order<'g>(
+    graph: &'g LockfileGraph,
+    file_links: &BTreeSet<&'g str>,
+) -> Vec<&'g str> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut order = Vec::new();
+    let mut level: BTreeSet<&str> = BTreeSet::from(["."]);
+    while !level.is_empty() {
+        let mut next = BTreeSet::new();
+        let mut ordered: Vec<&str> = level.into_iter().collect();
+        ordered.sort_by(|a, b| aube_util::pkg::locale_compare(a, b));
+        for importer in ordered {
+            if !seen.insert(importer) {
+                continue;
+            }
+            if file_links.contains(importer) {
+                order.push(importer);
+            }
+            // The root links every member, so they are a level below it.
+            if importer == "." {
+                next.extend(
+                    graph
+                        .importers
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|path| *path != "." && !file_links.contains(path)),
+                );
+            }
+            next.extend(
+                graph
+                    .importers
+                    .get(importer)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|dep| graph.link_importer(dep))
+                    .filter(|target| file_links.contains(target) && !seen.contains(target)),
+            );
+        }
+        level = next;
+    }
+    order.extend(file_links.iter().filter(|path| !seen.contains(*path)));
+    order
+}
+
 fn non_link_roots(graph: &LockfileGraph, roots: &[DirectDep]) -> Vec<DirectDep> {
     roots
         .iter()
-        .filter(|dep| {
-            // All three are emitted out of band by `emit_file_dep_links`
-            // as npm's `link: true` pair, and `Link` additionally has no
-            // virtual-store node at all — so none of them belongs in the
-            // hoisted `name@version` tree.
-            !graph.packages.get(&dep.dep_path).is_some_and(|pkg| {
-                matches!(
-                    pkg.local_source,
-                    Some(
-                        LocalSource::Link(_) | LocalSource::Directory(_) | LocalSource::Tarball(_)
-                    )
-                )
-            })
-        })
+        .filter(|dep| !is_npm_link(graph, dep))
         .cloned()
         .collect()
 }
 
-/// npm emits each `file:` local directory/tarball dependency as a pair
+/// Whether npm writes `dep` as a link: a local directory, linked or copied.
+/// Both are emitted out of band, as npm's `link: true` pair, so neither
+/// belongs in the hoisted `name@version` tree.
+fn is_npm_link(graph: &LockfileGraph, dep: &DirectDep) -> bool {
+    graph.packages.get(&dep.dep_path).is_some_and(|pkg| {
+        matches!(
+            pkg.local_source,
+            Some(LocalSource::Link(_) | LocalSource::Directory(_))
+        )
+    })
+}
+
+/// Where npm links each edge to the importer `target`, whose link records
+/// resolve to `resolved`: at the root under the name the edge gives it, unless
+/// something else holds that name there, when npm nests the link in the
+/// dependent's own `node_modules`, as [`emit_file_dep_links`] does for a
+/// directory that is no importer. The root's own links hold the root.
+fn importer_link_paths(
+    graph: &LockfileGraph,
+    target: &str,
+    resolved: &str,
+    placed: &BTreeMap<String, String>,
+    member_links: &BTreeMap<&str, &str>,
+    packages: &BTreeMap<String, WriteNpmPackage>,
+) -> BTreeSet<String> {
+    graph
+        .importers
+        .iter()
+        .flat_map(|(dependent, deps)| deps.iter().map(move |dep| (dependent, dep)))
+        .filter(|(_, dep)| graph.link_importer(dep) == Some(target))
+        .map(|(dependent, dep)| {
+            let root_key = format!("node_modules/{}", dep.name);
+            let taken = dependent != "."
+                && (placed.contains_key(&root_key)
+                    || member_links
+                        .get(dep.name.as_str())
+                        .is_some_and(|member| *member != target)
+                    || packages
+                        .get(&root_key)
+                        .is_some_and(|entry| entry.resolved.as_deref() != Some(resolved)));
+            if taken {
+                format!("{dependent}/node_modules/{}", dep.name)
+            } else {
+                root_key
+            }
+        })
+        .collect()
+}
+
+/// npm emits each `file:` local directory dependency as a pair
 /// of `packages` entries:
 ///
 /// ```json
@@ -986,6 +1580,7 @@ fn non_link_roots(graph: &LockfileGraph, roots: &[DirectDep]) -> Vec<DirectDep> 
 /// every later `--frozen-lockfile` with `manifest adds <name>@link:…`.
 fn emit_file_dep_links<'a>(
     graph: &'a LockfileGraph,
+    links: &'a LinkEntries,
     roots: &[DirectDep],
     importer_path: &str,
     root_claimed: &BTreeSet<String>,
@@ -996,25 +1591,22 @@ fn emit_file_dep_links<'a>(
             continue;
         };
         let resolved = match &pkg.local_source {
-            Some(LocalSource::Link(path))
-                if graph.importers.contains_key(&*path.to_string_lossy()) =>
-            {
-                continue;
+            Some(local @ (LocalSource::Directory(_) | LocalSource::Link(_))) => {
+                npm_file_dep_path(&local.path_posix())
             }
-            Some(
-                local
-                @ (LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Link(_)),
-            ) => npm_file_dep_path(&local.path_posix()),
             _ => continue,
         };
-        packages.insert(
-            resolved.clone(),
-            WriteNpmPackage {
-                name: Some(pkg.name.as_str()),
-                version: Some(pkg.version.as_str()),
-                ..Default::default()
-            },
-        );
+        if graph.link_importer(dep).is_some() {
+            continue;
+        }
+        let manifest = links.manifests.get(&resolved);
+        let mut entry = links.entry(&resolved, &pkg.name, Some(&pkg.version), manifest);
+        if let Some(manifest) = manifest {
+            entry.dependencies = npm_dependencies(manifest);
+            entry.dev_dependencies = borrow_map(&manifest.dev_dependencies);
+            entry.optional_dependencies = borrow_map(&manifest.optional_dependencies);
+        }
+        packages.insert(resolved.clone(), entry);
 
         // npm hoists the first target to the root and NESTS a conflicting
         // one under the importer that wants it, which is the only way the
@@ -1178,6 +1770,62 @@ fn reachable_without(
     }
     out
 }
+/// `bin` entries as npm writes them (`npm-normalize-package-bin`): each name
+/// is the last segment of its path, and each target a path from the package
+/// root with `.`, `..` and empty segments resolved. An entry where either
+/// comes out empty is dropped.
+pub(super) fn npm_bin<'s>(
+    entries: impl IntoIterator<Item = (&'s str, &'s str)>,
+) -> BTreeMap<Cow<'s, str>, Cow<'s, str>> {
+    entries
+        .into_iter()
+        .filter_map(|(name, target)| {
+            let name = name
+                .split(['/', '\\', ':'])
+                .rfind(|segment| !segment.is_empty())?;
+            let name = path_from_root(name)?;
+            Some((name, path_from_root(target)?))
+        })
+        .collect()
+}
+
+/// `path.join('/', path).slice(1)` over a path with either separator.
+fn path_from_root(path: &str) -> Option<Cow<'_, str>> {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let mut joined = segments.join("/");
+    if path.ends_with(['/', '\\']) {
+        joined.push('/');
+    }
+    Some(if joined == path {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(joined)
+    })
+}
+
+/// `manifest`'s `dependencies` as npm reads them, without a name its
+/// `optionalDependencies` also declares.
+fn npm_dependencies(manifest: &aube_manifest::PackageJson) -> BTreeMap<&str, &str> {
+    manifest
+        .dependencies
+        .iter()
+        .filter(|(name, _)| !manifest.optional_dependencies.contains_key(*name))
+        .map(|(name, spec)| (name.as_str(), spec.as_str()))
+        .collect()
+}
+
 fn borrow_map(m: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
     m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
 }
