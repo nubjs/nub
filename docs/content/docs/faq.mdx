@@ -179,7 +179,9 @@ Nub loads your `.env` files into the environment before Node starts. Highest pre
 .env
 ```
 
-The mode comes from `APP_ENV`, not `NODE_ENV`, and `APP_ENV=test` skips `.env.local`. Automatic files expand `${VAR}` references; a file passed with `--env-file` loads verbatim, as on Node. See [Environment variables](/docs/runtime/env).
+The mode comes from `APP_ENV`. When it is unset, `NODE_ENV` sets the mode, but only for `development`, `production`, or `test`.
+
+Test mode skips `.env.local`. Automatic files expand `${VAR}` references; a file passed with `--env-file` loads verbatim, as on Node. See [Environment files](/docs/runtime/env).
 
 ### Does it replace `nodemon` / `tsx watch`?
 
@@ -301,7 +303,12 @@ Nub adds no APIs that your code imports or calls, so the code itself does not de
 
 ### Does Nub add anything to my `package.json` or `tsconfig.json`?
 
-Nub writes only the standard `packageManager` and `devEngines.packageManager` fields: when you run `nub pm use` or `nub pm pin`, and on the first `nub install` in a project with no lockfile. Otherwise it reads the standard `package.json` fields the way Node, npm, pnpm, and yarn read them:
+Nub writes only standard fields to `package.json`, never a `"nub"` field:
+
+- **Commands meant to change it** — for example, `nub add`, `nub approve-builds`, `nub patch-commit`, and `nub pm use` write the fields they manage.
+- **One automatic write** — the first install or dependency command in a project no other package manager has set up records Nub in `devEngines.packageManager`. See [Switching to Nub](/docs/install#switching-to-nub).
+
+Otherwise it reads the standard `package.json` fields the way Node, npm, pnpm, and yarn read them:
 
 ```text
 scripts
