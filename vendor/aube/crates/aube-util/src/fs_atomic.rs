@@ -44,6 +44,12 @@ pub fn sibling_tempdir(final_path: &Path) -> PathBuf {
     }
 }
 
+/// `std::fs::rename`, retrying the errors Windows reports while another process
+/// (an antivirus scan, the indexer) briefly holds either path.
+///
+/// A failed rename is an error even when `dst` exists. Only the caller knows
+/// whether an existing destination means another writer published the same
+/// content (a content-addressed store) or that its own write did not land.
 pub fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
     const MAX_ATTEMPTS: u32 = 5;
     let mut backoff_ms = 20u64;
@@ -52,10 +58,6 @@ pub fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
             Ok(()) => return Ok(()),
             Err(err) => {
                 if !is_transient(&err) || attempt == MAX_ATTEMPTS - 1 {
-                    if dst.exists() {
-                        let _ = std::fs::remove_dir_all(src).or_else(|_| std::fs::remove_file(src));
-                        return Ok(());
-                    }
                     return Err(err);
                 }
                 thread::sleep(Duration::from_millis(backoff_ms));
@@ -105,7 +107,7 @@ pub fn atomic_write_with_permissions(
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
-        if let Some(mode) = permissions {
+        if let Some(mode) = permissions.clone() {
             // Best effort, and deliberately not `?`: a filesystem that will not
             // carry the mode must still get the content, which is what a caller
             // re-applying it afterwards also ended up with. Failing the write
@@ -129,9 +131,28 @@ pub fn atomic_write_with_permissions(
         Ok(()) => Ok(()),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
+            // A file the rename cannot replace still takes the bytes in place, as
+            // npm writes every file: one bind-mounted into a container (EBUSY),
+            // or held open on Windows without delete sharing. Not atomic, but the
+            // alternative is to lose the write.
+            if final_path.is_file() && write_in_place(final_path, bytes, permissions).is_ok() {
+                return Ok(());
+            }
             Err(e)
         }
     }
+}
+
+fn write_in_place(
+    path: &Path,
+    bytes: &[u8],
+    permissions: Option<std::fs::Permissions>,
+) -> io::Result<()> {
+    std::fs::write(path, bytes)?;
+    if let Some(mode) = permissions {
+        let _ = std::fs::set_permissions(path, mode);
+    }
+    Ok(())
 }
 
 /// Outcome of a `write_excl` attempt. `Created` means our bytes
@@ -268,6 +289,43 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, b"first");
         atomic_write(&path, b"second")?;
         assert_eq!(std::fs::read(&path)?, b"second");
+        Ok(())
+    }
+
+    /// The rename used to report success whenever the destination existed,
+    /// so a write that never landed looked like one that did.
+    #[test]
+    fn a_write_that_cannot_land_is_an_error() -> io::Result<()> {
+        let dir = tempdir()?;
+        let occupied = dir.join("package.json");
+        std::fs::create_dir(&occupied)?;
+        let err = atomic_write(&occupied, b"{}").expect_err("nothing was written");
+        assert!(occupied.is_dir(), "{err}");
+        assert_eq!(
+            std::fs::read_dir(&dir)?.count(),
+            1,
+            "the staged file is gone"
+        );
+        Ok(())
+    }
+
+    /// Windows refuses a rename over a file another process holds open without
+    /// delete sharing, as editors and scanners do. Its bytes are still writable.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_open_without_delete_sharing_still_takes_the_write() -> io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        let dir = tempdir()?;
+        let path = dir.join("package.json");
+        std::fs::write(&path, b"before")?;
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)?;
+        atomic_write(&path, b"after")?;
+        assert_eq!(std::fs::read(&path)?, b"after");
         Ok(())
     }
 
