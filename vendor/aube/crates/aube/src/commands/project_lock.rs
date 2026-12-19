@@ -1,4 +1,4 @@
-use aube_util::tree_lock::{Attempt, LockToken, TreeLock};
+use aube_util::tree_lock::{Attempt, LockToken, TreeLock, shared_lock_path};
 use miette::miette;
 use std::path::{Path, PathBuf};
 
@@ -47,9 +47,9 @@ impl Drop for ProjectLock {
 /// Take an advisory lock on the current project's `node_modules/`.
 ///
 /// The lock is keyed off the canonical path of `node_modules` (hashed into
-/// `$TMPDIR/fslock/`), so multiple `aube` invocations against the same
-/// project — even via different relative paths or symlinks — serialize
-/// correctly.
+/// `$TMPDIR/fslock/`, where released versions look too), so multiple `aube`
+/// invocations against the same project — even via different relative paths or
+/// symlinks, and by different users — serialize correctly.
 ///
 /// Returns a no-op guard when `AUBE_NO_LOCK` is active. A command that chains
 /// into another one in this process must pass the returned guard along rather
@@ -87,9 +87,7 @@ fn take_project_lock_enabled(
     project_dir: std::path::PathBuf,
 ) -> miette::Result<ProjectLock> {
     let nm_path = super::project_modules_dir(cwd);
-    let path = std::env::temp_dir()
-        .join("fslock")
-        .join(xx::hash::hash_to_str(&nm_path));
+    let path = shared_lock_path(&std::env::temp_dir(), &xx::hash::hash_to_str(&nm_path));
     let (lock, nested) =
         lock_tree(&path).map_err(|e| miette!("failed to acquire project lock: {e}"))?;
     aube_scripts::hold_lock(lock.token());
