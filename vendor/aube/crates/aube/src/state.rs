@@ -2536,12 +2536,12 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     hasher.update(b"\0");
     let cache_dir = crate::commands::resolved_cache_dir_with_ctx(project_dir, &ctx);
     hasher.update(b"cache_dir=");
-    hasher.update(cache_dir.as_os_str().as_encoded_bytes());
+    hasher.update(hashed_path(&cache_dir).as_os_str().as_encoded_bytes());
     hasher.update(b"\0");
     let store_dir = crate::commands::resolved_store_dir_with_ctx(project_dir, &ctx);
     hasher.update(b"store_dir=");
     if let Some(store_dir) = store_dir {
-        hasher.update(store_dir.as_os_str().as_encoded_bytes());
+        hasher.update(hashed_path(&store_dir).as_os_str().as_encoded_bytes());
     }
     hasher.update(b"\0");
     let lockfile_enabled = aube_settings::resolved::lockfile(&ctx);
@@ -2724,7 +2724,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
             paths.push(home.join(".npmrc"));
         }
         for path in &paths {
-            hasher.update(path.as_os_str().as_encoded_bytes());
+            hasher.update(hashed_path(path).as_os_str().as_encoded_bytes());
             hasher.update(b"\x1f");
             if let Ok(bytes) = std::fs::read(path) {
                 hasher.update(&bytes);
@@ -2746,7 +2746,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     if let Some(path) =
         crate::pnpmfile::detect(project_dir, None, ws_config.pnpmfile_path.as_deref())
     {
-        hasher.update(path.as_os_str().as_encoded_bytes());
+        hasher.update(hashed_path(&path).as_os_str().as_encoded_bytes());
         hasher.update(b"\x1f");
         if let Ok(bytes) = std::fs::read(&path) {
             hasher.update(&bytes);
@@ -2871,6 +2871,29 @@ fn hash_release_age_settings(hasher: &mut blake3::Hasher, ctx: &aube_settings::R
     let minimum_release_age_strict = aube_settings::resolved::minimum_release_age_strict(ctx)
         || aube_settings::resolved::paranoid(ctx);
     hasher.update(format!("minimum_release_age_strict={minimum_release_age_strict}\0").as_bytes());
+}
+
+/// A path as the filesystem names it, so that two spellings of one place hash
+/// alike. One project sees both: `add` and the other verbs that lock the project
+/// install from its canonical directory (`\\?\C:\Users\...` on Windows), a
+/// plain install from the path it was given, and an install run from a script
+/// under busybox sees `HOME` spelled with forward slashes. The deepest existing
+/// ancestor is resolved, so a file that does not exist yet keeps one spelling.
+fn hashed_path(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return missing.iter().rev().fold(real, |dir, name| dir.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
 }
 
 fn hash_file(path: &Path) -> String {
@@ -4268,6 +4291,25 @@ mod tests {
             hash_settings(&dir, &[]),
             "removing the pnpmfile must restore the baseline hash"
         );
+    }
+
+    /// `add` installs from the project lock's canonical directory and a plain
+    /// install from the path it was given. On Windows the two never match
+    /// (`\\?\C:\...`); a symlink to the project is the same split on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn settings_hash_is_the_same_for_two_spellings_of_one_project() {
+        let _lock = crate::pnpmfile::default_gate_lock();
+        let dir = temp_project_dir("settings-hash-spelling");
+        std::fs::write(dir.join("package.json"), r#"{"name":"x"}"#).unwrap();
+        std::fs::write(dir.join(".npmrc"), "node-linker=isolated\n").unwrap();
+        let link = dir.with_file_name(format!(
+            "{}-link",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(hash_settings(&dir, &[]), hash_settings(&link, &[]));
     }
 
     #[test]
