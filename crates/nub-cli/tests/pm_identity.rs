@@ -513,6 +513,15 @@ fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
             std::fs::read_to_string(dir.join("package.json")).unwrap(),
             manifest
         );
+        // A verb that never writes the project lockfile is not refused: bare
+        // `link` only registers the package in the global link registry.
+        if cfg!(unix) {
+            let (_, stderr, code) = run(&dir, &["link"]);
+            assert!(
+                code == 0 && stderr.contains("Linked"),
+                "{yarnrc:?}: {stderr}"
+            );
+        }
     }
 
     // `nub ci` from a member refuses before cleaning the root's tree.

@@ -934,15 +934,6 @@ fn engine_session_inner(
     // materially different on-disk layout than yarn's. Install-family only
     // (`noise == Warn`); read-only PM commands don't reach here.
     if noise == ConfigScopeNoise::Warn {
-        // A Yarn project with no yarn.lock yet is refused first, for every
-        // install-family verb: the PnP refusal's `nodeLinker` remedy would only
-        // lead here, and `ci` would otherwise clean `node_modules` before failing.
-        if let Some(fresh_yarn) = detected
-            .as_ref()
-            .filter(|d| d.fresh && matches!(d.kind, LockfileKind::Yarn | LockfileKind::YarnBerry))
-        {
-            return Err(install_family::fresh_yarn_refusal(fresh_yarn));
-        }
         pnp_fatal_if_requested(detected.as_ref(), &cwd)?;
     }
     // Truly-fresh = no PM-preference signal anywhere (no lockfile, no
@@ -2318,7 +2309,7 @@ fn resolve_identity_walk_up(
         }
     }
     // A Yarn project before its first `yarn install`: an install would create
-    // yarn.lock, so session build refuses it exactly as it refuses a
+    // yarn.lock, so the yarn write gate refuses it exactly as it refuses a
     // declared-yarn project with no yarn.lock yet.
     Ok(yarn_config_root.map(|dir| DetectedLockfile {
         kind: LockfileKind::YarnBerry,
@@ -3005,6 +2996,13 @@ fn pnp_fatal_if_requested(detected: Option<&DetectedLockfile>, cwd: &Path) -> Re
     else {
         return Ok(());
     };
+    // With no yarn.lock there is no Yarn layout to diverge from. The verbs that
+    // would create one refuse in the yarn write gate, whose remedy is the right
+    // one; this one's `nodeLinker` advice would only lead into it, and a verb
+    // that never touches the lockfile (`add -g`, bare `link`) has nothing to refuse.
+    if detected.is_some_and(|d| d.fresh) {
+        return Ok(());
+    }
     let root = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
     if effective_yarn_node_linker(root, cwd, kind == LockfileKind::YarnBerry).as_deref()
         == Some("pnp")
