@@ -486,6 +486,56 @@ fn a_fresh_declared_yarn_project_hits_the_write_gate_not_a_pnpm_lockfile() {
     );
 }
 
+/// A `.yarnrc.yml` beside `package.json` is a Yarn project before its first
+/// `yarn install`, so the first `nub install` refuses as for a declared-yarn
+/// one: through the write gate, or as PnP under Berry's default linker. It
+/// never writes a `nub.lock` that no declaration accompanies.
+#[test]
+fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
+    let manifest = r#"{"name":"app","version":"1.0.0","dependencies":{"is-number":"7.0.0"}}"#;
+    for (yarnrc, refusal) in [
+        ("nodeLinker: node-modules\n", "its .yarnrc.yml makes this a Yarn project"),
+        ("enableTelemetry: false\n", "ERR_NUB_PNP_UNSUPPORTED"),
+    ] {
+        let dir = project("yarnrc-fresh", manifest);
+        std::fs::write(dir.join(".yarnrc.yml"), yarnrc).unwrap();
+        let (_, stderr, code) = run(&dir, &["install"]);
+        assert_ne!(code, 0, "{yarnrc:?} must refuse the first install");
+        assert!(stderr.contains(refusal), "{yarnrc:?}: {stderr}");
+        for written in ["nub.lock", "pnpm-lock.yaml", "yarn.lock", "node_modules"] {
+            assert!(!dir.join(written).exists(), "{yarnrc:?} wrote {written}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("package.json")).unwrap(),
+            manifest
+        );
+    }
+}
+
+/// A lockfile or `.yarnrc.yml` in an ancestor with no `package.json` (a stray
+/// `~/nub.lock`, Yarn's user-global `~/.yarnrc.yml`) belongs to no project, so
+/// the fresh project below it is still Nub's: `nub.lock` plus the declaration.
+#[test]
+fn signal_files_in_a_bare_ancestor_leave_the_first_install_nubs() {
+    for stray in [".yarnrc.yml", "nub.lock", "package-lock.json"] {
+        let parent = project("bare-ancestor", "{}");
+        std::fs::remove_file(parent.join("package.json")).unwrap();
+        std::fs::write(parent.join(stray), "\n").unwrap();
+        let dir = parent.join("app");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"app","version":"1.0.0"}"#).unwrap();
+        std::fs::write(dir.join(".npmrc"), "registry=http://127.0.0.1:1/\n").unwrap();
+        let (_, stderr, code) = run(&dir, &["install"]);
+        assert_eq!(code, 0, "{stray}: {stderr}");
+        assert!(dir.join("nub.lock").is_file(), "{stray}: no nub.lock");
+        let manifest = std::fs::read_to_string(dir.join("package.json")).unwrap();
+        assert!(
+            manifest.contains(r#""name": "nub""#),
+            "{stray}: no devEngines.packageManager declaration in {manifest}"
+        );
+    }
+}
+
 /// The nub.lock rows (two-mode model, the maintainer 2026-06-10): the generically
 /// named `nub.lock` (the engine's canonical slot under nub's filename
 /// toggle) IS nub identity — alone it resolves and installs in place; beside

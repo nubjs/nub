@@ -1079,13 +1079,15 @@ fn run_patch_remove(typed: &str, args: &[String]) -> Result<i32> {
 fn patch_chained_install_yarn_gate(typed: &str, session: &EngineSession) -> Result<()> {
     if yarn_detected(session) {
         let detected = session.detected.as_ref().expect("yarn implies detection");
-        // Declared yarn, no yarn.lock yet: the chained install would create
-        // one — the gated write (same guard as run_install's fresh arm).
+        // A Yarn project with no yarn.lock yet: the chained install would
+        // create one — the gated write (same guard as run_install's fresh arm).
         if detected.fresh {
             return Err(yarn_gate_error(
                 typed,
-                "this project declares yarn but has no yarn.lock yet — the chained \
-                 install would create it",
+                &format!(
+                    "{} — the chained install would create it",
+                    fresh_yarn_reason(detected)
+                ),
                 "yarn install",
             ));
         }
@@ -1279,6 +1281,18 @@ fn yarn_gate_error(verb: &str, reason: &str, remedy: &str) -> anyhow::Error {
          \x20\x20that would rewrite it are blocked. Run it with yarn directly:\n\
          \x20\x20\x20\x20{remedy}"
     )
+}
+
+/// What makes a lockfile-less project Yarn's, for the fresh arm of the gate.
+/// A `.yarnrc.yml` alone is a weaker claim than a declaration, so that
+/// message also names the one command that hands the project to Nub instead.
+fn fresh_yarn_reason(detected: &super::DetectedLockfile) -> &'static str {
+    if aube_lockfile::declared_package_manager(&detected.dir).is_some() {
+        "this project declares yarn but has no yarn.lock yet"
+    } else {
+        "its .yarnrc.yml makes this a Yarn project, and it has no yarn.lock yet \
+         (`nub pm use nub` makes it a Nub project instead)"
+    }
 }
 
 /// `yarn <verb> <packages…>` remedy line for the gate message.
@@ -1513,14 +1527,16 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     let yarn = yarn_detected(&session);
     if yarn {
         let detected = session.detected.as_ref().expect("yarn implies detection");
-        // A declared-yarn project with NO yarn.lock yet (identity resolution's
-        // DeclaredFresh): the first install would *create* yarn.lock, which is
-        // exactly the write the gate exists to block.
+        // A Yarn project with NO yarn.lock yet (declared, or a `.yarnrc.yml`
+        // beside the manifest): the first install would *create* yarn.lock,
+        // which is exactly the write the gate exists to block.
         if detected.fresh {
             return Err(yarn_gate_error(
                 "install",
-                "this project declares yarn but has no yarn.lock yet — a fresh install \
-                 would create it",
+                &format!(
+                    "{} — a fresh install would create it",
+                    fresh_yarn_reason(detected)
+                ),
                 "yarn install",
             ));
         }
@@ -1610,17 +1626,6 @@ fn stamp_virgin_dev_engines(cwd: &Path) {
     let Some(root) = find_manifest_root(cwd) else {
         return;
     };
-    // Defensive symmetric-brand-boundary guard. The `truly_fresh` gate derives
-    // virginity from aube's lockfile detection, which does NOT recognize two
-    // foreign PM signals: bun's pre-1.2 BINARY lockfile `bun.lockb` (only the
-    // text `bun.lock` is a detection candidate) and a lone yarn-berry
-    // `.yarnrc.yml` config with no `yarn.lock` yet. Without this re-check a nub
-    // `devEngines.packageManager` stamp could land in a bun/yarn-owned project —
-    // exactly the brand imposition the virgin predicate forbids. Walk up like
-    // `is_truly_fresh_project` does for pnpm-named files, and bail on a hit.
-    if dir_walk_up_has_any(cwd, &["bun.lockb", ".yarnrc.yml"]) {
-        return;
-    }
     // Stamp ONLY when this op wrote nub's OWN canonical (neutral) lockfile. The
     // stamp's whole purpose is to supply the PM signal that nub's UNBRANDED
     // lockfile otherwise withholds; when a virgin project resolves to a FOREIGN
@@ -1649,21 +1654,6 @@ fn stamp_virgin_dev_engines(cwd: &Path) {
             );
         }
     });
-}
-
-/// Bounded ancestor walk (inclusive, 16 levels like the identity/manifest
-/// walk-ups) testing whether any directory carries one of `names`.
-fn dir_walk_up_has_any(cwd: &Path, names: &[&str]) -> bool {
-    let mut dir = cwd.to_path_buf();
-    for _ in 0..16 {
-        if names.iter().any(|n| dir.join(n).exists()) {
-            return true;
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    false
 }
 
 /// FAIL LOUD if `offline_active` and the session's yarn project configures a
@@ -2719,29 +2709,6 @@ mod tests {
         assert!(
             !written.contains("devEngines"),
             "a foreign-format lockfile must not get a nub stamp: {written:?}"
-        );
-    }
-
-    /// Symmetric brand boundary: a foreign PM signal aube's detection misses
-    /// (`bun.lockb`, pre-1.2 bun) still blocks the stamp, so nub never imposes
-    /// its `devEngines` marker on a bun-owned project.
-    #[test]
-    fn virgin_stamp_skips_an_undetected_foreign_lockfile() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("package.json"),
-            "{\n  \"name\": \"app\"\n}\n",
-        )
-        .unwrap();
-        seed_nub_lockfile(dir.path()); // isolate the bun.lockb guard, not the no-lockfile path
-        std::fs::write(dir.path().join("bun.lockb"), b"\0bun").unwrap();
-
-        stamp_virgin_dev_engines(dir.path());
-
-        let written = std::fs::read_to_string(dir.path().join("package.json")).unwrap();
-        assert!(
-            !written.contains("devEngines"),
-            "a bun.lockb project must not be stamped: {written:?}"
         );
     }
 }
