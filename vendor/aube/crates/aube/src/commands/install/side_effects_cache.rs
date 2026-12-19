@@ -316,8 +316,10 @@ impl SideEffectsCacheEntry {
         let Some(path) = self.path().filter(|path| path.is_dir()) else {
             return Ok(SideEffectsCacheRestore::Miss);
         };
-        self.set_aside(package_dir)?;
-        copy_dir(&path, package_dir, CopyMode::HardlinkOrCopy).wrap_err_with(|| {
+        // Copied beside the package and renamed in: other projects read this
+        // directory of the shared store meanwhile, and must find it whole.
+        let staged = beside_marker(&self.record.marker_path, "restoring");
+        copy_dir(&path, &staged, CopyMode::HardlinkOrCopy).wrap_err_with(|| {
             format!(
                 "failed to restore side effects cache from {}",
                 path.display()
@@ -333,7 +335,9 @@ impl SideEffectsCacheEntry {
         // was — so this belongs after the restore rather than once when
         // the entry is written. Walk-driven because this output was
         // never in a package index. No-op off macOS.
-        aube_linker::strip_quarantine_from_tree(package_dir);
+        aube_linker::strip_quarantine_from_tree(&staged);
+        self.set_aside(package_dir)?;
+        rename_dir(&staged, package_dir)?;
         self.record_built(package_dir)?;
         tracing::debug!("side-effects-cache: restored {}", path.display());
         Ok(SideEffectsCacheRestore::Restored)
@@ -1064,6 +1068,39 @@ mod tests {
             assert!(entry(&root, &pkg, None).already_applied);
             assert!(pkg.join("built").exists());
         }
+    }
+
+    /// Other projects read a package of the shared store while a restore runs, so
+    /// the package stays whole until the restored copy is complete.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_that_stops_part_way_leaves_the_package_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = package_fixture(dir.path());
+        let root = dir.path().join("cache");
+        let built = entry(&root, &pkg, None);
+        built.begin_build(&pkg).unwrap();
+        std::fs::write(pkg.join("built"), "").unwrap();
+        built.save(&pkg, false).unwrap();
+        std::fs::remove_file(side_effects_marker_path(&pkg, "p").unwrap()).unwrap();
+        std::fs::remove_file(pkg.join("built")).unwrap();
+        // Copied before `package.json`, and unreadable, so the copy stops there.
+        let unreadable = built.path().unwrap().join("a");
+        std::fs::create_dir(&unreadable).unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&unreadable).is_ok() {
+            return; // root reads it anyway
+        }
+
+        let stopped = entry(&root, &pkg, None).restore_if_available(&pkg);
+        assert!(stopped.is_err());
+        assert!(pkg.join("package.json").exists(), "the package is whole");
+
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let restored = entry(&root, &pkg, None).restore_if_available(&pkg).unwrap();
+        assert!(matches!(restored, SideEffectsCacheRestore::Restored));
+        assert!(pkg.join("built").exists() && pkg.join("package.json").exists());
     }
 
     /// Nub links the commands of bundled packages there, before or after the
