@@ -235,7 +235,9 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                         // cache may not write, but it must not restore and
                         // skip the script work either.
                         if aube_settings::resolved::side_effects_cache_readonly(&settings_ctx) {
-                            super::install::SideEffectsCacheConfig::Disabled
+                            super::install::SideEffectsCacheConfig::RunAgain {
+                                node_version: node_version.as_deref(),
+                            }
                         } else {
                             super::install::SideEffectsCacheConfig::SaveOnlyOverwrite(
                                 super::install::SideEffectsCacheLocation {
@@ -245,9 +247,15 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                             )
                         }
                     })
-                    .unwrap_or(super::install::SideEffectsCacheConfig::Disabled),
+                    .unwrap_or(super::install::SideEffectsCacheConfig::RunAgain {
+                        node_version: node_version.as_deref(),
+                    }),
                 &jail_policy,
-                closure.as_ref(),
+                closure.as_ref().map_or(
+                    super::install::BuildCandidates::All,
+                    super::install::BuildCandidates::Only,
+                ),
+                None,
                 selected.as_ref(),
             )
             .await?;

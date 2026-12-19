@@ -326,3 +326,232 @@ fn workspace_add_runs_the_install_stages_of_the_root_and_the_edited_project() {
         ])
     );
 }
+
+/// The outer run holds the project's lock and waits for the script, so a run
+/// inside the script must not wait for that lock. Nor may it start the project's
+/// scripts again, or it would never end.
+#[test]
+fn a_project_script_can_run_nub_in_its_own_project() {
+    for (sub, args) in [
+        (".", r#"["install"]"#),
+        (".", r#"["dedupe"]"#),
+        (".", r#"["add", "-W", "file:./late"]"#),
+        ("packages/a", r#"["install"]"#),
+    ] {
+        let fx = Fixture::new("nested");
+        workspace(&fx);
+        project(&fx.dir.join("packages/a"), "a", serde_json::json!({}));
+        local_dep(&fx.dir.join("late"));
+        std::fs::write(
+            fx.dir.join("log.js"),
+            format!(
+                "const fs = require('fs');\n\
+                 fs.appendFileSync(process.env.LC_LOG, process.env.npm_lifecycle_event + '\\n');\n\
+                 if (process.env.npm_lifecycle_event !== 'postinstall') process.exit(0);\n\
+                 const nested = require('child_process').spawnSync(\n\
+                 process.env.LC_NUB, {args}, {{ cwd: '{sub}', stdio: 'inherit' }});\n\
+                 process.exit(nested.status ?? 1);\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(&fx.log, "").unwrap();
+        let mut outer = fx
+            .command(".", &["install"])
+            .env("LC_NUB", nub_binary())
+            .spawn()
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = outer.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                outer.kill().unwrap();
+                panic!("`nub {args}` in {sub} waits for the install that waits for it");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+
+        assert!(status.success(), "nested {args} in {sub}");
+        let log = std::fs::read_to_string(&fx.log).unwrap();
+        let runs = log.lines().filter(|hook| *hook == "postinstall").count();
+        assert_eq!(runs, 1, "nested {args} in {sub} ran the project's scripts");
+    }
+}
+
+/// The install state describes the last install that finished. One that failed
+/// after it relinked the tree, followed by putting `package.json` back, leaves
+/// that state matching every input while `node_modules` holds the other tree.
+#[test]
+fn an_install_that_failed_is_not_up_to_date_once_its_edit_is_reverted() {
+    let f = Fixture::new("unfinished");
+    let manifest = |dep: &str, postinstall: &str| {
+        serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": { "dep": format!("file:./{dep}") },
+            "scripts": { "postinstall": postinstall, "hi": "echo hi" },
+        })
+        .to_string()
+    };
+    for dep in ["one", "two"] {
+        local_dep(&f.dir.join(dep));
+        std::fs::write(f.dir.join(dep).join("which"), dep).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let out = f.command(".", args).output().expect("failed to spawn nub");
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    };
+    let installed = || std::fs::read_to_string(f.dir.join("node_modules/dep/which")).unwrap();
+
+    std::fs::write(f.dir.join("package.json"), manifest("one", "exit 0")).unwrap();
+    assert!(run(&["install"]).0);
+    let lockfile = std::fs::read(f.dir.join("nub.lock")).unwrap();
+    let (_, settled) = run(&["install"]);
+    assert!(settled.contains("Already up to date"), "control: {settled}");
+
+    std::fs::write(f.dir.join("package.json"), manifest("two", "exit 1")).unwrap();
+    assert!(!run(&["install"]).0, "the postinstall fails");
+    assert_eq!(installed(), "two", "the failed install changed the tree");
+
+    std::fs::write(f.dir.join("package.json"), manifest("one", "exit 0")).unwrap();
+    std::fs::write(f.dir.join("nub.lock"), lockfile).unwrap();
+    let (_, ran) = run(&["run", "hi"]);
+    assert!(ran.contains("did not finish"), "nub run: {ran}");
+    let (_, healed) = run(&["install"]);
+    assert_eq!(installed(), "one", "nub install: {healed}");
+
+    let (_, ran) = run(&["run", "hi"]);
+    assert!(!ran.contains("out of date"), "nub run, healed: {ran}");
+    let (_, settled) = run(&["install"]);
+    assert!(settled.contains("Already up to date"), "healed: {settled}");
+}
+
+/// A `virtualStoreOnly` install links no tree and records none, so it cannot
+/// settle what the install before it left unfinished.
+#[test]
+fn a_store_only_install_does_not_settle_an_unfinished_tree() {
+    let f = Fixture::new("store-only");
+    for dep in ["one", "two"] {
+        local_dep(&f.dir.join(dep));
+        std::fs::write(f.dir.join(dep).join("which"), dep).unwrap();
+    }
+    let write = |file: &str, text: &str| std::fs::write(f.dir.join(file), text).unwrap();
+    let manifest = |dep: &str, postinstall: &str| {
+        write(
+            "package.json",
+            &serde_json::json!({
+                "name": "app",
+                "version": "1.0.0",
+                "private": true,
+                "dependencies": { "dep": format!("file:./{dep}") },
+                "scripts": { "postinstall": postinstall },
+            })
+            .to_string(),
+        );
+    };
+    let install = || f.command(".", &["install"]).output().unwrap();
+    let installed = || std::fs::read_to_string(f.dir.join("node_modules/dep/which")).unwrap();
+
+    manifest("one", "exit 0");
+    assert!(install().status.success());
+    let lockfile = std::fs::read_to_string(f.dir.join("nub.lock")).unwrap();
+
+    manifest("two", "exit 1");
+    assert!(!install().status.success(), "the postinstall fails");
+    assert_eq!(installed(), "two", "the failed install changed the tree");
+    write(".npmrc", "virtualStoreOnly=true\n");
+    let store_only = install();
+    assert!(store_only.status.success(), "{store_only:?}");
+
+    std::fs::remove_file(f.dir.join(".npmrc")).unwrap();
+    manifest("one", "exit 0");
+    write("nub.lock", &lockfile);
+    let healed = install();
+    assert_eq!(installed(), "one", "{healed:?}");
+}
+
+/// A script that installs leaves its own tree, so its own state must stay too.
+/// The outer install's would match the old inputs once the script's edit is
+/// reverted, over a `node_modules` that holds the script's version.
+#[test]
+fn a_tree_that_a_script_changed_keeps_the_state_of_that_change() {
+    for linker in ["isolated", "hoisted"] {
+        let f = Fixture::new("nested-state");
+        for dep in ["one", "two"] {
+            local_dep(&f.dir.join(dep));
+            std::fs::write(f.dir.join(dep).join("which"), dep).unwrap();
+        }
+        std::fs::write(f.dir.join(".npmrc"), format!("node-linker={linker}\n")).unwrap();
+        std::fs::write(
+            f.dir.join("nest.js"),
+            "if (!process.env.LC_NEST) process.exit(0);\n\
+             const args = ['add', 'dep@file:./two'];\n\
+             const nested = require('child_process').spawnSync(\n\
+             process.env.LC_NEST, args, { stdio: 'inherit' });\n\
+             process.exit(nested.status ?? 1);\n",
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": { "dep": "file:./one" },
+            "scripts": { "postinstall": "node nest.js" },
+        });
+        let inputs = ["package.json", "nub.lock"].map(|name| f.dir.join(name));
+        std::fs::write(&inputs[0], manifest.to_string()).unwrap();
+        let install = |nest: bool| {
+            let mut cmd = f.command(".", &["install"]);
+            if nest {
+                cmd.env("LC_NEST", nub_binary());
+            }
+            let out = cmd.output().expect("failed to spawn nub");
+            assert!(out.status.success(), "{linker}: {out:?}");
+            String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+        };
+        let installed = || std::fs::read_to_string(f.dir.join("node_modules/dep/which")).unwrap();
+
+        install(false);
+        let before = inputs.clone().map(|path| std::fs::read(path).unwrap());
+        std::fs::remove_dir_all(f.dir.join("node_modules")).unwrap();
+        install(true);
+        assert_eq!(installed(), "two", "{linker}: the script's install");
+        let settled = install(false);
+        assert!(
+            settled.contains("Already up to date"),
+            "{linker}: {settled}"
+        );
+
+        for (path, text) in inputs.iter().zip(before) {
+            std::fs::write(path, text).unwrap();
+        }
+        let reverted = install(false);
+        assert_eq!(installed(), "one", "{linker}: {reverted}");
+    }
+}
+
+/// Every project's lock is in one directory under the temp directory, which the
+/// first user of the machine may have made for themselves. A directory this user
+/// cannot write to stands in for theirs.
+#[cfg(unix)]
+#[test]
+fn an_install_gets_past_a_lock_directory_it_cannot_write_to() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("foreign-locks");
+    project(&f.dir, "app", serde_json::json!({}));
+    let temp = f.dir.with_file_name("tmp");
+    std::fs::create_dir_all(temp.join("fslock")).unwrap();
+    std::fs::set_permissions(temp.join("fslock"), std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let mut install = f.command(".", &["install"]);
+    let out = install.env("TMPDIR", &temp).output().unwrap();
+
+    assert!(out.status.success(), "{out:?}");
+}

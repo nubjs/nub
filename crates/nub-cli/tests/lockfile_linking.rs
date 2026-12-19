@@ -27,6 +27,8 @@ struct Package {
     source: &'static str,
     /// Has a `postinstall` that writes a `built` file.
     builds: bool,
+    /// The program its `postinstall` runs, when that is another one.
+    postinstall: &'static str,
 }
 
 fn split(spec: &str) -> (&str, &str) {
@@ -83,6 +85,10 @@ impl Registry {
                     "postinstall": "node -e \"require('fs').writeFileSync('built','')\"",
                 });
             }
+            if !pkg.postinstall.is_empty() {
+                manifest["scripts"] = json!({ "postinstall": "node build.js" });
+                std::fs::write(src.join("build.js"), pkg.postinstall).unwrap();
+            }
             std::fs::write(src.join("package.json"), manifest.to_string()).unwrap();
             std::fs::write(src.join("index.js"), pkg.source).unwrap();
             let status = Command::new("tar")
@@ -97,7 +103,7 @@ impl Registry {
                 base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&tarball))
             );
             let path = format!("{name}/-/{name}-{version}.tgz");
-            manifest["hasInstallScript"] = pkg.builds.into();
+            manifest["hasInstallScript"] = (pkg.builds || !pkg.postinstall.is_empty()).into();
             manifest["dist"] = json!({ "tarball": format!("{url}{path}"), "integrity": integrity });
             integrities.insert(pkg.spec, integrity);
             let versions = packuments.entry(name).or_default();
@@ -1589,4 +1595,174 @@ fn a_binding_in_both_dependency_maps_with_no_matching_version_is_skipped() {
             "{lockfile} must not change on a second resolve"
         );
     }
+}
+
+const APP_WITH_ADDON: &str = r#"{
+    "name": "app", "version": "1.0.0", "private": true,
+    "dependencies": { "addon": "1.0.0" }, "allowScripts": { "addon": true }
+}"#;
+
+/// The shared store is a cache. An entry it lost comes back as the package was
+/// published, so its build is owed again though nothing in the project changed.
+#[test]
+fn a_package_put_back_in_the_shared_store_is_built_again() {
+    let registry = Registry::start(&[Package {
+        spec: "addon@1.0.0",
+        builds: true,
+        ..Default::default()
+    }]);
+    for npmrc in ["", "side-effects-cache=false\n"] {
+        let project = registry.project();
+        let registry_line = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{registry_line}{npmrc}"));
+        project.write("package.json", APP_WITH_ADDON);
+        let built = project.dir.join("node_modules/addon/built");
+        project.nub_shared_store(&["install"]);
+        assert!(built.exists(), "control: the build is allowed to run");
+
+        std::fs::remove_dir_all(project.home.join("cache")).unwrap();
+        project.nub_shared_store(&["install"]);
+
+        assert!(built.exists(), "{npmrc:?}: the package was left unbuilt");
+    }
+}
+
+/// The projects build in one directory, the package's in the shared store.
+#[test]
+fn installs_that_need_the_same_build_run_it_once() {
+    let registry = Registry::start(&[Package {
+        spec: "addon@1.0.0",
+        postinstall: "const fs = require('fs');\n\
+                      fs.appendFileSync(process.env.BUILDS, 'start ');\n\
+                      setTimeout(() => {\n\
+                        fs.writeFileSync('built', '');\n\
+                        fs.appendFileSync(process.env.BUILDS, 'end ');\n\
+                      }, 1500);\n",
+        ..Default::default()
+    }]);
+    let log = registry.root.join("builds.log");
+    let projects = [registry.project(), registry.project()];
+    let installs = projects.each_ref().map(|project| {
+        project.write("package.json", APP_WITH_ADDON);
+        project
+            .command(&["install"])
+            .env_remove("CI")
+            .env("BUILDS", &log)
+            .spawn()
+            .unwrap()
+    });
+    for (project, mut install) in projects.iter().zip(installs) {
+        assert!(install.wait().unwrap().success());
+        assert!(project.dir.join("node_modules/addon/built").exists());
+    }
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "start end ");
+}
+
+/// Install scripts that download a file skip the download when the file exists,
+/// so one that a failed build left half written would stay, for every project.
+#[test]
+fn a_build_after_a_failed_one_starts_from_the_package_as_published() {
+    let registry = Registry::start(&[Package {
+        spec: "addon@1.0.0",
+        postinstall: "const fs = require('fs');\n\
+                      if (fs.existsSync('tool')) process.exit(0);\n\
+                      fs.writeFileSync('tool', 'half');\n\
+                      if (process.env.CUT_SHORT) process.exit(1);\n\
+                      fs.writeFileSync('tool', 'whole');\n",
+        ..Default::default()
+    }]);
+    let projects = [registry.project(), registry.project()];
+    for project in &projects {
+        project.write("package.json", APP_WITH_ADDON);
+    }
+    let failed = projects[0]
+        .command(&["install"])
+        .env_remove("CI")
+        .env("CUT_SHORT", "1")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "control: the build fails");
+
+    for project in &projects {
+        project.nub_shared_store(&["install"]);
+        let tool = project.dir.join("node_modules/addon/tool");
+        assert_eq!(std::fs::read_to_string(tool).unwrap(), "whole");
+    }
+}
+
+/// A hoisted tree keeps one directory for a package across its versions, so what
+/// a failed build left beside it may be of another version.
+#[test]
+fn a_failed_build_does_not_bring_an_older_version_back() {
+    let addon = |spec: &'static str| Package {
+        spec,
+        postinstall: "process.exit(process.env.CUT_SHORT ? 1 : 0);\n",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[addon("addon@1.0.0"), addon("addon@2.0.0")]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}node-linker=hoisted\n"));
+    project.write("package.json", APP_WITH_ADDON);
+    let failed = project
+        .command(&["install"])
+        .env("CUT_SHORT", "1")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "control: the build fails");
+
+    let newer = APP_WITH_ADDON.replace(r#""addon": "1.0.0""#, r#""addon": "2.0.0""#);
+    project.write("package.json", &newer);
+    project.nub(&["install", "--no-frozen-lockfile"]);
+
+    assert_eq!(project.tree()["/addon"], "2.0.0");
+}
+
+/// The script goes on after its own install failed half-way, and so does the
+/// outer install, which must not record the tree as the one it linked.
+#[test]
+fn a_failed_install_inside_a_script_leaves_the_tree_unfinished() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "dep@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "dep@2.0.0",
+            postinstall: "process.exit(1);\n",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    project.write(
+        "nest.js",
+        "if (process.env.NEST) require('child_process').spawnSync(\n\
+         process.env.NEST, ['add', 'dep@2.0.0'], { stdio: 'inherit' });\n",
+    );
+    project.write(
+        "package.json",
+        r#"{
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": { "dep": "1.0.0" }, "allowScripts": { "dep": true },
+            "scripts": { "postinstall": "node nest.js" }
+        }"#,
+    );
+    let installed = || {
+        let manifest = project.dir.join("node_modules/dep/package.json");
+        let manifest = std::fs::read(manifest).unwrap();
+        serde_json::from_slice::<Value>(&manifest).unwrap()["version"].clone()
+    };
+    let outer = project
+        .command(&["install", "--no-frozen-lockfile"])
+        .env("NEST", env!("CARGO_BIN_EXE_nub"))
+        .output()
+        .unwrap();
+    assert!(outer.status.success(), "{outer:?}");
+    assert_eq!(installed(), "2.0.0", "control: the tree changed");
+
+    let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
+    assert!(!manifest.contains("2.0.0"), "control: the add was undone");
+    project.nub_shared_store(&["install"]);
+
+    assert_eq!(installed(), "1.0.0");
 }

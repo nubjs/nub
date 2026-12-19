@@ -1,8 +1,6 @@
 use tracing::trace;
 
-use crate::patches::{
-    applied_patches_sidecar_name, reconcile_patched_entries, write_applied_patches,
-};
+use crate::patches::{reconcile_patched_entries, record_applied_patches};
 use crate::pool::with_link_pool;
 use crate::sweep::{
     EntryState, classify_entry_state, classify_local_entry_state, is_physical_importer, mkdirp,
@@ -127,7 +125,7 @@ impl Linker {
 
         // Reclaim space from prior aborted installs. A crash or
         // Ctrl+C between materialize_into and the atomic rename
-        // leaves `.tmp-<pid>-*` dirs in the virtual store. Sweep
+        // leaves `.tmp-*` dirs in the virtual store. Sweep
         // them now so the current install starts clean.
         sweep_stale_tmp_dirs(&aube_dir);
 
@@ -261,7 +259,7 @@ impl Linker {
                 stats.packages_cached += 1;
                 crate::quarantine::strip_cached_entry(&aube_entry, &pkg.name, index);
             } else {
-                // Staged through `.tmp-<pid>-<id>` + atomic rename rather than
+                // Staged through `.tmp-*` + atomic rename rather than
                 // written straight into the final entry. A direct write that
                 // fails partway leaves a half-populated `<dep_path>/` behind —
                 // and the `exists()` gate above then reports that package as
@@ -458,13 +456,7 @@ impl Linker {
         // driver's responsibility to skip in this mode.
         if self.virtual_store_only {
             self.link_hidden_hoist(&aube_dir, graph)?;
-            if let Err(e) = write_applied_patches(&nm, &curr_applied) {
-                let sidecar = applied_patches_sidecar_name();
-                tracing::error!(
-                    code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                    "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-                );
-            }
+            record_applied_patches(&nm, &curr_applied);
             return Ok(stats);
         }
 
@@ -579,13 +571,7 @@ impl Linker {
         // root-level symlinks even on name clashes.
         self.link_hidden_hoist(&aube_dir, graph)?;
 
-        if let Err(e) = write_applied_patches(&nm, &curr_applied) {
-            let sidecar = applied_patches_sidecar_name();
-            tracing::error!(
-                code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-            );
-        }
+        record_applied_patches(&nm, &curr_applied);
         Ok(stats)
     }
 
@@ -762,7 +748,7 @@ impl Linker {
         mkdirp(&root_nm)?;
 
         // Mirrors `link_all`. A crash or Ctrl+C between materialize and the
-        // atomic rename strands a `.tmp-<pid>-*` dir, and nothing else
+        // atomic rename strands a `.tmp-*` dir, and nothing else
         // reclaims them — `link_workspace` was missing this sweep entirely, so
         // its staged materializations leaked one per aborted install.
         sweep_stale_tmp_dirs(&aube_dir);
@@ -1028,13 +1014,7 @@ impl Linker {
                 }
             }
             self.link_hidden_hoist(&aube_dir, graph)?;
-            if let Err(e) = write_applied_patches(&root_nm, &curr_applied) {
-                let sidecar = applied_patches_sidecar_name();
-                tracing::error!(
-                    code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                    "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-                );
-            }
+            record_applied_patches(&root_nm, &curr_applied);
             return Ok(stats);
         }
 
@@ -1307,13 +1287,7 @@ impl Linker {
         // here is sufficient for the whole workspace.
         self.link_hidden_hoist(&aube_dir, graph)?;
 
-        if let Err(e) = write_applied_patches(&root_nm, &curr_applied) {
-            let sidecar = applied_patches_sidecar_name();
-            tracing::error!(
-                code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-            );
-        }
+        record_applied_patches(&root_nm, &curr_applied);
         Ok(stats)
     }
 

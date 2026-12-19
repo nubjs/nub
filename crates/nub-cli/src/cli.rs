@@ -4370,14 +4370,8 @@ fn write_preload_chain(
     };
     let path = dir.join(&name);
     // Write via a sibling temp file so a concurrent nub writing the same chainer can
-    // never observe a half-written one. The counter is for `run -r`, whose members
-    // build their options on threads of ONE process, so the pid alone can collide.
-    static NEXT_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let tmp = dir.join(format!(
-        "{name}.{}.{}.tmp",
-        std::process::id(),
-        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
-    ));
+    // never observe a half-written one.
+    let tmp = dir.join(format!("{name}.{}.tmp", nub_core::rand_suffix()));
     std::fs::write(&tmp, body)
         .with_context(|| format!("could not write the preload chainer {}", tmp.display()))?;
     std::fs::rename(&tmp, &path)

@@ -590,7 +590,7 @@ mod tests {
     /// mutating the process-global fallback.
     async fn plans_under(settings: crate::ScriptSettings, dir: &Path) -> bool {
         let path = join(&[dir]);
-        crate::scope(async move {
+        crate::scope(None, async move {
             crate::set_script_settings(settings);
             direct_argv("tool --flag x", &path).is_some()
         })
@@ -635,7 +635,7 @@ mod tests {
         exe(&dir.join("tool"));
         let path = join(&[&dir]);
         let expected = dir.join("tool");
-        crate::scope(async move {
+        crate::scope(None, async move {
             crate::set_script_settings(crate::ScriptSettings::default());
             let (resolved, word, args) = direct_argv("tool --flag x", &path).unwrap();
             assert_eq!(resolved, expected);

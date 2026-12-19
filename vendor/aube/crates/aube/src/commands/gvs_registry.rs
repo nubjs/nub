@@ -302,8 +302,10 @@ pub(crate) fn apply_prune(global_virtual_store: &Path, plan: &GvsPrunePlan) -> m
         return Ok(());
     }
     for path in &plan.entries {
-        aube_linker::remove_dir_all_with_retry(path).map_err(|e| prune_error(path, e))?;
+        aube_linker::remove_published_dir(path).map_err(|e| prune_error(path, e))?;
     }
+    // The caller holds the prune lock, so no install is staging here.
+    aube_linker::sweep_all_staging_dirs(global_virtual_store);
     for path in &plan.stale_records {
         std::fs::remove_file(path).map_err(|e| prune_error(path, e))?;
     }
@@ -621,6 +623,48 @@ mod tests {
             "unexpected error: {error}"
         );
         assert!(untracked.exists(), "failed prune must not delete entries");
+    }
+
+    /// A published name promises a complete package, so a prune that dies part
+    /// way through a delete must not leave one behind.
+    #[test]
+    fn a_delete_that_stops_half_way_leaves_no_published_entry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir should be created");
+        let gvs = tmp.path().join("virtual-store");
+        drop(lock_for_install(&gvs).expect("install lock should be acquired"));
+        std::fs::create_dir_all(gvs.join(PROJECTS_DIR))
+            .expect("project registry should be initialized");
+        let entry = gvs.join("stuck@1.0.0-deadbeefdeadbeef");
+        let locked = entry.join("node_modules/stuck");
+        std::fs::create_dir_all(&locked).expect("entry should be created");
+        std::fs::write(locked.join("index.js"), b"1").expect("file should be written");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))
+            .expect("the package directory should become undeletable");
+
+        let pruned = prune(&gvs, false);
+        for dir in std::fs::read_dir(&gvs)
+            .expect("store should list")
+            .flatten()
+        {
+            let _ = std::fs::set_permissions(
+                dir.path().join("node_modules/stuck"),
+                std::fs::Permissions::from_mode(0o755),
+            );
+        }
+
+        assert!(!entry.exists(), "half an entry is still published");
+        if pruned.is_err() {
+            prune(&gvs, false).expect("the next prune should succeed");
+        }
+        let left: Vec<_> = std::fs::read_dir(&gvs)
+            .expect("store should list")
+            .flatten()
+            .map(|dir| dir.file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".tmp-"))
+            .collect();
+        assert!(left.is_empty(), "staging left behind: {left:?}");
     }
 
     #[test]
