@@ -107,20 +107,27 @@ function Card({ eyebrow, title }: CardProps) {
         fontFamily: 'Encode Sans',
       }}
     >
-      {/* Top ember glow — mirrors the hero's radial-gradient wash. */}
-      <div
-        style={{
-          position: 'absolute',
-          top: '-340px',
-          left: '50%',
-          marginLeft: '-440px',
-          width: '880px',
-          height: '660px',
-          borderRadius: '9999px',
-          background:
-            'radial-gradient(closest-side, rgba(255,93,59,0.28), rgba(255,93,59,0.06) 60%, transparent 75%)',
-        }}
-      />
+      {/* The hero's dot grid (`.dot-grid` in global.css). Satori drops a CSS
+          radial-gradient pattern, so it is an SVG pattern under a fading mask. */}
+      <svg
+        width={OG_SIZE.width}
+        height={OG_SIZE.height}
+        style={{ position: 'absolute', top: 0, left: 0 }}
+      >
+        <defs>
+          <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+            <circle cx="1" cy="1" r="1" fill={FOREGROUND} fillOpacity="0.22" />
+          </pattern>
+          <linearGradient id="fade" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0" stopColor="#fff" />
+            <stop offset="0.75" stopColor="#000" />
+          </linearGradient>
+          <mask id="fade-mask">
+            <rect width="100%" height="100%" fill="url(#fade)" />
+          </mask>
+        </defs>
+        <rect width="100%" height="100%" fill="url(#dots)" mask="url(#fade-mask)" />
+      </svg>
       {/* Hairline frame, set in from the bleed — gives the card an editorial
           border without competing with the headline. */}
       <div
