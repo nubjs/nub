@@ -71,7 +71,7 @@ impl LockfileGraph {
             workspace_overrides,
             workspace_ignored_optional,
             workspace_catalogs,
-            true,
+            None,
         )
     }
 
@@ -88,7 +88,7 @@ impl LockfileGraph {
             workspace_overrides,
             workspace_ignored_optional,
             workspace_catalogs,
-            kind_records_resolution_metadata(kind),
+            Some(kind),
         )
     }
 
@@ -116,7 +116,7 @@ impl LockfileGraph {
             workspace_ignored_optional,
             workspace_catalogs,
             is_workspace_install,
-            true,
+            None,
         )
     }
 
@@ -135,7 +135,7 @@ impl LockfileGraph {
             workspace_ignored_optional,
             workspace_catalogs,
             is_workspace_install,
-            kind_records_resolution_metadata(kind),
+            Some(kind),
         )
     }
 
@@ -145,14 +145,14 @@ impl LockfileGraph {
         workspace_overrides: &BTreeMap<String, String>,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
-        check_resolution_metadata: bool,
+        kind: Option<LockfileKind>,
     ) -> DriftStatus {
         let mut effective = resolve_catalog_refs_in_overrides(
             &merge_manifest_and_workspace_overrides(manifest, workspace_overrides),
             workspace_catalogs,
         );
         manifest.resolve_override_refs(&mut effective);
-        if check_resolution_metadata
+        if kind.is_none_or(kind_records_resolution_metadata)
             && let Some(reason) = self.resolution_metadata_drift_reason(
                 manifest,
                 workspace_overrides,
@@ -162,7 +162,7 @@ impl LockfileGraph {
         {
             return DriftStatus::Stale { reason };
         }
-        self.check_drift_for_importer(".", manifest, &effective)
+        self.check_drift_for_importer(".", manifest, &effective, kind)
     }
 
     fn check_drift_workspace_with_options(
@@ -172,7 +172,7 @@ impl LockfileGraph {
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         is_workspace_install: bool,
-        check_resolution_metadata: bool,
+        kind: Option<LockfileKind>,
     ) -> DriftStatus {
         // Override drift is checked once at the workspace level, against
         // the root manifest. Workspace-package manifests may declare
@@ -185,7 +185,7 @@ impl LockfileGraph {
                     workspace_catalogs,
                 );
                 root_manifest.resolve_override_refs(&mut effective);
-                if check_resolution_metadata
+                if kind.is_none_or(kind_records_resolution_metadata)
                     && let Some(reason) = self.resolution_metadata_drift_reason(
                         root_manifest,
                         workspace_overrides,
@@ -210,6 +210,7 @@ impl LockfileGraph {
                 manifest,
                 &effective_overrides,
                 &workspace_link_names,
+                kind,
             ) {
                 DriftStatus::Fresh => continue,
                 stale => return stale,
@@ -619,12 +620,14 @@ impl LockfileGraph {
         importer_path: &str,
         manifest: &aube_manifest::PackageJson,
         effective_overrides: &BTreeMap<String, String>,
+        kind: Option<LockfileKind>,
     ) -> DriftStatus {
         self.check_drift_for_importer_with_workspace_links(
             importer_path,
             manifest,
             effective_overrides,
             &std::collections::HashSet::new(),
+            kind,
         )
     }
 
@@ -634,6 +637,7 @@ impl LockfileGraph {
         manifest: &aube_manifest::PackageJson,
         effective_overrides: &BTreeMap<String, String>,
         workspace_link_names: &std::collections::HashSet<&str>,
+        kind: Option<LockfileKind>,
     ) -> DriftStatus {
         let label = if importer_path == "." {
             String::new()
@@ -729,19 +733,21 @@ impl LockfileGraph {
                     .filter(|(name, _)| !ignored.contains(name.as_str()))
                     .map(|(k, v)| (k, v, true, DepType::Optional)),
             )
+            // Yarn never installs an importer's own peers, so a yarn.lock has
+            // no row for one to be missing from.
             .chain(
-                self.settings
-                    .auto_install_peers
-                    .then_some(&manifest.peer_dependencies)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(name, _)| !manifest.peer_dependency_is_optional(name))
-                    .filter(|(name, _)| {
-                        !manifest.dependencies.contains_key(*name)
-                            && !manifest.dev_dependencies.contains_key(*name)
-                            && !manifest.optional_dependencies.contains_key(*name)
-                    })
-                    .map(|(k, v)| (k, v, false, DepType::Production)),
+                (self.settings.auto_install_peers
+                    && kind.is_none_or(LockfileKind::records_importer_peers))
+                .then_some(&manifest.peer_dependencies)
+                .into_iter()
+                .flatten()
+                .filter(|(name, _)| !manifest.peer_dependency_is_optional(name))
+                .filter(|(name, _)| {
+                    !manifest.dependencies.contains_key(*name)
+                        && !manifest.dev_dependencies.contains_key(*name)
+                        && !manifest.optional_dependencies.contains_key(*name)
+                })
+                .map(|(k, v)| (k, v, false, DepType::Production)),
             );
 
         for (name, spec, is_optional, section) in manifest_deps {
@@ -1401,6 +1407,31 @@ mod drift_tests {
             graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
+    }
+
+    /// Yarn installs no project's own peers, so a yarn.lock lists none and
+    /// their absence is not drift. Every other format lists them.
+    #[test]
+    fn only_formats_that_list_importer_peers_require_them() {
+        let mut manifest = make_manifest(&[("left-pad", "^1.0.0")]);
+        manifest
+            .peer_dependencies
+            .insert("zod".into(), "^3.22.0".into());
+        let graph = make_graph(&[("left-pad", "^1.0.0", "left-pad@1.3.0")]);
+        let check = |kind| {
+            graph.check_drift_for_kind(&manifest, &BTreeMap::new(), &[], &BTreeMap::new(), kind)
+        };
+        assert_eq!(check(LockfileKind::Yarn), DriftStatus::Fresh);
+        assert_eq!(check(LockfileKind::YarnBerry), DriftStatus::Fresh);
+        for kind in [LockfileKind::Pnpm, LockfileKind::Npm, LockfileKind::Bun] {
+            assert_eq!(
+                check(kind),
+                DriftStatus::Stale {
+                    reason: "manifest adds zod@^3.22.0".to_string()
+                },
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

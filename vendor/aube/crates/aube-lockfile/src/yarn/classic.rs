@@ -380,6 +380,8 @@ pub(super) fn parse_classic_str(
         )?;
     }
 
+    let peers = super::importer_peers(manifest, &direct, &packages, workspace_link, true);
+    direct.extend(peers);
     let mut importers = BTreeMap::new();
     importers.insert(".".to_string(), direct);
 
@@ -426,6 +428,13 @@ pub(super) fn parse_classic_str(
                 &mut skipped_optional,
             )?;
         }
+        member_direct.extend(super::importer_peers(
+            member_pj,
+            &importers["."],
+            &packages,
+            workspace_link,
+            true,
+        ));
         importers.insert(member_dir.clone(), member_direct);
     }
 

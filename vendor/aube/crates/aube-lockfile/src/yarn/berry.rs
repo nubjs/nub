@@ -707,17 +707,24 @@ pub(super) fn parse_berry_str(
     };
 
     let mut importers = BTreeMap::new();
-    importers.insert(
-        ".".to_string(),
-        build_importer(".", manifest, &mut skipped_optional)?,
-    );
+    let mut root = build_importer(".", manifest, &mut skipped_optional)?;
+    let peers = super::importer_peers(manifest, &root, &packages, workspace_link, false);
+    root.extend(peers);
+    importers.insert(".".to_string(), root);
 
     // Reconstruct each workspace-member importer from its on-disk manifest.
     // Without this, a frozen install off a berry yarn.lock links only the root
     // and silently skips every member (the cal.com 114-workspace bug: exit 0,
     // members absent).
     for (member_dir, member_pj) in &member_manifests {
-        let member_direct = build_importer(member_dir, member_pj, &mut skipped_optional)?;
+        let mut member_direct = build_importer(member_dir, member_pj, &mut skipped_optional)?;
+        member_direct.extend(super::importer_peers(
+            member_pj,
+            &importers["."],
+            &packages,
+            workspace_link,
+            false,
+        ));
         importers.insert(member_dir.clone(), member_direct);
     }
 

@@ -1802,3 +1802,49 @@ fn a_yarn_1_lockfile_missing_an_entry_gets_it_from_the_registry() {
         "no child@1.0.0 in\n{pnpm}"
     );
 }
+
+/// Yarn installs none of a workspace member's own peers, but it links every
+/// workspace and hoists packages to the root, so the member reaches a peer that
+/// a workspace or the lockfile provides. The install links those into the
+/// member, and leaves one nothing provides unmet instead of calling yarn.lock
+/// out of date.
+#[test]
+fn a_yarn_workspace_member_reaches_the_peers_its_workspace_provides() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["leaf@1.0.0"],
+            source: "module.exports = 'parent'",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            source: "module.exports = 'leaf 1.0.0'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "root", "version": "1.0.0", "private": true, "workspaces": ["a", "b"],
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0", "leaf@1.0.0"]);
+    for (dir, manifest) in [
+        (
+            "a",
+            json!({ "name": "a", "version": "1.0.0",
+                "peerDependencies": { "b": "^1.0.0", "leaf": "^1.0.0", "absent": "^1.0.0" } }),
+        ),
+        ("b", json!({ "name": "b", "version": "1.0.0" })),
+    ] {
+        std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        project.write(&format!("{dir}/package.json"), &manifest.to_string());
+    }
+    project.write("b/index.js", "module.exports = 'b'");
+    project.nub(&["install", "--frozen-lockfile"]);
+    let member = Project {
+        dir: project.dir.join("a"),
+        home: project.home.clone(),
+    };
+    assert_eq!(member.load("b"), "b");
+    assert_eq!(member.load("leaf"), "leaf 1.0.0");
+}

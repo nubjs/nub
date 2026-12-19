@@ -64,6 +64,21 @@ impl LockfileKind {
         }
     }
 
+    /// Whether a project's own required peers are among its dependencies when
+    /// `auto-install-peers` is on, as pnpm, npm 7+ and Bun install them. Yarn
+    /// installs none, so a yarn.lock never lists them. Exhaustive, so a new
+    /// kind has to answer.
+    pub fn records_importer_peers(self) -> bool {
+        match self {
+            LockfileKind::Yarn | LockfileKind::YarnBerry => false,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Bun => true,
+        }
+    }
+
     /// Whether the format records which copy of each peer every package was
     /// resolved against. A graph read from any other format needs the
     /// peer-context pass before it is linked or written as one that does.
