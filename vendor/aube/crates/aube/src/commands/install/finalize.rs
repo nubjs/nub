@@ -488,7 +488,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // 7a. npm's link build pass, between the dependency builds and the
     //     root's own hooks, where npm runs it. Same gates as 7b, minus the
     //     root-lifecycle skip: a link target is not the root.
-    if npm_link_lifecycle && !scripts.ignored() && !virtual_store_only {
+    if npm_link_lifecycle && scripts.project_hooks() && !virtual_store_only {
         let phase_start = std::time::Instant::now();
         let outcome = run_link_lifecycle_scripts(
             scripts,
@@ -534,7 +534,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     //     `node_modules/.bin`, which doesn't exist in that mode.
     //     A hook that's not defined in package.json is a silent no-op.
     //     A hook that exits non-zero fails the install (fail-fast, matching pnpm).
-    if !scripts.ignored() && !virtual_store_only && !skip_root_lifecycle {
+    if scripts.project_hooks() && !virtual_store_only && !skip_root_lifecycle {
         let phase_start = std::time::Instant::now();
         let include_dev = !dep_selection.prod_only();
         let mut projects: Vec<_> = project_hook_importers.iter().collect();

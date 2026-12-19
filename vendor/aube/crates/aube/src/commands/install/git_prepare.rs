@@ -341,7 +341,8 @@ pub(super) async fn run_git_dep_prepare(
             .wrap_err("failed to build nested git prepare runtime")?;
         runtime.block_on(outer.run(async move {
             run(opts).await?;
-            run_prepublish_scripts(scripts, &dir).await
+            // The checkout's own scripts, whatever project's script this run is in.
+            run_prepublish_scripts(scripts.inside_project_script(false), &dir).await
         }))
     })
     .await

@@ -26,7 +26,7 @@ pub(crate) async fn run_importer_lifecycle(
     hook: aube_scripts::LifecycleHook,
 ) -> miette::Result<()> {
     let script_name = hook.script_name();
-    if scripts.ignored() || !manifest.scripts.contains_key(script_name) {
+    if !scripts.project_hooks() || !manifest.scripts.contains_key(script_name) {
         return Ok(());
     }
     let label = if importer_path == "." {
@@ -92,7 +92,7 @@ pub(super) async fn run_link_lifecycle_scripts(
         manifest: aube_manifest::PackageJson,
         optional: bool,
     }
-    if scripts.ignored() {
+    if !scripts.project_hooks() {
         return Ok(LinkLifecycleOutcome::default());
     }
     let optional_only = aube_resolver::platform::optional_only_packages(graph);
@@ -272,7 +272,7 @@ pub(super) async fn run_root_lifecycle_script(
 ) -> miette::Result<()> {
     // Only announce when the hook is actually defined, so projects without
     // lifecycle scripts don't get noise in their install output.
-    if scripts.ignored() || !manifest.scripts.contains_key(script_name) {
+    if !scripts.project_hooks() || !manifest.scripts.contains_key(script_name) {
         return Ok(());
     }
     tracing::debug!("Running {script_name} script...");

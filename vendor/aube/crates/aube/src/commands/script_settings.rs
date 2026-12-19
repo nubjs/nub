@@ -11,22 +11,34 @@ use super::FileSources;
 /// `ignoreScripts`, so a command cannot start a script without asking the
 /// setting. `--ignore-scripts[=false]` is that setting's command-line source
 /// ([`ignore_scripts_flag`]), not a second switch beside it.
+///
+/// It also carries whether the run is inside one of its project's own scripts,
+/// decided once per run. Every runner of a project hook asks
+/// [`Self::project_hooks`], so no command runs those hooks a second time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LifecycleScripts {
     ignored: bool,
+    in_project_script: bool,
 }
 
 impl LifecycleScripts {
     /// For work that never runs scripts, whatever the configuration says.
-    pub(crate) const OFF: Self = Self { ignored: true };
+    pub(crate) const OFF: Self = Self {
+        ignored: true,
+        in_project_script: false,
+    };
 
     /// For `rebuild`, which is itself the request to run them: pnpm's does
     /// not read the setting.
-    pub(crate) const REQUESTED: Self = Self { ignored: false };
+    pub(crate) const REQUESTED: Self = Self {
+        ignored: false,
+        in_project_script: false,
+    };
 
     pub(crate) fn resolve(ctx: &aube_settings::ResolveCtx<'_>) -> Self {
         Self {
             ignored: aube_settings::resolved::ignore_scripts(ctx),
+            in_project_script: false,
         }
     }
 
@@ -40,10 +52,27 @@ impl LifecycleScripts {
             aube_manifest::workspace::load_raw(root.as_deref().unwrap_or(cwd)).unwrap_or_default();
         let cli: Vec<_> = ignore_scripts_flag(flag).into_iter().collect();
         Self::resolve(&files.ctx(&raw_workspace, aube_settings::values::process_env(), &cli))
+            .inside_project_script(super::project_lock::inside_project_script(cwd))
+    }
+
+    /// Mark the run as one inside a script of the run that holds its project.
+    pub(crate) fn inside_project_script(self, inside: bool) -> Self {
+        Self {
+            in_project_script: inside,
+            ..self
+        }
     }
 
     pub(crate) fn ignored(self) -> bool {
         self.ignored
+    }
+
+    /// Whether the project's own hooks run: the root's and each member's, a
+    /// linked directory's, `pnpm:devPreinstall`, the uninstall hooks. The run
+    /// that holds the project runs them, so a run inside one of its scripts
+    /// does not.
+    pub(crate) fn project_hooks(self) -> bool {
+        !self.ignored && !self.in_project_script
     }
 }
 

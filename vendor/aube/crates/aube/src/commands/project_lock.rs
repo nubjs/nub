@@ -82,12 +82,26 @@ pub(crate) fn take_install_project_lock(
     take_project_lock(&install_dir)
 }
 
+/// Whether this process runs inside a script of a run that holds the lock that
+/// [`take_install_project_lock`] takes for `project_dir`. That run runs the
+/// project's own scripts, so this one leaves them alone: running them again
+/// would start a `preinstall` that runs the package manager over and over.
+pub(crate) fn inside_project_script(project_dir: &std::path::Path) -> bool {
+    let install_dir =
+        crate::dirs::find_workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
+    aube_util::tree_lock::inside_a_script() && TreeLock::held_by_ancestor(&lock_path(&install_dir))
+}
+
+fn lock_path(cwd: &std::path::Path) -> PathBuf {
+    let nm_path = super::project_modules_dir(cwd);
+    shared_lock_path(&std::env::temp_dir(), &xx::hash::hash_to_str(&nm_path))
+}
+
 fn take_project_lock_enabled(
     cwd: &std::path::Path,
     project_dir: std::path::PathBuf,
 ) -> miette::Result<ProjectLock> {
-    let nm_path = super::project_modules_dir(cwd);
-    let path = shared_lock_path(&std::env::temp_dir(), &xx::hash::hash_to_str(&nm_path));
+    let path = lock_path(cwd);
     let (lock, nested) =
         lock_tree(&path).map_err(|e| miette!("failed to acquire project lock: {e}"))?;
     aube_scripts::hold_lock(lock.token());

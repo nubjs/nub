@@ -328,8 +328,8 @@ fn workspace_add_runs_the_install_stages_of_the_root_and_the_edited_project() {
 }
 
 /// The outer run holds the project's lock and waits for the script, so a run
-/// inside the script must not wait for that lock. Nor may it start the project's
-/// scripts again, or it would never end.
+/// inside the script must not wait for that lock. Nor may it start any of the
+/// project's scripts again, or one that runs the package manager would never end.
 #[test]
 fn a_project_script_can_run_nub_in_its_own_project() {
     for (sub, args) in [
@@ -337,10 +337,20 @@ fn a_project_script_can_run_nub_in_its_own_project() {
         (".", r#"["dedupe"]"#),
         (".", r#"["add", "-W", "file:./late"]"#),
         ("packages/a", r#"["install"]"#),
+        (".", r#"["update"]"#),
+        (".", r#"["update", "--filter", "a"]"#),
+        (".", r#"["remove", "dep"]"#),
+        (".", r#"["remove", "--filter", "a", "dep"]"#),
     ] {
         let fx = Fixture::new("nested");
         workspace(&fx);
-        project(&fx.dir.join("packages/a"), "a", serde_json::json!({}));
+        let dep = serde_json::json!({ "dep": "file:../../late" });
+        project(&fx.dir.join("packages/a"), "a", dep);
+        let manifest = fx.dir.join("package.json");
+        let mut root: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+        root["dependencies"] = serde_json::json!({ "dep": "file:./late" });
+        std::fs::write(&manifest, root.to_string()).unwrap();
         local_dep(&fx.dir.join("late"));
         std::fs::write(
             fx.dir.join("log.js"),
@@ -375,8 +385,12 @@ fn a_project_script_can_run_nub_in_its_own_project() {
 
         assert!(status.success(), "nested {args} in {sub}");
         let log = std::fs::read_to_string(&fx.log).unwrap();
-        let runs = log.lines().filter(|hook| *hook == "postinstall").count();
-        assert_eq!(runs, 1, "nested {args} in {sub} ran the project's scripts");
+        let mut ran = std::collections::BTreeSet::new();
+        for hook in log.lines() {
+            let again = !ran.insert(hook) || hook.contains("uninstall");
+            assert!(!again, "nested {args} in {sub} ran {hook}:\n{log}");
+        }
+        assert!(ran.contains("postinstall"), "{log}");
     }
 }
 

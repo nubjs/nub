@@ -334,7 +334,7 @@ async fn run_uninstall_hooks(
             .iter()
             .any(|hook| manifest.scripts.contains_key(hook.script_name()))
     });
-    if scripts.ignored() || !defined {
+    if !scripts.project_hooks() || !defined {
         return Ok(());
     }
     let root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());

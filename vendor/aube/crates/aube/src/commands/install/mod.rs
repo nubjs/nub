@@ -616,19 +616,11 @@ pub(crate) async fn run_with_project_lock(
 }
 
 async fn run_scoped(
-    mut opts: InstallOptions,
+    opts: InstallOptions,
     cwd: std::path::PathBuf,
     lock: &super::project_lock::ProjectLock,
 ) -> miette::Result<()> {
     let nested = lock.is_nested();
-    if nested {
-        // This run is part of one of the project's own scripts, and the run
-        // that started it runs the rest. Starting them again here, as npm,
-        // pnpm, Yarn and Bun do, never ends for a `postinstall` that installs,
-        // unless the script itself stops it.
-        opts.skip_root_lifecycle = true;
-        opts.run_dev_preinstall = false;
-    }
     let control = opts.control.clone();
     // Box the large install state machine before stacking task-local scopes.
     // Keeping it inline overflowed a Tokio worker stack in the parallel-install
@@ -710,7 +702,8 @@ async fn run_inner(
 
     // An argumentless `update` that runs the projects' hooks is a full
     // install to pnpm, which runs them even when nothing changed.
-    let update_runs_project_hooks = opts.script_command == "update" && !opts.skip_root_lifecycle;
+    let update_runs_project_hooks =
+        opts.script_command == "update" && !opts.skip_root_lifecycle && !nested;
     let decline_fast_path =
         opts.dry_run || pre_resolution_hook_declared || update_runs_project_hooks;
     let fast_path_total = if decline_fast_path {
@@ -828,7 +821,10 @@ async fn run_inner(
         )
         .await?;
     }
-    let scripts = super::LifecycleScripts::resolve(&settings_ctx);
+    // A run inside one of the project's own scripts leaves them to the run that
+    // started it. Starting them again here, as npm, pnpm, Yarn and Bun do, never
+    // ends for a `postinstall` that installs, unless the script itself stops it.
+    let scripts = super::LifecycleScripts::resolve(&settings_ctx).inside_project_script(nested);
     if !scripts.ignored() {
         super::configure_script_settings(&cwd, &settings_ctx, Some(opts.script_command));
     }
@@ -980,7 +976,7 @@ async fn run_inner(
         .find(|(importer_path, _)| importer_path == ".")
         .filter(|_| {
             !opts.dry_run
-                && !scripts.ignored()
+                && scripts.project_hooks()
                 && !lockfile_only_effective
                 && !opts.skip_root_lifecycle
                 && !opts.root_preinstall_already_ran
@@ -3749,7 +3745,7 @@ pub(crate) async fn run_dev_preinstall(
     lockfile_only: bool,
     initialize_environment_for: Option<&str>,
 ) -> miette::Result<()> {
-    if scripts.ignored() || dry_run || lockfile_only {
+    if !scripts.project_hooks() || dry_run || lockfile_only {
         return Ok(());
     }
     let root_dir =
@@ -3779,7 +3775,7 @@ pub(crate) async fn run_root_preinstall(
     lockfile_only: bool,
     command: &str,
 ) -> miette::Result<()> {
-    if scripts.ignored() || lockfile_only {
+    if !scripts.project_hooks() || lockfile_only {
         return Ok(());
     }
     let root_dir =
