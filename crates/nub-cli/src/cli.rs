@@ -9788,6 +9788,7 @@ fn print_version() {
         if let Some(node) = nub_core::node::discovery::discover_node_cached(&cur) {
             let provenance = match &node.pin_source {
                 Some(src) => format!("resolved from {src}"),
+                None if node.cache_fallback => "newest in nub's cache".to_string(),
                 None => "from PATH".to_string(),
             };
             eprintln!("» node v{} ({provenance})", node.version);
@@ -10194,10 +10195,12 @@ fn discover_node_for_status(cwd: &Path) -> Result<nub_core::node::discovery::Res
     let discovered = nub_core::node::discovery::discover_node(cwd);
     discovered.map_err(|e| match nub_core::node::discovery::explain_no_node(cwd, e) {
         DiscoveryError::PinnedNotFound { pin, shell_version } => anyhow::anyhow!(
-            "pinned Node version {pin} not found\n\
-             \x20\x20Active shell Node: {shell_version} (does not satisfy the pin)\n\
+            "pinned Node version {pin} not found\n{}\
              \x20\x20Provision it: {} (or run a file — nub installs the pin on demand)\n\
              \x20\x20The pin comes from .node-version / .nvmrc / .tool-versions / engines.node / devEngines.runtime.",
+            shell_version
+                .map(|v| format!("  Active shell Node: {v} (does not satisfy the pin)\n"))
+                .unwrap_or_default(),
             nub_core::node::discovery::pinned_install_command(&pin)
         ),
         other => anyhow::Error::new(other),
@@ -10238,15 +10241,24 @@ fn run_node(args: &[String]) -> Result<i32> {
     }
 
     // Bare `nub node`: the idiomatic command-group behavior — print the resolved
-    // Node status block first, then the verb listing. Discovery is best-effort:
-    // if no Node resolves, still print the help rather than erroring out.
+    // Node status block first, then the verb listing. When no Node resolves the
+    // block says why, and the help still follows with exit 0: the bare form is a
+    // status page, not a check.
     if verb.is_none() {
-        if let Ok(node) = discover_node_for_status(&cwd) {
-            println!("node {}", node.version);
-            println!("  path      {}", node.path);
-            println!("  resolved  {}", resolution_source(&cwd, &node));
-            println!();
+        match discover_node_for_status(&cwd) {
+            Ok(node) => {
+                println!("node {}", node.version);
+                println!("  path      {}", node.path);
+                println!("  resolved  {}", resolution_source(&cwd, &node));
+            }
+            Err(error) => {
+                println!("node: none resolved");
+                for line in format!("{error:#}").lines() {
+                    println!("  {}", line.trim_start());
+                }
+            }
         }
+        println!();
         println!("{NODE_HELP}");
         return Ok(0);
     }
@@ -12548,6 +12560,9 @@ fn resolution_source(cwd: &Path, node: &nub_core::node::discovery::ResolvedNode)
         && nub_core::node::discovery::is_explicit_binary_source(source)
     {
         return source.to_string();
+    }
+    if node.cache_fallback {
+        return "nub's cache (newest — no pin, no node on PATH)".to_string();
     }
     match nub_core::node::discovery::resolve_pin_chain(cwd) {
         Ok(chain) => match chain.pin {

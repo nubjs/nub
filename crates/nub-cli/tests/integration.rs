@@ -4898,7 +4898,9 @@ fn version_flag_copies_nodes_format_with_resolved_node_on_stderr() {
     // brand-correct prefix is on stderr, never stdout.
     if stderr.contains("» node v") {
         assert!(
-            stderr.contains("from PATH") || stderr.contains("resolved from"),
+            stderr.contains("from PATH")
+                || stderr.contains("resolved from")
+                || stderr.contains("nub's cache"),
             "resolved-node line must carry provenance: {stderr:?}"
         );
     }
@@ -5018,7 +5020,7 @@ fn bare_node_prints_status_then_help() {
     // PREPENDS the resolved-Node status block WHEN a Node resolves. The status
     // block is environment-dependent — on a clean machine whose only Node is
     // below the project's `engines.node` floor (the CI compat-tier legs), nothing
-    // resolves and bare `nub node` degrades to help-only. So this test asserts
+    // resolves and the block says why instead. So this test asserts
     // the stable contract (verb listing always present; exit 0) plus the
     // status-THEN-help ordering invariant only when the status block appears.
     let bare = Command::new(nub_binary())
@@ -13823,12 +13825,11 @@ fn node_which_unsatisfiable_pin_gives_nub_remedy_not_nvm() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let _ = std::fs::remove_dir_all(&work);
 
-    // No node on PATH at all surfaces a different (NoNodeOnPath) error — skip,
-    // since this test is specifically about the PinnedNotFound remedy text.
-    if stderr.contains("no Node binary found on PATH") {
-        eprintln!("skipping: no node on PATH to drive PinnedNotFound");
-        return;
-    }
+    // With or without a node on PATH, an unsatisfiable pin is a pin problem.
+    assert!(
+        stderr.contains("pinned Node version 0.0.1 not found"),
+        "{stderr:?}"
+    );
     assert_ne!(out.status.code(), Some(0), "an unsatisfiable pin must fail");
     assert!(
         stderr.contains("nub node install"),
@@ -13870,10 +13871,88 @@ fn node_which_names_a_pin_file_holding_a_range() {
         stderr.contains(".nvmrc pins \"^22.18.0\"") && stderr.contains("engines.node"),
         "the error names the file and where a range goes: {stderr:?}"
     );
+    assert!(!stderr.contains("no Node found"), "{stderr:?}");
+}
+
+/// With no pin and no `node` on PATH, a run uses the newest Node in nub's cache,
+/// so every read-only report must name that binary too, not "no Node": `nub node
+/// which`, bare `nub node`, and `nub --version`. The cached version is also not
+/// guarded against `uninstall`, since no pin exists to change. With an empty
+/// cache, `which` fails with a remedy that works and bare `nub node` says why.
+#[cfg(unix)]
+#[test]
+fn unpinned_status_reports_the_newest_cached_node() {
+    let work = unique_test_cache();
+    let proj = work.join("proj");
+    let store = work.join("cache").join("nub").join("node");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(work.join("empty-nvm")).unwrap();
+    for version in ["24.0.0", "22.13.0"] {
+        let bin = store.join(version).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("node"), "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms = std::fs::metadata(bin.join("node")).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(bin.join("node"), perms).unwrap();
+    }
+    let nub = |args: &[&str]| {
+        let out = Command::new(nub_binary())
+            .args(args)
+            .current_dir(&proj)
+            .env("XDG_CACHE_HOME", work.join("cache"))
+            .env("NVM_DIR", work.join("empty-nvm"))
+            .env("PATH", "")
+            .env_remove("NODE_EXECUTABLE")
+            .output()
+            .expect("spawn nub");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let newest = store.join("24.0.0").join("bin").join("node");
+
+    let (code, stdout, stderr) = nub(&["node", "which"]);
+    assert_eq!(code, Some(0), "stderr: {stderr:?}");
+    assert_eq!(stdout.trim(), newest.to_str().unwrap());
     assert!(
-        !stderr.contains("no Node binary found on PATH"),
+        stderr.contains("nub's cache"),
+        "names the source: {stderr:?}"
+    );
+
+    let (code, stdout, stderr) = nub(&["node"]);
+    assert_eq!(code, Some(0), "stderr: {stderr:?}");
+    assert!(
+        stdout.starts_with("node 24.0.0\n") && stdout.contains("nub's cache"),
+        "{stdout:?}"
+    );
+
+    let (_, _, stderr) = nub(&["--version"]);
+    assert!(
+        stderr.contains("node v24.0.0 (newest in nub's cache)"),
         "{stderr:?}"
     );
+
+    let (code, _, stderr) = nub(&["node", "uninstall", "24.0.0"]);
+    assert_eq!(code, Some(0), "stderr: {stderr:?}");
+    let (_, stdout, _) = nub(&["node", "which"]);
+    assert!(
+        stdout.contains("22.13.0"),
+        "the next newest takes over: {stdout:?}"
+    );
+
+    std::fs::remove_dir_all(&store).unwrap();
+    let (code, _, stderr) = nub(&["node", "which"]);
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("none in nub's cache") && stderr.contains("nub node install latest"),
+        "{stderr:?}"
+    );
+    let (code, stdout, _) = nub(&["node"]);
+    let _ = std::fs::remove_dir_all(&work);
+    assert_eq!(code, Some(0));
+    assert!(stdout.starts_with("node: none resolved\n"), "{stdout:?}");
 }
 
 /// A skipped pin file costs only a warning on a run: with no node on PATH the

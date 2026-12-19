@@ -601,6 +601,16 @@ runs:
         case "$reason" in
           *"from node on PATH"*)
             echo "No Node pin in this project; the runner's Node ${runner_ver} stays on PATH." ;;
+          # Unpinned with no Node on the runner: nub runs the newest Node in its
+          # cache, so that is what goes on PATH. It is not a project pin.
+          *"from nub's cache"*)
+            if [ -z "$resolved_ver" ]; then
+              echo "::warning::No Node pin in this project and no Node on the runner; the Node in nub's cache at ${resolved} does not start, so none is on PATH."
+            else
+              dirname "$resolved" >> "$GITHUB_PATH"
+              on_path="$resolved_ver"
+              echo "No Node pin in this project and no Node on the runner; Node ${resolved_ver} from nub's cache is on PATH."
+            fi ;;
           *)
             if [ -z "$resolved_ver" ]; then
               echo "::error::No Node satisfies this project's pin after provisioning: ${reason}"
@@ -626,7 +636,7 @@ runs:
           proj="$(printf '%s' "$proj" | tr -d '\r')"; proj="${proj//\\//}"
           proj_ver=""
           case "$proj_why" in
-            *"from node on PATH"*) ;;
+            *"from node on PATH"* | *"from nub's cache"*) ;;
             *) if [ -n "$proj" ]; then proj_ver="$("$proj" --version 2>/dev/null | tr -d 'v\r' || true)"; fi ;;
           esac
           if [ -n "$proj_ver" ] && [ "$proj_ver" != "$on_path" ]; then

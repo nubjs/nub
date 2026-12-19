@@ -47,7 +47,7 @@ Nub walks up from your working directory to the nearest pin. Highest precedence 
 5. **`.nvmrc`**
 6. **`.tool-versions`** — the asdf/mise file
 7. **`package.json#/engines/node`**
-8. **No pin** — the `node` on `PATH`, else the latest release
+8. **No pin** — the `node` on `PATH`, else the newest cached version, else a download of the latest release
 
 The first two name a binary and skip version resolution entirely; see [`nodeExecutable`](/docs/config#nodeexecutable). Both `package.json` fields are read from the workspace root when there is one, so a monorepo pins its Node once. Dependency build scripts use that root pin during an install, while `nub run` inside a member uses the member's own pin.
 
@@ -111,7 +111,7 @@ $ nub node ls
 
 ## `nub node uninstall`
 
-Delete a version from Nub's cache. Nub refuses to remove the version your current directory resolves to.
+Delete a version from Nub's cache. Nub refuses to remove a cached copy your current directory runs. With no pin and no `node` on `PATH`, you can still remove the newest cached version.
 
 ```console
 $ nub node uninstall 20.11.0
@@ -144,7 +144,9 @@ $ nub node which
 » resolved from .node-version ({{NODE_VERSION}})
 ```
 
-An alias pin such as `lts/*` resolves against the release index from the last `nub node install`, so `which` and every run work offline once the version is cached. Bare `nub node` prints a status block with the version, path, and resolution source.
+An alias pin such as `lts/*` resolves against the release index from the last `nub node install`, so `which` and every run work offline once the version is cached.
+
+Bare `nub node` prints a status block with the version, path, and resolution source, or says why none resolved. Neither command downloads, so `which` errors where a run would fetch Node.
 
 ## `nub node shim`
 
