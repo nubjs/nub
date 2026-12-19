@@ -13,14 +13,17 @@ use super::version::{NodeVersion, VersionPin};
 /// A resolved Node binary: its path on disk and its parsed version.
 /// `pin_source` records where the version was pinned (e.g. `.nvmrc`,
 /// `.node-version`) when discovery walked up and found a pin file; it
-/// is `None` when the version came from the shell PATH alone, so the
-/// hard-error message can reference the pin source cleanly when it's
-/// known.
+/// is `None` when nothing pinned the version, so the hard-error message
+/// can reference the pin source cleanly when it's known.
 #[derive(Debug, Clone)]
 pub struct ResolvedNode {
     pub path: Utf8PathBuf,
     pub version: NodeVersion,
     pub pin_source: Option<String>,
+    /// Unpinned, with no `node` on PATH: the newest supported Node in nub's
+    /// store, or the latest release a run downloaded into it. The status
+    /// commands report this as the source; `pin_source` alone would credit PATH.
+    pub cache_fallback: bool,
 }
 
 impl ResolvedNode {
@@ -29,25 +32,34 @@ impl ResolvedNode {
             path: Utf8PathBuf::from("node"),
             version: NodeVersion::new(22, 15, 0),
             pin_source: None,
+            cache_fallback: false,
         }
     }
 }
 
 #[derive(Error, Debug)]
 pub enum DiscoveryError {
+    /// The pin is not on PATH, in nub's store, or in nvm. `shell_version` is the
+    /// PATH node that failed to satisfy it, `None` when PATH has no node at all.
     #[error(
-        "pinned Node version {pin} not found\n\
-         \x20\x20Active shell Node: {shell_version} (does not satisfy pin)\n\
+        "pinned Node version {pin} not found\n{}\
          \x20\x20Provision it with: {}\n\
          \x20\x20(nub auto-provisions the pinned Node when you run a file; `nub run` / `nubx` use what's already installed.)",
+        shell_version_line(.shell_version.as_deref()),
         pinned_install_command(.pin)
     )]
-    PinnedNotFound { pin: String, shell_version: String },
+    PinnedNotFound {
+        pin: String,
+        shell_version: Option<String>,
+    },
 
+    /// No pin, no `node` on PATH, and no supported Node in nub's store: the one
+    /// state a read-only lookup cannot answer, since a run downloads the latest
+    /// release here ([`discover_or_provision_node`]).
     #[error(
-        "no Node binary found on PATH\n\
-         \x20\x20nub augments your installed Node — it doesn't bundle one.\n\
-         \x20\x20Pin a version and nub provisions it on demand: nub node pin <version>"
+        "no Node found (no pin, no node on PATH, none in nub's cache)\n\
+         \x20\x20Install latest: nub node install latest (running a file downloads it)\n\
+         \x20\x20Pin a version:  nub node pin <version>"
     )]
     NoNodeOnPath,
 
@@ -55,7 +67,7 @@ pub enum DiscoveryError {
     /// file but its content isn't a version — naming the file is the diagnosis,
     /// where "no Node on PATH" would send the user looking in the wrong place.
     #[error(
-        "{file} pins \"{raw}\", which is not a Node version, and there is no node on PATH\n\
+        "{file} pins \"{raw}\", which is not a Node version, and no Node is on PATH or in nub's cache\n\
          \x20\x20{hint}"
     )]
     UnusablePin {
@@ -186,6 +198,12 @@ fn format_node_executable_failure(
     )
 }
 
+fn shell_version_line(shell_version: Option<&str>) -> String {
+    shell_version
+        .map(|v| format!("  Active shell Node: {v} (does not satisfy pin)\n"))
+        .unwrap_or_default()
+}
+
 /// The `nub node install` command the `PinnedNotFound` remedy prints. A concrete
 /// version, major or major.minor is named, since `nub node install <spec>`
 /// resolves exactly those; anything else — a range, which that form rejects and
@@ -252,11 +270,17 @@ fn format_unsupported(version: &NodeVersion, pin_source: Option<&str>) -> String
 ///    (#3) → `.tool-versions` (#4, asdf/mise) → `package.json#engines.node`
 ///    (#5, a resolution range). `devEngines.runtime` `onFail: "warn"` notices
 ///    print here (once per invocation), then resolution falls through.
-/// 2. If no pin: use `node` on PATH.
+/// 2. If no pin: use `node` on PATH, else the newest supported Node in nub's
+///    store.
 /// 3. If pinned: PATH node satisfies → nub's own download store
-///    (`~/.cache/nub/node/<version>/`) → nvm scan → error. (The download +
-///    install step that populates the store, replacing the error, is
-///    [`discover_or_provision_node`].)
+///    (`~/.cache/nub/node/<version>/`) → nvm scan → error.
+///
+/// This is everything a run resolves except the download, which is all
+/// [`discover_or_provision_node`] adds. Every caller that must not download —
+/// `nub node which`, `nub run`'s `npm_node_execpath`, the install's lifecycle
+/// Node — therefore names the binary a run would use. The unpinned store step
+/// once lived only on the provisioning side, and each of them reported no Node
+/// (or a different one) on a machine whose only Node was in the store.
 ///
 /// The hard floor (Node 18.19) is **not** enforced here — call
 /// [`check_min_version`] afterwards. Discovery deliberately stays
@@ -279,10 +303,15 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
     }
 
     match chain.pin {
-        None => {
-            // No pin file — use whatever node is on PATH.
-            shell_path_node(None)
-        }
+        // A `node` that leads back to nub (`NodeShimLoop`) is not "no node": it is
+        // most likely a version manager with nothing active, and reporting it beats
+        // quietly running a cached Node in its place.
+        None => match shell_path_node(None) {
+            Err(DiscoveryError::NoNodeOnPath) => {
+                highest_store_node().ok_or(DiscoveryError::NoNodeOnPath)
+            }
+            resolved => resolved,
+        },
         Some((pin_str, parsed_pin, pin_source)) => {
             let parsed_pin = concretize_alias(parsed_pin, &pin_str);
             // Try shell PATH first (covers fnm/Volta/mise auto-switch).
@@ -303,7 +332,7 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
                 }
                 return Err(DiscoveryError::PinnedNotFound {
                     pin: pin_str,
-                    shell_version: format!("v{}", node.version),
+                    shell_version: Some(format!("v{}", node.version)),
                 });
             }
             // No usable node on PATH — try nub's own store, then nvm.
@@ -317,7 +346,10 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
             }
             match path_node {
                 Err(error @ DiscoveryError::NodeShimLoop { .. }) => Err(error),
-                _ => Err(DiscoveryError::NoNodeOnPath),
+                _ => Err(DiscoveryError::PinnedNotFound {
+                    pin: pin_str,
+                    shell_version: None,
+                }),
             }
         }
     }
@@ -355,7 +387,12 @@ pub fn discover_node_cached(cwd: &Path) -> Option<ResolvedNode> {
     let chain = resolve_pin_chain(cwd).ok()?;
 
     match chain.pin {
-        None => shell_path_node_cached(None),
+        // The store step mirrors `discover_node`; a store version is free to read.
+        None => match which_node() {
+            Ok(node_path) => path_node_cached(node_path, None),
+            Err(DiscoveryError::NoNodeOnPath) => highest_store_node(),
+            Err(_) => None,
+        },
         Some((pin_str, parsed_pin, pin_source)) => {
             let parsed_pin = concretize_alias(parsed_pin, &pin_str);
             // PATH node, version from cache only — and only if it satisfies the pin.
@@ -382,13 +419,17 @@ pub fn discover_node_cached(cwd: &Path) -> Option<ResolvedNode> {
 /// cache — never by spawning `node --version`. Returns `None` on a cache miss so
 /// the latency-critical caller stays spawn-free. Companion to [`shell_path_node`].
 fn shell_path_node_cached(pin_source: Option<String>) -> Option<ResolvedNode> {
-    let node_path = which_node().ok()?;
+    path_node_cached(which_node().ok()?, pin_source)
+}
+
+fn path_node_cached(node_path: PathBuf, pin_source: Option<String>) -> Option<ResolvedNode> {
     let version = read_version_cache(&node_path)?;
     let utf8_path = Utf8PathBuf::try_from(node_path).ok()?;
     Some(ResolvedNode {
         path: utf8_path,
         version,
         pin_source,
+        cache_fallback: false,
     })
 }
 
@@ -421,9 +462,9 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
     // not re-printed — the discover_node call above already emitted them; a
     // refusal can't reach here (discover_node returned it as `other`).
     let Some((raw, pin, pin_source)) = resolve_pin_chain(cwd)?.pin else {
-        // No pin AND no node on PATH (discover_node's no-pin branch returns Ok
-        // when PATH has a node). Rather than dead-ending on a fresh machine,
-        // auto-provision so the zero-config "default node runner" just works.
+        // No pin, no node on PATH, nothing in nub's store (discover_node's no-pin
+        // branch returns Ok for either). Rather than dead-ending on a fresh
+        // machine, auto-provision so the zero-config "default node runner" works.
         return match looped {
             Some(error) => Err(error),
             None => provision_unpinned_node(),
@@ -487,18 +528,16 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
         path: bin,
         version: concrete,
         pin_source: Some(pin_source),
+        cache_fallback: false,
     })
 }
 
-/// Provision a Node when the project has NO pin and NO node is on PATH — the
-/// fresh-machine case (#294). Two states, cheapest first:
-///
-/// - **Store-first (silent):** reuse the highest version already in nub's store,
-///   so a warm store never triggers a surprise download and repeat runs stay
-///   instant. Matches the silent behavior of a pinned store hit.
-/// - **Empty store:** download `latest` from nodejs.org — the same on-demand
-///   fetch the pinned path uses (announced by [`provision_node`]'s Using /
-///   Installing lines, so the multi-hundred-MB download is never a silent hang).
+/// Provision a Node when the project has NO pin, NO node is on PATH, and nub's
+/// store is empty — the fresh-machine case (#294). A warm store never gets here:
+/// [`discover_node`] already took its newest version, silently, as a pinned
+/// store hit is. Downloads `latest` from nodejs.org — the same on-demand fetch
+/// the pinned path uses (announced by [`provision_node`]'s Using / Installing
+/// lines, so the multi-hundred-MB download is never a silent hang).
 ///
 /// Unpinned `latest` is a deliberate moving target: no pin is written, so each
 /// fresh-machine run picks up the newest secure release. A project that wants a
@@ -506,10 +545,6 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
 /// the pinned provisioning path instead. `pin_source` stays `None` — the run is
 /// genuinely unpinned, so downstream pin-disagreement warnings don't fire.
 fn provision_unpinned_node() -> Result<ResolvedNode, DiscoveryError> {
-    if let Some(node) = highest_store_node() {
-        return Ok(node);
-    }
-
     let fail = |reason: String| DiscoveryError::UnpinnedProvisionFailed { reason };
     let host = crate::version_management::HostTarget::detect()
         .ok_or_else(|| fail("this host is not a platform nodejs.org publishes".to_string()))?;
@@ -532,6 +567,7 @@ fn provision_unpinned_node() -> Result<ResolvedNode, DiscoveryError> {
         path: bin,
         version: concrete,
         pin_source: None,
+        cache_fallback: true,
     })
 }
 
@@ -548,6 +584,10 @@ fn highest_store_node_in(store: &Path) -> Option<ResolvedNode> {
         &VersionPin::Range(vec![semver::VersionReq::STAR]),
         NodeVersion::is_supported,
     )
+    .map(|node| ResolvedNode {
+        cache_fallback: true,
+        ..node
+    })
 }
 
 fn highest_store_node() -> Option<ResolvedNode> {
@@ -1180,6 +1220,7 @@ fn shell_path_node(pin_source: Option<String>) -> Result<ResolvedNode, Discovery
             path: utf8_path,
             version,
             pin_source,
+            cache_fallback: false,
         });
     }
 }
@@ -1483,6 +1524,7 @@ fn node_executable_from(
         path: utf8_path,
         version,
         pin_source: Some(source.to_string()),
+        cache_fallback: false,
     }))
 }
 
@@ -1772,6 +1814,7 @@ fn cached_node_executable_override() -> Option<ResolvedNode> {
         path: Utf8PathBuf::try_from(path).ok()?,
         version,
         pin_source: Some(source.to_string()),
+        cache_fallback: false,
     })
 }
 
@@ -2387,6 +2430,7 @@ fn scan_nvm(pin: &VersionPin) -> Option<ResolvedNode> {
             // filename when it had one; left `None` here so this
             // helper stays usable in isolation.
             pin_source: None,
+            cache_fallback: false,
         })
     })
 }
@@ -2481,6 +2525,7 @@ fn nub_store_node_where(
             version,
             // Caller overwrites with the pin filename; left None for isolation.
             pin_source: None,
+            cache_fallback: false,
         })
 }
 
@@ -3058,6 +3103,7 @@ mod tests {
             path: Utf8PathBuf::from("/x/node"),
             version: NodeVersion::new(18, 19, 0),
             pin_source: Some(".nvmrc".to_string()),
+            cache_fallback: false,
         };
         let warning = engines_disagreement_warning(&dir, &node).expect("a disagreement warning");
         assert!(
@@ -3413,6 +3459,7 @@ mod tests {
             path: Utf8PathBuf::from("/x/node"),
             version: NodeVersion::new(22, 13, 0),
             pin_source: Some(DEV_ENGINES_RUNTIME_SOURCE.to_string()),
+            cache_fallback: false,
         };
         let warning = engines_disagreement_warning(&dir, &node).expect("a disagreement warning");
         assert!(
@@ -3659,6 +3706,7 @@ mod tests {
             path: Utf8PathBuf::from("/x/node"),
             version: NodeVersion::new(20, 11, 0),
             pin_source: Some(".node-version".to_string()),
+            cache_fallback: false,
         };
         assert!(engines_disagreement_warning(&dir, &satisfied).is_none());
         // No pin file (PATH-resolved) — engines alone has nothing to disagree with.
@@ -3666,6 +3714,7 @@ mod tests {
             path: Utf8PathBuf::from("/x/node"),
             version: NodeVersion::new(16, 0, 0),
             pin_source: None,
+            cache_fallback: false,
         };
         assert!(engines_disagreement_warning(&dir, &unpinned).is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -3760,7 +3809,7 @@ mod tests {
         let remedy = |pin: &str| {
             DiscoveryError::PinnedNotFound {
                 pin: pin.to_string(),
-                shell_version: "v26.11.1".to_string(),
+                shell_version: Some("v26.11.1".to_string()),
             }
             .to_string()
             .lines()
@@ -3780,7 +3829,7 @@ mod tests {
         // The rest of the message still names the pin and the shell Node.
         let msg = DiscoveryError::PinnedNotFound {
             pin: ">=20 <23".to_string(),
-            shell_version: "v26.11.1".to_string(),
+            shell_version: Some("v26.11.1".to_string()),
         }
         .to_string();
         assert!(
@@ -3792,22 +3841,18 @@ mod tests {
 
     #[test]
     fn no_node_on_path_offers_a_working_remedy() {
-        // The remedy must point at a command that actually works from a fresh,
-        // pin-free machine. Bare `nub node install` used to be suggested here but
-        // itself errors with no pin (#294) — the message now points at
-        // `nub node pin <version>`, which succeeds.
+        // Every remedy must work from a fresh, pin-free machine. Bare
+        // `nub node install` errors with no pin (#294), so it is never offered
+        // without a version.
         let msg = DiscoveryError::NoNodeOnPath.to_string();
         assert!(
-            msg.contains("nub node pin"),
-            "points at the working pin command: {msg}"
+            msg.contains("nub node install latest") && msg.contains("nub node pin <version>"),
+            "{msg}"
         );
         assert!(
-            !msg.contains("nub node install"),
+            !msg.lines()
+                .any(|l| l.trim_end().ends_with("nub node install")),
             "must not resurrect the dead-ending bare-install hint: {msg}"
-        );
-        assert!(
-            msg.contains("doesn't bundle one"),
-            "explains nub augments rather than bundles Node: {msg}"
         );
     }
 
@@ -3817,6 +3862,7 @@ mod tests {
             path: Utf8PathBuf::from("/usr/bin/node"),
             version: NodeVersion::new(18, 19, 0),
             pin_source: None,
+            cache_fallback: false,
         };
         assert!(check_min_version(&node).is_ok());
     }
@@ -3829,6 +3875,7 @@ mod tests {
             path: Utf8PathBuf::from("/usr/bin/node"),
             version: NodeVersion::new(22, 14, 5),
             pin_source: None,
+            cache_fallback: false,
         };
         assert!(check_min_version(&node).is_ok());
     }
@@ -3839,6 +3886,7 @@ mod tests {
             path: Utf8PathBuf::from("/usr/bin/node"),
             version: NodeVersion::new(18, 18, 2),
             pin_source: Some(".nvmrc".to_string()),
+            cache_fallback: false,
         };
         match check_min_version(&node) {
             Err(DiscoveryError::Unsupported {
@@ -3861,7 +3909,15 @@ mod tests {
                 assert!(!node.path.as_str().is_empty());
                 assert!(node.version.major() >= 18);
             }
-            Err(DiscoveryError::NoNodeOnPath) => {
+            // No Node on this machine at all: unpinned, or the repo's own
+            // `engines.node` pin with nothing on PATH to fall short of it.
+            Err(
+                DiscoveryError::NoNodeOnPath
+                | DiscoveryError::PinnedNotFound {
+                    shell_version: None,
+                    ..
+                },
+            ) => {
                 eprintln!("skipping: no node on PATH");
             }
             Err(e) => panic!("unexpected error: {e}"),

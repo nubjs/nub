@@ -10205,3 +10205,91 @@ async fn primer_sparse_pick_refetches_when_a_dropped_version_outranks_it() {
 
     server.abort();
 }
+
+// npm gives the root a link to each workspace member, which no declaration of
+// the name replaces and no specifier redirects: the member is installed whatever
+// section declares it, `--omit=dev` included, and another declaration of the
+// name is never read.
+#[tokio::test]
+async fn an_npm_root_links_a_member_whatever_declares_it() {
+    let project = tempfile::tempdir().unwrap();
+    for (dir, json) in [
+        ("packages/a", r#"{"name":"a","version":"1.0.0"}"#),
+        ("other", r#"{"name":"a","version":"2.0.0"}"#),
+    ] {
+        std::fs::create_dir_all(project.path().join(dir)).unwrap();
+        std::fs::write(project.path().join(dir).join("package.json"), json).unwrap();
+    }
+    let member: PackageJson = serde_json::from_str(r#"{"name":"a","version":"1.0.0"}"#).unwrap();
+    let a = |specifier| ("a", DepType::Production, specifier);
+    for (root, rows) in [
+        (
+            r#"{"dependencies":{"a":"file:./packages/a"},"devDependencies":{"a":"file:./other"}}"#,
+            vec![a(Some("file:./packages/a"))],
+        ),
+        (
+            r#"{"dependencies":{"a":"file:./other"},"devDependencies":{"a":"file:./packages/a"}}"#,
+            vec![a(Some("file:./other"))],
+        ),
+        (r#"{"devDependencies":{"a":"*"}}"#, vec![a(Some("*"))]),
+        (
+            r#"{"dependencies":{"a":"^2.0.0"}}"#,
+            vec![a(Some("^2.0.0"))],
+        ),
+        ("{}", vec![a(None)]),
+        (
+            r#"{"devDependencies":{"alias":"file:./packages/a"}}"#,
+            vec![("alias", DepType::Dev, Some("file:./packages/a")), a(None)],
+        ),
+    ] {
+        let client = Arc::new(aube_registry::client::RegistryClient::new(
+            "http://127.0.0.1:0",
+        ));
+        let mut resolver = Resolver::new(client)
+            .with_project_root(project.path().to_path_buf())
+            .with_npm_links(true)
+            .with_section_precedence(aube_lockfile::SectionPrecedence::Npm);
+        let graph = resolver
+            .resolve_workspace(
+                &[
+                    (".".to_string(), serde_json::from_str(root).unwrap()),
+                    ("packages/a".to_string(), member.clone()),
+                ],
+                None,
+                &std::collections::HashMap::from([("a".to_string(), "1.0.0".to_string())]),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{root}: {err}"));
+
+        let mut found: Vec<_> = graph.importers["."]
+            .iter()
+            .map(|dep| {
+                let target = graph
+                    .packages
+                    .get(&dep.dep_path)
+                    .and_then(|pkg| pkg.local_source.clone());
+                (
+                    dep.name.as_str(),
+                    dep.dep_type,
+                    dep.specifier.as_deref(),
+                    target,
+                )
+            })
+            .collect();
+        found.sort_by_key(|row| row.0);
+        let mut expected: Vec<_> = rows
+            .into_iter()
+            .map(|(name, dep_type, specifier)| {
+                let target = Some(aube_lockfile::LocalSource::Link("packages/a".into()));
+                (name, dep_type, specifier, target)
+            })
+            .collect();
+        expected.sort_by_key(|row| row.0);
+        assert_eq!(found, expected, "{root}");
+        assert!(
+            !graph_has_package(&graph, "a", "2.0.0") && !graph.importers.contains_key("other"),
+            "{root} read `other`: {:?}",
+            graph.packages.keys().collect::<Vec<_>>()
+        );
+    }
+}

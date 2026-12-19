@@ -4,6 +4,7 @@ mod direct_dep_info;
 mod error;
 mod local_drift;
 mod local_source;
+mod npm_links;
 // `locked_index` is an internal lockfile-reuse index. It is only `pub` under
 // the `bench` feature so the `locked_lookup` bench can reach `LockedIndex`;
 // the default build keeps it `pub(crate)`, off the public surface.
@@ -31,6 +32,7 @@ pub use local_drift::{LocalDependencyContext, local_archive_drift, local_depende
 pub use local_source::{
     LocalManifest, read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
 };
+pub use npm_links::{LinkedDirectories, npm_linked_directories};
 pub use package_ext::is_deprecation_allowed;
 pub use peer_context::{
     AutoInstalledPeers, PeerContextOptions, UnmetPeer, apply_peer_contexts, detect_unmet_peers,
@@ -203,6 +205,18 @@ pub struct Resolver {
     /// lockfile records for that importer whenever it still satisfies the
     /// range. See [`Resolver::with_keep_importer_pins`].
     keep_importer_pins: bool,
+    /// See [`Resolver::with_npm_links`].
+    npm_links: bool,
+    /// See [`Resolver::with_section_precedence`].
+    section_precedence: aube_lockfile::SectionPrecedence,
+    /// The `file:` directories a resolve links, project-relative, found from
+    /// the importers when `npm_links` is set.
+    linked_directories: BTreeSet<String>,
+    /// Each workspace member's name and directory. An npm root links a
+    /// member's name to the member, whatever section declares it and with
+    /// whatever specifier. Set by each resolve from its importers and
+    /// `workspace_member_importers`.
+    workspace_members: BTreeMap<String, String>,
     /// Advisory ranges to avoid when resolving audit fixes. The map is
     /// keyed by registry package name and values are npm semver ranges
     /// from `vulnerable_versions`. When a clean satisfying version

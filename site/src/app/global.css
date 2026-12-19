@@ -135,6 +135,18 @@
   box-shadow: 0 30px 80px -40px rgb(0 0 0 / 0.9);
 }
 
+/* The homepage hero and closing section stand on a dot grid that fades out
+   downward. It replaced an ember radial wash; og.tsx draws the same grid. */
+.dot-grid {
+  background-image: radial-gradient(
+    circle at 1px 1px,
+    color-mix(in srgb, var(--color-fd-foreground) 22%, transparent) 1px,
+    transparent 0
+  );
+  background-size: 22px 22px;
+  mask-image: linear-gradient(to bottom, #000, transparent 75%);
+}
+
 /* The code panels + shiki code blocks render on a near-black ground in BOTH
    light and dark mode. The light-mode :root darkens the accent pops for AA on
    the cream page — but on these always-dark surfaces those darkened accents

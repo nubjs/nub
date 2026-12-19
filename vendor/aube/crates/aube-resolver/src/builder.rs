@@ -46,6 +46,10 @@ impl Resolver {
             read_package_hook: None,
             dependency_policy: DependencyPolicy::default(),
             keep_importer_pins: false,
+            npm_links: false,
+            section_precedence: aube_lockfile::SectionPrecedence::default(),
+            linked_directories: BTreeSet::new(),
+            workspace_members: BTreeMap::new(),
             vulnerable_ranges: BTreeMap::new(),
             git_shallow_hosts: Vec::new(),
             store: None,
@@ -97,6 +101,10 @@ impl Resolver {
                 read_package_hook: None,
                 dependency_policy: DependencyPolicy::default(),
                 keep_importer_pins: false,
+                npm_links: false,
+                section_precedence: aube_lockfile::SectionPrecedence::default(),
+                linked_directories: BTreeSet::new(),
+                workspace_members: BTreeMap::new(),
                 vulnerable_ranges: BTreeMap::new(),
                 git_shallow_hosts: Vec::new(),
                 store: None,
@@ -361,6 +369,22 @@ impl Resolver {
     /// needed rather than the one the importer was locked to.
     pub fn with_keep_importer_pins(mut self, value: bool) -> Self {
         self.keep_importer_pins = value;
+        self
+    }
+
+    /// Link `file:` directories instead of copying them, and resolve each
+    /// one inside the project as an importer, as npm installs them. Set for
+    /// an npm lockfile. See [`crate::npm_linked_directories`].
+    pub fn with_npm_links(mut self, value: bool) -> Self {
+        self.npm_links = value;
+        self
+    }
+
+    /// Install a name declared in several of an importer's sections from the
+    /// section `precedence` picks: the package manager whose lockfile the
+    /// resolve writes.
+    pub fn with_section_precedence(mut self, precedence: aube_lockfile::SectionPrecedence) -> Self {
+        self.section_precedence = precedence;
         self
     }
 

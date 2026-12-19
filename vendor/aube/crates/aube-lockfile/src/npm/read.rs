@@ -172,7 +172,12 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
                 .version
                 .clone()
                 .unwrap_or_else(|| "0.0.0".to_string());
-            let local = LocalSource::Link(PathBuf::from(target));
+            // npm's empty target is the root, which a resolve calls `.`.
+            let local = LocalSource::Link(PathBuf::from(if target.is_empty() {
+                "."
+            } else {
+                target.as_str()
+            }));
             (
                 target_entry,
                 version,
@@ -470,15 +475,25 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
     // `specifiers in the lockfile don't match package.json` — the same
     // way the non-root workspace importers below already thread it.
     //
-    // One row per name, first section wins, in the resolver's own
-    // priority (`dependencies` > `devDependencies` >
-    // `optionalDependencies`, `seed_direct_deps`). A manifest may list
-    // one package under two sections — promptfoo carries
-    // `@anthropic-ai/claude-agent-sdk` as both a dev and an optional dep,
-    // and npm mirrors both onto the root entry. Recording both rows made
-    // the section check read the optional row as
+    // One row per name, first section wins, in the order npm installs from
+    // (`devDependencies` > `optionalDependencies` > `dependencies`,
+    // `SectionPrecedence::Npm`). A manifest may list one package under two
+    // sections — promptfoo carries `@anthropic-ai/claude-agent-sdk` as both
+    // a dev and an optional dep, and npm mirrors both onto the root entry.
+    // Recording both rows made the section check read the optional row as
     // `manifest section is devDependencies, lockfile section is
     // optionalDependencies` and refuse every frozen install.
+    let member_patterns: Vec<String> = raw
+        .packages
+        .get("")
+        .and_then(|root| root.workspaces.as_ref())
+        .or(manifest.workspaces.as_ref())
+        .map(|w| w.patterns().to_vec())
+        .unwrap_or_default();
+    let is_member = |target: &str| {
+        !member_patterns.is_empty()
+            && aube_workspace::matches_member_patterns(target, &member_patterns)
+    };
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut push_direct =
         |dep_name: &str, specifier: &str, dep_type: DepType, direct: &mut Vec<DirectDep>| {
@@ -494,7 +509,32 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
                 });
             }
         };
-    for (dep_name, specifier) in &root.dependencies {
+    // The root's link to a member under the member's own name, which npm
+    // installs whatever section declares it, `--omit=dev` included
+    // (`aube_lockfile::declared_dependencies`). Another name linked to the
+    // member is an ordinary dependency. npm records a member's name in its
+    // entry only where it is not the directory's.
+    let links_a_member = |dep_name: &str| {
+        raw.packages
+            .get(&format!("node_modules/{dep_name}"))
+            .filter(|entry| entry.link)
+            .and_then(|entry| entry.resolved.as_deref())
+            .filter(|target| !target.is_empty() && is_member(target))
+            .is_some_and(|target| {
+                let name = raw
+                    .packages
+                    .get(target)
+                    .and_then(|entry| entry.name.as_deref());
+                name.unwrap_or_else(|| target.rsplit('/').next().unwrap_or(target)) == dep_name
+            })
+    };
+    for (dep_name, specifier) in root
+        .dependencies
+        .iter()
+        .chain(&root.optional_dependencies)
+        .chain(&root.dev_dependencies)
+        .filter(|(dep_name, _)| links_a_member(dep_name.as_str()))
+    {
         push_direct(dep_name, specifier, DepType::Production, &mut direct);
     }
     for (dep_name, specifier) in &root.dev_dependencies {
@@ -502,6 +542,9 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
     }
     for (dep_name, specifier) in &root.optional_dependencies {
         push_direct(dep_name, specifier, DepType::Optional, &mut direct);
+    }
+    for (dep_name, specifier) in &root.dependencies {
+        push_direct(dep_name, specifier, DepType::Production, &mut direct);
     }
     for (dep_name, specifier) in required_peers_not_declared(&root) {
         push_direct(dep_name, specifier, DepType::Production, &mut direct);
@@ -519,10 +562,22 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
     // workspaces over to aube — the root `node_modules/<ws-pkg>`
     // entry simply isn't created. Sorted by name for deterministic
     // ordering.
+    //
+    // Not a link to a `file:` directory that is no member: that one is its
+    // dependent's edge, placed at the root only because npm hoists all it
+    // can. The root sees it when it declares it, which `direct` covers, and
+    // a fresh resolve gives the root no other edge to it. Nor a member's link
+    // back to the root itself, which npm records with an empty target.
+    let file_targets = file_dependency_targets(&raw, &link_targets, &install_path_info);
     let already_added: BTreeSet<&str> = direct.iter().map(|d| d.name.as_str()).collect();
     let mut workspace_links: Vec<DirectDep> = Vec::new();
     for (install_path, raw_entry) in &raw.packages {
         if !raw_entry.link {
+            continue;
+        }
+        if raw_entry.resolved.as_ref().is_some_and(|target| {
+            target.is_empty() || file_targets.contains(target) && !is_member(target)
+        }) {
             continue;
         }
         let Some(rest) = install_path.strip_prefix("node_modules/") else {
@@ -558,76 +613,57 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
 
     graph.importers.insert(".".to_string(), direct);
 
-    // Workspace importers: npm records each workspace package twice:
-    // `node_modules/<name>` is a link, while the target path (`web`,
-    // `packages/app`, ...) carries that package's own dependency sections.
-    // Preserve those target paths as graph importers so install/link and a
-    // later package-lock rewrite keep each workspace's node_modules tree.
+    // Importers: npm records a linked directory twice. `node_modules/<name>`
+    // is the link, and the target path (`web`, `packages/app`, `vendor/local`)
+    // carries the directory's own dependency sections. npm installs those
+    // sections, dev dependencies included, for a workspace member, and
+    // equally for a `file:` directory dependency inside the project. So each
+    // is an importer, which links its `node_modules` and keeps its sections
+    // on a rewrite. A `file:` target outside the project gets nothing
+    // installed, so it is only a link.
     //
-    // But only for targets that are actually MEMBERS. npm writes the very
-    // same pair for a local directory dependency — `vendor/local` gets a
-    // bare `name`/`version` entry plus a `link: true` record — so taking
-    // every link target registered phantom importers for paths outside the
-    // workspace. `drift` then compared them against the real member list
-    // and failed every `--frozen-lockfile` with `workspace importer
-    // vendor/local is in the lockfile but not in the workspace`, including
-    // against lockfiles npm itself had written.
-    //
-    // The shapes are identical in the lockfile — a root importer's own
-    // `file:./dep` also produces a root link record — so the manifest's
-    // `workspaces` patterns are the only thing that can decide. A
-    // non-member still becomes a proper local-source package via the link
-    // entry's own synthesis pass above; it just stops pretending to be an
-    // importer.
-    // The LOCKFILE's own copy comes first: npm mirrors `workspaces` into
-    // `packages[""]`, so a lockfile is self-describing and a caller that
-    // passes a bare manifest still gets the right answer. The manifest is
-    // the fallback for a lockfile written before that field was emitted.
-    //
-    // When NEITHER carries patterns, keep every link target, exactly as
-    // before. That is the conservative direction on purpose: dropping a
-    // real member costs it its importer entry and breaks its install,
-    // while keeping a stray one only reproduces the pre-existing
-    // behaviour. It is also the case for a workspace whose members are
-    // declared outside package.json (a `pnpm-workspace.yaml` project
-    // converted to npm format), where absence of patterns says nothing
-    // about whether members exist.
-    let member_patterns: Vec<String> = raw
-        .packages
-        .get("")
-        .and_then(|root| root.workspaces.as_ref())
-        .or(manifest.workspaces.as_ref())
-        .map(|w| w.patterns().to_vec())
-        .unwrap_or_default();
+    // The member patterns come from the LOCKFILE's own copy first: npm
+    // mirrors `workspaces` into `packages[""]`, so a lockfile is
+    // self-describing. The manifest is the fallback for a lockfile written
+    // before that field was emitted. Without patterns, every target but an
+    // outside `file:` one is kept: members may be declared outside
+    // package.json (a `pnpm-workspace.yaml` project converted to npm format),
+    // and dropping a real member breaks its install.
     for target in &link_targets {
         if target.is_empty() {
             continue;
         }
-        if !member_patterns.is_empty()
-            && !aube_workspace::matches_member_patterns(target, &member_patterns)
-        {
+        let inside = inside_project(target);
+        let file_target = file_targets.contains(target);
+        let importer = if member_patterns.is_empty() {
+            inside || !file_target
+        } else {
+            is_member(target) || (inside && file_target)
+        };
+        if !importer {
             continue;
         }
         let Some(package_entry) = raw.packages.get(target) else {
             continue;
         };
         let mut direct = Vec::new();
+        // One row per name, in npm's order, as for the root.
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for (dep_name, specifier, dep_type) in package_entry
-            .dependencies
+            .dev_dependencies
             .iter()
-            .map(|(name, spec)| (name, spec, DepType::Production))
-            .chain(
-                package_entry
-                    .dev_dependencies
-                    .iter()
-                    .map(|(name, spec)| (name, spec, DepType::Dev)),
-            )
+            .map(|(name, spec)| (name, spec, DepType::Dev))
             .chain(
                 package_entry
                     .optional_dependencies
                     .iter()
                     .map(|(name, spec)| (name, spec, DepType::Optional)),
+            )
+            .chain(
+                package_entry
+                    .dependencies
+                    .iter()
+                    .map(|(name, spec)| (name, spec, DepType::Production)),
             )
             .chain(
                 required_peers_not_declared(package_entry)
@@ -650,6 +686,48 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
         graph.importers.insert(target.clone(), direct);
     }
     Ok(graph)
+}
+
+/// The link targets of the `file:` dependencies the project declares, in the
+/// root entry and each target entry inside the project, which hold the
+/// declarations: what the link each one resolves to from its directory
+/// points at. A specifier spells the directory as its author wrote it,
+/// relative to the declaring directory or absolute, while the link records
+/// it relative to the project.
+fn file_dependency_targets(
+    raw: &RawNpmLockfile,
+    link_targets: &BTreeSet<String>,
+    install_path_info: &BTreeMap<String, InstallPathInfo>,
+) -> BTreeSet<String> {
+    let mut targets = BTreeSet::new();
+    for (dir, entry) in raw.packages.iter().filter(|(path, _)| {
+        path.is_empty() || (link_targets.contains(*path) && inside_project(path))
+    }) {
+        for (name, spec) in entry
+            .dependencies
+            .iter()
+            .chain(&entry.dev_dependencies)
+            .chain(&entry.optional_dependencies)
+        {
+            if !spec.starts_with("file:") {
+                continue;
+            }
+            if let Some(target) = crate::npm::layout::resolve_nested(dir, name, install_path_info)
+                .and_then(|link| raw.packages.get(&link))
+                .filter(|link| link.link)
+                .and_then(|link| link.resolved.as_ref())
+                && link_targets.contains(target)
+            {
+                targets.insert(target.clone());
+            }
+        }
+    }
+    targets
+}
+
+/// Whether a project-relative path from the lockfile lies inside the project.
+fn inside_project(path: &str) -> bool {
+    !path.starts_with("../") && path != ".." && !Path::new(path).is_absolute()
 }
 
 /// An importer's required peers that no dependency section already

@@ -9109,14 +9109,9 @@ fn resolve_version(spec: &str) -> Result<String> {
     // GitHub requires a User-Agent; curl supplies one. Parse the tag_name out of
     // the JSON the same way install.sh does (no full JSON parse needed for one
     // field, but serde_json is already a dep so use it for robustness).
-    let out = std::process::Command::new("curl")
-        .args(["--fail", "--silent", "--location", &api])
-        .output()
-        .context("nub upgrade: failed to invoke curl to resolve latest version")?;
-    if !out.status.success() {
-        bail!("nub upgrade: failed to query latest release from {api}");
-    }
-    let body: serde_json::Value = serde_json::from_slice(&out.stdout)
+    let body = curl_fetch(&api)
+        .with_context(|| format!("nub upgrade: failed to query latest release from {api}"))?;
+    let body: serde_json::Value = serde_json::from_slice(&body)
         .context("nub upgrade: could not parse GitHub releases API response")?;
     let tag = body
         .get("tag_name")
@@ -9532,19 +9527,15 @@ fn extract_release_archive(archive: &Path, target: &str, dest: &Path) -> Result<
 /// free of a bundled HTTP/TLS stack and inherits the user's CA + proxy config).
 /// Shared with `compile::launcher`, which pulls launcher templates from the same
 /// release: one transport for every release asset, so the `file://` test seam
-/// works for both.
+/// works for both. Every curl this binary runs is this one, so none can be
+/// without the limits that stop it waiting on a stalled connection forever.
 pub(crate) fn curl_download(url: &str, dest: &Path) -> Result<()> {
-    let status = std::process::Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--output",
-        ])
+    let mut curl = std::process::Command::new("curl");
+    curl.args(["--fail", "--silent", "--show-error", "--location"])
+        .arg("--output")
         .arg(dest)
-        .arg(url)
-        .status()
+        .arg(url);
+    let status = nub_core::version_management::download::run_curl(&mut curl)
         .context("failed to invoke curl")?;
     if !status.success() {
         bail!("curl exited with failure downloading {url}");
@@ -9552,17 +9543,20 @@ pub(crate) fn curl_download(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// [`curl_download`] into memory, by way of a file, which a retried transfer
+/// starts over. A pipe would keep the first attempt's half.
+fn curl_fetch(url: &str) -> Result<Vec<u8>> {
+    let dir = tempfile::tempdir().context("creating a temp directory")?;
+    let file = dir.path().join("body");
+    curl_download(url, &file)?;
+    std::fs::read(&file).with_context(|| format!("reading {}", file.display()))
+}
+
 /// Fetch the `.sha256` sidecar and parse out the hex digest. The sidecar is the
 /// `shasum`/`sha256sum` format: `<hex>␠␠<filename>`; we take the first field.
 pub(crate) fn fetch_expected_sha256(sha_url: &str) -> Result<String> {
-    let out = std::process::Command::new("curl")
-        .args(["--fail", "--silent", "--show-error", "--location", sha_url])
-        .output()
-        .context("failed to invoke curl for checksum")?;
-    if !out.status.success() {
-        bail!("curl exited with failure fetching checksum {sha_url}");
-    }
-    let body = String::from_utf8_lossy(&out.stdout);
+    let body = curl_fetch(sha_url)?;
+    let body = String::from_utf8_lossy(&body);
     let hex = body
         .split_whitespace()
         .next()
@@ -9782,6 +9776,7 @@ fn print_version() {
         if let Some(node) = nub_core::node::discovery::discover_node_cached(&cur) {
             let provenance = match &node.pin_source {
                 Some(src) => format!("resolved from {src}"),
+                None if node.cache_fallback => "newest in nub's cache".to_string(),
                 None => "from PATH".to_string(),
             };
             eprintln!("» node v{} ({provenance})", node.version);
@@ -10188,10 +10183,12 @@ fn discover_node_for_status(cwd: &Path) -> Result<nub_core::node::discovery::Res
     let discovered = nub_core::node::discovery::discover_node(cwd);
     discovered.map_err(|e| match nub_core::node::discovery::explain_no_node(cwd, e) {
         DiscoveryError::PinnedNotFound { pin, shell_version } => anyhow::anyhow!(
-            "pinned Node version {pin} not found\n\
-             \x20\x20Active shell Node: {shell_version} (does not satisfy the pin)\n\
+            "pinned Node version {pin} not found\n{}\
              \x20\x20Provision it: {} (or run a file — nub installs the pin on demand)\n\
              \x20\x20The pin comes from .node-version / .nvmrc / .tool-versions / engines.node / devEngines.runtime.",
+            shell_version
+                .map(|v| format!("  Active shell Node: {v} (does not satisfy the pin)\n"))
+                .unwrap_or_default(),
             nub_core::node::discovery::pinned_install_command(&pin)
         ),
         other => anyhow::Error::new(other),
@@ -10232,15 +10229,24 @@ fn run_node(args: &[String]) -> Result<i32> {
     }
 
     // Bare `nub node`: the idiomatic command-group behavior — print the resolved
-    // Node status block first, then the verb listing. Discovery is best-effort:
-    // if no Node resolves, still print the help rather than erroring out.
+    // Node status block first, then the verb listing. When no Node resolves the
+    // block says why, and the help still follows with exit 0: the bare form is a
+    // status page, not a check.
     if verb.is_none() {
-        if let Ok(node) = discover_node_for_status(&cwd) {
-            println!("node {}", node.version);
-            println!("  path      {}", node.path);
-            println!("  resolved  {}", resolution_source(&cwd, &node));
-            println!();
+        match discover_node_for_status(&cwd) {
+            Ok(node) => {
+                println!("node {}", node.version);
+                println!("  path      {}", node.path);
+                println!("  resolved  {}", resolution_source(&cwd, &node));
+            }
+            Err(error) => {
+                println!("node: none resolved");
+                for line in format!("{error:#}").lines() {
+                    println!("  {}", line.trim_start());
+                }
+            }
         }
+        println!();
         println!("{NODE_HELP}");
         return Ok(0);
     }
@@ -12527,6 +12533,9 @@ fn resolution_source(cwd: &Path, node: &nub_core::node::discovery::ResolvedNode)
         && nub_core::node::discovery::is_explicit_binary_source(source)
     {
         return source.to_string();
+    }
+    if node.cache_fallback {
+        return "nub's cache (newest — no pin, no node on PATH)".to_string();
     }
     match nub_core::node::discovery::resolve_pin_chain(cwd) {
         Ok(chain) => match chain.pin {

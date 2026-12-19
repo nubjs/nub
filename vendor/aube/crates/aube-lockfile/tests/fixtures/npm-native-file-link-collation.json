@@ -1,0 +1,63 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {
+        "shared": "file:./shared"
+      }
+    },
+    "node_modules/a_current": {
+      "resolved": "shared/a_current",
+      "link": true
+    },
+    "node_modules/a-legacy": {
+      "resolved": "shared/a-legacy",
+      "link": true
+    },
+    "node_modules/is-number": {
+      "version": "6.0.0",
+      "resolved": "https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz",
+      "integrity": "sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==",
+      "license": "MIT",
+      "engines": {
+        "node": ">=0.10.0"
+      }
+    },
+    "node_modules/shared": {
+      "resolved": "shared",
+      "link": true
+    },
+    "shared": {
+      "version": "1.0.0",
+      "dependencies": {
+        "a_current": "file:./a_current",
+        "a-legacy": "file:./a-legacy"
+      }
+    },
+    "shared/a_current": {
+      "version": "1.0.0",
+      "dependencies": {
+        "is-number": "6.0.0"
+      }
+    },
+    "shared/a-legacy": {
+      "version": "1.0.0",
+      "dependencies": {
+        "is-number": "file:./local"
+      }
+    },
+    "shared/a-legacy/local": {
+      "name": "is-number",
+      "version": "2.0.0"
+    },
+    "shared/a-legacy/node_modules/is-number": {
+      "resolved": "shared/a-legacy/local",
+      "link": true
+    }
+  }
+}

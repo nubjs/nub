@@ -201,3 +201,178 @@ fn a_rebuilt_tarball_is_installed_again() {
             .contains("second")
     );
 }
+
+/// npm links a `file:` directory and installs its dependencies, dev ones
+/// included, when it sits inside the project; one outside gets nothing. The
+/// lockfile is npm's own (npm 11.20.0), for `app/dep` with a `file:` child
+/// `leaf` among its devDependencies and a sibling `app/util`, and `outside`
+/// beyond the project.
+#[test]
+fn an_npm_file_directory_is_linked_with_its_own_dependencies() {
+    let npm_lock = include_str!(
+        "../../../vendor/aube/crates/aube-lockfile/tests/fixtures/npm-native-file-links.json"
+    )
+    .replace("\r\n", "\n");
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        &local_package("app", r#""dep":"file:./dep","outside":"file:../outside""#),
+    );
+    let dep = |dev: &str| {
+        format!(
+            r#"{{"name":"dep","version":"1.0.0","dependencies":{{"util":"file:../util"}},"devDependencies":{{{dev}}}}}"#
+        )
+    };
+    fixture.write("app/dep/package.json", &dep(r#""leaf":"file:./leaf""#));
+    fixture.write("app/dep/leaf/package.json", &local_package("leaf", ""));
+    fixture.write("app/util/package.json", &local_package("util", ""));
+    fixture.write(
+        "outside/package.json",
+        &local_package("outside", r#""util":"file:../app/util""#),
+    );
+    fixture.write("app/package-lock.json", &npm_lock);
+
+    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+    for installed in ["dep/node_modules/leaf", "dep/node_modules/util"] {
+        assert!(
+            fixture
+                .root
+                .join("app")
+                .join(installed)
+                .join("package.json")
+                .exists(),
+            "{installed} is missing"
+        );
+    }
+    assert!(!fixture.root.join("outside/node_modules").exists());
+    fixture.write("app/dep/index.js", "module.exports = 'linked'\n");
+    assert_eq!(
+        fixture.read("app/node_modules/dep/index.js"),
+        "module.exports = 'linked'\n",
+        "a `file:` directory is linked, not copied"
+    );
+
+    fixture.succeeds("app", &["install"]);
+    assert_eq!(
+        fixture.read("app/package-lock.json"),
+        npm_lock,
+        "an unchanged lockfile npm wrote is kept as it is"
+    );
+
+    // An edit inside the directory reaches the lockfile on a plain install,
+    // which must not take the warm path, and fails a frozen one.
+    fixture.write("app/extra/package.json", &local_package("extra", ""));
+    fixture.write(
+        "app/dep/package.json",
+        &dep(r#""leaf":"file:./leaf","extra":"file:../extra""#),
+    );
+    fixture.succeeds("app", &["install"]);
+    let lock = fixture.read("app/package-lock.json");
+    for entry in [
+        r#""extra": {"#,
+        r#""dep/leaf": {"#,
+        r#""extra": "file:../extra""#,
+    ] {
+        assert!(lock.contains(entry), "missing {entry}:\n{lock}");
+    }
+    assert!(
+        fixture
+            .root
+            .join("app/dep/node_modules/extra/package.json")
+            .exists()
+    );
+    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+
+    fixture.write("app/dep/package.json", &dep(r#""leaf":"file:./leaf""#));
+    fixture.frozen_refuses();
+    fixture.succeeds("app", &["install"]);
+    assert_eq!(fixture.read("app/package-lock.json"), npm_lock);
+}
+
+/// A project that writes `package-lock.json` from its first install links a
+/// `file:` directory, so that install runs the directory's own build, as npm
+/// does, rather than leaving it to a later one.
+#[test]
+fn a_first_npm_install_builds_a_linked_directory() {
+    let fx = Fixture::new();
+    fx.write("app/.npmrc", "default-lockfile-format=npm\n");
+    fx.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"file:./dep"}}"#,
+    );
+    fx.write(
+        "app/dep/package.json",
+        r#"{"name":"dep","version":"1.0.0","scripts":{"prepare":"node -e \"require('fs').writeFileSync('built','')\""}}"#,
+    );
+    fx.succeeds("app", &["install"]);
+    assert!(fx.root.join("app/package-lock.json").exists());
+    assert!(
+        fx.root.join("app/dep/built").exists(),
+        "the first install should run the linked directory's prepare script"
+    );
+}
+
+/// A linked directory is installed through the edge that links it: a
+/// production install leaves out one only a devDependency reaches, and a
+/// `--filter` install brings along the ones its selection links. The root
+/// stays a project when a member links back to it.
+#[test]
+fn an_install_selection_follows_npm_file_links() {
+    let fx = Fixture::new();
+    fx.write("app/.npmrc", "default-lockfile-format=npm\n");
+    fx.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,"workspaces":["packages/*"],"dependencies":{"keep":"file:./keep"},"devDependencies":{"tool":"file:./tool"}}"#,
+    );
+    fx.write(
+        "app/keep/package.json",
+        &local_package("keep", r#""kept":"file:./kept""#),
+    );
+    fx.write("app/keep/kept/package.json", &local_package("kept", ""));
+    fx.write(
+        "app/tool/package.json",
+        &local_package("tool", r#""helper":"file:./helper""#),
+    );
+    fx.write("app/tool/helper/package.json", &local_package("helper", ""));
+    fx.write(
+        "app/packages/a/package.json",
+        r#"{"name":"a","version":"1.0.0","dependencies":{"shared":"file:../../vendor/shared"},"devDependencies":{"app":"file:../.."}}"#,
+    );
+    fx.write(
+        "app/vendor/shared/package.json",
+        &local_package("shared", r#""leaf":"file:./leaf""#),
+    );
+    fx.write(
+        "app/vendor/shared/leaf/package.json",
+        &local_package("leaf", ""),
+    );
+    fx.succeeds("app", &["install"]);
+    assert!(fx.root.join("app/package-lock.json").exists());
+    let installed = |path: &str| fx.root.join("app").join(path).join("package.json").exists();
+    let clean = || {
+        for dir in [
+            "node_modules",
+            "keep/node_modules",
+            "tool/node_modules",
+            "packages/a/node_modules",
+            "vendor/shared/node_modules",
+        ] {
+            let _ = std::fs::remove_dir_all(fx.root.join("app").join(dir));
+        }
+    };
+
+    clean();
+    fx.succeeds("app", &["install", "--prod"]);
+    assert!(installed("keep/node_modules/kept"));
+    assert!(
+        !installed("tool/node_modules/helper"),
+        "a production install should leave out what only a devDependency links"
+    );
+
+    clean();
+    fx.succeeds("app", &["install", "--filter", "a"]);
+    assert!(
+        installed("vendor/shared/node_modules/leaf"),
+        "a filtered install should install the directories its selection links"
+    );
+}

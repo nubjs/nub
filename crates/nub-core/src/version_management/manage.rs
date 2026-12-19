@@ -42,7 +42,7 @@ fn cached_versions(store: &Path) -> Vec<NodeVersion> {
     versions
 }
 
-/// The version the `cwd` currently resolves to, if any — used to mark `ls` and
+/// The Node the `cwd` currently resolves to, if any — used to mark `ls` and
 /// to guard `uninstall`. `None` when discovery can't resolve (no Node anywhere),
 /// which is not an error for these read/remove ops.
 ///
@@ -58,8 +58,8 @@ fn cached_versions(store: &Path) -> Vec<NodeVersion> {
 /// resolver), without mutating the process env to redirect `discover_node`'s
 /// real store — in-process `XDG_CACHE_HOME` mutation is an `unsafe` data race
 /// here (see `cli.rs`'s note), so we inject instead.
-fn resolved_version(cwd: &Path) -> Option<NodeVersion> {
-    discovery::discover_node(cwd).ok().map(|n| n.version)
+fn resolved_node(cwd: &Path) -> Option<discovery::ResolvedNode> {
+    discovery::discover_node(cwd).ok()
 }
 
 // ── install ──────────────────────────────────────────────────────────────
@@ -214,7 +214,7 @@ pub struct LsEntry {
 /// is what would run here", not "something on PATH would run"). Cache-only:
 /// never scans nvm / system.
 pub fn ls(store: &Path, cwd: &Path) -> Vec<LsEntry> {
-    ls_with(store, resolved_version(cwd))
+    ls_with(store, resolved_node(cwd).map(|node| node.version))
 }
 
 /// `ls` core, parameterized over the resolved version so the active-marking
@@ -233,19 +233,27 @@ fn ls_with(store: &Path, active: Option<NodeVersion>) -> Vec<LsEntry> {
 
 /// Remove `version` from nub's cache. `version` is the literal spec the user
 /// typed; it must name a concrete cached version (`X.Y.Z`). Errors when the
-/// version isn't cached, or when the cwd currently resolves to it (removing the
-/// live version would break the current project's runs).
+/// version isn't cached, or when the binary the cwd runs lives in it: a pinned
+/// store hit, or a cached version whose `bin` is on PATH (`setup-node` puts one
+/// there). The test is the binary's location, not its version, so a same-version
+/// Node elsewhere on PATH does not protect a copy nothing runs.
+///
+/// The unpinned fallback to the newest cached version is not guarded. Every
+/// unpinned directory resolves to it, so the guard's remedy could not be
+/// followed; removing it moves the next unpinned run to the next cached version,
+/// or to a download of the latest.
 pub fn uninstall(version_spec: &str, store: &Path, cwd: &Path) -> Result<NodeVersion> {
-    uninstall_with(version_spec, store, resolved_version(cwd))
+    let live = resolved_node(cwd).filter(|node| !node.cache_fallback);
+    uninstall_with(
+        version_spec,
+        store,
+        live.as_ref().map(|node| node.path.as_std_path()),
+    )
 }
 
-/// `uninstall` core, parameterized over the resolved version so the active-guard
-/// is testable without touching `discover_node`'s real store.
-fn uninstall_with(
-    version_spec: &str,
-    store: &Path,
-    active: Option<NodeVersion>,
-) -> Result<NodeVersion> {
+/// `uninstall` core, parameterized over the live binary so the guard is
+/// testable without touching `discover_node`'s real store.
+fn uninstall_with(version_spec: &str, store: &Path, live: Option<&Path>) -> Result<NodeVersion> {
     let version: NodeVersion = version_spec.trim().parse().map_err(|_| {
         anyhow::anyhow!(
             "nub node uninstall takes a concrete version (e.g. 22.13.0), got \"{version_spec}\""
@@ -257,10 +265,14 @@ fn uninstall_with(
         bail!("Node {version} is not in nub's cache (nothing to uninstall)");
     }
 
-    if active.as_ref() == Some(&version) {
+    if let Some(live) = live
+        && let (Ok(live_real), Ok(dir_real)) = (live.canonicalize(), dir.canonicalize())
+        && live_real.starts_with(&dir_real)
+    {
         bail!(
-            "Node {version} is the version this directory currently resolves to — \
-             change the pin (or cd elsewhere) before uninstalling it"
+            "Node {version} is the version this directory currently resolves to ({}) — \
+             change the pin, take it off PATH, or cd elsewhere before uninstalling it",
+            live.display()
         );
     }
 
@@ -642,29 +654,30 @@ mod tests {
 
     #[test]
     fn uninstall_guards_the_active_version() {
-        // The version the cwd currently resolves to cannot be uninstalled. Driven
-        // deterministically through `uninstall_with` with the resolved version
+        // The cached version whose binary the cwd runs cannot be uninstalled.
+        // Driven deterministically through `uninstall_with` with the live binary
         // injected — no dependency on an ambient PATH node, so the guard is
         // exercised on a no-node CI leg too (the old form silently passed there).
         let store = tmpdir("guard-store");
         let active = NodeVersion::new(22, 13, 0);
         plant(&store, &active.to_string());
+        let cached = store.join(active.to_string()).join("bin").join("node");
 
-        let err = uninstall_with(&active.to_string(), &store, Some(active.clone()))
+        let err = uninstall_with(&active.to_string(), &store, Some(&cached))
             .unwrap_err()
             .to_string();
         assert!(
             err.contains("currently resolves to"),
             "the active-version guard fires with a clear message: {err}"
         );
-        assert!(
-            store
-                .join(active.to_string())
-                .join("bin")
-                .join("node")
-                .is_file(),
-            "the guarded version is NOT removed"
-        );
+        assert!(cached.is_file(), "the guarded version is NOT removed");
+
+        // The same version running from outside the store leaves this copy unused.
+        let elsewhere = tmpdir("guard-elsewhere");
+        plant(&elsewhere, &active.to_string());
+        let other = elsewhere.join(active.to_string()).join("bin").join("node");
+        uninstall_with(&active.to_string(), &store, Some(&other)).expect("an unused copy goes");
+        assert!(!cached.exists());
     }
 
     #[test]

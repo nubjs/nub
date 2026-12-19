@@ -255,14 +255,7 @@ async function Hero() {
   const node = await getLatestNode();
   return (
     <section className="relative border-b border-fd-border">
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-0 opacity-50"
-        style={{
-          background:
-            'radial-gradient(55% 50% at 50% -5%, rgba(255,93,59,0.16), transparent 70%)',
-        }}
-      />
+      <div aria-hidden className="dot-grid pointer-events-none absolute inset-0" />
       {/* Handwritten "Leave a star" annotation in the hero's top-right; its arrow
           swoops up to the star pill in the bar above. Mounted here but PORTALS to
           <body> so it renders over the nav (escaping the hero's stacking context);
@@ -1366,14 +1359,7 @@ function HypermanagerBand() {
 async function FinalCta() {
   return (
     <section className="relative border-b border-fd-border">
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-0 opacity-60"
-        style={{
-          background:
-            'radial-gradient(50% 60% at 50% 120%, rgba(255,93,59,0.14), transparent 70%)',
-        }}
-      />
+      <div aria-hidden className="dot-grid pointer-events-none absolute inset-0" />
       <Container className="relative py-32 text-center md:py-[180px]">
         <img
           src="/icon.svg"
