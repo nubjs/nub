@@ -357,6 +357,50 @@ fn test_parse_npm_protocol_alias_canonical_spec_first() {
     );
 }
 
+/// Yarn 1 merges an npm alias into the block of the package it names, in
+/// either order (angular-cli 17 and typescript-eslint v6 have both). An edge on
+/// either name resolves to a package of that name.
+#[test]
+fn classic_block_merging_an_alias_into_its_target_keys_each_name() {
+    for header in [
+        r#""string-width-cjs@npm:string-width@^4.2.0", string-width@^4.1.0:"#,
+        r#"string-width@^4.1.0, "string-width-cjs@npm:string-width@^4.2.0":"#,
+    ] {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let content = format!(
+            r#"# yarn lockfile v1
+
+"@isaacs/cliui@8.0.2":
+  version "8.0.2"
+  dependencies:
+    string-width "^4.1.0"
+    string-width-cjs "npm:string-width@^4.2.0"
+
+{header}
+  version "4.2.3"
+  integrity sha512-ccc
+"#
+        );
+        std::fs::write(tmp.path(), content).unwrap();
+        let manifest = make_manifest(&[("@isaacs/cliui", "8.0.2")], &[]);
+        let graph = parse(tmp.path(), &manifest).unwrap();
+
+        let cliui = &graph.packages["@isaacs/cliui@8.0.2"];
+        for name in ["string-width", "string-width-cjs"] {
+            assert_eq!(
+                cliui.dependencies.get(name).map(String::as_str),
+                Some("4.2.3"),
+                "{name} under {header}"
+            );
+        }
+        let real = &graph.packages["string-width@4.2.3"];
+        assert_eq!(real.alias_of, None, "{header}");
+        let alias = &graph.packages["string-width-cjs@4.2.3"];
+        assert_eq!(alias.name, "string-width-cjs", "{header}");
+        assert_eq!(alias.registry_name(), "string-width", "{header}");
+    }
+}
+
 #[test]
 fn test_parse_npm_alias_real_name_helper() {
     assert_eq!(

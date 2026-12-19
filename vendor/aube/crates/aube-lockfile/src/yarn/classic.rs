@@ -41,8 +41,8 @@ pub(super) fn parse_classic_str(
             })?
             .clone();
 
-        // All specs in the key map to the same resolved package.
-        // Extract the package name from the first spec.
+        // All specs in the key share one resolution. The first spec's name
+        // classifies the source.
         let name = parse_spec_name(&block.specs[0]).ok_or_else(|| {
             Error::parse(
                 path,
@@ -52,18 +52,6 @@ pub(super) fn parse_classic_str(
                 ),
             )
         })?;
-        // npm-protocol alias: `<alias>@npm:<real-name>@<version>`. `name`
-        // stays the alias (matches the npm parser's convention — it keys
-        // node_modules/<alias>/ and is what consumers refer to); the real
-        // registry name lives in `alias_of` so registry_name() returns it.
-        // Scan every spec — our writer emits the canonical `name@version`
-        // first and the npm-alias spec alongside it, so checking only
-        // specs[0] would miss the alias on round-trips.
-        let alias_of = block
-            .specs
-            .iter()
-            .find_map(|s| parse_npm_alias_real_name(s))
-            .filter(|real| real.as_str() != name);
 
         // A `link:` / `file:` / `portal:` spec points at a local on-disk
         // package, not a registry one — yarn records `version "0.0.0"`
@@ -115,69 +103,89 @@ pub(super) fn parse_classic_str(
                 None
             }
         };
-        let dep_path = match &local_source {
-            Some(src) => src.dep_path(&name),
-            None => format!("{name}@{version}"),
-        };
-
+        // Yarn merges an npm alias into the block of the package it names
+        // (`"string-width-cjs@npm:string-width@^4.2.0", string-width@^4.1.0:`).
+        // Each name in the key gets a package of its own, as the npm and berry
+        // readers give an alias one, so a spec always resolves to a package of
+        // its own name. An alias keeps its name (it keys node_modules/<alias>/)
+        // and carries the registry name in `alias_of`.
+        let mut by_name: Vec<(String, Vec<&String>)> = Vec::new();
         for spec in &block.specs {
-            spec_to_dep_path.insert(spec.clone(), dep_path.clone());
+            let spec_name = parse_spec_name(spec).unwrap_or_else(|| name.clone());
+            match by_name.iter_mut().find(|(n, _)| *n == spec_name) {
+                Some((_, specs)) => specs.push(spec),
+                None => by_name.push((spec_name, vec![spec])),
+            }
         }
-
-        // Only insert the first occurrence; dedup is fine because yarn.lock
-        // already guarantees unique (name, version) entries.
-        if !packages.contains_key(&dep_path) {
-            // Yarn records the declared ranges on each block's
-            // `dependencies:` subsection exactly as they appear in the
-            // package's own manifest — preserve them so re-emit keeps
-            // the original specifiers.
-            let declared: BTreeMap<String, String> = block
-                .dependencies
+        for (name, specs) in by_name {
+            let alias_of = specs
                 .iter()
-                .chain(block.optional_dependencies.iter())
-                .map(|(n, r)| (n.clone(), r.clone()))
-                .collect();
-            let tarball_url = block
-                .fields
-                .get("resolved")
-                .and_then(|url| yarn_resolved_tarball_url(url));
-            let extra_meta = tarball_url
-                .as_deref()
-                .filter(|url| yarn_resolved_tarball_url_needs_preserve(url))
-                .map(|_| {
-                    BTreeMap::from([(
-                        EXTRA_PRESERVE_TARBALL_URL.to_string(),
-                        serde_json::Value::Bool(true),
-                    )])
-                })
-                .unwrap_or_default();
-            packages.insert(
-                dep_path.clone(),
-                LockedPackage {
-                    name: name.clone(),
-                    version: version.clone(),
-                    integrity: block.fields.get("integrity").cloned(),
-                    tarball_url,
-                    // Store raw "name@range" pairs for now; resolve below.
-                    dependencies: block
-                        .dependencies
-                        .iter()
-                        .map(|(n, r)| (n.clone(), format!("{n}@{r}")))
-                        .collect(),
-                    optional_dependencies: block
-                        .optional_dependencies
-                        .iter()
-                        .map(|(n, r)| (n.clone(), format!("{n}@{r}")))
-                        .collect(),
-                    dep_path,
-                    declared_dependencies: declared,
-                    declared_dependencies_known: true,
-                    alias_of: alias_of.clone(),
-                    local_source: local_source.clone(),
-                    extra_meta,
-                    ..Default::default()
-                },
-            );
+                .find_map(|s| parse_npm_alias_real_name(s))
+                .filter(|real| *real != name);
+            let dep_path = match &local_source {
+                Some(src) => src.dep_path(&name),
+                None => format!("{name}@{version}"),
+            };
+
+            for spec in specs {
+                spec_to_dep_path.insert(spec.clone(), dep_path.clone());
+            }
+
+            // Only insert the first occurrence; dedup is fine because yarn.lock
+            // already guarantees unique (name, version) entries.
+            if !packages.contains_key(&dep_path) {
+                // Yarn records the declared ranges on each block's
+                // `dependencies:` subsection exactly as they appear in the
+                // package's own manifest — preserve them so re-emit keeps
+                // the original specifiers.
+                let declared: BTreeMap<String, String> = block
+                    .dependencies
+                    .iter()
+                    .chain(block.optional_dependencies.iter())
+                    .map(|(n, r)| (n.clone(), r.clone()))
+                    .collect();
+                let tarball_url = block
+                    .fields
+                    .get("resolved")
+                    .and_then(|url| yarn_resolved_tarball_url(url));
+                let extra_meta = tarball_url
+                    .as_deref()
+                    .filter(|url| yarn_resolved_tarball_url_needs_preserve(url))
+                    .map(|_| {
+                        BTreeMap::from([(
+                            EXTRA_PRESERVE_TARBALL_URL.to_string(),
+                            serde_json::Value::Bool(true),
+                        )])
+                    })
+                    .unwrap_or_default();
+                packages.insert(
+                    dep_path.clone(),
+                    LockedPackage {
+                        name: name.clone(),
+                        version: version.clone(),
+                        integrity: block.fields.get("integrity").cloned(),
+                        tarball_url,
+                        // Store raw "name@range" pairs for now; resolve below.
+                        dependencies: block
+                            .dependencies
+                            .iter()
+                            .map(|(n, r)| (n.clone(), format!("{n}@{r}")))
+                            .collect(),
+                        optional_dependencies: block
+                            .optional_dependencies
+                            .iter()
+                            .map(|(n, r)| (n.clone(), format!("{n}@{r}")))
+                            .collect(),
+                        dep_path,
+                        declared_dependencies: declared,
+                        declared_dependencies_known: true,
+                        alias_of,
+                        local_source: local_source.clone(),
+                        extra_meta,
+                        ..Default::default()
+                    },
+                );
+            }
         }
     }
 
