@@ -1717,3 +1717,52 @@ fn a_failed_build_does_not_bring_an_older_version_back() {
 
     assert_eq!(project.tree()["/addon"], "2.0.0");
 }
+
+/// The script goes on after its own install failed half-way, and so does the
+/// outer install, which must not record the tree as the one it linked.
+#[test]
+fn a_failed_install_inside_a_script_leaves_the_tree_unfinished() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "dep@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "dep@2.0.0",
+            postinstall: "process.exit(1);\n",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    project.write(
+        "nest.js",
+        "if (process.env.NEST) require('child_process').spawnSync(\n\
+         process.env.NEST, ['add', 'dep@2.0.0'], { stdio: 'inherit' });\n",
+    );
+    project.write(
+        "package.json",
+        r#"{
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": { "dep": "1.0.0" }, "allowScripts": { "dep": true },
+            "scripts": { "postinstall": "node nest.js" }
+        }"#,
+    );
+    let installed = || {
+        let manifest = project.dir.join("node_modules/dep/package.json");
+        let manifest = std::fs::read(manifest).unwrap();
+        serde_json::from_slice::<Value>(&manifest).unwrap()["version"].clone()
+    };
+    let outer = project
+        .command(&["install", "--no-frozen-lockfile"])
+        .env("NEST", env!("CARGO_BIN_EXE_nub"))
+        .output()
+        .unwrap();
+    assert!(outer.status.success(), "{outer:?}");
+    assert_eq!(installed(), "2.0.0", "control: the tree changed");
+
+    let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
+    assert!(!manifest.contains("2.0.0"), "control: the add was undone");
+    project.nub_shared_store(&["install"]);
+
+    assert_eq!(installed(), "1.0.0");
+}
