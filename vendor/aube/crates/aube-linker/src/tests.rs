@@ -1360,6 +1360,38 @@ fn test_explicit_reflink_falls_back_to_copy_not_hardlink() {
     );
 }
 
+/// The name a file is linked to may already be a hardlink to a store file: a
+/// killed run left it, or two paths in one package differ only in case. Writing
+/// through it would change the store's copy for every project.
+#[test]
+fn linking_over_a_store_hardlink_leaves_the_store_file_alone() {
+    for strategy in [
+        LinkStrategy::Hardlink,
+        LinkStrategy::ReflinkAuto,
+        LinkStrategy::Reflink,
+        LinkStrategy::Copy,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("store/files"));
+        let first = store.import_bytes(b"first", false).unwrap();
+        let second = store.import_bytes(b"second", false).unwrap();
+        let dst = dir.path().join("file.js");
+        let linker = Linker::new_with_gvs(&store, strategy, true);
+
+        for leftover in [&first, &second] {
+            let _ = std::fs::remove_file(&dst);
+            std::fs::hard_link(&leftover.store_path, &dst).unwrap();
+            linker
+                .link_file_fresh(&second, "file.js", &dst, None)
+                .unwrap();
+
+            assert_eq!(std::fs::read(&dst).unwrap(), b"second", "{strategy:?}");
+            assert_eq!(std::fs::read(&first.store_path).unwrap(), b"first");
+            assert_eq!(std::fs::read(&second.store_path).unwrap(), b"second");
+        }
+    }
+}
+
 #[test]
 fn test_link_all_creates_top_level_entries() {
     let dir = tempfile::tempdir().unwrap();

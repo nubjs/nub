@@ -494,6 +494,19 @@ impl Store {
             ));
         }
         let file = self.open_maintenance_lock()?;
+        // An install keeps its lease while its scripts run. A prune started by
+        // one of them would wait for the install, which waits for the script.
+        if aube_util::tree_lock::inside_a_script()
+            && matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+        {
+            return Err(Error::Io(
+                self.maintenance_lock_path(),
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "a script of a running install cannot prune the store",
+                ),
+            ));
+        }
         file.lock()
             .map_err(|e| Error::Io(self.maintenance_lock_path(), e))?;
         Ok(StoreMaintenanceGuard(file))

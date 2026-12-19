@@ -28,6 +28,7 @@ pub use default_trust::is_default_trusted;
 pub use policy::{AllowDecision, BuildPolicy, BuildPolicyError, pattern_matches};
 
 use aube_manifest::PackageJson;
+use aube_util::tree_lock::LockToken;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -200,6 +201,8 @@ struct ScriptSettingsState {
     settings: ScriptSettings,
     node_bin_dir_precedes_project_bins: bool,
     output_reporter: Option<std::sync::Arc<dyn ScriptOutputReporter>>,
+    /// Locks held by whoever waits for the scripts spawned here.
+    held_locks: Vec<LockToken>,
 }
 
 static SCRIPT_SETTINGS: std::sync::OnceLock<std::sync::RwLock<ScriptSettingsState>> =
@@ -211,13 +214,19 @@ tokio::task_local! {
     static INSTALL_SCRIPT_SETTINGS: ScriptSettingsSlot;
 }
 
-/// Run an install with an isolated script-settings snapshot.
-pub async fn scope<F: std::future::Future>(future: F) -> F::Output {
+/// Run an install with an isolated script-settings snapshot. Its scripts may
+/// pass `lock`, and every lock the enclosing scope's scripts may pass.
+pub async fn scope<F: std::future::Future>(lock: Option<LockToken>, future: F) -> F::Output {
+    let mut held_locks = INSTALL_SCRIPT_SETTINGS
+        .try_with(|_| script_settings_state().held_locks)
+        .unwrap_or_default();
+    held_locks.extend(lock);
+    let state = ScriptSettingsState {
+        held_locks,
+        ..Default::default()
+    };
     INSTALL_SCRIPT_SETTINGS
-        .scope(
-            std::sync::Arc::new(std::sync::RwLock::new(ScriptSettingsState::default())),
-            future,
-        )
+        .scope(std::sync::Arc::new(std::sync::RwLock::new(state)), future)
         .await
 }
 
@@ -225,12 +234,49 @@ pub async fn scope<F: std::future::Future>(future: F) -> F::Output {
 pub fn scope_current<F: std::future::Future>(
     future: F,
 ) -> impl std::future::Future<Output = F::Output> {
-    let settings = INSTALL_SCRIPT_SETTINGS.try_with(std::sync::Arc::clone).ok();
-    async move {
-        match settings {
-            Some(settings) => INSTALL_SCRIPT_SETTINGS.scope(settings, future).await,
+    CurrentScope::capture().run(future)
+}
+
+/// The current install's scope, to carry onto a thread with its own runtime.
+pub struct CurrentScope(Option<ScriptSettingsSlot>);
+
+impl CurrentScope {
+    pub fn capture() -> Self {
+        Self(INSTALL_SCRIPT_SETTINGS.try_with(std::sync::Arc::clone).ok())
+    }
+
+    pub async fn run<F: std::future::Future>(self, future: F) -> F::Output {
+        match self.0 {
+            Some(slot) => INSTALL_SCRIPT_SETTINGS.scope(slot, future).await,
             None => future.await,
         }
+    }
+}
+
+/// Let the scripts spawned from here pass `lock` until [`release_lock`].
+/// Outside an install scope this covers the whole process: a command such as
+/// `remove` runs its own hooks before and after the install it chains into.
+pub fn hold_lock(lock: &LockToken) {
+    with_state_mut(|state| state.held_locks.push(lock.clone()));
+}
+
+pub fn release_lock(lock: &LockToken) {
+    with_state_mut(|state| state.held_locks.retain(|held| held != lock));
+}
+
+fn with_state_mut(change: impl Fn(&mut ScriptSettingsState)) {
+    let apply = |slot: &std::sync::RwLock<ScriptSettingsState>| {
+        change(
+            &mut slot
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+    };
+    if INSTALL_SCRIPT_SETTINGS
+        .try_with(|slot| apply(slot))
+        .is_err()
+    {
+        apply(script_settings_lock());
     }
 }
 
@@ -335,7 +381,7 @@ mod scoped_settings_tests {
         let first_barrier = std::sync::Arc::clone(&barrier);
         let second_barrier = std::sync::Arc::clone(&barrier);
 
-        let first = scope(async move {
+        let first = scope(None, async move {
             set_script_settings_with_path_order(
                 ScriptSettings {
                     command: Some("first".to_string()),
@@ -354,7 +400,7 @@ mod scoped_settings_tests {
             .await
             .unwrap()
         });
-        let second = scope(async move {
+        let second = scope(None, async move {
             set_script_settings(ScriptSettings {
                 command: Some("second".to_string()),
                 ..ScriptSettings::default()
@@ -1789,6 +1835,9 @@ pub async fn run_script(
     // `env_clear`: name/version/json plus the deep-flattened
     // engines/config/bin, and the raw script body (`npm_lifecycle_script`).
     apply_npm_manifest_env(&mut cmd, manifest, script_dir, script_cmd);
+    if let Some((key, tokens)) = aube_util::tree_lock::env_for_scripts(&state.held_locks) {
+        cmd.env(key, tokens);
+    }
     // Last, after every `env` call above: a casing-restoring shell's prologue is
     // derived from the environment on `cmd`.
     append_script_body(&mut cmd, settings, script_cmd);
@@ -2082,16 +2131,14 @@ fn unshare_one_file(path: &Path, mode: u32) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     // `parent` is the caller's own node_modules, and a crashed run leaves this
-    // temp behind (hence the cleanup below), so the leaf is brand-scoped to the
-    // active embedder rather than hardcoded.
+    // temp behind, so the leaf is brand-scoped to the active embedder rather
+    // than hardcoded.
     let tmp = parent.join(format!(
         ".{}-unshare-{}-{}.tmp",
         aube_util::prog(),
-        std::process::id(),
+        aube_util::fs_atomic::unique_token(),
         file_name
     ));
-    // Best-effort cleanup of a leftover temp from a crashed prior run.
-    let _ = std::fs::remove_file(&tmp);
     std::fs::write(&tmp, &bytes)?;
     // Restore the original mode, including the +x bit, so executables
     // stay executable. The fresh inode owner is always us, so it is
@@ -2520,7 +2567,7 @@ mod spawn_program_tests {
             https_proxy: Some("http://proxy.invalid".to_string()),
             ..ScriptSettings::default()
         };
-        scope(async move {
+        scope(None, async move {
             set_script_settings(settings);
             let shell = spawn_shell("tool --flag");
             let direct = spawn_program(Path::new("/usr/bin/tool"), "tool", ["--flag"]);

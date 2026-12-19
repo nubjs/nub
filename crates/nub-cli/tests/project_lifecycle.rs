@@ -326,3 +326,56 @@ fn workspace_add_runs_the_install_stages_of_the_root_and_the_edited_project() {
         ])
     );
 }
+
+/// The outer run holds the project's lock and waits for the script, so a run
+/// inside the script must not wait for that lock. Nor may it start the project's
+/// scripts again, or it would never end.
+#[test]
+fn a_project_script_can_run_nub_in_its_own_project() {
+    for (sub, args) in [
+        (".", r#"["install"]"#),
+        (".", r#"["dedupe"]"#),
+        (".", r#"["add", "-W", "file:./late"]"#),
+        ("packages/a", r#"["install"]"#),
+    ] {
+        let fx = Fixture::new("nested");
+        workspace(&fx);
+        project(&fx.dir.join("packages/a"), "a", serde_json::json!({}));
+        local_dep(&fx.dir.join("late"));
+        std::fs::write(
+            fx.dir.join("log.js"),
+            format!(
+                "const fs = require('fs');\n\
+                 fs.appendFileSync(process.env.LC_LOG, process.env.npm_lifecycle_event + '\\n');\n\
+                 if (process.env.npm_lifecycle_event !== 'postinstall') process.exit(0);\n\
+                 const nested = require('child_process').spawnSync(\n\
+                 process.env.LC_NUB, {args}, {{ cwd: '{sub}', stdio: 'inherit' }});\n\
+                 process.exit(nested.status ?? 1);\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(&fx.log, "").unwrap();
+        let mut outer = fx
+            .command(".", &["install"])
+            .env("LC_NUB", nub_binary())
+            .spawn()
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = outer.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                outer.kill().unwrap();
+                panic!("`nub {args}` in {sub} waits for the install that waits for it");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+
+        assert!(status.success(), "nested {args} in {sub}");
+        let log = std::fs::read_to_string(&fx.log).unwrap();
+        let runs = log.lines().filter(|hook| *hook == "postinstall").count();
+        assert_eq!(runs, 1, "nested {args} in {sub} ran the project's scripts");
+    }
+}

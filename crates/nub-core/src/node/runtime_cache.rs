@@ -68,10 +68,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use super::{discovery, runtime_tree};
+use crate::rand_suffix;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 /// The embedded blob: `runtime/` tarred and zstd-19 compressed at build time.
 static RUNTIME_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/runtime.tar.zst"));
@@ -1187,22 +1189,6 @@ fn has_decimal_pair(suffix: &str) -> bool {
                 && pid.bytes().all(|byte| byte.is_ascii_digit())
                 && random.bytes().all(|byte| byte.is_ascii_digit())
     )
-}
-
-/// A short, collision-resistant suffix for the tmp dir name — dep-free
-/// (SystemTime nanos XOR'd with a per-process atomic counter). It only needs to be
-/// unique among this machine's concurrent extractors; the atomic guards two
-/// same-process extractors and the nanos guard cross-process ones.
-fn rand_suffix() -> u64 {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    nanos
-        ^ (COUNTER
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
 #[cfg(test)]
