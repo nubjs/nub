@@ -3909,7 +3909,15 @@ mod tests {
                 assert!(!node.path.as_str().is_empty());
                 assert!(node.version.major() >= 18);
             }
-            Err(DiscoveryError::NoNodeOnPath) => {
+            // No Node on this machine at all: unpinned, or the repo's own
+            // `engines.node` pin with nothing on PATH to fall short of it.
+            Err(
+                DiscoveryError::NoNodeOnPath
+                | DiscoveryError::PinnedNotFound {
+                    shell_version: None,
+                    ..
+                },
+            ) => {
                 eprintln!("skipping: no node on PATH");
             }
             Err(e) => panic!("unexpected error: {e}"),
