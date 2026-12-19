@@ -12,7 +12,7 @@
 //! `_auth`-bearing [`fetch_text_auth`] / [`download_to_file_auth`] variants carry
 //! it (the credential-free `fetch_text` / `download_to_file` delegate with no
 //! auth, so the Node path is untouched). Attempt failures retry a bounded
-//! number of times ([`MAX_ATTEMPTS`]); 4xx and integrity failures fail fast.
+//! number of times ([`MAX_ATTEMPTS`]); refusals and integrity failures fail fast.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -44,7 +44,7 @@ impl Auth {
 }
 
 /// Bounded retry for transient transport failures (connection reset mid-stream,
-/// 5xx, timeout). 4xx and integrity mismatches are NOT transient and fail on the
+/// 5xx, timeout). Refusals and integrity mismatches are NOT transient and fail on the
 /// first attempt. Three total attempts with brief linear backoff is enough to
 /// ride out a flaky proxy / a registry hiccup without turning a hard failure into
 /// a multi-minute hang.
@@ -155,10 +155,15 @@ fn err_is_transient(err: &reqwest::Error) -> bool {
     err.status().is_none() && !err.is_builder() && !err.is_redirect()
 }
 
-/// 5xx (and 429) are transient; every other status (notably 4xx auth/not-found)
-/// is a hard failure that must not retry.
+/// Retry server errors, request timeouts and rate limits, not refusals such as
+/// a missing release or an auth error. Matches both installers.
 fn status_is_transient(status: reqwest::StatusCode) -> bool {
-    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    use reqwest::StatusCode;
+    status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
 }
 
 /// Fail a response that is the 3xx [`client`]'s redirect policy stopped on. Not
@@ -327,7 +332,7 @@ impl Attempt {
             status: None,
         }
     }
-    /// A non-2xx status from `error_for_status`: only 5xx/429 retry.
+    /// A non-2xx status from `error_for_status`: see [`status_is_transient`].
     fn from_status(err: reqwest::Error) -> Self {
         let transient = err.status().map(status_is_transient).unwrap_or(false);
         let status = err.status().map(|s| s.as_u16());
@@ -413,7 +418,7 @@ pub(crate) fn download_to_file(
 /// [`download_to_file`] with an optional private-registry `Authorization` header
 /// and bounded transient-failure retry. A mid-stream connection drop, a 5xx, or a
 /// timeout retries from scratch (the dest file is truncated on each attempt, so a
-/// partial body never corrupts the result); a 4xx fails fast. The `progress`
+/// partial body never corrupts the result); a refusal fails fast. The `progress`
 /// callback may fire on a doomed attempt — [`InstallLine`] announces on the first
 /// report only, so a retried download announces at most once.
 pub fn download_to_file_auth(
@@ -743,9 +748,9 @@ mod tests {
     }
 
     #[test]
-    fn only_5xx_and_429_status_codes_retry() {
+    fn only_server_errors_timeouts_and_rate_limits_retry() {
         use reqwest::StatusCode;
-        // Server faults and rate-limit are transient.
+        assert!(status_is_transient(StatusCode::REQUEST_TIMEOUT));
         assert!(status_is_transient(StatusCode::INTERNAL_SERVER_ERROR));
         assert!(status_is_transient(StatusCode::BAD_GATEWAY));
         assert!(status_is_transient(StatusCode::SERVICE_UNAVAILABLE));
@@ -864,7 +869,10 @@ not-a-valid-hash  node-v22.13.0-win-x64.zip
                     return;
                 }
             }
-            // Returns once the client hangs up.
+            // Bound the fixture too, in case the client stops timing out.
+            socket
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
             let _ = socket.read(&mut [0u8; 1]);
         });
         url
@@ -907,7 +915,7 @@ not-a-valid-hash  node-v22.13.0-win-x64.zip
         // Longer than the limit in total, never silent for that long.
         let mut slow = vec![head];
         slow.extend("complete".chars().map(String::from));
-        let gap = stall / 8;
+        let gap = stall / 5;
         let text = try_fetch_text(&client, &serve(slow.clone(), gap), None, None);
         assert_eq!(text.map_err(|e| e.error).unwrap(), "complete");
         let file = try_download(&client, &serve(slow, gap), &dest, None, &mut |_, _| {});
@@ -937,24 +945,29 @@ not-a-valid-hash  node-v22.13.0-win-x64.zip
     fn curl_retries_a_busy_server_without_its_retry_after_and_never_a_refusal() {
         let dir = std::env::temp_dir().join(format!("nub-dl-curl-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let run = |responses| {
+        let run = |url: &str| {
             let mut curl = Command::new("curl");
             curl.args(["--fail", "--silent", "--noproxy", "*", "--output"])
                 .arg(dir.join("file"))
-                .arg(respond(responses));
+                .arg(url);
             run_curl(&mut curl).unwrap()
         };
 
         let started = std::time::Instant::now();
-        let busy = run(["503 Busy\r\nretry-after: 30", "200 OK"]);
+        let busy = run(&respond(["503 Busy\r\nretry-after: 30", "200 OK"]));
         assert!(busy.success(), "a 503 is retried: {busy}");
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "waited out the server's Retry-After: {:?}",
             started.elapsed()
         );
-        let missing = run(["404 Not Found", "200 OK"]);
-        assert!(!missing.success(), "a 404 is final");
+        assert!(run(&respond(["408 Request Timeout", "200 OK"])).success());
+        let missing = respond(["404 Not Found", "200 OK"]);
+        assert!(!run(&missing).success(), "a 404 is final");
+        assert!(
+            run(&missing).success(),
+            "the second response was not consumed"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

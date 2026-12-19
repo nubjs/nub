@@ -521,8 +521,15 @@ runs:
             # curl's --retry, as install.sh does and explains.
             releases="$(mktemp)"
             for pause in 1 2 0; do
-              curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 -o "$releases" "$index" && break
-              : > "$releases"; sleep "$pause"
+              status="$(curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 \
+                -w '%{http_code}' -o "$releases" "$index")" && break
+              case "$status" in 408|429) ;; 4??) pause=0 ;; esac
+              if [ "$pause" = 0 ]; then
+                rm -f "$releases"
+                echo "::error::Failed to fetch the Node dist index at ${index} to resolve node-version '${alias_spec}'."
+                exit 1
+              fi
+              sleep "$pause"
             done
             want="$(grep -oE '"version":"v[0-9]+\.[0-9]+\.[0-9]+"|"lts":("[A-Za-z]+"|false)' "$releases" \
               | awk -v spec="$alias_spec" '
@@ -534,6 +541,7 @@ runs:
                     if (spec == "node" || spec == "latest" || spec == "current") found = v
                     else if (lts != "" && (spec == "lts/*" || spec == "lts/" lts)) found = v }
                   END { if (found != "") print found }')" || want=""
+            rm -f "$releases"
             [ -n "$want" ] || { echo "::error::node-version '${alias_spec}' matches no release in the Node dist index at ${index}."; exit 1; }
             echo "${alias_spec} is Node ${want}" ;;
         esac

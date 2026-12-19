@@ -1,5 +1,5 @@
 // A download that stalls must end, not hang. Runs the real install.sh and
-// install.ps1 against a local server that goes silent, with only their two
+// install.ps1 against a local server that goes silent, with only their
 // GitHub URLs and the length of their stall limit rewritten.
 //
 //   node --test tests/installer/stalls.test.mjs
@@ -61,8 +61,9 @@ async function respond(req, res) {
   // A request sent through a proxy names its whole URL.
   const [, scenario, ...rest] = new URL(req.url, origin).pathname.split("/");
   const file = rest.at(-1);
-  requests.push(`${scenario} ${file}`);
-  const first = seen(scenario, file) === 1;
+  const kind = file.endsWith(".sha256") ? "checksum" : file.startsWith("nub-") ? "archive" : file;
+  requests.push(`${scenario} ${kind}`);
+  const first = seen(scenario, kind) === 1;
   const latest = JSON.stringify({ tag_name: "v9.9.9", body: "x".repeat(4096) }, null, 2);
   const body = file === "latest" ? Buffer.from(latest) : file.endsWith(".sha256") ? sidecar(file) : archive;
   const send = () => res.writeHead(200, { "content-length": body.length }).end(body);
@@ -70,6 +71,9 @@ async function respond(req, res) {
   const stallPartway = () => res.writeHead(200, { "content-length": body.length }).write(body.subarray(0, body.length / 2));
 
   switch (scenario.split(".")[0]) {
+    case "bootstrap":
+      if (first) return res.writeHead(200, { "content-length": 1024 }).write("Write-Host 'partial'\n");
+      return res.end("Write-Host 'complete'\n");
     case "never-answers":
       return;
     case "stalls-partway":
@@ -105,25 +109,30 @@ async function install({ exe, script }, scenario, version = "9.9.9") {
   fs.mkdirSync(temp, { recursive: true });
   let source = fs.readFileSync(path.join(repo, script), "utf8");
   const host = scenario === "proxied" ? `http://${UNREACHABLE}` : origin;
-  for (const [url, local] of [
+  const urls = [
     ["https://github.com/nubjs/nub/releases/download", `${host}/${id}`],
     ["https://api.github.com/repos/nubjs/nub/releases/latest", `${host}/${id}/latest`],
-  ]) {
+  ];
+  if (scenario === "bootstrap") {
+    urls.push(["https://raw.githubusercontent.com/nubjs/nub/main/install.ps1", `${host}/${id}/install.ps1`]);
+  }
+  for (const [url, local] of urls) {
     assert.equal(source.split(url).length, 2, `${script} names ${url} once`);
     source = source.replace(url, local);
   }
   source = source.replace(/^(stall_seconds=|\$StallSeconds = )\d+$/m, `$1${STALL_SECONDS}`);
   // A profile can turn strict mode on, which makes a missing property an error.
-  if (windows) source = `Set-StrictMode -Version Latest\n${source}`;
+  const powershell = script === "install.ps1";
+  if (powershell) source = `Set-StrictMode -Version Latest\n${source}`;
   if (scenario === "proxied") source = `$PSDefaultParameterValues["*:Proxy"] = "${origin}"\n${source}`;
   const copy = path.join(home, script);
   // Windows PowerShell 5.1 reads a file with no byte-order mark in the ANSI code page.
-  fs.writeFileSync(copy, windows ? `\uFEFF${source}` : source);
+  fs.writeFileSync(copy, powershell ? `\uFEFF${source}` : source);
 
   const env = { ...process.env };
   // CI starts this from pwsh, whose module path hides Get-FileHash from 5.1.
-  if (exe === "powershell.exe") delete env.PSModulePath;
-  const args = windows ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", copy] : [copy];
+  if (exe === "powershell.exe" || scenario === "bootstrap") delete env.PSModulePath;
+  const args = powershell ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", copy] : [copy.replaceAll("\\", "/")];
   const started = Date.now();
   const child = spawn(exe, [...args, version], {
     detached: !windows,
@@ -148,8 +157,10 @@ async function install({ exe, script }, scenario, version = "9.9.9") {
     if (windows) execFileSync("taskkill", ["/pid", `${child.pid}`, "/T", "/F"], { stdio: "ignore" });
     else process.kill(-child.pid, "SIGKILL");
   }, DEADLINE_MS);
-  const status = await new Promise((resolve) => child.on("close", resolve));
-  clearTimeout(timer);
+  const status = await new Promise((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
+  }).finally(() => clearTimeout(timer));
   const seconds = (Date.now() - started) / 1000;
   assert.ok(!hung, `${script} was still running after ${seconds}s:\n${output}`);
   return {
@@ -158,8 +169,20 @@ async function install({ exe, script }, scenario, version = "9.9.9") {
     output,
     installed: fs.existsSync(path.join(home, "install", "bin", windows ? "nub.exe" : "nub")),
     leftovers: fs.readdirSync(temp),
-    count: (file) => requests.filter((r) => r.startsWith(`${id} `) && (file === "latest") === r.endsWith(" latest") && !r.endsWith(".sha256")).length,
+    count: (file) => seen(id, file),
   };
+}
+
+if (windows) {
+  test("Git Bash retries a partial install.ps1 before handing it to PowerShell", async () => {
+    // The bash.exe in System32 starts WSL.
+    const exe = path.join(process.env.ProgramFiles, "Git", "bin", "bash.exe");
+    const run = await install({ exe, script: "install.sh" }, "bootstrap");
+    assert.equal(run.status, 0, run.output);
+    assert.equal(run.count("install.ps1"), 2, run.output);
+    assert.match(run.output, /complete/);
+    assert.doesNotMatch(run.output, /partial/);
+  });
 }
 
 for (const shell of shells) {
@@ -187,6 +210,7 @@ for (const shell of shells) {
       assert.ok(run.installed, run.output);
       assert.equal(run.count("latest"), 2, run.output);
       assert.equal(run.count("archive"), 2, run.output);
+      assert.equal(run.count("checksum"), 2, run.output);
       assert.match(run.output, /v9\.9\.9/);
     });
 

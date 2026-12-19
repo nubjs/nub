@@ -8,12 +8,6 @@ set -euo pipefail
 #   NUB_INSTALL_DIR      install location, absolute path (default: ~/.nub)
 #   NUB_NO_MODIFY_PATH   truthy (1/yes/true/on) to skip editing your shell profile
 
-# Windows: delegate to PowerShell
-if [[ ${OS:-} = Windows_NT ]]; then
-    powershell -c "irm -TimeoutSec 60 https://raw.githubusercontent.com/nubjs/nub/main/install.ps1 | iex"
-    exit $?
-fi
-
 Color_Off=''
 Red=''
 Green=''
@@ -76,35 +70,6 @@ sha256_file() {
     return 1
 }
 
-# --- Platform detection ---
-
-platform=$(uname -ms)
-
-case "$platform" in
-    'Darwin arm64')   target=darwin-arm64 ;;
-    'Darwin x86_64')  target=darwin-x64 ;;
-    'Linux aarch64' | 'Linux arm64') target=linux-arm64 ;;
-    'Linux x86_64')   target=linux-x64 ;;
-    *)                error "Unsupported platform: $platform" ;;
-esac
-
-# Detect musl (Alpine, and any other musl distro through ldd). musl's
-# `ldd --version` exits 1 even as it prints its banner, so the probe runs with
-# pipefail off: grep's verdict alone decides.
-if [[ "$target" == linux-* ]]; then
-    if [ -f /etc/alpine-release ] || (set +o pipefail; ldd --version 2>&1 | grep -qi musl); then
-        target="${target}-musl"
-    fi
-fi
-
-# Detect Rosetta
-if [[ "$target" == darwin-x64 ]]; then
-    if [[ $(sysctl -n sysctl.proc_translated 2>/dev/null) == 1 ]]; then
-        target=darwin-arm64
-        info "Your shell is running in Rosetta 2. Installing native ARM64 binary."
-    fi
-fi
-
 # --- Downloads ---
 
 tmp_dir=$(mktemp -d) || error "Failed to create a temp directory"
@@ -138,6 +103,45 @@ download() {
 }
 
 npm_hint="try installing via npm: npm install -g @nubjs/nub"
+
+# Git Bash on Windows: fetch the whole script before starting PowerShell.
+# Invoke-RestMethod's timeout on 5.1 only covers the wait for headers.
+if [[ ${OS:-} = Windows_NT ]]; then
+    url=https://raw.githubusercontent.com/nubjs/nub/main/install.ps1
+    download --silent --show-error --output "$tmp_dir/install.ps1" "$url" ||
+        error "Failed to download Nub from $url - $npm_hint"
+    powershell -c 'iex ([IO.StreamReader]::new([Console]::OpenStandardInput()).ReadToEnd())' < "$tmp_dir/install.ps1"
+    exit $?
+fi
+
+# --- Platform detection ---
+
+platform=$(uname -ms)
+
+case "$platform" in
+    'Darwin arm64')   target=darwin-arm64 ;;
+    'Darwin x86_64')  target=darwin-x64 ;;
+    'Linux aarch64' | 'Linux arm64') target=linux-arm64 ;;
+    'Linux x86_64')   target=linux-x64 ;;
+    *)                error "Unsupported platform: $platform" ;;
+esac
+
+# Detect musl (Alpine, and any other musl distro through ldd). musl's
+# `ldd --version` exits 1 even as it prints its banner, so the probe runs with
+# pipefail off: grep's verdict alone decides.
+if [[ "$target" == linux-* ]]; then
+    if [ -f /etc/alpine-release ] || (set +o pipefail; ldd --version 2>&1 | grep -qi musl); then
+        target="${target}-musl"
+    fi
+fi
+
+# Detect Rosetta
+if [[ "$target" == darwin-x64 ]]; then
+    if [[ $(sysctl -n sysctl.proc_translated 2>/dev/null) == 1 ]]; then
+        target=darwin-arm64
+        info "Your shell is running in Rosetta 2. Installing native ARM64 binary."
+    fi
+fi
 
 # --- Version ---
 
