@@ -775,7 +775,15 @@ async fn run_inner(
     // skips root lifecycle hooks, has no required-scripts to validate,
     // and threads through the rest of the pipeline as a manifest with
     // no direct deps would.
-    let manifest = super::load_manifest_or_default(&cwd)?;
+    let manifest_path = cwd.join("package.json");
+    let (manifest, root_read) = if manifest_path.is_file() {
+        let (manifest, read) = super::read_manifest(&manifest_path)
+            .map_err(miette::Report::new)
+            .wrap_err("failed to read package.json")?;
+        (manifest, Some(read))
+    } else {
+        (aube_manifest::PackageJson::default(), None)
+    };
     let project_name = manifest.name.as_deref().unwrap_or("(unnamed)");
 
     // Catalog discovery walks up for the workspace yaml and also pulls
@@ -916,6 +924,8 @@ async fn run_inner(
     let is_workspace_project = workspace_plan.is_workspace_project;
     let link_all_workspace_importers = workspace_plan.link_all_workspace_importers;
     let manifests = workspace_plan.manifests;
+    let mut manifest_reads = workspace_plan.manifest_reads;
+    manifest_reads.extend(root_read.map(|read| (".".to_string(), read)));
     let ws_package_versions = workspace_plan.ws_package_versions;
     let ws_dirs = workspace_plan.ws_dirs;
     let lifecycle_manifests = workspace_plan.lifecycle_manifests;
@@ -3426,6 +3436,7 @@ async fn run_inner(
         graph_for_link: &graph_for_link,
         ws_dirs: &ws_dirs,
         manifests: &manifests,
+        manifest_reads: &manifest_reads,
         manifest: &manifest,
         lifecycle_manifests: &lifecycle_manifests,
         project_hook_importers: &project_hook_importers,

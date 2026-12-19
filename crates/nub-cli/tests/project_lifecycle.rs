@@ -533,6 +533,49 @@ fn nub_run_finds_an_unfinished_install_in_the_configured_state_dir() {
     assert!(ran.contains("did not finish"), "nub run: {ran}");
 }
 
+/// The install records the `package.json` it resolved from. One edited while
+/// the install ran, here by the install's own `postinstall`, was not installed,
+/// so the next install must not call the project up to date.
+#[test]
+fn an_edit_made_during_an_install_is_installed_by_the_next() {
+    let f = Fixture::new("edit-during");
+    for dep in ["one", "two"] {
+        local_dep(&f.dir.join(dep));
+    }
+    std::fs::write(
+        f.dir.join("edit.js"),
+        "const fs = require('fs');\n\
+         const manifest = JSON.parse(fs.readFileSync('package.json'));\n\
+         manifest.dependencies.two = 'file:./two';\n\
+         fs.writeFileSync('package.json', JSON.stringify(manifest));\n",
+    )
+    .unwrap();
+    let manifest = serde_json::json!({
+        "name": "app",
+        "version": "1.0.0",
+        "private": true,
+        "dependencies": { "one": "file:./one" },
+        "scripts": { "postinstall": "node edit.js" },
+    });
+    std::fs::write(f.dir.join("package.json"), manifest.to_string()).unwrap();
+    let install = || {
+        let out = f
+            .command(".", &["install"])
+            .output()
+            .expect("failed to spawn nub");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+
+    install();
+    assert!(
+        !f.dir.join("node_modules/two").exists(),
+        "edited after the read"
+    );
+    let next = install();
+    assert!(f.dir.join("node_modules/two").exists(), "{next}");
+}
+
 /// A `virtualStoreOnly` install links no tree and records none, so it cannot
 /// settle what the install before it left unfinished.
 #[test]

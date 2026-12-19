@@ -336,6 +336,34 @@ impl FileMeta {
     }
 }
 
+/// A `package.json` as the install read it. The state records this, not the
+/// file as it is when the install ends: an edit made while the install ran was
+/// not installed, and the next check has to see it as a change.
+#[derive(Debug, Clone)]
+pub struct ManifestRead {
+    hash: String,
+    meta: Option<FileMeta>,
+    shape: Option<String>,
+}
+
+impl ManifestRead {
+    /// The file's bytes, and what the state records about them. The meta is
+    /// taken first, per [`FileMeta`].
+    pub fn read(path: &Path) -> std::io::Result<(Vec<u8>, Self)> {
+        let meta = FileMeta::capture(path);
+        let bytes = std::fs::read(path)?;
+        let shape = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .map(|parsed| hex::encode(aube_util::hash::manifest_install_shape_digest(&parsed)));
+        let read = Self {
+            hash: hash_bytes(&bytes),
+            meta,
+            shape,
+        };
+        Ok((bytes, read))
+    }
+}
+
 impl From<&InstallState> for FreshnessState {
     fn from(state: &InstallState) -> Self {
         Self {
@@ -997,7 +1025,7 @@ fn member_lockfiles_stale(project_dir: &Path, state: &FreshnessState) -> Option<
 /// Detect a workspace member added since the last install. Complements
 /// [`package_jsons_stale`], which only revisits members it *recorded* (so it
 /// catches an edited or deleted member but never a newly-added one). Each
-/// current member is keyed exactly the way [`collect_package_json_hashes_from_manifests`]
+/// current member is keyed exactly the way [`package_json_reads`]
 /// records it — the root-as-member (`packages: ['.']`) under `.`, every other
 /// member under `<rel>/package.json` — and a member whose key is absent from
 /// `package_json_hashes` is new. Returns `Some(reason)` on the first new
@@ -1159,7 +1187,8 @@ fn collect_gvs_nested_links(
 
 pub struct WriteStateInput<'a> {
     pub section_filtered: bool,
-    pub package_json_hashes: BTreeMap<String, String>,
+    /// Keyed as [`package_json_reads`] keys them.
+    pub package_jsons: BTreeMap<String, ManifestRead>,
     pub cli_flags: &'a [(String, String)],
     pub package_content_hashes: BTreeMap<String, String>,
     pub graph_lthash: String,
@@ -1181,7 +1210,7 @@ pub struct WriteStateInput<'a> {
 pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(), std::io::Error> {
     let WriteStateInput {
         section_filtered,
-        package_json_hashes,
+        package_jsons,
         cli_flags,
         package_content_hashes,
         graph_lthash,
@@ -1210,36 +1239,19 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
     let release_policy_hash = hash_release_policy(project_dir, cli_flags);
     let install_layout = InstallLayoutState::from_graph(project_dir, &layout)?;
 
-    let package_json_shape_digests: BTreeMap<String, String> = package_json_hashes
-        .keys()
-        .filter_map(|rel| {
-            let path = if rel == "." {
-                project_dir.join("package.json")
-            } else {
-                project_dir.join(rel)
-            };
-            let bytes = std::fs::read(&path).ok()?;
-            let parsed: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-            Some((
-                rel.clone(),
-                hex::encode(aube_util::hash::manifest_install_shape_digest(&parsed)),
-            ))
-        })
+    let package_json_shape_digests: BTreeMap<String, String> = package_jsons
+        .iter()
+        .filter_map(|(rel, read)| Some((rel.clone(), read.shape.clone()?)))
         .collect();
-
-    // Capture (size, mtime) per manifest so the next freshness check
-    // can skip the BLAKE3 hash on the warm path. See R1 docstring on
-    // FreshnessState.package_json_meta.
-    let package_json_meta: BTreeMap<String, FileMeta> = package_json_hashes
-        .keys()
-        .filter_map(|rel| {
-            let path = if rel == "." {
-                project_dir.join("package.json")
-            } else {
-                project_dir.join(rel)
-            };
-            FileMeta::capture(&path).map(|m| (rel.clone(), m))
-        })
+    // Lets the next freshness check skip the BLAKE3 hash on the warm path. See
+    // R1 docstring on FreshnessState.package_json_meta.
+    let package_json_meta: BTreeMap<String, FileMeta> = package_jsons
+        .iter()
+        .filter_map(|(rel, read)| Some((rel.clone(), read.meta.clone()?)))
+        .collect();
+    let package_json_hashes: BTreeMap<String, String> = package_jsons
+        .into_iter()
+        .map(|(rel, read)| (rel, read.hash))
         .collect();
 
     // `sharedWorkspaceLockfile=false` writes one lockfile per member and
@@ -2484,18 +2496,14 @@ fn read_installed_package_manifest(
     Ok(Some(parsed))
 }
 
-pub fn collect_package_json_hashes_from_manifests(
-    project_dir: &Path,
-    manifests: &[(String, aube_manifest::PackageJson)],
-) -> BTreeMap<String, String> {
-    collect_package_json_hashes(project_dir, manifests.iter().map(|(rel, _)| rel.as_str()))
-}
-
-/// [`collect_package_json_hashes_from_manifests`] for importers named by path.
-pub fn collect_package_json_hashes<'a>(
+/// What the state records for each importer's manifest: `.` for the root,
+/// `<rel>/package.json` for another. `reads` is keyed by importer path; a
+/// manifest missing from it is read now.
+pub fn package_json_reads<'a>(
     project_dir: &Path,
     importers: impl IntoIterator<Item = &'a str>,
-) -> BTreeMap<String, String> {
+    reads: &BTreeMap<String, ManifestRead>,
+) -> BTreeMap<String, ManifestRead> {
     importers
         .into_iter()
         .collect::<Vec<_>>()
@@ -2506,15 +2514,17 @@ pub fn collect_package_json_hashes<'a>(
             } else {
                 project_dir.join(rel).join("package.json")
             };
-            if !pkg_json.is_file() {
-                return None;
-            }
             let key = if rel == "." {
                 ".".to_string()
             } else {
                 relative_path_or_original(&pkg_json, project_dir)
             };
-            Some((key, hash_file(&pkg_json)))
+            let read = match reads.get(rel) {
+                Some(read) => read.clone(),
+                None if pkg_json.is_file() => ManifestRead::read(&pkg_json).ok()?.1,
+                None => return None,
+            };
+            Some((key, read))
         })
         .collect()
 }
@@ -2961,14 +2971,14 @@ fn empty_blake3_hash() -> &'static str {
 mod tests {
     use super::{
         InstallLayoutMode, InstallLayoutState, InstallState, InstalledPackageState, LINKS_REVISION,
-        WriteStateInput, WriteStateLayout, collect_package_json_hashes_from_manifests,
-        deferred_dep_builds_stale, empty_blake3_hash, fresh_state_file,
-        gvs_nested_links_are_current, hash_file, hash_release_age_settings, hash_release_policy,
-        hash_settings, install_state_file, links_outdated, member_lockfiles_stale,
-        new_workspace_member, outdated_links_lockfile, preview_list, read_hoisted_placements,
-        read_or_migrate_fresh_state, read_state, read_state_startup_snapshot,
-        relative_path_or_original, release_policy_changed_since_last_run, remove_state, state_dir,
-        verify_install_layout, write_hoisted_placements, write_state,
+        WriteStateInput, WriteStateLayout, deferred_dep_builds_stale, empty_blake3_hash,
+        fresh_state_file, gvs_nested_links_are_current, hash_file, hash_release_age_settings,
+        hash_release_policy, hash_settings, install_state_file, links_outdated,
+        member_lockfiles_stale, new_workspace_member, outdated_links_lockfile, package_json_reads,
+        preview_list, read_hoisted_placements, read_or_migrate_fresh_state, read_state,
+        read_state_startup_snapshot, relative_path_or_original,
+        release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
+        write_hoisted_placements, write_state,
     };
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -3548,7 +3558,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_package_json_hashes_from_manifests_uses_file_paths_for_workspaces() {
+    fn package_json_reads_use_file_paths_for_workspaces() {
         let project_dir = temp_project_dir("manifest-hash-keys");
         let root_pkg = project_dir.join("package.json");
         let ws_pkg = project_dir.join("packages/foo/package.json");
@@ -3557,21 +3567,10 @@ mod tests {
         std::fs::write(&root_pkg, "{\"name\":\"root\"}").expect("root package.json should write");
         std::fs::write(&ws_pkg, "{\"name\":\"foo\"}").expect("workspace package.json should write");
 
-        let manifests = vec![
-            (".".to_string(), aube_manifest::PackageJson::default()),
-            (
-                "packages/foo".to_string(),
-                aube_manifest::PackageJson::default(),
-            ),
-        ];
+        let reads = package_json_reads(&project_dir, [".", "packages/foo"], &BTreeMap::new());
 
-        let hashes = collect_package_json_hashes_from_manifests(&project_dir, &manifests);
-
-        assert_eq!(hashes.get("."), Some(&hash_file(&root_pkg)));
-        assert_eq!(
-            hashes.get("packages/foo/package.json"),
-            Some(&hash_file(&ws_pkg))
-        );
+        assert_eq!(reads["."].hash, hash_file(&root_pkg));
+        assert_eq!(reads["packages/foo/package.json"].hash, hash_file(&ws_pkg));
     }
 
     #[test]
@@ -4177,7 +4176,7 @@ mod tests {
         // to the warm path (nubjs/nub#441). `new_workspace_member` fills the
         // gap by re-enumerating current members against the recorded manifest
         // hashes — keyed by the member's `package.json` path, matching
-        // `collect_package_json_hashes_from_manifests`.
+        // `package_json_reads`.
         let dir = temp_project_dir("new-workspace-member");
         std::fs::write(dir.join("pnpm-workspace.yaml"), "packages:\n  - 'apps/*'\n").unwrap();
         std::fs::write(
@@ -4468,7 +4467,7 @@ mod tests {
                 dir,
                 WriteStateInput {
                     section_filtered: false,
-                    package_json_hashes: BTreeMap::new(),
+                    package_jsons: BTreeMap::new(),
                     cli_flags: &[],
                     package_content_hashes: BTreeMap::new(),
                     graph_lthash: String::new(),

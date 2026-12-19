@@ -30,6 +30,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) ws_dirs: &'a BTreeMap<String, std::path::PathBuf>,
     pub(super) has_workspace: bool,
     pub(super) manifests: &'a [(String, aube_manifest::PackageJson)],
+    /// What the install read from each `package.json`, by importer path.
+    pub(super) manifest_reads: &'a BTreeMap<String, state::ManifestRead>,
     pub(super) manifest: &'a aube_manifest::PackageJson,
     pub(super) lifecycle_manifests: &'a [(String, aube_manifest::PackageJson)],
     /// The importers that run their own lifecycle hooks
@@ -253,6 +255,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         ws_dirs,
         has_workspace,
         manifests,
+        manifest_reads,
         manifest,
         lifecycle_manifests,
         project_hook_importers,
@@ -659,14 +662,18 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             let graph_lthash = hex::encode(delta::lthash_of(&package_content_hashes).digest());
             (package_content_hashes, package_subtree_hashes, graph_lthash)
         };
-        let mut package_json_hashes =
-            state::collect_package_json_hashes_from_manifests(cwd, manifests);
-        // An npm `file:` directory's manifest feeds the lockfile as a member's
-        // does, so an edit to it must miss the warm path too.
-        package_json_hashes.extend(state::collect_package_json_hashes(
+        // What the install resolved from, not what the files hold now: an edit
+        // made while it ran was not installed. An npm `file:` directory's
+        // manifest feeds the lockfile as a member's does, so an edit to it
+        // must miss the warm path too.
+        let package_jsons = state::package_json_reads(
             cwd,
-            graph.file_link_importers(),
-        ));
+            manifests
+                .iter()
+                .map(|(rel, _)| rel.as_str())
+                .chain(graph.file_link_importers()),
+            manifest_reads,
+        );
         // One parse for every prior-install field this block consumes.
         // The per-field accessors each re-parse the full O(graph) state
         // file; on a large monorepo that was four parses of the same
@@ -791,7 +798,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             cwd,
             state::WriteStateInput {
                 section_filtered: dep_selection.prod_or_dev_axis(),
-                package_json_hashes,
+                package_jsons,
                 cli_flags,
                 package_content_hashes,
                 graph_lthash,
@@ -1063,7 +1070,7 @@ mod tests {
             &dir,
             state::WriteStateInput {
                 section_filtered: false,
-                package_json_hashes: BTreeMap::new(),
+                package_jsons: BTreeMap::new(),
                 cli_flags: &[],
                 package_content_hashes: recorded.clone(),
                 graph_lthash: String::new(),
