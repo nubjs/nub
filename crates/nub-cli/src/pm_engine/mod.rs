@@ -2319,16 +2319,17 @@ fn resolve_identity_walk_up(
 }
 
 /// Whether `dir` can speak for a project's package manager: it holds a
-/// `package.json` or a workspace yaml, the two roots the engine installs at
-/// (`aube::dirs::find_project_root` / `find_workspace_root`). A lockfile or
-/// rc file anywhere else belongs to no project, and reading it as one let a
-/// stray `~/nub.lock` turn every fresh project below it pnpm-shaped and a
-/// user-global `~/.yarnrc.yml` withhold the first install's declaration.
-/// Every identity walk filters its levels through this, so they agree on
-/// which directories count.
+/// `package.json` or a `pnpm-workspace.yaml`, the two roots the engine
+/// installs at (`aube::dirs::find_project_root` / `find_workspace_root`). A
+/// lockfile or rc file anywhere else belongs to no project, and reading it as
+/// one let a stray `~/nub.lock` turn every fresh project below it pnpm-shaped
+/// and a user-global `~/.yarnrc.yml` withhold the first install's
+/// declaration. Every identity walk filters its levels through this, so they
+/// agree on which directories count. The yaml is matched by name, not through
+/// `workspace_yaml_existing`, whose answer depends on the config surface this
+/// walk feeds.
 fn is_project_dir(dir: &Path) -> bool {
-    dir.join("package.json").is_file()
-        || aube_manifest::workspace::workspace_yaml_existing(dir).is_some()
+    dir.join("package.json").is_file() || dir.join("pnpm-workspace.yaml").is_file()
 }
 
 /// A Yarn Berry project by its config alone: `.yarnrc.yml` beside the
@@ -5190,7 +5191,7 @@ mod tests {
         );
     }
 
-    /// Only a project directory (a `package.json` or workspace yaml) speaks for
+    /// Only a project directory (a `package.json` or `pnpm-workspace.yaml`) speaks for
     /// the package manager, and every identity walk agrees on it. A
     /// `.yarnrc.yml` beside a manifest makes a Yarn project before its first
     /// `yarn install`; the same file, or a lockfile, in a bare ancestor (Yarn's
@@ -5253,6 +5254,17 @@ mod tests {
         assert_eq!(
             identity(&d.path().join("packages/a")),
             Some((LockfileKind::Npm, d.path().to_path_buf(), false))
+        );
+
+        // A pnpm workspace root needs no `package.json` to keep its lockfile.
+        let d = tree(&[
+            "pnpm-workspace.yaml",
+            "pnpm-lock.yaml",
+            "packages/a/package.json",
+        ]);
+        assert_eq!(
+            identity(&d.path().join("packages/a")),
+            Some((LockfileKind::Pnpm, d.path().to_path_buf(), false))
         );
 
         // The same files in an ancestor with no manifest speak for nothing.

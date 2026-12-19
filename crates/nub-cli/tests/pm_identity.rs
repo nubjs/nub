@@ -494,7 +494,10 @@ fn a_fresh_declared_yarn_project_hits_the_write_gate_not_a_pnpm_lockfile() {
 fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
     let manifest = r#"{"name":"app","version":"1.0.0","dependencies":{"is-number":"7.0.0"}}"#;
     for (yarnrc, refusal) in [
-        ("nodeLinker: node-modules\n", "its .yarnrc.yml makes this a Yarn project"),
+        (
+            "nodeLinker: node-modules\n",
+            "its .yarnrc.yml makes this a Yarn project",
+        ),
         ("enableTelemetry: false\n", "ERR_NUB_PNP_UNSUPPORTED"),
     ] {
         let dir = project("yarnrc-fresh", manifest);
@@ -510,6 +513,22 @@ fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
             manifest
         );
     }
+
+    // The refusal's way out: declaring Nub makes the same project Nub's.
+    let dir = project("yarnrc-use-nub", r#"{"name":"app","version":"1.0.0"}"#);
+    std::fs::write(
+        dir.join(".yarnrc.yml"),
+        "nodeLinker: node-modules
+",
+    )
+    .unwrap();
+    let (_, stderr, code) = run(&dir, &["install"]);
+    assert!(code != 0 && stderr.contains("nub pm use nub"), "{stderr}");
+    let (_, stderr, code) = run(&dir, &["pm", "use", "nub"]);
+    assert_eq!(code, 0, "{stderr}");
+    let (_, stderr, code) = run(&dir, &["install"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(dir.join("nub.lock").is_file());
 }
 
 /// A lockfile or `.yarnrc.yml` in an ancestor with no `package.json` (a stray
@@ -523,7 +542,11 @@ fn signal_files_in_a_bare_ancestor_leave_the_first_install_nubs() {
         std::fs::write(parent.join(stray), "\n").unwrap();
         let dir = parent.join("app");
         std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("package.json"), r#"{"name":"app","version":"1.0.0"}"#).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
         std::fs::write(dir.join(".npmrc"), "registry=http://127.0.0.1:1/\n").unwrap();
         let (_, stderr, code) = run(&dir, &["install"]);
         assert_eq!(code, 0, "{stray}: {stderr}");

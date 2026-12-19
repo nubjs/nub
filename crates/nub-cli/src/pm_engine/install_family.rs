@@ -1082,13 +1082,10 @@ fn patch_chained_install_yarn_gate(typed: &str, session: &EngineSession) -> Resu
         // A Yarn project with no yarn.lock yet: the chained install would
         // create one — the gated write (same guard as run_install's fresh arm).
         if detected.fresh {
-            return Err(yarn_gate_error(
+            return Err(fresh_yarn_gate_error(
                 typed,
-                &format!(
-                    "{} — the chained install would create it",
-                    fresh_yarn_reason(detected)
-                ),
-                "yarn install",
+                detected,
+                "the chained install would create it",
             ));
         }
         if let Some(reason) = yarn_drift_reason(&detected.dir) {
@@ -1283,15 +1280,31 @@ fn yarn_gate_error(verb: &str, reason: &str, remedy: &str) -> anyhow::Error {
     )
 }
 
-/// What makes a lockfile-less project Yarn's, for the fresh arm of the gate.
-/// A `.yarnrc.yml` alone is a weaker claim than a declaration, so that
-/// message also names the one command that hands the project to Nub instead.
-fn fresh_yarn_reason(detected: &super::DetectedLockfile) -> &'static str {
-    if aube_lockfile::declared_package_manager(&detected.dir).is_some() {
-        "this project declares yarn but has no yarn.lock yet"
+/// The gate's fresh arm: a Yarn project with no yarn.lock yet. A `.yarnrc.yml`
+/// alone is a weaker claim than a declaration, so that refusal also names the
+/// command that hands the project to Nub instead.
+fn fresh_yarn_gate_error(
+    verb: &str,
+    detected: &super::DetectedLockfile,
+    consequence: &str,
+) -> anyhow::Error {
+    let declared = aube_lockfile::declared_package_manager(&detected.dir)
+        .is_some_and(|declared| declared.name == "yarn");
+    if declared {
+        yarn_gate_error(
+            verb,
+            &format!("this project declares yarn but has no yarn.lock yet — {consequence}"),
+            "yarn install",
+        )
     } else {
-        "its .yarnrc.yml makes this a Yarn project, and it has no yarn.lock yet \
-         (`nub pm use nub` makes it a Nub project instead)"
+        yarn_gate_error(
+            verb,
+            &format!(
+                "its .yarnrc.yml makes this a Yarn project, and it has no yarn.lock yet — \
+                 {consequence}"
+            ),
+            "yarn install\n  To install it with Nub instead, run `nub pm use nub` first.",
+        )
     }
 }
 
@@ -1531,13 +1544,10 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
         // beside the manifest): the first install would *create* yarn.lock,
         // which is exactly the write the gate exists to block.
         if detected.fresh {
-            return Err(yarn_gate_error(
+            return Err(fresh_yarn_gate_error(
                 "install",
-                &format!(
-                    "{} — a fresh install would create it",
-                    fresh_yarn_reason(detected)
-                ),
-                "yarn install",
+                detected,
+                "a fresh install would create it",
             ));
         }
         let dir = &detected.dir;
