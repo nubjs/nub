@@ -72,7 +72,7 @@ One difference: Nub expands `${VAR}` references only in the automatic `.env*` fi
 - **[`envFile` in `nub.jsonc`](/docs/config#envfile)** — explicit and expanded, but loads on every run, and every listed file must exist.
 - **A mode** — `APP_ENV=production nub src/index.ts` expands, but loads the full cascade, so a `.env.local` value outranks `.env.production`.
 
-The shell environment still wins over any file. See [Environment variables](/docs/runtime/env).
+The shell environment still wins over any file. See [Environment files](/docs/runtime/env).
 
 ## Shell commands: `Bun.$`
 

@@ -915,7 +915,10 @@ Set layout with [`install.linker` and `install.publicHoist` in `nub.jsonc`](/doc
 
 ### Switching to Nub
 
-Running `nub pm use nub` moves a project onto Nub: it migrates pnpm workspace config into the neutral `package.json` fields, aligns the manifest, and writes `nub.lock`. A first `nub install` in a project with no declaration and no lockfile does the same.
+A project becomes Nub-owned in two ways:
+
+- Running `nub pm use nub` moves an existing project onto Nub: it migrates pnpm workspace config into the neutral `package.json` fields, aligns the manifest, and writes `nub.lock`.
+- In a project no other package manager has set up, the first `nub install`, `nub add`, `nub remove`, or `nub update` writes `nub.lock` and declares Nub as the package manager.
 
 Either way, Nub records itself with a range rather than an exact pin. The caret is a floor, and `"onFail": "ignore"` means nothing enforces it:
 

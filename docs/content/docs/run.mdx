@@ -36,7 +36,7 @@ On Unix, a script attached to the terminal gets the terminal's foreground proces
 
 ## Argument forwarding
 
-Arguments after the script name go to the script. No `--` separator is needed. A `--` you do pass is forwarded too, as in `pnpm run`, rather than consumed as `npm run` consumes it.
+Everything after the script name goes to the script, with no `--` separator needed. That includes `--`, which is forwarded as in `pnpm run` rather than stripped as in `npm run`:
 
 ```bash
 nub run test --watch          # the test script receives --watch
