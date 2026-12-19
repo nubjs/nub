@@ -179,7 +179,7 @@ Nub loads your `.env` files into the environment before Node starts. Highest pre
 .env
 ```
 
-The mode comes from `APP_ENV`, not `NODE_ENV`, and `APP_ENV=test` skips `.env.local`. Automatic files expand `${VAR}` references; a file passed with `--env-file` loads verbatim, as on Node. See [Environment variables](/docs/runtime/env).
+The mode comes from `APP_ENV`. When it is unset, `NODE_ENV` sets the mode, but only for `development`, `production`, or `test`. The `test` mode skips `.env.local`. Automatic files expand `${VAR}` references; a file passed with `--env-file` loads verbatim, as on Node. See [Environment variables](/docs/runtime/env).
 
 ### Does it replace `nodemon` / `tsx watch`?
 
@@ -301,7 +301,14 @@ Nub adds no APIs that your code imports or calls, so the code itself does not de
 
 ### Does Nub add anything to my `package.json` or `tsconfig.json`?
 
-Nub writes only the standard `packageManager` and `devEngines.packageManager` fields: when you run `nub pm use` or `nub pm pin`, and on the first `nub install` in a project with no lockfile. Otherwise it reads the standard `package.json` fields the way Node, npm, pnpm, and yarn read them:
+Besides the dependencies you add and remove, Nub writes these standard fields, each only from the command named:
+
+- `packageManager` and `devEngines.packageManager`: `nub pm use` and `nub pm pin`. `nub pm use nub` without a version writes `devEngines.packageManager` alone, as does the first `nub install` in a project with no lockfile, no declared package manager, and no `pnpm-workspace.yaml` or `.yarnrc.yml`.
+- `workspaces` (with its catalogs) and `overrides`: `nub pm use nub`, when it moves settings out of `pnpm-workspace.yaml`
+- `allowScripts`: `nub approve-builds` and `nub add --allow-build`
+- `patchedDependencies`: `nub patch-commit`
+
+Otherwise it reads the standard `package.json` fields the way Node, npm, pnpm, and yarn read them:
 
 ```text
 scripts
