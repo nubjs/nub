@@ -30,18 +30,23 @@ fn state_dir_name() -> String {
 /// `modulesDir` override would create a phantom `node_modules/`
 /// directory just to hold the state directory.
 fn resolve_paths(project_dir: &Path) -> (PathBuf, PathBuf) {
-    crate::commands::with_settings_ctx(project_dir, |ctx| {
-        let modules_dir = project_dir.join(aube_settings::resolved::modules_dir(ctx));
-        let raw_state = aube_settings::resolved::state_dir(ctx);
-        let state_parent = if raw_state == DEFAULT_STATE_DIR {
-            modules_dir.clone()
-        } else {
-            crate::commands::expand_setting_path(&raw_state, project_dir)
-                .unwrap_or_else(|| modules_dir.clone())
-        };
-        let state_dir = state_parent.join(state_dir_name());
-        (modules_dir, state_dir)
-    })
+    crate::commands::with_settings_ctx(project_dir, |ctx| resolve_paths_with(project_dir, ctx))
+}
+
+fn resolve_paths_with(
+    project_dir: &Path,
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> (PathBuf, PathBuf) {
+    let modules_dir = project_dir.join(aube_settings::resolved::modules_dir(ctx));
+    let raw_state = aube_settings::resolved::state_dir(ctx);
+    let state_parent = if raw_state == DEFAULT_STATE_DIR {
+        modules_dir.clone()
+    } else {
+        crate::commands::expand_setting_path(&raw_state, project_dir)
+            .unwrap_or_else(|| modules_dir.clone())
+    };
+    let state_dir = state_parent.join(state_dir_name());
+    (modules_dir, state_dir)
 }
 
 fn state_dir(project_dir: &Path) -> PathBuf {
@@ -1734,13 +1739,22 @@ impl TreeChange {
     }
 }
 
-/// When the change to the tree that never finished began, for a reader that has
-/// no settings to find the state with. `state_parent` is the directory the state
-/// directory lives in.
-pub fn unfinished_change_since(state_parent: &Path) -> Option<std::time::SystemTime> {
-    let mark = state_parent
-        .join(state_dir_name())
-        .join(UNFINISHED_FILE_NAME);
+/// When the change to `project_dir`'s tree that never finished began, looked up
+/// where the install keeps its state. `default_state_dir` is the `stateDir` an
+/// embedder gives its installs, for a process that registered no defaults.
+pub fn unfinished_change_since(
+    project_dir: &Path,
+    default_state_dir: &str,
+) -> Option<std::time::SystemTime> {
+    let defaults = [("stateDir".to_string(), default_state_dir.to_string())];
+    let state_dir = crate::commands::with_settings_ctx(project_dir, |ctx| {
+        let ctx = aube_settings::ResolveCtx {
+            embedder_defaults: &defaults,
+            ..*ctx
+        };
+        resolve_paths_with(project_dir, &ctx).1
+    });
+    let mark = state_dir.join(UNFINISHED_FILE_NAME);
     mark.metadata().ok()?.modified().ok()
 }
 

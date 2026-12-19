@@ -483,11 +483,11 @@ fn needs_install_reason(project: &Project) -> Option<String> {
 /// walk below can't tell: every package it looks at may be there, built for a
 /// different manifest or not built at all. `nub install` reads the same mark.
 fn install_was_cut_short(root: &Path) -> bool {
-    let modules = root.join("node_modules");
-    let state_parent = modules.join(crate::pm_engine::PROJECT_VIRTUAL_STORE_LEAF);
-    let Some(since) = aube::unfinished_change_since(&state_parent) else {
+    let Some(since) = aube::unfinished_change_since(root, &crate::pm_engine::project_store_dir())
+    else {
         return false;
     };
+    let modules = root.join("node_modules");
     // Another package manager that installed since leaves the mark alone, and
     // the tree is its own now. Each writes one of these when it is done.
     const INSTALL_RECORDS: [&str; 4] = [

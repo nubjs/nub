@@ -1818,6 +1818,11 @@ pub(crate) const PNPM_PARITY_VERSION: &str = "11.3.0";
 // @lat: [[research/store-marker-hardcoding#Synthesis / recommendation (recommend-only)]]
 pub(crate) const PROJECT_VIRTUAL_STORE_LEAF: &str = ".store";
 
+/// `virtualStoreDir` and `stateDir` as Nub sets them, relative to the project.
+pub(crate) fn project_store_dir() -> String {
+    format!("node_modules/{PROJECT_VIRTUAL_STORE_LEAF}")
+}
+
 /// Compose the lifecycle-script UA product tokens for the resolved role —
 /// everything before the `<os> <arch>` tail the engine appends. The dialect is
 /// the runner's (`crates/nub-core/src/workspace/scripts.rs`): pnpm's UA shape,
@@ -3151,7 +3156,7 @@ fn nub_setting_defaults(
     if remix_compat::remix_needs_project_local_store(gvs_root, &workspace_members) {
         gvs_off.push("remix");
     }
-    let store_dir = format!("node_modules/{PROJECT_VIRTUAL_STORE_LEAF}");
+    let store_dir = project_store_dir();
     let mut defaults = vec![
         (
             "defaultLockfileFormat".to_string(),

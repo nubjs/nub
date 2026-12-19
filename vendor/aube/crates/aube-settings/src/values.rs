@@ -56,6 +56,7 @@ fn global_cli_overrides() -> &'static [(String, String)] {
 /// resolver can apply the locality principle — project-scope entries
 /// outrank user-scope entries, and within a scope aube's own config
 /// outranks `.npmrc`. See the module-level docs for the full chain.
+#[derive(Clone, Copy)]
 pub struct ResolveCtx<'a> {
     /// Managed hardening config (`/etc/aube/managed.toml` plus any
     /// additive test/deployment override). This source is not part of

@@ -447,6 +447,44 @@ fn an_install_that_failed_is_not_up_to_date_once_its_edit_is_reverted() {
     assert!(settled.contains("Already up to date"), "healed: {settled}");
 }
 
+/// `stateDir` moves the install's state, and with it the mark an install that
+/// did not finish leaves. `nub run` has to look for the mark where it is.
+#[test]
+fn nub_run_finds_an_unfinished_install_in_the_configured_state_dir() {
+    let f = Fixture::new("state-dir");
+    for dep in ["one", "two"] {
+        local_dep(&f.dir.join(dep));
+    }
+    std::fs::write(f.dir.join(".npmrc"), "stateDir=install-state\n").unwrap();
+    let manifest = |dep: &str, postinstall: &str| {
+        serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": { "dep": format!("file:./{dep}") },
+            "scripts": { "postinstall": postinstall, "hi": "echo hi" },
+        })
+        .to_string()
+    };
+    let run = |args: &[&str]| {
+        let out = f.command(".", args).output().expect("failed to spawn nub");
+        let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        (out.status.success(), text)
+    };
+
+    std::fs::write(f.dir.join("package.json"), manifest("one", "exit 0")).unwrap();
+    assert!(run(&["install"]).0);
+    assert!(
+        f.dir.join("install-state/.nub-state").is_dir(),
+        "the state is in the configured directory"
+    );
+    std::fs::write(f.dir.join("package.json"), manifest("two", "exit 1")).unwrap();
+    assert!(!run(&["install"]).0, "the postinstall fails");
+
+    let (_, ran) = run(&["run", "hi"]);
+    assert!(ran.contains("did not finish"), "nub run: {ran}");
+}
+
 /// A `virtualStoreOnly` install links no tree and records none, so it cannot
 /// settle what the install before it left unfinished.
 #[test]
