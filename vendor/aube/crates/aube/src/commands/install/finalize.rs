@@ -48,7 +48,11 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) stats: &'a aube_linker::LinkStats,
     pub(super) managed_bin_links: &'a ManagedBinLinks,
     pub(super) node_linker: aube_linker::NodeLinker,
-    pub(super) planned_gvs: bool,
+    /// Whether the linker put the packages in the shared store: what it did,
+    /// not what was requested. `.modules.yaml` records it, and the next
+    /// install's mode-change check reads it back, so recording the request
+    /// made every install after the first wipe a hoisted project's tree.
+    pub(super) shared_store: bool,
     pub(super) virtual_store_only: bool,
     pub(super) current_leaf_hashes: Option<BTreeMap<String, String>>,
     pub(super) current_subtree_hashes: Option<BTreeMap<String, String>>,
@@ -262,7 +266,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         stats,
         managed_bin_links,
         node_linker,
-        planned_gvs,
+        shared_store,
         virtual_store_only,
         current_leaf_hashes,
         current_subtree_hashes,
@@ -343,7 +347,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     }
 
     if !virtual_store_only {
-        let virtual_store_dir = if planned_gvs && node_linker == aube_linker::NodeLinker::Isolated {
+        let virtual_store_dir = if shared_store {
             store.virtual_store_dir()
         } else {
             aube_dir.to_path_buf()
@@ -351,7 +355,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         gvs::write_modules_metadata(cwd, graph_for_link, modules_dir_name, &virtual_store_dir)
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to write {modules_dir_name}/.modules.yaml"))?;
-        if planned_gvs && node_linker == aube_linker::NodeLinker::Isolated {
+        if shared_store {
             gvs::patch_legacy_vite_copies(
                 aube_dir,
                 graph_for_link,
@@ -449,7 +453,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             build_policy,
             default_trust_floor,
             virtual_store_dir_max_length,
-            cfg!(windows) && planned_gvs && node_linker == aube_linker::NodeLinker::Isolated,
+            cfg!(windows) && shared_store,
             child_concurrency,
             placements_ref,
             side_effects_cache,
@@ -807,7 +811,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                     aube_dir,
                     virtual_store_dir_max_length,
                     placements: placements_ref,
-                    use_global_virtual_store: planned_gvs,
+                    use_global_virtual_store: shared_store,
                 },
                 unreviewed_builds: unreviewed_builds_for_state,
                 deferred_dep_builds,
@@ -901,11 +905,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // The embedder's report slot. Placed here so a host's own end-of-install
     // block lands above the success line rather than after it. Inert with no
     // hook registered, which is every standalone aube run.
-    super::emit_pre_summary(
-        cwd,
-        planned_gvs && node_linker == aube_linker::NodeLinker::Isolated,
-        install_is_noop,
-    );
+    super::emit_pre_summary(cwd, shared_store, install_is_noop);
     if let Some(p) = prog_ref {
         p.print_install_summary(
             stats.packages_linked,

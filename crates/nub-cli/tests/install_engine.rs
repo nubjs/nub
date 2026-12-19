@@ -2847,6 +2847,67 @@ fn an_owed_dependency_build_stops_the_next_install_reporting_up_to_date() {
     );
 }
 
+/// With `hoist=true` the linker keeps every package in the project, and the
+/// install must record that. It recorded the requested shared store instead, so
+/// every install after the first read the tree as the other mode, removed
+/// `node_modules`, and ran each approved build again.
+#[test]
+fn an_add_in_a_hoisted_project_keeps_the_tree() {
+    let dir = pm_tmpdir("hoist-add");
+    for name in ["one", "other"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        std::fs::write(
+            dir.join(name).join("package.json"),
+            format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"one":"file:./one"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".npmrc"),
+        "hoist=true\nregistry=http://127.0.0.1:1/\nfetch-retries=0\n",
+    )
+    .unwrap();
+    let nub = |args: &[&str]| -> String {
+        let out = Command::new(nub_binary())
+            .args(args)
+            .current_dir(&dir)
+            .env("XDG_DATA_HOME", dir.join("xdg-data"))
+            .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
+            .env_remove("CI")
+            .output()
+            .expect("failed to spawn nub");
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(0), "nub {args:?} failed: {output}");
+        output
+    };
+
+    nub(&["install"]);
+    let metadata = std::fs::read_to_string(dir.join("node_modules/.modules.yaml")).unwrap();
+    assert!(
+        !metadata.contains("xdg-cache"),
+        "the packages are in the project, so .modules.yaml must not name the shared store: {metadata}"
+    );
+    let kept = dir.join("node_modules/.kept");
+    std::fs::write(&kept, "").unwrap();
+
+    let output = nub(&["add", "file:./other"]);
+    assert!(
+        !output.contains("GVS_MODE_CHANGED"),
+        "the add must not see a store-mode change: {output}"
+    );
+    assert!(dir.join("node_modules/other/package.json").exists());
+    assert!(kept.exists(), "the add must keep node_modules: {output}");
+}
+
 /// The three manifest-ROOT install keys nub used to read, and no longer does.
 ///
 /// No package manager reads a top-level `auditConfig`, `allowUnusedPatches` or

@@ -67,16 +67,11 @@ pub(super) struct LinkPhaseInput<'a> {
     pub(super) modules_dir_name: &'a str,
     pub(super) virtual_store_dir_max_length: usize,
     pub(super) link_concurrency_setting: Option<usize>,
-    pub(super) use_global_virtual_store_override: Option<bool>,
-    pub(super) planned_gvs: bool,
-    /// Pre-folded materialization computed once in the command layer under the
-    /// `gvs_over_default_hoist` embedder profile. When present, `run_link_phase`
-    /// hands the linker `use_global_virtual_store` + `hoist` (build-hidden-tree)
-    /// from it directly, so the linker's own `use_global_virtual_store && hoist`
-    /// fallback (which bakes in the stock coupling) is never reached. `None` on
-    /// standalone aube's default path, where the linker re-derives from the raw
-    /// override + resolved hoist, byte-for-byte unchanged.
-    pub(super) gvs_hoist_decision: Option<super::gvs::Materialization>,
+    /// The store mode and hidden-tree decision, made once in the command
+    /// layer. The linker is handed both, so its own `use_global_virtual_store
+    /// && hoist` fallback is never reached and what it reports having used is
+    /// what every later record (registry, `.modules.yaml`, state) writes.
+    pub(super) materialization: super::gvs::Materialization,
     pub(super) has_workspace: bool,
     pub(super) dep_selection_filtered: bool,
     pub(super) workspace_filter_empty: bool,
@@ -166,9 +161,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         modules_dir_name,
         virtual_store_dir_max_length,
         link_concurrency_setting,
-        use_global_virtual_store_override,
-        planned_gvs,
-        gvs_hoist_decision,
+        materialization,
         has_workspace,
         dep_selection_filtered,
         workspace_filter_empty,
@@ -187,7 +180,8 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // accessor, which collapses unknown values to `None` so they behave
     // like an absent setting.
     super::control::check_cancelled()?;
-    let strategy = resolve_link_strategy(cwd, settings_ctx, planned_gvs)?;
+    let shared_store = materialization.uses_shared_store();
+    let strategy = resolve_link_strategy(cwd, settings_ctx, shared_store)?;
     if let Some(p) = prog_ref {
         p.set_phase("linking");
     }
@@ -195,22 +189,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
 
     let shamefully_hoist = aube_settings::resolved::shamefully_hoist(settings_ctx);
     let public_hoist_pattern = aube_settings::resolved::public_hoist_pattern(settings_ctx);
-    // Under the `gvs_over_default_hoist` profile the command layer pre-folded the
-    // (effective GVS, hidden-tree) decision: `hoist` becomes "build the hidden
-    // tree" and the GVS override becomes the effective mode, so the linker's own
-    // `use_global_virtual_store && hoist` fallback is never reached. Standalone
-    // aube (`None`) resolves hoist and keeps the raw override — the linker
-    // re-derives, byte-for-byte unchanged.
-    let (hoist, use_global_virtual_store_override) = match gvs_hoist_decision {
-        Some(materialization) => (
-            materialization.build_hidden_tree(),
-            Some(materialization.uses_shared_store()),
-        ),
-        None => (
-            aube_settings::resolved::hoist(settings_ctx),
-            use_global_virtual_store_override,
-        ),
-    };
+    let hoist = materialization.build_hidden_tree();
     let hoist_pattern = aube_settings::resolved::hoist_pattern(settings_ctx);
     let hoist_workspace_packages = aube_settings::resolved::hoist_workspace_packages(settings_ctx);
     let hoisting_limits = crate::commands::settings_hoisting_limits_to_linker(
@@ -262,13 +241,11 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             graph_for_link.packages.values(),
         ))
         .with_disk_materialize(&dm_plan.names);
-    if planned_gvs && node_linker == aube_linker::NodeLinker::Isolated {
+    if shared_store {
         linker = linker
             .with_project_local_dep_paths(gvs::legacy_vite_project_local_closure(graph_for_link));
     }
-    if let Some(enabled) = use_global_virtual_store_override {
-        linker = linker.with_use_global_virtual_store(enabled);
-    }
+    linker = linker.with_use_global_virtual_store(shared_store);
     // Feed the progress UI its live file-linking counter so the linking
     // phase surfaces a ticking file count. Gated on the embedder opting
     // into the redesigned progress UX (nub), OR on Events mode, whose

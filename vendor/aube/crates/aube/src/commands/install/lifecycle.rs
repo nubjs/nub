@@ -516,7 +516,7 @@ fn resolve_jail_grant_path(project_dir: &std::path::Path, raw: &str) -> std::pat
 /// Shared by the prewarm-GVS materializer (which needs the strategy
 /// before the full linker is built) and the link phase proper.
 ///
-/// `planned_gvs` tells the probe where the linker will actually write
+/// `shared_store` tells the probe where the linker will actually write
 /// files: when GVS is on, materialization targets the GVS dir (always
 /// on the cache-store FS), and `node_modules/.aube/<dep_path>` is a
 /// cross-FS-tolerant symlink. When GVS is off, materialization writes
@@ -528,7 +528,7 @@ fn resolve_jail_grant_path(project_dir: &std::path::Path, raw: &str) -> std::pat
 pub(super) fn resolve_link_strategy(
     cwd: &std::path::Path,
     ctx: &aube_settings::ResolveCtx<'_>,
-    planned_gvs: bool,
+    shared_store: bool,
 ) -> miette::Result<aube_linker::LinkStrategy> {
     let package_import_method_cli =
         aube_settings::values::string_from_cli("packageImportMethod", ctx.cli);
@@ -555,7 +555,7 @@ pub(super) fn resolve_link_strategy(
         // …) `gvs_dir` falls back to `None` so the probe targets `cwd`
         // — better to under-probe than to probe a non-existent dir and
         // get a spurious `Copy` verdict.
-        let gvs_dir = planned_gvs
+        let gvs_dir = shared_store
             .then(|| store.as_ref().map(|s| s.virtual_store_dir()))
             .flatten()
             .filter(|gvs| std::fs::create_dir_all(gvs).is_ok());

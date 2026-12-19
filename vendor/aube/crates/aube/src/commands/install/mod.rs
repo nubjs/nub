@@ -1269,13 +1269,13 @@ async fn run_inner(
         return Ok(());
     }
 
-    let planned_gvs =
+    let requested_gvs =
         gvs::planned_global_virtual_store(use_global_virtual_store_override, &opts.env_snapshot);
     // The mode-change check must compare the existing `.aube/` tree against
     // what the linker will *actually* write, not the raw requested mode:
     // the linker forces per-project materialization when the hidden hoist
     // tree is on (`hoist=true`, the default) or the layout is `hoisted`.
-    // Predicting the raw `planned_gvs` instead made every non-fast-path
+    // Predicting the raw request instead made every non-fast-path
     // install on a default project see a spurious `disabled → enabled`
     // transition and wipe `node_modules` (issue #71). `resolve_node_linker`
     // is the same resolver the link phase uses, so the two stay in lockstep.
@@ -1305,11 +1305,13 @@ async fn run_inner(
     )?;
     // Resolve the (symlink-vs-disk × hidden-tree) materialization once, soundly:
     // the illegal shared-store-with-hidden-tree state is unrepresentable. Feeds
-    // the mode-change reset, the prewarm, and (under the embedder profile) the
-    // link phase, so all act on the same values (issue #71 lockstep).
+    // the mode-change reset, the prewarm, the link phase and everything finalize
+    // records, so all act on the same values (issue #71 lockstep). The request
+    // (`requested_gvs`) is not passed on: a record of it describes a layout the
+    // linker may not have built.
     let materialization = gvs::Materialization::resolve(
         aube_util::embedder().gvs_over_default_hoist,
-        planned_gvs,
+        requested_gvs,
         resolved_hoist,
         hoist_explicit,
         resolved_node_linker,
@@ -1326,15 +1328,7 @@ async fn run_inner(
     let optional_peer_hoist = (effective_gvs && resolved_hoist).then(|| {
         aube_linker::NamePatterns::new(&aube_settings::resolved::hoist_pattern(&settings_ctx))
     });
-    // Under the `gvs_over_default_hoist` embedder profile, hand the pre-folded
-    // materialization to the link phase so the linker's own
-    // `use_global_virtual_store && hoist` fallback is never reached. `None` on
-    // standalone aube's default path — the link phase resolves hoist itself and
-    // passes the raw override, and the linker re-derives, byte-for-byte unchanged.
-    let gvs_hoist_decision = aube_util::embedder()
-        .gvs_over_default_hoist
-        .then_some(materialization);
-    // `effective_gvs`, not the raw `planned_gvs`: the callee only compares its
+    // `effective_gvs`, not the raw `requested_gvs`: the callee only compares its
     // argument against the on-disk tree, so passing the raw request is what
     // produced the spurious `disabled → enabled` wipe (#71). The reset itself
     // waits until just before the link phase (#841).
@@ -1362,7 +1356,7 @@ async fn run_inner(
     // 3. Parse or resolve lockfile, streaming tarball fetches during resolution
     let phase_start = std::time::Instant::now();
     let store = std::sync::Arc::new(super::open_store_with_ctx(&cwd, &settings_ctx)?);
-    let _gvs_lock = planned_gvs
+    let _gvs_lock = requested_gvs
         .then(|| super::gvs_registry::lock_for_install(&store.virtual_store_dir()))
         .transpose()?;
     // Pre-create all 256 two-char shard directories in the CAS root.
@@ -1796,7 +1790,7 @@ async fn run_inner(
 
             let lock_node_version = crate::engines::build_node_version();
             let lock_build_policy = std::sync::Arc::new(build_policy.clone());
-            let lock_strategy = resolve_link_strategy(&cwd, &settings_ctx, planned_gvs)?;
+            let lock_strategy = resolve_link_strategy(&cwd, &settings_ctx, effective_gvs)?;
             let (lock_patches, lock_patch_hashes) =
                 crate::patches::load_patches_for_linker(&cwd, &graph)?;
             let (lock_supported_architectures, lock_ignored_optional) =
@@ -1845,7 +1839,7 @@ async fn run_inner(
                 lock_prewarm_inputs,
                 lock_materialize_rx,
             );
-            let lock_project_local_dep_paths = if planned_gvs {
+            let lock_project_local_dep_paths = if effective_gvs {
                 gvs::legacy_vite_project_local_closure(&graph)
             } else {
                 Default::default()
@@ -2769,7 +2763,7 @@ async fn run_inner(
                 &link_scope,
                 false,
             )?);
-            let materialize_strategy = resolve_link_strategy(&cwd, &settings_ctx, planned_gvs)?;
+            let materialize_strategy = resolve_link_strategy(&cwd, &settings_ctx, effective_gvs)?;
             let (materialize_patches, materialize_patch_hashes) =
                 crate::patches::load_patches_for_linker(&cwd, &graph)?;
             let (prewarm_supported_architectures, prewarm_ignored_optional) =
@@ -3143,7 +3137,7 @@ async fn run_inner(
                 let catchup_start = std::time::Instant::now();
                 let cwd_for_catchup_client = cwd.clone();
                 let catchup_network_mode = opts.network_mode;
-                let project_local_dep_paths = if planned_gvs {
+                let project_local_dep_paths = if effective_gvs {
                     gvs::legacy_vite_project_local_closure(&graph)
                 } else {
                     Default::default()
@@ -3399,9 +3393,7 @@ async fn run_inner(
         modules_dir_name: &modules_dir_name,
         virtual_store_dir_max_length,
         link_concurrency_setting,
-        use_global_virtual_store_override,
-        planned_gvs,
-        gvs_hoist_decision,
+        materialization,
         has_workspace,
         dep_selection_filtered: opts.dep_selection.is_filtered(),
         workspace_filter_empty: opts.workspace_filter.is_empty(),
@@ -3448,7 +3440,7 @@ async fn run_inner(
         managed_bin_links: &managed_bin_links,
         node_linker,
         has_workspace,
-        planned_gvs,
+        shared_store: effective_gvs,
         virtual_store_only,
         current_leaf_hashes,
         current_subtree_hashes,
