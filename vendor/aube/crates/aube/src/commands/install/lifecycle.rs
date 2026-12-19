@@ -92,7 +92,7 @@ pub(super) async fn run_link_lifecycle_scripts(
         manifest: aube_manifest::PackageJson,
         optional: bool,
     }
-    if !scripts.project_hooks() {
+    if scripts.ignored() {
         return Ok(LinkLifecycleOutcome::default());
     }
     let optional_only = aube_resolver::platform::optional_only_packages(graph);
@@ -141,6 +141,28 @@ pub(super) async fn run_link_lifecycle_scripts(
             },
         );
     }
+    // A run inside one of the project's scripts builds only the directories no
+    // run above it took: a directory it adds, say from the root's
+    // `postinstall`, which comes after the pass above. A pass above that has
+    // not begun takes every directory of the tree it installs.
+    let key = |path: &std::path::Path| {
+        let dir = project_dir.join(path);
+        std::fs::canonicalize(&dir)
+            .unwrap_or(dir)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let above = aube_scripts::links_built_above();
+    aube_scripts::begin_link_pass(links.keys().map(|path| key(path)));
+    if scripts.in_project_script() {
+        links.retain(|path, _| {
+            above
+                .as_ref()
+                .is_some_and(|taken| !taken.contains(&key(path)))
+        });
+    }
+    // Decided per directory just above.
+    let scripts = scripts.inside_project_script(false);
     const HOOKS: [aube_scripts::LifecycleHook; 4] = [
         aube_scripts::LifecycleHook::PreInstall,
         aube_scripts::LifecycleHook::Prepare,

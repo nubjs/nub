@@ -67,12 +67,16 @@ impl LifecycleScripts {
         self.ignored
     }
 
-    /// Whether the project's own hooks run: the root's and each member's, a
-    /// linked directory's, `pnpm:devPreinstall`, the uninstall hooks. The run
-    /// that holds the project runs them, so a run inside one of its scripts
-    /// does not.
+    /// Whether the project's own hooks run: the root's and each member's,
+    /// `pnpm:devPreinstall`, the uninstall hooks. The run that holds the
+    /// project runs them, so a run inside one of its scripts does not. A
+    /// linked directory's are decided per directory, in the link pass.
     pub(crate) fn project_hooks(self) -> bool {
         !self.ignored && !self.in_project_script
+    }
+
+    pub(crate) fn in_project_script(self) -> bool {
+        self.in_project_script
     }
 }
 

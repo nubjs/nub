@@ -203,6 +203,9 @@ struct ScriptSettingsState {
     output_reporter: Option<std::sync::Arc<dyn ScriptOutputReporter>>,
     /// Locks held by whoever waits for the scripts spawned here.
     held_locks: Vec<LockToken>,
+    /// Set once this install begins npm's link pass: the directories whose
+    /// hooks it and every run above it build. See [`begin_link_pass`].
+    link_pass: Option<std::collections::BTreeSet<String>>,
 }
 
 static SCRIPT_SETTINGS: std::sync::OnceLock<std::sync::RwLock<ScriptSettingsState>> =
@@ -289,6 +292,36 @@ fn with_state_mut(change: impl Fn(&mut ScriptSettingsState)) {
     {
         apply(script_settings_lock());
     }
+}
+
+/// Begin npm's link pass over `dirs`, each an absolute, canonical path. The runs
+/// that scripts spawned from here start learn that these directories' hooks
+/// are this run's, as are the ones every run above it took.
+pub fn begin_link_pass(dirs: impl IntoIterator<Item = String>) {
+    let mut taken = links_built_above().unwrap_or_default();
+    taken.extend(dirs);
+    with_state_mut(|state| state.link_pass = Some(taken.clone()));
+}
+
+/// The linked directories whose hooks a run above this process built or is
+/// building. `None` when no run above has begun its link pass, which is then
+/// still ahead of it.
+pub fn links_built_above() -> Option<std::collections::BTreeSet<String>> {
+    let dirs = std::env::var_os(link_pass_key())?;
+    Some(
+        dirs.to_string_lossy()
+            .split('\n')
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn link_pass_key() -> String {
+    format!(
+        "__{}_LINK_PASS",
+        aube_util::embedder().name.to_ascii_uppercase()
+    )
 }
 
 fn script_settings_lock() -> &'static std::sync::RwLock<ScriptSettingsState> {
@@ -1848,6 +1881,11 @@ pub async fn run_script(
     apply_npm_manifest_env(&mut cmd, manifest, script_dir, script_cmd);
     if let Some((key, tokens)) = aube_util::tree_lock::env_for_scripts(&state.held_locks) {
         cmd.env(key, tokens);
+    }
+    // Never empty, so a pass over no directories still reads as begun.
+    if let Some(dirs) = state.link_pass.clone().or_else(links_built_above) {
+        let dirs: Vec<String> = dirs.into_iter().collect();
+        cmd.env(link_pass_key(), format!("\n{}", dirs.join("\n")));
     }
     // Last, after every `env` call above: a casing-restoring shell's prologue is
     // derived from the environment on `cmd`.

@@ -486,9 +486,10 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     }
 
     // 7a. npm's link build pass, between the dependency builds and the
-    //     root's own hooks, where npm runs it. Same gates as 7b, minus the
-    //     root-lifecycle skip: a link target is not the root.
-    if npm_link_lifecycle && scripts.project_hooks() && !virtual_store_only {
+    //     root's own hooks, where npm runs it. A link target is not the root,
+    //     so the root-lifecycle skip does not apply, and a run inside one of
+    //     the project's scripts is decided per directory, in the pass.
+    if npm_link_lifecycle && !scripts.ignored() && !virtual_store_only {
         let phase_start = std::time::Instant::now();
         let outcome = run_link_lifecycle_scripts(
             scripts,

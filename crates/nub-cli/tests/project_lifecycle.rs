@@ -394,6 +394,54 @@ fn a_project_script_can_run_nub_in_its_own_project() {
     }
 }
 
+/// npm builds each linked directory in its link pass. A run inside the root's
+/// `postinstall` comes after the outer run's pass, so it builds the directory
+/// it adds, and leaves the outer run's to the outer run.
+#[test]
+fn a_directory_a_project_script_links_is_built_once() {
+    let f = Fixture::new("link-pass");
+    project(&f.dir.join("old"), "old", serde_json::json!({}));
+    project(&f.dir.join("new"), "new", serde_json::json!({}));
+    let manifest = serde_json::json!({
+        "name": "app",
+        "version": "1.0.0",
+        "dependencies": { "old": "file:./old" },
+        "scripts": { "postinstall": "node add.js" },
+    });
+    std::fs::write(f.dir.join("package.json"), manifest.to_string()).unwrap();
+    std::fs::write(
+        f.dir.join("package-lock.json"),
+        r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"app","version":"1.0.0"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        f.dir.join("add.js"),
+        "const fs = require('fs');
+         if (JSON.parse(fs.readFileSync('package.json')).dependencies.new) process.exit(0);
+         const add = require('child_process').spawnSync(
+         process.env.LC_NUB, ['add', 'file:./new'], { stdio: 'inherit' });
+         process.exit(add.status ?? 1);
+",
+    )
+    .unwrap();
+    std::fs::write(&f.log, "").unwrap();
+
+    let out = f
+        .command(".", &["install"])
+        .env("LC_NUB", nub_binary())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = std::fs::read_to_string(&f.log).unwrap();
+    let mut ran = std::collections::BTreeSet::new();
+    for hook in log.lines() {
+        assert!(ran.insert(hook), "{hook} ran twice:\n{log}");
+    }
+    for built in ["old:prepare", "new:prepare"] {
+        assert!(ran.contains(built), "{built}:\n{log}");
+    }
+}
+
 /// The install state describes the last install that finished. One that failed
 /// after it relinked the tree, followed by putting `package.json` back, leaves
 /// that state matching every input while `node_modules` holds the other tree.
