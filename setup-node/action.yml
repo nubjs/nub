@@ -89,10 +89,13 @@ runs:
   steps:
     # 1. Resolve the requested nub version to one release, then install that
     #    release's per-platform archive into the runner tool cache with nub's own
-    #    installer (vendored under scripts/; sha256-verified against the release
-    #    sidecar). This replaces `npm install -g @nubjs/nub`, which spent 4–9 s per
-    #    job on ubuntu-latest where the archive install measures ~1 s. npm stays
-    #    as the fallback if the archive path fails, so an odd runner still works.
+    #    installer, sha256-verified against the release sidecar. GitHub downloads
+    #    this whole repository to run the action, so that is the install.sh or
+    #    install.ps1 at its root. This replaces `npm install -g @nubjs/nub`, which
+    #    spent 4–9 s per job on ubuntu-latest where the archive install measures
+    #    ~1 s. npm stays as the fallback if the archive path fails, so an odd
+    #    runner still works; the installer gives up on a stalled download rather
+    #    than keep the job from reaching it.
     - name: Resolve nub version
       id: resolve
       shell: bash
@@ -114,7 +117,8 @@ runs:
             echo "::error::Resolving the nub-version range '${spec}' needs npm and node on PATH; this runner has neither. Pass an exact version (for example 0.8.3) or 'latest'."
             exit 1
           fi
-          resolved="$(npm view "@nubjs/nub@${spec}" version --json 2>/dev/null | node -e '
+          # npm waits five minutes on a silent connection; a minute is enough.
+          resolved="$(npm view "@nubjs/nub@${spec}" version --json --fetch-timeout=60000 2>/dev/null | node -e '
             let d = ""; process.stdin.on("data", c => d += c).on("end", () => {
               let v = JSON.parse(d || "null"); if (!Array.isArray(v)) v = v ? [v] : [];
               const key = s => s.split(/[.-]/).map(x => /^\d+$/.test(x) ? +x : x);
@@ -155,11 +159,11 @@ runs:
           echo "nub ${VERSION} found in the tool cache at ${root}"
         else
           rm -rf "$root" && mkdir -p "$root"
-          if ! NUB_INSTALL_DIR="$root" NUB_NO_MODIFY_PATH=1 bash "${GITHUB_ACTION_PATH}/scripts/install.sh" "$VERSION"; then
+          if ! NUB_INSTALL_DIR="$root" NUB_NO_MODIFY_PATH=1 bash "${GITHUB_ACTION_PATH}/../install.sh" "$VERSION"; then
             echo "::warning::Installing nub ${VERSION} from its release archive failed; falling back to npm install -g."
             rm -rf "$root"
             root=""
-            npm install -g "@nubjs/nub@${SPEC}"
+            npm install -g "@nubjs/nub@${SPEC}" --fetch-timeout=60000
           fi
         fi
         if [ -n "$root" ]; then
@@ -195,7 +199,7 @@ runs:
             New-Item -ItemType Directory -Force -Path $root | Out-Null
             $env:NUB_INSTALL_DIR = $root
             $env:NUB_NO_MODIFY_PATH = "1"
-            & "$env:GITHUB_ACTION_PATH\scripts\install.ps1" $env:VERSION
+            & "$env:GITHUB_ACTION_PATH\..\install.ps1" $env:VERSION
             if ($LASTEXITCODE -ne 0) { throw "installer exited $LASTEXITCODE" }
             $ok = Test-Path $exe
           } catch {
@@ -209,7 +213,7 @@ runs:
           $env:PATH = "$bin;$env:PATH"
         } else {
           if (Test-Path $root) { Remove-Item -Recurse -Force $root }
-          npm install -g "@nubjs/nub@$env:SPEC"
+          npm install -g "@nubjs/nub@$env:SPEC" --fetch-timeout=60000
           if ($LASTEXITCODE -ne 0) { throw "npm install -g exited $LASTEXITCODE" }
         }
         $installed = (& nub --version 2>$null | Select-Object -First 1)
@@ -513,8 +517,21 @@ runs:
         case "$alias_spec" in
           lts/*|node|latest|current)
             index="${NODEJS_ORG_MIRROR:-https://nodejs.org/dist}/index.json"
-            want="$(curl -fsSL --retry 3 "$index" \
-              | grep -oE '"version":"v[0-9]+\.[0-9]+\.[0-9]+"|"lts":("[A-Za-z]+"|false)' \
+            # Drop a connection that sends nothing for a minute, and retry without
+            # curl's --retry, as install.sh does and explains.
+            releases="$(mktemp)"
+            for pause in 1 2 0; do
+              status="$(curl -fsSL --connect-timeout 30 --speed-limit 1 --speed-time 60 \
+                -w '%{http_code}' -o "$releases" "$index")" && break
+              case "$status" in 408|429) ;; 4??) pause=0 ;; esac
+              if [ "$pause" = 0 ]; then
+                rm -f "$releases"
+                echo "::error::Failed to fetch the Node dist index at ${index} to resolve node-version '${alias_spec}'."
+                exit 1
+              fi
+              sleep "$pause"
+            done
+            want="$(grep -oE '"version":"v[0-9]+\.[0-9]+\.[0-9]+"|"lts":("[A-Za-z]+"|false)' "$releases" \
               | awk -v spec="$alias_spec" '
                   # No early exit: under pipefail a closed pipe would fail grep and erase the match.
                   /^"version"/ { v = $0; sub(/^"version":"v/, "", v); sub(/"$/, "", v); next }
@@ -524,6 +541,7 @@ runs:
                     if (spec == "node" || spec == "latest" || spec == "current") found = v
                     else if (lts != "" && (spec == "lts/*" || spec == "lts/" lts)) found = v }
                   END { if (found != "") print found }')" || want=""
+            rm -f "$releases"
             [ -n "$want" ] || { echo "::error::node-version '${alias_spec}' matches no release in the Node dist index at ${index}."; exit 1; }
             echo "${alias_spec} is Node ${want}" ;;
         esac

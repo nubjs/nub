@@ -9115,14 +9115,9 @@ fn resolve_version(spec: &str) -> Result<String> {
     // GitHub requires a User-Agent; curl supplies one. Parse the tag_name out of
     // the JSON the same way install.sh does (no full JSON parse needed for one
     // field, but serde_json is already a dep so use it for robustness).
-    let out = std::process::Command::new("curl")
-        .args(["--fail", "--silent", "--location", &api])
-        .output()
-        .context("nub upgrade: failed to invoke curl to resolve latest version")?;
-    if !out.status.success() {
-        bail!("nub upgrade: failed to query latest release from {api}");
-    }
-    let body: serde_json::Value = serde_json::from_slice(&out.stdout)
+    let body = curl_fetch(&api)
+        .with_context(|| format!("nub upgrade: failed to query latest release from {api}"))?;
+    let body: serde_json::Value = serde_json::from_slice(&body)
         .context("nub upgrade: could not parse GitHub releases API response")?;
     let tag = body
         .get("tag_name")
@@ -9538,19 +9533,15 @@ fn extract_release_archive(archive: &Path, target: &str, dest: &Path) -> Result<
 /// free of a bundled HTTP/TLS stack and inherits the user's CA + proxy config).
 /// Shared with `compile::launcher`, which pulls launcher templates from the same
 /// release: one transport for every release asset, so the `file://` test seam
-/// works for both.
+/// works for both. Every curl this binary runs is this one, so none can be
+/// without the limits that stop it waiting on a stalled connection forever.
 pub(crate) fn curl_download(url: &str, dest: &Path) -> Result<()> {
-    let status = std::process::Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--output",
-        ])
+    let mut curl = std::process::Command::new("curl");
+    curl.args(["--fail", "--silent", "--show-error", "--location"])
+        .arg("--output")
         .arg(dest)
-        .arg(url)
-        .status()
+        .arg(url);
+    let status = nub_core::version_management::download::run_curl(&mut curl)
         .context("failed to invoke curl")?;
     if !status.success() {
         bail!("curl exited with failure downloading {url}");
@@ -9558,17 +9549,20 @@ pub(crate) fn curl_download(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// [`curl_download`] into memory, by way of a file, which a retried transfer
+/// starts over. A pipe would keep the first attempt's half.
+fn curl_fetch(url: &str) -> Result<Vec<u8>> {
+    let dir = tempfile::tempdir().context("creating a temp directory")?;
+    let file = dir.path().join("body");
+    curl_download(url, &file)?;
+    std::fs::read(&file).with_context(|| format!("reading {}", file.display()))
+}
+
 /// Fetch the `.sha256` sidecar and parse out the hex digest. The sidecar is the
 /// `shasum`/`sha256sum` format: `<hex>␠␠<filename>`; we take the first field.
 pub(crate) fn fetch_expected_sha256(sha_url: &str) -> Result<String> {
-    let out = std::process::Command::new("curl")
-        .args(["--fail", "--silent", "--show-error", "--location", sha_url])
-        .output()
-        .context("failed to invoke curl for checksum")?;
-    if !out.status.success() {
-        bail!("curl exited with failure fetching checksum {sha_url}");
-    }
-    let body = String::from_utf8_lossy(&out.stdout);
+    let body = curl_fetch(sha_url)?;
+    let body = String::from_utf8_lossy(&body);
     let hex = body
         .split_whitespace()
         .next()

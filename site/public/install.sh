@@ -8,12 +8,6 @@ set -euo pipefail
 #   NUB_INSTALL_DIR      install location, absolute path (default: ~/.nub)
 #   NUB_NO_MODIFY_PATH   truthy (1/yes/true/on) to skip editing your shell profile
 
-# Windows: delegate to PowerShell
-if [[ ${OS:-} = Windows_NT ]]; then
-    powershell -c "irm https://raw.githubusercontent.com/nubjs/nub/main/install.ps1 | iex"
-    exit $?
-fi
-
 Color_Off=''
 Red=''
 Green=''
@@ -76,6 +70,50 @@ sha256_file() {
     return 1
 }
 
+# --- Downloads ---
+
+tmp_dir=$(mktemp -d) || error "Failed to create a temp directory"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+# Save a URL to a file. A connection that sends nothing for this long is dead: it
+# is dropped and tried again, twice. The limit is on silence and never on total
+# time, so a slow download that keeps moving runs to the end. Without it curl
+# waits on a stalled transfer forever, and a caller with a fallback (the
+# setup-node action) never reaches it.
+#
+# curl's own --retry would wait as long as a busy server's Retry-After says to.
+# --retry-max-time refuses that wait, but curl 8.14 to 8.23 then exit 0 with
+# nothing downloaded.
+stall_seconds=60
+download() {
+    local attempt status
+    for attempt in 1 2 3; do
+        status=$(curl --fail --location --connect-timeout 30 \
+            --speed-limit 1 --speed-time "$stall_seconds" --write-out '%{http_code}' "$@") && return
+        case $status in
+            408 | 429) ;;
+            4??) return 1 ;;  # Refused, such as a version that doesn't exist.
+        esac
+        if [[ $attempt != 3 ]]; then
+            echo "Download failed. Retrying..." >&2
+            sleep "$attempt"
+        fi
+    done
+    return 1
+}
+
+npm_hint="try installing via npm: npm install -g @nubjs/nub"
+
+# Git Bash on Windows: fetch the whole script before starting PowerShell.
+# Invoke-RestMethod's timeout on 5.1 only covers the wait for headers.
+if [[ ${OS:-} = Windows_NT ]]; then
+    url=https://raw.githubusercontent.com/nubjs/nub/main/install.ps1
+    download --silent --show-error --output "$tmp_dir/install.ps1" "$url" ||
+        error "Failed to download Nub from $url - $npm_hint"
+    powershell -c 'iex ([IO.StreamReader]::new([Console]::OpenStandardInput()).ReadToEnd())' < "$tmp_dir/install.ps1"
+    exit $?
+fi
+
 # --- Platform detection ---
 
 platform=$(uname -ms)
@@ -114,7 +152,10 @@ if [[ "$version" == latest ]]; then
     # GITHUB_TOKEN use the anonymous path unchanged.
     api_auth=()
     [[ -n "${GITHUB_TOKEN:-}" ]] && api_auth=(-H "Authorization: token ${GITHUB_TOKEN}")
-    version=$(curl -fsSL ${api_auth[@]+"${api_auth[@]}"} "https://api.github.com/repos/nubjs/nub/releases/latest" | grep '"tag_name"' | sed -E 's/.*"v(.*)".*/\1/') || version=""
+    download --silent --show-error ${api_auth[@]+"${api_auth[@]}"} --output "$tmp_dir/latest.json" \
+        "https://api.github.com/repos/nubjs/nub/releases/latest" ||
+        error "Failed to look up the latest Nub release - $npm_hint"
+    version=$(grep '"tag_name"' "$tmp_dir/latest.json" | sed -E 's/.*"v(.*)".*/\1/') || version=""
     if [[ -z "$version" ]]; then
         error "Failed to determine latest version"
     fi
@@ -153,14 +194,13 @@ archive_name="nub-${target}.tar.gz"
 url="https://github.com/nubjs/nub/releases/download/${release_tag}/${archive_name}"
 checksum_url="${url}.sha256"
 
-tmp_archive=$(mktemp) || error "Failed to create temp file"
-tmp_checksum=$(mktemp) || { rm -f "$tmp_archive"; error "Failed to create temp file"; }
-trap 'rm -f "$tmp_archive" "$tmp_checksum"' EXIT
+tmp_archive="$tmp_dir/$archive_name"
+tmp_checksum="$tmp_archive.sha256"
 
-curl --fail --location --progress-bar --output "$tmp_archive" "$url" ||
-    error "Failed to download nub from: $url"
-curl --fail --location --progress-bar --output "$tmp_checksum" "$checksum_url" ||
-    error "Failed to download checksum from: $checksum_url"
+download --progress-bar --output "$tmp_archive" "$url" ||
+    error "Failed to download Nub from $url - $npm_hint"
+download --progress-bar --output "$tmp_checksum" "$checksum_url" ||
+    error "Failed to download checksum from $checksum_url - $npm_hint"
 
 # The sidecar detects corrupt, truncated, stale-cache, or mismatched assets. It
 # is not an independent authenticity check because both files share an origin.
