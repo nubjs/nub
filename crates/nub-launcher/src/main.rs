@@ -3807,13 +3807,42 @@ mod tests {
             && fs::symlink_metadata(artifact).is_ok_and(|metadata| metadata.file_type().is_file())
     }
 
+    /// Write a fixture a test will execute, through a short-lived `sh` that is the
+    /// only process ever holding it open for writing.
+    ///
+    /// Writing it in-process races the other test threads on Linux: a sibling's
+    /// fork inherits the write fd until its own exec closes it (`O_CLOEXEC` acts
+    /// only at exec), and an exec of the file inside that window fails with
+    /// ETXTBSY. Unique paths do not help, because the fd lives in this process's
+    /// table. See rust-lang/rust#114554 and golang/go#22315; the child-writer is
+    /// the workaround there that needs no lock around every spawn.
+    #[cfg(unix)]
+    fn write_test_executable(path: &Path, contents: &str) {
+        use std::io::Write;
+
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(contents.as_bytes())
+            .unwrap();
+        assert!(
+            writer.wait().unwrap().success(),
+            "writing {}",
+            path.display()
+        );
+    }
+
     #[cfg(unix)]
     fn downloader_script(dir: &Path, name: &str, exit_code: u8) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\nexit {exit_code}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        write_test_executable(&path, &format!("#!/bin/sh\nexit {exit_code}\n"));
         path
     }
 
@@ -5307,8 +5336,7 @@ mod tests {
     fn fake_version_manager_node(root: &Path, claimed: &str, script: &str) -> PathBuf {
         let node = node_in_version_dir(&root.join(claimed));
         fs::create_dir_all(node.parent().unwrap()).unwrap();
-        fs::write(&node, script).unwrap();
-        set_executable(&node).unwrap();
+        write_test_executable(&node, script);
         node
     }
 
@@ -5325,12 +5353,10 @@ mod tests {
             "#!/bin/sh\nprintf 'v24.14.0\\n%s' \"$0\"\n",
         );
         let shim = base.join("shim-node");
-        fs::write(
+        write_test_executable(
             &shim,
-            format!("#!/bin/sh\nexec '{}' \"$@\"\n", node.display()),
-        )
-        .unwrap();
-        set_executable(&shim).unwrap();
+            &format!("#!/bin/sh\nexec '{}' \"$@\"\n", node.display()),
+        );
 
         let version = NodeVersion::new(24, 14, 0);
         assert_eq!(
