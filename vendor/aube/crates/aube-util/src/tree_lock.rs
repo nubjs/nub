@@ -208,16 +208,96 @@ fn token_file(lock: &Path, token: &str) -> PathBuf {
     path.into()
 }
 
+/// Open a lock file, which may be another user's.
 fn open(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
+    let open = |write: bool, create: bool| {
+        let mut options = OpenOptions::new();
+        options.read(true).write(write).create_new(create);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        options.open(path)
+    };
+    loop {
+        // Never "create if missing": in a sticky directory Linux refuses that for
+        // another user's file, to root as well (`fs.protected_regular`).
+        match open(true, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match open(true, true) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                created => {
+                    #[cfg(unix)]
+                    if let Ok(file) = &created {
+                        // Whatever the umask says: reading is enough to lock.
+                        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o644);
+                        let _ = file.set_permissions(mode);
+                    }
+                    return created;
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return open(false, false),
+            opened => return opened,
+        }
+    }
+}
+
+/// The path of the lock `name` for every user of this machine.
+///
+/// The directory is as open as the temp directory around it, which on Linux is
+/// writable for all and sticky. Released versions create it for their own user
+/// alone. Only that user and root can open it up, so until one of them comes by,
+/// the others meet at a name in the temp directory itself, as root does when
+/// another user owns the directory.
+pub fn shared_lock_path(temp: &Path, name: &str) -> PathBuf {
+    let dir = temp.join("fslock");
+    if share_like(temp, &dir) {
+        dir.join(name)
+    } else {
+        temp.join(format!("fslock-{name}"))
+    }
+}
+
+/// Create `dir` and give it the access `parent` has. Returns whether this process
+/// can create files in it.
+#[cfg(unix)]
+fn share_like(parent: &Path, dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let _ = std::fs::create_dir_all(dir);
+    // Through a descriptor that is the directory itself: anyone may have put a
+    // link there, and root must not change the mode of what it points to.
+    let opened = OpenOptions::new()
         .read(true)
-        .write(true)
-        .open(path)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir);
+    let Ok(opened) = opened else {
+        return false;
+    };
+    let Ok(meta) = opened.metadata() else {
+        return false;
+    };
+    // Its owner can swap it for a link once we have looked. Root creates files
+    // only in a directory that nobody else can do that to.
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 && std::os::unix::fs::MetadataExt::uid(&meta) != 0 {
+        return false;
+    }
+    if let Ok(parent) = parent.metadata() {
+        let now = meta.permissions().mode() & 0o7777;
+        let shared = now | (parent.permissions().mode() & 0o1777);
+        if shared != now {
+            let _ = opened.set_permissions(PermissionsExt::from_mode(shared));
+        }
+    }
+    std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .is_ok_and(|dir| unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) } == 0)
+}
+
+#[cfg(not(unix))]
+fn share_like(_parent: &Path, _dir: &Path) -> bool {
+    true
 }
 
 #[cfg(test)]
@@ -272,6 +352,69 @@ mod tests {
         assert!(passes(&path, &token));
         drop(later);
         assert!(!token_file(&path, &token).exists());
+    }
+
+    #[cfg(unix)]
+    mod several_users {
+        use super::*;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        fn mode(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+        }
+
+        fn set_mode(path: &Path, mode: u32) {
+            std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+        }
+
+        #[test]
+        fn the_lock_directory_is_as_open_as_the_temp_directory() {
+            for shared in [0o1777, 0o700] {
+                let temp = tempfile::tempdir().unwrap();
+                set_mode(temp.path(), shared);
+                // As a released version leaves it.
+                std::fs::create_dir(temp.path().join("fslock")).unwrap();
+                set_mode(&temp.path().join("fslock"), 0o700);
+
+                let path = shared_lock_path(temp.path(), "project");
+                let _lock = acquire(&path);
+
+                assert_eq!(path, temp.path().join("fslock/project"));
+                assert_eq!(mode(path.parent().unwrap()), shared);
+                assert_eq!(mode(&path), 0o644);
+            }
+        }
+
+        /// Root has no such file, which is why this checks the open and not a run.
+        #[test]
+        fn a_file_that_can_only_be_read_still_locks() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("project.lock");
+            drop(acquire(&path));
+            set_mode(&path, 0o444);
+
+            let _first = acquire(&path);
+            let second = TreeLock::try_acquire_as(&path, std::iter::empty()).unwrap();
+            assert!(matches!(second, Attempt::Busy));
+        }
+
+        #[test]
+        fn nothing_is_created_or_changed_through_a_planted_link() {
+            let temp = tempfile::tempdir().unwrap();
+            let target = temp.path().join("target");
+            std::fs::create_dir(&target).unwrap();
+            set_mode(&target, 0o700);
+            set_mode(temp.path(), 0o1777);
+            symlink(&target, temp.path().join("fslock")).unwrap();
+
+            let path = shared_lock_path(temp.path(), "project");
+            assert_eq!(path, temp.path().join("fslock-project"));
+            symlink(target.join("file"), &path).unwrap();
+            assert!(TreeLock::try_acquire(&path).is_err());
+
+            assert_eq!(mode(&target), 0o700);
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        }
     }
 
     /// A killed holder cannot remove its token's file, and a script of its own may
