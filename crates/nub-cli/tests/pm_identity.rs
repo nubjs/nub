@@ -484,6 +484,11 @@ fn a_fresh_declared_yarn_project_hits_the_write_gate_not_a_pnpm_lockfile() {
         !dir.join("pnpm-lock.yaml").exists() && !dir.join("yarn.lock").exists(),
         "no lockfile of any format may be written past the gate"
     );
+    let (_, stderr, _) = run(&dir, &["update", "is-number"]);
+    assert!(
+        stderr.contains("yarn upgrade is-number"),
+        "Classic's update is `yarn upgrade`: {stderr}"
+    );
 }
 
 /// A `.yarnrc.yml` beside `package.json` is a Yarn project before its first
@@ -515,6 +520,11 @@ fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
         );
         // A verb that never writes the project lockfile is not refused: bare
         // `link` only registers the package in the global link registry.
+        let (_, stderr, _) = run(&dir, &["update", "is-number"]);
+        assert!(
+            stderr.contains("yarn up is-number"),
+            "{yarnrc:?}: Berry's update is `yarn up`: {stderr}"
+        );
         if cfg!(unix) {
             let (_, stderr, code) = run(&dir, &["link"]);
             assert!(

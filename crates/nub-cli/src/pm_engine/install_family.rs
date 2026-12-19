@@ -702,11 +702,23 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
         return Ok(code);
     }
     if !verb.global && yarn_detected(&session) {
-        refuse_fresh_yarn(typed, &session, &yarn_remedy("upgrade", &verb.packages))?;
+        // Yarn Berry renamed Classic's `upgrade` to `up`.
+        let dir = &session
+            .detected
+            .as_ref()
+            .expect("yarn implies detection")
+            .dir;
+        let yarn_verb = if super::yarn_surface_is_classic(dir) {
+            "upgrade"
+        } else {
+            "up"
+        };
+        let remedy = yarn_remedy(yarn_verb, &verb.packages);
+        refuse_fresh_yarn(typed, &session, &remedy)?;
         return Err(yarn_gate_error(
             typed,
             "updating dependencies re-resolves and rewrites yarn.lock",
-            &yarn_remedy("upgrade", &verb.packages),
+            &remedy,
         ));
     }
     super::min_release_age::arm();
