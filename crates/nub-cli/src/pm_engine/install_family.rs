@@ -702,19 +702,19 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
         return Ok(code);
     }
     if !verb.global && yarn_detected(&session) {
-        // Yarn Berry renamed Classic's `upgrade` to `up`.
         let dir = &session
             .detected
             .as_ref()
             .expect("yarn implies detection")
             .dir;
-        let yarn_verb = if super::yarn_surface_is_classic(dir) {
-            "upgrade"
+        let remedy = yarn_update_remedy(yarn_runs_classic(dir), verb.latest, &verb.packages);
+        // With no yarn.lock yet, an in-range update is the first install.
+        let fresh_remedy = if verb.latest {
+            remedy.as_str()
         } else {
-            "up"
+            "yarn install"
         };
-        let remedy = yarn_remedy(yarn_verb, &verb.packages);
-        refuse_fresh_yarn(typed, &session, &remedy)?;
+        refuse_fresh_yarn(typed, &session, fresh_remedy)?;
         return Err(yarn_gate_error(
             typed,
             "updating dependencies re-resolves and rewrites yarn.lock",
@@ -743,7 +743,7 @@ fn run_dedupe(typed: &str, args: &[String]) -> Result<i32> {
     // `--check` writes nothing (diff + exit code only) and stays usable on
     // yarn projects; a real dedupe re-resolves and rewrites the lockfile.
     if !verb.check && yarn_detected(&session) {
-        refuse_fresh_yarn(typed, &session, "yarn dedupe")?;
+        refuse_fresh_yarn(typed, &session, "yarn install")?;
         return Err(yarn_gate_error(
             typed,
             "deduping re-resolves and rewrites yarn.lock",
@@ -1319,6 +1319,46 @@ fn refuse_fresh_yarn(verb: &str, session: &EngineSession, yarn_command: &str) ->
         &format!("{cause}, and it has no yarn.lock yet, which this would create"),
         &remedy,
     ))
+}
+
+/// Whether `yarn` in this project runs Classic (v1). The `yarn` a user types
+/// runs the declared version (Corepack reads the pin), unless a committed
+/// `yarnPath` hands off to a Berry release, so the declared major decides and
+/// the project's files speak only without one.
+fn yarn_runs_classic(dir: &Path) -> bool {
+    use nub_core::pm::resolve;
+    if resolve::committed_yarn_path(dir).is_some() {
+        return false;
+    }
+    match resolve::declared_pm_raw(dir) {
+        Some((name, Some(version))) if name == "yarn" => resolve::yarn_range_major(&version)
+            .map_or_else(|| super::yarn_surface_is_classic(dir), |major| major < 2),
+        _ => super::yarn_surface_is_classic(dir),
+    }
+}
+
+/// The Yarn command `nub update` stands for: Classic's `upgrade`, or Berry's
+/// `up`. Berry's plain `up` moves each manifest range to the latest release,
+/// so an in-range update is `up -R`, which takes bare names only and selects
+/// nothing without one.
+fn yarn_update_remedy(classic: bool, latest: bool, packages: &[String]) -> String {
+    if classic {
+        let command = yarn_remedy("upgrade", packages);
+        return if latest {
+            format!("{command} --latest")
+        } else {
+            command
+        };
+    }
+    let names_only = packages
+        .iter()
+        .all(|spec| !spec.get(1..).is_some_and(|rest| rest.contains('@')));
+    let verb = if latest || !names_only { "up" } else { "up -R" };
+    if packages.is_empty() {
+        format!("yarn {verb} '*'")
+    } else {
+        yarn_remedy(verb, packages)
+    }
 }
 
 /// `yarn <verb> <packages…>` remedy line for the gate message.
@@ -2062,6 +2102,58 @@ fn remove_node_modules(nm: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yarn_update_remedy_keeps_manifest_ranges_unless_latest() {
+        let pkgs = |list: &[&str]| list.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let cases = [
+            (true, false, pkgs(&["lodash"]), "yarn upgrade lodash"),
+            (true, false, pkgs(&[]), "yarn upgrade"),
+            (
+                true,
+                true,
+                pkgs(&["lodash"]),
+                "yarn upgrade lodash --latest",
+            ),
+            (
+                false,
+                false,
+                pkgs(&["lodash", "@babel/core"]),
+                "yarn up -R lodash @babel/core",
+            ),
+            (false, false, pkgs(&[]), "yarn up -R '*'"),
+            (false, true, pkgs(&["lodash"]), "yarn up lodash"),
+            (false, true, pkgs(&[]), "yarn up '*'"),
+            (false, false, pkgs(&["lodash@^4"]), "yarn up lodash@^4"),
+        ];
+        for (classic, latest, packages, want) in cases {
+            assert_eq!(
+                yarn_update_remedy(classic, latest, &packages),
+                want,
+                "classic={classic} latest={latest} {packages:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_declared_yarn_major_outranks_the_projects_yarn_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+        for (manifest, classic) in [
+            (r#"{"packageManager":"yarn@1.22.22"}"#, true),
+            (r#"{"packageManager":"yarn@4.5.0"}"#, false),
+            // No version: the leftover `.yarnrc.yml` is the evidence.
+            (
+                r#"{"devEngines":{"packageManager":{"name":"yarn"}}}"#,
+                false,
+            ),
+            ("{}", false),
+        ] {
+            std::fs::write(dir.join("package.json"), manifest).unwrap();
+            assert_eq!(yarn_runs_classic(dir), classic, "{manifest}");
+        }
+    }
 
     /// Parse a verb root's argv (the words AFTER the verb) into
     /// `(globals, engine args)`, panicking on any outcome that is not a real
