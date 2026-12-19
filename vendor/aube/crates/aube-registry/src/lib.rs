@@ -12,8 +12,7 @@ compile_error!("aube-registry requires the `rustls` feature");
 
 // Visitor helper macros — each tolerant deserializer below picks the
 // subset that matches its custom handlers. Splitting these granularly
-// is what lets `funding_url` keep its own `visit_seq` (array case)
-// while `FundingArrayEntry` keeps its own `visit_map` (object case),
+// is what lets a visitor keep its own `visit_seq` or `visit_map`
 // without colliding on duplicate method definitions.
 
 /// Visit-primitives-as-default + `visit_some` re-entry. Covers the
@@ -163,7 +162,7 @@ pub mod supply_chain;
 // shape, so the registry crate borrows the type from `aube-manifest`
 // rather than defining its own copy. Re-exported for resolver callers
 // that already import this crate.
-pub use aube_manifest::BundledDependencies;
+pub use aube_manifest::{BundledDependencies, Engines, Funding};
 
 /// Drop from `dependencies` every name `optional_dependencies` also declares.
 ///
@@ -460,20 +459,13 @@ pub struct VersionMetadata {
     pub cpu: Vec<String>,
     #[serde(default, deserialize_with = "aube_util::string_or_seq")]
     pub libc: Vec<String>,
-    /// `engines:` from the package manifest (e.g. `{node: ">=8"}`).
-    /// Round-tripped into the lockfile so pnpm-compatible output can
-    /// emit `engines: {node: '>=8'}` on package entries without a
-    /// packument re-fetch.
-    ///
-    /// Uses `aube_manifest::engines_tolerant` so the legacy pre-npm-2.x
-    /// array shape (e.g. `madge@0.0.1` and `html-entities@1.x` ship
-    /// `"engines": ["node >= 0.8.0"]`) doesn't blow up the whole
-    /// packument — one such version would otherwise block install of
-    /// any range that touches the packument, even when the user's
-    /// selector doesn't pick that version. Array normalizes to an
-    /// empty map, matching the manifest and lockfile parsers.
-    #[serde(default, deserialize_with = "aube_manifest::engines_tolerant")]
-    pub engines: BTreeMap<String, String>,
+    /// `engines:` from the package manifest, as declared: npm's lockfile
+    /// copies it verbatim, the legacy pre-npm-2.x array
+    /// (`"engines": ["node >= 0.8.0"]`, `madge@0.0.1`) included, and
+    /// pnpm's writes its `{node: '>=8'}` ranges. Any shape parses, so one
+    /// ancient version cannot fail the whole packument.
+    #[serde(default, skip_serializing_if = "Engines::is_unset")]
+    pub engines: Engines,
     /// `license:` field from the package manifest. npm's lockfile
     /// keeps this per-package; other formats don't. Stored as
     /// `Option<String>` because packuments can emit a bare string
@@ -482,15 +474,10 @@ pub struct VersionMetadata {
     /// degrade to `None` rather than failing to parse the packument.
     #[serde(default, deserialize_with = "license_string")]
     pub license: Option<String>,
-    /// `funding:` URL extracted from the manifest's `funding` field.
-    /// The field is documented as a string *or* an object with a
-    /// `url:` key *or* an array of either — npm's lockfile
-    /// normalizes to `{url: …}`, so we only keep the URL and let
-    /// the writer emit the wrapping object. Serde `rename` because
-    /// `rename_all = "camelCase"` would otherwise look for
-    /// `fundingUrl` in the JSON.
-    #[serde(default, rename = "funding", deserialize_with = "funding_url")]
-    pub funding_url: Option<String>,
+    /// `funding:` as npm's lockfile records it: a URL string becomes
+    /// `{url: …}`, and an object or an array of sponsors is kept whole.
+    #[serde(default, skip_serializing_if = "Funding::is_unset")]
+    pub funding: Funding,
     /// `bin:` map from the packument, normalized to `name → path`.
     ///
     /// npm records `bin` in two shapes on a manifest: a string
@@ -567,16 +554,25 @@ struct VersionMetadataRaw {
     cpu: Vec<String>,
     #[serde(default, deserialize_with = "aube_util::string_or_seq")]
     libc: Vec<String>,
-    #[serde(default, deserialize_with = "aube_manifest::engines_tolerant")]
-    engines: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Engines::is_unset")]
+    engines: Engines,
     #[serde(default, deserialize_with = "license_string")]
     license: Option<String>,
-    #[serde(default, rename = "funding", deserialize_with = "funding_url")]
-    funding_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Funding::is_unset")]
+    funding: Funding,
     #[serde(default, rename = "bin", deserialize_with = "bin_map")]
     bin: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "tolerant_bool")]
     has_install_script: bool,
+    /// The full packument carries `scripts` but not the registry's
+    /// computed `hasInstallScript`, which only the abbreviated one has.
+    /// npm counts either (Arborist's `Node.hasInstallScript`).
+    #[serde(
+        default,
+        rename = "scripts",
+        deserialize_with = "declares_install_script"
+    )]
+    declares_install_script: bool,
     #[serde(default, deserialize_with = "deprecated_string")]
     deprecated: Option<String>,
     #[serde(default)]
@@ -604,9 +600,9 @@ impl From<VersionMetadataRaw> for VersionMetadata {
             libc: raw.libc,
             engines: raw.engines,
             license: raw.license,
-            funding_url: raw.funding_url,
+            funding: raw.funding,
             bin: raw.bin,
-            has_install_script: raw.has_install_script,
+            has_install_script: raw.has_install_script || raw.declares_install_script,
             deprecated: raw.deprecated,
             approver: raw.approver,
             npm_user: raw.npm_user,
@@ -905,67 +901,38 @@ where
     de.deserialize_any(V)
 }
 
-/// Extract the first `url:` out of a packument's `funding:` field.
-/// The field may be a URL string, a `{url: …}` object, or an array
-/// of either — npm's lockfile normalizes to `{"url": "…"}` on each
-/// package entry, so we only need the URL itself. Missing / empty
-/// / non-url-bearing shapes degrade to `None`.
-fn funding_url<'de, D>(de: D) -> Result<Option<String>, D::Error>
+/// Whether a `scripts` map holds a non-empty `preinstall`, `install` or
+/// `postinstall`; `false` for any other shape.
+fn declares_install_script<'de, D>(de: D) -> Result<bool, D::Error>
 where
     D: Deserializer<'de>,
 {
     struct V;
     impl<'de> Visitor<'de> for V {
-        type Value = Option<String>;
+        type Value = bool;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a funding URL string, a {url} object, or an array of either")
+            f.write_str("a scripts map or any other JSON value")
         }
 
-        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
-            Ok((!s.is_empty()).then(|| s.to_owned()))
-        }
-
-        fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Self::Value, E> {
-            Ok((!s.is_empty()).then_some(s))
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, access: A) -> Result<Self::Value, A::Error> {
-            extract_url_from_map(access)
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-            // Walk the array via `FundingArrayEntry`, which performs the
-            // same string-or-{url} extraction per element. First non-empty
-            // hit wins — drain the rest with `IgnoredAny` so we don't
-            // re-parse elements we'll discard.
-            while let Some(FundingArrayEntry(maybe)) = access.next_element()? {
-                if let Some(s) = maybe {
-                    while access.next_element::<IgnoredAny>()?.is_some() {}
-                    return Ok(Some(s));
+        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<bool, A::Error> {
+            let mut found = false;
+            while let Some(key) = access.next_key::<String>()? {
+                if matches!(key.as_str(), "preinstall" | "install" | "postinstall") {
+                    let MaybeString(script) = access.next_value()?;
+                    found |= script.is_some_and(|s| !s.is_empty());
+                } else {
+                    let _: IgnoredAny = access.next_value()?;
                 }
             }
-            Ok(None)
+            Ok(found)
         }
 
-        visit_primitives_to!('de, None);
+        visit_primitives_to!('de, false);
+        visit_strings_to!('de, false);
+        visit_seq_to!('de, false);
     }
     de.deserialize_any(V)
-}
-
-/// Shared map-walk for `funding`'s top-level object form and per-array-element
-/// object form: extract a non-empty `url` field, ignore everything else.
-fn extract_url_from_map<'de, A: MapAccess<'de>>(mut access: A) -> Result<Option<String>, A::Error> {
-    let mut found: Option<String> = None;
-    while let Some(key) = access.next_key::<String>()? {
-        if key == "url" && found.is_none() {
-            let MaybeString(maybe) = access.next_value()?;
-            found = maybe.filter(|s| !s.is_empty());
-        } else {
-            let _: IgnoredAny = access.next_value()?;
-        }
-    }
-    Ok(found)
 }
 
 /// Accept the packument's `_npmUser:` field in its documented shapes
@@ -1100,43 +1067,6 @@ impl<'de> Deserialize<'de> for MaybeString {
             visit_primitives_to!('de, MaybeString(None));
             visit_seq_to!('de, MaybeString(None));
             visit_map_to!('de, MaybeString(None));
-        }
-        de.deserialize_any(V)
-    }
-}
-
-/// Array-element adapter for `funding`'s array case: yields `Some(url)`
-/// for a non-empty string or an object element with a non-empty `url`
-/// field; `None` otherwise. Mirrors the top-level `funding_url` shape.
-struct FundingArrayEntry(Option<String>);
-
-impl<'de> Deserialize<'de> for FundingArrayEntry {
-    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = FundingArrayEntry;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a funding URL string or a {url} object")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<FundingArrayEntry, E> {
-                Ok(FundingArrayEntry((!s.is_empty()).then(|| s.to_owned())))
-            }
-
-            fn visit_string<E: serde::de::Error>(self, s: String) -> Result<FundingArrayEntry, E> {
-                Ok(FundingArrayEntry((!s.is_empty()).then_some(s)))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                access: A,
-            ) -> Result<FundingArrayEntry, A::Error> {
-                Ok(FundingArrayEntry(extract_url_from_map(access)?))
-            }
-
-            visit_primitives_to!('de, FundingArrayEntry(None));
-            visit_seq_to!('de, FundingArrayEntry(None));
         }
         de.deserialize_any(V)
     }
@@ -1561,9 +1491,9 @@ mod tests {
             os: Vec::new(),
             cpu: Vec::new(),
             libc: Vec::new(),
-            engines: BTreeMap::new(),
+            engines: Default::default(),
             license: None,
-            funding_url: None,
+            funding: Default::default(),
             bin,
             has_install_script: false,
             deprecated: None,
@@ -1806,33 +1736,46 @@ mod tests {
     /// Pre-npm-2.x publishes (e.g. `madge@0.0.1`, `html-entities@1.x`)
     /// ship `"engines": ["node >= 0.8.0"]` as an array, and some old
     /// entries (e.g. `qs`) ship a bare string. npmjs.org serves those
-    /// shapes verbatim in packuments. A strict map-only deserializer
-    /// fails the whole packument parse, blocking install of any range
-    /// that even lists an affected version. Normalize legacy non-map
-    /// forms to an empty map — same tolerance the manifest and
-    /// lockfile parsers already apply.
+    /// shapes verbatim, and npm's lockfile copies them, so they parse
+    /// and stay as declared rather than failing the packument.
     #[test]
-    fn engines_accepts_legacy_array_shape() {
+    fn engines_keep_a_legacy_shape_as_declared() {
         let v = parse(r#"{"name":"madge","version":"0.0.1","engines":["node >= 0.8.0"]}"#);
-        assert!(v.engines.is_empty());
-    }
-
-    #[test]
-    fn engines_accepts_legacy_string_shape() {
+        assert_eq!(
+            v.engines.declared(),
+            Some(&serde_json::json!(["node >= 0.8.0"]))
+        );
         let v = parse(r#"{"name":"qs","version":"0.6.0","engines":"node >= 0.4.0"}"#);
-        assert!(v.engines.is_empty());
-    }
-
-    #[test]
-    fn engines_accepts_map_shape() {
+        assert_eq!(v.engines.get("node"), None);
         let v = parse(r#"{"name":"x","version":"1.0.0","engines":{"node":">=18"}}"#);
-        assert_eq!(v.engines.get("node"), Some(&">=18".to_string()));
+        assert_eq!(v.engines.get("node"), Some(">=18"));
+        let v = parse(r#"{"name":"x","version":"1.0.0","engines":null}"#);
+        assert!(v.engines.is_unset());
     }
 
+    /// `esbuild@0.25.12`'s full packument has `scripts.postinstall` and no
+    /// `hasInstallScript`, which only the abbreviated one carries.
     #[test]
-    fn engines_null_is_empty() {
-        let v = parse(r#"{"name":"x","version":"1.0.0","engines":null}"#);
-        assert!(v.engines.is_empty());
+    fn an_install_script_in_scripts_sets_has_install_script() {
+        let has = |json: &str| parse(json).has_install_script;
+        assert!(has(
+            r#"{"name":"x","version":"1.0.0","scripts":{"postinstall":"node install.js"}}"#
+        ));
+        assert!(has(
+            r#"{"name":"x","version":"1.0.0","scripts":{"preinstall":"a"}}"#
+        ));
+        assert!(has(
+            r#"{"name":"x","version":"1.0.0","hasInstallScript":true}"#
+        ));
+        assert!(!has(
+            r#"{"name":"x","version":"1.0.0","scripts":{"prepare":"tsc","install":""}}"#
+        ));
+        assert!(!has(
+            r#"{"name":"x","version":"1.0.0","scripts":["install"]}"#
+        ));
+        assert!(!has(
+            r#"{"name":"x","version":"1.0.0","scripts":{"install":null}}"#
+        ));
     }
 
     /// Regression: `@lingui/message-utils@5.2.0`+ ships the full

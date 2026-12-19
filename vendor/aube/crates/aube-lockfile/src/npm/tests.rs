@@ -2235,10 +2235,8 @@ fn legacy_v1_empty_lockfile_parses() {
 
 /// Pre-npm-2.x packages (e.g. `ansi-html-community@0.0.8`) ship
 /// `"engines": ["node >= 0.8.0"]` as an array; npm preserves that
-/// shape verbatim in v2/v3 lockfiles. Without tolerant parsing, a
-/// single such entry blows up the whole `aube ci`. Normalize to an
-/// empty map (matches what modern npm does for engine-strict on
-/// the array shape) so the install proceeds.
+/// shape verbatim in v2/v3 lockfiles, and one such entry must not fail
+/// the whole read.
 #[test]
 fn test_parse_legacy_array_engines() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -2263,10 +2261,12 @@ fn test_parse_legacy_array_engines() {
 
     let graph = parse(tmp.path()).unwrap();
     let pkg = &graph.packages["ansi-html-community@0.0.8"];
-    // Array shape gets normalized to an empty map — same as the
-    // manifest parser, and same as what modern npm honors for the
-    // engine-strict check on the array form.
-    assert!(pkg.engines.is_empty());
+    // The array is kept for the rewrite, and constrains nothing, as in npm.
+    assert_eq!(
+        pkg.engines.declared(),
+        Some(&serde_json::json!(["node >= 0.8.0"]))
+    );
+    assert_eq!(pkg.engines.iter().count(), 0);
 }
 
 /// npm writes `"h3-v2": "npm:h3@..."` aliases as a packages entry
@@ -3409,10 +3409,7 @@ fn test_parse_workspace_links_undeclared_in_root_deps() {
 /// npm copies `funding:` verbatim from each package's
 /// `package.json`, so all three registry-permitted shapes (bare
 /// string, `{url}` object, mixed array of either) appear in real
-/// lockfiles. The pre-fix parser only accepted the object form
-/// and would hard-fail on any project pulling in `htmlparser2`,
-/// `@csstools/*`, etc. Aube only carries one URL per package, so
-/// the contract is "first URL wins, no shape rejected".
+/// lockfiles. Every shape parses and is kept as npm records it.
 #[test]
 fn test_parse_funding_all_shapes() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -3467,32 +3464,29 @@ fn test_parse_funding_all_shapes() {
     std::fs::write(tmp.path(), content).unwrap();
 
     let graph = parse(tmp.path()).unwrap();
+    let funding = |name: &str| graph.packages[name].funding.declared().cloned();
     assert_eq!(
-        graph.packages["string-funding@1.0.0"]
-            .funding_url
-            .as_deref(),
-        Some("https://example.com/sponsor"),
+        funding("string-funding@1.0.0"),
+        Some(serde_json::json!({ "url": "https://example.com/sponsor" })),
+    );
+    // Every other shape is kept as recorded, each sponsor of an array
+    // included, so a rewrite writes back what npm wrote.
+    assert_eq!(
+        funding("object-funding@1.0.0"),
+        Some(serde_json::json!({ "type": "github", "url": "https://github.com/sponsors/foo" })),
     );
     assert_eq!(
-        graph.packages["object-funding@1.0.0"]
-            .funding_url
-            .as_deref(),
-        Some("https://github.com/sponsors/foo"),
+        funding("mixed-array-funding@1.0.0"),
+        Some(serde_json::json!([
+            "https://github.com/fb55/htmlparser2?sponsor=1",
+            { "type": "github", "url": "https://github.com/sponsors/fb55" }
+        ])),
     );
-    // Array form: aube collapses to the first URL.
     assert_eq!(
-        graph.packages["array-funding@1.0.0"].funding_url.as_deref(),
-        Some("https://github.com/sponsors/csstools"),
+        funding("array-funding@1.0.0").map(|f| f.as_array().map(Vec::len)),
+        Some(Some(2))
     );
-    // Mixed array (bare string + object): first element is a
-    // string, so its value is the URL.
-    assert_eq!(
-        graph.packages["mixed-array-funding@1.0.0"]
-            .funding_url
-            .as_deref(),
-        Some("https://github.com/fb55/htmlparser2?sponsor=1"),
-    );
-    assert!(graph.packages["no-funding@1.0.0"].funding_url.is_none());
+    assert_eq!(funding("no-funding@1.0.0"), None);
 }
 
 /// Real-world `package-lock.json` entries can carry the legacy
@@ -5733,6 +5727,47 @@ fn test_bin_entries_are_written_as_npm_normalizes_them() {
 
 /// Rewriting the npm lockfile at `path`, and writing it from nothing out of the
 /// graph a resolve builds, both reproduce it.
+/// `npm-native-funding-engines.json`, written by npm 11.20.0: registry
+/// packages whose `funding` is a string, an object with a `type`, or an
+/// array of sponsors, and `ansi-html-community`'s legacy array `engines`.
+/// npm copies both fields as declared, and each sorts by its JSON type.
+#[test]
+fn test_write_keeps_funding_and_engines_as_declared() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-funding-engines.json",
+        &[(
+            ".",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"safe-buffer":"5.2.1","ajv":"8.17.1","escape-string-regexp":"5.0.0","function-bind":"1.1.2","postcss":"8.4.49","ansi-html-community":"0.0.8"}}"#,
+        )],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
+/// `npm-native-manifest-metadata.json`, written by npm 11.20.0: the root, a
+/// workspace member and a `file:` directory each get the same fields copied
+/// from their `package.json`, `funding` and `engines` in every shape.
+#[test]
+fn test_write_copies_a_directory_package_s_metadata_as_npm_does() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-manifest-metadata.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","license":"MIT","funding":"https://example.com/app","engines":["node >= 0.8.0"],"os":"darwin","bin":{"app":"./cli.js"},"workspaces":["packages/*"],"dependencies":{"local":"file:./local"}}"#,
+            ),
+            (
+                "packages/a",
+                r#"{"name":"a","version":"1.0.0","license":"ISC","funding":["https://example.com/a",{"url":"https://example.com/b","type":"github","extra":1}],"engines":"node >= 4","os":["darwin","linux"],"cpu":"arm64","deprecated":"use b","scripts":{"postinstall":"node setup.js"},"peerDependencies":{"ms":"*"},"peerDependenciesMeta":{"ms":{"optional":true}}}"#,
+            ),
+            (
+                "local",
+                r#"{"name":"local","version":"1.0.0","license":{"type":"BSD-3-Clause"},"funding":{"url":"https://example.com/l","type":"opencollective"},"engines":{"npm":3,"node":">=4"},"hasInstallScript":true}"#,
+            ),
+        ],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
 fn assert_writes_native_npm(path: &Path, manifest: &aube_manifest::PackageJson) {
     let original = std::fs::read_to_string(path).unwrap();
     let graph = super::read::parse(path, manifest).unwrap();

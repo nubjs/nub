@@ -27,8 +27,60 @@ struct NpmOrder<'m, K, V>(&'m BTreeMap<K, V>);
 impl<K: AsRef<str> + Serialize, V: Serialize> Serialize for NpmOrder<'_, K, V> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut entries: Vec<_> = self.0.iter().collect();
-        entries.sort_by(|(a, _), (b, _)| aube_util::pkg::locale_compare(a.as_ref(), b.as_ref()));
+        entries.sort_by(|(a, _), (b, _)| npm_key_order(a.as_ref(), b.as_ref()));
         serializer.collect_map(entries)
+    }
+}
+
+/// `json-stringify-nice`'s key comparator, given npm's `swKeyOrder`: the
+/// preferred keys first in list order, every other key by
+/// `localeCompare('en')`. It applies at every depth of the document.
+fn npm_key_order(a: &str, b: &str) -> std::cmp::Ordering {
+    const PREFERRED: [&str; 8] = [
+        "name",
+        "version",
+        "lockfileVersion",
+        "resolved",
+        "integrity",
+        "requires",
+        "packages",
+        "dependencies",
+    ];
+    let rank = |key| PREFERRED.iter().position(|preferred| *preferred == key);
+    match (rank(a), rank(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => aube_util::pkg::locale_compare(a, b),
+    }
+}
+
+/// A value npm copies from a `package.json` as declared (`engines`,
+/// `funding`), written as `json-stringify-nice` writes it: in every nested
+/// object, the keys holding a scalar or an array before those holding an
+/// object, each group in [`npm_key_order`].
+struct NpmJson<'v>(&'v serde_json::Value);
+
+impl Serialize for NpmJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            serde_json::Value::Array(items) => serializer.collect_seq(items.iter().map(NpmJson)),
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by(|(a, a_value), (b, b_value)| {
+                    a_value
+                        .is_object()
+                        .cmp(&b_value.is_object())
+                        .then_with(|| npm_key_order(a, b))
+                });
+                serializer.collect_map(
+                    entries
+                        .into_iter()
+                        .map(|(key, value)| (key, NpmJson(value))),
+                )
+            }
+            scalar => scalar.serialize(serializer),
+        }
     }
 }
 
@@ -77,10 +129,15 @@ struct WriteNpmPackage<'a> {
     /// meaningful; other fields npm may add elsewhere aren't modeled.
     peer_dependencies_meta: BTreeMap<&'a str, WriteNpmPeerDepMeta>,
     bin: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
-    engines: BTreeMap<&'a str, &'a str>,
-    os: Vec<String>,
-    cpu: Vec<String>,
-    libc: Vec<String>,
+    /// Copied as declared, so its bucket below follows its JSON type, as
+    /// `workspaces`'s does: a legacy array sorts with the scalars.
+    engines: Option<&'a serde_json::Value>,
+    /// `os`, `cpu` and `libc`: a directory's as its `package.json`
+    /// declares them (npm keeps `"os": "linux"` a string), a registry
+    /// package's as the list the graph holds.
+    os: Option<serde_json::Value>,
+    cpu: Option<serde_json::Value>,
+    libc: Option<serde_json::Value>,
     /// Root importer only. npm mirrors the manifest's `workspaces` into
     /// `packages[""]` and copies it VERBATIM rather than normalizing it,
     /// so this borrows the parsed value instead of flattening to
@@ -90,7 +147,9 @@ struct WriteNpmPackage<'a> {
     /// has no npm spelling to match — npm rejects that manifest outright
     /// (`npm install` exits 1), so nothing it produces can diverge.
     workspaces: Option<&'a aube_manifest::Workspaces>,
-    funding: Option<WriteNpmFunding<'a>>,
+    /// As npm records it ([`aube_manifest::Funding`]); an array sorts with
+    /// the scalars.
+    funding: Option<Cow<'a, serde_json::Value>>,
     link: bool,
     dev: bool,
     optional: bool,
@@ -152,8 +211,8 @@ impl Serialize for WriteNpmPackage<'_> {
         }
         // remaining non-object keys, alphabetical:
         // bundleDependencies, cpu, deprecated, dev, devOptional,
-        // hasInstallScript, hasShrinkwrap, inBundle, libc, license,
-        // link, optional, os
+        // engines and funding (when not objects), hasInstallScript,
+        // hasShrinkwrap, inBundle, libc, license, link, optional, os
         //
         // `bundleDependencies` is a JSON array, so `json-stringify-nice`
         // treats it as a non-object and sorts it with the scalars (at
@@ -161,8 +220,8 @@ impl Serialize for WriteNpmPackage<'_> {
         if !self.bundle_dependencies.is_empty() {
             map.serialize_entry("bundleDependencies", &self.bundle_dependencies)?;
         }
-        if !self.cpu.is_empty() {
-            map.serialize_entry("cpu", &self.cpu)?;
+        if let Some(v) = &self.cpu {
+            map.serialize_entry("cpu", v)?;
         }
         if let Some(v) = self.deprecated {
             map.serialize_entry("deprecated", v)?;
@@ -173,6 +232,12 @@ impl Serialize for WriteNpmPackage<'_> {
         if self.dev_optional {
             map.serialize_entry("devOptional", &true)?;
         }
+        if let Some(v) = self.engines.filter(|v| !v.is_object()) {
+            map.serialize_entry("engines", &NpmJson(v))?;
+        }
+        if let Some(v) = self.funding.as_deref().filter(|v| !v.is_object()) {
+            map.serialize_entry("funding", &NpmJson(v))?;
+        }
         if self.has_install_script {
             map.serialize_entry("hasInstallScript", &true)?;
         }
@@ -182,8 +247,8 @@ impl Serialize for WriteNpmPackage<'_> {
         if self.in_bundle {
             map.serialize_entry("inBundle", &true)?;
         }
-        if !self.libc.is_empty() {
-            map.serialize_entry("libc", &self.libc)?;
+        if let Some(v) = &self.libc {
+            map.serialize_entry("libc", v)?;
         }
         if let Some(v) = self.license {
             map.serialize_entry("license", v)?;
@@ -194,8 +259,8 @@ impl Serialize for WriteNpmPackage<'_> {
         if self.optional {
             map.serialize_entry("optional", &true)?;
         }
-        if !self.os.is_empty() {
-            map.serialize_entry("os", &self.os)?;
+        if let Some(v) = &self.os {
+            map.serialize_entry("os", v)?;
         }
         if self.peer {
             map.serialize_entry("peer", &true)?;
@@ -231,11 +296,11 @@ impl Serialize for WriteNpmPackage<'_> {
         if !self.dev_dependencies.is_empty() {
             map.serialize_entry("devDependencies", &NpmOrder(&self.dev_dependencies))?;
         }
-        if !self.engines.is_empty() {
-            map.serialize_entry("engines", &NpmOrder(&self.engines))?;
+        if let Some(v) = self.engines.filter(|v| v.is_object()) {
+            map.serialize_entry("engines", &NpmJson(v))?;
         }
-        if let Some(v) = &self.funding {
-            map.serialize_entry("funding", v)?;
+        if let Some(v) = self.funding.as_deref().filter(|v| v.is_object()) {
+            map.serialize_entry("funding", &NpmJson(v))?;
         }
         if !self.optional_dependencies.is_empty() {
             map.serialize_entry(
@@ -262,52 +327,77 @@ impl Serialize for WriteNpmPackage<'_> {
     }
 }
 
-/// The root project's `license` and `bin`, normalized the way npm normalizes
-/// them into the root importer entry (verified against npm 11.17): an object
-/// `license` collapses to its `type`, a string `bin` expands to
-/// `{ <name-without-scope>: <path> }`, and every bin entry is normalized as
-/// [`npm_bin`] does for every package.
-///
-/// Both are read out of [`aube_manifest::PackageJson::extra`], the flattened
-/// catch-all, rather than promoted to typed fields — nothing else in aube
-/// consumes them, and a typed field would change how a manifest re-serializes.
-/// `engines` is already typed, so the caller reads it directly.
-///
-/// Only the ROOT importer gets this. A workspace member's entry is built from
-/// whichever of the link package or an on-disk manifest is available, and the
-/// manifest is absent on exactly the path that matters here (a graph read back
-/// from an npm lockfile), so there is nothing to mirror.
-fn root_manifest_metadata(
-    manifest: &aube_manifest::PackageJson,
-) -> (Option<&str>, BTreeMap<Cow<'_, str>, Cow<'_, str>>) {
-    let license = manifest.extra.get("license").and_then(|v| match v {
-        serde_json::Value::String(s) => Some(s.as_str()),
-        serde_json::Value::Object(o) => o.get("type").and_then(|t| t.as_str()),
+/// What npm copies into the entry of a package it reads from a directory
+/// (the root, a workspace member, a `file:` directory) from that
+/// `package.json`, all three alike: Arborist's `pkgMetaKeys` apart from the
+/// dependency sections, which each caller fills from the graph (measured,
+/// npm 11.20.0). `bundleDependencies` and `acceptDependencies` are left out.
+fn manifest_metadata(manifest: &aube_manifest::PackageJson) -> WriteNpmPackage<'_> {
+    use serde_json::Value;
+    let extra = |key: &str| manifest.extra.get(key);
+    let license = extra("license").and_then(|v| match v {
+        Value::String(s) => Some(s.as_str()),
+        Value::Object(o) => o.get("type").and_then(|t| t.as_str()),
         _ => None,
     });
-
-    let bin = match manifest.extra.get("bin") {
-        Some(serde_json::Value::Object(entries)) => npm_bin(
+    let bin = match extra("bin") {
+        Some(Value::Object(entries)) => npm_bin(
             entries
                 .iter()
                 .filter_map(|(name, path)| Some((name.as_str(), path.as_str()?))),
         ),
-        Some(serde_json::Value::String(path)) => {
+        Some(Value::String(path)) => {
             npm_bin(manifest.name.as_deref().map(|name| (name, path.as_str())))
         }
         _ => BTreeMap::new(),
     };
-
-    (license, bin)
+    let platform = |key: &str| {
+        extra(key)
+            .cloned()
+            .and_then(aube_manifest::declared::recorded)
+    };
+    // Arborist's `Node.hasInstallScript`.
+    let has_install_script = extra("hasInstallScript").is_some_and(|v| v == &Value::Bool(true))
+        || ["install", "preinstall", "postinstall"]
+            .iter()
+            .any(|script| manifest.scripts.get(*script).is_some_and(|s| !s.is_empty()));
+    let peer_dependencies_meta = extra("peerDependenciesMeta")
+        .and_then(Value::as_object)
+        .map(|meta| {
+            meta.iter()
+                .map(|(peer, meta)| {
+                    let optional = meta
+                        .get("optional")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    (peer.as_str(), WriteNpmPeerDepMeta { optional })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    WriteNpmPackage {
+        license,
+        bin,
+        engines: manifest.engines.declared(),
+        funding: aube_manifest::Funding::from_declared(extra("funding"))
+            .declared()
+            .cloned()
+            .map(Cow::Owned),
+        os: platform("os"),
+        cpu: platform("cpu"),
+        libc: platform("libc"),
+        deprecated: extra("deprecated")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty()),
+        has_install_script,
+        peer_dependencies: borrow_map(&manifest.peer_dependencies),
+        peer_dependencies_meta,
+        ..Default::default()
+    }
 }
 
-/// npm emits `funding: {"url": "…"}` verbatim, one key, on every
-/// package entry that declared funding. We only carry the URL on
-/// `LockedPackage`, so this wrapper slots it back into the expected
-/// shape on write.
-#[derive(Debug, Serialize, Default)]
-struct WriteNpmFunding<'a> {
-    url: &'a str,
+fn platform_list(items: &[String]) -> Option<serde_json::Value> {
+    (!items.is_empty()).then(|| items.into())
 }
 
 /// Serialized form of a `peerDependenciesMeta` entry. Mirrors the
@@ -574,29 +664,18 @@ pub fn write(
 
     let mut packages: BTreeMap<String, WriteNpmPackage> = BTreeMap::new();
 
-    // Root importer entry — mirrors the manifest's dep fields, plus the
-    // `license`/`bin`/`engines` npm copies across from the project's own
-    // `package.json`. Omitting the latter three silently dropped them from a
-    // hand-written `package-lock.json` on the first rewrite.
-    let (root_license, root_bin) = root_manifest_metadata(manifest);
+    // Root importer entry — mirrors the manifest's dep fields, plus what npm
+    // copies across from the project's own `package.json`.
     packages.insert(
         root_key.to_string(),
         WriteNpmPackage {
             name: manifest.name.as_deref(),
             version: manifest.version.as_deref(),
-            license: root_license,
             dependencies: npm_dependencies(manifest),
             dev_dependencies: borrow_map(&manifest.dev_dependencies),
             optional_dependencies: borrow_map(&manifest.optional_dependencies),
-            peer_dependencies: borrow_map(&manifest.peer_dependencies),
-            bin: root_bin,
-            engines: manifest
-                .engines
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect(),
             workspaces: manifest.workspaces.as_ref(),
-            ..Default::default()
+            ..manifest_metadata(manifest)
         },
     );
 
@@ -761,7 +840,7 @@ pub fn write(
                 dev_dependencies,
                 optional_dependencies,
                 peer_dependencies,
-                ..Default::default()
+                ..disk_manifest.map(manifest_metadata).unwrap_or_default()
             }
         };
         packages.insert(importer_path.clone(), entry);
@@ -1003,18 +1082,11 @@ pub fn write(
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_deps_meta,
                 bin: npm_bin(pkg.bin.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
-                engines: pkg
-                    .engines
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect(),
-                os: pkg.os.to_vec(),
-                cpu: pkg.cpu.to_vec(),
-                libc: pkg.libc.to_vec(),
-                funding: pkg
-                    .funding_url
-                    .as_deref()
-                    .map(|url| WriteNpmFunding { url }),
+                engines: pkg.engines.declared(),
+                os: platform_list(&pkg.os),
+                cpu: platform_list(&pkg.cpu),
+                libc: platform_list(&pkg.libc),
+                funding: pkg.funding.declared().map(Cow::Borrowed),
                 dev,
                 optional,
                 peer,
@@ -1201,37 +1273,14 @@ impl LinkEntries {
                     .get(path)
                     .is_some_and(|aliases| aliases.iter().any(|alias| alias != name));
         let (dev, optional, dev_optional) = self.flags(path);
-        let mut entry = WriteNpmPackage {
+        WriteNpmPackage {
             name: renamed.then_some(name),
             version,
             dev,
             optional,
             dev_optional,
-            ..Default::default()
-        };
-        // The rest of what npm copies from the directory's `package.json`.
-        if let Some(manifest) = manifest {
-            (entry.license, entry.bin) = root_manifest_metadata(manifest);
-            entry.engines = borrow_map(&manifest.engines);
-            entry.peer_dependencies = borrow_map(&manifest.peer_dependencies);
-            if let Some(meta) = manifest
-                .extra
-                .get("peerDependenciesMeta")
-                .and_then(|meta| meta.as_object())
-            {
-                entry.peer_dependencies_meta = meta
-                    .iter()
-                    .map(|(peer, meta)| {
-                        let optional = meta
-                            .get("optional")
-                            .and_then(|optional| optional.as_bool())
-                            .unwrap_or(false);
-                        (peer.as_str(), WriteNpmPeerDepMeta { optional })
-                    })
-                    .collect();
-            }
+            ..manifest.map(manifest_metadata).unwrap_or_default()
         }
-        entry
     }
 }
 
@@ -1828,4 +1877,20 @@ fn npm_dependencies(manifest: &aube_manifest::PackageJson) -> BTreeMap<&str, &st
 
 fn borrow_map(m: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
     m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// npm's preferred keys lead at every depth: npm 11.20.0 writes a root
+    /// depending on `ms` and `version` as `"version", "ms"`.
+    #[test]
+    fn a_preferred_key_leads_a_dependency_map() {
+        let deps = BTreeMap::from([("ms", "2.1.3"), ("version", "0.1.2")]);
+        assert_eq!(
+            serde_json::to_string(&NpmOrder(&deps)).unwrap(),
+            r#"{"version":"0.1.2","ms":"2.1.3"}"#
+        );
+    }
 }

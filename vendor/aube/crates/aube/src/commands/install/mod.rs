@@ -2585,9 +2585,9 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             // / bun's `patchedDependencies` block, without which the
             // real PMs reject or silently unpatch a frozen install.
             crate::patches::record_patches_on_graph(&cwd, &mut graph)?;
-            // Overlay per-package metadata the resolver can't recover
-            // from abbreviated (corgi) packuments — `license`,
-            // `funding_url`, bun's `configVersion` — from the
+            // Overlay per-package metadata a re-resolve may not carry —
+            // `license`, which abbreviated (corgi) packuments leave out,
+            // `funding`, bun's `configVersion` — from the
             // existing lockfile when one was on disk. Without this,
             // `aube install --no-frozen-lockfile` drops those fields
             // on every re-resolve even though the resolved versions

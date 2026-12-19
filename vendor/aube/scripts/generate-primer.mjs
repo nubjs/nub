@@ -224,14 +224,23 @@ function trimVersion(v = {}) {
     os: stringArray(v.os),
     cpu: stringArray(v.cpu),
     libc: stringArray(v.libc),
-    e: stringMap(v.engines),
+    // Both as served: npm's lockfile copies the declared shape, and the
+    // resolver parses it the way the registry client does.
+    e: declaredJson(v.engines),
     l: typeof v.license === 'string' ? v.license : typeof v.license?.type === 'string' ? v.license.type : undefined,
-    f: fundingUrl(v.funding),
+    f: declaredJson(v.funding),
     bin: binMap(v.name, v.bin),
-    h: v.hasInstallScript,
+    // The full document has `scripts`, not the registry's computed flag.
+    h: v.hasInstallScript === true || declaresInstallScript(v.scripts) || undefined,
     x: typeof v.deprecated === 'string' && v.deprecated ? v.deprecated : undefined,
     u: hasTrustedPublisher(v._npmUser),
   }
+}
+
+function declaresInstallScript(scripts) {
+  return ['preinstall', 'install', 'postinstall'].some(
+    (key) => typeof scripts?.[key] === 'string' && scripts[key] !== '',
+  )
 }
 
 function stringArray(value) {
@@ -278,11 +287,8 @@ function deterministicTarball(name, version) {
   return `https://registry.npmjs.org/${name}/-/${unscopedName(name)}-${version}.tgz`
 }
 
-function fundingUrl(funding) {
-  if (typeof funding === 'string') return funding
-  if (Array.isArray(funding)) return funding.map(fundingUrl).find(Boolean)
-  if (typeof funding?.url === 'string') return funding.url
-  return undefined
+function declaredJson(value) {
+  return value == null ? undefined : JSON.stringify(value)
 }
 
 function hasTrustedPublisher(user) {

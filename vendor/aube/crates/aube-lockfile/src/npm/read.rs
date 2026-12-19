@@ -298,7 +298,7 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
                 engines: package_entry.engines.clone(),
                 bin: package_entry.bin.clone(),
                 license: package_entry.license.as_ref().and_then(|l| l.value.clone()),
-                funding_url: package_entry.funding.as_ref().and_then(|f| f.url.clone()),
+                funding: package_entry.funding.clone(),
                 has_install_script: package_entry.has_install_script,
                 has_shrinkwrap: package_entry.has_shrinkwrap,
                 in_bundle: package_entry.in_bundle,

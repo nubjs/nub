@@ -479,13 +479,15 @@ snapshots:
     assert!(
         graph.packages["cordova-plugin-inappbrowser@6.0.0"]
             .engines
-            .is_empty(),
+            .iter()
+            .next()
+            .is_none(),
         "nested cordovaDependencies map must be dropped from engines"
     );
     // ...while an ordinary string-valued engines map is preserved intact.
     assert_eq!(
         graph.packages["lodash@4.17.21"].engines.get("node"),
-        Some(&">=8".to_string()),
+        Some(">=8"),
     );
 }
 
@@ -1983,7 +1985,7 @@ fn test_write_and_reparse_roundtrip() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2086,27 +2088,22 @@ fn engines_star_values_are_dropped_like_pnpm() {
     // Round-trip: the fully-dropped entry stays empty, survivors reparse.
     let reparsed = parse(&out).unwrap();
     assert!(
-        reparsed.packages["starnode@1.0.0"].engines.is_empty(),
+        reparsed.packages["starnode@1.0.0"].engines.is_unset(),
         "starnode must round-trip with no engines"
     );
     assert_eq!(
-        reparsed.packages["starplusnpm@1.0.0"]
-            .engines
-            .get("npm")
-            .map(String::as_str),
+        reparsed.packages["starplusnpm@1.0.0"].engines.get("npm"),
         Some(">=6")
     );
     assert!(
-        !reparsed.packages["starplusnpm@1.0.0"]
+        reparsed.packages["starplusnpm@1.0.0"]
             .engines
-            .contains_key("node"),
+            .get("node")
+            .is_none(),
         "node:'*' must not come back on reparse"
     );
     assert_eq!(
-        reparsed.packages["arrayform@1.0.0"]
-            .engines
-            .get("0")
-            .map(String::as_str),
+        reparsed.packages["arrayform@1.0.0"].engines.get("0"),
         Some("node >=0.6.0")
     );
 }
@@ -2365,7 +2362,7 @@ fn writer_preserves_workspace_importer_specifiers() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2407,7 +2404,7 @@ fn overrides_round_trip_through_pnpm_lock_yaml() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2778,7 +2775,7 @@ fn empty_overrides_block_omitted_from_yaml() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2966,7 +2963,7 @@ fn test_write_dev_and_optional_deps() {
         optional_dependencies: opt_deps,
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -3171,7 +3168,7 @@ fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,

@@ -58,25 +58,25 @@ fn ref_license_string(v: &Value) -> Option<String> {
     }
 }
 
-fn ref_funding_url(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) if !s.is_empty() => Some(s.clone()),
-        Value::Object(m) => m
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(String::from),
-        Value::Array(arr) => arr.iter().find_map(|v| match v {
-            Value::String(s) if !s.is_empty() => Some(s.clone()),
-            Value::Object(m) => m
-                .get("url")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from),
-            _ => None,
-        }),
-        _ => None,
-    }
+/// npm's `metaFieldFromPkg`: a field is recorded unless it is falsy in
+/// JS or an object or array with no keys. `funding` is first normalized
+/// by `@npmcli/package-json`, which turns a string into `{url}`.
+fn ref_npm_record(v: &Value, field: &str) -> Option<Value> {
+    let v = match v {
+        Value::String(s) if field == "funding" && !s.is_empty() => {
+            serde_json::json!({ "url": s })
+        }
+        other => other.clone(),
+    };
+    let truthy = match &v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+    };
+    truthy.then_some(v)
 }
 
 fn ref_bin_map(v: &Value) -> BTreeMap<String, String> {
@@ -260,9 +260,15 @@ proptest! {
     }
 
     #[test]
-    fn funding_url_matches_reference(v in arb_json()) {
+    fn funding_is_recorded_as_npm_records_it(v in arb_json()) {
         let parsed = parse_version_with("funding", &v);
-        prop_assert_eq!(parsed.funding_url, ref_funding_url(&v));
+        prop_assert_eq!(parsed.funding.declared().cloned(), ref_npm_record(&v, "funding"));
+    }
+
+    #[test]
+    fn engines_are_recorded_as_npm_records_them(v in arb_json()) {
+        let parsed = parse_version_with("engines", &v);
+        prop_assert_eq!(parsed.engines.declared().cloned(), ref_npm_record(&v, "engines"));
     }
 
     #[test]

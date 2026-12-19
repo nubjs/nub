@@ -130,26 +130,17 @@ pub(super) struct RawNpmPackage {
     pub(super) cpu: Vec<String>,
     #[serde(default, deserialize_with = "aube_util::string_or_seq")]
     pub(super) libc: Vec<String>,
-    /// Captured verbatim for round-trip. npm writes these on every
-    /// package entry; dropping them on re-emit is one of the
-    /// remaining sources of `aube install --no-frozen-lockfile`
-    /// churn against native npm output.
-    ///
-    /// Uses `aube_manifest::engines_tolerant` so the legacy array
-    /// shape (e.g. `ansi-html-community@0.0.8` ships
-    /// `"engines": ["node >= 0.8.0"]` and npm preserves it verbatim
-    /// in the lockfile) doesn't blow up the whole parse. We normalize
-    /// the array to an empty map — same behavior modern npm gives the
-    /// shape for engine-strict checks, and the same tolerance the
-    /// manifest parser already applies.
-    #[serde(default, deserialize_with = "aube_manifest::engines_tolerant")]
-    pub(super) engines: BTreeMap<String, String>,
+    /// Captured verbatim for round-trip, whatever its shape: npm copies a
+    /// legacy array (`ansi-html-community@0.0.8` ships
+    /// `"engines": ["node >= 0.8.0"]`) into the lockfile as declared.
+    #[serde(default)]
+    pub(super) engines: aube_manifest::Engines,
     #[serde(default)]
     pub(super) bin: BTreeMap<String, String>,
     #[serde(default)]
     pub(super) license: Option<RawNpmLicense>,
     #[serde(default)]
-    pub(super) funding: Option<RawNpmFunding>,
+    pub(super) funding: aube_manifest::Funding,
     /// npm writes `hasInstallScript: true` on every package whose
     /// manifest declares an `install` / `preinstall` / `postinstall`
     /// script (or whose registry packument carried the flag). Captured
@@ -272,93 +263,6 @@ impl<'de> Deserialize<'de> for RawNpmLicense {
         }
 
         deserializer.deserialize_any(LicenseVisitor)
-    }
-}
-
-/// npm's `funding:` block on a package entry. npm copies the field
-/// verbatim from the package's `package.json`, which means all three
-/// shapes the registry permits show up in real lockfiles:
-///
-/// 1. bare URL string: `"funding": "https://example.com/sponsor"`
-/// 2. object: `"funding": {"url": "…", "type": "github"}`
-/// 3. mixed array: `"funding": ["https://…", {"url": "…"}]`
-///
-/// Aube only carries a single `funding_url: Option<String>` on
-/// `LockedPackage`, so on read we collapse to the first URL we find;
-/// on write we always emit the single-key `{"url": …}` form (which
-/// npm itself accepts on a re-read).
-#[derive(Debug, Clone, Default)]
-pub(super) struct RawNpmFunding {
-    pub(super) url: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for RawNpmFunding {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        use serde::de::{MapAccess, SeqAccess, Visitor};
-        use std::fmt;
-
-        struct FundingVisitor;
-
-        impl<'de> Visitor<'de> for FundingVisitor {
-            type Value = RawNpmFunding;
-
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a funding URL string, a {url: ...} object, or an array of either")
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(RawNpmFunding {
-                    url: Some(v.to_owned()),
-                })
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
-            where
-                E: serde::de::Error,
-            {
-                Ok(RawNpmFunding { url: Some(v) })
-            }
-
-            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
-            where
-                M: MapAccess<'de>,
-            {
-                let mut url: Option<String> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "url" {
-                        url = map.next_value::<Option<String>>()?;
-                    } else {
-                        // Skip unknown fields (e.g. `type`).
-                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                    }
-                }
-                Ok(RawNpmFunding { url })
-            }
-
-            fn visit_seq<S>(self, mut seq: S) -> Result<Self::Value, S::Error>
-            where
-                S: SeqAccess<'de>,
-            {
-                // Pick the first usable URL from the array; aube's
-                // single-URL model can't represent a list. Drain the
-                // rest so the deserializer state stays consistent.
-                let mut chosen: Option<String> = None;
-                while let Some(item) = seq.next_element::<RawNpmFunding>()? {
-                    if chosen.is_none() {
-                        chosen = item.url;
-                    }
-                }
-                Ok(RawNpmFunding { url: chosen })
-            }
-        }
-
-        deserializer.deserialize_any(FundingVisitor)
     }
 }
 

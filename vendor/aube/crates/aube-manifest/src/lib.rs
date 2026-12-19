@@ -1,5 +1,8 @@
+pub mod declared;
 pub mod dev_engines;
 pub mod workspace;
+
+pub use declared::{Engines, Funding};
 
 pub use dev_engines::{DevEngineDependency, DevEngines, OnFail, dev_engines_tolerant};
 pub use workspace::{JailBuildPermission, WorkspaceConfig};
@@ -7,54 +10,6 @@ pub use workspace::{JailBuildPermission, WorkspaceConfig};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-
-/// Deserialize `engines` tolerant to legacy non-map forms, e.g.
-/// `extsprintf@1.4.1` ships `"engines": ["node >=0.6.0"]` and some
-/// old packument entries (such as `qs`) ship a bare string.
-/// Modern npm ignores that shape (engine-strict only consults the map
-/// form), so normalize to an empty map rather than failing the whole
-/// manifest — a hard error there takes down every install that touches
-/// one of these ancient packages, even when the user's target engine
-/// wouldn't have matched any constraint anyway.
-///
-/// An explicit `null` is also tolerated (same as "field absent"),
-/// matching the tolerance our other dep-map parsers apply.
-///
-/// Exposed (`pub`) so the lockfile parser can apply the same tolerance
-/// — npm v2/v3 lockfiles preserve the array shape verbatim from the
-/// originating `package.json`, so a strict map-only deserializer there
-/// trips on the same ancient packages and blocks `aube ci` outright.
-pub fn engines_tolerant<'de, D>(de: D) -> Result<BTreeMap<String, String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value: Option<serde_json::Value> = Option::deserialize(de)?;
-    Ok(match value {
-        None
-        | Some(serde_json::Value::Null)
-        | Some(serde_json::Value::Array(_))
-        | Some(serde_json::Value::String(_)) => BTreeMap::new(),
-        Some(serde_json::Value::Object(m)) => m
-            .into_iter()
-            .filter_map(|(k, v)| match v {
-                serde_json::Value::String(s) => Some((k, s)),
-                _ => None,
-            })
-            .collect(),
-        Some(other) => {
-            // Null / Array / String / Object are handled above, so
-            // `other` can only be another scalar here.
-            return Err(serde::de::Error::custom(format!(
-                "engines: expected a map, got {}",
-                match other {
-                    serde_json::Value::Number(_) => "number",
-                    serde_json::Value::Bool(_) => "boolean",
-                    _ => unreachable!("engines: unexpected value variant"),
-                }
-            )));
-        }
-    })
-}
 
 /// Deserialize `scripts` tolerant to non-string values. `firefox-profile`
 /// (and a handful of other legacy packages) ships junk like
@@ -210,14 +165,10 @@ pub struct PackageJson {
     /// `engines` field — declared runtime version constraints, e.g.
     /// `{"node": ">=18.0.0"}`. Checked against the current runtime during
     /// `aube install`; a mismatch warns by default and fails under
-    /// `engine-strict`. See `engines_tolerant` for the legacy-shape
-    /// handling.
-    #[serde(
-        default,
-        deserialize_with = "engines_tolerant",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
-    pub engines: BTreeMap<String, String>,
+    /// `engine-strict`. A legacy shape (`["node >=0.6.0"]`) constrains
+    /// nothing and is kept as declared ([`Engines`]).
+    #[serde(default, skip_serializing_if = "Engines::is_unset")]
+    pub engines: Engines,
     /// `devEngines` field — development-environment requirements per
     /// the OpenJS spec. aube acts on `devEngines.runtime` entries named
     /// `node` (version switching); see [`dev_engines`] for the shape
@@ -270,8 +221,8 @@ struct PackageJsonRaw {
     bundle_dependencies_alias: Option<BundledDependencies>,
     #[serde(default, deserialize_with = "scripts_tolerant")]
     scripts: BTreeMap<String, String>,
-    #[serde(default, deserialize_with = "engines_tolerant")]
-    engines: BTreeMap<String, String>,
+    #[serde(default)]
+    engines: Engines,
     #[serde(default, deserialize_with = "dev_engines_tolerant")]
     dev_engines: Option<DevEngines>,
     #[serde(default)]
@@ -675,10 +626,10 @@ impl PackageJson {
         if let Some(version) = &self.version {
             out.push(("npm_package_version".to_string(), version.clone()));
         }
-        for (key, value) in &self.engines {
+        for (key, value) in self.engines.iter() {
             out.push((
                 format!("npm_package_engines_{}", envify_env_key(key)),
-                value.clone(),
+                value.to_string(),
             ));
         }
         if let Some(config) = self.extra.get("config") {
@@ -1904,37 +1855,37 @@ mod tests {
     /// fail the whole manifest and take down every install that touches
     /// one of these ancient packages.
     #[test]
-    fn engines_legacy_array_form_parses_as_empty_map() {
+    fn engines_legacy_array_form_constrains_nothing() {
         let p = parse(r#"{"name":"x","engines":["node >=0.6.0"]}"#);
-        assert!(p.engines.is_empty());
+        assert_eq!(p.engines.iter().count(), 0);
     }
 
     /// Some old npm packument entries (e.g. `qs`) ship `engines` as a
     /// bare string. There is no reliable key to preserve, so treat it
     /// like the legacy array form and ignore it.
     #[test]
-    fn engines_legacy_string_form_parses_as_empty_map() {
+    fn engines_legacy_string_form_constrains_nothing() {
         let p = parse(r#"{"name":"x","engines":"node >=0.6.0"}"#);
-        assert!(p.engines.is_empty());
+        assert_eq!(p.engines.iter().count(), 0);
     }
 
     #[test]
     fn engines_null_is_treated_as_empty() {
         let p = parse(r#"{"name":"x","engines":null}"#);
-        assert!(p.engines.is_empty());
+        assert!(p.engines.is_unset());
     }
 
     #[test]
     fn engines_modern_map_form_still_parses() {
         let p = parse(r#"{"name":"x","engines":{"node":">=18.0.0","npm":">=9"}}"#);
-        assert_eq!(p.engines.get("node").unwrap(), ">=18.0.0");
-        assert_eq!(p.engines.get("npm").unwrap(), ">=9");
+        assert_eq!(p.engines.get("node"), Some(">=18.0.0"));
+        assert_eq!(p.engines.get("npm"), Some(">=9"));
     }
 
     #[test]
     fn engines_missing_field_is_empty() {
         let p = parse(r#"{"name":"x"}"#);
-        assert!(p.engines.is_empty());
+        assert!(p.engines.is_unset());
     }
 
     /// Sanity-check the line/column → byte-offset conversion. An
@@ -2050,9 +2001,9 @@ mod tests {
         // Stay consistent with how our dep-map parsers treat redacted
         // / non-string entries — drop, not fail.
         let p = parse(r#"{"name":"x","engines":{"node":">=18","weird":null,"n":42}}"#);
-        assert_eq!(p.engines.get("node").unwrap(), ">=18");
-        assert!(!p.engines.contains_key("weird"));
-        assert!(!p.engines.contains_key("n"));
+        assert_eq!(p.engines.get("node"), Some(">=18"));
+        assert_eq!(p.engines.get("weird"), None);
+        assert_eq!(p.engines.get("n"), None);
     }
 
     /// `firefox-profile@4.7.0` (and other legacy packages) ship tool
@@ -2085,9 +2036,8 @@ mod tests {
 
     #[test]
     fn scripts_non_object_value_is_treated_as_empty() {
-        // Mirrors `engines_tolerant`'s legacy-shape handling: if the
-        // field exists but isn't a map, treat it as absent rather than
-        // failing the parse.
+        // A field that exists but isn't a map is treated as absent
+        // rather than failing the parse.
         let p = parse(r#"{"name":"x","scripts":"oops"}"#);
         assert!(p.scripts.is_empty());
     }

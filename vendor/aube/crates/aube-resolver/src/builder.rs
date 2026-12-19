@@ -59,6 +59,7 @@ impl Resolver {
             hoist_meta_only_peers: aube_util::engine_context().hoist_meta_only_peers,
             resolve_peers_from_workspace_root: true,
             registry_supports_time_field: false,
+            full_metadata: false,
             force_metadata_primer: false,
             packument_network_concurrency: None,
         }
@@ -114,6 +115,7 @@ impl Resolver {
                 hoist_meta_only_peers: aube_util::engine_context().hoist_meta_only_peers,
                 resolve_peers_from_workspace_root: true,
                 registry_supports_time_field: false,
+                full_metadata: false,
                 force_metadata_primer: false,
                 packument_network_concurrency: None,
             },
@@ -248,6 +250,15 @@ impl Resolver {
     /// npmjs.org.
     pub fn with_registry_supports_time_field(mut self, value: bool) -> Self {
         self.registry_supports_time_field = value;
+        self
+    }
+
+    /// Resolve from full packuments even when no `time:` data is needed,
+    /// as npm does (Arborist's `fullMetadata: true`): npm's lockfile
+    /// records each package's `license`, which the abbreviated document
+    /// leaves out.
+    pub fn with_full_metadata(mut self, value: bool) -> Self {
+        self.full_metadata = value;
         self
     }
 

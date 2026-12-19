@@ -182,7 +182,7 @@ fn version_satisfies(version: &str, range: &str) -> bool {
 /// Check a single field in an `engines` map. Returns the declared range
 /// on mismatch, `None` when the field is absent or satisfied.
 fn check_engine_field(
-    engines: &BTreeMap<String, String>,
+    engines: &aube_manifest::Engines,
     field: &str,
     current_version: &str,
 ) -> Option<String> {
@@ -190,7 +190,7 @@ fn check_engine_field(
     if version_satisfies(current_version, range) {
         None
     } else {
-        Some(range.clone())
+        Some(range.to_string())
     }
 }
 
@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn check_root_flags_node_mismatch() {
         let mut m = empty_manifest();
-        m.engines.insert("node".into(), ">=20".into());
+        m.engines.insert("node", ">=20");
         let v = check_root(&m, Some("18.0.0"));
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].engine, Engine::Node);
@@ -558,7 +558,7 @@ mod tests {
         // something no real aube release will satisfy so the test
         // doesn't churn at every version bump.
         let mut m = empty_manifest();
-        m.engines.insert("aube".into(), ">=99999".into());
+        m.engines.insert("aube", ">=99999");
         let v = check_root(&m, Some("18.0.0"));
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].engine, Engine::Aube);
@@ -574,7 +574,7 @@ mod tests {
         // every install of a project that pins a pnpm version.
         // Discussion: github.com/aubepkg/aube/discussions/626.
         let mut m = empty_manifest();
-        m.engines.insert("pnpm".into(), ">=99999".into());
+        m.engines.insert("pnpm", ">=99999");
         assert!(check_root(&m, Some("18.0.0")).is_empty());
     }
 
@@ -584,7 +584,7 @@ mod tests {
         // guard: a refactor that swaps current vs declared in
         // `version_satisfies` would flip this assertion.
         let mut m = empty_manifest();
-        m.engines.insert("aube".into(), ">=0.0.1".into());
+        m.engines.insert("aube", ">=0.0.1");
         assert!(check_root(&m, Some("18.0.0")).is_empty());
     }
 
@@ -594,9 +594,9 @@ mod tests {
         // confirms we don't short-circuit on the first hit. engines.pnpm
         // is set but ignored (see check_root_ignores_pnpm_engine).
         let mut m = empty_manifest();
-        m.engines.insert("node".into(), ">=99999".into());
-        m.engines.insert("aube".into(), ">=99999".into());
-        m.engines.insert("pnpm".into(), ">=99999".into());
+        m.engines.insert("node", ">=99999");
+        m.engines.insert("aube", ">=99999");
+        m.engines.insert("pnpm", ">=99999");
         let v = check_root(&m, Some("18.0.0"));
         assert_eq!(v.len(), 2);
         let engines: std::collections::HashSet<_> = v.iter().map(|m| m.engine).collect();
@@ -616,8 +616,8 @@ mod tests {
         // threads `Option<&str>` and skips the field entirely when
         // None; engines.aube still runs.
         let mut m = empty_manifest();
-        m.engines.insert("node".into(), ">=20".into());
-        m.engines.insert("aube".into(), ">=99999".into());
+        m.engines.insert("node", ">=20");
+        m.engines.insert("aube", ">=99999");
         let v = check_root(&m, None);
         assert_eq!(v.len(), 1, "engines.node must be skipped, got {v:?}");
         assert_eq!(v[0].engine, Engine::Aube);
@@ -628,7 +628,7 @@ mod tests {
         // The "." entry is the root manifest, already covered by
         // `check_root`. Re-checking it would duplicate every warning.
         let mut root = empty_manifest();
-        root.engines.insert("node".into(), ">=99999".into());
+        root.engines.insert("node", ">=99999");
         let manifests = vec![(".".to_string(), root)];
         assert!(check_workspace_importers(&manifests, Some("18.0.0")).is_empty());
     }
@@ -637,10 +637,10 @@ mod tests {
     fn check_workspace_importers_flags_per_project() {
         let mut a = empty_manifest();
         a.name = Some("project-a".into());
-        a.engines.insert("node".into(), ">=99999".into());
+        a.engines.insert("node", ">=99999");
         let mut b = empty_manifest();
         b.name = Some("project-b".into());
-        b.engines.insert("aube".into(), ">=99999".into());
+        b.engines.insert("aube", ">=99999");
         let manifests = vec![
             (".".to_string(), empty_manifest()),
             ("packages/a".to_string(), a),
@@ -664,7 +664,7 @@ mod tests {
         // mismatch is still locatable.
         let mut unnamed = empty_manifest();
         unnamed.name = None;
-        unnamed.engines.insert("node".into(), ">=99999".into());
+        unnamed.engines.insert("node", ">=99999");
         let manifests = vec![("packages/unnamed".to_string(), unnamed)];
         let v = check_workspace_importers(&manifests, Some("18.0.0"));
         assert_eq!(v.len(), 1);

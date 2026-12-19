@@ -272,6 +272,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// True when the resolver needs the packument's `time:` map (and
     /// must therefore take the full-packument path).
     needs_time: bool,
+    /// True when packuments come from the full document: `needs_time`, or
+    /// [`Resolver::with_full_metadata`].
+    full_packuments: bool,
 
     packument_fetch_count: u32,
     packument_fetch_time: Duration,
@@ -392,10 +395,11 @@ impl<'a> ResolveDriver<'a> {
             || resolver.minimum_release_age.is_some()
             || resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade)
             && !resolver.registry_supports_time_field;
+        let full_packuments = needs_time || resolver.full_metadata;
 
         let direct_deps_pending = queue.len();
         let cutoff_pending = resolver.resolution_mode == ResolutionMode::TimeBased;
-        let fetcher = FetchScheduler::new(resolver, shared_semaphore, needs_time);
+        let fetcher = FetchScheduler::new(resolver, shared_semaphore, full_packuments);
 
         let existing_names: FxHashSet<&'a str> = existing
             .map(|g| g.packages.values().map(|p| p.name.as_str()).collect())
@@ -434,6 +438,7 @@ impl<'a> ResolveDriver<'a> {
             direct_deps_pending,
             cutoff_pending,
             needs_time,
+            full_packuments,
             packument_fetch_count: 0,
             packument_fetch_time: Duration::ZERO,
             lockfile_reuse_count: 0,
@@ -1202,7 +1207,7 @@ impl<'a> ResolveDriver<'a> {
                     // matching the other heal arms) and fetch live.
                     self.fetcher.take_primer_seeded(&registry_name);
                     let fetch_start = std::time::Instant::now();
-                    let live = if self.needs_time {
+                    let live = if self.full_packuments {
                         match self.resolver.packument_full_cache_dir.as_ref() {
                             Some(dir) => {
                                 self.resolver
@@ -1242,7 +1247,7 @@ impl<'a> ResolveDriver<'a> {
                     if self.fetcher.take_primer_seeded(&registry_name) =>
                 {
                     let fetch_start = std::time::Instant::now();
-                    let live = if self.needs_time {
+                    let live = if self.full_packuments {
                         match self.resolver.packument_full_cache_dir.as_ref() {
                             Some(dir) => {
                                 self.resolver
@@ -1872,7 +1877,7 @@ impl<'a> ResolveDriver<'a> {
                 },
                 declared_dependencies_known: true,
                 license: version_meta.license.clone(),
-                funding_url: version_meta.funding_url.clone(),
+                funding: version_meta.funding.clone(),
                 optional: false,
                 transitive_peer_dependencies: Vec::new(),
                 // Record the registry's deprecation reason so the
@@ -3335,7 +3340,7 @@ impl<'a> ResolveDriver<'a> {
                     declared_dependencies: locked_pkg.declared_dependencies.clone(),
                     declared_dependencies_known: locked_pkg.declared_dependencies_known,
                     license: locked_pkg.license.clone(),
-                    funding_url: locked_pkg.funding_url.clone(),
+                    funding: locked_pkg.funding.clone(),
                     extra_meta: locked_pkg.extra_meta.clone(),
                     has_install_script: locked_pkg.has_install_script,
                     has_shrinkwrap: locked_pkg.has_shrinkwrap,

@@ -709,8 +709,8 @@ pub(super) fn build(
                     let filtered: BTreeMap<String, String> = pkg
                         .engines
                         .iter()
-                        .filter(|(_, v)| v.as_str() != "*")
-                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .filter(|(_, v)| *v != "*")
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
                         .collect();
                     (!filtered.is_empty()).then_some(filtered)
                 },

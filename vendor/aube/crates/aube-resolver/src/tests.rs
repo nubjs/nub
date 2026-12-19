@@ -895,9 +895,9 @@ pub(crate) fn make_version(name: &str, version: &str) -> VersionMetadata {
         os: vec![],
         cpu: vec![],
         libc: vec![],
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         license: None,
-        funding_url: None,
+        funding: Default::default(),
         bin: BTreeMap::new(),
         has_install_script: false,
         deprecated: None,
@@ -3198,6 +3198,97 @@ async fn trust_policy_disables_minimum_release_age_short_circuit() {
 
     server.abort();
     let _ = std::fs::remove_dir_all(base);
+}
+
+/// npm's lockfile records `license`, which only the full packument
+/// carries. A resolve with no use for `time:` reads the abbreviated
+/// document unless [`Resolver::with_full_metadata`] asks for the full
+/// one, as npm does. The full document has the lifecycle scripts rather
+/// than the abbreviated one's `hasInstallScript` (`esbuild@0.25.12`), and
+/// the flag survives either way.
+#[tokio::test]
+async fn full_metadata_reads_the_full_packument_when_no_time_is_needed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut corgi = serde_json::to_value(make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
+    corgi["versions"]["1.0.0"]["hasInstallScript"] = serde_json::json!(true);
+    let corgi_body = serde_json::to_vec(&corgi).unwrap();
+    let mut full = serde_json::to_value(make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
+    let version = full["versions"]["1.0.0"].as_object_mut().unwrap();
+    version.remove("hasInstallScript");
+    version.insert("license".into(), serde_json::json!("MIT"));
+    version.insert(
+        "scripts".into(),
+        serde_json::json!({"postinstall": "node install.js"}),
+    );
+    let full_body = serde_json::to_vec(&full).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let corgi_body = corgi_body.clone();
+            let full_body = full_body.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let body = if request.contains("application/vnd.npm.install-v1+json") {
+                    corgi_body
+                } else {
+                    full_body
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(&body).await.unwrap();
+            });
+        }
+    });
+
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .insert("foo".to_string(), "1.0.0".to_string());
+    let mut metadata = Vec::new();
+    for full_metadata in [false, true] {
+        let base = std::env::temp_dir().join(format!(
+            "aube-resolver-full-metadata-{full_metadata}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
+        let mut resolver = Resolver::new(client)
+            .with_packument_cache(base.join("packuments"))
+            .with_packument_full_cache(base.join("packuments-full"))
+            .with_dependency_policy(crate::DependencyPolicy {
+                trust_policy: crate::TrustPolicy::Off,
+                ..crate::DependencyPolicy::default()
+            })
+            .with_full_metadata(full_metadata);
+        let graph = resolver
+            .resolve(&manifest, None)
+            .await
+            .expect("clean resolve");
+        let foo = graph.packages.values().find(|pkg| pkg.name == "foo");
+        let foo = foo.expect("foo resolved");
+        metadata.push((foo.license.clone(), foo.has_install_script));
+        let _ = std::fs::remove_dir_all(base);
+    }
+    server.abort();
+    assert_eq!(
+        metadata,
+        [(None, true), (Some("MIT".to_string()), true)],
+        "(license, hasInstallScript) from the abbreviated, then the full packument"
+    );
 }
 
 #[tokio::test]

@@ -84,9 +84,9 @@ impl PrimerVersionMetadata {
             os: self.os.clone(),
             cpu: self.cpu.clone(),
             libc: self.libc.clone(),
-            engines: self.engines.clone(),
+            engines: declared(self.engines.as_deref()),
             license: self.license.clone(),
-            funding_url: self.funding_url.clone(),
+            funding: declared(self.funding.as_deref()),
             bin: self.bin.clone(),
             has_install_script: self.has_install_script,
             deprecated: self.deprecated.clone(),
@@ -96,6 +96,13 @@ impl PrimerVersionMetadata {
             }),
         }
     }
+}
+
+/// A field the generator stored as the registry's JSON text, parsed the
+/// way the registry client parses a packument.
+fn declared<T: serde::de::DeserializeOwned + Default>(json: Option<&str>) -> T {
+    json.and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default()
 }
 
 impl PrimerPeerDepMeta {
@@ -413,6 +420,82 @@ mod tests {
         assert!(within_ttl(ttl, None, built + 10 * 365 * day));
         // Clock skew (now < built) saturates to 0 elapsed → still within.
         assert!(within_ttl(ttl, Some(built), built - day));
+    }
+
+    /// The generator stores `engines` and `funding` as the registry serves
+    /// them, and they reach the resolver as the registry client would parse
+    /// them: a legacy array `engines` and a list of sponsors intact.
+    #[test]
+    fn primer_keeps_engines_and_funding_as_declared() {
+        let stored: PrimerVersionMetadata = serde_json::from_value(serde_json::json!({
+            "e": r#"["node >= 0.8.0"]"#,
+            "f": r#"[{"type":"github","url":"https://example.com/a"},"https://example.com/b"]"#,
+        }))
+        .unwrap();
+        let meta = stored.to_version_metadata("pkg", "1.0.0");
+        assert_eq!(
+            meta.engines.declared(),
+            Some(&serde_json::json!(["node >= 0.8.0"]))
+        );
+        assert_eq!(
+            meta.funding.declared(),
+            Some(&serde_json::json!([
+                {"type": "github", "url": "https://example.com/a"},
+                "https://example.com/b"
+            ]))
+        );
+        let url_only: PrimerVersionMetadata =
+            serde_json::from_value(serde_json::json!({ "f": r#""https://example.com/c""# }))
+                .unwrap();
+        assert_eq!(
+            url_only
+                .to_version_metadata("pkg", "1.0.0")
+                .funding
+                .declared(),
+            Some(&serde_json::json!({"url": "https://example.com/c"}))
+        );
+    }
+
+    /// The bundled primer carries what the generator fetched: popular
+    /// packages list several sponsors, and every one of them survives.
+    #[test]
+    fn bundled_primer_keeps_every_sponsor() {
+        if PRIMER_INDEX.is_empty() {
+            return;
+        }
+        let several_sponsors = PRIMER_INDEX.iter().any(|(name, _, _)| {
+            super::get(name).is_some_and(|seed| {
+                seed.packument().versions.values().any(|meta| {
+                    meta.funding
+                        .declared()
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|sponsors| sponsors.len() > 1)
+                })
+            })
+        });
+        assert!(several_sponsors, "no primer package lists two sponsors");
+    }
+
+    /// The generator reads full packuments, which carry `scripts` and not
+    /// the registry's computed `hasInstallScript` (`esbuild`, a top-100
+    /// package, runs a postinstall).
+    #[test]
+    fn bundled_primer_knows_install_scripts() {
+        if PRIMER_INDEX.is_empty() {
+            return;
+        }
+        let any_install_script = PRIMER_INDEX.iter().any(|(name, _, _)| {
+            super::get(name).is_some_and(|seed| {
+                seed.packument()
+                    .versions
+                    .values()
+                    .any(|meta| meta.has_install_script)
+            })
+        });
+        assert!(
+            any_install_script,
+            "no primer package has an install script"
+        );
     }
 
     #[test]

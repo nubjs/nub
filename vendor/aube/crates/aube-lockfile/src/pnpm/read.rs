@@ -955,7 +955,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 // packument. npm writers skip these fields when
                 // `None`.
                 license: None,
-                funding_url: None,
+                funding: Default::default(),
                 extra_meta,
                 // npm-specific verbatim flags — a pnpm lockfile doesn't
                 // record them on the package entry (pnpm keeps

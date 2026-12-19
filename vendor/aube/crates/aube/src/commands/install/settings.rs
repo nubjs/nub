@@ -1378,6 +1378,10 @@ pub(crate) fn configure_resolver(
         .with_dependency_policy(dependency_policy)
         .with_git_shallow_hosts(git_shallow_hosts)
         .with_npm_links(links_file_directories(target_lockfile_kind))
+        .with_full_metadata(matches!(
+            target_lockfile_kind,
+            Some(aube_lockfile::LockfileKind::Npm | aube_lockfile::LockfileKind::NpmShrinkwrap)
+        ))
         .with_section_precedence(
             target_lockfile_kind
                 .map(aube_lockfile::SectionPrecedence::of)

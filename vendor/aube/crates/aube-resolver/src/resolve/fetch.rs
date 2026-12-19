@@ -37,7 +37,7 @@ pub(super) struct FetchScheduler {
     cache_dir: Option<PathBuf>,
     full_cache_dir: Option<PathBuf>,
     force_metadata_primer: bool,
-    needs_time: bool,
+    full_packuments: bool,
 }
 
 /// What the fetch task knows about a packument it served from the primer.
@@ -88,7 +88,7 @@ fn primer_covers_cutoff() -> bool {
 }
 
 impl FetchScheduler {
-    pub(super) fn new(resolver: &Resolver, sem: Arc<AdaptiveLimit>, needs_time: bool) -> Self {
+    pub(super) fn new(resolver: &Resolver, sem: Arc<AdaptiveLimit>, full_packuments: bool) -> Self {
         Self {
             in_flight: JoinSet::new(),
             active_fetches: FxHashSet::default(),
@@ -99,7 +99,7 @@ impl FetchScheduler {
             cache_dir: resolver.packument_cache_dir.clone(),
             full_cache_dir: resolver.packument_full_cache_dir.clone(),
             force_metadata_primer: resolver.force_metadata_primer,
-            needs_time,
+            full_packuments,
         }
     }
 
@@ -135,7 +135,7 @@ impl FetchScheduler {
             primer_covers_cutoff,
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
-            needs_time: self.needs_time,
+            full_packuments: self.full_packuments,
             force_refresh,
         };
         let task_key = key.clone();
@@ -163,7 +163,7 @@ impl FetchScheduler {
             primer_covers_cutoff,
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
-            needs_time: self.needs_time,
+            full_packuments: self.full_packuments,
             force_refresh: false,
         };
         let version = version.to_string();
@@ -242,9 +242,9 @@ struct FetchInputs {
     /// to the active registry).
     force_metadata_primer: bool,
     sem: Arc<AdaptiveLimit>,
-    /// True when the caller needs the packument's `time:` map and
-    /// must therefore use the full-packument path.
-    needs_time: bool,
+    /// Read the full packument: the caller needs its `time:` map, or a
+    /// field the abbreviated document leaves out.
+    full_packuments: bool,
     /// Ignore an apparently fresh full-packument disk entry because a newer
     /// compact response proved that it is incomplete.
     force_refresh: bool,
@@ -266,14 +266,14 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         primer_covers_cutoff,
         force_metadata_primer,
         sem,
-        needs_time,
+        full_packuments,
         force_refresh,
     } = inputs;
     let _diag_span =
         aube_util::diag::Span::new(aube_util::diag::Category::Resolver, "packument_fetch")
             .with_meta_fn(|| format!(r#"{{"name":{}}}"#, aube_util::diag::jstr(&name)));
     let _diag_inflight = aube_util::diag::inflight(aube_util::diag::Slot::Pack);
-    let cache_lookup_dir = if needs_time {
+    let cache_lookup_dir = if full_packuments {
         full_cache_dir.clone()
     } else {
         cache_dir.clone()
@@ -287,10 +287,10 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         let lookup_name = name.clone();
         tokio::task::spawn_blocking(move || {
             let _cache_io_permit = cache_io_permit;
-            if force_refresh && needs_time {
+            if force_refresh && full_packuments {
                 lookup_client.invalidate_full_packument_cache(&lookup_name, &cache_lookup_dir);
             }
-            if needs_time {
+            if full_packuments {
                 lookup_client.cached_full_packument_lookup(&lookup_name, &cache_lookup_dir)
             } else {
                 lookup_client.cached_packument_lookup(&lookup_name, &cache_lookup_dir)
@@ -351,7 +351,7 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         // the one in play whenever the age gate is off or
         // `registry-supports-time-field` is set, and it was seeded WITH the
         // validators until this was fixed.
-        if needs_time {
+        if full_packuments {
             if let Some(dir) = full_cache_dir.as_ref() {
                 client.seed_full_packument_cache(&name, dir, &packument, None, None, false);
             }
@@ -393,7 +393,7 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
     }
     aube_util::diag::attribute_wait(aube_util::diag::Slot::Pack, &name, permit_wait_ms);
     let _holder_guard = aube_util::diag::register_holder(aube_util::diag::Slot::Pack, &name);
-    let fetch_outcome = if needs_time {
+    let fetch_outcome = if full_packuments {
         match full_cache_dir.as_ref() {
             Some(dir) => {
                 client

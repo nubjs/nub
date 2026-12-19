@@ -673,11 +673,10 @@ pub struct LockedPackage {
     /// `checksum:` field, which berry tolerates at the default
     /// `checksumBehavior: throw` when the cache is fresh.
     pub yarn_checksum: Option<String>,
-    /// `engines:` from the package's manifest, round-tripped through
-    /// the lockfile so pnpm-style writers can emit the same flow-form
-    /// `engines: {node: '>=8'}` line pnpm writes. Empty map means
-    /// "no engines declared" — the writer skips the field entirely.
-    pub engines: BTreeMap<String, String>,
+    /// `engines:` from the package's manifest, as declared: npm's lockfile
+    /// copies it verbatim, a legacy array included, and pnpm's writes the
+    /// string ranges of the object form (`engines: {node: '>=8'}`).
+    pub engines: aube_manifest::Engines,
     /// `bin:` map from the package's manifest, normalized to
     /// `name → path`. An empty map means "no bins declared".
     ///
@@ -716,11 +715,10 @@ pub struct LockedPackage {
     /// `"license": "MIT"` line; pnpm / yarn / bun don't record
     /// licenses and leave this `None` on parse.
     pub license: Option<String>,
-    /// Package's funding URL, extracted from whatever shape the
-    /// manifest's `funding:` field took (string / object / array).
-    /// Round-tripped so npm's lockfile keeps its per-entry
-    /// `"funding": {"url": "…"}` block.
-    pub funding_url: Option<String>,
+    /// Package's `funding:` as npm's lockfile records it (a URL string
+    /// becomes `{url: …}`; an object or an array of sponsors is kept
+    /// whole). Only npm's lockfile carries it.
+    pub funding: aube_manifest::Funding,
     /// pnpm `snapshots:` `optional: true` flag, marking a package
     /// reachable only through optional edges (typically platform-
     /// specific binaries like `@reflink/reflink-darwin-arm64`). pnpm
@@ -884,12 +882,12 @@ mod locked_package_tests {
             force_tarball_url: false,
             alias_of: None,
             yarn_checksum: None,
-            engines: BTreeMap::new(),
+            engines: Default::default(),
             bin: BTreeMap::new(),
             declared_dependencies: BTreeMap::new(),
             declared_dependencies_known: false,
             license: None,
-            funding_url: None,
+            funding: Default::default(),
             optional: false,
             transitive_peer_dependencies: Vec::new(),
             extra_meta: BTreeMap::new(),
@@ -1615,10 +1613,10 @@ impl LockfileGraph {
 
     /// Overlay per-package metadata fields from `prior` onto `self`
     /// for every `(name, version)` that survives in both graphs.
-    /// Carries forward only fields the abbreviated packument (npm
-    /// corgi) doesn't ship — `license`, `funding_url`, and the
-    /// bun-format `configVersion` — so a fresh re-resolve against
-    /// the same spec set doesn't lose them.
+    /// Carries forward fields a fresh resolve may not have — `license`,
+    /// which the abbreviated packument (npm corgi) doesn't ship,
+    /// `funding`, and the bun-format `configVersion` — so a re-resolve
+    /// against the same spec set doesn't lose them.
     ///
     /// Keyed by canonical `name@version`, so a peer-context rewrite
     /// between the old and new graph still lines up. `self`'s own
@@ -1639,8 +1637,8 @@ impl LockfileGraph {
             if pkg.license.is_none() && prior_pkg.license.is_some() {
                 pkg.license = prior_pkg.license.clone();
             }
-            if pkg.funding_url.is_none() && prior_pkg.funding_url.is_some() {
-                pkg.funding_url = prior_pkg.funding_url.clone();
+            if pkg.funding.is_unset() && !prior_pkg.funding.is_unset() {
+                pkg.funding = prior_pkg.funding.clone();
             }
             // Per-entry extras (`deprecated`, `optionalPeers`,
             // format-specific fields bun/npm/yarn wrote into the

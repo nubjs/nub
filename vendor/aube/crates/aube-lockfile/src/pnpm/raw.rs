@@ -310,10 +310,10 @@ pub(super) struct RawCatalogEntry {
 pub(super) struct RawPackageInfo {
     pub(super) resolution: Option<Resolution>,
     // Legacy packages (e.g. cordova plugins) carry a nested `cordovaDependencies`
-    // map under `engines`, which pnpm preserves verbatim; keep string-valued
-    // engine entries and drop the nested non-string ones (engine-check-irrelevant).
-    #[serde(default, deserialize_with = "aube_manifest::engines_tolerant")]
-    pub(super) engines: BTreeMap<String, String>,
+    // map under `engines`, which pnpm preserves verbatim; the writer writes the
+    // string-valued entries ([`aube_manifest::Engines::iter`]).
+    #[serde(default)]
+    pub(super) engines: aube_manifest::Engines,
     pub(super) peer_dependencies: Option<BTreeMap<String, String>>,
     pub(super) peer_dependencies_meta: Option<BTreeMap<String, RawPeerDepMeta>>,
     #[serde(default, deserialize_with = "aube_util::string_or_seq")]

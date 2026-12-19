@@ -59,12 +59,15 @@ pub(super) struct PrimerVersionMetadata {
     pub(super) cpu: Vec<String>,
     #[serde(default)]
     pub(super) libc: Vec<String>,
+    /// `engines` as the registry serves it, as JSON text: npm's lockfile
+    /// copies the declared shape, a legacy array included.
     #[serde(default, rename = "e")]
-    pub(super) engines: std::collections::BTreeMap<String, String>,
+    pub(super) engines: Option<String>,
     #[serde(default, rename = "l")]
     pub(super) license: Option<String>,
+    /// `funding` as the registry serves it, as JSON text.
     #[serde(default, rename = "f")]
-    pub(super) funding_url: Option<String>,
+    pub(super) funding: Option<String>,
     #[serde(default)]
     pub(super) bin: std::collections::BTreeMap<String, String>,
     #[serde(default, rename = "h")]

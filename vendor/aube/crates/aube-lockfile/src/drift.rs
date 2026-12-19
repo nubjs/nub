@@ -1324,7 +1324,7 @@ mod drift_tests {
             optional_dependencies: BTreeMap::new(),
             update_config: None,
             scripts: BTreeMap::new(),
-            engines: BTreeMap::new(),
+            engines: Default::default(),
             dev_engines: None,
             workspaces: None,
             bundled_dependencies: None,

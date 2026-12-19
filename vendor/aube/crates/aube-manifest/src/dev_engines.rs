@@ -15,7 +15,7 @@
 //! entries named `node`; everything else is preserved untouched in
 //! `extra` so format round-trips don't drop fields.
 //!
-//! Parsing is tolerant in the same spirit as `engines_tolerant`: this
+//! Parsing is tolerant, like [`crate::Engines`]: this
 //! field appears in arbitrary published packages, and a malformed
 //! `devEngines` in some transitive dep must not fail an install. A
 //! shape we don't understand deserializes to "absent".
@@ -135,7 +135,7 @@ impl std::fmt::Display for OnFail {
 
 /// Deserialize the whole `devEngines` field tolerantly: a non-object
 /// (or otherwise unintelligible) value parses as absent rather than
-/// failing the manifest, mirroring `engines_tolerant`.
+/// failing the manifest.
 pub fn dev_engines_tolerant<'de, D>(de: D) -> Result<Option<DevEngines>, D::Error>
 where
     D: Deserializer<'de>,
