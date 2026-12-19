@@ -4033,3 +4033,69 @@ fn a_members_own_peers_link_to_what_the_lockfile_holds() {
         );
     }
 }
+
+/// Yarn 1 keeps a name declared in several sections once: in the first of
+/// `optionalDependencies`, `dependencies` and `devDependencies`, under the
+/// first range that is neither empty nor `*`. typescript-eslint v6's
+/// website-eslint declares `@typescript-eslint/types` as 6.0.0 and as a
+/// 5.62.0 dev dependency, and its yarn.lock has no 5.62.0.
+#[test]
+fn a_classic_manifest_keeps_a_repeated_dependency_in_one_section() {
+    let root = tempfile::tempdir().unwrap();
+    for (dir, body) in [
+        (
+            "pkgs/site",
+            r#"{"name":"site","version":"1.0.0","dependencies":{"types":"6.0.0","both":"^1.0.0","star":"*"},"devDependencies":{"types":"5.62.0","star":"^1.0.0"},"optionalDependencies":{"both":"^1.0.0"}}"#,
+        ),
+        ("pkgs/types", r#"{"name":"types","version":"6.0.0"}"#),
+    ] {
+        std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        std::fs::write(root.path().join(dir).join("package.json"), body).unwrap();
+    }
+    std::fs::write(
+        root.path().join("yarn.lock"),
+        "# yarn lockfile v1\n\nboth@^1.0.0:\n  version \"1.0.0\"\n\nstar@^1.0.0:\n  version \"1.2.0\"\n",
+    )
+    .unwrap();
+    let mut manifest = make_manifest(&[], &[]);
+    manifest.workspaces = serde_json::from_str(r#"["pkgs/*"]"#).unwrap();
+    let graph = parse(&root.path().join("yarn.lock"), &manifest).unwrap();
+
+    let mut rows: Vec<(&str, &str, DepType, Option<&str>)> = graph.importers["pkgs/site"]
+        .iter()
+        .map(|d| {
+            (
+                d.name.as_str(),
+                d.dep_path.as_str(),
+                d.dep_type,
+                d.specifier.as_deref(),
+            )
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            ("both", "both@1.0.0", DepType::Optional, Some("^1.0.0")),
+            ("star", "star@1.2.0", DepType::Production, Some("^1.0.0")),
+            ("types", "types@6.0.0", DepType::Production, Some("6.0.0")),
+        ]
+    );
+    let mut manifests = vec![(".".to_string(), manifest.clone())];
+    for member in ["pkgs/site", "pkgs/types"] {
+        let path = root.path().join(member).join("package.json");
+        let member_manifest = aube_manifest::PackageJson::from_path(&path).unwrap();
+        manifests.push((member.to_string(), member_manifest));
+    }
+    assert_eq!(
+        graph.check_drift_workspace_for_kind(
+            &manifests,
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+            true,
+            crate::LockfileKind::Yarn,
+        ),
+        crate::DriftStatus::Fresh
+    );
+}

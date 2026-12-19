@@ -639,6 +639,12 @@ impl LockfileGraph {
         workspace_link_names: &std::collections::HashSet<&str>,
         kind: Option<LockfileKind>,
     ) -> DriftStatus {
+        // A Yarn 1 lockfile records a name declared in several sections once.
+        let manifest = match kind {
+            Some(LockfileKind::Yarn) => crate::yarn::classic_sections(manifest),
+            _ => std::borrow::Cow::Borrowed(manifest),
+        };
+        let manifest = &*manifest;
         let label = if importer_path == "." {
             String::new()
         } else {

@@ -13,6 +13,8 @@ pub(super) fn parse_classic_str(
     manifest: &aube_manifest::PackageJson,
 ) -> Result<LockfileGraph, Error> {
     let blocks = tokenize_blocks(content).map_err(|e| Error::parse(path, e))?;
+    let manifest = super::classic_sections(manifest);
+    let manifest = &*manifest;
 
     // spec_to_dep_path maps each specifier (e.g. "is-odd@^3.0.0") to its
     // resolved dep_path ("is-odd@3.0.1"). Used for resolving direct deps
@@ -397,6 +399,7 @@ pub(super) fn parse_classic_str(
     // flat resolution list — and against the workspace siblings — the
     // same way the root importer is built.
     for (member_dir, member_pj) in &member_manifests {
+        let member_pj = super::classic_sections(member_pj);
         let mut member_direct: Vec<DirectDep> = Vec::new();
         for (name, range) in &member_pj.dependencies {
             push_dep(
@@ -429,7 +432,7 @@ pub(super) fn parse_classic_str(
             )?;
         }
         member_direct.extend(super::importer_peers(
-            member_pj,
+            &member_pj,
             &importers["."],
             &packages,
             workspace_link,

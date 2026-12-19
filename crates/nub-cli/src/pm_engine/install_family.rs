@@ -1829,6 +1829,7 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
 fn yarn_drift_reason(dir: &Path) -> Option<String> {
     let root_manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json")).ok()?;
     let graph = aube_lockfile::yarn::parse(&dir.join("yarn.lock"), &root_manifest).ok()?;
+    let berry = aube_lockfile::yarn::is_berry_path(&dir.join("yarn.lock"));
 
     for (importer, locked_deps) in &graph.importers {
         let manifest = if importer == "." {
@@ -1849,6 +1850,11 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
             }
             let importer_dir = aube_util::path::normalize_lexical(&dir.join(importer_path));
             aube_manifest::PackageJson::from_path(&importer_dir.join("package.json")).ok()?
+        };
+        let manifest = if berry {
+            manifest
+        } else {
+            aube_lockfile::yarn::classic_sections(&manifest).into_owned()
         };
         let is_satisfied = |name: &str, dep_type: aube_lockfile::DepType| {
             locked_deps
@@ -1891,7 +1897,7 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
     }
     // Yarn 1 fills a missing entry from the registry and the install does too;
     // `yarn install --immutable` refuses one.
-    if !aube_lockfile::yarn::is_berry_path(&dir.join("yarn.lock")) {
+    if !berry {
         return None;
     }
     match graph.check_required_entries(LockfileKind::YarnBerry) {

@@ -1848,3 +1848,38 @@ fn a_yarn_workspace_member_reaches_the_peers_its_workspace_provides() {
     assert_eq!(member.load("b"), "b");
     assert_eq!(member.load("leaf"), "leaf 1.0.0");
 }
+
+/// Yarn 1 keeps a dependency declared in two sections once, in
+/// `dependencies` over `devDependencies`, and locks only that one; the other
+/// range is not drift.
+#[test]
+fn a_yarn_1_dependency_repeated_as_a_dev_dependency_installs_as_yarn_1_reads_it() {
+    let registry = Registry::start(&[Package {
+        spec: "parent@1.0.0",
+        source: "module.exports = 'parent'",
+        ..Default::default()
+    }]);
+    let manifest = json!({
+        "name": "root", "version": "1.0.0", "private": true, "workspaces": ["a", "b"],
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    for (dir, manifest) in [
+        (
+            "a",
+            json!({ "name": "a", "version": "1.0.0",
+                "dependencies": { "b": "1.0.0" }, "devDependencies": { "b": "0.9.0" } }),
+        ),
+        ("b", json!({ "name": "b", "version": "1.0.0" })),
+    ] {
+        std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        project.write(&format!("{dir}/package.json"), &manifest.to_string());
+    }
+    project.write("b/index.js", "module.exports = 'b 1.0.0'");
+    project.nub(&["install", "--frozen-lockfile"]);
+    let member = Project {
+        dir: project.dir.join("a"),
+        home: project.home.clone(),
+    };
+    assert_eq!(member.load("b"), "b 1.0.0");
+}
