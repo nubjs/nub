@@ -551,6 +551,60 @@ fn a_tree_that_a_script_changed_keeps_the_state_of_that_change() {
     }
 }
 
+/// A `--prod` install inside a script relinks the tree and writes no state. The
+/// outer install writes none either, since its own tree is gone, so no state
+/// describes the tree and it has to stay marked unfinished.
+#[test]
+fn a_tree_a_script_relinked_without_recording_it_stays_unfinished() {
+    let f = Fixture::new("nested-prod");
+    for dep in ["one", "two"] {
+        local_dep(&f.dir.join(dep));
+        std::fs::write(f.dir.join(dep).join("which"), dep).unwrap();
+    }
+    std::fs::write(
+        f.dir.join("nest.js"),
+        "if (!process.env.LC_NEST) process.exit(0);\n\
+         const nested = require('child_process').spawnSync(\n\
+         process.env.LC_NEST, ['install', '--prod'], { stdio: 'inherit' });\n\
+         process.exit(nested.status ?? 1);\n",
+    )
+    .unwrap();
+    let manifest = |dep: &str| {
+        serde_json::json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": { "dep": format!("file:./{dep}") },
+            "scripts": { "postinstall": "node nest.js" },
+        })
+        .to_string()
+    };
+    let inputs = ["package.json", "nub.lock"].map(|name| f.dir.join(name));
+    let install = |nest: bool| {
+        let mut cmd = f.command(".", &["install"]);
+        if nest {
+            cmd.env("LC_NEST", nub_binary());
+        }
+        let out = cmd.output().expect("failed to spawn nub");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned()
+    };
+    let installed = || std::fs::read_to_string(f.dir.join("node_modules/dep/which")).unwrap();
+
+    std::fs::write(&inputs[0], manifest("one")).unwrap();
+    install(false);
+    let before = inputs.clone().map(|path| std::fs::read(path).unwrap());
+    std::fs::write(&inputs[0], manifest("two")).unwrap();
+    install(true);
+    assert_eq!(installed(), "two", "the script's install");
+
+    for (path, text) in inputs.iter().zip(before) {
+        std::fs::write(path, text).unwrap();
+    }
+    let reverted = install(false);
+    assert_eq!(installed(), "one", "{reverted}");
+}
+
 /// Released versions keep project locks in `fslock/` under the temp directory,
 /// made by the first user of the machine for themselves. A directory this user
 /// cannot write to stands in for theirs.

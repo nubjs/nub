@@ -627,7 +627,8 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // per-package hashes: they would describe the whole graph to the
     // next install's delta passes, which would then skip linking and
     // building what this one never touched.
-    if describes_tree && !virtual_store_only && !dep_selection.is_filtered() {
+    let records_tree = describes_tree && !virtual_store_only && !dep_selection.is_filtered();
+    if records_tree {
         let phase_start = std::time::Instant::now();
         let scoped = workspace_selection.is_some();
         // Fingerprint every package in the final graph so the next
@@ -820,7 +821,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
 
     // After the state write: if that failed we bailed above, and the tree
     // stays marked rather than trusted as one we cannot describe.
-    tree_change.finish(nested, !virtual_store_only);
+    tree_change.finish(nested, records_tree);
 
     // 8a. Sweep orphaned `.aube/<dep_path>` entries older than
     //     `modulesCacheMaxAge`. The "in use" set is built from the
