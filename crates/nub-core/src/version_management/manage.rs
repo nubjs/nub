@@ -42,7 +42,7 @@ fn cached_versions(store: &Path) -> Vec<NodeVersion> {
     versions
 }
 
-/// The version the `cwd` currently resolves to, if any — used to mark `ls` and
+/// The Node the `cwd` currently resolves to, if any — used to mark `ls` and
 /// to guard `uninstall`. `None` when discovery can't resolve (no Node anywhere),
 /// which is not an error for these read/remove ops.
 ///
@@ -58,8 +58,8 @@ fn cached_versions(store: &Path) -> Vec<NodeVersion> {
 /// resolver), without mutating the process env to redirect `discover_node`'s
 /// real store — in-process `XDG_CACHE_HOME` mutation is an `unsafe` data race
 /// here (see `cli.rs`'s note), so we inject instead.
-fn resolved_version(cwd: &Path) -> Option<NodeVersion> {
-    discovery::discover_node(cwd).ok().map(|n| n.version)
+fn resolved_node(cwd: &Path) -> Option<discovery::ResolvedNode> {
+    discovery::discover_node(cwd).ok()
 }
 
 // ── install ──────────────────────────────────────────────────────────────
@@ -214,7 +214,7 @@ pub struct LsEntry {
 /// is what would run here", not "something on PATH would run"). Cache-only:
 /// never scans nvm / system.
 pub fn ls(store: &Path, cwd: &Path) -> Vec<LsEntry> {
-    ls_with(store, resolved_version(cwd))
+    ls_with(store, resolved_node(cwd).map(|node| node.version))
 }
 
 /// `ls` core, parameterized over the resolved version so the active-marking
@@ -235,8 +235,16 @@ fn ls_with(store: &Path, active: Option<NodeVersion>) -> Vec<LsEntry> {
 /// typed; it must name a concrete cached version (`X.Y.Z`). Errors when the
 /// version isn't cached, or when the cwd currently resolves to it (removing the
 /// live version would break the current project's runs).
+///
+/// The unpinned fallback to the newest cached version is not guarded. With no
+/// pin, every directory resolves to it, so the guard's remedy (change the pin or
+/// cd elsewhere) could not be followed; removing it moves the next unpinned run
+/// to the next cached version, or to a download of the latest.
 pub fn uninstall(version_spec: &str, store: &Path, cwd: &Path) -> Result<NodeVersion> {
-    uninstall_with(version_spec, store, resolved_version(cwd))
+    let active = resolved_node(cwd)
+        .filter(|node| !node.cache_fallback)
+        .map(|node| node.version);
+    uninstall_with(version_spec, store, active)
 }
 
 /// `uninstall` core, parameterized over the resolved version so the active-guard
