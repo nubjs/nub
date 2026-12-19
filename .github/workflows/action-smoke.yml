@@ -10,6 +10,9 @@ on:
     branches: [main]
     paths:
       - "setup-node/**"
+      # setup-node installs Nub with these.
+      - "install.sh"
+      - "install.ps1"
       - "install/**"
       - "npm-ci/**"
       - "tests/action-smoke/**"
@@ -20,6 +23,9 @@ on:
     branches: [main]
     paths:
       - "setup-node/**"
+      # setup-node installs Nub with these.
+      - "install.sh"
+      - "install.ps1"
       - "install/**"
       - "npm-ci/**"
       - "tests/action-smoke/**"
@@ -80,6 +86,47 @@ jobs:
           [[ "${STEPS_PINNED_OUTPUTS_NUB_VERSION}" == "v0.0.47" ]] || { echo "::error::expected v0.0.47, got ${STEPS_PINNED_OUTPUTS_NUB_VERSION}"; exit 1; }
         env:
           STEPS_PINNED_OUTPUTS_NUB_VERSION: ${{ steps.pinned.outputs.nub-version }}
+
+  # A release download that stops partway does not fail by itself, so the
+  # installer has to give up on it before the action can fall back to npm.
+  download-stalls:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
+    permissions:
+      contents: read
+    name: stalled archive download falls back to npm (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - name: Stall every download from github.com
+        shell: bash
+        run: |
+          set -euo pipefail
+          as_root=()
+          [ "$RUNNER_OS" = Windows ] || as_root=(sudo)
+          ${as_root[@]+"${as_root[@]}"} "$(command -v node)" tests/action-smoke/stalled-github.mjs "$RUNNER_TEMP/requests.log"
+      - id: nub
+        uses: ./setup-node
+        timeout-minutes: 8
+        with:
+          nub-version: 0.11.4
+          provision-node: false
+          cache: false
+          shim: false
+      - name: three attempts, then nub from npm
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat "$RUNNER_TEMP/requests.log"
+          attempts="$(wc -l < "$RUNNER_TEMP/requests.log" | tr -d ' ')"
+          [ "$attempts" = 3 ] || { echo "::error::expected 3 attempts at the archive, saw ${attempts}"; exit 1; }
+          echo "nub is $(command -v nub)"
+          [ "$(nub --version 2>/dev/null)" = v0.11.4 ] || { echo "::error::nub is not the version asked for"; exit 1; }
 
   # Differential PATH parity: after setup-node with an explicit node-version, bare
   # node/npm/npx/corepack in a LATER step must resolve to that version — the
