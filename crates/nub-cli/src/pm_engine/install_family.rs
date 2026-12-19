@@ -707,14 +707,16 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
             .as_ref()
             .expect("yarn implies detection")
             .dir;
-        let remedy = yarn_update_remedy(yarn_runs_classic(dir), verb.latest, &verb.packages);
-        // With no yarn.lock yet, an in-range update is the first install.
-        let fresh_remedy = if verb.latest {
-            remedy.as_str()
-        } else {
-            "yarn install"
+        let classic = yarn_runs_classic(dir);
+        let remedy = yarn_update_remedy(classic, verb.latest, &verb.packages);
+        // With no yarn.lock yet, an in-range update is the first install, and
+        // Classic's `upgrade` refuses to run before one.
+        let fresh_remedy = match (verb.latest, classic) {
+            (false, _) => "yarn install".to_string(),
+            (true, true) => format!("yarn install && {remedy}"),
+            (true, false) => remedy.clone(),
         };
-        refuse_fresh_yarn(typed, &session, fresh_remedy)?;
+        refuse_fresh_yarn(typed, &session, &fresh_remedy)?;
         return Err(yarn_gate_error(
             typed,
             "updating dependencies re-resolves and rewrites yarn.lock",
@@ -1340,7 +1342,8 @@ fn yarn_runs_classic(dir: &Path) -> bool {
 /// The Yarn command `nub update` stands for: Classic's `upgrade`, or Berry's
 /// `up`. Berry's plain `up` moves each manifest range to the latest release,
 /// so an in-range update is `up -R`, which takes bare names only and selects
-/// nothing without one.
+/// nothing without one. Its patterns are plain globs, where `*` stops at the
+/// `/` of a scoped name; plain `up` special-cases `*` as every package.
 fn yarn_update_remedy(classic: bool, latest: bool, packages: &[String]) -> String {
     if classic {
         let command = yarn_remedy("upgrade", packages);
@@ -1355,7 +1358,8 @@ fn yarn_update_remedy(classic: bool, latest: bool, packages: &[String]) -> Strin
         .all(|spec| !spec.get(1..).is_some_and(|rest| rest.contains('@')));
     let verb = if latest || !names_only { "up" } else { "up -R" };
     if packages.is_empty() {
-        format!("yarn {verb} '*'")
+        let every = if verb == "up" { "*" } else { "**" };
+        format!("yarn {verb} '{every}'")
     } else {
         yarn_remedy(verb, packages)
     }
@@ -2121,7 +2125,7 @@ mod tests {
                 pkgs(&["lodash", "@babel/core"]),
                 "yarn up -R lodash @babel/core",
             ),
-            (false, false, pkgs(&[]), "yarn up -R '*'"),
+            (false, false, pkgs(&[]), "yarn up -R '**'"),
             (false, true, pkgs(&["lodash"]), "yarn up lodash"),
             (false, true, pkgs(&[]), "yarn up '*'"),
             (false, false, pkgs(&["lodash@^4"]), "yarn up lodash@^4"),

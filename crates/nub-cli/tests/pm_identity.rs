@@ -486,7 +486,7 @@ fn a_fresh_declared_yarn_project_hits_the_write_gate_not_a_pnpm_lockfile() {
     );
     let (_, stderr, _) = run(&dir, &["update", "--latest", "is-number"]);
     assert!(
-        stderr.contains("yarn upgrade is-number --latest"),
+        stderr.contains("yarn install && yarn upgrade is-number --latest"),
         "Classic's update is `yarn upgrade`: {stderr}"
     );
 }
