@@ -34,10 +34,11 @@
 //! aube's yarn.lock *write* fidelity is unproven, so anything that would
 //! mutate `yarn.lock` (classic or berry) is refused. The gate keys on the
 //! session's RESOLVED identity (declared-first, see
-//! `super::resolve_identity_walk_up`), so it also covers the declared-yarn
-//! project with no yarn.lock yet — there a first install would *create*
-//! the gated file, refused in `run_install` / the patch chained-install
-//! pre-flight: `install`/`ci` gate on drift or explicit-rewrite flags
+//! `super::resolve_identity_walk_up`), so it also covers a Yarn project with
+//! no yarn.lock yet (declared, or a `.yarnrc.yml` beside its manifest) —
+//! there every install-family verb would *create* the gated file, so session
+//! build refuses it up front (`fresh_yarn_refusal`). With a yarn.lock:
+//! `install`/`ci` gate on drift or explicit-rewrite flags
 //! (frozen-satisfiable installs proceed — reads never rewrite);
 //! `add`/`remove`/`update` re-resolve by definition and are refused
 //! outright (their `--global` forms never touch the project lockfile and
@@ -1078,16 +1079,9 @@ fn run_patch_remove(typed: &str, args: &[String]) -> Result<i32> {
 /// state `nub install` gates on, refused with the same message shape.
 fn patch_chained_install_yarn_gate(typed: &str, session: &EngineSession) -> Result<()> {
     if yarn_detected(session) {
+        // A Yarn project with no yarn.lock yet never gets here: session build
+        // refuses it (`fresh_yarn_refusal`).
         let detected = session.detected.as_ref().expect("yarn implies detection");
-        // A Yarn project with no yarn.lock yet: the chained install would
-        // create one — the gated write (same guard as run_install's fresh arm).
-        if detected.fresh {
-            return Err(fresh_yarn_gate_error(
-                typed,
-                detected,
-                "the chained install would create it",
-            ));
-        }
         if let Some(reason) = yarn_drift_reason(&detected.dir) {
             return Err(yarn_gate_error(
                 typed,
@@ -1272,40 +1266,38 @@ fn yarn_detected(session: &EngineSession) -> bool {
 
 /// The yarn write gate. See the module doc; the message names the remedy.
 fn yarn_gate_error(verb: &str, reason: &str, remedy: &str) -> anyhow::Error {
+    yarn_gate_message(&format!("nub {verb}"), reason, remedy)
+}
+
+fn yarn_gate_message(command: &str, reason: &str, remedy: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "nub {verb}: refusing to modify yarn.lock — {reason}\n\
+        "{command}: refusing to modify yarn.lock — {reason}\n\
          \x20\x20yarn.lock write fidelity is unproven in the embedded engine, so commands\n\
          \x20\x20that would rewrite it are blocked. Run it with yarn directly:\n\
          \x20\x20\x20\x20{remedy}"
     )
 }
 
-/// The gate's fresh arm: a Yarn project with no yarn.lock yet. A `.yarnrc.yml`
-/// alone is a weaker claim than a declaration, so that refusal also names the
-/// command that hands the project to Nub instead.
-fn fresh_yarn_gate_error(
-    verb: &str,
-    detected: &super::DetectedLockfile,
-    consequence: &str,
-) -> anyhow::Error {
+/// The refusal for a Yarn project with no yarn.lock yet, which every
+/// install-family verb gets at session build: each would have to create
+/// yarn.lock. A `.yarnrc.yml` alone is a weaker claim than a declaration, so
+/// that refusal also names the command that hands the project to Nub instead.
+pub(super) fn fresh_yarn_refusal(detected: &super::DetectedLockfile) -> anyhow::Error {
     let declared = aube_lockfile::declared_package_manager(&detected.dir)
         .is_some_and(|declared| declared.name == "yarn");
-    if declared {
-        yarn_gate_error(
-            verb,
-            &format!("this project declares yarn but has no yarn.lock yet — {consequence}"),
-            "yarn install",
-        )
+    let (cause, remedy) = if declared {
+        ("this project declares yarn", "yarn install")
     } else {
-        yarn_gate_error(
-            verb,
-            &format!(
-                "its .yarnrc.yml makes this a Yarn project, and it has no yarn.lock yet — \
-                 {consequence}"
-            ),
+        (
+            "its .yarnrc.yml makes this a Yarn project",
             "yarn install\n  To install it with Nub instead, run `nub pm use nub` first.",
         )
-    }
+    };
+    yarn_gate_message(
+        "nub",
+        &format!("{cause}, and it has no yarn.lock yet, so installing would create it"),
+        remedy,
+    )
 }
 
 /// `yarn <verb> <packages…>` remedy line for the gate message.
@@ -1539,17 +1531,9 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
 
     let yarn = yarn_detected(&session);
     if yarn {
+        // A Yarn project with no yarn.lock yet never gets here: session build
+        // refuses it (`fresh_yarn_refusal`), before the install could create one.
         let detected = session.detected.as_ref().expect("yarn implies detection");
-        // A Yarn project with NO yarn.lock yet (declared, or a `.yarnrc.yml`
-        // beside the manifest): the first install would *create* yarn.lock,
-        // which is exactly the write the gate exists to block.
-        if detected.fresh {
-            return Err(fresh_yarn_gate_error(
-                "install",
-                detected,
-                "a fresh install would create it",
-            ));
-        }
         let dir = &detected.dir;
         // Refuse upfront when the flags *ask* for a lockfile write…
         if flags.no_frozen_lockfile || flags.fix_lockfile || flags.force || flags.lockfile_only {
@@ -1714,15 +1698,14 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
         network.install_overrides();
     }
 
-    // Clean first, like `aube ci` / `npm ci`. The project root for nub's
-    // purposes is where the lockfile lives (fall back to cwd for the
-    // no-lockfile case — the strict install below errors before linking).
-    // Approximation: assumes the default `node_modules` modulesDir name.
-    let root = match session.detected.as_ref() {
-        Some(d) => d.dir.clone(),
-        None => std::env::current_dir()?,
-    };
-    remove_node_modules(&root.join("node_modules"))?;
+    // Clean first, like `aube ci` / `npm ci`, at the root where the lockfile
+    // lives. With no lockfile the strict install below refuses, so leave the
+    // tree alone: npm and pnpm both refuse a lockfile-less frozen install
+    // before touching `node_modules`. Approximation: assumes the default
+    // `node_modules` modulesDir name.
+    if let Some(detected) = session.detected.as_ref().filter(|d| !d.fresh) {
+        remove_node_modules(&detected.dir.join("node_modules"))?;
+    }
     // pnpm's `ci` cleans before it selects, so a filter that selects no
     // project still leaves the tree removed; nothing is installed after it.
     if let Some(code) = settled_empty_selection(

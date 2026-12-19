@@ -488,23 +488,24 @@ fn a_fresh_declared_yarn_project_hits_the_write_gate_not_a_pnpm_lockfile() {
 
 /// A `.yarnrc.yml` beside `package.json` is a Yarn project before its first
 /// `yarn install`, so the first `nub install` refuses as for a declared-yarn
-/// one: through the write gate, or as PnP under Berry's default linker. It
-/// never writes a `nub.lock` that no declaration accompanies.
+/// one, under any linker, and names both ways on. It never writes a `nub.lock`
+/// that no declaration accompanies.
 #[test]
 fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
     let manifest = r#"{"name":"app","version":"1.0.0","dependencies":{"is-number":"7.0.0"}}"#;
-    for (yarnrc, refusal) in [
-        (
-            "nodeLinker: node-modules\n",
-            "its .yarnrc.yml makes this a Yarn project",
-        ),
-        ("enableTelemetry: false\n", "ERR_NUB_PNP_UNSUPPORTED"),
-    ] {
+    // `node-modules`, then Berry's default linker (PnP): the missing yarn.lock
+    // is the refusal either way, not a `nodeLinker` that would only lead to it.
+    for yarnrc in ["nodeLinker: node-modules\n", "enableTelemetry: false\n"] {
         let dir = project("yarnrc-fresh", manifest);
         std::fs::write(dir.join(".yarnrc.yml"), yarnrc).unwrap();
         let (_, stderr, code) = run(&dir, &["install"]);
         assert_ne!(code, 0, "{yarnrc:?} must refuse the first install");
-        assert!(stderr.contains(refusal), "{yarnrc:?}: {stderr}");
+        assert!(
+            stderr.contains("its .yarnrc.yml makes this a Yarn project")
+                && stderr.contains("yarn install")
+                && stderr.contains("nub pm use nub"),
+            "{yarnrc:?}: {stderr}"
+        );
         for written in ["nub.lock", "pnpm-lock.yaml", "yarn.lock", "node_modules"] {
             assert!(!dir.join(written).exists(), "{yarnrc:?} wrote {written}");
         }
@@ -513,6 +514,28 @@ fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
             manifest
         );
     }
+
+    // `nub ci` from a member refuses before cleaning the root's tree.
+    let dir = project(
+        "yarnrc-ci",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+    let member = dir.join("packages/a");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        r#"{"name":"a","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+    std::fs::write(dir.join("node_modules/kept"), "").unwrap();
+    let (_, stderr, code) = run(&member, &["ci"]);
+    assert!(code != 0 && stderr.contains("no yarn.lock yet"), "{stderr}");
+    assert!(
+        dir.join("node_modules/kept").is_file(),
+        "ci cleaned before refusing"
+    );
 
     // The refusal's way out: declaring Nub makes the same project Nub's.
     let dir = project("yarnrc-use-nub", r#"{"name":"app","version":"1.0.0"}"#);

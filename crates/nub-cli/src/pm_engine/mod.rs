@@ -934,6 +934,15 @@ fn engine_session_inner(
     // materially different on-disk layout than yarn's. Install-family only
     // (`noise == Warn`); read-only PM commands don't reach here.
     if noise == ConfigScopeNoise::Warn {
+        // A Yarn project with no yarn.lock yet is refused first, for every
+        // install-family verb: the PnP refusal's `nodeLinker` remedy would only
+        // lead here, and `ci` would otherwise clean `node_modules` before failing.
+        if let Some(fresh_yarn) = detected
+            .as_ref()
+            .filter(|d| d.fresh && matches!(d.kind, LockfileKind::Yarn | LockfileKind::YarnBerry))
+        {
+            return Err(install_family::fresh_yarn_refusal(fresh_yarn));
+        }
         pnp_fatal_if_requested(detected.as_ref(), &cwd)?;
     }
     // Truly-fresh = no PM-preference signal anywhere (no lockfile, no
@@ -2265,7 +2274,7 @@ fn resolve_identity_walk_up(
     // pnpm-named file has in `is_truly_fresh_project`.
     let mut yarn_config_root = None;
     for _ in 0..16 {
-        let level = if is_project_dir(&dir) {
+        let level = if speaks_for_project(&dir, cwd) {
             aube_lockfile::resolve_project_lockfile_kind(&dir)
         } else {
             Ok(ResolvedLockfileKind::Fresh)
@@ -2308,9 +2317,9 @@ fn resolve_identity_walk_up(
             break;
         }
     }
-    // A Yarn project before its first `yarn install`: Berry's own lockfile
-    // would be created, so the install family's yarn write gate refuses it
-    // exactly as it refuses a declared-yarn project with no yarn.lock yet.
+    // A Yarn project before its first `yarn install`: an install would create
+    // yarn.lock, so session build refuses it exactly as it refuses a
+    // declared-yarn project with no yarn.lock yet.
     Ok(yarn_config_root.map(|dir| DetectedLockfile {
         kind: LockfileKind::YarnBerry,
         dir,
@@ -2318,18 +2327,21 @@ fn resolve_identity_walk_up(
     }))
 }
 
-/// Whether `dir` can speak for a project's package manager: it holds a
-/// `package.json` or a `pnpm-workspace.yaml`, the two roots the engine
-/// installs at (`aube::dirs::find_project_root` / `find_workspace_root`). A
-/// lockfile or rc file anywhere else belongs to no project, and reading it as
-/// one let a stray `~/nub.lock` turn every fresh project below it pnpm-shaped
-/// and a user-global `~/.yarnrc.yml` withhold the first install's
-/// declaration. Every identity walk filters its levels through this, so they
-/// agree on which directories count. The yaml is matched by name, not through
-/// `workspace_yaml_existing`, whose answer depends on the config surface this
-/// walk feeds.
-fn is_project_dir(dir: &Path) -> bool {
-    dir.join("package.json").is_file() || dir.join("pnpm-workspace.yaml").is_file()
+/// Whether `dir`, reached walking up from `cwd`, can speak for a project's
+/// package manager. The directory a command runs in always can: `nub fetch`
+/// reads a lockfile with no `package.json` beside it (a Docker layer that
+/// copies the lockfile first). An ancestor can only as a project directory,
+/// holding a `package.json` or a `pnpm-workspace.yaml`: the two roots the
+/// engine installs at (`aube::dirs::find_project_root` /
+/// `find_workspace_root`). A lockfile or rc file in any other ancestor belongs
+/// to no project, and reading it as one let a stray `~/nub.lock` turn every
+/// fresh project below it pnpm-shaped and a user-global `~/.yarnrc.yml`
+/// withhold the first install's declaration. Every identity walk filters its
+/// levels through this, so they agree on which directories count. The yaml is
+/// matched by name, not through `workspace_yaml_existing`, whose answer
+/// depends on the config surface these walks feed.
+fn speaks_for_project(dir: &Path, cwd: &Path) -> bool {
+    dir == cwd || dir.join("package.json").is_file() || dir.join("pnpm-workspace.yaml").is_file()
 }
 
 /// A Yarn Berry project by its config alone: `.yarnrc.yml` beside the
@@ -2809,7 +2821,7 @@ fn resolve_config_surface(cwd: &Path) -> ConfigSurface {
     for _ in 0..16 {
         // A directory that is no project root carries no signal, the same
         // filter `resolve_identity_walk_up` applies.
-        if is_project_dir(&dir) {
+        if speaks_for_project(&dir, cwd) {
             if !saw_pnpm_named && dir_has_pnpm_named_file(&dir) {
                 saw_pnpm_named = true;
             }
@@ -3314,7 +3326,7 @@ fn is_truly_fresh_project(cwd: &Path, detected: Option<&DetectedLockfile>) -> bo
     }
     let mut dir = cwd.to_path_buf();
     for _ in 0..16 {
-        if is_project_dir(&dir)
+        if speaks_for_project(&dir, cwd)
             && (dir_has_pnpm_named_file(&dir) || dir.join("bun.lockb").is_file())
         {
             return false;
@@ -5191,8 +5203,9 @@ mod tests {
         );
     }
 
-    /// Only a project directory (a `package.json` or `pnpm-workspace.yaml`) speaks for
-    /// the package manager, and every identity walk agrees on it. A
+    /// Only the command's own directory or a project directory (a
+    /// `package.json` or `pnpm-workspace.yaml`) speaks for the package manager,
+    /// and every identity walk agrees on it. A
     /// `.yarnrc.yml` beside a manifest makes a Yarn project before its first
     /// `yarn install`; the same file, or a lockfile, in a bare ancestor (Yarn's
     /// user-global `~/.yarnrc.yml`, a stray `~/nub.lock`) leaves the project
@@ -5254,6 +5267,21 @@ mod tests {
         assert_eq!(
             identity(&d.path().join("packages/a")),
             Some((LockfileKind::Npm, d.path().to_path_buf(), false))
+        );
+
+        // The command's own directory counts with no manifest: `nub fetch` in a
+        // Docker layer holding only the lockfile and its Yarn config.
+        let d = tree(&["yarn.lock", ".yarnrc.yml"]);
+        assert_eq!(
+            identity(d.path()).map(|(_, dir, fresh)| (dir, fresh)),
+            Some((d.path().to_path_buf(), false))
+        );
+        assert_eq!(
+            resolve_config_surface(d.path()),
+            ConfigSurface::NonPnpmCompat {
+                role: "yarn",
+                dir: d.path().to_path_buf()
+            }
         );
 
         // A pnpm workspace root needs no `package.json` to keep its lockfile.
