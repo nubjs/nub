@@ -516,12 +516,7 @@ fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
 
     // The refusal's way out: declaring Nub makes the same project Nub's.
     let dir = project("yarnrc-use-nub", r#"{"name":"app","version":"1.0.0"}"#);
-    std::fs::write(
-        dir.join(".yarnrc.yml"),
-        "nodeLinker: node-modules
-",
-    )
-    .unwrap();
+    std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
     let (_, stderr, code) = run(&dir, &["install"]);
     assert!(code != 0 && stderr.contains("nub pm use nub"), "{stderr}");
     let (_, stderr, code) = run(&dir, &["pm", "use", "nub"]);
