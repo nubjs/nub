@@ -815,6 +815,10 @@ impl PendingModeReset {
                 .filter_map(|path| std::fs::canonicalize(path).ok())
                 .collect(),
         };
+        // First, or a reset cut short leaves state that describes what is gone.
+        state::remove_state(&self.cwd).map_err(|e| {
+            miette!("global virtual store transition: failed to remove install state: {e}")
+        })?;
         remove_dir_all_except(&modules_dir_path, &keep).map_err(|e| {
             miette!(
                 "global virtual store transition: failed to remove {}: {e}",
@@ -829,9 +833,7 @@ impl PendingModeReset {
                 )
             })?;
         }
-        state::remove_state(&self.cwd).map_err(|e| {
-            miette!("global virtual store transition: failed to remove install state: {e}")
-        })
+        Ok(())
     }
 }
 

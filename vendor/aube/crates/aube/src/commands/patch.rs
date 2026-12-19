@@ -112,7 +112,7 @@ pub async fn run(args: PatchArgs) -> Result<()> {
     }
 
     // Build the edit + source dirs. Defaults live under
-    // `<tmp>/aube-patch-<name>-<version>-<pid>/` so concurrent
+    // `<tmp>/aube-patch-<name>-<version>-<token>/` so concurrent
     // `aube patch` runs in different terminals don't collide.
     let parent = match args.edit_dir {
         Some(p) => p,
@@ -410,7 +410,7 @@ fn default_edit_parent(name: &str, version: &str) -> Result<PathBuf> {
     let safe_name = name.replace('/', "+");
     let dir = std::env::temp_dir().join(format!(
         "aube-patch-{safe_name}-{version}-{}",
-        std::process::id()
+        aube_util::fs_atomic::unique_token()
     ));
     std::fs::create_dir_all(&dir)
         .into_diagnostic()

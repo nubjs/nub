@@ -4,11 +4,11 @@ use super::bin_linking::{
 };
 use super::dep_selection::DepSelection;
 use super::lifecycle::{
-    JailBuildPolicy, run_dep_lifecycle_scripts, run_importer_lifecycle, run_link_lifecycle_scripts,
-    trash_failed_optional_links, unreviewed_dep_builds,
+    BuildCandidates, JailBuildPolicy, run_dep_lifecycle_scripts, run_importer_lifecycle,
+    run_link_lifecycle_scripts, trash_failed_optional_links, unreviewed_dep_builds,
 };
 use super::side_effects_cache::{
-    SideEffectsCacheConfig, SideEffectsCacheLocation, side_effects_cache_root,
+    SideEffectsCacheConfig, SideEffectsCacheLocation, forget_unbuilt, side_effects_cache_root,
 };
 use super::summary::{print_direct_dependency_summary, should_print_human_install_summary};
 use super::sweep::sweep_orphaned_aube_entries;
@@ -20,6 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct FinalizePhaseInput<'a> {
     pub(super) cwd: &'a std::path::Path,
+    pub(super) tree_change: state::TreeChange,
+    /// This run is inside one of the scripts of another install of the project.
+    pub(super) nested: bool,
     pub(super) settings_ctx: &'a aube_settings::ResolveCtx<'a>,
     pub(super) store: &'a aube_store::Store,
     pub(super) graph: &'a aube_lockfile::LockfileGraph,
@@ -133,11 +136,11 @@ fn lifecycle_delta_filter(
         return None;
     }
     // The filter's premise is "content hash unchanged ⇒ this package still has
-    // whatever its build left behind". That premise is upheld on the linker
-    // side: the hoisted pass reuses a placement whenever the driver can prove
-    // it unchanged (see `reusable_hoisted_placements`), and reports whatever it
-    // wiped and refilled instead, which is `refilled` here and is rebuilt. The
-    // two halves have to stay in step; loosening either one silently deletes
+    // whatever its build left behind". For a package directory that is put in
+    // place whole, the build's marker goes with the directory, and the runner
+    // looks for it (`BuildCandidates::Changed`). The hoisted pass refills a
+    // directory under a marker that stays, so it reports what it refilled,
+    // which is `refilled` here and is rebuilt. Loosening that silently deletes
     // build output (nubjs/nub#610).
     let prior_policy_hash = state::read_state_dep_build_policy_hash(cwd)?;
     if prior_policy_hash != dep_build_policy_hash {
@@ -237,6 +240,8 @@ fn select_previously_unreviewed_now_allowed(
 pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette::Result<()> {
     let FinalizePhaseInput {
         cwd,
+        tree_change,
+        nested,
         settings_ctx,
         store,
         graph,
@@ -359,6 +364,14 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         }
     }
 
+    for dep_path in &stats.hoisted_refilled {
+        if let Some(pkg) = graph_for_link.packages.get(dep_path)
+            && let Some(package_dir) = placements_ref.and_then(|p| p.package_dir(dep_path))
+        {
+            forget_unbuilt(package_dir, &pkg.name)?;
+        }
+    }
+
     let dep_build_policy_hash = dep_build_policy_hash(
         build_policy,
         default_trust_floor,
@@ -426,7 +439,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                     SideEffectsCacheConfig::RestoreAndSave(location)
                 }
             })
-            .unwrap_or(SideEffectsCacheConfig::Disabled);
+            .unwrap_or(SideEffectsCacheConfig::Disabled { node_version });
         let lifecycle_outcome = run_dep_lifecycle_scripts(
             cwd,
             modules_dir_name,
@@ -440,7 +453,10 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             placements_ref,
             side_effects_cache,
             jail_policy,
-            lifecycle_delta_filter.as_ref(),
+            lifecycle_delta_filter
+                .as_ref()
+                .map_or(BuildCandidates::All, BuildCandidates::Changed),
+            Some(tree_change.began()),
             None,
         )
         .await?;
@@ -588,7 +604,10 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     deferred_dep_builds.sort();
     deferred_dep_builds.dedup();
 
-    if !virtual_store_only && workspace_selection.is_none() {
+    // A script that ran another install in this project left that one's tree, and
+    // that one's state with it.
+    let describes_tree = tree_change.is_latest();
+    if describes_tree && !virtual_store_only && workspace_selection.is_none() {
         state::write_linked_graph(cwd, graph_for_link)
             .into_diagnostic()
             .wrap_err("failed to record the linked graph")?;
@@ -601,7 +620,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // per-package hashes: they would describe the whole graph to the
     // next install's delta passes, which would then skip linking and
     // building what this one never touched.
-    if !virtual_store_only && !dep_selection.is_filtered() {
+    if describes_tree && !virtual_store_only && !dep_selection.is_filtered() {
         let phase_start = std::time::Instant::now();
         let scoped = workspace_selection.is_some();
         // Fingerprint every package in the final graph so the next
@@ -785,12 +804,9 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         phase_timings.record("state", phase_start.elapsed());
     }
 
-    // The tree now matches the state just written, so the next hoisted
-    // install may reuse placements. Deliberately after the state write: if
-    // that failed we bailed above and the sentinel stays, which costs a
-    // wipe-and-refill next time rather than trusting a tree we cannot
-    // describe.
-    state::clear_link_in_progress(cwd);
+    // After the state write: if that failed we bailed above, and the tree
+    // stays marked rather than trusted as one we cannot describe.
+    tree_change.finish(nested, !virtual_store_only);
 
     // 8a. Sweep orphaned `.aube/<dep_path>` entries older than
     //     `modulesCacheMaxAge`. The "in use" set is built from the

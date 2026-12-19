@@ -3,7 +3,8 @@ use miette::{Context, IntoDiagnostic, miette};
 use super::bin_linking::materialized_pkg_dir;
 use super::node_gyp_bootstrap;
 use super::side_effects_cache::{
-    SideEffectsCacheConfig, SideEffectsCacheEntry, SideEffectsCacheRestore,
+    BuildRecord, BuildTurn, SideEffectsCacheConfig, SideEffectsCacheRestore, build_ended,
+    readable_dir,
 };
 
 /// Run a lifecycle hook of one importer — the root or a workspace member —
@@ -628,6 +629,16 @@ pub(crate) struct DepLifecycleOutcome {
     pub unbuilt: Vec<String>,
 }
 
+/// The packages [`run_dep_lifecycle_scripts`] looks at.
+#[derive(Clone, Copy)]
+pub(crate) enum BuildCandidates<'a> {
+    All,
+    Only(&'a std::collections::BTreeSet<String>),
+    /// Every package, where those outside the set are the same as in the last
+    /// install and were built by it. The marker beside each has to say so.
+    Changed(&'a std::collections::BTreeSet<String>),
+}
+
 /// Walk every linked dependency, check its `package.json` for
 /// lifecycle scripts, and run the ones the policy allows. Runs
 /// `preinstall` → `install` → `postinstall` per package in that order;
@@ -654,10 +665,10 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     placements: Option<&aube_linker::HoistedPlacements>,
     side_effects_cache: SideEffectsCacheConfig<'_>,
     jail_policy: &JailBuildPolicy,
-    // `Some` enables install-delta mode: only current graph entries
-    // whose dep_path changed since the prior install are eligible.
-    // Policy still gates those packages below.
-    selected_dep_paths: Option<&std::collections::BTreeSet<String>>,
+    // Policy still gates these packages below.
+    candidates: BuildCandidates<'_>,
+    // When this install began to link, if it did.
+    linked_at: Option<std::time::SystemTime>,
     // `Some` enables selective mode (`rebuild <name>`): only deps whose
     // in-tree `name` (the alias when one is configured) is in the set are
     // eligible. The policy still gates them, as in pnpm 12. `None` is the
@@ -678,7 +689,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         git_repository_key: Option<String>,
         package_dir: std::path::PathBuf,
         manifest: aube_manifest::PackageJson,
-        cache_entry: Option<SideEffectsCacheEntry>,
+        record: BuildRecord,
         /// Graph key, kept so the optional-only classification and the
         /// build-phase assignment below resolve per job without re-walking
         /// the graph.
@@ -691,11 +702,12 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     let mut floor_trusted: Vec<String> = Vec::new();
     let mut unbuilt: Vec<String> = Vec::new();
     for (dep_path, pkg) in &graph.packages {
-        if let Some(selected) = selected_dep_paths
-            && !selected.contains(dep_path)
-        {
-            continue;
-        }
+        let unchanged = match candidates {
+            BuildCandidates::All => false,
+            BuildCandidates::Only(only) if !only.contains(dep_path) => continue,
+            BuildCandidates::Only(_) => false,
+            BuildCandidates::Changed(changed) => !changed.contains(dep_path),
+        };
         // A linked directory is a symlink to its source, never a store
         // entry, so it is not a dependency build: the on-disk check below
         // could only ever warn for it (and did, under an allow-all policy).
@@ -746,7 +758,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
             virtual_store_dir_max_length,
             placements,
         );
-        if !package_dir.exists() {
+        let Some(readable_dir) = readable_dir(&package_dir, &pkg.name)? else {
             // An ALLOWED build that cannot even be attempted. Nothing
             // downstream would otherwise say so — no job means no
             // `run_script` span, and the package is not unreviewed, so
@@ -764,6 +776,9 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 package_dir.display()
             );
             unbuilt.push(pkg.source_approval_key().unwrap_or_else(|| pkg.spec_key()));
+            continue;
+        };
+        if unchanged && build_ended(&package_dir, &pkg.name)? {
             continue;
         }
         // With the global virtual store on Windows, changing directory through
@@ -806,7 +821,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         // corruption, short reads — surfaces as a hard failure so
         // the user sees the real problem instead of a silently
         // skipped `node-gyp rebuild` or similar.
-        let pkg_json_path = package_dir.join("package.json");
+        let pkg_json_path = readable_dir.join("package.json");
         let pkg_json_content = match std::fs::read_to_string(&pkg_json_path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -833,13 +848,10 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         // `binding.gyp` and no `install`/`preinstall` script still has
         // work to run, and pre-filtering on `scripts` alone would drop
         // it before the fan-out even saw it.
-        if !aube_scripts::has_dep_lifecycle_work(&package_dir, &dep_manifest) {
+        if !aube_scripts::has_dep_lifecycle_work(&readable_dir, &dep_manifest) {
             continue;
         }
-        let cache_entry = side_effects_cache
-            .location()
-            .map(|loc| SideEffectsCacheEntry::new(loc, &pkg.name, &pkg.version, &package_dir))
-            .transpose()?;
+        let record = BuildRecord::new(side_effects_cache, &pkg.name, &pkg.version, &package_dir)?;
         if via_floor {
             floor_trusted.push(pkg.spec_key());
         }
@@ -851,7 +863,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
             git_repository_key: pkg.git_repository_approval_key(),
             package_dir,
             manifest: dep_manifest,
-            cache_entry,
+            record,
             dep_path: dep_path.clone(),
             phase: 0,
         });
@@ -1002,9 +1014,8 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     }
     let project_dir = project_dir.to_path_buf();
     let modules_dir_name = modules_dir_name.to_string();
-    let should_restore_side_effects_cache = side_effects_cache.should_restore();
     let should_save_side_effects_cache = side_effects_cache.should_save();
-    let overwrite_side_effects_cache = side_effects_cache.overwrite_existing();
+    let runs_again = side_effects_cache.runs_again();
     let jail_policy = std::sync::Arc::new((*jail_policy).clone());
     // A required build's failure stops every LATER phase from starting, and
     // nothing else: the jobs already past the gate in the failing job's own
@@ -1033,6 +1044,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         let jail_policy = jail_policy.clone();
         let job_optional = optional_only.contains(&job.dep_path);
         let job_spec = format!("{}@{}", job.name, job.version);
+        let spec = job_spec.clone();
         let phase_tx = phase_tx.clone();
         let mut phase_rx = phase_rx.clone();
         let phase_remaining = phase_remaining.clone();
@@ -1056,35 +1068,62 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 not_started.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 return Ok(DepLifecycleOutcome::default());
             }
+            // Held until the end of the task: a failure is recorded under it too.
+            let mut _turn = None;
             let result: miette::Result<DepLifecycleOutcome> = async {
                 let _permit = sem.acquire().await.unwrap();
-                if should_restore_side_effects_cache
-                    && let Some(cache_entry) = job.cache_entry.clone()
-                {
-                    let package_dir = job.package_dir.clone();
-                    let restore_result = tokio::task::spawn_blocking(move || {
-                        cache_entry.restore_if_available(&package_dir)
-                    })
-                    .await
-                    .map_err(|e| {
-                        miette!(
-                            "side-effects-cache restore task panicked for {}@{}: {e}",
-                            job.name,
-                            job.version
-                        )
-                    })?;
-                    match restore_result? {
-                        SideEffectsCacheRestore::Restored => {
-                            return Ok(DepLifecycleOutcome {
-                                package_contents_changed: true,
-                                ..Default::default()
-                            });
-                        }
-                        SideEffectsCacheRestore::AlreadyApplied => {
-                            return Ok(DepLifecycleOutcome::default());
-                        }
-                        SideEffectsCacheRestore::Miss => {}
+                let record = job.record.clone();
+                let package_dir = job.package_dir.clone();
+                let built = !runs_again
+                    && tokio::task::spawn_blocking(move || record.is_built(&package_dir))
+                        .await
+                        .map_err(|e| miette!("looking for a build of {spec} panicked: {e}"))?;
+                if built {
+                    return Ok(DepLifecycleOutcome {
+                        package_contents_changed: job.record.built_since(linked_at),
+                        ..Default::default()
+                    });
+                }
+                match job.record.take_turn(&spec).await {
+                    BuildTurn::Ours(lock) => _turn = lock,
+                    BuildTurn::OfAncestor => {
+                        return Ok(DepLifecycleOutcome {
+                            unbuilt: vec![job.source_key.clone().unwrap_or(spec)],
+                            ..Default::default()
+                        });
                     }
+                }
+                let record = job.record.clone();
+                let package_dir = job.package_dir.clone();
+                let (cache_entry, restored) = tokio::task::spawn_blocking(move || {
+                    let entry = record.open(&package_dir)?;
+                    let restored = if runs_again {
+                        SideEffectsCacheRestore::Miss
+                    } else {
+                        entry.restore_if_available(&package_dir)?
+                    };
+                    if matches!(restored, SideEffectsCacheRestore::Miss) {
+                        entry.begin_build(&package_dir)?;
+                    }
+                    Ok::<_, miette::Report>((entry, restored))
+                })
+                .await
+                .map_err(|e| miette!("preparing to build {spec} panicked: {e}"))??;
+                match restored {
+                    SideEffectsCacheRestore::Restored => {
+                        return Ok(DepLifecycleOutcome {
+                            package_contents_changed: true,
+                            ..Default::default()
+                        });
+                    }
+                    // Whoever we waited for built it after we linked its bins.
+                    SideEffectsCacheRestore::AlreadyApplied => {
+                        return Ok(DepLifecycleOutcome {
+                            package_contents_changed: job.record.built_since(linked_at),
+                            ..Default::default()
+                        });
+                    }
+                    SideEffectsCacheRestore::Miss => {}
                 }
                 // Before the lifecycle script runs in-place inside the
                 // materialized package directory, break any hardlinks that
@@ -1191,13 +1230,14 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                     })
                     .await;
                 }
-                if should_save_side_effects_cache
-                    && ran_here > 0
-                    && let Some(cache_entry) = job.cache_entry.clone()
                 {
                     let package_dir = job.package_dir.clone();
                     let save_result = tokio::task::spawn_blocking(move || {
-                        cache_entry.save(&package_dir, overwrite_side_effects_cache)
+                        if should_save_side_effects_cache && ran_here > 0 {
+                            cache_entry.save(&package_dir, runs_again)
+                        } else {
+                            cache_entry.record_built(&package_dir)
+                        }
                     })
                     .await
                     .map_err(|e| {
@@ -1223,8 +1263,12 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                 })
             }
             .await;
-            if result.is_err() && !job_optional {
-                abort_after_phase.fetch_min(job.phase, std::sync::atomic::Ordering::AcqRel);
+            if result.is_err() {
+                if job_optional {
+                    job.record.record_failed();
+                } else {
+                    abort_after_phase.fetch_min(job.phase, std::sync::atomic::Ordering::AcqRel);
+                }
             }
             result
         });
@@ -1244,6 +1288,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
             Ok(job_outcome) => {
                 ran += job_outcome.ran;
                 package_contents_changed |= job_outcome.package_contents_changed;
+                unbuilt.extend(job_outcome.unbuilt);
             }
             // An optional-only package's build failure is not the install's
             // error: npm (`_handleOptionalFailure` during reify) and pnpm
@@ -1254,10 +1299,9 @@ pub(crate) async fn run_dep_lifecycle_scripts(
             // Deliberately ONE-SHOT, which is the trade this fix makes.
             // Returning `Ok` lets `run_finalize_phase` reach
             // `state::write_state`, which the pre-fix `?` short-circuit never
-            // did. `delta::fingerprint` hashes resolve identity only and
-            // records nothing about build success, so the next install finds
-            // no delta and skips the package at the `selected_dep_paths` guard
-            // above — the warning does not repeat. That matches pnpm exactly
+            // did. `delta::fingerprint` hashes resolve identity only, so the next
+            // install finds no delta, and `record_failed` left a marker that
+            // ends the matter for it — the warning does not repeat. That matches pnpm exactly
             // (measured: a second `pnpm install` over a failed optional build
             // is silent), though npm does re-run the build every install. The
             // retry the pre-fix code appeared to offer was only a side effect
@@ -1355,10 +1399,16 @@ async fn lifecycle_package_dir(
     canonicalize: bool,
 ) -> std::io::Result<std::path::PathBuf> {
     if canonicalize {
-        let package_dir = package_dir.to_path_buf();
-        tokio::task::spawn_blocking(move || crate::dirs::canonicalize(&package_dir))
+        // Only what holds the package: a build cut short may have left its place
+        // empty, and the next one puts it back.
+        let (parent, name) = (package_dir.parent(), package_dir.file_name());
+        let (Some(parent), Some(name)) = (parent.map(std::path::Path::to_path_buf), name) else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        let parent = tokio::task::spawn_blocking(move || crate::dirs::canonicalize(&parent))
             .await
-            .map_err(std::io::Error::other)?
+            .map_err(std::io::Error::other)??;
+        Ok(parent.join(name))
     } else {
         Ok(package_dir.to_path_buf())
     }
