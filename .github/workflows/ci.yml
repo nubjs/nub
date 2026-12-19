@@ -108,6 +108,8 @@ jobs:
               - 'Cargo.lock'
               - 'Makefile'
               - 'rust-toolchain*'
+              # Cargo config carries the shared dev/test profile.
+              - '.cargo/**'
               - 'tests/**'
               - 'runtime/**'
               - '.github/workflows/**'
