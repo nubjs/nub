@@ -162,6 +162,19 @@ pub(super) fn discover_workspace_members(project_dir: &Path, patterns: &[String]
     members.into_iter().collect()
 }
 
+/// The package standing for a workspace that a published package depends on.
+/// It carries no version of its own: the tree links to the folder.
+pub(super) fn workspace_link_package(name: &str, dir: &Path) -> crate::LockedPackage {
+    let source = crate::LocalSource::Link(dir.to_path_buf());
+    crate::LockedPackage {
+        name: name.to_string(),
+        version: "0.0.0".to_string(),
+        dep_path: source.dep_path(name),
+        local_source: Some(source),
+        ..Default::default()
+    }
+}
+
 /// Does `version` satisfy the semver `range`? An empty/whitespace range
 /// means "any" (npm/yarn/pnpm treat it as `*`; `node_semver` rejects it).
 /// Mirrors the resolver's `version_satisfies` for the workspace-link

@@ -720,11 +720,16 @@ pub(super) fn select_lockfile_result(
                         aube_util::cmd("install")
                     ));
                 }
-                if let DriftStatus::Stale { reason } = graph.check_required_entries(kind) {
+                // A classic yarn.lock's hole is filled instead, as Yarn 1 fills it
+                // (`fill_yarn_classic_holes`).
+                if kind != LockfileKind::Yarn
+                    && let DriftStatus::Stale { reason } = graph.check_required_entries(kind)
+                {
                     return Err(miette!(
                         code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
-                        "lockfile is broken: {reason}\n\
-                         help: run without --frozen-lockfile to repair it"
+                        "{} is broken: {reason}\n\
+                         help: run without --frozen-lockfile to repair it",
+                        kind.filename()
                     ));
                 }
                 if let DriftStatus::Stale { reason } =
@@ -1005,16 +1010,126 @@ pub(super) async fn fill_package_metadata_before_fetch(
     missing
 }
 
+/// Yarn 1 installs from a yarn.lock that lacks an entry: it resolves the missing
+/// dependency from the registry, installs it, and leaves the lockfile as it was,
+/// under `--frozen-lockfile` too (measured on 1.22.22; typescript-eslint v6.0.0
+/// ships such a lockfile). This does the same: each edge with no entry is resolved
+/// against the lockfile's own packages and then the registry, what that brings in
+/// joins the graph, and the edge points at it. Nothing is written.
+pub async fn fill_yarn_classic_holes(
+    graph: &mut LockfileGraph,
+    project_dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+) -> miette::Result<()> {
+    let mut holes = graph.edges_without_entry();
+    while !holes.is_empty() {
+        // A resolve takes one range per name; a second range waits for the next.
+        let mut wanted: std::collections::BTreeMap<String, (String, bool)> = Default::default();
+        let (mut round, mut later) = (Vec::new(), Vec::new());
+        for hole in holes {
+            let optional = graph.packages[&hole.0]
+                .optional_dependencies
+                .contains_key(&hole.1);
+            match wanted.get_mut(&hole.1) {
+                Some((range, _)) if *range != hole.2 => later.push(hole),
+                Some((_, opt)) => {
+                    *opt &= optional;
+                    round.push(hole);
+                }
+                None => {
+                    wanted.insert(hole.1.clone(), (hole.2.clone(), optional));
+                    round.push(hole);
+                }
+            }
+        }
+        let mut fill = manifest.clone();
+        fill.workspaces = None;
+        fill.dev_dependencies.clear();
+        fill.peer_dependencies.clear();
+        fill.dependencies.clear();
+        fill.optional_dependencies.clear();
+        for (name, (range, optional)) in wanted {
+            let map = if optional {
+                &mut fill.optional_dependencies
+            } else {
+                &mut fill.dependencies
+            };
+            map.insert(name, range);
+        }
+        let mut resolver =
+            crate::commands::build_resolver(project_dir, manifest, Default::default(), None)?;
+        let resolved = resolver
+            .resolve(&fill, Some(&*graph))
+            .await
+            .map_err(miette::Report::new)
+            .wrap_err("failed to resolve what yarn.lock has no entry for")?;
+        let targets: std::collections::BTreeMap<String, String> = resolved
+            .importers
+            .get(".")
+            .into_iter()
+            .flatten()
+            .map(|dep| (dep.name.clone(), dep.dep_path.clone()))
+            .collect();
+        for (key, pkg) in resolved.packages {
+            graph.packages.entry(key).or_insert(pkg);
+        }
+        for (owner, name, _) in round {
+            let Some(pkg) = graph.packages.get_mut(&owner) else {
+                continue;
+            };
+            let optional = pkg.optional_dependencies.contains_key(&name);
+            match targets.get(&name) {
+                Some(dep_path) => {
+                    let tail = dep_path
+                        .strip_prefix(&format!("{name}@"))
+                        .unwrap_or(dep_path)
+                        .to_string();
+                    if optional {
+                        pkg.optional_dependencies.insert(name.clone(), tail.clone());
+                    }
+                    pkg.dependencies.insert(name, tail);
+                }
+                // One the host cannot install is skipped, as yarn skips it.
+                None if optional => {
+                    pkg.optional_dependencies.remove(&name);
+                    pkg.dependencies.remove(&name);
+                }
+                None => {}
+            }
+        }
+        holes = later;
+    }
+    if let DriftStatus::Stale { reason } = graph.check_required_entries(LockfileKind::Yarn) {
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+            "yarn.lock is broken: {reason}"
+        ));
+    }
+    Ok(())
+}
+
 /// Fill in what a lockfile being converted doesn't record and the one it
 /// becomes does: the same fields, and the tarballs' integrity. A conversion
 /// downloads no packages, so it asks the registry about every one that isn't
 /// on disk, as Bun does after migrating a yarn or pnpm lockfile
 /// (`fetch_necessary_package_metadata_after_yarn_or_pnpm_migration`).
+///
+/// A lockfile that lacks an entry it needs is refused, since written out in
+/// another format the hole would read as that tool's own; a classic yarn.lock's
+/// is filled first, as Yarn 1 fills it.
 pub async fn backfill_imported_graph(
     graph: &mut LockfileGraph,
     kind: LockfileKind,
     project_dir: &Path,
 ) -> miette::Result<()> {
+    if kind == LockfileKind::Yarn {
+        let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
+            .into_diagnostic()?;
+        fill_yarn_classic_holes(graph, project_dir, &manifest).await?;
+    }
+    if let DriftStatus::Stale { reason } = graph.check_required_entries(kind) {
+        return Err(miette!("{} is broken: {reason}", kind.filename()));
+    }
     if kind.records_package_metadata() && kind.records_integrity() {
         return Ok(());
     }

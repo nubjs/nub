@@ -437,11 +437,12 @@ impl LockfileGraph {
     /// importers and specifiers. pnpm raises `ERR_PNPM_LOCKFILE_MISSING_DEPENDENCY`
     /// at the same point: a frozen install fails and any other re-resolves.
     ///
+    /// Every reader keeps an edge it cannot resolve, pointing at nothing, rather
+    /// than dropping it: this is the only place that sees one.
+    ///
     /// The walk starts at required direct dependencies and follows required edges,
     /// so a broken optional subtree cannot fail an install: a false positive here
-    /// rejects a valid frozen install, which costs more than a miss. Yarn lockfiles
-    /// are out of scope: their readers drop the edge, `yarn install --frozen-lockfile`
-    /// does not fail on this, and Nub does not rewrite a classic `yarn.lock`.
+    /// rejects a valid frozen install, which costs more than a miss.
     ///
     /// An npm lockfile or shrinkwrap is walked from the root package only. `npm ci`
     /// refuses a missing entry anywhere beneath the root but installs a workspace
@@ -449,9 +450,6 @@ impl LockfileGraph {
     /// too (measured on npm 10.8, 10.9 and 11.21). Real lockfiles carry such holes:
     /// usebruno/bruno's has no `csstype` for a member's `@types/react`.
     pub fn check_required_entries(&self, kind: LockfileKind) -> DriftStatus {
-        if matches!(kind, LockfileKind::Yarn | LockfileKind::YarnBerry) {
-            return DriftStatus::Fresh;
-        }
         let mut queue: Vec<&str> = self
             .importers
             .iter()
@@ -469,17 +467,11 @@ impl LockfileGraph {
             let Some(pkg) = self.packages.get(dep_path) else {
                 continue;
             };
-            // A link target's dependencies are installed in the target, not here:
-            // npm records them on the entry and locks none of them.
-            if pkg.in_bundle || matches!(pkg.local_source, Some(LocalSource::Link(_))) {
+            if !locks_its_dependencies(pkg) {
                 continue;
             }
             for (name, tail) in &pkg.dependencies {
-                if pkg.optional_dependencies.contains_key(name)
-                    || pkg.peer_dependencies.contains_key(name)
-                    || pkg.bundled_dependencies.contains(name)
-                    || is_local_source_spec(tail)
-                {
+                if pkg.optional_dependencies.contains_key(name) || !locks_edge(pkg, name, tail) {
                     continue;
                 }
                 let Some(child) =
@@ -500,6 +492,27 @@ impl LockfileGraph {
             }
         }
         DriftStatus::Fresh
+    }
+
+    /// Every dependency edge, required or optional, that names no package in the
+    /// lockfile, as `(declaring dep_path, name, the edge's text)`: what a reader
+    /// keeps when it cannot resolve an edge.
+    pub fn edges_without_entry(&self) -> Vec<(String, String, String)> {
+        let mut out = Vec::new();
+        for (dep_path, pkg) in &self.packages {
+            if !locks_its_dependencies(pkg) {
+                continue;
+            }
+            for (name, tail) in &pkg.dependencies {
+                if locks_edge(pkg, name, tail)
+                    && crate::resolve_dep_edge(name, tail, |k| self.packages.contains_key(k))
+                        .is_none()
+                {
+                    out.push((dep_path.clone(), name.clone(), tail.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// Compare this lockfile's catalog snapshot against the current
@@ -1139,6 +1152,22 @@ fn kind_records_resolution_metadata(kind: LockfileKind) -> bool {
 /// drift check uses this to recognize pnpmfile-`readPackage`-rewritten
 /// importer deps, where the hook turns a plain range into a local link
 /// (e.g. `"*"` → `link:../pkg/dist`).
+/// A link target's dependencies are installed in the target, not here: npm
+/// records them on the entry and locks none of them. A bundled package ships its
+/// own.
+fn locks_its_dependencies(pkg: &crate::LockedPackage) -> bool {
+    !pkg.in_bundle && !matches!(pkg.local_source, Some(LocalSource::Link(_)))
+}
+
+/// Whether a lockfile has to hold an entry for this edge of `pkg`. A peer is
+/// provided from outside, a bundled dependency ships inside, and a local path
+/// names a folder.
+fn locks_edge(pkg: &crate::LockedPackage, name: &str, tail: &str) -> bool {
+    !pkg.peer_dependencies.contains_key(name)
+        && !pkg.bundled_dependencies.iter().any(|b| b == name)
+        && !is_local_source_spec(tail)
+}
+
 fn is_local_source_spec(spec: &str) -> bool {
     spec.starts_with("link:")
         || spec.starts_with("file:")
@@ -3359,13 +3388,13 @@ mod required_entries_tests {
     }
 
     #[test]
-    fn yarn_lockfiles_are_not_checked() {
+    fn yarn_lockfiles_are_checked_like_the_rest() {
         let g = graph(
             DepType::Production,
             vec![package("root-dep", &[("gone", "^2.0.0")])],
         );
-        assert!(!is_stale(&g, LockfileKind::Yarn));
-        assert!(!is_stale(&g, LockfileKind::YarnBerry));
+        assert!(is_stale(&g, LockfileKind::Yarn));
+        assert!(is_stale(&g, LockfileKind::YarnBerry));
     }
 
     /// Each reader has to keep the edge for the check to see it, and they build

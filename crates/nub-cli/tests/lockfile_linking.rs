@@ -1766,3 +1766,39 @@ fn a_failed_install_inside_a_script_leaves_the_tree_unfinished() {
 
     assert_eq!(installed(), "1.0.0");
 }
+
+/// Yarn 1 installs from a yarn.lock that has no entry for a package's
+/// dependency: it resolves that one from the registry and leaves the lockfile
+/// as it was, under `--frozen-lockfile` too. A conversion writes the entry out.
+#[test]
+fn a_yarn_1_lockfile_missing_an_entry_gets_it_from_the_registry() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            source: "module.exports = require('child')",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child 1.0.0'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    let lock = std::fs::read_to_string(project.dir.join("yarn.lock")).unwrap();
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("parent"), "child 1.0.0");
+    let after = std::fs::read_to_string(project.dir.join("yarn.lock")).unwrap();
+    assert_eq!(after, lock, "yarn.lock must stay as it was");
+    project.nub(&["import"]);
+    let pnpm = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+    assert!(
+        pnpm.contains(&registry.integrity["child@1.0.0"]),
+        "no child@1.0.0 in\n{pnpm}"
+    );
+}

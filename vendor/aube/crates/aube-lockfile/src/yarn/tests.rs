@@ -167,12 +167,12 @@ fn test_parse_scoped_and_multi_spec() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let content = r#"# yarn lockfile v1
 
-"@scope/pkg@^1.0.0", "@scope/pkg@^1.1.0":
+"@scope/pkg@>=1.0.0, <2.0.0", "@scope/pkg@^1.1.0":
   version "1.1.0"
   integrity sha512-zzz
 "#;
     std::fs::write(tmp.path(), content).unwrap();
-    let manifest = make_manifest(&[("@scope/pkg", "^1.0.0")], &[]);
+    let manifest = make_manifest(&[("@scope/pkg", ">=1.0.0, <2.0.0")], &[]);
     let graph = parse(tmp.path(), &manifest).unwrap();
 
     assert!(graph.packages.contains_key("@scope/pkg@1.1.0"));
@@ -562,6 +562,10 @@ fn test_split_berry_header() {
     );
     let single = split_berry_header("foo@npm:1.0.0");
     assert_eq!(single, vec!["foo@npm:1.0.0".to_string()]);
+    assert_eq!(
+        split_berry_header("p-limit@npm:^3.0.2, p-limit@npm:^3.1.0 "),
+        ["p-limit@npm:^3.0.2", "p-limit@npm:^3.1.0 "]
+    );
 }
 
 #[test]
@@ -2417,42 +2421,122 @@ fn test_parse_berry_unquoted_numeric_version() {
     assert_eq!(graph.packages["two-part@1.0"].version, "1.0");
 }
 
-/// Same scalar hazard applies to dependency values:
-/// `peerDependencies: { foo: 5 }` writes a YAML number, and
-/// boolean-looking tags or ranges can parse as booleans. The parser
-/// routes dep values through `yaml_scalar_as_string` so a future
-/// regression shows up as a missing peer edge rather than a parse
-/// error.
+/// The same edges as yarn 2 and 3 write them, with no `npm:` and no quotes, and
+/// as yarn 4 does. An unquoted `1.10` is a range, not the number 1.1.
 #[test]
-fn test_parse_berry_typed_dep_values() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let content = r#"__metadata:
-  version: 8
-  cacheKey: 10c0
+fn berry_resolves_a_packages_dependencies_as_every_major_writes_them() {
+    let bare = "    leaf: 1.10\n    \"@s/leaf\": ^2.0.0\n    alias: \"npm:leaf@^2\"\n    spaced: \"^3.1.0 \"\n";
+    let with_protocol = "    leaf: \"npm:1.10\"\n    \"@s/leaf\": \"npm:^2.0.0\"\n    alias: \"npm:leaf@^2\"\n    spaced: \"npm:^3.1.0 \"\n";
+    for (meta, edges) in [(4, bare), (6, bare), (8, with_protocol)] {
+        let block = |header: &str, name: &str, version: &str| {
+            format!("\"{header}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n")
+        };
+        let lock = format!(
+            "__metadata:\n  version: {meta}\n\n{}{}{}{}{}  dependencies:\n{edges}",
+            block("leaf@npm:1.10", "leaf", "1.10.7"),
+            block("alias@npm:leaf@^2", "leaf", "2.0.0"),
+            block("@s/leaf@npm:^2.0.0", "@s/leaf", "2.1.0"),
+            // A published manifest's trailing space survives into the lockfile.
+            block("spaced@npm:^3.0.2, spaced@npm:^3.1.0 ", "spaced", "3.1.0"),
+            block("parent@npm:1.0.0", "parent", "1.0.0"),
+        );
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), lock).unwrap();
+        let graph = parse(tmp.path(), &make_manifest(&[("parent", "1.0.0")], &[])).unwrap();
+        let deps = &graph.packages["parent@1.0.0"].dependencies;
+        let deps: Vec<_> = deps.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        assert_eq!(
+            deps,
+            [
+                ("@s/leaf", "2.1.0"),
+                ("alias", "2.0.0"),
+                ("leaf", "1.10.7"),
+                ("spaced", "3.1.0")
+            ],
+            "lockfile version {meta}"
+        );
+        assert_eq!(
+            graph.check_required_entries(crate::LockfileKind::YarnBerry),
+            crate::DriftStatus::Fresh
+        );
+    }
+}
 
-"foo@npm:^1.0.0":
-  version: 1.0.0
-  resolution: "foo@npm:1.0.0"
-  peerDependencies:
-    numeric-peer: 5
-    bool-peer: true
-  languageName: node
-  linkType: hard
-"#;
-    std::fs::write(tmp.path(), content).unwrap();
-    let manifest = make_manifest(&[], &[]);
-    let graph = parse(tmp.path(), &manifest).unwrap();
-    let foo = &graph.packages["foo@1.0.0"];
-    assert_eq!(
-        foo.peer_dependencies
-            .get("numeric-peer")
-            .map(String::as_str),
-        Some("5")
+/// Yarn writes a header of any length; YAML limits an implicit key to 1024
+/// characters.
+#[test]
+fn berry_reads_a_header_longer_than_a_yaml_key() {
+    let header = (0..40)
+        .map(|i| format!("resolve@patch:resolve@^1.{i}.0#~builtin<compat/resolve>"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(header.len() > 1024);
+    let lock = format!(
+        "__metadata:\n  version: 6\n\n\"{header}\":\n  version: 1.22.0\n  resolution: \"resolve@patch:resolve@npm%3A1.22.0#~builtin<compat/resolve>::version=1.22.0&hash=07638b\"\n\n\"resolve@npm:^1.20.0\":\n  version: 1.22.0\n  resolution: \"resolve@npm:1.22.0\"\n"
     );
-    assert_eq!(
-        foo.peer_dependencies.get("bool-peer").map(String::as_str),
-        Some("true")
-    );
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), lock).unwrap();
+    let graph = parse(tmp.path(), &make_manifest(&[("resolve", "^1.20.0")], &[])).unwrap();
+    assert!(graph.packages.contains_key("resolve@1.22.0"));
+}
+
+/// A dependency the lockfile states and has no entry for stays in the graph, so
+/// the shared check can name it. An optional one is allowed to be absent.
+#[test]
+fn a_required_dependency_with_no_entry_is_reported_for_either_format() {
+    let classic = "parent@1.0.0:\n  version \"1.0.0\"\n  dependencies:\n    gone \"^2.0.0\"\n  optionalDependencies:\n    absent \"1.0.0\"\n";
+    let berry = "__metadata:\n  version: 6\n\n\"parent@npm:1.0.0\":\n  version: 1.0.0\n  resolution: \"parent@npm:1.0.0\"\n  dependencies:\n    absent: 1.0.0\n    gone: ^2.0.0\n  dependenciesMeta:\n    absent:\n      optional: true\n";
+    for lock in [classic, berry] {
+        let read = |lock: &str| {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(tmp.path(), lock).unwrap();
+            let graph = parse(tmp.path(), &make_manifest(&[("parent", "1.0.0")], &[])).unwrap();
+            graph.check_required_entries(crate::LockfileKind::Yarn)
+        };
+        let crate::DriftStatus::Stale { reason } = read(lock) else {
+            panic!("the missing entry went unreported:\n{lock}");
+        };
+        assert!(
+            reason.contains("parent@1.0.0") && reason.contains("gone@^2.0.0"),
+            "{reason}"
+        );
+        let without = lock
+            .replace("    gone \"^2.0.0\"\n", "")
+            .replace("    gone: ^2.0.0\n", "");
+        assert_eq!(
+            read(&without),
+            crate::DriftStatus::Fresh,
+            "only `gone` is missing"
+        );
+    }
+}
+
+/// A published package that depends on one of the project's own workspaces gets
+/// that folder, as yarn gives it: classic locks nothing for the pair, and berry
+/// puts the range on the workspace's header.
+#[test]
+fn a_packages_dependency_on_a_workspace_is_a_link_to_it() {
+    let classic = "parent@1.0.0:\n  version \"1.0.0\"\n  dependencies:\n    member \"^1.0.0\"\n";
+    let berry = "__metadata:\n  version: 6\n\n\"member@^1.0.0, member@workspace:pkgs/member\":\n  version: 0.0.0-use.local\n  resolution: \"member@workspace:pkgs/member\"\n\n\"parent@npm:1.0.0\":\n  version: 1.0.0\n  resolution: \"parent@npm:1.0.0\"\n  dependencies:\n    member: ^1.0.0\n";
+    for lock in [classic, berry] {
+        let root = tempfile::tempdir().unwrap();
+        let member = root.path().join("pkgs/member");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"member","version":"1.2.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("yarn.lock"), lock).unwrap();
+        let mut manifest = make_manifest(&[("parent", "1.0.0")], &[]);
+        manifest.workspaces = serde_json::from_str(r#"["pkgs/*"]"#).unwrap();
+        let graph = parse(&root.path().join("yarn.lock"), &manifest).unwrap();
+        let tail = &graph.packages["parent@1.0.0"].dependencies["member"];
+        assert_eq!(
+            graph.packages[&format!("member@{tail}")].local_source,
+            Some(LocalSource::Link(PathBuf::from("pkgs/member"))),
+        );
+    }
 }
 
 /// Berry's `https:` tarball protocol and `git+ssh:` / `git:`

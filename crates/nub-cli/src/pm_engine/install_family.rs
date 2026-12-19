@@ -1820,7 +1820,9 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
 /// any dependency the lockfile cannot satisfy. Berry also records no direct
 /// dependency specifiers, so generic frozen drift reports those reconstructed
 /// importers fresh. This pre-flight compares each reconstructed importer back
-/// to its current manifest before the engine can under-install it.
+/// to its current manifest before the engine can under-install it. A berry
+/// lockfile's entry missing further down is reported here too, because the
+/// remedy is the same: yarn has to write it.
 ///
 /// Parse/read failures return None (no drift claim); the engine surfaces those
 /// errors itself with better diagnostics.
@@ -1887,7 +1889,15 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
             return Some(format_reason(name, spec));
         }
     }
-    None
+    // Yarn 1 fills a missing entry from the registry and the install does too;
+    // `yarn install --immutable` refuses one.
+    if !aube_lockfile::yarn::is_berry_path(&dir.join("yarn.lock")) {
+        return None;
+    }
+    match graph.check_required_entries(LockfileKind::YarnBerry) {
+        aube_lockfile::DriftStatus::Stale { reason } => Some(reason),
+        aube_lockfile::DriftStatus::Fresh => None,
+    }
 }
 
 // ───────────────────────── pnpm lockfile-version gate ──────────────────────────
@@ -2206,6 +2216,26 @@ mod tests {
             Some("foo@2.0.0 is not satisfied by yarn.lock"),
             "a satisfied lower-priority dev edge must not mask production drift"
         );
+    }
+
+    #[test]
+    fn yarn_drift_preflight_refuses_a_berry_hole_and_leaves_a_classic_one_to_the_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"dependencies":{"parent":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let berry = "__metadata:\n  version: 6\n\n\"parent@npm:1.0.0\":\n  version: 1.0.0\n  resolution: \"parent@npm:1.0.0\"\n  dependencies:\n    gone: ^2.0.0\n";
+        std::fs::write(root.join("yarn.lock"), berry).unwrap();
+        assert_eq!(
+            yarn_drift_reason(root).as_deref(),
+            Some("parent@1.0.0 depends on gone@^2.0.0, which has no entry in the lockfile"),
+        );
+        let classic = "parent@1.0.0:\n  version \"1.0.0\"\n  dependencies:\n    gone \"^2.0.0\"\n";
+        std::fs::write(root.join("yarn.lock"), classic).unwrap();
+        assert_eq!(yarn_drift_reason(root), None);
     }
 
     #[test]

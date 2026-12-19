@@ -181,43 +181,6 @@ pub(super) fn parse_classic_str(
         }
     }
 
-    // Second pass: resolve transitive dep references to dep_paths. An
-    // unsupported source on a `dependencies:` edge is an eager fatal; on an
-    // `optionalDependencies:` edge it is warned and skipped. Active optional
-    // edges are mirrored into `dependencies`, as the npm and pnpm readers do,
-    // so graph walks and the linker see them while `filter_graph` can still
-    // prune a platform mismatch through `optional_dependencies`.
-    let mut resolved_deps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    let mut resolved_opts: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for (dep_path, pkg) in &packages {
-        let mut deps: BTreeMap<String, String> = BTreeMap::new();
-        let mut optional_deps: BTreeMap<String, String> = BTreeMap::new();
-        for (name, raw_spec, optional) in pkg
-            .dependencies
-            .iter()
-            .map(|(n, s)| (n, s, false))
-            .chain(pkg.optional_dependencies.iter().map(|(n, s)| (n, s, true)))
-        {
-            if let Some(resolved_path) =
-                crate::resolve_dep_spec(raw_spec, optional, &spec_to_dep_path, &unsupported, path)?
-            {
-                let tail = crate::npm::dep_path_tail(name, &resolved_path).to_string();
-                if optional {
-                    optional_deps.insert(name.clone(), tail.clone());
-                }
-                deps.insert(name.clone(), tail);
-            }
-        }
-        resolved_deps.insert(dep_path.clone(), deps);
-        resolved_opts.insert(dep_path.clone(), optional_deps);
-    }
-    for (dep_path, deps) in resolved_deps {
-        if let Some(pkg) = packages.get_mut(&dep_path) {
-            pkg.dependencies = deps;
-            pkg.optional_dependencies = resolved_opts.remove(&dep_path).unwrap_or_default();
-        }
-    }
-
     // Discover the workspace members once, up front, so both the root
     // and member importers can recognize a dep on a SIBLING member.
     // Classic yarn.lock never records workspace members (they aren't
@@ -229,6 +192,7 @@ pub(super) fn parse_classic_str(
     // so we don't re-read them when building each member's importer.
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut member_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
     if let Some(workspaces) = &manifest.workspaces {
         for member_dir in super::discover_workspace_members(project_dir, workspaces.patterns()) {
@@ -241,6 +205,7 @@ pub(super) fn parse_classic_str(
                     name.clone(),
                     member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
                 );
+                member_dirs.insert(name.clone(), member_dir.clone());
             }
             member_manifests.push((member_dir, member_pj));
         }
@@ -274,6 +239,61 @@ pub(super) fn parse_classic_str(
         };
         matches.then(|| format!("{name}@{version}"))
     };
+
+    // Second pass: resolve transitive dep references to dep_paths. An
+    // unsupported source on a `dependencies:` edge is an eager fatal; on an
+    // `optionalDependencies:` edge it is warned and skipped. Active optional
+    // edges are mirrored into `dependencies`, as the npm and pnpm readers do,
+    // so graph walks and the linker see them while `filter_graph` can still
+    // prune a platform mismatch through `optional_dependencies`.
+    let mut links: BTreeMap<String, LockedPackage> = BTreeMap::new();
+    let mut resolved_deps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut resolved_opts: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (dep_path, pkg) in &packages {
+        let mut deps: BTreeMap<String, String> = BTreeMap::new();
+        let mut optional_deps: BTreeMap<String, String> = BTreeMap::new();
+        for (name, raw_spec, optional) in pkg
+            .dependencies
+            .iter()
+            .map(|(n, s)| (n, s, false))
+            .chain(pkg.optional_dependencies.iter().map(|(n, s)| (n, s, true)))
+        {
+            let range = &raw_spec[name.len() + 1..];
+            let tail = if let Some(resolved_path) =
+                crate::resolve_dep_spec(raw_spec, optional, &spec_to_dep_path, &unsupported, path)?
+            {
+                crate::npm::dep_path_tail(name, &resolved_path).to_string()
+            } else if workspace_link(name, range).is_some()
+                && let Some(dir) = member_dirs.get(name)
+            {
+                // Yarn binds a published package's dependency to a workspace
+                // that satisfies it, and locks no entry for that.
+                let link = super::workspace_link_package(name, Path::new(dir));
+                let tail = crate::npm::dep_path_tail(name, &link.dep_path).to_string();
+                links.insert(link.dep_path.clone(), link);
+                tail
+            } else {
+                // Keep the edge, pointing at nothing, as every reader does, so
+                // `check_required_entries` reports it. An optional one stays too:
+                // Yarn 1 resolves either kind from the registry instead of failing
+                // (`fill_yarn_classic_holes` in the engine).
+                range.to_string()
+            };
+            if optional {
+                optional_deps.insert(name.clone(), tail.clone());
+            }
+            deps.insert(name.clone(), tail);
+        }
+        resolved_deps.insert(dep_path.clone(), deps);
+        resolved_opts.insert(dep_path.clone(), optional_deps);
+    }
+    for (dep_path, deps) in resolved_deps {
+        if let Some(pkg) = packages.get_mut(&dep_path) {
+            pkg.dependencies = deps;
+            pkg.optional_dependencies = resolved_opts.remove(&dep_path).unwrap_or_default();
+        }
+    }
+    packages.extend(links);
 
     // Build direct deps from the manifest, cross-referencing against
     // spec_to_dep_path; falling back to a workspace-sibling link.
@@ -521,7 +541,13 @@ fn tokenize_blocks(content: &str) -> Result<Vec<Block>, String> {
 /// Parse a header like `"foo@^1.0.0", "foo@^1.1.0"` or `foo@^1.0.0` into specs.
 fn parse_header_specs(header: &str) -> Result<Vec<String>, String> {
     let mut specs = Vec::new();
-    for raw in header.split(',') {
+    // A range can hold a comma of its own (`"foo@>=1.0.0, <2.0.0"`). Yarn quotes
+    // any spec that does.
+    let mut quoted = false;
+    for raw in header.split(|c| {
+        quoted ^= c == '"';
+        c == ',' && !quoted
+    }) {
         let s = raw.trim();
         let unquoted = unquote_yarn_scalar(s);
         if unquoted.is_empty() {

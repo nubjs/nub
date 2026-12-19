@@ -1544,6 +1544,9 @@ async fn run_inner(
             if !shared_workspace_lockfile && has_workspace {
                 let _ = merge_member_lockfile_graphs(&cwd, &mut graph, &manifests);
             }
+            if kind == aube_lockfile::LockfileKind::Yarn {
+                resolve::fill_yarn_classic_holes(&mut graph, &cwd, &manifest).await?;
+            }
             let mut missing = std::collections::BTreeSet::new();
             if !kind.records_package_metadata() {
                 missing = resolve::fill_package_metadata_before_fetch(
