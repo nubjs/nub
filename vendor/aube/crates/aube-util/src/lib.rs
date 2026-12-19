@@ -44,6 +44,7 @@ pub mod path;
 pub mod pkg;
 pub mod snapshot;
 pub mod terminal;
+pub mod tree_lock;
 pub mod url;
 
 use serde::{Deserialize, Deserializer};
