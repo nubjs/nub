@@ -4940,17 +4940,13 @@ fn version_flag_never_spawns_node_even_when_node_is_slow() {
     // spawn unmissable in CI wall-time even if the marker check ever regressed.
     let marker = tmp.join("node-was-spawned");
     let fake_node = bin.join("node");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &fake_node,
-        format!(
+        &format!(
             "#!/bin/sh\ntouch '{}'\nsleep 3\necho v22.16.0\n",
             marker.to_string_lossy()
         ),
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&fake_node).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&fake_node, perms).unwrap();
+    );
 
     // A pin the fake node satisfies, so discovery would pick it.
     std::fs::write(
@@ -8964,7 +8960,6 @@ fn no_env_file_wins_over_env_file_if_exists() {
 #[cfg(unix)]
 #[test]
 fn no_env_file_is_honored_on_standalone_nubx() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = unique_test_cache();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -8977,12 +8972,10 @@ fn no_env_file_is_honored_on_standalone_nubx() {
     let bin_dir = dir.join("node_modules").join(".bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let bin = bin_dir.join("showenv");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &bin,
         "#!/usr/bin/env node\nconsole.log('SECRET=[' + (process.env.SECRET ?? '') + ']');\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let out = Command::new(&nubx)
         .args(["--no-env-file", "showenv"])
@@ -10221,14 +10214,12 @@ fn exec_runs_node_and_non_node_bins() {
     // fixtures are POSIX shebang scripts created at runtime (node_modules is
     // gitignored); the Windows .cmd/.exe path is unit-tested via find_bin and
     // validated on the windows-latest CI leg.
-    use std::os::unix::fs::PermissionsExt;
     let tmp = std::env::temp_dir().join(format!("nub-exec-a40-{}", std::process::id()));
     let bin = tmp.join("node_modules").join(".bin");
     std::fs::create_dir_all(&bin).unwrap();
     let write_exec = |name: &str, body: &str| {
         let p = bin.join(name);
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        nub_core::test_support::write_executable(&p, body);
     };
     write_exec(
         "greet",
@@ -10298,7 +10289,6 @@ fn exec_runs_node_and_non_node_bins() {
 #[cfg(unix)]
 #[test]
 fn exec_bin_reports_role_aware_user_agent() {
-    use std::os::unix::fs::PermissionsExt;
     let nub_version = env!("CARGO_PKG_VERSION");
     let base = std::env::temp_dir().join(format!("nub-exec-ua-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -10310,8 +10300,7 @@ fn exec_bin_reports_role_aware_user_agent() {
         let bin = dir.join("node_modules").join(".bin");
         std::fs::create_dir_all(&bin).unwrap();
         let write_exec = |path: std::path::PathBuf, body: &str| {
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            nub_core::test_support::write_executable(&path, body);
         };
         write_exec(
             bin.join("printua"),
@@ -11960,7 +11949,6 @@ fn run_aggregate_output_blocks_do_not_tear_under_concurrency() {
 #[cfg(unix)]
 #[test]
 fn run_script_shell_invokes_the_named_shell() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("nub-script-shell-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -11970,12 +11958,10 @@ fn run_script_shell_invokes_the_named_shell() {
     )
     .unwrap();
     let fake = dir.join("fakeshell");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &fake,
         "#!/bin/sh\necho FAKESHELL-USED\nexec /bin/sh \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     // With --script-shell <fake>: the marker appears AND the body still runs.
     let out = Command::new(nub_binary())
@@ -12023,12 +12009,11 @@ fn run_script_shell_invokes_the_named_shell() {
 /// the PATH as `shim:system:.bin:system`, putting `node_modules/.bin` *after* the
 /// system PATH, so a system tool won the name collision (the opposite of npm/pnpm).
 /// The fix composes `shim:.bin:system`, so the local tool wins. Unix-only because the
-/// fixture relies on a shebang script + `0o755`; the PATH-ordering logic itself is
+/// fixture relies on an executable shebang script; the PATH-ordering logic itself is
 /// platform-agnostic (it's pure string composition in `cli.rs`).
 #[cfg(unix)]
 #[test]
 fn run_prefers_local_node_modules_bin_over_system_path() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("nub-bin-shadow-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let local_bin = dir.join("node_modules").join(".bin");
@@ -12042,8 +12027,7 @@ fn run_prefers_local_node_modules_bin_over_system_path() {
     .unwrap();
     // Same tool name, different output, in the local .bin and on the system PATH.
     let mk = |path: &std::path::Path, marker: &str| {
-        std::fs::write(path, format!("#!/bin/sh\necho {marker}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        nub_core::test_support::write_executable(path, &format!("#!/bin/sh\necho {marker}\n"));
     };
     mk(&local_bin.join("collide"), "LOCAL-BIN");
     mk(&sys_bin.join("collide"), "SYSTEM-BIN");
@@ -13472,7 +13456,6 @@ fn pm_shim_warns_about_a_range_in_package_manager() {
 /// so a test can give each member a distinguishable bin. Returns the root dir.
 #[cfg(unix)]
 fn make_exec_workspace(tag: &str, bin: &str, make_body: impl Fn(&str) -> String) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("nub-execws-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -13491,8 +13474,7 @@ fn make_exec_workspace(tag: &str, bin: &str, make_body: impl Fn(&str) -> String)
         )
         .unwrap();
         let bin_file = bin_dir.join(bin);
-        std::fs::write(&bin_file, make_body(member)).unwrap();
-        std::fs::set_permissions(&bin_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        nub_core::test_support::write_executable(&bin_file, &make_body(member));
     }
     root
 }
@@ -13654,7 +13636,6 @@ fn exec_filter_value_does_not_steal_the_bin_and_forwards_trailing_flags() {
 #[cfg(unix)]
 #[test]
 fn exec_recursive_node_bin_uses_each_members_cwd_and_env() {
-    use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("nub-execws-cwd-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -13667,12 +13648,10 @@ fn exec_recursive_node_bin_uses_each_members_cwd_and_env() {
     let root_bin = root.join("node_modules").join(".bin");
     std::fs::create_dir_all(&root_bin).unwrap();
     let bin_file = root_bin.join("whoami-env");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &bin_file,
         "#!/usr/bin/env node\nconsole.log('who:' + (process.env.WHO ?? 'unset'));\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     for member in ["a", "b"] {
         let dir = root.join("packages").join(member);
         std::fs::create_dir_all(&dir).unwrap();
@@ -13975,10 +13954,7 @@ fn run_with_a_range_in_nvmrc_warns_and_uses_the_store() {
     std::fs::write(proj.join(".nvmrc"), "^22.18.0\n").unwrap();
     std::fs::write(proj.join("app.js"), "").unwrap();
     let node = bin.join("node");
-    std::fs::write(&node, "#!/bin/sh\necho stored-node-ran\n").unwrap();
-    let mut perms = std::fs::metadata(&node).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&node, perms).unwrap();
+    nub_core::test_support::write_executable(&node, "#!/bin/sh\necho stored-node-ran\n");
 
     let out = Command::new(nub_binary())
         .arg("app.js")
@@ -14124,9 +14100,10 @@ fn external_subcommand_runs_local_plugin_and_forwards_argv() {
     // A shell-script plugin that echoes its args and exits non-zero so we also
     // confirm the child's exit code is what propagates (not nub's own).
     let plugin = bin.join("nub-foo");
-    std::fs::write(&plugin, "#!/bin/sh\necho \"plugin-args: $*\"\nexit 7\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    nub_core::test_support::write_executable(
+        &plugin,
+        "#!/bin/sh\necho \"plugin-args: $*\"\nexit 7\n",
+    );
 
     let out = Command::new(nub_binary())
         .args(["foo", "a", "b", "--c"])
@@ -14182,9 +14159,10 @@ fn external_subcommand_never_shadows_a_builtin() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
     let plugin = bin.join("nub-run");
-    std::fs::write(&plugin, "#!/bin/sh\necho INTERCEPTED-BY-PLUGIN\nexit 0\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    nub_core::test_support::write_executable(
+        &plugin,
+        "#!/bin/sh\necho INTERCEPTED-BY-PLUGIN\nexit 0\n",
+    );
 
     let out = Command::new(nub_binary())
         .args(["run", "nonexistent-script"])
@@ -14218,9 +14196,10 @@ fn external_subcommand_never_shadows_an_engine_verb() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
     let plugin = bin.join("nub-add");
-    std::fs::write(&plugin, "#!/bin/sh\necho INTERCEPTED-BY-PLUGIN\nexit 0\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    nub_core::test_support::write_executable(
+        &plugin,
+        "#!/bin/sh\necho INTERCEPTED-BY-PLUGIN\nexit 0\n",
+    );
 
     let out = Command::new(nub_binary())
         .arg("add")

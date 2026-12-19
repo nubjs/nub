@@ -14,7 +14,6 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -95,8 +94,7 @@ impl Fixture {
             log = log.display(),
         );
         let node = bin.join("node");
-        std::fs::write(&node, script).unwrap();
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        nub_core::test_support::write_executable(&node, &script);
         Self { root, bin }
     }
 

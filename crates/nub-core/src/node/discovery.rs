@@ -2903,9 +2903,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_fake_node(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, b"#!/bin/sh\necho v0.0.0\n").unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(path, "#!/bin/sh\necho v0.0.0\n");
     }
     #[cfg(windows)]
     fn write_fake_node(path: &Path) {
@@ -2939,13 +2937,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn argv_flag_probe_caches_a_rejection_but_not_a_transient_failure() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = unique_tmp("argvprobe");
         let fake = |name: &str, script: &str| {
             let path = dir.join(name);
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_executable(&path, script);
             path
         };
 

@@ -3811,11 +3811,8 @@ mod tests {
 
     #[cfg(unix)]
     fn downloader_script(dir: &Path, name: &str, exit_code: u8) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\nexit {exit_code}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        nub_core::test_support::write_executable(&path, &format!("#!/bin/sh\nexit {exit_code}\n"));
         path
     }
 
@@ -5309,8 +5306,7 @@ mod tests {
     fn fake_version_manager_node(root: &Path, claimed: &str, script: &str) -> PathBuf {
         let node = node_in_version_dir(&root.join(claimed));
         fs::create_dir_all(node.parent().unwrap()).unwrap();
-        fs::write(&node, script).unwrap();
-        set_executable(&node).unwrap();
+        nub_core::test_support::write_executable(&node, script);
         node
     }
 
@@ -5327,12 +5323,10 @@ mod tests {
             "#!/bin/sh\nprintf 'v24.14.0\\n%s' \"$0\"\n",
         );
         let shim = base.join("shim-node");
-        fs::write(
+        nub_core::test_support::write_executable(
             &shim,
-            format!("#!/bin/sh\nexec '{}' \"$@\"\n", node.display()),
-        )
-        .unwrap();
-        set_executable(&shim).unwrap();
+            &format!("#!/bin/sh\nexec '{}' \"$@\"\n", node.display()),
+        );
 
         let version = NodeVersion::new(24, 14, 0);
         assert_eq!(

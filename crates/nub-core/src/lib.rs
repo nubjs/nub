@@ -13,6 +13,9 @@ pub mod pm;
 pub mod pnp;
 pub mod quarantine;
 pub mod resource_limits;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 pub mod version_management;
 #[cfg(windows)]
 #[doc(hidden)]

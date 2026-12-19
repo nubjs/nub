@@ -2139,9 +2139,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_exec(path: &Path, content: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, content).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(path, content);
     }
 
     #[test]
