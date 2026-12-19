@@ -20,7 +20,13 @@ pub fn write_executable(path: &Path, contents: &str) {
     use std::process::{Command, Stdio};
 
     let mut writer = Command::new("/bin/sh")
-        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        // `command -p`: the system's default PATH, since a test may have
+        // narrowed this process's own.
+        .args([
+            "-c",
+            "command -p cat > \"$1\" && command -p chmod 700 \"$1\"",
+            "sh",
+        ])
         .arg(path)
         .stdin(Stdio::piped())
         .spawn()
