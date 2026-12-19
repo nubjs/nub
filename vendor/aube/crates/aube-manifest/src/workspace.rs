@@ -64,25 +64,72 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
 }
 
 /// Shape-only check for a `package.json`'s `workspaces` field, skipping the
-/// full `PackageJson` parse for every ancestor in the walk.
+/// full `PackageJson` parse for every ancestor in the walk. An object without
+/// `packages` (a Yarn 1 member setting only `nohoist`) names no workspace, and
+/// Yarn 1 walks on past it to the root (`findWorkspaceRoot`).
 fn package_json_has_workspaces(path: &Path) -> bool {
     #[derive(serde::Deserialize)]
     struct ShapeOnly {
         #[serde(default)]
-        workspaces: Option<serde::de::IgnoredAny>,
+        workspaces: Option<serde_json::Value>,
     }
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
-    serde_json::from_slice::<ShapeOnly>(&bytes)
-        .map(|s| s.workspaces.is_some())
-        .unwrap_or(false)
+    serde_json::from_slice::<ShapeOnly>(&bytes).is_ok_and(|s| match s.workspaces {
+        Some(serde_json::Value::Object(ws)) => ws.contains_key("packages"),
+        Some(serde_json::Value::Null) | None => false,
+        Some(_) => true,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::edits::workspace_yaml_submap;
     use super::*;
+
+    /// A Yarn 1 member may set only `nohoist` in `workspaces` (cypress's
+    /// packages/eslint-config). It parses, names no packages, writes back as
+    /// it was, and is no workspace root: the walk goes on to the real one. An
+    /// object naming none of the known keys still fails.
+    #[test]
+    fn a_nohoist_only_member_parses_and_is_not_a_root() {
+        let root = tempfile::tempdir().unwrap();
+        let member = root.path().join("packages/eslint-config");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"private":true,"workspaces":{"packages":["packages/*"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"m","workspaces":{"nohoist":["x","x/**"]}}"#,
+        )
+        .unwrap();
+        let workspaces = crate::PackageJson::from_path(&member.join("package.json"))
+            .unwrap()
+            .workspaces
+            .unwrap();
+        assert!(workspaces.patterns().is_empty());
+        assert_eq!(
+            serde_json::to_value(&workspaces).unwrap(),
+            serde_json::json!({ "nohoist": ["x", "x/**"] })
+        );
+        assert_eq!(
+            find_workspace_root(&member),
+            Some(root.path().to_path_buf())
+        );
+
+        let typo = root.path().join("typo");
+        std::fs::create_dir_all(&typo).unwrap();
+        std::fs::write(
+            typo.join("package.json"),
+            r#"{"name":"t","workspaces":{"pacakges":["a"]}}"#,
+        )
+        .unwrap();
+        assert!(crate::PackageJson::from_path(&typo.join("package.json")).is_err());
+    }
 
     #[test]
     fn test_empty_config() {

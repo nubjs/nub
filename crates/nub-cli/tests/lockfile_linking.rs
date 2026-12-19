@@ -1914,3 +1914,41 @@ fn a_yarn_1_resolution_to_a_local_folder_installs_the_folder() {
     project.nub(&["install", "--frozen-lockfile"]);
     assert_eq!(project.load("parent"), "dummy");
 }
+
+/// A Yarn 1 workspace may set only `nohoist` in its own `workspaces`. It is
+/// still a member, and its siblings link to it.
+#[test]
+fn a_yarn_1_member_that_sets_only_nohoist_is_still_a_member() {
+    let registry = Registry::start(&[Package {
+        spec: "parent@1.0.0",
+        source: "module.exports = 'parent'",
+        ..Default::default()
+    }]);
+    let manifest = json!({
+        "name": "root", "version": "1.0.0", "private": true,
+        "workspaces": { "packages": ["a", "b"], "nohoist": ["**/parent"] },
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    for (dir, manifest) in [
+        (
+            "a",
+            json!({ "name": "a", "version": "1.0.0", "dependencies": { "b": "1.0.0" } }),
+        ),
+        (
+            "b",
+            json!({ "name": "b", "version": "1.0.0", "private": true,
+                "workspaces": { "nohoist": ["x", "x/**"] } }),
+        ),
+    ] {
+        std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        project.write(&format!("{dir}/package.json"), &manifest.to_string());
+    }
+    project.write("b/index.js", "module.exports = 'b'");
+    project.nub(&["install", "--frozen-lockfile"]);
+    let member = Project {
+        dir: project.dir.join("a"),
+        home: project.home.clone(),
+    };
+    assert_eq!(member.load("b"), "b");
+}
