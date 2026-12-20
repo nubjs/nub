@@ -45,7 +45,7 @@ pub struct InstallArgs {
     /// resolve against the project root. The global hook runs first
     /// and the local hook (if any) runs second, so local mutations
     /// win on conflicts — matching pnpm's composition order.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    #[usage(long, value_name = "PATH")]
     pub global_pnpmfile: Option<std::path::PathBuf>,
     /// Run no pnpmfile for this install, overriding `ignorePnpmfile`.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
@@ -126,7 +126,7 @@ pub struct InstallArgs {
     /// Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve
     /// against the project root; absolute paths are used as-is. Wins
     /// over the `pnpmfile` setting. A missing file fails the command.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
     /// Prefer cached metadata over revalidation; only hit the network on a miss.
     #[usage(long, conflicts = "--offline")]

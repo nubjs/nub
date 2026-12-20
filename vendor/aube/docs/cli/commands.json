@@ -7306,10 +7306,7 @@
               "required": true,
               "double_dash": "Optional",
               "hide": false
-            },
-            "conflicts": [
-              "--ignore-pnpmfile"
-            ]
+            }
           },
           {
             "name": "ignore-pnpmfile",
@@ -7521,10 +7518,7 @@
               "required": true,
               "double_dash": "Optional",
               "hide": false
-            },
-            "conflicts": [
-              "--ignore-pnpmfile"
-            ]
+            }
           },
           {
             "name": "prefer-offline",
@@ -15625,10 +15619,7 @@
               "required": true,
               "double_dash": "Optional",
               "hide": false
-            },
-            "conflicts": [
-              "--ignore-pnpmfile"
-            ]
+            }
           },
           {
             "name": "ignore-pnpmfile",
@@ -15711,10 +15702,7 @@
               "required": true,
               "double_dash": "Optional",
               "hide": false
-            },
-            "conflicts": [
-              "--ignore-pnpmfile"
-            ]
+            }
           },
           {
             "name": "frozen-lockfile",

@@ -2419,6 +2419,32 @@ mod tests {
         );
     }
 
+    /// pnpm declares no conflict between `--ignore-pnpmfile` and the pnpmfile
+    /// path flags: `=false` runs the named files and `true` runs none.
+    #[test]
+    fn pnpmfile_paths_combine_with_ignore_pnpmfile_either_way() {
+        for ignore in ["--ignore-pnpmfile=false", "--ignore-pnpmfile"] {
+            let argv = [
+                ignore,
+                "--pnpmfile",
+                "h.cjs",
+                "--global-pnpmfile",
+                "g.cjs",
+                "react",
+            ];
+            let (_, add) = parse!(AddCli, "add", &argv);
+            assert!(
+                add.pnpmfile.is_some() && add.global_pnpmfile.is_some(),
+                "add {ignore}"
+            );
+            let (_, up) = parse!(UpdateCli, "up", &argv);
+            assert!(
+                up.pnpmfile.is_some() && up.global_pnpmfile.is_some(),
+                "update {ignore}"
+            );
+        }
+    }
+
     /// The aube args types parse through nub's stamped verb roots with their
     /// upstream spellings intact — spot-checked on the daily drivers
     /// (deeper flag semantics are upstream's tests; this guards the

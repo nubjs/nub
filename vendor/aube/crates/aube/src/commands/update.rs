@@ -73,7 +73,7 @@ pub struct UpdateArgs {
     ///
     /// Mirrors pnpm's `--global-pnpmfile <path>`. The global hook runs
     /// first and the local hook (if any) runs second.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    #[usage(long, value_name = "PATH")]
     pub global_pnpmfile: Option<std::path::PathBuf>,
     /// Run no pnpmfile for this update, overriding `ignorePnpmfile`.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
@@ -116,7 +116,7 @@ pub struct UpdateArgs {
     /// Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve
     /// against the project root; absolute paths are used as-is. Wins
     /// over the `pnpmfile` setting.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
     #[usage(flatten)]
     pub lockfile: crate::cli_args::LockfileArgs,

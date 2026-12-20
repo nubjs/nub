@@ -326,7 +326,7 @@ pub struct AddArgs {
     /// documents alongside `install`. `add` chains an install, and it is
     /// that install which runs the hooks, so these three exist to steer
     /// it rather than to do anything here.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    #[usage(long, value_name = "PATH")]
     pub global_pnpmfile: Option<std::path::PathBuf>,
     /// Run no pnpmfile for this add, overriding `ignorePnpmfile`.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
@@ -391,7 +391,7 @@ pub struct AddArgs {
     /// Mirrors pnpm's `--pnpmfile <path>`; relative paths resolve
     /// against the project root. Like the two flags above it, this
     /// steers the install `add` chains rather than acting here.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
     /// Save the new dependency into the workspace's default catalog.
     ///

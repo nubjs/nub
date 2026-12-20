@@ -505,6 +505,7 @@ fn pnpmfile_honored_under_pnpm_incumbent_without_warning() {
 /// pnpm 10 and 11 name a project's pnpmfiles with the `pnpmfile` setting,
 /// which replaces the default, run `globalPnpmfile` first, and run none
 /// under `ignorePnpmfile` unless `--ignore-pnpmfile=false` says otherwise.
+/// `--ignore-pnpmfile` outranks `--pnpmfile` without refusing the pair.
 /// pnpm 10 also reads all three from `.npmrc`; pnpm 11 reads settings from
 /// YAML only. A named file that is missing fails the install.
 #[test]
@@ -577,6 +578,39 @@ fn pnpmfile_settings_name_the_hooks_a_pnpm_project_runs() {
             "default ",
         ),
         (11, None, "", &["--ignore-pnpmfile"][..], ""),
+        (
+            10,
+            None,
+            "ignore-pnpmfile=true\n",
+            &["--ignore-pnpmfile=false", "--pnpmfile", "a.cjs"][..],
+            "a ",
+        ),
+        (
+            11,
+            Some("ignorePnpmfile: true\n"),
+            "",
+            &[
+                "--ignore-pnpmfile=false",
+                "--pnpmfile",
+                "a.cjs",
+                "--global-pnpmfile",
+                "g.cjs",
+            ][..],
+            "g a ",
+        ),
+        (
+            11,
+            None,
+            "",
+            &[
+                "--ignore-pnpmfile",
+                "--pnpmfile",
+                "a.cjs",
+                "--global-pnpmfile",
+                "g.cjs",
+            ][..],
+            "",
+        ),
     ] {
         let (code, order, out) = ran_with(major, yaml, npmrc_extra, flags);
         assert_eq!(

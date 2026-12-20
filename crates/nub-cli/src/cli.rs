@@ -1519,11 +1519,11 @@ pub enum Command {
         /// Run this pnpmfile instead of the project's own one. Relative
         /// paths resolve against the project root. Naming a path this way
         /// is what loads hooks in a project whose incumbent is not pnpm.
-        #[usage(long, value_name = "PATH", conflicts("--ignore-pnpmfile"))]
+        #[usage(long, value_name = "PATH")]
         pnpmfile: Option<PathBuf>,
 
         /// Run this pnpmfile before the project's own one.
-        #[usage(long, value_name = "PATH", conflicts("--ignore-pnpmfile"))]
+        #[usage(long, value_name = "PATH")]
         global_pnpmfile: Option<PathBuf>,
 
         /// Run no pnpmfile for this install, overriding `ignorePnpmfile`.
