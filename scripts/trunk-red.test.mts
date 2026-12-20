@@ -31,9 +31,14 @@ done
 case "$1 $2" in
   "issue list") [[ -e "$d/body" ]] && echo 977; exit 0 ;;
   "issue view") [[ -e "$d/unreadable" ]] && exit 1; cat "$d/body"; exit 0 ;;
-  "api --paginate") cat "$d/comments"; exit 0 ;;
+  "api --paginate")
+    case "$3" in
+      repos/nubjs/nub/actions/runs/500/attempts/2/jobs*) jq -r "$jqexpr" "$d/jobs.json"; exit $? ;;
+      repos/nubjs/nub/check-runs/*/annotations)
+        jq -r "$jqexpr" "$d/annotations-$(cut -d/ -f5 <<< "$3").json"; exit $? ;;
+      */comments) cat "$d/comments"; exit 0 ;;
+    esac ;;
   "run list") jq -r "$jqexpr" "$d/runs-$wf.json"; exit $? ;;
-  "api graphql") jq -r "$jqexpr" "$d/suite.json"; exit $? ;;
   "issue close"|"issue comment"|"issue create")
     echo "$2" >> "$d/actions"; printf '%s\0' "$body" >> "$d/bodies"; exit 0 ;;
   "label create") exit 0 ;;
@@ -47,7 +52,7 @@ type Scenario = {
   reports?: (string | [string, number])[];
   runs?: Record<string, Run[]>;
   unreadable?: boolean;
-  suite?: Record<string, string[]>;
+  cancelledJobs?: Record<string, string[]>;
 };
 
 const report = ([workflow, runId]: [string, number]) =>
@@ -59,9 +64,10 @@ const cancelled = (databaseId: number) => ({ conclusion: "cancelled", databaseId
 
 // `reports` are [workflow, failed run id] pairs, or raw text; the first is the issue body and
 // the rest its comments. `runs` maps a workflow to its completed runs, newest first; a workflow
-// with no entry makes `gh run list` fail. Omitting `reports` means no issue is open. `suite` maps
-// each cancelled job of the triggering run to its annotations; omitting it makes the query fail.
-function trigger({ event, reports, runs = {}, unreadable = false, suite }: Scenario) {
+// with no entry makes `gh run list` fail. Omitting `reports` means no issue is open.
+// `cancelledJobs` maps each cancelled job of the triggering attempt (run 500, attempt 2) to its
+// annotations; omitting it makes the jobs lookup fail.
+function trigger({ event, reports, runs = {}, unreadable = false, cancelledJobs }: Scenario) {
   const dir = mkdtempSync(join(tmpdir(), "trunk-red-"));
   try {
     writeFileSync(join(dir, "gh"), STUB_GH);
@@ -75,12 +81,14 @@ function trigger({ event, reports, runs = {}, unreadable = false, suite }: Scena
     for (const [wf, list] of Object.entries(runs)) {
       writeFileSync(join(dir, `runs-${wf}.json`), JSON.stringify(list));
     }
-    if (suite) {
-      const nodes = Object.entries(suite).map(([name, messages]) => ({
-        name,
-        annotations: { nodes: messages.map((message) => ({ message })) },
-      }));
-      writeFileSync(join(dir, "suite.json"), JSON.stringify({ data: { node: { checkRuns: { nodes } } } }));
+    if (cancelledJobs) {
+      // A finished job rides along to show only cancelled ones are read.
+      const jobs = [{ id: 9, name: "Lint", conclusion: "success" }];
+      Object.entries(cancelledJobs).forEach(([name, messages], i) => {
+        jobs.push({ id: i + 1, name, conclusion: "cancelled" });
+        writeFileSync(join(dir, `annotations-${i + 1}.json`), JSON.stringify(messages.map((message) => ({ message }))));
+      });
+      writeFileSync(join(dir, "jobs.json"), JSON.stringify({ jobs }));
     }
     const [WORKFLOW, CONCLUSION] = event;
     const result = spawnSync("bash", ["-c", reportStep()], {
@@ -95,7 +103,8 @@ function trigger({ event, reports, runs = {}, unreadable = false, suite }: Scena
         CONCLUSION,
         RUN_URL: "https://github.com/nubjs/nub/actions/runs/500",
         SHA: "0123456789abcdef",
-        SUITE: "CS_test",
+        RUN_ID: "500",
+        ATTEMPT: "2",
       },
     });
     const log = `${result.stdout}${result.stderr}`;
@@ -219,7 +228,7 @@ const CI_CANCELLED: [string, string] = ["CI", "cancelled"];
 void test("a cancelled run is reported when a job timed out, as a red a later green clears", () => {
   const timedOut = trigger({
     event: CI_CANCELLED,
-    suite: { "Test (windows-latest, node 24)": [TIMED_OUT, CANCELED], Lint: [CANCELED] },
+    cancelledJobs: { "Test (windows-latest, node 24)": [TIMED_OUT, CANCELED], "Test (ubuntu-latest, node 24)": [CANCELED] },
   });
   assert.deepEqual(timedOut.actions, ["create"], timedOut.log);
   const [body] = timedOut.bodies;
@@ -231,7 +240,7 @@ void test("a cancelled run is reported when a job timed out, as a red a later gr
 });
 
 void test("a superseded cancelled run, or one whose annotations cannot be read, is not reported", () => {
-  const superseded = trigger({ event: CI_CANCELLED, suite: { Lint: [SUPERSEDED, CANCELED] } });
+  const superseded = trigger({ event: CI_CANCELLED, cancelledJobs: { Test: [SUPERSEDED, CANCELED] } });
   assert.deepEqual(superseded.actions, [], superseded.log);
 
   const unreadable = trigger({ event: CI_CANCELLED, reports: [["CI", 200]] });

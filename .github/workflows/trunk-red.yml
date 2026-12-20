@@ -81,7 +81,8 @@ jobs:
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
           SHA: ${{ github.event.workflow_run.head_sha }}
-          SUITE: ${{ github.event.workflow_run.check_suite_node_id }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         shell: bash
         run: |
           set -euo pipefail
@@ -89,21 +90,24 @@ jobs:
           # A job past its `timeout-minutes` and a job a newer push superseded both end
           # `cancelled`; only the timeout leaves GitHub's "exceeded the maximum execution
           # time" annotation. Skipping every cancelled run hid a Windows test leg that timed
-          # out on main at 4c86f0c60. A run whose annotations cannot be read counts as
-          # superseded, as every cancelled run did before, with a warning on this run.
+          # out on main at 4c86f0c60. The jobs are this attempt's, because a re-run replaces
+          # the timed-out check in the run's check suite. A run whose jobs or annotations
+          # cannot be read counts as superseded, as every cancelled run did before, with a
+          # warning on this run.
           timed_out=""
           if [[ "$CONCLUSION" == "cancelled" ]]; then
-            # shellcheck disable=SC2016  # a GraphQL query: $id is a GraphQL variable
-            if ! timed_out=$(gh api graphql -f id="$SUITE" -f query='
-                query($id: ID!) { node(id: $id) { ... on CheckSuite {
-                  checkRuns(first: 100, filterBy: {conclusions: [CANCELLED]}) {
-                    nodes { name annotations(first: 50) { nodes { message } } } } } } }' \
-                --jq '[.data.node.checkRuns.nodes[]
-                       | select(any(.annotations.nodes[]; .message | test("exceeded the maximum execution time")))
-                       | .name] | join(", ")'); then
-              echo "::warning::could not read the cancelled run's annotations; treating it as superseded"
-              exit 0
-            fi
+            unreadable="::warning::could not read the cancelled run's jobs; treating it as superseded"
+            cancelled_jobs=$(gh api --paginate \
+              "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "cancelled") | "\(.id)\t\(.name)"') \
+              || { echo "$unreadable"; exit 0; }
+            while IFS=$'\t' read -r job name; do
+              [[ -n "$job" ]] || continue
+              hit=$(gh api --paginate "repos/$REPO/check-runs/$job/annotations" \
+                --jq '.[] | select(.message | test("exceeded the maximum execution time")) | .message') \
+                || { echo "$unreadable"; exit 0; }
+              [[ -z "$hit" ]] || timed_out="${timed_out:+$timed_out, }$name"
+            done <<< "$cancelled_jobs"
             if [[ -z "$timed_out" ]]; then
               echo "cancelled, and no job ran past its time limit: superseded, not a verdict"
               exit 0
