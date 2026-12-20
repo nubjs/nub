@@ -2233,7 +2233,7 @@ fn gvs_shareable_source_dep_without_index_errors_loudly() {
 /// SCOPED git/url source the raw path resolves to a nested dir that
 /// never exists, so a relink re-ran `materialize_into` over the already
 /// populated entry and its transitive-dep sibling symlink collided with
-/// EEXIST. The second `link_all` must be a clean cache hit.
+/// EEXIST. The second `link_all` must relink it cleanly.
 #[test]
 fn gvs_off_relinks_scoped_git_source_without_eexist() {
     use aube_lockfile::{GitSource, LocalSource};

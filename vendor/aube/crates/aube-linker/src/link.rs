@@ -236,14 +236,19 @@ impl Linker {
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
             // `file:` directories, tarballs and portals are mutable while
             // their dep_path is intentionally stable (it identifies the
-            // source path, not one generation of its contents). A full
+            // source path, not one generation of its contents). A git
+            // dep_path names a commit, which imports with or without the
+            // output of its `prepare`, as scripts ran for it. A full
             // install has just re-imported them, so replace the existing
             // materialization instead of treating the path-keyed entry as a
             // cache hit. The install-state warm path prevents this work when
             // the source fingerprint is unchanged.
             if matches!(
                 local,
-                LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Portal(_)
+                LocalSource::Directory(_)
+                    | LocalSource::Tarball(_)
+                    | LocalSource::Portal(_)
+                    | LocalSource::Git(_)
             ) {
                 try_remove_entry(&aube_entry);
                 if aube_entry.exists() {
@@ -811,9 +816,13 @@ impl Linker {
                 continue;
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
+            // Replaced for the reasons in `link_all` step 1.
             if matches!(
                 local,
-                LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Portal(_)
+                LocalSource::Directory(_)
+                    | LocalSource::Tarball(_)
+                    | LocalSource::Portal(_)
+                    | LocalSource::Git(_)
             ) {
                 try_remove_entry(&aube_entry);
                 if aube_entry.exists() {

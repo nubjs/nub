@@ -128,9 +128,17 @@ fn reusable_hoisted_placements(
         return Default::default();
     };
     let (current, _) = super::delta::compute_leaf_and_subtree_hashes(graph, patch_hashes, cwd);
+    // A git package's fingerprint names its commit, which imports with or
+    // without the output of its `prepare`, so it vouches for nothing on disk.
+    let is_git = |dep_path: &str| {
+        graph
+            .packages
+            .get(dep_path)
+            .is_some_and(|pkg| matches!(pkg.local_source, Some(aube_lockfile::LocalSource::Git(_))))
+    };
     let unchanged: std::collections::HashSet<String> = current
         .into_iter()
-        .filter(|(dep_path, hash)| prior.get(dep_path) == Some(hash))
+        .filter(|(dep_path, hash)| prior.get(dep_path) == Some(hash) && !is_git(dep_path))
         .map(|(dep_path, _)| dep_path)
         .collect();
     tracing::debug!(

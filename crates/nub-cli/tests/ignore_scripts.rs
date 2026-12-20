@@ -259,6 +259,30 @@ fn an_up_to_date_project_prepares_a_git_dependency_the_flag_turns_on() {
     assert!(prepared(), "{text}");
 }
 
+/// An install that ignores scripts packs a git dependency without its
+/// `prepare`, and both copies are filed under one commit. Outside the global
+/// virtual store, the next install that prepares it has to replace the copy
+/// on disk rather than keep it.
+#[test]
+fn a_git_dependency_prepared_later_replaces_its_unprepared_copy() {
+    for linker in ["isolated", "hoisted"] {
+        let npmrc = format!("node-linker={linker}\n");
+        let app = Project::new("git-local", None, &[("app/.npmrc", &npmrc)]);
+        add_git_dependency(&app, &[]);
+        let prepared = || app.0.join("app/node_modules/prep/index.js").exists();
+        let local = [GIT, ("CI", "true")];
+
+        app.run(&["install"], &local);
+        assert!(prepared(), "{linker}");
+        std::fs::remove_dir_all(app.0.join("app/node_modules")).unwrap();
+        app.run(&["install", "--ignore-scripts"], &local);
+        assert!(!prepared(), "{linker}");
+        let (ran, text) = app.run(&["install"], &local);
+        assert!(ran.contains(&"prepare".to_string()), "{linker}: {text}");
+        assert!(prepared(), "{linker}: {text}");
+    }
+}
+
 #[test]
 fn lifting_the_setting_runs_the_builds_it_skipped() {
     let app = Project::new("lifted", None, &[("app/.npmrc", OFF)]);
