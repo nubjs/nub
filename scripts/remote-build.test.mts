@@ -10,11 +10,11 @@
 //      were real bugs during development.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, chmodSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { parseArgs, jobScript as rawJobScript, instanceCreateArgs, filterSourceFiles, rsyncPushArgs, placementCandidates, isStray, remoteJobCommand, sshArgs, sshCommand, vmKeyPath, bootReason, finishedJobExitCode, readProject, planSync, parsePoll, pollCommand } from "./remote-build.ts";
+import { parseArgs, jobScript as rawJobScript, instanceCreateArgs, filterSourceFiles, rsyncPushArgs, placementCandidates, isStray, remoteJobCommand, sshArgs, sshCommand, vmKeyPath, bootReason, finishedJobExitCode, readProject, planSync, parsePoll, pollCommand, claimVm, execHeld } from "./remote-build.ts";
 
 void test("builders require exactly one valid project ID in the clone's local config", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "nub-builder-"));
@@ -526,4 +526,96 @@ void test("an --attach poll holds back a partial line until the job has finished
   assert.deepEqual(parsePoll("rc=\n"), { rc: "", lines: [] });
   assert.deepEqual(parsePoll("rc=0\none\nlast"), { rc: "0", lines: ["one", "last"] });
   assert.deepEqual(parsePoll("rc=101\none\n"), { rc: "101", lines: ["one"] });
+});
+
+// VM ownership is a BSD lockf flock, so these run where the launcher runs: macOS. CI's
+// remote-build-launcher job runs this file on macOS; test:scripts' Ubuntu leg skips them.
+const noLockf = process.platform === "darwin" ? false : "VM ownership uses BSD lockf, which only macOS ships";
+const remoteBuild = new URL("./remote-build.ts", import.meta.url).href;
+
+// A separate process that claims `dir`, prints `owned` or `held: <owner>`, then keeps what it
+// got until the file `release` exists.
+function claimant(dir: string, release: string) {
+  const code = `
+    import { existsSync } from "node:fs";
+    import { claimVm } from ${JSON.stringify(remoteBuild)};
+    const r = await claimVm(${JSON.stringify(dir)});
+    console.log(r && "hold" in r ? "owned" : "held: " + (r ? r.heldBy : "no directory"));
+    const wait = setInterval(() => {
+      if (!existsSync(${JSON.stringify(release)})) return;
+      clearInterval(wait);
+      if (r && "hold" in r) r.release();
+    }, 20);
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["ignore", "pipe", "inherit"] });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  return { child, exited, line: firstLine(child) };
+}
+
+function firstLine(child: ChildProcess) {
+  return new Promise<string>((resolve, reject) => {
+    let out = "";
+    child.stdout!.on("data", (d) => {
+      out += d;
+      if (out.includes("\n")) resolve(out.slice(0, out.indexOf("\n")));
+    });
+    child.once("exit", (code) => reject(new Error(`claimant exited ${code} before reporting: ${out}`)));
+  });
+}
+
+// A released lock is free once lockf notices its pipe closed, which takes a moment.
+async function claimWithin(dir: string, ms = 5_000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const r = await claimVm(dir);
+    if (r && "hold" in r) return r;
+    if (Date.now() > deadline) assert.fail(`${dir} still not free after ${ms}ms: ${JSON.stringify(r)}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+void test("one process owns a VM at a time, however many claim it at once", { skip: noLockf }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "nub-owner-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const release = join(dir, "release");
+  const claimants = Array.from({ length: 8 }, () => claimant(dir, release));
+  t.after(() => claimants.forEach((c) => c.child.kill("SIGKILL")));
+  const lines = await Promise.all(claimants.map((c) => c.line));
+  assert.equal(lines.filter((l) => l === "owned").length, 1, lines.join("\n"));
+  for (const l of lines.filter((l) => l !== "owned")) assert.match(l, /^held: (pid \d+, since \S+|another process)$/);
+  writeFileSync(release, "");
+  await Promise.all(claimants.map((c) => c.exited));
+  (await claimWithin(dir)).release();
+});
+
+void test("a VM's owner dying frees it, with nothing left to clear", { skip: noLockf }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "nub-owner-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const owner = claimant(dir, join(dir, "never"));
+  t.after(() => owner.child.kill("SIGKILL"));
+  assert.equal(await owner.line, "owned");
+  const refused = await claimVm(dir);
+  assert.ok(refused && "heldBy" in refused && refused.heldBy.startsWith(`pid ${owner.child.pid},`), JSON.stringify(refused));
+  owner.child.kill("SIGKILL");
+  await owner.exited;
+  (await claimWithin(dir)).release();
+  assert.equal(await claimVm(join(dir, "deleted-with-its-vm")), undefined);
+});
+
+// The delete in --attach and --reap runs with the owner's pipe passed in, so a launcher killed
+// mid-delete cannot hand the VM to a second collector, whose delete would be a second request.
+void test("a delete started by a VM's owner keeps it owned until the delete returns", { skip: noLockf }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "nub-owner-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const owner = await claimVm(dir);
+  assert.ok(owner && "hold" in owner);
+  const done = join(dir, "done");
+  // Stands in for the delete; it also ends when the test's directory is cleaned up.
+  const deleting = execHeld("/bin/sh", ["-c", 'while [ ! -e "$0" ] && [ -d "$1" ]; do sleep 0.05; done', done, dir], owner.hold, 30_000);
+  owner.release();
+  const during = await claimVm(dir);
+  assert.ok(during && "heldBy" in during, `the delete in flight still owns the VM: ${JSON.stringify(during)}`);
+  writeFileSync(done, "");
+  await deleting;
+  (await claimWithin(dir)).release();
 });

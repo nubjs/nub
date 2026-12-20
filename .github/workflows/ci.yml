@@ -1977,10 +1977,30 @@ jobs:
           node-version: "24"
       - run: node --test tests/runner/nubr-script.test.mjs
 
+  # scripts/remote-build.ts takes each builder VM's ownership with BSD lockf, which macOS ships
+  # and Ubuntu does not, so test:scripts' Ubuntu leg skips those tests. This runs the file where
+  # the launcher runs. No gcloud, Lowkey or VM: the tests use temp directories and child processes.
+  remote-build-launcher:
+    name: Remote-build launcher (macos-15)
+    needs: matrix-plan
+    if: (github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full') && (needs.matrix-plan.outputs.run_scripts == 'true')
+    runs-on: macos-15
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
+        with:
+          node-version: "24"
+      - run: node --test scripts/remote-build.test.mts
+
   ci-gate:
     name: CI gate
     if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full')
-    needs: [matrix-plan, check, clippy, embed-runtime, windows-embed-roundtrip, compile-code-cache, native-web-worker, test, pnp, fmt, types-fixtures, test262, docs-links, site-build, oxc-lockstep, version-consistency, target-gc, build-slots, nubr-script]
+    needs: [matrix-plan, check, clippy, embed-runtime, windows-embed-roundtrip, compile-code-cache, native-web-worker, test, pnp, fmt, types-fixtures, test262, docs-links, site-build, oxc-lockstep, version-consistency, target-gc, build-slots, nubr-script, remote-build-launcher]
     runs-on: ubuntu-latest
     steps:
       - name: Verify no required job failed

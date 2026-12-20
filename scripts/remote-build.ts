@@ -54,6 +54,7 @@ import { randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
@@ -95,6 +96,8 @@ const IMAGE_FAMILY = "nub-builder";
 // Declared up here rather than beside the detached-mode code because HELP interpolates it,
 // and HELP is evaluated at module load (a later `const` would be a TDZ ReferenceError).
 const EX_STILL_RUNNING = 75;
+// `--attach` refused because another process already owns the VM (sysexits' EX_UNAVAILABLE).
+const EX_OWNED = 69;
 const LABEL = "nub-builder";
 // Ubuntu 24.04 is the base for the golden image; c3-standard-8 matches the box the
 // cross-build was proven on. 50 GB is a floor, not a preference: the dev-loop target dir
@@ -162,6 +165,7 @@ Options:
   --attach <name>    Stream + poll a --detach'd job; deletes the VM when it finishes.
                      Exits ${EX_STILL_RUNNING} if still running — just call it again.
                      Once finished, exits with the job's own code; a job's own ${EX_STILL_RUNNING} exits 1.
+                     Exits ${EX_OWNED} without attaching while another --attach owns the VM.
 
 Driving this from an agent harness? Use --detach/--attach. A foreground run is SIGKILLed at
 the harness timeout (10 min max, 2 min default), which no signal handler can catch, so the
@@ -266,22 +270,40 @@ export function parseArgs(argv: string[]) {
 
 // Keyward starts gcloud with an empty configuration. Each zonal command
 // supplies its own zone; every command targets the same project.
-async function gcloud(reason: string, args: string[], timeoutMs = 180_000) {
+async function gcloud(reason: string, args: string[], timeoutMs = 180_000, hold?: Writable) {
   // --quiet: with no terminal to answer it, a yes/no question from gcloud would wait out the timeout.
   const full = ["--reason", `nub remote-build: ${reason}`, "--", "gcloud", ...args, "--project", project, "--quiet"];
   try {
-    const { stdout } = await execFileAsync("keyward", full, {
-      maxBuffer: 64 * 1024 * 1024,
-      // Almost no gcloud call here should ever take minutes; without this a hung API call
-      // hangs the whole run, and for the bake there is no server-side backstop to end it.
-      // The one documented exception passes its own budget: `images create` (see the bake).
-      timeout: timeoutMs,
-    });
+    // Almost no gcloud call here should ever take minutes; without the timeout a hung API call
+    // hangs the whole run, and for the bake there is no server-side backstop to end it.
+    // The one documented exception passes its own budget: `images create` (see the bake).
+    const { stdout } = hold
+      ? await execHeld("keyward", full, hold, timeoutMs)
+      : await execFileAsync("keyward", full, { maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs });
     return stdout.trim();
   } catch (e: any) {
     if (e?.code === "ENOENT") throw new Error("remote-build: keyward is not on PATH; every gcloud call runs through it.");
     throw e;
   }
+}
+
+// execFile, with `hold` duplicated into the child as fd 3, so the pipe stays open until the child
+// exits even if this process dies first. keyward supervises gcloud to its end and closes no
+// inherited descriptor, so a delete run this way holds its VM's ownership (claimVm) until gcloud
+// returns.
+export function execHeld(cmd: string, args: string[], hold: Writable, timeout: number): Promise<{ stdout: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe", hold], timeout });
+    let stdout = "";
+    let stderr = "";
+    child.stdout!.on("data", (d) => (stdout += d));
+    child.stderr!.on("data", (d) => (stderr += d));
+    child.on("error", reject);
+    child.on("close", (code, signal) => {
+      if (code === 0) resolve({ stdout });
+      else reject(Object.assign(new Error(`${cmd} exited ${code ?? signal}: ${stderr.trim()}`), { code, stdout, stderr }));
+    });
+  });
 }
 
 function sh(cmd: string, args: string[], opts: Record<string, unknown> = {}) {
@@ -336,6 +358,63 @@ function makeVmKey(name: string) {
 
 function dropVmKey(name: string) {
   rmSync(vmDir(project, name), { recursive: true, force: true });
+}
+
+// ONE OWNER PER VM. Collecting a job ends in deleting its VM, so two collectors on one VM send it
+// two deletes: an --attach loop that outlived the call that started it did exactly that beside a
+// second collector. Ownership is a flock on `owner.lock` in the VM's state directory, taken with
+// lockf as the upload slots are. lockf runs a shell that waits on its stdin, a pipe from this
+// process, and the kernel closes that pipe when this process ends however it ends (SIGKILL
+// included), so the lock goes with its owner and no owner is ever stale. The directory is deleted
+// with the VM, while held: a later claim then finds no directory, and none waits on the old file.
+export type VmOwnership = { hold: Writable; release: () => void };
+
+// The ownership, `{ heldBy }` naming the current owner, or undefined when the directory is gone.
+export function claimVm(dir: string): Promise<VmOwnership | { heldBy: string } | undefined> {
+  if (!existsSync(dir)) return Promise.resolve(undefined);
+  const owner = join(dir, "owner");
+  return new Promise((resolve, reject) => {
+    const child = spawn("lockf", ["-k", "-t", "0", join(dir, "owner.lock"), "/bin/sh", "-c", "echo owned && exec cat >/dev/null"], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    let owned = false;
+    child.on("error", (e: Error) =>
+      reject(
+        (e as NodeJS.ErrnoException).code === "ENOENT"
+          ? new Error("remote-build: lockf is not on PATH; VM ownership is taken with it (macOS ships /usr/bin/lockf).")
+          : e,
+      ),
+    );
+    child.stderr.on("data", (d) => (err += d));
+    child.stdout.on("data", (d) => {
+      out += d;
+      if (owned || !out.includes("owned\n")) return;
+      owned = true;
+      writeFileSync(owner, `pid ${process.pid}, since ${new Date().toISOString()}\n`);
+      // Held for this process's life, without keeping it alive.
+      child.unref();
+      for (const s of [child.stdin, child.stdout, child.stderr]) (s as (Writable | Readable) & { unref(): void }).unref();
+      // destroy, not end: the pipe is a socketpair, and end() shuts it down for every
+      // process holding it, a delete holding it through execHeld included. Closing only
+      // this process's descriptor leaves the lock with whoever still holds one.
+      resolve({ hold: child.stdin, release: () => child.stdin.destroy() });
+    });
+    // `close`, not `exit`: lockf's stderr may still be in flight when it exits.
+    child.on("close", (code) => {
+      if (owned) return;
+      child.stdin.destroy();
+      if (code === 75 && /already locked/.test(err)) {
+        let heldBy = "another process";
+        try {
+          heldBy = readFileSync(owner, "utf8").trim() || heldBy;
+        } catch {}
+        resolve({ heldBy });
+      } else if (!existsSync(dir)) resolve(undefined);
+      else reject(new Error(`remote-build: could not take ownership of ${dir}: lockf exited ${code}: ${err.trim()}`));
+    });
+  });
 }
 
 async function instanceIp(name: string, zone: string) {
@@ -457,10 +536,11 @@ async function createInstance(
 
 // Every teardown path comes through here, so this is where a VM's key is deleted too. A
 // failed delete keeps the key: the VM is still up until its TTL, and a re-run of --attach
-// needs the key to try the delete again.
-async function deleteInstance(name: string, zone: string) {
+// needs the key to try the delete again. `hold` is the caller's ownership of the VM (claimVm),
+// which the delete then keeps until gcloud returns, even if this process is killed meanwhile.
+async function deleteInstance(name: string, zone: string, hold?: Writable) {
   try {
-    await gcloud(`delete the VM ${name}`, ["compute", "instances", "delete", name, "--zone", zone, "--quiet"]);
+    await gcloud(`delete the VM ${name}`, ["compute", "instances", "delete", name, "--zone", zone, "--quiet"], 180_000, hold);
     dropVmKey(name);
     return true;
   } catch (e: any) {
@@ -1016,6 +1096,28 @@ async function attachToJob(a: ReturnType<typeof parseArgs>, name: string) {
         `in another project or on another machine, or has already been collected or reaped.`,
     );
   }
+  const owner = await claimVm(vmDir(project, name));
+  if (!owner) throw new Error(`remote-build: ${name} has already been collected or reaped.`);
+  if ("heldBy" in owner) {
+    process.stderr.write(
+      `remote-build: not attaching: another --attach owns ${name} (${owner.heldBy}). ` +
+        `Collecting a job ends in deleting its VM, so one collector at a time owns it; ` +
+        `attach again once that one has exited.\n`,
+    );
+    return EX_OWNED;
+  }
+  try {
+    return await collectJob(a, name, owner.hold);
+  } finally {
+    owner.release();
+  }
+}
+
+async function collectJob(a: ReturnType<typeof parseArgs>, name: string, hold: Writable) {
+  // An --attach whose launcher has gone (its call cancelled or killed) stops at the next poll,
+  // releasing the VM to whoever attaches next rather than collecting for nobody.
+  const parent = process.ppid;
+  const key = vmKeyPath(project, name);
   const zone = await findZone(name);
   const ip = await instanceIp(name, zone);
   const t0 = Date.now();
@@ -1044,10 +1146,14 @@ async function attachToJob(a: ReturnType<typeof parseArgs>, name: string) {
       // `--keep` is documented as "do not delete the VM on exit" for post-mortem debugging;
       // it has to reach THIS delete too, or `--attach <name> --keep` destroys the very box
       // the operator asked to preserve.
-      if (!a.keep) await deleteInstance(name, zone);
+      if (!a.keep) await deleteInstance(name, zone, hold);
       // A kept VM doesn't need its offset once the job has finished.
       rmSync(seenFile, { force: true });
       return exit;
+    }
+    if (process.ppid !== parent) {
+      process.stdout.write(`remote-build: the process that started this --attach has exited; releasing ${name}, VM kept.\n`);
+      return EX_STILL_RUNNING;
     }
     if (Date.now() - t0 > ATTACH_WINDOW_MS) {
       process.stdout.write(
@@ -1216,7 +1322,11 @@ async function reap(all: boolean) {
   for (const dir of existsSync(root) ? readdirSync(root, { withFileTypes: true }) : []) {
     if (!dir.isDirectory() || listed.has(dir.name)) continue;
     const st = statSync(join(root, dir.name), { throwIfNoEntry: false });
-    if (st && now - st.mtimeMs > maxAgeMs) dropVmKey(dir.name);
+    if (!st || now - st.mtimeMs <= maxAgeMs) continue;
+    const owner = await claimVm(join(root, dir.name));
+    if (owner && "heldBy" in owner) continue;
+    dropVmKey(dir.name);
+    owner?.release();
   }
   const skipped = rows.length - targets.length;
   if (skipped) {
@@ -1229,12 +1339,25 @@ async function reap(all: boolean) {
     process.stdout.write("remote-build: no stray builder VMs.\n");
     return { deleted: 0, failed: 0 };
   }
+  let deleted = 0;
   let failed = 0;
   for (const [name, zone] of targets) {
+    // A VM an --attach here owns is that collector's to delete: a second delete is what
+    // ownership exists to prevent. Only this machine's VMs have a state directory to own.
+    const owner = await claimVm(vmDir(project, name));
+    if (owner && "heldBy" in owner) {
+      process.stdout.write(`remote-build: skipping ${name}: an --attach owns it (${owner.heldBy})\n`);
+      continue;
+    }
     process.stdout.write(`remote-build: deleting stray ${name} (${zone})\n`);
-    if (!(await deleteInstance(name, zone))) failed++;
+    try {
+      if (await deleteInstance(name, zone, owner?.hold)) deleted++;
+      else failed++;
+    } finally {
+      owner?.release();
+    }
   }
-  return { deleted: targets.length - failed, failed };
+  return { deleted, failed };
 }
 
 // The golden image is what makes this a go-to tool rather than a ceremony: a bare Ubuntu

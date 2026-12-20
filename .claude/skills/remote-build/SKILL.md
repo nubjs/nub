@@ -39,7 +39,10 @@ SIGKILLed at the harness timeout — two minutes by default, ten at most — and
 caught, so layer 1 never runs and the VM leaks until its server-side TTL. Measured twice: a cold
 clippy killed at 2m13s, then again at 10m, each orphaning a builder. `--attach` polls in bounded
 windows and exits **75** for "still running, call again"; re-run it until it returns anything else:
-the job's own exit code, or 1 for a job that itself exited 75.
+the job's own exit code, or 1 for a job that itself exited 75. It exits **69** without attaching
+while another `--attach` owns the VM: collecting ends in deleting the VM, so one collector at a time
+holds it, and the one already attached finishes the job. An `--attach` whose caller has gone (a
+cancelled or killed tool call) lets go of the VM at its next poll and leaves it running.
 
 ## Build project
 
