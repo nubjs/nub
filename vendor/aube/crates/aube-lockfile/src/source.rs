@@ -547,7 +547,30 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
     } else {
         return None;
     };
-    Some((url, committish, subpath))
+    Some((correct_scp_like_ssh_url(url), committish, subpath))
+}
+
+/// pnpm's `correctUrl`: in `ssh://git@host:owner/repo.git` the colon starts an
+/// SCP-style path, but git reads it as a port and dials host `git@host:owner`.
+/// npm's own docs use this form (`git+ssh://git@github.com:npm/cli.git`). A
+/// colon followed only by digits is a real port and is kept.
+fn correct_scp_like_ssh_url(url: String) -> String {
+    let Some(rest) = url.strip_prefix("ssh://") else {
+        return url;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    // An IPv6 literal's own colons sit inside its brackets.
+    let host = host.rsplit_once(']').map_or(host, |(_, after)| after);
+    match host.rsplit_once(':') {
+        Some((_, port)) if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) => {
+            let colon = authority.rfind(':').expect("host holds a colon");
+            format!("ssh://{}/{}", &authority[..colon], &rest[colon + 1..])
+        }
+        _ => url,
+    }
 }
 
 /// `user/repo` — a single `/`, both segments non-empty, ASCII
@@ -1082,6 +1105,27 @@ mod tests {
         // `user@host:repo.git` is scp form (handled or rejected above);
         // the bare-shorthand branch must not pick it up.
         assert!(parse_git_spec("user@host:repo.git").is_none());
+    }
+
+    #[test]
+    fn ssh_url_with_scp_style_path_uses_a_slash() {
+        let (url, committish, _) =
+            parse_git_spec("git+ssh://git@github.com:npm/cli.git#v1.0.27").unwrap();
+        assert_eq!(url, "ssh://git@github.com/npm/cli.git");
+        assert_eq!(committish.as_deref(), Some("v1.0.27"));
+        assert!(parse_hosted_git(&url).is_some());
+
+        let (url, _, _) =
+            parse_git_spec("git+ssh://git@git.example.com:group/sub/repo.git").unwrap();
+        assert_eq!(url, "ssh://git@git.example.com/group/sub/repo.git");
+        let (url, _, _) = parse_git_spec("ssh://git@git.example.com:group/repo.git").unwrap();
+        assert_eq!(url, "ssh://git@git.example.com/group/repo.git");
+
+        let (url, _, _) =
+            parse_git_spec("git+ssh://git@git.example.com:2222/group/repo.git").unwrap();
+        assert_eq!(url, "ssh://git@git.example.com:2222/group/repo.git");
+        let (url, _, _) = parse_git_spec("git+ssh://git@[::1]/group/repo.git").unwrap();
+        assert_eq!(url, "ssh://git@[::1]/group/repo.git");
     }
 
     #[test]
