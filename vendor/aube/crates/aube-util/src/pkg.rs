@@ -23,6 +23,47 @@ pub fn override_version_applies_to_catalog_reference(
     req.is_none_or(|req| req == catalog_spec)
 }
 
+/// Whether an override selector's version part (`foo@<req>`, or `None` for a
+/// bare `foo`) applies to a dependency declared as `declared`.
+///
+/// pnpm's `isIntersectingRange`: the selector applies when some version could
+/// satisfy both, so `foo@>=7.5.0` applies to `^7.0.0` and not to `<7`. An
+/// `npm:`/`jsr:` alias is judged by its own range. A selector or a declared
+/// range that does not parse leaves the override applying, since dropping an
+/// override silently is the worse mistake. Resolution and the frozen-lockfile
+/// check both decide through this one function, as they do for a `catalog:`
+/// reference through [`override_version_applies_to_catalog_reference`].
+pub fn override_version_applies(req: Option<&str>, declared: &str) -> bool {
+    let Some(req) = req else {
+        return true;
+    };
+    let Ok(selector) = aube_semver::parse_range(req) else {
+        return true;
+    };
+    let declared = strip_alias_prefix(declared);
+    if let Ok(version) = node_semver::Version::parse(declared) {
+        return selector.satisfies_node(&version);
+    }
+    let Ok(declared) = aube_semver::parse_range(declared) else {
+        return true;
+    };
+    declared.intersects(&selector)
+}
+
+/// The trailing `@<version>` of an `npm:<name>@<version>` or
+/// `jsr:<name>@<version>` alias spec; any other spec unchanged.
+pub fn strip_alias_prefix(range: &str) -> &str {
+    for prefix in ["npm:", "jsr:"] {
+        if let Some(rest) = range.strip_prefix(prefix) {
+            return match rest.rfind('@') {
+                Some(at) if at > 0 => &rest[at + 1..],
+                _ => rest,
+            };
+        }
+    }
+    range
+}
+
 pub fn is_npm_spec(spec: &str) -> bool {
     spec.starts_with("npm:")
 }
@@ -162,6 +203,23 @@ mod tests {
         assert!(is_catalog_spec("catalog:"));
         assert!(is_catalog_spec("catalog:default"));
         assert!(!is_catalog_spec("cat:foo"));
+    }
+
+    #[test]
+    fn override_version_applies_when_the_ranges_intersect() {
+        let applies = |req, declared| override_version_applies(Some(req), declared);
+        assert!(applies(">=7.5.0", "^7.0.0"), "7.8.x satisfies both");
+        assert!(applies("<2", "^1.0.0"));
+        assert!(applies(">=1.2.0", "1.2.3"));
+        assert!(!applies(">=8", "^6.0.0"));
+        assert!(!applies(">=7.5.0", "<7"));
+        assert!(!applies(">=2.0.0", "1.2.3"));
+        assert!(!applies("<3.0.5", ">3.0.5"));
+        assert!(applies(">=3.0.5", ">3.0.5"));
+        assert!(!applies(">=7 <9", "npm:@scope/pkg@6.0.9-patched.1"));
+        assert!(applies(">=6", "npm:@scope/pkg@^6.1.0"));
+        assert!(override_version_applies(None, "^1.0.0"));
+        assert!(applies("^1", "latest"), "an unparsable declared range");
     }
 
     fn alias(name: &'static str, range: &'static str) -> WorkspaceSpec<'static> {

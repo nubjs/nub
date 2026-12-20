@@ -10,6 +10,11 @@
 //!
 //! Invalid or unparseable keys are silently dropped at parse time so
 //! the resolver hot loop never has to deal with them.
+//!
+//! The resolver applies overrides through this module, and the
+//! frozen-lockfile drift check in aube-lockfile, which the resolver
+//! depends on, asks it which override resolution applied. One module
+//! means one answer to which key claims a dependency and which wins.
 
 use std::collections::BTreeMap;
 
@@ -225,9 +230,8 @@ pub struct AncestorFrame<'a> {
 
 /// Test a rule against a target task plus its ancestor chain. The
 /// target's version constraint (if any) is matched against
-/// `task_range` via true range intersection (`range_could_satisfy`),
-/// mirroring pnpm's `semver.intersects` — the override fires whenever
-/// the declared range could resolve to a version the selector covers.
+/// `task_range` by [`crate::pkg::override_version_applies`], the
+/// check the frozen-lockfile drift test runs too.
 pub fn matches(
     rule: &OverrideRule,
     task_name: &str,
@@ -237,16 +241,14 @@ pub fn matches(
     if rule.target.name != task_name {
         return false;
     }
-    if let Some(ref req) = rule.target.version_req
-        && !range_could_satisfy(task_range, req)
-    {
+    if !crate::pkg::override_version_applies(rule.target.version_req.as_deref(), task_range) {
         return false;
     }
     match_parent_chain(&rule.parents, ancestors)
 }
 
 /// [`matches`] for a dependency declared as a `catalog:` reference; see
-/// [`aube_util::pkg::override_version_applies_to_catalog_reference`].
+/// [`crate::pkg::override_version_applies_to_catalog_reference`].
 pub fn matches_catalog_reference(
     rule: &OverrideRule,
     task_name: &str,
@@ -254,7 +256,7 @@ pub fn matches_catalog_reference(
     ancestors: &[AncestorFrame<'_>],
 ) -> bool {
     rule.target.name == task_name
-        && aube_util::pkg::override_version_applies_to_catalog_reference(
+        && crate::pkg::override_version_applies_to_catalog_reference(
             rule.target.version_req.as_deref(),
             catalog_spec,
         )
@@ -315,34 +317,79 @@ fn version_in_req(version: &str, req: &str) -> bool {
     r.satisfies_node(&v)
 }
 
-/// Does the task's declared range overlap the selector req? This is a
-/// true range intersection — "is there any version satisfying both the
-/// declared range and the selector range" — matching pnpm's
-/// `isIntersectingRange` (`semver.intersects`) in
-/// `createVersionsOverrider`. A range-selector override fires whenever
-/// the declared range *could resolve* to a version the selector covers,
-/// even when the declared range's lower bound sits below the selector
-/// (e.g. declared `^7.0.0` vs selector `>=7.5.0`: 7.8.4 satisfies both,
-/// so the override applies — a security/compat downgrade keyed on the
-/// range no longer silently drops).
-///
-/// For a selector req we can't parse as a range we return `true`
-/// (overriding too aggressively beats silently ignoring); for a task
-/// range we can't parse we also don't block the override.
-fn range_could_satisfy(task_range: &str, req: &str) -> bool {
-    let Ok(selector) = aube_semver::parse_range(req) else {
-        return true;
-    };
-    // A concrete pinned version as the task range: membership in the
-    // selector is the intersection question.
-    if let Ok(v) = node_semver::Version::parse(task_range) {
-        return selector.satisfies_node(&v);
+/// Find the best-matching override rule for a task and return its
+/// replacement spec (cloned). "Best" means most specific: we score
+/// each matching rule by `non_wildcard_parents * 2 +
+/// (target_version_req ? 1 : 0)` and take the max, so `a>b>c` beats
+/// `b>c` beats `c`, and a version-qualified `c@<2` beats a bare `c`.
+/// Wildcard `**` parent segments don't inflate the score — `**/foo`
+/// is semantically equivalent to a bare `foo` and shouldn't
+/// out-rank a more specific `foo@<2`. Among equally specific rules the
+/// last in [`compile`]'s order (the manifest's key order) wins.
+pub fn pick_override_spec(
+    rules: &[OverrideRule],
+    task_name: &str,
+    task_range: &str,
+    ancestors: &[(String, String)],
+) -> Option<String> {
+    pick_best(rules, ancestors, |r, frames| {
+        matches(r, task_name, task_range, frames)
+    })
+}
+
+/// [`pick_override_spec`] for a dependency declared as `catalog_spec`
+/// (`catalog:` / `catalog:<name>`), matched the way pnpm matches it: against
+/// the reference text, before the catalog is consulted. See
+/// [`matches_catalog_reference`].
+pub fn pick_catalog_override_spec(
+    rules: &[OverrideRule],
+    task_name: &str,
+    catalog_spec: &str,
+    ancestors: &[(String, String)],
+) -> Option<String> {
+    pick_best(rules, ancestors, |r, frames| {
+        matches_catalog_reference(r, task_name, catalog_spec, frames)
+    })
+}
+
+fn pick_best(
+    rules: &[OverrideRule],
+    ancestors: &[(String, String)],
+    is_match: impl Fn(&OverrideRule, &[AncestorFrame<'_>]) -> bool,
+) -> Option<String> {
+    let frames: Vec<AncestorFrame<'_>> = ancestors
+        .iter()
+        .map(|(n, v)| AncestorFrame {
+            name: n,
+            version: v,
+        })
+        .collect();
+    rules
+        .iter()
+        .filter(|r| is_match(r, &frames))
+        .max_by_key(|r| {
+            let named_parents = r.parents.iter().filter(|p| !p.is_wildcard()).count();
+            named_parents * 2 + usize::from(r.target.version_req.is_some())
+        })
+        .map(|r| r.replacement.clone())
+}
+
+/// The override resolution applies to a root importer's direct dependency
+/// declared as `spec`, which the lockfile records as that dependency's
+/// specifier: [`pick_catalog_override_spec`] for a `catalog:` reference,
+/// [`pick_override_spec`] otherwise, with no ancestors.
+pub fn pick_root_override_spec(rules: &[OverrideRule], name: &str, spec: &str) -> Option<String> {
+    if crate::pkg::is_catalog_spec(spec) {
+        pick_catalog_override_spec(rules, name, spec, &[])
+    } else {
+        pick_override_spec(rules, name, spec, &[])
     }
-    let Ok(declared) = aube_semver::parse_range(task_range) else {
-        // Couldn't make sense of task_range. Don't block the override.
-        return true;
-    };
-    declared.intersects(&selector)
+}
+
+/// The package an override key targets, ancestor chains included
+/// (`parent>foo`, `**/foo` and `parent/foo@^1` all target `foo`).
+pub fn target_name(key: &str) -> Option<String> {
+    parse_key(key).map(|(_, target)| target.name)
 }
 
 #[cfg(test)]
@@ -495,6 +542,17 @@ mod tests {
     }
 
     #[test]
+    fn target_name_reads_through_ancestor_chains() {
+        assert_eq!(target_name("parent>foo").as_deref(), Some("foo"));
+        assert_eq!(target_name("**/foo").as_deref(), Some("foo"));
+        assert_eq!(
+            target_name("parent/@scope/foo@>1.0.0").as_deref(),
+            Some("@scope/foo")
+        );
+        assert_eq!(target_name("foo>**"), None);
+    }
+
+    #[test]
     fn bare_name_rule_matches_anywhere() {
         let r = rule("foo", "1.0.0");
         assert!(matches(&r, "foo", "^1", &[]));
@@ -587,17 +645,5 @@ mod tests {
         let r = rule("a>**>c", "1.0.0");
         let ancestors = [anc("a", "1.0.0"), anc("x", "1.0.0"), anc("b", "1.0.0")];
         assert!(matches(&r, "c", "^1", &ancestors));
-    }
-
-    #[test]
-    fn range_intersection_overlap_and_disjoint() {
-        // Overlapping ranges intersect; disjoint ones don't — the core
-        // of pnpm-compatible range-selector matching.
-        assert!(range_could_satisfy("^7.0.0", ">=7.5.0")); // overlap above lower bound
-        assert!(range_could_satisfy("^1.0.0", "<2")); // classic
-        assert!(range_could_satisfy("1.2.3", ">=1.2.0")); // concrete version in range
-        assert!(!range_could_satisfy("^6.0.0", ">=8")); // disjoint
-        assert!(!range_could_satisfy("^3.0.0", "<2")); // disjoint
-        assert!(!range_could_satisfy("1.2.3", ">=2.0.0")); // concrete version outside
     }
 }

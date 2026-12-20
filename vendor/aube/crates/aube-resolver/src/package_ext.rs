@@ -1,74 +1,8 @@
-use crate::semver_util::{normalize_range, strip_alias_prefix, version_satisfies};
-use crate::{FxHashMap, PackageExtension, override_rule};
+use crate::semver_util::{normalize_range, version_satisfies};
+use crate::{FxHashMap, PackageExtension};
 use aube_lockfile::LockfileGraph;
+pub(crate) use aube_util::overrides::{pick_catalog_override_spec, pick_override_spec};
 use std::collections::BTreeMap;
-
-/// Find the best-matching override rule for a task and return its
-/// replacement spec (cloned). "Best" means most specific: we score
-/// each matching rule by `non_wildcard_parents * 2 +
-/// (target_version_req ? 1 : 0)` and take the max, so `a>b>c` beats
-/// `b>c` beats `c`, and a version-qualified `c@<2` beats a bare `c`.
-/// Wildcard `**` parent segments don't inflate the score — `**/foo`
-/// is semantically equivalent to a bare `foo` and shouldn't
-/// out-rank a more specific `foo@<2`. Ties break on rule insertion
-/// order (stable `iter()` over a `Vec`), which reflects the
-/// manifest's BTreeMap ordering after pnpm/yarn precedence merging.
-pub(crate) fn pick_override_spec(
-    rules: &[override_rule::OverrideRule],
-    task_name: &str,
-    task_range: &str,
-    ancestors: &[(String, String)],
-) -> Option<String> {
-    // When the task range is an `npm:`/`jsr:` alias, the trailing
-    // `@<version>` — not the raw alias string — is what should
-    // participate in a selector's version-range check. Without this
-    // normalization, the matcher's `range_could_satisfy` never
-    // parses the raw `npm:@scope/pkg@6.0.9-patched.1` as a semver,
-    // hits its "probably matches" fallback, and fires overrides
-    // whose version req (`>=7 <9`) the real version doesn't satisfy.
-    // Reported in #174.
-    let effective_range = strip_alias_prefix(task_range);
-    pick_best(rules, ancestors, |r, frames| {
-        override_rule::matches(r, task_name, effective_range, frames)
-    })
-}
-
-/// [`pick_override_spec`] for a dependency declared as `catalog_spec`
-/// (`catalog:` / `catalog:<name>`), matched the way pnpm matches it: against
-/// the reference text, before the catalog is consulted. See
-/// [`override_rule::matches_catalog_reference`].
-pub(crate) fn pick_catalog_override_spec(
-    rules: &[override_rule::OverrideRule],
-    task_name: &str,
-    catalog_spec: &str,
-    ancestors: &[(String, String)],
-) -> Option<String> {
-    pick_best(rules, ancestors, |r, frames| {
-        override_rule::matches_catalog_reference(r, task_name, catalog_spec, frames)
-    })
-}
-
-fn pick_best(
-    rules: &[override_rule::OverrideRule],
-    ancestors: &[(String, String)],
-    is_match: impl Fn(&override_rule::OverrideRule, &[override_rule::AncestorFrame<'_>]) -> bool,
-) -> Option<String> {
-    let frames: Vec<override_rule::AncestorFrame<'_>> = ancestors
-        .iter()
-        .map(|(n, v)| override_rule::AncestorFrame {
-            name: n,
-            version: v,
-        })
-        .collect();
-    rules
-        .iter()
-        .filter(|r| is_match(r, &frames))
-        .max_by_key(|r| {
-            let named_parents = r.parents.iter().filter(|p| !p.is_wildcard()).count();
-            named_parents * 2 + usize::from(r.target.version_req.is_some())
-        })
-        .map(|r| r.replacement.clone())
-}
 
 pub(crate) fn apply_package_extensions(
     pkg: &mut aube_registry::VersionMetadata,

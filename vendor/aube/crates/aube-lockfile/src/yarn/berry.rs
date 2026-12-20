@@ -401,7 +401,7 @@ pub(super) fn parse_berry_str(
     // npm/pnpm overrides, harmless here); `override_match` handles both
     // bare-name (`@types/node`) and descriptor-keyed (`lru-cache@^10.0.1`)
     // resolution keys.
-    let resolution_rules = crate::override_match::compile(&manifest.overrides_map());
+    let resolution_rules = aube_util::overrides::compile(&manifest.overrides_map());
     // Yarn's own `resolutions`, in declaration order: the first rule that
     // matches wins, and a `parent/name` rule matches a dependency declared
     // by `parent`, which `override_match` has no notion of at this level.
@@ -415,7 +415,8 @@ pub(super) fn parse_berry_str(
     let resolve_override =
         |from: Option<(&str, &str)>, name: &str, range: &str| -> Option<String> {
             yarn_resolution(&yarn_resolutions, from, name, range).or_else(|| {
-                crate::override_match::apply(&resolution_rules, name, range).map(str::to_string)
+                crate::override_match::apply_by_lower_bound(&resolution_rules, name, range)
+                    .map(str::to_string)
             })
         };
     for (spec, dep_path) in unqualified_local {

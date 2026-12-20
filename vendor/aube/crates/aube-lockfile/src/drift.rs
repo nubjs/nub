@@ -1,6 +1,5 @@
 use crate::{
-    DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, SectionPrecedence,
-    dep_type_label, override_match,
+    DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, SectionPrecedence, dep_type_label,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -787,7 +786,7 @@ impl LockfileGraph {
             })
             .collect();
 
-        let override_rules = override_match::compile(effective_overrides);
+        let override_rules = aube_util::overrides::compile(effective_overrides);
 
         // Optionals the previous resolve recorded as intentionally
         // skipped on this importer's platform — keyed by name, value
@@ -909,13 +908,15 @@ impl LockfileGraph {
                     // a direct dep, so a pnpm-generated lockfile shows
                     // `specifier: ">=3.0.5"` even though `package.json`
                     // still reads `^3.0.4`. Accept that as fresh when
-                    // an override for this name (bare or version-keyed)
-                    // resolves to the lockfile's recorded spec —
-                    // otherwise any pnpm-written lockfile with
-                    // overrides reads stale on every frozen install.
-                    if let Some(override_spec) =
-                        override_match::apply(&override_rules, name.as_str(), spec)
-                        && override_spec == *locked_spec
+                    // the override resolution picks for this dependency
+                    // is the lockfile's recorded spec — otherwise any
+                    // pnpm-written lockfile with overrides reads stale
+                    // on every frozen install.
+                    if let Some(override_spec) = aube_util::overrides::pick_root_override_spec(
+                        &override_rules,
+                        name.as_str(),
+                        spec,
+                    ) && override_spec == *locked_spec
                     {
                         continue;
                     }
@@ -1154,7 +1155,7 @@ fn resolve_catalog_refs_in_overrides(
                 .map(|tail| if tail.is_empty() { "default" } else { tail })
                 .and_then(|cat_name| workspace_catalogs.get(cat_name))
                 .and_then(|cat| {
-                    override_match::target_package_name(k)
+                    aube_util::overrides::target_name(k)
                         .and_then(|package_name| cat.get(&package_name))
                 })
                 .cloned()
@@ -2292,6 +2293,36 @@ mod drift_tests {
             graph.check_drift(&manifest, &ws_overrides, &[], &BTreeMap::new()),
             DriftStatus::Fresh,
         );
+    }
+
+    #[test]
+    fn range_keyed_override_reads_fresh_exactly_where_resolution_applies_it() {
+        let drift = |overrides: &[(&str, &str)], locked: &str, declared: &str| {
+            let mut graph = make_graph(&[("semver", locked, &format!("semver@{locked}"))]);
+            for (k, v) in overrides {
+                graph.overrides.insert((*k).into(), (*v).into());
+            }
+            let overrides = graph.overrides.clone();
+            graph.check_drift(
+                &make_manifest(&[("semver", declared)]),
+                &overrides,
+                &[],
+                &BTreeMap::new(),
+            )
+        };
+        // Resolution applies `semver@>=7.5.0` to `^7.0.0`, which it
+        // intersects, and records `7.6.0`; moving the manifest to `<7`
+        // takes the override off, so that pin is stale.
+        let one = [("semver@>=7.5.0", "7.6.0")];
+        assert_eq!(drift(&one, "7.6.0", "^7.0.0"), DriftStatus::Fresh);
+        assert!(matches!(
+            drift(&one, "7.6.0", "<7"),
+            DriftStatus::Stale { .. }
+        ));
+        // Of two equally specific selectors that both apply, resolution
+        // records the last one's value.
+        let two = [("semver@>=7.5.0", "7.6.0"), ("semver@>=7.6.0", "7.7.0")];
+        assert_eq!(drift(&two, "7.7.0", "^7.0.0"), DriftStatus::Fresh);
     }
 
     #[test]
