@@ -45,27 +45,91 @@ pub fn sibling_tempdir(final_path: &Path) -> PathBuf {
 }
 
 /// `std::fs::rename`, retrying the errors Windows reports while another process
-/// (an antivirus scan, the indexer) briefly holds either path.
+/// (an antivirus scan, the indexer, an editor) holds either path.
 ///
 /// A failed rename is an error even when `dst` exists. Only the caller knows
 /// whether an existing destination means another writer published the same
 /// content (a content-addressed store) or that its own write did not land.
 pub fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
-    const MAX_ATTEMPTS: u32 = 5;
-    let mut backoff_ms = 20u64;
-    for attempt in 0..MAX_ATTEMPTS {
-        match std::fs::rename(src, dst) {
+    let mut retry = RenameRetry::new();
+    loop {
+        let err = match std::fs::rename(src, dst) {
             Ok(()) => return Ok(()),
-            Err(err) => {
-                if !is_transient(&err) || attempt == MAX_ATTEMPTS - 1 {
-                    return Err(err);
-                }
-                thread::sleep(Duration::from_millis(backoff_ms));
-                backoff_ms = backoff_ms.saturating_mul(2);
-            }
+            Err(err) => err,
+        };
+        match retry.delay(&err) {
+            Some(delay) => thread::sleep(delay),
+            None => return Err(err),
         }
     }
-    Err(io::Error::other("rename_with_retry exhausted attempts"))
+}
+
+/// Whether `err` is Windows reporting that another process has the file open:
+/// a sharing violation, a lock violation, or access denied. Test the raw code:
+/// std decodes a sharing violation to no `ErrorKind` at all.
+pub fn is_windows_file_lock(err: &io::Error) -> bool {
+    cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// pnpm's budget for the same rename (`renameFileWithRetry` in its
+/// `fs/graceful-fs`): a sharing or lock violation is retried for a minute,
+/// access denied for a second, because a read-only file or a directory in the
+/// way raises it too and never clears. A first access denied keeps the short
+/// budget. The wait grows by 10 ms per attempt to 100 ms.
+#[cfg(windows)]
+struct RenameRetry {
+    started: std::time::Instant,
+    budget: Duration,
+    backoff: Duration,
+}
+
+#[cfg(windows)]
+impl RenameRetry {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            budget: Duration::from_secs(60),
+            backoff: Duration::ZERO,
+        }
+    }
+
+    fn delay(&mut self, err: &io::Error) -> Option<Duration> {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let budget = match err.raw_os_error() {
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION) => Duration::from_secs(60),
+            _ if is_transient(err) => Duration::from_secs(1),
+            _ => return None,
+        };
+        self.budget = self.budget.min(budget);
+        let remaining = self.budget.checked_sub(self.started.elapsed())?;
+        let delay = self.backoff.min(remaining);
+        self.backoff = (self.backoff + Duration::from_millis(10)).min(Duration::from_millis(100));
+        Some(delay)
+    }
+}
+
+/// Off Windows an open file never blocks a rename, so the ladder stays short:
+/// five attempts over about 300 ms.
+#[cfg(not(windows))]
+struct RenameRetry {
+    attempt: u32,
+}
+
+#[cfg(not(windows))]
+impl RenameRetry {
+    fn new() -> Self {
+        Self { attempt: 0 }
+    }
+
+    fn delay(&mut self, err: &io::Error) -> Option<Duration> {
+        if !is_transient(err) || self.attempt == 4 {
+            return None;
+        }
+        let delay = Duration::from_millis(20 << self.attempt);
+        self.attempt += 1;
+        Some(delay)
+    }
 }
 
 fn is_transient(err: &io::Error) -> bool {
@@ -324,8 +388,13 @@ mod tests {
         let dir = tempdir()?;
         let occupied = dir.join("package.json");
         std::fs::create_dir(&occupied)?;
+        let started = std::time::Instant::now();
         let err = atomic_write(&occupied, b"{}").expect_err("nothing was written");
         assert!(occupied.is_dir(), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a refusal that never clears is not retried for long: {err}"
+        );
         assert_eq!(
             std::fs::read_dir(&dir)?.count(),
             1,
@@ -354,6 +423,53 @@ mod tests {
         assert_eq!(std::fs::read(&path)?, b"before");
         atomic_write(&path, b"after")?;
         assert_eq!(std::fs::read(&path)?, b"after");
+        Ok(())
+    }
+
+    /// Opens `path` without delete sharing, as an editor or a scanner does,
+    /// and closes it `ms` later.
+    #[cfg(windows)]
+    fn hold(path: &Path, ms: u64) -> io::Result<thread::JoinHandle<()>> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)?;
+        Ok(thread::spawn(move || {
+            thread::sleep(Duration::from_millis(ms));
+            drop(held);
+        }))
+    }
+
+    /// Half a second outlasts a 300 ms retry and fits inside the shortest
+    /// budget, the one for access denied.
+    #[cfg(windows)]
+    #[test]
+    fn a_lockfile_held_for_half_a_second_is_replaced_once_released() -> io::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.join("pnpm-lock.yaml");
+        std::fs::write(&path, b"before")?;
+        let release = hold(&path, 500)?;
+        atomic_write_or_fail(&path, b"after")?;
+        release.join().unwrap();
+        assert_eq!(std::fs::read(&path)?, b"after");
+        Ok(())
+    }
+
+    /// A scanner opening a file that was just written holds the rename's
+    /// source rather than its destination.
+    #[cfg(windows)]
+    #[test]
+    fn a_rename_waits_out_a_held_source() -> io::Result<()> {
+        let dir = tempdir()?;
+        let (src, dst) = (dir.join("staged"), dir.join("target"));
+        std::fs::write(&src, b"new")?;
+        let release = hold(&src, 500)?;
+        rename_with_retry(&src, &dst)?;
+        release.join().unwrap();
+        assert_eq!(std::fs::read(&dst)?, b"new");
         Ok(())
     }
 

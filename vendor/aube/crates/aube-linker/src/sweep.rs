@@ -69,21 +69,14 @@ pub fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Whether a Windows filesystem error is the transient
-/// somebody-else-holds-a-handle kind that backing off will clear:
-/// `ERROR_SHARING_VIOLATION` (32) or `ERROR_ACCESS_DENIED` (5), raised
+/// somebody-else-holds-a-handle kind that backing off will clear, raised
 /// whenever another process has the file open — Defender mid-scan, the
-/// search indexer, a dev server, a `--watch` task, an editor.
-///
-/// Test the RAW code, never `ErrorKind` alone. Rust maps
-/// `ERROR_ACCESS_DENIED` to `PermissionDenied` but has NO mapping for
-/// `ERROR_SHARING_VIOLATION` — it falls through `decode_error_kind` into
-/// `Uncategorized`, which no `matches!` arm can name. An `ErrorKind`-only
-/// predicate therefore silently never fires for the single most common
-/// transient on Windows, which is how the rename retry in
-/// `place_materialized_entry` came to be dead code for os 32 (#552).
+/// search indexer, a dev server, a `--watch` task, an editor. One definition
+/// with `fs_atomic::rename_with_retry`; a copy here that tested `ErrorKind`
+/// left this linker's own rename retry blind to sharing violations (#552).
 #[cfg(windows)]
 pub(crate) fn is_transient_fs_error(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(5 | 32))
+    aube_util::fs_atomic::is_windows_file_lock(e)
 }
 
 /// Full ladder for an operation whose failure is FATAL to the install:
