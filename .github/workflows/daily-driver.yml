@@ -65,7 +65,14 @@ jobs:
       # aube-parity and verb-dispatch.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
+          # One cache for the plain debug `nub-cli` + `nub-native` build, shared by
+          # daily-driver, native-deps, npm-corpus, wpt-worker and ci.yml's pnp job,
+          # which all build exactly that. A cache each overran the repo's 10 GB limit.
+          shared-key: nub-dev-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            .
+            crates/nub-native
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320  # v5
         with:
           version: 10

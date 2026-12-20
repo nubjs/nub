@@ -70,7 +70,14 @@ jobs:
       # Trunk writes, pull requests read — see the note in daily-driver.yml.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
+          # One cache for the plain debug `nub-cli` + `nub-native` build, shared by
+          # daily-driver, native-deps, npm-corpus, wpt-worker and ci.yml's pnp job,
+          # which all build exactly that. A cache each overran the repo's 10 GB limit.
+          shared-key: nub-dev-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            .
+            crates/nub-native
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
         with:
           node-version: "24"
