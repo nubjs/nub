@@ -851,29 +851,26 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
 /// leading slash so the caller can join it with a clone dir without
 /// tripping the absolute-path branch of `Path::join`.
 pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<String>) {
-    // Each tool decodes its own spelling. Yarn reads a fragment that opens
-    // with `<key>=` as a query string, splitting at `&` before decoding each
-    // field, so `tag=a%26b` names the tag `a&b`; in a `semver=` range `+` is
-    // a space (`semver=%3E%3D1.2.0+%3C2`) while `%2B` stays a plus. pnpm
-    // decodes the whole fragment and then splits it, so `#semver:%3E%3D1.0.0`
-    // is `#semver:>=1.0.0`. Either way the `path:` checks below see decoded
-    // text, so an encoded `..` is judged as what it decodes to. Text that is
-    // not valid percent-encoding is read as written.
+    // Each field is decoded as the tool that defines it decodes it. One of
+    // Yarn's selectors is a query field, decoded after the split at `&`, so
+    // `tag=a%26b` names the tag `a&b`; in a `semver=` range `+` is a space
+    // (`semver=%3E%3D1.2.0+%3C2`) while `%2B` stays a plus. Any other field
+    // is pnpm's, which decodes before splitting, so `#semver:%3E%3D1.0.0` is
+    // `#semver:>=1.0.0` and an encoded `&` still separates fields. Either way
+    // the `path:` checks below see decoded text, so an encoded `..` is judged
+    // as what it decodes to. Text that is not valid percent-encoding is read
+    // as written.
     let decode = |s: &str| percent_decode(s).unwrap_or_else(|| s.to_string());
-    let yarn_query = fragment
-        .split_once('=')
-        .is_some_and(|(key, _)| !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase()));
-    let parts: Vec<String> = if yarn_query {
-        fragment
-            .split('&')
-            .map(|field| match field.strip_prefix("semver=") {
-                Some(range) => format!("semver={}", decode(&range.replace('+', " "))),
-                None => decode(field),
-            })
-            .collect()
-    } else {
-        decode(fragment).split('&').map(str::to_string).collect()
-    };
+    let mut parts: Vec<String> = Vec::new();
+    for field in fragment.split('&') {
+        match field.split_once('=') {
+            Some(("semver", range)) => {
+                parts.push(format!("semver={}", decode(&range.replace('+', " "))));
+            }
+            Some(("commit" | "head" | "tag" | "workspace", _)) => parts.push(decode(field)),
+            _ => parts.extend(decode(field).split('&').map(str::to_string)),
+        }
+    }
 
     // When a fragment names more than one ref, the kind of selector decides
     // rather than its position, as each tool reads it: Yarn takes commit,
@@ -1257,6 +1254,18 @@ mod tests {
         assert_eq!(subpath.as_deref(), Some("pkg"));
         let (_, committish, _) = parse_git_spec("github:org/dep#tag=release%26qa").unwrap();
         assert_eq!(committish.as_deref(), Some("refs/tags/release&qa"));
+        // The rule is per field, so the first field does not decide for the
+        // rest: a ref holding `=` is pnpm's, and `semver=` after `path:` is
+        // still Yarn's.
+        for (fragment, want) in [
+            ("release=notes%26path:/pkg", "release=notes"),
+            ("path:/pkg&semver=%3E%3D1.2.0+%3C2", "semver:>=1.2.0 <2"),
+        ] {
+            let (_, committish, subpath) =
+                parse_git_spec(&format!("github:org/dep#{fragment}")).unwrap();
+            assert_eq!(committish.as_deref(), Some(want), "{fragment}");
+            assert_eq!(subpath.as_deref(), Some("pkg"), "{fragment}");
+        }
     }
 
     #[test]
@@ -1687,18 +1696,24 @@ mod git_fragment_proptests {
                 format!("semver={}", encode(&range)),
                 format!("semver={form}"),
             ] {
-                let (_, committish, _) =
-                    parse_git_spec(&format!("github:org/dep#{fragment}&path:/pkg")).unwrap();
-                prop_assert_eq!(&committish, &want, "fragment {}", fragment);
+                for spec in [format!("{fragment}&path:/pkg"), format!("path:/pkg&{fragment}")] {
+                    let (_, committish, subpath) =
+                        parse_git_spec(&format!("github:org/dep#{spec}")).unwrap();
+                    prop_assert_eq!(&committish, &want, "fragment {}", spec);
+                    prop_assert_eq!(subpath.as_deref(), Some("pkg"), "fragment {}", spec);
+                }
             }
         }
 
         #[test]
         fn yarn_tag_survives_percent_encoding(name in "[a-z0-9.&+=/_-]{1,12}") {
-            let (_, committish, subpath) =
-                parse_git_spec(&format!("github:org/dep#tag={}&path:/pkg", encode(&name))).unwrap();
-            prop_assert_eq!(committish, Some(format!("refs/tags/{name}")));
-            prop_assert_eq!(subpath.as_deref(), Some("pkg"));
+            let tag = format!("tag={}", encode(&name));
+            for spec in [format!("{tag}&path:/pkg"), format!("path:/pkg&{tag}")] {
+                let (_, committish, subpath) =
+                    parse_git_spec(&format!("github:org/dep#{spec}")).unwrap();
+                prop_assert_eq!(committish, Some(format!("refs/tags/{name}")), "{}", spec);
+                prop_assert_eq!(subpath.as_deref(), Some("pkg"), "{}", spec);
+            }
         }
     }
 }
