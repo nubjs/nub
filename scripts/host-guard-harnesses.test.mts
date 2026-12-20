@@ -83,7 +83,7 @@ const UNGATED: Record<string, string> = {
 // Gated files that leave HOME alone, and why nothing they start writes the user's
 // directories.
 const UNSANDBOXED: Record<string, string> = {
-  "tests/agent-sandbox/run.mjs": "runs nub inside agent sandboxes that make HOME read-only; their effect on the real HOME is what it records",
+  "tests/agent-sandbox/run.mjs": "measures nub under agent sandboxes that make the real HOME read-only, which a scratch HOME in temp (writable there) would not; its unsandboxed control seeds nub's store and cache under that HOME and writes no PATH, profile, global bin or config. No workflow runs it",
   "tests/aube-bats/run.sh": "aube's bats setup (vendor/aube/test/test_helper/common_setup.bash) gives every test a scratch HOME",
   "tests/bench/windows-dispatch/run.sh": "its workflow points the user profile and the npm prefix at RUNNER_TEMP before the install, and run.sh refuses any other prefix",
   "tests/compile-native-islands/driver.mjs": "gives every nub it runs a scratch HOME and XDG dirs of its own",
