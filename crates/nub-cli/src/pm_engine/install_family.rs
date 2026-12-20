@@ -34,10 +34,12 @@
 //! aube's yarn.lock *write* fidelity is unproven, so anything that would
 //! mutate `yarn.lock` (classic or berry) is refused. The gate keys on the
 //! session's RESOLVED identity (declared-first, see
-//! `super::resolve_identity_walk_up`), so it also covers the declared-yarn
-//! project with no yarn.lock yet — there a first install would *create*
-//! the gated file, refused in `run_install` / the patch chained-install
-//! pre-flight: `install`/`ci` gate on drift or explicit-rewrite flags
+//! `super::resolve_identity_walk_up`), so it also covers a Yarn project with
+//! no yarn.lock yet (declared, or a `.yarnrc.yml` beside its manifest) —
+//! there each verb below would *create* the gated file, and refuses with a
+//! remedy that also names `nub pm use nub` (`refuse_fresh_yarn`); verbs that
+//! never write the project lockfile proceed. With a yarn.lock:
+//! `install`/`ci` gate on drift or explicit-rewrite flags
 //! (frozen-satisfiable installs proceed — reads never rewrite);
 //! `add`/`remove`/`update` re-resolve by definition and are refused
 //! outright (their `--global` forms never touch the project lockfile and
@@ -615,6 +617,7 @@ fn run_add(typed: &str, args: &[String]) -> Result<i32> {
         return Ok(code);
     }
     if !verb.global && yarn_detected(&session) {
+        refuse_fresh_yarn(typed, &session, &yarn_remedy("add", &verb.packages))?;
         return Err(yarn_gate_error(
             typed,
             "adding a dependency re-resolves and rewrites yarn.lock",
@@ -657,6 +660,7 @@ fn run_remove(typed: &str, args: &[String]) -> Result<i32> {
         return Ok(code);
     }
     if !verb.global && yarn_detected(&session) {
+        refuse_fresh_yarn(typed, &session, &yarn_remedy("remove", &verb.packages))?;
         return Err(yarn_gate_error(
             typed,
             "removing a dependency rewrites yarn.lock",
@@ -698,10 +702,26 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
         return Ok(code);
     }
     if !verb.global && yarn_detected(&session) {
+        let dir = &session
+            .detected
+            .as_ref()
+            .expect("yarn implies detection")
+            .dir;
+        let classic = yarn_runs_classic(dir);
+        let remedy = yarn_update_remedy(classic, verb.latest, &verb.packages);
+        // With no yarn.lock yet, an in-range update is the first install, and
+        // Classic's `upgrade` refuses to run before one. One command per line:
+        // Windows PowerShell 5.1 has no `&&`.
+        let fresh_remedy = match (verb.latest, classic) {
+            (false, _) => "yarn install".to_string(),
+            (true, true) => format!("yarn install\n    {remedy}"),
+            (true, false) => remedy.clone(),
+        };
+        refuse_fresh_yarn(typed, &session, &fresh_remedy)?;
         return Err(yarn_gate_error(
             typed,
             "updating dependencies re-resolves and rewrites yarn.lock",
-            &yarn_remedy("upgrade", &verb.packages),
+            &remedy,
         ));
     }
     super::min_release_age::arm();
@@ -726,6 +746,7 @@ fn run_dedupe(typed: &str, args: &[String]) -> Result<i32> {
     // `--check` writes nothing (diff + exit code only) and stays usable on
     // yarn projects; a real dedupe re-resolves and rewrites the lockfile.
     if !verb.check && yarn_detected(&session) {
+        refuse_fresh_yarn(typed, &session, "yarn install")?;
         return Err(yarn_gate_error(
             typed,
             "deduping re-resolves and rewrites yarn.lock",
@@ -1078,17 +1099,8 @@ fn run_patch_remove(typed: &str, args: &[String]) -> Result<i32> {
 /// state `nub install` gates on, refused with the same message shape.
 fn patch_chained_install_yarn_gate(typed: &str, session: &EngineSession) -> Result<()> {
     if yarn_detected(session) {
+        refuse_fresh_yarn(typed, session, "yarn install")?;
         let detected = session.detected.as_ref().expect("yarn implies detection");
-        // Declared yarn, no yarn.lock yet: the chained install would create
-        // one — the gated write (same guard as run_install's fresh arm).
-        if detected.fresh {
-            return Err(yarn_gate_error(
-                typed,
-                "this project declares yarn but has no yarn.lock yet — the chained \
-                 install would create it",
-                "yarn install",
-            ));
-        }
         if let Some(reason) = yarn_drift_reason(&detected.dir) {
             return Err(yarn_gate_error(
                 typed,
@@ -1279,6 +1291,87 @@ fn yarn_gate_error(verb: &str, reason: &str, remedy: &str) -> anyhow::Error {
          \x20\x20that would rewrite it are blocked. Run it with yarn directly:\n\
          \x20\x20\x20\x20{remedy}"
     )
+}
+
+/// The gate's fresh arm, for every verb that writes or needs the project
+/// lockfile: a Yarn project with no yarn.lock yet, which `verb` would create.
+/// A `.yarnrc.yml` alone is a weaker claim than a declaration, so that refusal
+/// also names the command that hands the project to Nub instead.
+fn refuse_fresh_yarn(verb: &str, session: &EngineSession, yarn_command: &str) -> Result<()> {
+    let Some(detected) = session
+        .detected
+        .as_ref()
+        .filter(|d| d.fresh && matches!(d.kind, LockfileKind::Yarn | LockfileKind::YarnBerry))
+    else {
+        return Ok(());
+    };
+    let declared = aube_lockfile::declared_package_manager(&detected.dir)
+        .is_some_and(|declared| declared.name == "yarn");
+    let (cause, remedy) = if declared {
+        ("this project declares yarn", yarn_command.to_string())
+    } else {
+        // With nothing pinning a release, `yarn` is Yarn 1 (Corepack's default,
+        // or the npm-global install), which ignores `.yarnrc.yml` and writes a
+        // v1 lockfile. Classic's `set version` pins a Berry release first.
+        let pinned = nub_core::pm::resolve::committed_yarn_path(&detected.dir)
+            .is_some_and(|release| release.is_file());
+        let command = if pinned {
+            yarn_command.to_string()
+        } else {
+            format!("yarn set version stable\n    {yarn_command}")
+        };
+        (
+            "its .yarnrc.yml makes this a Yarn project",
+            format!("{command}\n  To make it a Nub project instead, run `nub pm use nub` first."),
+        )
+    };
+    Err(yarn_gate_error(
+        verb,
+        &format!("{cause}, and it has no yarn.lock yet, which this would create"),
+        &remedy,
+    ))
+}
+
+/// Whether `yarn` in this project runs Classic (v1). The `yarn` a user types
+/// runs the declared version (Corepack reads the pin), unless a committed
+/// `yarnPath` hands off to a Berry release, so the declared major decides and
+/// the project's files speak only without one.
+fn yarn_runs_classic(dir: &Path) -> bool {
+    use nub_core::pm::resolve;
+    if resolve::committed_yarn_path(dir).is_some() {
+        return false;
+    }
+    match resolve::declared_pm_raw(dir) {
+        Some((name, Some(version))) if name == "yarn" => resolve::yarn_range_major(&version)
+            .map_or_else(|| super::yarn_surface_is_classic(dir), |major| major < 2),
+        _ => super::yarn_surface_is_classic(dir),
+    }
+}
+
+/// The Yarn command `nub update` stands for: Classic's `upgrade`, or Berry's
+/// `up`. Berry's plain `up` moves each manifest range to the latest release,
+/// so an in-range update is `up -R`, which takes bare names only and selects
+/// nothing without one. Its patterns are plain globs, where `*` stops at the
+/// `/` of a scoped name; plain `up` special-cases `*` as every package.
+fn yarn_update_remedy(classic: bool, latest: bool, packages: &[String]) -> String {
+    if classic {
+        let command = yarn_remedy("upgrade", packages);
+        return if latest {
+            format!("{command} --latest")
+        } else {
+            command
+        };
+    }
+    let names_only = packages
+        .iter()
+        .all(|spec| !spec.get(1..).is_some_and(|rest| rest.contains('@')));
+    let verb = if latest || !names_only { "up" } else { "up -R" };
+    if packages.is_empty() {
+        let every = if verb == "up" { "*" } else { "**" };
+        format!("yarn {verb} '{every}'")
+    } else {
+        yarn_remedy(verb, packages)
+    }
 }
 
 /// `yarn <verb> <packages…>` remedy line for the gate message.
@@ -1512,18 +1605,8 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
 
     let yarn = yarn_detected(&session);
     if yarn {
+        refuse_fresh_yarn("install", &session, "yarn install")?;
         let detected = session.detected.as_ref().expect("yarn implies detection");
-        // A declared-yarn project with NO yarn.lock yet (identity resolution's
-        // DeclaredFresh): the first install would *create* yarn.lock, which is
-        // exactly the write the gate exists to block.
-        if detected.fresh {
-            return Err(yarn_gate_error(
-                "install",
-                "this project declares yarn but has no yarn.lock yet — a fresh install \
-                 would create it",
-                "yarn install",
-            ));
-        }
         let dir = &detected.dir;
         // Refuse upfront when the flags *ask* for a lockfile write…
         if flags.no_frozen_lockfile || flags.fix_lockfile || flags.force || flags.lockfile_only {
@@ -1610,17 +1693,6 @@ fn stamp_virgin_dev_engines(cwd: &Path) {
     let Some(root) = find_manifest_root(cwd) else {
         return;
     };
-    // Defensive symmetric-brand-boundary guard. The `truly_fresh` gate derives
-    // virginity from aube's lockfile detection, which does NOT recognize two
-    // foreign PM signals: bun's pre-1.2 BINARY lockfile `bun.lockb` (only the
-    // text `bun.lock` is a detection candidate) and a lone yarn-berry
-    // `.yarnrc.yml` config with no `yarn.lock` yet. Without this re-check a nub
-    // `devEngines.packageManager` stamp could land in a bun/yarn-owned project —
-    // exactly the brand imposition the virgin predicate forbids. Walk up like
-    // `is_truly_fresh_project` does for pnpm-named files, and bail on a hit.
-    if dir_walk_up_has_any(cwd, &["bun.lockb", ".yarnrc.yml"]) {
-        return;
-    }
     // Stamp ONLY when this op wrote nub's OWN canonical (neutral) lockfile. The
     // stamp's whole purpose is to supply the PM signal that nub's UNBRANDED
     // lockfile otherwise withholds; when a virgin project resolves to a FOREIGN
@@ -1649,21 +1721,6 @@ fn stamp_virgin_dev_engines(cwd: &Path) {
             );
         }
     });
-}
-
-/// Bounded ancestor walk (inclusive, 16 levels like the identity/manifest
-/// walk-ups) testing whether any directory carries one of `names`.
-fn dir_walk_up_has_any(cwd: &Path, names: &[&str]) -> bool {
-    let mut dir = cwd.to_path_buf();
-    for _ in 0..16 {
-        if names.iter().any(|n| dir.join(n).exists()) {
-            return true;
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    false
 }
 
 /// FAIL LOUD if `offline_active` and the session's yarn project configures a
@@ -1714,15 +1771,21 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
         network.install_overrides();
     }
 
-    // Clean first, like `aube ci` / `npm ci`. The project root for nub's
-    // purposes is where the lockfile lives (fall back to cwd for the
-    // no-lockfile case — the strict install below errors before linking).
-    // Approximation: assumes the default `node_modules` modulesDir name.
-    let root = match session.detected.as_ref() {
-        Some(d) => d.dir.clone(),
-        None => std::env::current_dir()?,
-    };
-    remove_node_modules(&root.join("node_modules"))?;
+    // Before the clean: a Yarn project's missing yarn.lock gets the Yarn remedy.
+    // Berry's install is immutable under CI, so the lockfile is made elsewhere.
+    refuse_fresh_yarn(
+        "ci",
+        &session,
+        "yarn install\n  Run outside CI and commit the yarn.lock this writes: `nub ci` installs only from a committed lockfile.",
+    )?;
+    // Clean first, like `aube ci` / `npm ci`, at the root where the lockfile
+    // lives. With no lockfile the strict install below refuses, so leave the
+    // tree alone: npm and pnpm both refuse a lockfile-less frozen install
+    // before touching `node_modules`. Approximation: assumes the default
+    // `node_modules` modulesDir name.
+    if let Some(detected) = session.detected.as_ref().filter(|d| !d.fresh) {
+        remove_node_modules(&detected.dir.join("node_modules"))?;
+    }
     // pnpm's `ci` cleans before it selects, so a filter that selects no
     // project still leaves the tree removed; nothing is installed after it.
     if let Some(code) = settled_empty_selection(
@@ -2057,6 +2120,58 @@ fn remove_node_modules(nm: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn yarn_update_remedy_keeps_manifest_ranges_unless_latest() {
+        let pkgs = |list: &[&str]| list.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+        let cases = [
+            (true, false, pkgs(&["lodash"]), "yarn upgrade lodash"),
+            (true, false, pkgs(&[]), "yarn upgrade"),
+            (
+                true,
+                true,
+                pkgs(&["lodash"]),
+                "yarn upgrade lodash --latest",
+            ),
+            (
+                false,
+                false,
+                pkgs(&["lodash", "@babel/core"]),
+                "yarn up -R lodash @babel/core",
+            ),
+            (false, false, pkgs(&[]), "yarn up -R '**'"),
+            (false, true, pkgs(&["lodash"]), "yarn up lodash"),
+            (false, true, pkgs(&[]), "yarn up '*'"),
+            (false, false, pkgs(&["lodash@^4"]), "yarn up lodash@^4"),
+        ];
+        for (classic, latest, packages, want) in cases {
+            assert_eq!(
+                yarn_update_remedy(classic, latest, &packages),
+                want,
+                "classic={classic} latest={latest} {packages:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_declared_yarn_major_outranks_the_projects_yarn_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+        for (manifest, classic) in [
+            (r#"{"packageManager":"yarn@1.22.22"}"#, true),
+            (r#"{"packageManager":"yarn@4.5.0"}"#, false),
+            // No version: the leftover `.yarnrc.yml` is the evidence.
+            (
+                r#"{"devEngines":{"packageManager":{"name":"yarn"}}}"#,
+                false,
+            ),
+            ("{}", false),
+        ] {
+            std::fs::write(dir.join("package.json"), manifest).unwrap();
+            assert_eq!(yarn_runs_classic(dir), classic, "{manifest}");
+        }
+    }
 
     /// Parse a verb root's argv (the words AFTER the verb) into
     /// `(globals, engine args)`, panicking on any outcome that is not a real
@@ -2719,29 +2834,6 @@ mod tests {
         assert!(
             !written.contains("devEngines"),
             "a foreign-format lockfile must not get a nub stamp: {written:?}"
-        );
-    }
-
-    /// Symmetric brand boundary: a foreign PM signal aube's detection misses
-    /// (`bun.lockb`, pre-1.2 bun) still blocks the stamp, so nub never imposes
-    /// its `devEngines` marker on a bun-owned project.
-    #[test]
-    fn virgin_stamp_skips_an_undetected_foreign_lockfile() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("package.json"),
-            "{\n  \"name\": \"app\"\n}\n",
-        )
-        .unwrap();
-        seed_nub_lockfile(dir.path()); // isolate the bun.lockb guard, not the no-lockfile path
-        std::fs::write(dir.path().join("bun.lockb"), b"\0bun").unwrap();
-
-        stamp_virgin_dev_engines(dir.path());
-
-        let written = std::fs::read_to_string(dir.path().join("package.json")).unwrap();
-        assert!(
-            !written.contains("devEngines"),
-            "a bun.lockb project must not be stamped: {written:?}"
         );
     }
 }

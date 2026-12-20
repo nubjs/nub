@@ -484,6 +484,138 @@ fn a_fresh_declared_yarn_project_hits_the_write_gate_not_a_pnpm_lockfile() {
         !dir.join("pnpm-lock.yaml").exists() && !dir.join("yarn.lock").exists(),
         "no lockfile of any format may be written past the gate"
     );
+    let (_, stderr, _) = run(&dir, &["update", "--latest", "is-number"]);
+    assert!(
+        stderr.contains("    yarn install\n    yarn upgrade is-number --latest"),
+        "Classic's update is `yarn upgrade`: {stderr}"
+    );
+}
+
+/// A `.yarnrc.yml` beside `package.json` is a Yarn project before its first
+/// `yarn install`, so the first `nub install` refuses as for a declared-yarn
+/// one, under any linker, and names both ways on. It never writes a `nub.lock`
+/// that no declaration accompanies.
+#[test]
+fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
+    let manifest = r#"{"name":"app","version":"1.0.0","dependencies":{"is-number":"7.0.0"}}"#;
+    // `node-modules`, then Berry's default linker (PnP): the missing yarn.lock
+    // is the refusal either way, not a `nodeLinker` that would only lead to it.
+    for yarnrc in ["nodeLinker: node-modules\n", "enableTelemetry: false\n"] {
+        let dir = project("yarnrc-fresh", manifest);
+        std::fs::write(dir.join(".yarnrc.yml"), yarnrc).unwrap();
+        let (_, stderr, code) = run(&dir, &["install"]);
+        assert_ne!(code, 0, "{yarnrc:?} must refuse the first install");
+        // Nothing pins a release, so the `yarn` on PATH is Yarn 1, which ignores
+        // `.yarnrc.yml`: the remedy pins Berry before it installs.
+        assert!(
+            stderr.contains("its .yarnrc.yml makes this a Yarn project")
+                && stderr.contains("    yarn set version stable\n    yarn install\n")
+                && stderr.contains("nub pm use nub"),
+            "{yarnrc:?}: {stderr}"
+        );
+        for written in ["nub.lock", "pnpm-lock.yaml", "yarn.lock", "node_modules"] {
+            assert!(!dir.join(written).exists(), "{yarnrc:?} wrote {written}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("package.json")).unwrap(),
+            manifest
+        );
+        let (_, stderr, _) = run(&dir, &["update", "--latest", "is-number"]);
+        assert!(
+            stderr.contains("yarn set version stable\n    yarn up is-number"),
+            "{yarnrc:?}: Berry's update is `yarn up`: {stderr}"
+        );
+        // A verb that never writes the project lockfile is not refused: bare
+        // `link` only registers the package in the global link registry.
+        if cfg!(unix) {
+            let (_, stderr, code) = run(&dir, &["link"]);
+            assert!(
+                code == 0 && stderr.contains("Linked"),
+                "{yarnrc:?}: {stderr}"
+            );
+        }
+    }
+
+    // A committed `yarnPath` already runs Berry, so the remedy is the install alone.
+    let dir = project("yarnrc-yarnpath", manifest);
+    std::fs::create_dir_all(dir.join(".yarn/releases")).unwrap();
+    std::fs::write(dir.join(".yarn/releases/yarn-4.cjs"), "").unwrap();
+    std::fs::write(
+        dir.join(".yarnrc.yml"),
+        "yarnPath: .yarn/releases/yarn-4.cjs\n",
+    )
+    .unwrap();
+    let (_, stderr, code) = run(&dir, &["install"]);
+    assert!(
+        code != 0 && stderr.contains("    yarn install\n") && !stderr.contains("set version"),
+        "{stderr}"
+    );
+
+    // `nub ci` from a member refuses before cleaning the root's tree.
+    let dir = project(
+        "yarnrc-ci",
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+    let member = dir.join("packages/a");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        r#"{"name":"a","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+    std::fs::write(dir.join("node_modules/kept"), "").unwrap();
+    let (_, stderr, code) = run(&member, &["ci"]);
+    assert!(
+        code != 0
+            && stderr.contains("no yarn.lock yet")
+            && stderr.contains("Run outside CI and commit the yarn.lock"),
+        "{stderr}"
+    );
+    assert!(
+        dir.join("node_modules/kept").is_file(),
+        "ci cleaned before refusing"
+    );
+
+    // The refusal's way out: declaring Nub makes the same project Nub's.
+    let dir = project("yarnrc-use-nub", r#"{"name":"app","version":"1.0.0"}"#);
+    std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+    let (_, stderr, code) = run(&dir, &["install"]);
+    assert!(code != 0 && stderr.contains("nub pm use nub"), "{stderr}");
+    let (_, stderr, code) = run(&dir, &["pm", "use", "nub"]);
+    assert_eq!(code, 0, "{stderr}");
+    let (_, stderr, code) = run(&dir, &["install"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(dir.join("nub.lock").is_file());
+}
+
+/// A lockfile or `.yarnrc.yml` in an ancestor with no `package.json` (a stray
+/// `~/nub.lock`, Yarn's user-global `~/.yarnrc.yml`) belongs to no project, so
+/// the fresh project below it is still Nub's: `nub.lock` plus the declaration.
+#[test]
+fn signal_files_in_a_bare_ancestor_leave_the_first_install_nubs() {
+    for stray in [".yarnrc.yml", "nub.lock", "package-lock.json"] {
+        let parent = project("bare-ancestor", "{}");
+        std::fs::remove_file(parent.join("package.json")).unwrap();
+        std::fs::write(parent.join(stray), "\n").unwrap();
+        let dir = parent.join("app");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join(".npmrc"), "registry=http://127.0.0.1:1/\n").unwrap();
+        let (_, stderr, code) = run(&dir, &["install"]);
+        assert_eq!(code, 0, "{stray}: {stderr}");
+        assert!(dir.join("nub.lock").is_file(), "{stray}: no nub.lock");
+        let manifest = std::fs::read_to_string(dir.join("package.json")).unwrap();
+        assert!(
+            manifest.contains(r#""name": "nub""#),
+            "{stray}: no devEngines.packageManager declaration in {manifest}"
+        );
+    }
 }
 
 /// The nub.lock rows (two-mode model, the maintainer 2026-06-10): the generically

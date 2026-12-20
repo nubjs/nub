@@ -70,7 +70,11 @@ nub update          # → yarn upgrade
 nub dedupe          # → yarn dedupe
 ```
 
-An `install` or `ci` that would rewrite the lockfile refuses the same way. That covers a Yarn project with no `yarn.lock` yet, a `yarn.lock` that no longer satisfies `package.json`, and the `--force`, `--no-frozen-lockfile`, and `--lockfile-only` flags. Run `yarn install` for those.
+An `install` or `ci` that would write `yarn.lock` refuses the same way. Run `yarn install` in these cases:
+
+- **No `yarn.lock` yet** — Yarn is declared in `packageManager` or `devEngines.packageManager`, or `.yarnrc.yml` sits beside `package.json`. With only `.yarnrc.yml` and no committed `yarnPath`, run `yarn set version stable` before `yarn install` so Yarn doesn't default to 1.x. Run `nub pm use nub` to switch the project to Nub instead.
+- **Out-of-date lockfile** — `yarn.lock` no longer satisfies `package.json`.
+- **Rewrite flags** — `--force`, `--fix-lockfile`, `--no-frozen-lockfile`, or `--lockfile-only`.
 
 Nothing converts to `yarn.lock`. The `nub import` command produces a `pnpm-lock.yaml`:
 
