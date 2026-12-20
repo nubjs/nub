@@ -880,7 +880,13 @@ impl Comparator {
     /// npm's `Comparator#intersects` with `includePrerelease: false`.
     fn intersects(&self, other: &Comparator) -> bool {
         let (Some((a_op, a)), Some((b_op, b))) = (&self.0, &other.0) else {
-            return true;
+            // npm tests an exact version against the other side's range
+            // before anything else, so `1.2.3-beta` does not meet `*` while
+            // `*` meets `1.2.3-beta`.
+            return match (&self.0, &other.0) {
+                (Some((Op::Eq, a)), None) => other.test_alone(a),
+                _ => true,
+            };
         };
         if *a_op == Op::Eq {
             return Comparator(Some((*b_op, b.clone()))).test_alone(a);

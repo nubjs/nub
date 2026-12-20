@@ -1369,6 +1369,10 @@ const NPM_INTERSECTS: &[(&str, &str, bool)] = &[
     ("1.0.0-rc.1", ">=1.0.0-0 <1.0.0", false),
     (">1.0.0 <1.0.1-0", "*", true),
     ("~1.2.3", "1.2.x", true),
+    ("1.2.3-beta", "*", false),
+    ("1.2.3-beta", ">=0.0.0", false),
+    ("*", "1.2.3-beta", true),
+    ("1.2.3", "*", true),
 ];
 
 /// `(range, semver.minVersion(range))`.
