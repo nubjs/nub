@@ -18,9 +18,9 @@
 #                    GVS=exclude framework (next/react-native) — that is an
 #                    unsupported config for them.
 #   --isolate-store  give each framework a fresh XDG_CACHE_HOME/XDG_DATA_HOME so
-#                    the shared machine-global store can't mask a result (slower —
-#                    a genuine cold fetch per framework). Default reuses the real
-#                    warm store (the honest "what a user gets", and fast).
+#                    the store shared across the run can't mask a result (slower —
+#                    a genuine cold fetch per framework). Default shares one store,
+#                    in the run's sandboxed HOME under $OUT, across frameworks.
 #   --keep           keep scaffolded fixtures under $OUT on success.
 #   [framework ...]  subset to run (default: all — `frameworks.sh list`).
 #
@@ -46,6 +46,9 @@ if ! _bash_ge_44; then
 fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh" || exit 2
+require_disposable_host "the framework matrix scaffolds apps with create-* generators from the registry, installs them, and runs their dev servers and builds"
 
 # ── args ──────────────────────────────────────────────────────────────────────
 NUB=""; FORCE_GVS=0; KEEP=0; ISOLATE=0; SEL=()
@@ -71,6 +74,9 @@ NUB="$(cd "$(dirname "$NUB")" && pwd)/$(basename "$NUB")"
 [ ${#SEL[@]} -eq 0 ] && mapfile -t SEL < <(bash "$HERE/frameworks.sh" list)
 
 OUT="${OUT:-$(mktemp -d "${TMPDIR:-/tmp}/nub-fw-matrix.XXXXXX")}"
+# One sandboxed HOME for the run: the scaffolders, the installs and the store
+# all stay under $OUT. --isolate-store narrows the store further, per framework.
+sandbox_user_env "$OUT/.home"
 echo "== framework GVS matrix =="
 echo "nub:   $NUB ($("$NUB" --version 2>/dev/null | head -1))"
 echo "out:   $OUT"

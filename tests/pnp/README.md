@@ -8,6 +8,8 @@ This directory is the working system for developing and regression-testing nub's
 2. `run-pnp-matrix.sh [nub-binary] [node-bin-dir ...]` runs every scenario against the fixture for each Node version. With no node dirs it sweeps `~/.nvm/versions/node/*`; pass explicit bin dirs to target specific versions (or a container's `/usr/local/bin`).
 3. `docker-matrix.sh [version ...]` does the same on Linux, one container per Node version (see `Dockerfile.pnp`), building a Linux nub once and layering it onto each `node:<ver>` base.
 
+All three run on CI or the disposable builder only, never a developer machine: the fixture is a real `yarn install` of registry packages, so each script exits 2 anywhere else (`tests/lib/host-guard.sh`), and `docker-matrix.sh` forwards the disposable-host signal into its containers.
+
 The fast inner loop during development is: edit `runtime/*.cjs|mjs` (read at spawn — no rebuild needed for JS-only changes), then `run-pnp-matrix.sh target/debug/nub <dir1> <dir2> …`. Rust changes need `cargo build` first. The Docker leg is for Linux/floor confirmation before relying on a result, per the repo's "use Docker instead of declaring things untestable" rule in `AGENTS.md`.
 
 ## Why version-switching via PATH

@@ -175,8 +175,12 @@ CFG
   esac
 }
 
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh" || exit 2
+
 case "${1:-}" in
   list)     _list ;;
-  scaffold) scaffold "$2" "$3" ;;
+  scaffold) require_disposable_host "scaffolding runs create-* generators fetched from the registry"
+            scaffold "$2" "$3" ;;
   *) echo "usage: frameworks.sh {list | scaffold <name> <dest>}" >&2; exit 2 ;;
 esac

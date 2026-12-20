@@ -114,6 +114,15 @@ EOF
 }
 
 sub="${1:-}"; shift || true
+# A VM on a developer machine is not a disposable host: it pulls a third-party
+# image and runs probes on the same Mac. Teardown (ip/down/rm) stays open so an
+# existing VM can still be removed.
+case "$sub" in
+  up|exec|run|demo)
+    . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh" || exit 2
+    require_disposable_host "tests/vm/tart-vm.sh $sub boots a local VM from a third-party image"
+    ;;
+esac
 case "$sub" in
   up)   cmd_up   "$@" ;;
   exec) cmd_exec "$@" ;;

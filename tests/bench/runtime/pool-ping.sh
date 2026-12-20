@@ -5,6 +5,9 @@
 # busy-loop processes in the server's cgroup. Two rounds. Runs at the repo root with NUB_BIN set:
 #   nub scripts/remote-build.ts --job adhoc --script tests/bench/runtime/pool-ping.sh --machine c3d-standard-16 --detach
 set -u
+# Runs at the synced repo root (the remote-build adhoc contract).
+. tests/lib/host-guard.sh || exit 2
+require_disposable_host "this benchmark downloads Node from nodejs.org and installs registry packages"
 echo "NUB_BIN=$NUB_BIN"; "$NUB_BIN" --version
 ARCH=$(uname -m); case "$ARCH" in x86_64) NA=x64;; aarch64|arm64) NA=arm64;; *) echo "unknown arch $ARCH"; exit 1;; esac
 NV=${NODE_VERSION:-v26.8.1}

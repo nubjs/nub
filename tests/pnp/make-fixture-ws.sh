@@ -10,12 +10,16 @@
 # from packages/a. Usage: tests/pnp/make-fixture-ws.sh [dest]  (default /tmp/nub-pnp-ws)
 set -euo pipefail
 
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "$0")" && pwd)/../lib/host-guard.sh"
+require_disposable_host "the PnP workspace fixture installs registry packages with Yarn 4"
+
 DEST="${1:-/tmp/nub-pnp-ws}"
 command -v corepack >/dev/null 2>&1 || { echo "error: corepack not found (need Node 18.19+)" >&2; exit 1; }
 
 rm -rf "$DEST"; mkdir -p "$DEST/packages/a" "$DEST/packages/b"
 cd "$DEST"
-corepack enable >/dev/null 2>&1 || true
+# Every Yarn call below goes through `corepack yarn`; no `corepack enable`.
 
 cat > package.json <<'JSON'
 { "name": "ws-root", "private": true, "packageManager": "yarn@4.9.1",

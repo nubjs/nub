@@ -11,13 +11,19 @@
 #   6. Augmentation is branded correctly: no aube/jdx.dev identity in any output.
 #
 # This is a black-box check on the complete nub binary — the same surface a user
-# encounters after `npm install -g @nubjs/nub` on a fresh machine.
+# encounters after installing @nubjs/nub globally with npm on a fresh machine.
 #
 # Usage: smoke.sh <path-to-nub-binary>
 # Called by Dockerfile.glibc / Dockerfile.musl CMD; also runnable directly on a
 # host with an appropriate binary:
 #   tests/docker-smoke/smoke.sh target/release/nub
 set -euo pipefail
+
+# The images copy tests/lib beside this file; `docker run` forwards the host's
+# GITHUB_ACTIONS / __NUB_DISPOSABLE_HOST.
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh"
+require_disposable_host "the install smoke installs a real package from the npm registry"
 
 NUB_ARG="${1:?usage: smoke.sh <path-to-nub>}"
 NUB="$(cd "$(dirname "$NUB_ARG")" && pwd)/$(basename "$NUB_ARG")"
@@ -30,12 +36,7 @@ fail() { echo "FAIL: $*"; exit 1; }
 pass() { echo "ok: $*"; }
 
 # Sandbox the install so caches don't leak into the container's global state.
-export HOME="$SANDBOX/home"
-export XDG_CACHE_HOME="$SANDBOX/xdg/cache"
-export XDG_DATA_HOME="$SANDBOX/xdg/data"
-export XDG_CONFIG_HOME="$SANDBOX/xdg/config"
-export XDG_STATE_HOME="$SANDBOX/xdg/state"
-mkdir -p "$HOME"
+sandbox_user_env "$SANDBOX"
 
 # ── 1. Binary starts; version is a semver string ─────────────────────────────
 ver="$("$NUB" --version 2>/dev/null)"

@@ -37,6 +37,9 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$SCRIPT_DIR/../lib/host-guard.sh" || exit 2
+require_disposable_host "the PnP matrix builds Yarn fixtures from the registry and runs cowsay through nub exec"
 FIXTURE="${NUB_PNP_FIXTURE:-/tmp/nub-pnp-fixture}"
 
 NUB="${1:-}"

@@ -28,6 +28,9 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh" || exit 2
+require_disposable_host "the compile augmentation harness installs react and reflect-metadata from the registry"
 NUB="${NUB:?set NUB to the nub binary under test}"
 NODE_VERSION="${1:-26.5.0}"
 WORK="${WORK:-${TMPDIR:-/tmp}/nub-compile-augmentation}"

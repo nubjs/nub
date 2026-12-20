@@ -22,6 +22,7 @@ on:
       - "vendor/aube/**"
       - "vendor/libsui/**"
       - "tests/daily-driver/**"
+      - "tests/lib/**"
       - ".github/workflows/daily-driver.yml"
   pull_request:
     # Not part of plain `ci`: request a run with `gh pr edit <n> --add-label ci-full`. Rationale: ci.yml.
@@ -33,6 +34,7 @@ on:
       - "vendor/aube/**"
       - "vendor/libsui/**"
       - "tests/daily-driver/**"
+      - "tests/lib/**"
       - ".github/workflows/daily-driver.yml"
 
 concurrency:

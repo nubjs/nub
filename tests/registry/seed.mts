@@ -22,6 +22,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { argv, exit, stderr, env } from 'node:process'
+import { requireDisposableHost } from '../lib/host-guard.mjs'
 
 const STORAGE_DIR = join(import.meta.dirname, 'storage')
 const REGISTRY = 'https://registry.npmjs.org'
@@ -182,6 +183,7 @@ export function buildMinimalPackument(opts: {
 }
 
 async function main(): Promise<void> {
+  requireDisposableHost('tests/registry/seed.mts downloads package tarballs from npm')
   const specs = argv.slice(2).map(parseSpec)
   if (specs.length === 0) {
     stderr.write('Usage: seed.mts <pkg>@<version>...\n')

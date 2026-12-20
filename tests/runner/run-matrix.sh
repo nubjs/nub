@@ -14,6 +14,9 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$repo/tests/lib/host-guard.sh"
+require_disposable_host "the runner matrix installs @js-temporal/polyfill (and tsx) from the registry"
 fixtures="$repo/tests/runner/fixtures"
 addon="$repo/runtime/addons/nub-native.node"
 [[ -f "$addon" ]] || { echo "missing $addon — build the addon first"; exit 2; }

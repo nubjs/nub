@@ -27,6 +27,7 @@ import { cpSync, mkdtempSync, rmSync, readFileSync, existsSync, realpathSync } f
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { argv, exit, stderr } from 'node:process'
+import { requireDisposableHost } from '../lib/host-guard.mjs'
 
 const HERE = import.meta.dirname
 const FIXTURES_DIR = join(HERE, '..', 'conformance', 'fixtures')
@@ -273,6 +274,7 @@ function resolveFixture(
 }
 
 function main(): void {
+  requireDisposableHost('tests/registry/resolve-fixtures.mts resolves fixtures with npm, pnpm and bun against the public registry')
   const fixtures = argv.slice(2).filter(a => !a.startsWith('-'))
   if (fixtures.length === 0) {
     fixtures.push(...TIGHT_SET)

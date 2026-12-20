@@ -10,6 +10,9 @@
 # Every measurement is also printed as one machine-readable `ROW {...}` line, so a chart generator
 # reads the run's output rather than numbers typed by hand (see .claude/skills/nub-charts).
 set -u
+# Runs at the synced repo root (the remote-build adhoc contract).
+. tests/lib/host-guard.sh || exit 2
+require_disposable_host "this benchmark downloads Node from nodejs.org and installs registry packages"
 ARCH=$(uname -m); case "$ARCH" in x86_64) NA=x64;; aarch64|arm64) NA=arm64;; *) echo "unknown arch $ARCH"; exit 1;; esac
 NV=${NODE_VERSION:-v26.8.1}
 ROUNDS=${ROUNDS:-5}

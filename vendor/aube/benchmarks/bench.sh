@@ -51,6 +51,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 AUBE_BIN="${AUBE_BIN:-$REPO_DIR/target/release/aube}"
+
+# Every scenario installs real registry packages with every package manager.
+# shellcheck source=../../../tests/lib/host-guard.sh
+. "$REPO_DIR/../../tests/lib/host-guard.sh"
+require_disposable_host "benchmark installs of real registry packages"
 PNPM_BIN="$(command -v pnpm || true)"
 YARN_BIN="$(command -v yarn || true)"
 NPM_BIN="$(command -v npm || true)"

@@ -20,6 +20,10 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { requireDisposableHost } from "../lib/host-guard.mjs";
+
+// npm resolves the packed package's optionalDependencies against the registry.
+requireDisposableHost("tests/verb-dispatch/win-e2e.mjs runs a real npm global install");
 
 const [nativeSrc, launcherSrc, oldLaunchJs] = process.argv.slice(2).map((p) => path.resolve(p));
 const isWin = process.platform === "win32";

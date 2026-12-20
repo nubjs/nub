@@ -8,6 +8,14 @@
 REGISTRY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERDACCIO_PORT="${VERDACCIO_PORT:-4873}"
 
+# Vendored into nub: the host guard and the pinned Verdaccio live in nub's
+# tests/. Resolved physically because tests/aube-bats reaches this file through
+# a symlinked scratch tree, where a logical `..` walks out of the repo.
+NUB_REPO_ROOT="$(cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/../../../.." && pwd)"
+VERDACCIO_BIN="$NUB_REPO_ROOT/tests/registry/node_modules/.bin/verdaccio"
+# shellcheck source=../../../../tests/lib/host-guard.sh
+. "$NUB_REPO_ROOT/tests/lib/host-guard.sh"
+
 export AUBE_TEST_REGISTRY="http://localhost:${VERDACCIO_PORT}"
 
 # The committed storage dir holds pre-seeded tarballs and packuments so
@@ -37,6 +45,10 @@ registry_is_ours() {
 REGISTRY_PROBE_PKG="abbrev"
 
 start_registry() {
+	# Verdaccio serves real third-party packages: GitHub Actions or the
+	# disposable cloud builder only.
+	disposable_host_or_explain "start the Verdaccio test registry, which serves real third-party packages" || return 1
+
 	# Reuse a registry that is genuinely ours (a previous suite left it up).
 	if registry_is_ours "$VERDACCIO_PORT"; then
 		echo "Verdaccio already running on port $VERDACCIO_PORT" >&2
@@ -62,16 +74,17 @@ start_registry() {
 		export AUBE_TEST_REGISTRY="http://localhost:${VERDACCIO_PORT}"
 	fi
 
-	# Install verdaccio if not already available (pinned major version)
-	if ! command -v verdaccio >/dev/null 2>&1; then
-		echo "Installing verdaccio..." >&2
-		npm install --global verdaccio@6 2>&1 | tail -1 >&2
+	# The repo-local Verdaccio that tests/registry/package.json pins, never a
+	# global install.
+	if [ ! -x "$VERDACCIO_BIN" ]; then
+		echo "ERROR: $VERDACCIO_BIN is missing. CI installs it with \`npm ci\` in tests/registry (see .github/workflows/aube-parity.yml)." >&2
+		return 1
 	fi
 
 	# Absolute config path: verdaccio resolves a relative one against its own
 	# cwd, so a caller that starts the registry from anywhere but this
 	# directory otherwise dies with "cannot open config file".
-	verdaccio --config "$CONFIG_FILE" --listen "$VERDACCIO_PORT" &
+	"$VERDACCIO_BIN" --config "$CONFIG_FILE" --listen "$VERDACCIO_PORT" &
 	VERDACCIO_PID=$!
 	export VERDACCIO_PID
 

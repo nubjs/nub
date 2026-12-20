@@ -31,6 +31,7 @@ on:
       - "vendor/libsui/**"
       - "tests/native-deps/**"
       - "tests/node-gyp-headers/**"
+      - "tests/lib/**"
       - ".github/workflows/native-deps.yml"
   pull_request:
     # PR CI is opt-in — request a run with `gh pr edit <n> --add-label ci`. Rationale: ci.yml.
@@ -42,6 +43,7 @@ on:
       - "vendor/libsui/**"
       - "tests/native-deps/**"
       - "tests/node-gyp-headers/**"
+      - "tests/lib/**"
       - ".github/workflows/native-deps.yml"
 
 concurrency:

@@ -37,6 +37,7 @@ const SENTINEL = '__NUB_PNPM_SEAM'
 const BAKED_NUB_BIN = '__NUB_BIN__'
 const BAKED_ORIG_PNPM = '__ORIG_PNPM__'
 const BAKED_CLONE_DIR = '__CLONE_DIR__'
+const BAKED_SANDBOX_HOME = '__SANDBOX_HOME__'
 
 const args = process.argv.slice(2)
 
@@ -106,11 +107,9 @@ if (!nubBin) {
   console.error('nub-pnpm-shim: nub binary path is not set (neither baked nor NUB_BIN)')
   process.exit(2)
 }
-finish(
-  spawnSync(nubBin, args, {
-    stdio: 'inherit',
-    argv0: 'pnpm',
-    env: { ...process.env, [SENTINEL]: '1' },
-  }),
-  `nub (${nubBin})`,
-)
+// createEnv() also dropped HOME, and without it nub resolves the real home from
+// the password database: give it the runner's sandbox HOME, plus the host guard
+// that refuses any persistent write outside the temp dir.
+const env = { ...process.env, [SENTINEL]: '1', __NUB_HOST_GUARD: '1' }
+if (!env.HOME && !BAKED_SANDBOX_HOME.startsWith('__SANDBOX')) env.HOME = BAKED_SANDBOX_HOME
+finish(spawnSync(nubBin, args, { stdio: 'inherit', argv0: 'pnpm', env }), `nub (${nubBin})`)

@@ -7,7 +7,7 @@
 # the real Rust CLI's Argv0::detect keys nub vs nubx.
 #
 # Layout produced (a real node_modules tree so launch.js's require.resolve finds the
-# host package — exactly how `npm i -g` lays out @nubjs/nub + its platform package):
+# host package — exactly how npm's global install lays out @nubjs/nub + its platform package):
 #   <dest>/node_modules/@nubjs/nub/{bin/{nub,nubx,launch.js},platform.js,package.json}
 #   <dest>/node_modules/@nubjs/nub-host/bin/{nub,nubx}   <- the fake native, mode 0644
 #   <dest>/bin/{nub,nubx}                                <- the on-PATH entry (style arg)
@@ -48,7 +48,7 @@ HOSTPKG="$NM/@nubjs/nub-host"
 rm -rf "$DEST"
 mkdir -p "$LAUNCHER/bin" "$HOSTPKG/bin" "$DEST/bin" "$DEST/fakenode"
 
-# The cross-platform launcher package (what `npm i -g @nubjs/nub` extracts).
+# The cross-platform launcher package (what npm's global install of @nubjs/nub extracts).
 cp "$NUBPKG/bin/nub" "$NUBPKG/bin/nubx" "$NUBPKG/bin/launch.js" "$LAUNCHER/bin/"
 chmod +x "$LAUNCHER/bin/nub" "$LAUNCHER/bin/nubx"
 # platform.js is replaced with a stub that maps every platform -> @nubjs/nub-host,

@@ -11,15 +11,20 @@ const here = dirname(fileURLToPath(import.meta.url));
 for (const scenario of ["matching", "control-failure", "wrong-prefix", "artifact-failure", "warm-failure"]) {
   test(`corpus evidence: ${scenario}`, () => {
     const root = mkdtempSync(join(tmpdir(), "compile-corpus-harness-"));
+    // run.sh sources ../lib/host-guard.sh. Like npm and the compiler, the guard
+    // is a double here: this run fetches nothing, so it is safe on any host.
+    const harness = join(root, "compile-corpus");
     try {
-      mkdirSync(join(root, "fixtures"));
+      mkdirSync(join(harness, "fixtures"), { recursive: true });
+      mkdirSync(join(root, "lib"));
+      writeFileSync(join(root, "lib", "host-guard.sh"), "require_disposable_host() { :; }\n");
       mkdirSync(join(root, "work", "node_modules"), { recursive: true });
-      copyFileSync(join(here, "run.sh"), join(root, "run.sh"));
-      for (const file of ["package.json", "package-lock.json"]) copyFileSync(join(here, file), join(root, file));
+      copyFileSync(join(here, "run.sh"), join(harness, "run.sh"));
+      for (const file of ["package.json", "package-lock.json"]) copyFileSync(join(here, file), join(harness, file));
       mkdirSync(join(root, "bin"));
       writeFileSync(join(root, "bin", "npm"), "#!/usr/bin/env bash\nset -eu\ntest \"$1\" = ci\nprintf '%s\\n' \"$@\" > install-args\nmkdir -p node_modules\n");
       chmodSync(join(root, "bin", "npm"), 0o755);
-      writeFileSync(join(root, "fixtures", "a-test.mjs"), `console.log("prefix"); console.log("ok:test"); process.exit(${scenario === "control-failure" ? 7 : 0});\n`);
+      writeFileSync(join(harness, "fixtures", "a-test.mjs"), `console.log("prefix"); console.log("ok:test"); process.exit(${scenario === "control-failure" ? 7 : 0});\n`);
       const compiler = join(root, "compiler");
       writeFileSync(compiler, `#!/usr/bin/env bash
 set -eu
@@ -41,7 +46,7 @@ APP
 chmod +x "$out"
 `);
       chmodSync(compiler, 0o755);
-      const result = spawnSync("bash", [join(root, "run.sh"), join(root, "work")], {
+      const result = spawnSync("bash", [join(harness, "run.sh"), join(root, "work")], {
         encoding: "utf8", timeout: 20_000,
         env: { ...process.env, PATH: `${join(root, "bin")}:${process.env.PATH}`, NODE_OPTIONS: "", NODE_PATH: "", NODE_PIN: process.versions.node, NUB: compiler,
           CORPUS_WORK: join(root, "work"), CORPUS_SCENARIO: scenario },

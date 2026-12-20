@@ -27,7 +27,7 @@ bash tests/bench/windows-dispatch/run.sh            # writes to a temp dir
 bash tests/bench/windows-dispatch/run.sh --save     # writes under results/
 ```
 
-Requires hyperfine, jq, npm, and an npm prefix with no space in its path.
+Requires hyperfine, jq, npm, and an npm prefix with no space in its path. It rewrites files in that global prefix, so `run.sh` runs only on GitHub Actions or the disposable builder and exits 2 anywhere else (`tests/lib/host-guard.sh`).
 
 ## Results
 

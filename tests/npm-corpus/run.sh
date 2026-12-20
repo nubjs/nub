@@ -23,6 +23,9 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh" || exit 2
+require_disposable_host "the npm corpus clones real GitHub projects and installs them with their lifecycle scripts"
 NUB_ARG="${1:?usage: run.sh <path-to-nub> [owner/repo ...]}"
 shift
 NUB="$(cd "$(dirname "$NUB_ARG")" && pwd)/$(basename "$NUB_ARG")"
@@ -82,7 +85,8 @@ for entry in "${entries[@]}"; do
   dir="$WORK/$name"
   rm -rf "$dir"; mkdir -p "$dir"
   xdg="$WORK/$name.home"
-  export XDG_DATA_HOME="$xdg/data" XDG_CACHE_HOME="$xdg/cache" npm_config_cache="$xdg/npm-cache" CI=1
+  sandbox_user_env "$xdg"
+  export npm_config_cache="$xdg/npm-cache" CI=1
   echo
   echo "-- $repo @ ${commit:0:12} (their CI runs node $node)"
   if ! ( cd "$dir" && git init -q && git remote add origin "https://github.com/$repo.git" \

@@ -1,0 +1,98 @@
+// Host-safety helpers for Node test harnesses. Same contract as
+// tests/lib/host-guard.sh, which documents it; keep the two in step.
+//
+//   requireDisposableHost(what)  exits 2 unless on GitHub Actions or the cloud
+//                                builder (__NUB_DISPOSABLE_HOST=1, never on macOS)
+//   sandboxUserEnv(root)         returns an env whose per-user dirs live in root
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export function isDisposableHost(env = process.env) {
+  if (env.GITHUB_ACTIONS === "true") return true;
+  return env.__NUB_DISPOSABLE_HOST === "1" && process.platform !== "darwin";
+}
+
+export function requireDisposableHost(what = "this harness fetches or runs third-party code") {
+  if (isDisposableHost()) return;
+  process.stderr.write(
+    `host-guard: refusing to run: ${what}\n` +
+      "host-guard: it fetches or runs third-party code, which never runs on a developer machine.\n" +
+      "host-guard: run it on the disposable builder:\n" +
+      "  nub scripts/remote-build.ts --job adhoc --script <file> --detach\n" +
+      "host-guard: or in a branch-scoped CI probe (the ci-adhoc-test skill).\n",
+  );
+  process.exit(2);
+}
+
+const UNSET = new Set([
+  "pnpm_home",
+  "nub_install_dir",
+  "npm_config_prefix",
+  "npm_config_global_bin_dir",
+  "npm_config_globalconfig",
+  "npm_config_global_dir",
+  "npm_config_userconfig",
+]);
+
+function physical(dir) {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return "";
+  }
+}
+
+function insideTemp(root, base) {
+  const fold = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+  const temps = [os.tmpdir(), "/tmp", base.RUNNER_TEMP, base.TMPDIR, base.TEMP, base.TMP].filter(Boolean);
+  const candidates = [root, physical(root)].filter(Boolean).map(fold);
+  for (const t of temps) {
+    for (const tp of [path.resolve(t), physical(t)].filter(Boolean).map(fold)) {
+      // A temp dir of `/` (or a bare drive) would admit every path.
+      if (path.dirname(tp) === tp) continue;
+      const prefix = tp.endsWith(path.sep) ? tp : tp + path.sep;
+      if (candidates.some((c) => c.startsWith(prefix) && c.length > prefix.length)) return true;
+    }
+  }
+  return false;
+}
+
+export function sandboxUserEnv(root, base = process.env) {
+  if (!path.isAbsolute(root)) throw new Error(`host-guard: sandboxUserEnv needs an absolute path, got '${root}'`);
+  const home = path.join(root, "home");
+  fs.mkdirSync(home, { recursive: true });
+  if (!insideTemp(path.resolve(root), base)) {
+    throw new Error(`host-guard: sandbox root must be inside the temp dir, got '${root}'`);
+  }
+  const env = {};
+  for (const [k, v] of Object.entries(base)) if (!UNSET.has(k.toLowerCase()) && v !== undefined) env[k] = v;
+  // cargo and rustup locate themselves from HOME; pin them before it moves.
+  const realHome = os.homedir();
+  for (const [key, dir] of [["RUSTUP_HOME", ".rustup"], ["CARGO_HOME", ".cargo"]]) {
+    if (!env[key] && fs.existsSync(path.join(realHome, dir))) env[key] = path.join(realHome, dir);
+  }
+  const dirs = {
+    HOME: home,
+    USERPROFILE: home,
+    ZDOTDIR: home,
+    XDG_CONFIG_HOME: path.join(home, ".config"),
+    XDG_DATA_HOME: path.join(home, ".local", "share"),
+    XDG_CACHE_HOME: path.join(home, ".cache"),
+    XDG_STATE_HOME: path.join(home, ".local", "state"),
+    XDG_BIN_HOME: path.join(home, ".local", "bin"),
+  };
+  if (process.platform === "win32") {
+    dirs.APPDATA = path.join(home, "AppData", "Roaming");
+    dirs.LOCALAPPDATA = path.join(home, "AppData", "Local");
+  }
+  for (const [k, dir] of Object.entries(dirs)) {
+    fs.mkdirSync(dir, { recursive: true });
+    // Windows env names are case-insensitive; drop any other spelling first.
+    for (const existing of Object.keys(env)) if (existing.toUpperCase() === k) delete env[existing];
+    env[k] = dir;
+  }
+  env.npm_config_userconfig = path.join(home, ".npmrc");
+  env.__NUB_HOST_GUARD = "1";
+  return env;
+}

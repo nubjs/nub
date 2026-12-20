@@ -21,6 +21,10 @@
 # Network: installs one tiny real package (left-pad) from registry.npmjs.org.
 set -euo pipefail
 
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh"
+require_disposable_host "the brand sweep installs a real registry package and runs a lifecycle script"
+
 NUB_ARG=${1:?usage: run.sh <path-to-nub>}
 NUB=$(cd "$(dirname "$NUB_ARG")" && pwd)/$(basename "$NUB_ARG")
 [ -x "$NUB" ] || { echo "FAIL: nub binary not executable: $NUB"; exit 1; }
@@ -33,12 +37,7 @@ pass() { echo "ok: $*"; }
 
 # Everything user-dirs lands inside the sandbox so a leak is observable, not a
 # write into the dev box / runner home.
-export HOME="$SANDBOX/home"
-export XDG_DATA_HOME="$SANDBOX/xdg/data"
-export XDG_CACHE_HOME="$SANDBOX/xdg/cache"
-export XDG_CONFIG_HOME="$SANDBOX/xdg/config"
-export XDG_STATE_HOME="$SANDBOX/xdg/state"
-mkdir -p "$HOME"
+sandbox_user_env "$SANDBOX"
 
 # Canary: if the engine's own AUBE_* env family were honored, this would
 # relocate the virtual store into the sandbox at an aube-named path.

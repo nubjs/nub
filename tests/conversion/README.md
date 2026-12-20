@@ -136,6 +136,8 @@ Example diff (from pnpm→npm, simple fixture):
 
 ## How to run
 
+On CI or the disposable builder only (for example from a `nub scripts/remote-build.ts --job adhoc --script <file> --detach` script), never a developer machine: these are real installs, so `run.sh` exits 2 anywhere else (`tests/lib/host-guard.sh`).
+
 ```sh
 tests/conversion/run.sh                          # auto-detect target/release/nub
 tests/conversion/run.sh target/debug/nub         # explicit binary

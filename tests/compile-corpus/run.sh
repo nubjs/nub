@@ -13,6 +13,9 @@ set -euo pipefail
 NUB="${NUB:?set NUB to the nub binary under test}"
 WORK="${1:-${TMPDIR:-/tmp}/nub-compile-corpus}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh"
+require_disposable_host "the compile corpus installs real npm packages, with their native install scripts"
 
 mkdir -p "$WORK" && cd "$WORK"
 WORK="$PWD"

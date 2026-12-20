@@ -44,6 +44,10 @@ import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { requireDisposableHost } from "../lib/host-guard.mjs";
+
+// Node's own test files, and the other runtimes under comparison, are third-party code.
+requireDisposableHost("runs Node's own test suite across runtimes");
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "../..");

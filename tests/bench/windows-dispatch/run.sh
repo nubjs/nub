@@ -21,11 +21,15 @@
 #                                        which proves PATHEXT really picks the .exe
 #   node          node --version         plain Node's own boot, for scale
 #
-# Windows only, under Git Bash. Needs hyperfine, jq, and @nubjs/nub installed
-# globally with npm. The workflow of the same name runs it on windows-latest.
+# Windows only, under Git Bash. Needs hyperfine, jq, and @nubjs/nub in npm's
+# global prefix. The workflow of the same name installs it and runs this on
+# windows-latest.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+# shellcheck source=tests/lib/host-guard.sh
+source "$REPO_ROOT/tests/lib/host-guard.sh"
+require_disposable_host "this benchmark drives the published @nubjs/nub from npm's global prefix and rewrites its bin dir"
 case "$(uname -s)" in MINGW*|MSYS*) ;; *) echo "ERROR: Windows only (Git Bash); uname says $(uname -s)" >&2; exit 1 ;; esac
 for tool in hyperfine jq npm cygpath; do command -v "$tool" >/dev/null 2>&1 || { echo "ERROR: $tool not found" >&2; exit 1; }; done
 
@@ -48,7 +52,7 @@ mkdir -p "$RESULTS_DIR"
 # On Windows npm's global bin dir IS the prefix (no bin/ subdirectory).
 BIN="$(cygpath -u "$(npm prefix -g)")"
 BINW="$(cygpath -w "$BIN")"
-[[ -f "$BIN/nub.cmd" ]] || { echo "ERROR: no nub.cmd in $BIN — run: npm install -g @nubjs/nub" >&2; exit 1; }
+[[ -f "$BIN/nub.cmd" ]] || { echo "ERROR: no nub.cmd in $BIN — install @nubjs/nub into npm's global prefix first, as .github/workflows/bench-windows-dispatch.yml does" >&2; exit 1; }
 # The commands below name the shim and the .exe by unquoted absolute path, so that
 # what cmd.exe receives is exactly what a shell prompt would; a prefix with a space
 # would need quoting whose rules differ between cmd.exe and the spawner.

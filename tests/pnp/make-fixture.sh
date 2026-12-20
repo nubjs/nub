@@ -18,6 +18,10 @@
 # Usage: tests/pnp/make-fixture.sh [dest-dir]   (default: /tmp/nub-pnp-fixture)
 set -euo pipefail
 
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "$0")" && pwd)/../lib/host-guard.sh"
+require_disposable_host "the PnP fixture installs lodash, chalk and cowsay from the registry with Yarn 4"
+
 DEST="${1:-/tmp/nub-pnp-fixture}"
 
 if ! command -v corepack >/dev/null 2>&1; then
@@ -29,8 +33,8 @@ rm -rf "$DEST"
 mkdir -p "$DEST"
 cd "$DEST"
 
-# Pin Yarn 4 (berry) via corepack and force PnP linking.
-corepack enable >/dev/null 2>&1 || true
+# Pin Yarn 4 (berry) via corepack and force PnP linking. Every call below goes
+# through `corepack yarn`, so no `corepack enable` writes shims beside node.
 cat > package.json <<'JSON'
 {
   "name": "nub-pnp-fixture",

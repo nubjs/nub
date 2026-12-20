@@ -15,14 +15,17 @@ Tests that cannot pass under nub are annotated at staging time (a `skip` line in
 - [`skips.txt`](skips.txt) — **permanent, intended divergences** (`skip "nub-divergence: …"`): aube-branded behavior nub deliberately toggles off — the `node_modules/.aube` virtual-store stem (nub: `node_modules/.store`), `aube-lock.yaml` as the fresh-project lockfile (nub: `pnpm-lock.yaml` via the `defaultLockfileFormat` embedder default), and verb/flag collisions where nub's own surface wins (`run` is nub's script runner; `-v` is `--version`).
 - [`known-gaps.txt`](known-gaps.txt) — **real gaps in-flight work must close** (`skip "KNOWN-GAP: …"`): unwired verbs/flags/aliases (`recursive`, `clean-install`, `--fix-lockfile`, `--lockfile-dir`, `--reporter`, `--network-concurrency`), engine info/warn lines that don't surface through nub's presentation yet, and exit-code mapping. **This list must shrink** — when the wiring lands, delete the entries so the tests assert for real. `run.sh` hard-fails if an entry matches no test, so stale entries can't linger silently.
 
-## Running locally
+## Running it
+
+On CI or the disposable builder only, never a developer machine: the registry serves real third-party packages, so `run.sh` exits 2 anywhere else (`tests/lib/host-guard.sh`).
 
 ```sh
-cargo build -p nub-cli
-tests/aube-bats/run.sh target/debug/nub                 # full curated subset
-tests/aube-bats/run.sh target/debug/nub install.bats    # one suite
+# In a script for: nub scripts/remote-build.ts --job adhoc --script <file> --detach
+(cd tests/registry && npm ci)                      # the pinned Verdaccio
+tests/aube-bats/run.sh "$NUB_BIN"                  # full curated subset
+tests/aube-bats/run.sh "$NUB_BIN" install.bats     # one suite
 ```
 
-Requires Node on `PATH`; the registry harness (`vendor/aube/test/registry/start.bash`) installs Verdaccio via `npm install --global verdaccio@6` if it isn't already present, and serves the committed `storage/` fixtures offline on port 4873. bats itself is vendored at `vendor/aube/test/bats/bin/bats`.
+Requires Node on `PATH`; the registry harness (`vendor/aube/test/registry/start.bash`) runs the Verdaccio pinned in `tests/registry/package-lock.json` (never a global install) and serves the committed `storage/` fixtures offline on port 4873. bats itself is vendored at `vendor/aube/test/bats/bin/bats`.
 
 CI: the `aube-bats-nub` job in [`.github/workflows/aube-parity.yml`](../../.github/workflows/aube-parity.yml), one ubuntu shard, gated on the same paths as the parity job plus this harness.

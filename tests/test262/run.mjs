@@ -5,6 +5,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } 
 import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { requireDisposableHost } from "../lib/host-guard.mjs";
+
+requireDisposableHost("the Test262 runner fetches tc39/test262 and runs it through test262-harness from npx");
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");

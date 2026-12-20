@@ -142,6 +142,11 @@ jobs:
               - 'npm/nub-types/**'
               # skip.test.mjs, the cross-runtime harness's skip classifier
               - 'tests/cross-runtime/**'
+              # host-guard-harnesses.test.mts scans every harness under tests/ and
+              # the two vendored Verdaccio scripts for third-party-code markers.
+              - 'tests/**'
+              - 'vendor/aube/test/registry/start.bash'
+              - 'vendor/aube/benchmarks/hermetic.bash'
               # ci-optin.test.mts asserts the opt-in guard over every workflow FILE, so a
               # workflow-only change has to reach `test:scripts`. Without this the one edit
               # the lint exists to catch — a new job added without the `ci` label guard —

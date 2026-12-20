@@ -19,6 +19,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# host-guard:require-disposable-host (the PowerShell form of tests/lib/host-guard.sh).
+# This installs a registry package, so it runs only on GitHub Actions or the
+# disposable cloud builder, never on a developer machine.
+if (-not ($env:GITHUB_ACTIONS -eq 'true' -or ($env:__NUB_DISPOSABLE_HOST -eq '1' -and -not ((Test-Path variable:IsMacOS) -and $IsMacOS)))) {
+  [Console]::Error.WriteLine('host-guard: refusing to run: this gate installs pdfkit from the registry, which never runs on a developer machine. Run it in a branch-scoped CI probe (the ci-adhoc-test skill).')
+  exit 2
+}
 # RUNNER_TEMP can have shared ancestors that the launcher rejects as a cache root.
 $work = Join-Path $env:USERPROFILE ('nub-compile-data-' + [Guid]::NewGuid().ToString('N'))
 if (Test-Path $work) { Remove-Item -Recurse -Force $work }
