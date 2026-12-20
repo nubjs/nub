@@ -2221,41 +2221,47 @@ mod tests {
         assert!(matches!(err, Error::Git(_)));
     }
 
+    /// A repository under `root` holding one empty commit, built through
+    /// `git_command`, which shuts the user's git config out of tests.
+    /// Returns its path, as a remote URL, and the commit's sha.
+    fn fixture_repo(root: &Path, name: &str, tag: Option<&str>) -> (String, String) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = git_command().args(args).current_dir(&dir).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            name,
+        ]);
+        if let Some(tag) = tag {
+            git(&["tag", tag]);
+        }
+        (dir.display().to_string(), git(&["rev-parse", "HEAD"]))
+    }
+
     /// A remote that cannot be listed hands over to the next, as an
     /// unreachable HTTPS URL hands a private repo to SSH. A remote that
     /// lists no matching ref is the answer: the next is not asked.
     #[test]
     fn test_git_resolve_ref_moves_on_only_from_an_unlistable_remote() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = |name: &str, tag: Option<&str>| {
-            let dir = tmp.path().join(name);
-            let git = |args: &[&str]| {
-                let out = git_command().args(args).current_dir(&dir).output().unwrap();
-                assert!(out.status.success(), "git {args:?}");
-                String::from_utf8(out.stdout).unwrap().trim().to_string()
-            };
-            std::fs::create_dir_all(&dir).unwrap();
-            git(&["init", "-q"]);
-            git(&[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@example.com",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                name,
-            ]);
-            if let Some(tag) = tag {
-                git(&["-c", "tag.gpgsign=false", "tag", tag]);
-            }
-            (dir.display().to_string(), git(&["rev-parse", "HEAD"]))
-        };
-        let (tagged, sha) = repo("tagged", Some("v1.0.0"));
-        let (untagged, _) = repo("untagged", None);
+        let (tagged, sha) = fixture_repo(tmp.path(), "tagged", Some("v1.0.0"));
+        let (untagged, _) = fixture_repo(tmp.path(), "untagged", None);
         let missing = tmp.path().join("missing").display().to_string();
 
         let resolved = git_resolve_ref(&[missing.clone(), tagged.clone()], Some("v1.0.0")).unwrap();
@@ -2270,6 +2276,21 @@ mod tests {
             matches!(err, Error::Git(ref m) if m.contains("ls-remote")),
             "{err}"
         );
+    }
+
+    /// A remote whose fetch succeeds without the pinned commit, such as a
+    /// stale mirror an `insteadOf` rule points HTTPS at, hands over to the
+    /// next remote instead of failing the checkout.
+    #[test]
+    fn test_git_shallow_clone_moves_on_from_a_remote_without_the_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (stale, _) = fixture_repo(tmp.path(), "stale", None);
+        let (good, sha) = fixture_repo(tmp.path(), "good", None);
+        let cache = tmp.path().join("cache");
+        let (dir, head) =
+            crate::git::git_shallow_clone_at(&cache, &[stale, good], &sha, false).unwrap();
+        assert_eq!(head, sha);
+        assert!(dir.starts_with(&cache), "{}", dir.display());
     }
 
     #[test]

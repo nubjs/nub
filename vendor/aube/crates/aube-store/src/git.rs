@@ -12,6 +12,16 @@ use std::process::Command;
 pub(crate) fn git_command() -> Command {
     let mut command = Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0");
+    // Unit tests run git with the user's and the system's config shut out,
+    // so a global hook, signing rule or `insteadOf` cannot decide a fixture.
+    // A global config path that does not exist reads as empty.
+    #[cfg(test)]
+    command
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            std::env::temp_dir().join("aube-test-no-git-config/config"),
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1");
     command
 }
 
@@ -320,6 +330,22 @@ pub fn git_shallow_clone(
     commit: &str,
     shallow: bool,
 ) -> Result<(PathBuf, String), Error> {
+    let git_root = crate::dirs::cache_dir()
+        .map(|d| d.join("git"))
+        .unwrap_or_else(std::env::temp_dir);
+    git_shallow_clone_at(&git_root, remotes, commit, shallow)
+}
+
+/// Inner form of [`git_shallow_clone`] that takes the cache root
+/// explicitly, as [`extract_codeload_tarball_at`] does, so a test can
+/// clone into a temp dir without mutating `XDG_CACHE_HOME` under
+/// cargo's parallel test threads.
+pub(crate) fn git_shallow_clone_at(
+    git_root: &Path,
+    remotes: &[String],
+    commit: &str,
+    shallow: bool,
+) -> Result<(PathBuf, String), Error> {
     for url in remotes {
         validate_git_positional(url, "git url")?;
     }
@@ -349,15 +375,11 @@ pub fn git_shallow_clone(
     // the remove_dir_all below walks right through it and nukes the
     // victim's keys. 0700 on the cache root blocks the same race on a
     // shared user dir.
-    let git_root = crate::dirs::cache_dir()
-        .map(|d| d.join("git"))
-        .unwrap_or_else(std::env::temp_dir);
-    std::fs::create_dir_all(&git_root).map_err(|e| Error::Io(git_root.clone(), e))?;
+    std::fs::create_dir_all(git_root).map_err(|e| Error::Io(git_root.to_path_buf(), e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&git_root, std::fs::Permissions::from_mode(0o700))
-        {
+        if let Err(e) = std::fs::set_permissions(git_root, std::fs::Permissions::from_mode(0o700)) {
             warn!(
                 "failed to chmod 0700 {}: {e}. Git scratch dir may be world-accessible, check filesystem permissions",
                 git_root.display()
@@ -426,8 +448,8 @@ pub fn git_shallow_clone(
     // that race unwinnable.
     let scratch = tempfile::Builder::new()
         .prefix(&format!("{}{key}-{commit_short}.", git_entry_prefix()))
-        .tempdir_in(&git_root)
-        .map_err(|e| Error::Io(git_root.clone(), e))?
+        .tempdir_in(git_root)
+        .map_err(|e| Error::Io(git_root.to_path_buf(), e))?
         .keep();
 
     let run_in = |dir: &Path, args: &[&str]| -> Result<(), Error> {
