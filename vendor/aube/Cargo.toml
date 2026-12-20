@@ -205,6 +205,7 @@ diffy = "0.5"
 # versions in sync with [workspace.package].version during release PRs.
 aube = { path = "crates/aube", version = "2", default-features = false }
 aube-codes = { path = "crates/aube-codes", version = "2" }
+aube-ini = { path = "crates/aube-ini", version = "2" }
 aube-settings = { path = "crates/aube-settings", version = "2" }
 aube-resolver = { path = "crates/aube-resolver", version = "2" }
 aube-registry = { path = "crates/aube-registry", version = "2" }

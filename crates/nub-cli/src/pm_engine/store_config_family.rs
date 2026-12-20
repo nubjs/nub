@@ -1161,16 +1161,13 @@ mod npmrc_first {
         let mut out: Vec<String> = Vec::new();
         let mut written = false;
         for line in original.lines() {
-            let defines_key = line
-                .split_once('=')
-                .map(|(k, _)| k.trim())
-                .is_some_and(|k| {
-                    let base = aube_settings::npmrc_base_key(k);
-                    sweep.iter().any(|s| s == k || s == base)
-                });
+            let defines_key = aube_ini::setting(line).is_some_and(|(k, _)| {
+                let base = aube_settings::npmrc_base_key(&k);
+                sweep.iter().any(|s| *s == k || s == base)
+            });
             if defines_key {
                 if !written {
-                    out.push(format!("{write_key}={value}"));
+                    out.push(format!("{write_key}={}", aube_ini::encode(value)));
                     written = true;
                 }
             } else {
@@ -1178,7 +1175,7 @@ mod npmrc_first {
             }
         }
         if !written {
-            out.push(format!("{write_key}={value}"));
+            out.push(format!("{write_key}={}", aube_ini::encode(value)));
         }
         let mut text = out.join("\n");
         text.push('\n');
@@ -1502,12 +1499,13 @@ mod npmrc_first {
                 "public-hoist-pattern=c\nregistry=https://example.com\n"
             );
 
-            // Missing key appends.
-            npmrc_set(&path, &["store-dir".to_string()], "store-dir", "/tmp/s").unwrap();
+            // Missing key appends, with a `#` escaped so it reads back as part of
+            // the value rather than a comment.
+            npmrc_set(&path, &["store-dir".to_string()], "store-dir", "/tmp/s#1").unwrap();
             assert!(
                 std::fs::read_to_string(&path)
                     .unwrap()
-                    .ends_with("store-dir=/tmp/s\n")
+                    .ends_with("store-dir=/tmp/s\\#1\n")
             );
         }
 

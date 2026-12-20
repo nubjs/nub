@@ -231,6 +231,7 @@ dependencies = [
  "ambient-id",
  "assert_cmd",
  "aube-codes",
+ "aube-ini",
  "aube-linker",
  "aube-lockfile",
  "aube-manifest",
@@ -310,6 +311,10 @@ dependencies = [
  "tempfile",
  "tokio",
 ]
+
+[[package]]
+name = "aube-ini"
+version = "2.2.9"
 
 [[package]]
 name = "aube-linker"
@@ -405,6 +410,7 @@ name = "aube-registry"
 version = "2.2.9"
 dependencies = [
  "aube-codes",
+ "aube-ini",
  "aube-manifest",
  "aube-settings",
  "aube-store",

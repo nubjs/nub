@@ -24,16 +24,22 @@ pub fn registry_host_key(url: &str) -> String {
     registry_uri_key_pub(url)
 }
 
-/// Parsed-ish view of a `.npmrc`: each line is kept as-is except for
-/// `key=value` lines, which are split so `set` / `remove` can address them
-/// by key. Comments, blanks, and malformed lines pass through untouched.
+/// Parsed-ish view of a `.npmrc`: every line is kept as written, and a line
+/// holding a setting is also decoded (`aube_ini`) so `set` / `remove` can
+/// address it by key and [`Self::entries`] reads it as every reader does.
 pub struct NpmrcEdit {
     lines: Vec<Line>,
 }
 
 enum Line {
     Raw(String),
-    Entry { key: String, value: String },
+    /// A decoded setting, with the line as written when it came from the
+    /// file; one `set` adds has no text and is encoded on save.
+    Entry {
+        key: String,
+        value: String,
+        text: Option<String>,
+    },
 }
 
 impl NpmrcEdit {
@@ -45,22 +51,18 @@ impl NpmrcEdit {
         } else {
             String::new()
         };
-        let mut lines = Vec::new();
-        for line in content.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-                lines.push(Line::Raw(line.to_string()));
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=') {
-                lines.push(Line::Entry {
-                    key: k.trim().to_string(),
-                    value: v.trim().to_string(),
-                });
-            } else {
-                lines.push(Line::Raw(line.to_string()));
-            }
-        }
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+        let lines = content
+            .lines()
+            .map(|line| match aube_ini::setting(line) {
+                Some((key, value)) => Line::Entry {
+                    key,
+                    value,
+                    text: Some(line.to_string()),
+                },
+                None => Line::Raw(line.to_string()),
+            })
+            .collect();
         Ok(Self { lines })
     }
 
@@ -75,6 +77,7 @@ impl NpmrcEdit {
         self.lines.push(Line::Entry {
             key: key.to_string(),
             value: value.to_string(),
+            text: None,
         });
     }
 
@@ -86,25 +89,21 @@ impl NpmrcEdit {
             self.lines.push(Line::Entry {
                 key: format!("{key}[]"),
                 value: item.clone(),
+                text: None,
             });
         }
     }
 
-    /// Return every `key=value` entry in file order, dropping raw
-    /// comment/blank lines, with each value unquoted and a list setting's
-    /// `key[]=` lines folded into one `key[]` entry, as every reader sees them. Used by `config list` to enumerate
-    /// the file without reparsing it and duplicating the comment-handling
-    /// logic, and by callers that merge into a value before [`Self::set`]
-    /// replaces it.
+    /// Return every setting in file order, decoded and with a list
+    /// setting's `key[]=` lines folded into one `key[]` entry, as every
+    /// reader sees them. Used by `config list` to enumerate the file, and by
+    /// callers that merge into a value before [`Self::set`] replaces it.
     pub fn entries(&self) -> Vec<(String, String)> {
         aube_settings::values::fold_npmrc_lists(
             self.lines
                 .iter()
                 .filter_map(|line| match line {
-                    Line::Entry { key, value } => Some((
-                        key.clone(),
-                        aube_registry::config::strip_matched_quotes(value).to_string(),
-                    )),
+                    Line::Entry { key, value, .. } => Some((key.clone(), value.clone())),
                     Line::Raw(_) => None,
                 })
                 .collect(),
@@ -139,11 +138,18 @@ impl NpmrcEdit {
         let mut out = String::new();
         for line in &self.lines {
             match line {
-                Line::Raw(s) => out.push_str(s),
-                Line::Entry { key, value } => {
+                Line::Raw(text)
+                | Line::Entry {
+                    text: Some(text), ..
+                } => out.push_str(text),
+                Line::Entry {
+                    key,
+                    value,
+                    text: None,
+                } => {
                     out.push_str(key);
                     out.push('=');
-                    out.push_str(value);
+                    out.push_str(&aube_ini::encode(value));
                 }
             }
             out.push('\n');
@@ -299,6 +305,29 @@ mod tests {
 
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(after.contains("//r.example.com/:_authToken=tok"));
+    }
+
+    #[test]
+    fn set_values_read_back_and_untouched_lines_keep_their_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".npmrc");
+        std::fs::write(&path, "registry = https://r.example.com/ # mirror\n").unwrap();
+
+        let mut edit = NpmrcEdit::load(&path).unwrap();
+        edit.set("cache", "/tmp/npm#cache");
+        edit.save(&path).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "registry = https://r.example.com/ # mirror\ncache=/tmp/npm\\#cache\n"
+        );
+        assert_eq!(
+            NpmrcEdit::load(&path).unwrap().entries(),
+            vec![
+                ("registry".to_string(), "https://r.example.com/".to_string()),
+                ("cache".to_string(), "/tmp/npm#cache".to_string()),
+            ]
+        );
     }
 
     #[test]

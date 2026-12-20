@@ -183,6 +183,7 @@ version = "2.2.9"
 dependencies = [
  "ambient-id",
  "aube-codes",
+ "aube-ini",
  "aube-linker",
  "aube-lockfile",
  "aube-manifest",
@@ -245,6 +246,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "aube-ini"
+version = "2.2.9"
 
 [[package]]
 name = "aube-linker"
@@ -321,6 +326,7 @@ name = "aube-registry"
 version = "2.2.9"
 dependencies = [
  "aube-codes",
+ "aube-ini",
  "aube-manifest",
  "aube-settings",
  "aube-store",
@@ -2709,6 +2715,7 @@ dependencies = [
  "anyhow",
  "aube",
  "aube-codes",
+ "aube-ini",
  "aube-linker",
  "aube-lockfile",
  "aube-manifest",
@@ -2781,6 +2788,7 @@ name = "nub-core"
 version = "0.11.5"
 dependencies = [
  "anyhow",
+ "aube-ini",
  "aube-semver",
  "blake3",
  "camino",

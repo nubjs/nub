@@ -218,23 +218,17 @@ fn home_npmrc() -> Option<PathBuf> {
 
 /// Read a single `key=value` setting from ONE `.npmrc` file — no project→user
 /// fallback, no `${VAR}` expansion (the caller applies trust-aware expansion).
-/// Surrounding quotes are stripped and a blank value is treated as absent, matching
+/// The value is decoded as npm reads it (`aube_ini`), the last assignment wins, and
+/// a blank value is treated as absent, matching
 /// [`crate::workspace::scripts::npmrc_value`]. Kept local so registry resolution can
 /// read the PROJECT and USER files independently and expand each per its trust.
 fn read_npmrc_key(path: &std::path::Path, key: &str) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some((k, value)) = trimmed.split_once('=')
-            && k.trim() == key
-        {
-            let value = value.trim().trim_matches('"').trim_matches('\'');
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
+    aube_ini::entries(&content)
+        .filter(|(k, _)| k == key)
+        .last()
+        .map(|(_, value)| value)
+        .filter(|value| !value.is_empty())
 }
 
 /// PURE base selection for the ecosystem-standard stack (the COREPACK override is
@@ -337,6 +331,7 @@ fn interpolate_with(value: &str, mut lookup: impl FnMut(&str) -> Option<String>)
 fn env_auth_text(env: &[(String, String)], env_registry: Option<&str>) -> String {
     let mut text = String::new();
     for (key, value) in env {
+        let value = aube_ini::encode(value);
         let line = if key.starts_with("//") {
             format!("{key}={value}")
         } else if matches!(key.as_str(), "_authToken" | "_auth")
@@ -414,21 +409,13 @@ fn parse_npmrc_auth(
     }
     let mut by_prefix: rustc_hash::FxHashMap<String, Fields> = rustc_hash::FxHashMap::default();
 
-    // Flatten the layers to one `(line, trusted)` stream, low precedence first, so
-    // a later layer's field overwrites an earlier one for the same prefix (npm's
-    // last-writer-wins) while each line keeps its source's trust.
-    let lines = sources
-        .iter()
-        .flat_map(|(npmrc, trusted)| npmrc.lines().map(move |line| (line, *trusted)));
-    for (line, trusted) in lines {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let Some((key, raw_val)) = line.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
+    // Flatten the layers to one `(key, value, trusted)` stream, low precedence
+    // first, so a later layer's field overwrites an earlier one for the same prefix
+    // (npm's last-writer-wins) while each setting keeps its source's trust.
+    let settings = sources.iter().flat_map(|(npmrc, trusted)| {
+        aube_ini::entries(npmrc).map(move |(key, value)| (key, value, *trusted))
+    });
+    for (key, raw, trusted) in settings {
         // Only `//…:field` lines carry auth. The prefix is everything before the
         // final `:` that introduces the field name.
         if !key.starts_with("//") {
@@ -438,14 +425,13 @@ fn parse_npmrc_auth(
             continue;
         };
         let prefix = nerf_dart_key(prefix, default_port(registry_base));
-        let raw = raw_val.trim().trim_matches('"').trim_matches('\'');
         // Trust-aware expansion: only a trusted source interpolates `${VAR}`; an
         // untrusted (repo-controlled) value stays literal so a committed secret
         // placeholder can never resolve to the caller's environment.
         let val = if trusted {
-            interpolate_with(raw, &mut lookup)
+            interpolate_with(&raw, &mut lookup)
         } else {
-            raw.to_string()
+            raw
         };
         let entry = by_prefix.entry(prefix).or_default();
         match field {
@@ -1802,8 +1788,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nub-pm-reg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        // A project `.npmrc registry` is read and its trailing slash trimmed.
-        std::fs::write(dir.join(".npmrc"), "registry=https://r.example.test/\n").unwrap();
+        // A project `.npmrc registry` is read as npm reads it (the last assignment,
+        // its inline comment dropped) and its trailing slash trimmed.
+        std::fs::write(
+            dir.join(".npmrc"),
+            "registry=https://old.example.test/\nregistry=https://r.example.test/ # mirror\n",
+        )
+        .unwrap();
         if !env_set {
             assert_eq!(registry_base(&dir), "https://r.example.test");
         }
@@ -2093,7 +2084,7 @@ mod tests {
     /// pattern is preserved for the operator-controlled path.
     #[test]
     fn trusted_source_expands_auth_env() {
-        let user = "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n";
+        let user = "//registry.npmjs.org/:_authToken=${NPM_TOKEN} # CI token\n";
         let lookup = |name: &str| (name == "NPM_TOKEN").then(|| "s3cr3t".to_string());
         let auth = parse_npmrc_auth(&[(user, true)], "https://registry.npmjs.org/", lookup);
         assert_eq!(auth, Some(Auth::Bearer("s3cr3t".to_string())));

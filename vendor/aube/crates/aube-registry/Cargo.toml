@@ -12,6 +12,7 @@ include = ["src/**/*.rs"]
 
 [dependencies]
 aube-codes = { workspace = true }
+aube-ini = { workspace = true }
 aube-manifest = { workspace = true }
 aube-settings = { workspace = true }
 aube-store = { workspace = true }

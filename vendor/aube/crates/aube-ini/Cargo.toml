@@ -1,0 +1,15 @@
+# Self-contained on purpose: no `.workspace = true` keys. nub-core depends on
+# this crate, and the cross-built release jobs mount the standalone
+# nub-launcher's tree and its path dependencies, never vendor/aube/Cargo.toml,
+# so an inherited key fails with "failed to find a workspace root".
+[package]
+name = "aube-ini"
+version = "2.2.9"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT AND ISC"
+repository = "https://github.com/aubepkg/aube"
+homepage = "https://github.com/aubepkg/aube"
+description = "The .npmrc grammar exactly as npm's ini package reads and writes it."
+
+[dependencies]

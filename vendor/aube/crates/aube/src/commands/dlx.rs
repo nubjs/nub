@@ -470,8 +470,8 @@ fn dlx_install_options(allow_build: &[String]) -> InstallOptions {
 ///
 /// Entries come back already normalized to `key=value` pairs from the same
 /// loader `install::run` consumes, so re-parsing the synthesized file yields
-/// identical values. Values are written verbatim (npm/aube parse the whole
-/// remainder after the first `=` as the value); a stray newline in a value —
+/// identical values. Each value goes out through `aube_ini::encode`, so a `#`
+/// or `;` in it is not read back as a comment; a stray newline in a value —
 /// which `.npmrc` cannot represent and the loader could never have produced —
 /// is dropped defensively so a single entry can't inject extra lines.
 ///
@@ -497,16 +497,7 @@ fn write_project_npmrc_into_scratch(
             let value = value.replace(['\n', '\r'], "");
             body.push_str(&key);
             body.push('=');
-            // The reader trims a value and strips one pair of quotes, so a
-            // value it would change goes back out quoted.
-            if value.trim() != value || aube_registry::config::strip_matched_quotes(&value) != value
-            {
-                body.push('"');
-                body.push_str(&value);
-                body.push('"');
-            } else {
-                body.push_str(&value);
-            }
+            body.push_str(&aube_ini::encode(&value));
             body.push('\n');
         }
     }

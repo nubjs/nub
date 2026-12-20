@@ -454,10 +454,7 @@ pub(crate) fn npmrc_scalar_value(root: &Path, key: &str, include_global: bool) -
 }
 
 fn npmrc_bool_set_in(paths: &[PathBuf], key: &str) -> bool {
-    npmrc_value_in(paths, key).is_some_and(|v| {
-        let v = v.trim();
-        v.is_empty() || v.eq_ignore_ascii_case("true")
-    })
+    npmrc_value_in(paths, key).is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
 }
 
 /// Whether a boolean `.npmrc` key is set truthy (`key=true`, or bare `key`) in
@@ -467,43 +464,15 @@ fn npmrc_project_bool_set(root: &Path, key: &str) -> bool {
     npmrc_bool_set_in(&npmrc_project_paths(root), key)
 }
 
-/// Parse a single scalar key from `.npmrc` content (ini-style `key=value`,
-/// `#`/`;` comments). Returns the LAST occurrence's value. Key match is ASCII
-/// case-insensitive; the kebab and camel spellings of a key do not match each
-/// other.
+/// The LAST value `.npmrc` content gives `key`, decoded as npm reads it
+/// (`aube_ini`: an inline `# comment` dropped, a bare `key` line read as `true`).
+/// Key match is ASCII case-insensitive; the kebab and camel spellings of a key do
+/// not match each other.
 fn npmrc_scalar(content: &str, key: &str) -> Option<String> {
-    let mut found = None;
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            // Bare `key` (no `=`) — npm treats it as `key=true`.
-            if line.eq_ignore_ascii_case(key) {
-                found = Some(String::new());
-            }
-            continue;
-        };
-        if k.trim().eq_ignore_ascii_case(key) {
-            found = Some(strip_inline_value(v));
-        }
-    }
-    found
-}
-
-/// Strip surrounding quotes from an npmrc value. (npmrc does not support inline
-/// `#` comments on a value line, so only quote-stripping applies.)
-fn strip_inline_value(raw: &str) -> String {
-    let v = raw.trim();
-    for q in ['"', '\''] {
-        if let Some(inner) = v.strip_prefix(q)
-            && let Some(end) = inner.find(q)
-        {
-            return inner[..end].to_string();
-        }
-    }
-    v.to_string()
+    aube_ini::entries(content)
+        .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+        .last()
+        .map(|(_, value)| value)
 }
 
 /// Split a comma- or whitespace-separated list value into lowercased tokens.
@@ -667,7 +636,8 @@ mod tests {
     #[test]
     fn npm_omit_dev_selects_prod() {
         let d = tmp();
-        fs::write(d.path().join(".npmrc"), "omit=dev\n").unwrap();
+        // The inline comment is not part of the value, as in npm.
+        fs::write(d.path().join(".npmrc"), "omit=dev # optional too, later\n").unwrap();
         let cfg = omit_include_with_empty_home(d.path());
         assert!(cfg.prod, "omit=dev must select prod-only");
         assert!(!cfg.no_optional);

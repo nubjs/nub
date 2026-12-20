@@ -40,6 +40,7 @@ test = false
 
 [dependencies]
 aube-codes = { workspace = true }
+aube-ini = { workspace = true }
 aube-lockfile = { workspace = true }
 aube-runtime = { workspace = true }
 aube-manifest = { workspace = true }
