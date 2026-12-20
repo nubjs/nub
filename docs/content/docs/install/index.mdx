@@ -540,8 +540,6 @@ Approve the package with `nub approve-builds`, or deny it to keep it skipped: `n
 
 ### Git dependencies
 
-A git dependency can pin a branch, tag or commit after `#`, or take `#semver:<range>` for the highest tag in that range, as in npm and pnpm: `github:npm/ini#semver:^4`.
-
 A dependency installed from git is source, not a published build. When it has a `prepare` script, Nub builds it before linking it: it installs the checkout's own dependencies, runs `prepare`, and links what the package would publish. That build runs only when `allowScripts` names the dependency's source, as in pnpm:
 
 ```json title="package.json"
