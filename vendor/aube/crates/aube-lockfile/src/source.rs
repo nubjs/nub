@@ -844,11 +844,17 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         if part.is_empty() {
             continue;
         }
+        // `semver:<range>` stays whole for the resolver, which picks the
+        // highest tag in the range (`pick_semver_tag`). It is matched
+        // before the `=` split, which would otherwise cut `>=1.2.0` in
+        // two and drop the selector.
+        if part.starts_with("semver:") {
+            fallback.get_or_insert(part);
+            continue;
+        }
         // Try `key=value` first; fall back to `key:value` only for
         // the small set of selectors we actually handle below. A tag
-        // name with a colon (e.g. `release:2026-01`) is left alone,
-        // and `semver:^1.0.0` stays whole for the resolver, which picks
-        // the highest tag in the range (`pick_semver_tag`).
+        // name with a colon (e.g. `release:2026-01`) is left alone.
         let split = part.split_once('=').or_else(|| {
             part.split_once(':')
                 .filter(|(k, _)| matches!(*k, "commit" | "tag" | "head" | "branch" | "path"))
@@ -1133,6 +1139,16 @@ mod tests {
         let (url, committish, _) = parse_git_spec("git+https://host/user/repo#tag=v1.2.3").unwrap();
         assert_eq!(url, "https://host/user/repo");
         assert_eq!(committish.as_deref(), Some("v1.2.3"));
+    }
+
+    #[test]
+    fn semver_selector_keeps_its_whole_range() {
+        for range in ["^4", ">=1.3.0 <2", "<=2.0.0", "=1.3.8"] {
+            let (_, committish, subpath) =
+                parse_git_spec(&format!("github:npm/ini#semver:{range}&path:/pkg")).unwrap();
+            assert_eq!(committish, Some(format!("semver:{range}")));
+            assert_eq!(subpath.as_deref(), Some("pkg"));
+        }
     }
 
     #[test]
