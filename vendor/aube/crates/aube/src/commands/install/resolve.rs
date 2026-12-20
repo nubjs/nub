@@ -1098,6 +1098,11 @@ pub async fn fill_yarn_classic_holes(
         for (key, pkg) in resolved.packages {
             graph.packages.entry(key).or_insert(pkg);
         }
+        // The publish times the `defaultTrust` floor's cooling window reads: a
+        // new pick with none is refused its build.
+        for (key, time) in resolved.times {
+            graph.times.entry(key).or_insert(time);
+        }
         for (owner, name, _) in round {
             let Some(pkg) = graph.packages.get_mut(&owner) else {
                 continue;

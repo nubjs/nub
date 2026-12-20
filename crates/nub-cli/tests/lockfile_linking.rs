@@ -1904,6 +1904,50 @@ fn a_leftover_yarn_1_entry_is_not_filled() {
     assert!(!project.dir.join("node_modules/leftover").exists());
 }
 
+/// A package the Yarn 1 fill resolves keeps the publish time the resolve
+/// recorded, so the `defaultTrust` floor's cooling window can clear its build.
+/// The complete lockfile is the control: its pick is inherited, and an
+/// inherited pick has no time to read.
+#[test]
+fn a_default_trusted_build_the_yarn_1_fill_resolves_runs() {
+    for specs in [&["parent@1.0.0", "esbuild@1.0.0"][..], &["parent@1.0.0"]] {
+        let registry = Registry::start(&[
+            Package {
+                spec: "parent@1.0.0",
+                dependencies: &["esbuild@1.0.0"],
+                source: "module.exports = 'parent'",
+                ..Default::default()
+            },
+            Package {
+                spec: "esbuild@1.0.0",
+                postinstall: "require('fs').appendFileSync(process.env.BUILDS, 'esbuild ')",
+                ..Default::default()
+            },
+        ]);
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(&["parent@1.0.0"]),
+        });
+        let project = registry.yarn_project(manifest, specs);
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(
+            ".npmrc",
+            &format!("{npmrc}defaultTrust=true\nminimumReleaseAge=1440\n"),
+        );
+        let log = registry.root.join("builds.log");
+        let out = project
+            .command(&["install", "--frozen-lockfile"])
+            .env("CI", "true")
+            .env("BUILDS", &log)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{specs:?}: {stderr}");
+        let builds = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(builds, "esbuild ", "{specs:?}: {stderr}");
+    }
+}
+
 /// Yarn installs none of a workspace member's own peers, but it links every
 /// workspace and hoists packages to the root, so the member reaches a peer that
 /// a workspace or the lockfile provides. The install links those into the
