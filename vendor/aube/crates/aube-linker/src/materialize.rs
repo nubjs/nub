@@ -1593,14 +1593,15 @@ pub(crate) fn validate_index_key(key: &str) -> Result<(), Error> {
 
 /// Validate a package/dependency alias before it becomes a path below
 /// `node_modules`. npm names allow either `name` or `@scope/name`; every
-/// other slash shape is a filesystem path, not a package slot.
+/// other slash shape is a filesystem path, not a package slot, and a scope
+/// alone names the directory holding that scope's packages.
 pub fn validate_package_link_name(name: &str) -> Result<(), Error> {
     if name.is_empty() || name.contains('\0') || name.contains('\\') || name.starts_with('/') {
         return Err(Error::UnsafePackageName(name.to_string()));
     }
     let parts: Vec<&str> = name.split('/').collect();
     let ok = match parts.as_slice() {
-        [bare] => is_safe_package_component(bare),
+        [bare] => !bare.starts_with('@') && is_safe_package_component(bare),
         [scope, bare] => {
             scope.starts_with('@')
                 && scope.len() > 1
@@ -1681,6 +1682,7 @@ mod package_name_tests {
             "../evil",
             "@scope/../evil",
             "@scope/pkg/extra",
+            "@scope",
             "/abs",
             "C:evil",
             "pkg\\evil",
