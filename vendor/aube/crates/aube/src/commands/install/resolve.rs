@@ -1032,13 +1032,16 @@ pub(super) async fn fill_package_metadata_before_fetch(
 /// joins the graph, and the edge points at it. Nothing is written.
 ///
 /// `resolver` builds each round's resolver, configured as the caller's own
-/// resolve would be (network mode, release age, policy).
+/// resolve would be (network mode, release age, policy). Returns the graph as
+/// the lockfile had it when anything was filled: what the fill brought in was
+/// resolved, not locked, and gets a fresh resolve's vetting.
 pub async fn fill_yarn_classic_holes(
     graph: &mut LockfileGraph,
     manifest: &aube_manifest::PackageJson,
     resolver: impl Fn() -> miette::Result<aube_resolver::Resolver>,
-) -> miette::Result<()> {
+) -> miette::Result<Option<LockfileGraph>> {
     let mut holes = graph.edges_without_entry();
+    let as_locked = (!holes.is_empty()).then(|| graph.clone());
     while !holes.is_empty() {
         // A resolve takes one range per name; a second range waits for the next.
         let mut wanted: std::collections::BTreeMap<String, (String, bool)> = Default::default();
@@ -1127,7 +1130,7 @@ pub async fn fill_yarn_classic_holes(
             "yarn.lock is broken: {reason}"
         ));
     }
-    Ok(())
+    Ok(as_locked)
 }
 
 /// Fill in what a lockfile being converted doesn't record and the one it

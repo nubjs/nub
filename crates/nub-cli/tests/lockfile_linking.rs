@@ -1803,6 +1803,47 @@ fn a_yarn_1_lockfile_missing_an_entry_gets_it_from_the_registry() {
     );
 }
 
+/// What the Yarn 1 fill resolves was never locked, so it is vetted as a fresh
+/// resolve's picks are, before anything is fetched: here, by the security
+/// scanner.
+#[test]
+fn a_yarn_1_fill_is_vetted_as_a_fresh_resolve() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            source: "module.exports = require('child')",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child 1.0.0'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    let scanner = project.dir.join("scanner.mjs");
+    project.write(
+        "scanner.mjs",
+        "export const scanner = { version: '1', async scan({ packages }) {\n\
+         \x20 return packages.filter((p) => p.name === 'child')\n\
+         \x20   .map((p) => ({ level: 'fatal', package: p.name, description: 'flagged by the test' }));\n\
+         } };\n",
+    );
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}securityScanner={}\n", scanner.display()),
+    );
+    let stderr = project.nub_fails(&["install", "--frozen-lockfile"]);
+    assert!(stderr.contains("flagged by the test"), "{stderr}");
+    assert!(!project.dir.join("node_modules/parent").exists());
+}
+
 /// The fill resolves in the install's own network mode, so under `--offline`
 /// it reads only the cache and names the entry it could not resolve there.
 #[test]

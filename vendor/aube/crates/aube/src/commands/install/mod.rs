@@ -1540,9 +1540,10 @@ async fn run_inner(
             if !shared_workspace_lockfile && has_workspace {
                 let _ = merge_member_lockfile_graphs(&cwd, &mut graph, &manifests);
             }
-            // What a classic yarn.lock lacks is resolved with the resolver this
-            // install would use.
-            if kind == aube_lockfile::LockfileKind::Yarn {
+            // What a classic yarn.lock lacks is resolved, with the resolver this
+            // install would use; the graph as locked comes back when anything
+            // was, so the new picks are vetted as a fresh resolve's are.
+            let as_locked = if kind == aube_lockfile::LockfileKind::Yarn {
                 resolve::fill_yarn_classic_holes(&mut graph, &manifest, || {
                     Ok(configure_resolver(
                         aube_resolver::Resolver::new(std::sync::Arc::new(
@@ -1564,8 +1565,20 @@ async fn run_inner(
                         None,
                     ))
                 })
-                .await?;
+                .await?
+            } else {
+                None
+            };
+            if as_locked.is_some() {
+                let scanner =
+                    super::with_settings_ctx(&cwd, aube_settings::resolved::security_scanner);
+                if !scanner.is_empty() {
+                    let scanner_packages =
+                        super::security_scanner::resolved_packages_for_scanner(&graph);
+                    super::security_scanner::run_scanner(&scanner, &cwd, &scanner_packages).await?;
+                }
             }
+            let provenance = default_trust::Provenance::of(&cwd, as_locked.as_ref(), &graph);
             let mut missing = std::collections::BTreeSet::new();
             if !kind.records_package_metadata() {
                 missing = resolve::fill_package_metadata_before_fetch(
@@ -1737,6 +1750,7 @@ async fn run_inner(
             let lock_osv_cwd = cwd.clone();
             let lock_osv_graph = graph.clone();
             let lock_osv_transitive_check = opts.osv_transitive_check;
+            let lock_fresh_resolution = provenance.fresh_resolution;
             // Single-task `JoinSet` (abort-on-drop): a few fallible `?`
             // sites sit between here and the gate `await` below
             // (link-strategy / patch loading, the fetch). If any
@@ -1751,7 +1765,7 @@ async fn run_inner(
                 super::add_supply_chain::run_post_resolve_osv_routing(
                     &lock_osv_cwd,
                     &lock_osv_graph,
-                    /*fresh_resolution=*/ false,
+                    lock_fresh_resolution,
                     lock_osv_transitive_check,
                     osv_settings.advisory_check,
                     osv_settings.advisory_check_on_install,
@@ -1760,14 +1774,13 @@ async fn run_inner(
                 )
                 .await
             });
-            // Graph came straight from the lockfile (frozen reinstall /
-            // `aube ci` / clone) — it carries the advisory + cooling
-            // vetting performed when the lockfile was written, so the
-            // `defaultTrust` floor inherits it rather than requiring a
-            // (correctly skipped) per-install OSV run.
-            lockfile_vetted = true;
-            // Nothing was re-resolved, so every pick is inherited.
-            inherited_picks = default_trust::InheritedPicks::All;
+            // A graph straight from the lockfile (frozen reinstall /
+            // `aube ci` / clone) carries the advisory + cooling vetting
+            // performed when the lockfile was written, so the `defaultTrust`
+            // floor inherits it rather than requiring a (correctly skipped)
+            // per-install OSV run. Picks a fill resolved do not.
+            lockfile_vetted = provenance.lockfile_vetted;
+            inherited_picks = provenance.inherited_picks;
 
             // Check index cache, fetch missing tarballs. Tarball client
             // is lazy because eager construction costs ~20ms even when
@@ -2667,14 +2680,9 @@ async fn run_inner(
             // scanner so a confirmed-malicious advisory aborts
             // without spawning the scanner.
             let prior_lockfile = lockfile_pre_parse.as_ref().map(|(g, _)| g);
-            let fresh_resolution =
-                super::add_supply_chain::lockfile_has_new_picks(&cwd, prior_lockfile, &graph);
-            // Computed here, while `prior_lockfile` is still borrowed.
-            // `fresh_resolution` collapses this to one bit for the
-            // advisory gate; the cooling-window waiver needs the
-            // per-package answer, because an `aube add` graph is a
-            // mixture and the bit says only that a mixture exists.
-            inherited_picks = default_trust::InheritedPicks::from_prior(prior_lockfile);
+            let provenance = default_trust::Provenance::resolved(&cwd, prior_lockfile, &graph);
+            let fresh_resolution = provenance.fresh_resolution;
+            inherited_picks = provenance.inherited_picks;
             let osv_settings = resolve_osv_routing_settings(&cwd);
             // Fire the OSV gate as a concurrent task that overlaps the
             // tail of the in-flight tarball downloads (`fetch_handle`,
@@ -2714,12 +2722,7 @@ async fn run_inner(
                 )
                 .await
             });
-            // The resolver ran, but when it reproduced the locked picks
-            // (`fresh_resolution == false`) the graph still matches what
-            // the lockfile vetted, so the floor may inherit that vetting.
-            // A graph with new picks is covered by this install's OSV
-            // gate (live path) instead, not by inheritance.
-            lockfile_vetted = !fresh_resolution;
+            lockfile_vetted = provenance.lockfile_vetted;
 
             // Bun-compatible security scanner runs against the
             // *resolved* graph — full transitive set with concrete
