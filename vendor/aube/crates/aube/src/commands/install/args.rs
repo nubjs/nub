@@ -2,8 +2,8 @@ use super::{DepSelection, FrozenMode, FrozenOverride, GlobalVirtualStoreFlags};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct InstallArgs {
-    /// Install only devDependencies.
-    #[usage(short = 'D', long, conflicts = "--prod")]
+    /// Install only devDependencies. `--prod` wins over it, as in pnpm.
+    #[usage(short = 'D', long)]
     pub dev: bool,
     /// Skip devDependencies; install only production deps.
     #[usage(short = 'P', long, long = "production")]

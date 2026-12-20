@@ -1503,8 +1503,8 @@ pub enum Command {
         #[usage(short = 'P', long, visible_alias = "production")]
         prod: bool,
 
-        /// Install only devDependencies.
-        #[usage(short = 'D', long, conflicts("--prod"))]
+        /// Install only devDependencies. `--prod` wins over it, as in pnpm.
+        #[usage(short = 'D', long)]
         dev: bool,
 
         /// `install -g` is an `add`, routed before the native install. Declared
@@ -1604,8 +1604,8 @@ pub enum Command {
         #[usage(short = 'P', long, visible_alias = "production")]
         prod: bool,
 
-        /// Install only devDependencies.
-        #[usage(short = 'D', long, conflicts("--prod"))]
+        /// Install only devDependencies. `--prod` wins over it, as in pnpm.
+        #[usage(short = 'D', long)]
         dev: bool,
 
         /// Skip all lifecycle scripts (root and dependency).

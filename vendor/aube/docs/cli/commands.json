@@ -7203,8 +7203,8 @@
           {
             "name": "dev",
             "usage": "-D --dev",
-            "help": "Install only devDependencies.",
-            "help_first_line": "Install only devDependencies.",
+            "help": "Install only devDependencies. `--prod` wins over it, as in pnpm.",
+            "help_first_line": "Install only devDependencies. `--prod` wins over it, as in pnpm.",
             "short": [
               "D"
             ],
@@ -7212,10 +7212,7 @@
               "dev"
             ],
             "hide": false,
-            "global": false,
-            "conflicts": [
-              "--prod"
-            ]
+            "global": false
           },
           {
             "name": "prod",

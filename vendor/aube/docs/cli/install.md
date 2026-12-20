@@ -8,7 +8,7 @@
 Install all dependencies
 
 ## Flags
-- **`-D --dev`** — Install only devDependencies.
+- **`-D --dev`** — Install only devDependencies. `--prod` wins over it, as in pnpm.
 - **`-P --prod`** — Skip devDependencies; install only production deps.
 
   **Aliases:** `--production`

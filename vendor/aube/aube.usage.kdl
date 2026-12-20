@@ -1214,7 +1214,7 @@ Adds a `packageManager` field to `package.json`.
 }
 cmd install help="Install all dependencies" effect=write {
     alias i
-    flag "-D --dev" help="Install only devDependencies." conflicts=--prod
+    flag "-D --dev" help="Install only devDependencies. `--prod` wins over it, as in pnpm."
     flag "-P --prod --production" help="Skip devDependencies; install only production deps."
     flag --dangerously-allow-all-builds help="Allow every dependency's lifecycle scripts to run." {
         long_help #"""

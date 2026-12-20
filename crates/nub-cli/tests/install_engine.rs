@@ -2101,6 +2101,23 @@ fn ci_dep_axis_flags_select_which_dependency_sets_link() {
         "`ci -D` must omit dependencies: {err}"
     );
 
+    // pnpm 10 and 11 let `--prod` win over `--dev` rather than refuse the pair.
+    for args in [
+        &["ci", "-PD"][..],
+        &["ci", "--dev", "--prod"],
+        &["install", "-DP", "--frozen-lockfile"],
+    ] {
+        let _ = std::fs::remove_dir_all(dir.join("node_modules"));
+        let (err, code) = run_install_in_store(&dir, &store, &cache, args);
+        assert_eq!(code, 0, "`nub {}` must succeed: {err}", args.join(" "));
+        assert!(
+            dir.join("node_modules/prod-pkg").exists()
+                && !dir.join("node_modules/dev-pkg").exists(),
+            "`nub {}` must link only dependencies: {err}",
+            args.join(" ")
+        );
+    }
+
     // `ci` deletes node_modules first, so this re-links from scratch.
     let (err, code) = run_install_in_store(&dir, &store, &cache, &["ci"]);
     assert_eq!(code, 0, "bare `nub ci` must succeed: {err}");
