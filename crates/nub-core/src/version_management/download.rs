@@ -925,24 +925,36 @@ not-a-valid-hash  node-v22.13.0-win-x64.zip
     }
 
     #[test]
-    fn a_connection_outage_shorter_than_the_backoff_is_ridden_out() {
-        // A closed port fails the way an unresolvable host does, as a connect
-        // error, so it rides the same retries. It opens 1.5s in, after a 400ms
-        // base has spent all three attempts.
-        let addr = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(1500));
-            let listener = std::net::TcpListener::bind(addr).unwrap();
-            let (mut socket, _) = listener.accept().unwrap();
-            let _ = socket.read(&mut [0u8; 4096]);
-            let _ = socket
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+    fn an_outage_shorter_than_the_backoff_is_ridden_out() {
+        // 503 until 1.5s after the first request, which outlasts a 400ms base's
+        // three attempts. A DNS miss takes the same retries and backoff. Timing
+        // from the first request, not from bind, means a late client start
+        // cannot skip the outage.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut first = None;
+            let mut answers = Vec::new();
+            for _ in 0..MAX_ATTEMPTS {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0u8; 4096]);
+                let since = first.get_or_insert_with(std::time::Instant::now).elapsed();
+                let up = since >= Duration::from_millis(1500);
+                let head = if up { "200 OK" } else { "503 Busy" };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {head}\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                );
+                answers.push(head);
+                if up {
+                    break;
+                }
+            }
+            answers
         });
-        let body = fetch_text(&format!("http://{addr}/file"));
-        assert_eq!(body.unwrap(), "ok");
+        assert_eq!(fetch_text(&url).unwrap(), "ok");
+        let answers = server.join().unwrap();
+        assert!(answers.len() > 1, "never retried: {answers:?}");
     }
 
     /// Answer one connection with each of `responses`, then stop listening.
