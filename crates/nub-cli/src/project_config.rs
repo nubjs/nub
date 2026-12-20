@@ -524,6 +524,12 @@ pub(crate) struct RuntimeConfig {
     pub jsx_import_source: Option<String>,
     pub experimental_decorators: Option<bool>,
     pub emit_decorator_metadata: Option<bool>,
+    /// Nub's cache root as this process resolves it (`discovery::cache_dir`), written
+    /// at every spawn and never read back: the runtime keeps its transpile cache there
+    /// and sweeps the V8 compile cache the launcher fills, and on Windows the launcher
+    /// can find it through the known-folder API, which the runtime cannot call.
+    #[serde(skip_deserializing)]
+    pub cache_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1000,6 +1006,7 @@ impl EffectiveConfig {
                 .decorators
                 .map(|mode| matches!(mode, DecoratorMode::Legacy)),
             emit_decorator_metadata: values.emit_decorator_metadata,
+            cache_root: None,
         })
     }
 }

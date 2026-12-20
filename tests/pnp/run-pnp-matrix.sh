@@ -37,6 +37,9 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$SCRIPT_DIR/../lib/host-guard.sh" || exit 2
+require_disposable_host "the PnP matrix builds Yarn fixtures from the registry and runs cowsay through nub exec"
 FIXTURE="${NUB_PNP_FIXTURE:-/tmp/nub-pnp-fixture}"
 
 NUB="${1:-}"
@@ -69,6 +72,12 @@ if [ ${#NODE_DIRS[@]} -eq 0 ]; then
   for d in "$HOME"/.nvm/versions/node/*/bin; do [ -d "$d" ] && NODE_DIRS+=("$d"); done
 fi
 [ ${#NODE_DIRS[@]} -gt 0 ] || { echo "error: no node bin dirs to test" >&2; exit 1; }
+
+# The probes run the fixture's packages, so from here on HOME and every per-user
+# dir live in the sandbox make-fixture.sh installed with, where Corepack's Yarn
+# and the global package cache already sit. (The nvm default above needs the
+# real HOME, so it comes first.)
+sandbox_user_env "${TMPDIR:-/tmp}/nub-pnp-fixture-env"
 
 # The standalone loader from this checkout, as the file URL `--import` takes.
 LOADER="$("${NODE_DIRS[0]}/node" -p 'require("url").pathToFileURL(process.argv[1]).href' "$REPO_DIR/runtime/loader-register.mjs")"

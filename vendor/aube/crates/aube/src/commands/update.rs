@@ -1292,7 +1292,7 @@ async fn run_inner(
 async fn run_global(args: UpdateArgs) -> miette::Result<Option<i32>> {
     reject_unsupported_pkg_specs(&args.packages)?;
 
-    let layout = super::global::GlobalLayout::resolve()?;
+    let layout = super::global::GlobalLayout::resolve_for_write()?;
     let packages = super::global::scan_packages(&layout.pkg_dir);
     if packages.is_empty() {
         return Err(miette!("no global packages installed"));

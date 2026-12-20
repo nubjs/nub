@@ -596,6 +596,16 @@ fn wire_global_bin_path(code: i32) {
                 layout.bin_dir.display()
             );
         }
+        // The bin dir is in the temp directory (a scratch XDG_DATA_HOME, say) and
+        // the profiles are not; recording it would leave a PATH entry to a
+        // directory that is about to disappear. See `ProfileOutcome::Ephemeral`.
+        Ok(nub_core::pm::shim::ProfileOutcome::Ephemeral { line }) => {
+            eprintln!(
+                "  PATH: {} is in the temporary directory, so it was not added to a shell \
+                 profile. For this session only, run:\n    {line}",
+                layout.bin_dir.display()
+            );
+        }
         Err(e) => eprintln!("warning: could not update your shell profile: {e}"),
     }
 }

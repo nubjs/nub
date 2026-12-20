@@ -31,6 +31,10 @@ on:
       # lockfile conformance harness the aube-conformance job runs.
       - "tests/aube-bats/**"
       - "tests/aube-conformance/**"
+      # The shared host guard both harnesses source, and the pinned Verdaccio
+      # vendor/aube/test/registry/start.bash runs.
+      - "tests/lib/**"
+      - "tests/registry/package*.json"
   pull_request:
     # PR CI is opt-in — request a run with `gh pr edit <n> --add-label ci`. Rationale: ci.yml.
     types: [labeled]
@@ -40,6 +44,8 @@ on:
       - ".github/workflows/aube-parity.yml"
       - "tests/aube-bats/**"
       - "tests/aube-conformance/**"
+      - "tests/lib/**"
+      - "tests/registry/package*.json"
   schedule:
     # Nightly at 06:30 UTC. The Windows conformance leg is gated off
     # pull_request; the nightly schedule keeps that coverage running on a
@@ -80,7 +86,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      # Trunk writes, pull requests read — see the note in daily-driver.yml.
+      # Trunk writes, pull requests read: a cache saved from a PR ref is visible only to
+      # that pull request but still counts against the repo's 10 GB cache limit.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: vendor/aube
@@ -110,7 +117,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
         with:
           components: clippy
-      # Trunk writes, pull requests read — see the note in daily-driver.yml.
+      # Trunk writes, pull requests read: a cache saved from a PR ref is visible only to
+      # that pull request but still counts against the repo's 10 GB cache limit.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: vendor/aube
@@ -147,7 +155,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      # Trunk writes, pull requests read — see the note in daily-driver.yml.
+      # Trunk writes, pull requests read: a cache saved from a PR ref is visible only to
+      # that pull request but still counts against the repo's 10 GB cache limit.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: vendor/aube
@@ -176,10 +185,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          # Restores the shared debug-build cache (see daily-driver.yml) without
-          # writing one: this job builds `nub-cli` only, so a save from here would
-          # leave out `nub-native` for the jobs that build both.
-          shared-key: nub-dev-build
+          # Restores ci.yml's Test leg cache without writing one (see daily-driver.yml).
+          shared-key: ci-test-${{ runner.os }}
           save-if: false
           workspaces: |
             .
@@ -189,6 +196,11 @@ jobs:
           node-version: "24"
       - name: Build nub
         run: cargo build -p nub-cli
+      # vendor/aube/test/registry/start.bash runs this repo-local, pinned
+      # Verdaccio and never installs one globally.
+      - name: Install the pinned Verdaccio
+        working-directory: tests/registry
+        run: npm ci
       - name: Run aube bats suites against nub
         run: tests/aube-bats/run.sh target/debug/nub
 
@@ -214,10 +226,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          # Restores the shared debug-build cache (see daily-driver.yml) without
-          # writing one: this job builds `nub-cli` only, so a save from here would
-          # leave out `nub-native` for the jobs that build both.
-          shared-key: nub-dev-build
+          # Restores ci.yml's Test leg cache without writing one (see daily-driver.yml).
+          shared-key: ci-test-${{ runner.os }}
           save-if: false
           workspaces: |
             .
@@ -263,10 +273,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          # Restores the shared debug-build cache (see daily-driver.yml) without
-          # writing one: this job builds `nub-cli` only, so a save from here would
-          # leave out `nub-native` for the jobs that build both.
-          shared-key: nub-dev-build
+          # Restores ci.yml's Test leg cache without writing one (see daily-driver.yml).
+          shared-key: ci-test-${{ runner.os }}
           save-if: false
           workspaces: |
             .

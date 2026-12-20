@@ -1883,26 +1883,43 @@ fn windows_exe(path: PathBuf) -> PathBuf {
 /// normal Windows user profile keeps the established `~/.cache/nub` so existing
 /// caches aren't orphaned; an explicit `XDG_CACHE_HOME` still wins everywhere.
 pub fn cache_dir() -> Option<PathBuf> {
-    if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+    cache_dir_with(
+        |name| {
+            let value = env::var_os(name).filter(|v| !v.is_empty());
+            #[cfg(windows)]
+            if name == "LOCALAPPDATA" {
+                return value.or_else(|| dirs_next::cache_dir().map(PathBuf::into_os_string));
+            }
+            value
+        },
+        dirs_next::home_dir(),
+        cfg!(windows),
+    )
+}
+
+/// [`cache_dir`]'s rule with its inputs passed in. runtime/cache-root.cjs is its
+/// JavaScript twin, because the runtime keeps its own caches under this root and
+/// sweeps the one the launcher fills there; `cache_root_vectors.json` holds the
+/// cases both are checked against.
+fn cache_dir_with(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    windows: bool,
+) -> Option<PathBuf> {
+    let var = |name: &str| var(name).filter(|v| !v.is_empty());
+    if let Some(xdg) = var("XDG_CACHE_HOME") {
         return Some(PathBuf::from(xdg).join("nub"));
     }
-
-    #[cfg(windows)]
-    {
+    if windows {
         windows_cache_dir(
-            dirs_next::home_dir(),
-            env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(dirs_next::cache_dir),
-            env::var_os("SystemRoot")
-                .or_else(|| env::var_os("windir"))
+            home,
+            var("LOCALAPPDATA").map(PathBuf::from),
+            var("SystemRoot")
+                .or_else(|| var("windir"))
                 .map(PathBuf::from),
         )
-    }
-    #[cfg(not(windows))]
-    {
-        dirs_next::home_dir().map(|h| h.join(".cache").join("nub"))
+    } else {
+        home.map(|h| h.join(".cache").join("nub"))
     }
 }
 
@@ -1961,7 +1978,6 @@ fn windows_config_dir(
 /// Resolve nub's Windows cache dir when there is no `XDG_CACHE_HOME` override.
 /// Pure (takes its env inputs) so the decision is unit-testable off Windows.
 /// See [`cache_dir`] for the rationale.
-#[cfg(any(windows, test))]
 fn windows_cache_dir(
     home: Option<PathBuf>,
     local_app_data: Option<PathBuf>,
@@ -1980,7 +1996,6 @@ fn windows_cache_dir(
 /// whose `~/.cache` is not a usable per-user location. Case-insensitive (Windows
 /// paths are), and boundary-aware so a sibling like `C:\WINDOWS.old\me` never
 /// matches.
-#[cfg(any(windows, test))]
 fn is_windows_system_home(home: &Path, system_root: Option<&Path>) -> bool {
     let root_l = system_root
         .unwrap_or_else(|| Path::new("C:\\Windows"))
@@ -2648,6 +2663,29 @@ mod tests {
             windows_cache_dir(Some(PathBuf::from("C:\\Windows")), None, sysroot),
             None,
         );
+    }
+
+    /// The cases runtime/cache-root.cjs is held to as well. A Windows path joined
+    /// off Windows keeps `/`, so separators are compared per the case's platform.
+    #[test]
+    fn the_cache_root_rule_matches_the_shared_vectors() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("cache_root_vectors.json")).unwrap();
+        for case in vectors["cases"].as_array().unwrap() {
+            let windows = case["platform"] == "win32";
+            let env = case["env"].as_object().unwrap();
+            let var = |name: &str| env.get(name).map(|v| v.as_str().unwrap().into());
+            let home = case["home"].as_str().map(PathBuf::from);
+            let root = cache_dir_with(var, home, windows).map(|p| {
+                let p = p.to_string_lossy().into_owned();
+                if windows {
+                    p.replace('/', "\\")
+                } else {
+                    p.replace('\\', "/")
+                }
+            });
+            assert_eq!(root.as_deref(), case["root"].as_str(), "{case}");
+        }
     }
 
     #[test]

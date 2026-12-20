@@ -566,11 +566,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      # Restores the shared debug-build cache (see daily-driver.yml) and writes none,
-      # for the same reason as the test gate above.
+      # Restores ci.yml's Linux test cache and writes none, like the test gate above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2 # zizmor: ignore[cache-poisoning] conformance gate; the debug binary built here is exercised, not published
         with:
-          shared-key: nub-dev-build
+          shared-key: ci-test-Linux
           save-if: false
           workspaces: |
             .

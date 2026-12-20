@@ -470,6 +470,7 @@ dependencies = [
  "bytes",
  "foldhash 0.2.0",
  "libc",
+ "nub-host-guard",
  "reflink-copy",
  "reqwest",
  "rustc-hash",
@@ -2792,6 +2793,7 @@ dependencies = [
  "hex",
  "libc",
  "liblzma",
+ "nub-host-guard",
  "num_cpus",
  "regex",
  "reqwest",
@@ -2823,6 +2825,10 @@ dependencies = [
  "toml",
  "yaml-rust2",
 ]
+
+[[package]]
+name = "nub-host-guard"
+version = "0.1.0"
 
 [[package]]
 name = "nub-json-guard"

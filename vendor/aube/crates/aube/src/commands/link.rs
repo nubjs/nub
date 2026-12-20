@@ -45,6 +45,8 @@ pub async fn run(args: LinkArgs) -> miette::Result<()> {
                 .ok_or_else(|| miette!("package.json has no \"name\" field"))?;
 
             let link_path = global_links.join(name);
+            aube_util::host_guard::check_persistent_write(&link_path, "global link registry")
+                .map_err(|refusal| miette!("{refusal}"))?;
             if let Some(parent) = link_path.parent() {
                 std::fs::create_dir_all(parent).into_diagnostic()?;
             }

@@ -7,7 +7,7 @@
 # the real Rust CLI's Argv0::detect keys nub vs nubx.
 #
 # Layout produced (a real node_modules tree so launch.js's require.resolve finds the
-# host package — exactly how `npm i -g` lays out @nubjs/nub + its platform package):
+# host package — exactly how npm's global install lays out @nubjs/nub + its platform package):
 #   <dest>/node_modules/@nubjs/nub/{bin/{nub,nubx,launch.js},platform.js,package.json}
 #   <dest>/node_modules/@nubjs/nub-host/bin/{nub,nubx}   <- the fake native, mode 0644
 #   <dest>/bin/{nub,nubx}                                <- the on-PATH entry (style arg)
@@ -35,6 +35,12 @@
 # Usage: make-fixture.sh [dest] [symlink|pnpm|pnpm11|scan|decl|declrel]
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# The fixture is a launcher wired to a fake native on PATH: generated wrappers and
+# executables that the heal rewrites. Ad hoc launcher repros built on it go to the
+# builder or CI, like every harness that stages executables on PATH.
+# shellcheck source=../lib/host-guard.sh
+. "$SCRIPT_DIR/../lib/host-guard.sh"
+require_disposable_host "the launcher fixture stages generated wrappers and a fake native binary on PATH"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 NUBPKG="$REPO_DIR/npm/nub"
 
@@ -48,7 +54,7 @@ HOSTPKG="$NM/@nubjs/nub-host"
 rm -rf "$DEST"
 mkdir -p "$LAUNCHER/bin" "$HOSTPKG/bin" "$DEST/bin" "$DEST/fakenode"
 
-# The cross-platform launcher package (what `npm i -g @nubjs/nub` extracts).
+# The cross-platform launcher package (what npm's global install of @nubjs/nub extracts).
 cp "$NUBPKG/bin/nub" "$NUBPKG/bin/nubx" "$NUBPKG/bin/launch.js" "$LAUNCHER/bin/"
 chmod +x "$LAUNCHER/bin/nub" "$LAUNCHER/bin/nubx"
 # platform.js is replaced with a stub that maps every platform -> @nubjs/nub-host,
