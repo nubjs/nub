@@ -710,10 +710,11 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
         let classic = yarn_runs_classic(dir);
         let remedy = yarn_update_remedy(classic, verb.latest, &verb.packages);
         // With no yarn.lock yet, an in-range update is the first install, and
-        // Classic's `upgrade` refuses to run before one.
+        // Classic's `upgrade` refuses to run before one. One command per line:
+        // Windows PowerShell 5.1 has no `&&`.
         let fresh_remedy = match (verb.latest, classic) {
             (false, _) => "yarn install".to_string(),
-            (true, true) => format!("yarn install && {remedy}"),
+            (true, true) => format!("yarn install\n    {remedy}"),
             (true, false) => remedy.clone(),
         };
         refuse_fresh_yarn(typed, &session, &fresh_remedy)?;
