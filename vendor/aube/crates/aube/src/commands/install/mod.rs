@@ -2080,7 +2080,6 @@ async fn run_inner(
                 },
                 read_package_hook,
             )
-            .with_keep_importer_pins(matches!(mode, FrozenMode::Fix))
             .with_linked_manifest_reader({
                 let reads = resolver_reads.clone();
                 std::sync::Arc::new(move |path: &std::path::Path| reads.read(path))

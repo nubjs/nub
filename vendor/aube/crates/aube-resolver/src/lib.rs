@@ -206,10 +206,6 @@ pub struct Resolver {
     /// `--ignore-pnpmfile` was not set.
     read_package_hook: Option<Box<dyn ReadPackageHook>>,
     dependency_policy: DependencyPolicy,
-    /// Bind each importer's direct dependency to the version the existing
-    /// lockfile records for that importer whenever it still satisfies the
-    /// range. See [`Resolver::with_keep_importer_pins`].
-    keep_importer_pins: bool,
     /// See [`Resolver::with_highest_locked_version`].
     highest_locked_version: bool,
     /// See [`Resolver::with_preferred_versions`].

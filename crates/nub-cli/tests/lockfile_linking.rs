@@ -1956,6 +1956,68 @@ fn a_new_range_takes_the_highest_locked_version_that_satisfies_it() {
     }
 }
 
+/// An edit elsewhere in the manifest leaves each importer on the version its
+/// lockfile entry binds, as pnpm does, whichever of the versions locked for the
+/// name that is. The highest locked version is for a range with no entry.
+#[test]
+fn an_unrelated_edit_keeps_each_importer_on_its_locked_version() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "picocolors@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "picocolors@1.1.1",
+            ..Default::default()
+        },
+        Package {
+            spec: "is-number@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let binding = |specifier: &str, version: &str| {
+        format!("      picocolors:\n        specifier: {specifier}\n        version: {version}\n")
+    };
+    for (root, member) in [("1.0.0", "1.1.1"), ("1.1.1", "1.0.0")] {
+        let project = registry.project();
+        project.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+        std::fs::create_dir_all(project.dir.join("packages/m")).unwrap();
+        let deps = json!({ "picocolors": member });
+        project.write(
+            "packages/m/package.json",
+            &json!({ "name": "m", "version": "1.0.0", "dependencies": deps }).to_string(),
+        );
+        let packages: String = ["1.0.0", "1.1.1"]
+            .iter()
+            .map(|version| {
+                let integrity = &registry.integrity[format!("picocolors@{version}").as_str()];
+                format!("\n  picocolors@{version}:\n    resolution: {{integrity: {integrity}}}\n")
+            })
+            .collect();
+        project.write(
+            "pnpm-lock.yaml",
+            &format!(
+                "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n{}\n  packages/m:\n    dependencies:\n{}\npackages:\n{packages}\nsnapshots:\n\n  picocolors@1.0.0: {{}}\n\n  picocolors@1.1.1: {{}}\n",
+                binding("^1.0.0", root),
+                binding(member, member),
+            ),
+        );
+        let deps = json!({ "picocolors": "^1.0.0", "is-number": "1.0.0" });
+        project.write(
+            "package.json",
+            &json!({ "name": "app", "version": "1.0.0", "private": true, "dependencies": deps })
+                .to_string(),
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        assert!(lockfile.contains("is-number"), "{lockfile}");
+        assert!(
+            lockfile.contains(&binding("^1.0.0", root)),
+            "the root stays on {root}:\n{lockfile}"
+        );
+    }
+}
+
 /// `dedupe --check` passes on a lockfile the package manager just wrote, as its
 /// own check does: a yarn.lock or package-lock.json keys a package with a peer
 /// by its version alone, and a release published since locking is no

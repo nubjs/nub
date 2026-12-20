@@ -3412,9 +3412,6 @@ impl<'a> ResolveDriver<'a> {
         Ok(true)
     }
 
-    /// The package the existing lockfile binds this importer's direct
-    /// dependency to, when it still satisfies the range. `None` unless
-    /// [`keep_importer_pins`](crate::Resolver::with_keep_importer_pins) is on.
     /// The peers `name@version` names only in `peerDependenciesMeta`, read from
     /// its packument after the package extensions and `readPackage` hook a fresh
     /// resolve applies. Empty when the version cannot be had, which leaves each
@@ -3459,8 +3456,14 @@ impl<'a> ResolveDriver<'a> {
             .collect())
     }
 
+    /// The package the existing lockfile binds this importer's direct
+    /// dependency to, when it still satisfies the range. An edit elsewhere in
+    /// the manifest leaves that binding where it was, as pnpm and Bun do;
+    /// without it a direct dependency would take whichever locked version of
+    /// its name a lookup by range finds, which can be a copy another importer
+    /// pinned.
     fn importer_pin(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
-        if !task.is_root || !self.resolver.keep_importer_pins {
+        if !task.is_root {
             return None;
         }
         let graph = self.existing?;
