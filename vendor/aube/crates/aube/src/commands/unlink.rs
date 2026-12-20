@@ -156,9 +156,9 @@ fn unlink_global(cwd: &std::path::Path, explicit_name: Option<&str>) -> miette::
     if link_path.symlink_metadata().is_err() {
         return Err(miette!("{name} is not registered as a global link"));
     }
-    std::fs::remove_file(&link_path)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to remove {}", link_path.display()))?;
+    // A Windows directory link refuses `remove_file`; the helper removes it
+    // as the link `link` created.
+    super::remove_existing(&link_path)?;
     eprintln!("Unlinked global {name}");
     Ok(())
 }
@@ -254,8 +254,6 @@ fn remove_if_external_symlink(
         }
     }
 
-    std::fs::remove_file(path)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to remove {}", path.display()))?;
+    super::remove_existing(path)?;
     Ok(true)
 }
