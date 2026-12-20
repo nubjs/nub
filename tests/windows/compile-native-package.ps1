@@ -29,6 +29,24 @@ if (-not ($env:GITHUB_ACTIONS -eq 'true' -or ($env:__NUB_DISPOSABLE_HOST -eq '1'
 $work = Join-Path $env:USERPROFILE ('nub-compile-native-' + [Guid]::NewGuid().ToString('N'))
 if (Test-Path $work) { Remove-Item -Recurse -Force $work }
 New-Item -ItemType Directory -Force -Path $work | Out-Null
+# Per-user dirs live under the work dir (the PowerShell form of sandbox_user_env
+# in tests/lib/host-guard.sh), so npm's cache and config and nub's caches stay out
+# of the runner's profile while the cache root stays user-owned.
+$sandboxHome = Join-Path $work 'home'
+foreach ($pair in @(
+    @('APPDATA', 'AppData\Roaming'), @('LOCALAPPDATA', 'AppData\Local'),
+    @('XDG_CONFIG_HOME', '.config'), @('XDG_DATA_HOME', '.local\share'),
+    @('XDG_STATE_HOME', '.local\state'), @('XDG_BIN_HOME', '.local\bin'))) {
+  $dir = Join-Path $sandboxHome $pair[1]
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  Set-Item -Path "env:$($pair[0])" -Value $dir
+}
+$env:XDG_CACHE_HOME = Join-Path $work 'cache'
+$env:HOME = $sandboxHome
+$env:USERPROFILE = $sandboxHome
+$env:npm_config_userconfig = Join-Path $sandboxHome '.npmrc'
+$env:npm_config_cache = Join-Path $sandboxHome 'npm-cache'
+$env:__NUB_HOST_GUARD = '1'
 Push-Location $work
 
 try {

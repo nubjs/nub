@@ -231,6 +231,7 @@ SHIM_BODY="$(sed -e "s#__NUB_BIN__#${NUB_BIN}#" \
                  -e "s#__ORIG_PNPM__#${ORIG_BACKUP}#" \
                  -e "s#__CLONE_DIR__#${CLONE_DIR}#" \
                  -e "s#__SANDBOX_HOME__#${HOME}#" \
+                 -e "s#__DISPOSABLE_HOST__#$(nub_host_is_disposable && echo 1)#" \
                  "$HERE/nub-pnpm-shim.cjs")"
 case "$SEAM" in
   *.mjs)

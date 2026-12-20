@@ -34,6 +34,16 @@ jobs:
           Expand-Archive hyperfine.zip -DestinationPath "$env:RUNNER_TEMP/hyperfine"
           "$env:RUNNER_TEMP/hyperfine/$dir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
+      # npm's global prefix moves to a scratch dir, so the install and the
+      # benchmark's launcher repair never touch the runner's own global bin.
+      - name: Scratch npm global prefix
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/npm-global"
+          prefix="$(cygpath -w "$RUNNER_TEMP/npm-global")"
+          echo "npm_config_prefix=$prefix" >> "$GITHUB_ENV"
+          echo "$prefix" >> "$GITHUB_PATH"
+
       - name: Install nub from npm
         shell: bash
         # The published CLI is what this benchmark measures, so it comes from the
