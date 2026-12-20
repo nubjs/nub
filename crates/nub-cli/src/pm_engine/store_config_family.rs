@@ -1160,7 +1160,7 @@ mod npmrc_first {
         };
         let mut out: Vec<String> = Vec::new();
         let mut written = false;
-        for line in original.lines() {
+        for line in aube_ini::lines(&original) {
             let defines_key = aube_ini::setting(line).is_some_and(|(k, _)| {
                 let base = aube_settings::npmrc_base_key(&k);
                 sweep.iter().any(|s| *s == k || s == base)

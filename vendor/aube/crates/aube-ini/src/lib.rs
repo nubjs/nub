@@ -30,19 +30,28 @@
 //! - An unquoted value ends at the first unescaped `;` or `#`, and `\;`, `\#`
 //!   and `\\` stand for the character.
 //! - A line with no `=` sets its key to `true`.
+//! - A quoted value is read as a JSON string, so `"C:\\npm"` is `C:\npm`.
 //!
-//! One deliberate difference: a quoted value loses one pair of matching
-//! quotes and is otherwise kept verbatim. `ini` runs it through `JSON.parse`,
-//! which turns `"C:\new"` into a newline and keeps the quotes on
-//! `"C:\Users"`.
+//! One deliberate difference: a quoted value that is not valid JSON, such as
+//! `"C:\Users"`, loses its quotes and is otherwise kept verbatim, where
+//! `ini` keeps the quotes as part of the value.
 
 /// The settings of an `.npmrc` body in file order, each key and value
 /// decoded. A repeated key appears once per line, so a reader that wants
 /// npm's last-assignment-wins takes the last match. `${VAR}` references are
 /// left for the caller, whose expansion depends on who controls the file.
 pub fn entries(content: &str) -> impl Iterator<Item = (String, String)> + '_ {
+    lines(content).filter_map(setting)
+}
+
+/// The physical lines of an `.npmrc` body, split where `ini` splits them: at
+/// `\n`, `\r\n` and a lone `\r`. A leading byte-order mark is dropped. An
+/// editor that rewrites the file walks these, so it sees the settings the
+/// readers see.
+pub fn lines(content: &str) -> impl Iterator<Item = &str> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    content.split(['\r', '\n']).filter_map(setting)
+    let content = content.strip_suffix('\r').unwrap_or(content);
+    content.lines().flat_map(|line| line.split('\r'))
 }
 
 /// The setting one line holds, or `None` for a blank line, a comment, or a
@@ -66,7 +75,10 @@ pub fn setting(line: &str) -> Option<(String, String)> {
 pub fn decode(raw: &str) -> String {
     let raw = raw.trim();
     if let Some(inner) = unquote(raw) {
-        return inner.to_string();
+        // `ini` hands a double-quoted value to `JSON.parse` whole, and a
+        // single-quoted one after taking its quotes off.
+        let json = if raw.starts_with('"') { raw } else { inner };
+        return serde_json::from_str::<String>(json).unwrap_or_else(|_| inner.to_string());
     }
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
@@ -88,12 +100,18 @@ pub fn decode(raw: &str) -> String {
     out
 }
 
-/// `value` written so [`decode`] reads it back unchanged: `;` and `#` are
-/// escaped as `ini` writes them, and a value that decoding would trim or
-/// unquote goes out quoted. A line break cannot be written at all.
+/// `value` written as `ini` writes it, so [`decode`] and npm both read it
+/// back unchanged: JSON-quoted when it holds `=` or a line break, starts with
+/// `[`, looks quoted, or has surrounding whitespace, and otherwise with `;`
+/// and `#` escaped. A backslash before one of `\;#` is escaped too, which
+/// `ini`'s writer forgets.
 pub fn encode(value: &str) -> String {
-    if value.trim() != value || unquote(value).is_some() {
-        return format!("\"{value}\"");
+    if value.contains(['=', '\r', '\n'])
+        || value.starts_with('[')
+        || unquote(value).is_some()
+        || value.trim() != value
+    {
+        return serde_json::to_string(value).expect("a string serializes");
     }
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars().peekable();

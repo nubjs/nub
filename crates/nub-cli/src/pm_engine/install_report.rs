@@ -392,8 +392,10 @@ fn npm_layout_key_present(cwd: &Path) -> bool {
     // npm's default and asks for nothing.
     super::unsupported_config::npmrc_scalar_value(cwd, "install-strategy", false).is_some()
         || ["global-style", "legacy-bundling"].iter().any(|key| {
-            super::unsupported_config::npmrc_scalar_value(cwd, key, false)
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+            super::unsupported_config::npmrc_scalar_value(cwd, key, false).is_some_and(|value| {
+                let value = value.trim();
+                value.is_empty() || value.eq_ignore_ascii_case("true")
+            })
         })
 }
 

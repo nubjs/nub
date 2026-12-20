@@ -13,3 +13,5 @@ homepage = "https://github.com/aubepkg/aube"
 description = "The .npmrc grammar exactly as npm's ini package reads and writes it."
 
 [dependencies]
+# `ini` reads and writes a quoted value as JSON.
+serde_json = "1"

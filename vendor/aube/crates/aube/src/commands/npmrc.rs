@@ -51,9 +51,7 @@ impl NpmrcEdit {
         } else {
             String::new()
         };
-        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
-        let lines = content
-            .lines()
+        let lines = aube_ini::lines(&content)
             .map(|line| match aube_ini::setting(line) {
                 Some((key, value)) => Line::Entry {
                     key,
