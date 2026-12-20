@@ -872,9 +872,26 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         return (None, None);
     }
 
-    let mut fallback: Option<std::borrow::Cow<'_, str>> = None;
-    let mut preferred: Option<&str> = None;
-    let mut unknown: Option<&str> = None;
+    // When a fragment names more than one ref, the kind of selector decides
+    // rather than its position, as each tool reads it: Yarn takes commit,
+    // then head, then tag, then semver, and pnpm takes a `semver:` range
+    // over a bare ref. Within one kind the first wins.
+    const COMMIT: u8 = 0;
+    const HEAD: u8 = 1;
+    const TAG: u8 = 2;
+    const SEMVER: u8 = 3;
+    const REF: u8 = 4;
+    const UNKNOWN: u8 = 5;
+    fn offer<'a>(
+        slot: &mut Option<(u8, std::borrow::Cow<'a, str>)>,
+        rank: u8,
+        value: std::borrow::Cow<'a, str>,
+    ) {
+        if slot.as_ref().is_none_or(|(held, _)| rank < *held) {
+            *slot = Some((rank, value));
+        }
+    }
+    let mut selected = None;
     let mut subpath: Option<String> = None;
     for part in fragment.split('&') {
         if part.is_empty() {
@@ -887,7 +904,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         // no range at all.
         if let Some(range) = part.strip_prefix("semver:") {
             if !range.is_empty() {
-                fallback.get_or_insert(part.into());
+                offer(&mut selected, SEMVER, part.into());
             }
             continue;
         }
@@ -903,19 +920,16 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         // range as the one that admits every release, which is `*`.
         if key == "semver" {
             let range = if value.is_empty() { "*" } else { value };
-            fallback.get_or_insert_with(|| format!("semver:{range}").into());
+            offer(&mut selected, SEMVER, format!("semver:{range}").into());
             continue;
         }
         if value.is_empty() {
             continue;
         }
         match key {
-            "commit" => {
-                preferred.get_or_insert(value);
-            }
-            "tag" | "head" | "branch" => {
-                fallback.get_or_insert(value.into());
-            }
+            "commit" => offer(&mut selected, COMMIT, value.into()),
+            "head" | "branch" => offer(&mut selected, HEAD, value.into()),
+            "tag" => offer(&mut selected, TAG, value.into()),
             // Yarn's `workspace=<name>` picks a package inside the
             // repository and names no ref, so the ref stays HEAD.
             "workspace" => {}
@@ -926,7 +940,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
                 // resolver and installer escape the clone dir and
                 // import an arbitrary host directory into the store.
                 if subpath.is_some() {
-                    // First-wins, matching the other selectors above.
+                    // First wins, as within each kind of ref.
                     continue;
                 }
                 let trimmed = value.trim_start_matches('/');
@@ -941,25 +955,18 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
                 }
                 subpath = Some(trimmed.to_string());
             }
-            "" => {
-                fallback.get_or_insert(value.into());
-            }
+            "" => offer(&mut selected, REF, value.into()),
             // Not a selector, so a ref whose name holds `=`: pnpm reads
             // anything but `semver:` and `path:` as the ref. Dropping it
             // would install HEAD in its place, so it is kept, below the
             // real selectors so it never overrides one.
-            _ => {
-                unknown.get_or_insert(part);
-            }
+            _ => offer(&mut selected, UNKNOWN, part.into()),
         }
     }
-
-    let committish = match (preferred, fallback, unknown) {
-        (Some(commit), _, _) => Some(commit.to_string()),
-        (None, Some(selected), _) => Some(selected.into_owned()),
-        (None, None, unknown) => unknown.map(ToString::to_string),
-    };
-    (committish, subpath)
+    (
+        selected.map(|(_, committish)| committish.into_owned()),
+        subpath,
+    )
 }
 
 #[cfg(test)]
@@ -1258,6 +1265,19 @@ mod tests {
             ("semver=%3E%3D1.2.0+%3C2", "semver:>=1.2.0 <2"),
             ("semver=1.0.0%2Bbuild", "semver:1.0.0+build"),
             ("semver=", "semver:*"),
+        ] {
+            let (_, committish, _) = parse_git_spec(&format!("github:org/dep#{fragment}")).unwrap();
+            assert_eq!(committish.as_deref(), Some(want), "{fragment}");
+        }
+    }
+
+    #[test]
+    fn several_selectors_resolve_by_kind_not_position() {
+        for (fragment, want) in [
+            ("semver=&tag=v1.0.0", "v1.0.0"),
+            ("tag=v1.0.0&head=main", "main"),
+            ("head=main&commit=abc1234", "abc1234"),
+            ("v1.0.0&semver:^1", "semver:^1"),
         ] {
             let (_, committish, _) = parse_git_spec(&format!("github:org/dep#{fragment}")).unwrap();
             assert_eq!(committish.as_deref(), Some(want), "{fragment}");
