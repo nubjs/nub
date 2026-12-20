@@ -397,8 +397,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
       # Restores the Test leg's cache and writes none. A cache of its own took about
       # 1.3 GB of the repo's 10 GB cache limit across three OSes, to save about two
-      # minutes; the Test leg's cache already holds nearly all of this build.
+      # minutes; the Test leg's cache already holds nearly all of this build. No macOS
+      # cache exists (see the test job).
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        if: runner.os != 'macOS'
         with:
           shared-key: ci-test-${{ runner.os }}
           save-if: false
@@ -869,13 +871,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
-        with:
-          shared-key: ci-mac-embed-roundtrip
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          workspaces: |
-            .
-            crates/nub-native
+      # No Rust cache: this job runs well inside the Windows embed job that sets how
+      # long CI takes, and its cache held 0.5 GB of the repo's 10 GB (see the test job).
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
         with:
           node-version: "24"
@@ -1213,7 +1210,12 @@ jobs:
       # Keyed by OS only (not the node version) so the ubuntu node-tier legs
       # share ONE cache instead of writing one each; the compile part builds a
       # different feature set and keeps its own. save-if:main → read-only on PRs.
+      # No cache on macOS, which neither writes nor restores one. Its legs measured
+      # 15-18 min cold against 7-12 warm, inside the Windows embed job that sets how
+      # long CI takes, while its caches held 2.1 GB of the repo's 10 GB and evicted
+      # the Linux and Windows caches. Restoring an old one would also keep it alive.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        if: runner.os != 'macOS'
         with:
           shared-key: ci-test-${{ runner.os }}${{ matrix.part == 'compile' && '-compile' || '' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -1594,8 +1596,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
       # Restores the Test leg's cache and writes none: this debug nub-cli + nub-native
       # build is a subset of that leg's, and a cache of its own pushed the repo past
-      # GitHub's 10 GB cache limit (see daily-driver.yml).
+      # GitHub's 10 GB cache limit (see daily-driver.yml). No macOS cache exists (see
+      # the test job).
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        if: runner.os != 'macOS'
         with:
           shared-key: ci-test-${{ runner.os }}
           save-if: false
