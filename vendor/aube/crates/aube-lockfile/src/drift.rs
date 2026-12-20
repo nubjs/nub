@@ -732,6 +732,19 @@ impl LockfileGraph {
         }
     }
 
+    /// Compare the lockfile's recorded `pnpmfileChecksum` against the one the
+    /// project's pnpmfiles give now (`None` when none exports hooks): pnpm's
+    /// `pnpmfileChecksum` lockfile setting. Only pnpm lockfiles record it.
+    pub fn check_pnpmfile_drift(&self, expected: Option<&str>) -> DriftStatus {
+        if self.pnpmfile_checksum.as_deref() == expected {
+            DriftStatus::Fresh
+        } else {
+            DriftStatus::Stale {
+                reason: "the pnpmfile changed since the lockfile was written".to_string(),
+            }
+        }
+    }
+
     /// Compare a single importer's `DirectDep` list against the corresponding
     /// `package.json`. Used by both [`check_drift`] and [`check_drift_workspace`].
     ///

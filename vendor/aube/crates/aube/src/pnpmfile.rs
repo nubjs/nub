@@ -115,7 +115,23 @@ const HOOK_STDOUT_SENTINEL: &str = "__AUBE_HOOK_STDOUT__ ";
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Pnpmfiles {
     pub global: Option<PathBuf>,
+    /// Each file once, in the order named: the files hooks run from and the
+    /// files `pnpmfileChecksum` hashes are this one list.
     pub local: Vec<PathBuf>,
+    /// None run because `ignorePnpmfile` (or the flag) said so.
+    pub ignored: bool,
+}
+
+/// What a reused pnpm lockfile's `pnpmfileChecksum` has to say for the
+/// lockfile to stand, as pnpm's `getOutdatedLockfileSetting` decides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockfileChecksum {
+    /// The checksum of the running project's pnpmfiles; `None` when none of
+    /// them exports hooks, so none is recorded.
+    Expected(Option<String>),
+    /// Not compared: pnpm 11 leaves a recorded checksum standing for a run
+    /// that skips the pnpmfile with `ignorePnpmfile`.
+    Unchecked,
 }
 
 impl Pnpmfiles {
@@ -126,8 +142,12 @@ impl Pnpmfiles {
         cli: Option<&Path>,
         cli_global: Option<&Path>,
     ) -> Result<Self> {
+        let none_run = Self {
+            ignored: true,
+            ..Self::default()
+        };
         if ignore == Some(true) {
-            return Ok(Self::default());
+            return Ok(none_run);
         }
         let configured = pnpmfile_default_enabled();
         let (local, global, ignored) = if configured {
@@ -142,7 +162,7 @@ impl Pnpmfiles {
             (None, None, false)
         };
         if ignore.unwrap_or(ignored) {
-            return Ok(Self::default());
+            return Ok(none_run);
         }
         Self::from_names(
             cwd,
@@ -188,7 +208,7 @@ impl Pnpmfiles {
                 ))
             }
         };
-        let local = match local {
+        let mut local: Vec<PathBuf> = match local {
             Some(names) => names
                 .iter()
                 .map(PathBuf::as_path)
@@ -197,8 +217,51 @@ impl Pnpmfiles {
             None if default_enabled => default_path(cwd).map(|p| plain(&p)).into_iter().collect(),
             None => Vec::new(),
         };
+        let mut seen = std::collections::HashSet::new();
+        local.retain(|path| seen.insert(path.clone()));
         let global = global.as_deref().map(named).transpose()?;
-        Ok(Self { global, local })
+        Ok(Self {
+            global,
+            local,
+            ignored: false,
+        })
+    }
+
+    /// The `pnpmfileChecksum` a lockfile reused for this run must record.
+    pub async fn lockfile_checksum(&self) -> LockfileChecksum {
+        if self.ignored && aube_util::engine_context().ignored_pnpmfile_keeps_checksum {
+            return LockfileChecksum::Unchecked;
+        }
+        LockfileChecksum::Expected(self.checksum().await)
+    }
+
+    /// pnpm's `pnpmfileChecksum`: the hash of the project's files, `None`
+    /// unless one of the files that run, the global one included, exports
+    /// hooks. A global file's hooks alone record the hash of no files. A file
+    /// that fails to load or read counts as hookless, with a warning.
+    pub async fn checksum(&self) -> Option<String> {
+        let mut hooked = false;
+        for path in self.ordered() {
+            match exports_hooks(&path).await {
+                Ok(exports) => hooked |= exports,
+                Err(e) => tracing::warn!(
+                    code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
+                    "failed to inspect pnpmfile {} for hooks: {e}",
+                    path.display()
+                ),
+            }
+        }
+        if !hooked {
+            return None;
+        }
+        aube_lockfile::pnpm::pnpmfile_checksum(&self.local)
+            .map_err(|e| {
+                tracing::warn!(
+                    code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
+                    "failed to read a pnpmfile for checksum: {e}"
+                )
+            })
+            .ok()
     }
 
     /// The order pnpm runs them in: global first, so a project's hooks land
@@ -1363,6 +1426,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(twice.ordered(), [dir.path().join("a.cjs")]);
+        // The list hooks run from is the list the checksum hashes, so a file
+        // named twice is in it once.
+        let repeated = Pnpmfiles::from_names(
+            dir.path(),
+            Some(vec!["a.cjs".into(), "b.cjs".into(), "a.cjs".into()]),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            repeated.local,
+            [dir.path().join("a.cjs"), dir.path().join("b.cjs")]
+        );
         let missing = Pnpmfiles::from_names(
             dir.path(),
             Some(vec!["missing.cjs".into()]),

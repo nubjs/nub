@@ -432,6 +432,12 @@ fn lockfile_write_is_noop(
     {
         return false;
     }
+    // Likewise a changed `pnpmfileChecksum`: an edited hook that resolves to
+    // the same graph still has to be recorded, or pnpm and our own frozen
+    // install refuse the lockfile. Only a pnpm-lock carries it.
+    if graph.pnpmfile_checksum != existing.pnpmfile_checksum {
+        return false;
+    }
     // The `catalogs` block is recorded config too, and the identity hash
     // never sees it: a widened catalog range that keeps the same pick
     // would otherwise leave the old specifier on disk, which our own

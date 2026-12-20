@@ -218,6 +218,12 @@ pub struct EngineContext {
     /// does. An embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
     pub hoist_meta_only_peers: bool,
 
+    /// Whether a run that skips the pnpmfile (`ignorePnpmfile`) leaves the
+    /// lockfile's recorded `pnpmfileChecksum` standing, as pnpm 11 does. pnpm
+    /// 10 compares it against no checksum, so a frozen install fails; an
+    /// embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
+    pub ignored_pnpmfile_keeps_checksum: bool,
+
     /// Whether `--frozen-lockfile` installs a `pnpm-lock.yaml` that no longer
     /// matches a `file:` package's manifest, as pnpm does before 11.28.7.
     /// Refusing it is the default.
@@ -528,6 +534,7 @@ impl Default for EngineContext {
             npmrc_settings_allowlist: false,
             npmrc_lossy_env: false,
             hoist_meta_only_peers: true,
+            ignored_pnpmfile_keeps_checksum: true,
             frozen_accepts_local_drift: false,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,

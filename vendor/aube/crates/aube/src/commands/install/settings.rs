@@ -681,17 +681,15 @@ pub(crate) fn effective_supported_architectures(
 /// `pnpmfileChecksum` stays pnpm-lock-only: the generic lockfile never
 /// carried it, and nub identity disables the default pnpmfile anyway.
 ///
-/// `local_pnpmfiles` are the project's own pnpmfiles, which the checksum
-/// covers — the caller resolves them via [`crate::pnpmfile::Pnpmfiles`]
-/// so this stays agnostic to `--ignore-pnpmfile` and the global-pnpmfile
-/// exclusion (pnpm hashes only the project's files). Both checksums
-/// derive from the same inputs pnpm uses.
+/// `pnpmfiles` are the run's resolved pnpmfiles, so this stays agnostic to
+/// `--ignore-pnpmfile`; [`crate::pnpmfile::Pnpmfiles::checksum`] hashes only
+/// the project's own files, as pnpm does.
 pub(crate) async fn stamp_pnpm_config_checksums(
     graph: &mut aube_lockfile::LockfileGraph,
     write_kind: aube_lockfile::LockfileKind,
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
-    local_pnpmfiles: &[std::path::PathBuf],
+    pnpmfiles: &crate::pnpmfile::Pnpmfiles,
 ) {
     let is_pnpm = matches!(write_kind, aube_lockfile::LockfileKind::Pnpm);
     let stamp_package_extensions = is_pnpm
@@ -718,29 +716,9 @@ pub(crate) async fn stamp_pnpm_config_checksums(
     // A pnpmfile that exists but exports no hooks — e.g. an empty
     // `.pnpmfile.cjs` — gets no checksum from pnpm; stamping one anyway
     // aborts pnpm's frozen install with ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
-    // So gate on the export, not on file existence.
-    let mut hooked = false;
-    for path in local_pnpmfiles {
-        match crate::pnpmfile::exports_hooks(path).await {
-            Ok(exports) => hooked |= exports,
-            Err(e) => tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
-                "failed to inspect pnpmfile {} for hooks: {e}",
-                path.display()
-            ),
-        }
-    }
-    graph.pnpmfile_checksum = if hooked {
-        aube_lockfile::pnpm::pnpmfile_checksum(local_pnpmfiles).unwrap_or_else(|e| {
-            tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
-                "failed to read a pnpmfile for checksum: {e}"
-            );
-            None
-        })
-    } else {
-        None
-    };
+    // So gate on the export, not on file existence. The reuse gates compare
+    // against the same function's answer.
+    graph.pnpmfile_checksum = pnpmfiles.checksum().await;
 }
 
 /// Finalize a freshly resolved graph for the lockfile write paths that
@@ -785,9 +763,8 @@ pub(crate) async fn finalize_lockfile_graph(
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let write_kind = crate::commands::lockfile_kind_for_write_with_ctx(cwd, &ctx);
-    let local_pnpmfiles =
-        crate::pnpmfile::Pnpmfiles::resolve(cwd, ignore_pnpmfile, cli_pnpmfile, None)?.local;
-    stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, &local_pnpmfiles).await;
+    let pnpmfiles = crate::pnpmfile::Pnpmfiles::resolve(cwd, ignore_pnpmfile, cli_pnpmfile, None)?;
+    stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, &pnpmfiles).await;
     crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
     Ok(())
 }

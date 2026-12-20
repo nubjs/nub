@@ -595,6 +595,97 @@ fn pnpmfile_settings_name_the_hooks_a_pnpm_project_runs() {
     );
 }
 
+/// A pnpm lockfile records the checksum of the pnpmfile hooks it was resolved
+/// with. As in pnpm 10 and 11, a frozen install refuses one the hook files no
+/// longer match, and a plain or `--lockfile-only` install resolves again and
+/// records the new checksum. A file named twice is hashed once.
+/// `--ignore-pnpmfile` leaves the recorded checksum standing under pnpm 11;
+/// pnpm 10 compares it against none. A global pnpmfile's hooks alone record
+/// the hash of no files.
+#[test]
+fn a_changed_pnpmfile_outdates_a_frozen_lockfile() {
+    let hook = |tag: &str| {
+        format!(
+            "module.exports = {{ hooks: {{ readPackage(pkg) {{ return pkg; }} }} }}; // {tag}\n"
+        )
+    };
+    let manifest = |major: u32| {
+        format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{major}.0.0"}}"#)
+    };
+    let dir = project(
+        "pnpmfile-checksum",
+        &[
+            ("package.json", &manifest(11)),
+            ("pnpm-lock.yaml", EMPTY_LOCK),
+            (".pnpmfile.cjs", &hook("v1")),
+        ],
+    );
+    // Each run starts without node_modules, so none rides the warm path.
+    let install = |args: &[&str]| {
+        let _ = std::fs::remove_dir_all(dir.join("node_modules"));
+        let (stdout, stderr, code) = run(&dir, &[&["install"][..], args].concat());
+        (code, format!("{stdout}{stderr}"))
+    };
+    let recorded = || {
+        std::fs::read_to_string(dir.join("pnpm-lock.yaml"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("pnpmfileChecksum: "))
+            .map(str::to_string)
+    };
+    let refused = |(code, out): &(i32, String)| {
+        *code != 0 && out.contains("OUTDATED_LOCKFILE") && out.contains("pnpmfile")
+    };
+
+    let run1 = install(&["--frozen-lockfile"]);
+    assert!(
+        refused(&run1),
+        "a hook added after the lockfile: {}",
+        run1.1
+    );
+    let (code, out) = install(&["--prefer-frozen-lockfile"]);
+    assert_eq!(code, 0, "{out}");
+    let first = recorded().expect("a plain install records the checksum");
+    let (code, out) = install(&["--frozen-lockfile"]);
+    assert_eq!(code, 0, "{out}");
+
+    std::fs::write(dir.join(".pnpmfile.cjs"), hook("v2")).unwrap();
+    let edited = install(&["--frozen-lockfile"]);
+    assert!(refused(&edited), "an edited hook: {}", edited.1);
+    let (code, out) = install(&["--lockfile-only"]);
+    assert_eq!(code, 0, "{out}");
+    assert_ne!(recorded(), Some(first), "--lockfile-only records the edit");
+
+    std::fs::write(
+        dir.join("pnpm-workspace.yaml"),
+        "pnpmfile:\n  - .pnpmfile.cjs\n  - .pnpmfile.cjs\n",
+    )
+    .unwrap();
+    let (code, out) = install(&["--frozen-lockfile"]);
+    assert_eq!(code, 0, "a file named twice hashes as one: {out}");
+    std::fs::remove_file(dir.join("pnpm-workspace.yaml")).unwrap();
+
+    let (code, out) = install(&["--frozen-lockfile", "--ignore-pnpmfile"]);
+    assert_eq!(code, 0, "pnpm 11 keeps the recorded checksum: {out}");
+    std::fs::write(dir.join("package.json"), manifest(10)).unwrap();
+    let ignored = install(&["--frozen-lockfile", "--ignore-pnpmfile"]);
+    assert!(
+        refused(&ignored),
+        "pnpm 10 compares it against none: {}",
+        ignored.1
+    );
+
+    std::fs::remove_file(dir.join(".pnpmfile.cjs")).unwrap();
+    std::fs::write(dir.join("g.cjs"), hook("g")).unwrap();
+    let (code, out) = install(&["--lockfile-only", "--global-pnpmfile", "g.cjs"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        recorded().as_deref(),
+        Some("sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="),
+        "a global pnpmfile's hooks alone record the hash of no files: {out}"
+    );
+}
+
 /// `nub pm pin` — the lightweight lock. It writes ONLY the two nub identity
 /// fields (the exact corepack `packageManager: nub@<v>` pin that arms the
 /// self-shim, plus the beside-it devEngines caret) and touches nothing else:

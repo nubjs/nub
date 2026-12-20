@@ -98,7 +98,13 @@ fn install_fast_path_eligible(
         && !opts.merge_git_branch_lockfiles
         && !opts.strict_no_lockfile
         && !dangerously_allow_all_builds
-        && modules_cache_sweep_default;
+        && modules_cache_sweep_default
+        // The state hash covers the pnpmfiles the settings name, not one a
+        // flag names or skips, so that run takes the pipeline and its
+        // lockfile checks.
+        && opts.pnpmfile.is_none()
+        && opts.global_pnpmfile.is_none()
+        && opts.ignore_pnpmfile.is_none();
     if !preconditions_met {
         return false;
     }

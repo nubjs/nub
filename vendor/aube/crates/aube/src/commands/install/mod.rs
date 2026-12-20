@@ -1129,11 +1129,23 @@ async fn run_inner(
     // packument is fetched. Scoped to real drift, so a steady-state install
     // keeps full reuse: a lockfile written WITH the extensions already carries
     // the extended deps, and reusing those is correct.
+    // The `pnpmfileChecksum` a reused pnpm lockfile must record: the same
+    // files and the same function the write path stamps with, so a lockfile
+    // this install writes reads back fresh.
+    let pnpmfile_checksum = crate::pnpmfile::Pnpmfiles::resolve(
+        &cwd,
+        opts.ignore_pnpmfile,
+        opts.pnpmfile.as_deref(),
+        opts.global_pnpmfile.as_deref(),
+    )?
+    .lockfile_checksum()
+    .await;
     let existing_for_resolver: Option<&aube_lockfile::LockfileGraph> = resolve::existing_graph_hint(
         lockfile_pre_parse.as_ref(),
         revalidate_release_policy,
         aube_util::engine_context().enforce_package_extensions_checksum,
         effective_package_extensions_checksum.as_deref(),
+        &pnpmfile_checksum,
     );
 
     // `preResolution` runs here — once, on every install, before any
@@ -1218,6 +1230,7 @@ async fn run_inner(
                 revalidate_release_policy,
                 effective_package_extensions_checksum: effective_package_extensions_checksum
                     .clone(),
+                pnpmfile_checksum: &pnpmfile_checksum,
                 package_extensions: &dependency_policy.package_extensions,
                 member_lockfiles,
                 read_manifest: &|path: &std::path::Path| {
@@ -1264,6 +1277,7 @@ async fn run_inner(
             has_workspace,
             is_workspace_project,
             ignore_pnpmfile: opts.ignore_pnpmfile,
+            pnpmfile_checksum: &pnpmfile_checksum,
             network_mode: opts.network_mode,
             global_pnpmfile: opts.global_pnpmfile.as_deref(),
             pnpmfile: opts.pnpmfile.as_deref(),
@@ -1464,6 +1478,7 @@ async fn run_inner(
         lockfile_pre_parse: lockfile_pre_parse.as_ref(),
         revalidate_release_policy,
         effective_package_extensions_checksum,
+        pnpmfile_checksum: &pnpmfile_checksum,
         package_extensions: &dependency_policy.package_extensions,
         member_lockfiles,
         read_manifest: &read_for_drift,
@@ -3000,19 +3015,18 @@ async fn run_inner(
                 // the written lockfile carries the same drift markers pnpm
                 // would. Resolve the local pnpmfile here where `opts` /
                 // `ws_config_shared` live; the helper skips non-pnpm formats.
-                let local_pnpmfiles = crate::pnpmfile::Pnpmfiles::resolve(
+                let pnpmfiles = crate::pnpmfile::Pnpmfiles::resolve(
                     &cwd,
                     opts.ignore_pnpmfile,
                     opts.pnpmfile.as_deref(),
                     opts.global_pnpmfile.as_deref(),
-                )?
-                .local;
+                )?;
                 settings::stamp_pnpm_config_checksums(
                     &mut graph,
                     write_kind,
                     &manifest,
                     &settings_ctx,
-                    &local_pnpmfiles,
+                    &pnpmfiles,
                 )
                 .await;
                 // Annotate the full (pre-host-filter) graph with pnpm-parity
