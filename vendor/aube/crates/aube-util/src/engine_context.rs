@@ -207,6 +207,12 @@ pub struct EngineContext {
     /// posture on or off.
     pub npmrc_settings_allowlist: bool,
 
+    /// Whether a trusted `.npmrc` expands `${VAR}` as pnpm 11 does: an unset
+    /// variable reads as empty, and `${VAR-default}` / `${VAR:-default}`
+    /// supply a value. `false` (default) is npm's and pnpm 10's reading, where
+    /// an unset `${VAR}` stays as written.
+    pub npmrc_lossy_env: bool,
+
     /// Whether a fresh resolve supplies an optional peer that a package names
     /// only in `peerDependenciesMeta` from elsewhere in the graph, as pnpm 11
     /// does. An embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
@@ -520,6 +526,7 @@ impl Default for EngineContext {
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,
             npmrc_settings_allowlist: false,
+            npmrc_lossy_env: false,
             hoist_meta_only_peers: true,
             frozen_accepts_local_drift: false,
             npmrc_lists_verbatim: false,

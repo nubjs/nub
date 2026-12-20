@@ -2508,6 +2508,17 @@ fn apply_engine_config_policy() -> ConfigSurface {
             pnpm_npmrc_key_policy(declared_pnpm_major()),
             NpmrcKeyPolicy::Pnpm11Allowlist
         );
+    // An unset `${VAR}` in a user `.npmrc`: npm and pnpm 10 keep the
+    // placeholder, pnpm 11 reads it as empty and takes `${VAR:-default}`. A
+    // pnpm project with no major takes the v10 model. Every other project
+    // (nub identity, Yarn, Bun) reads it as pnpm 11 does, the model the CLI
+    // follows, so a `${NPM_TOKEN}` left unset fetches anonymously rather than
+    // sending the placeholder as a token.
+    let npmrc_lossy_env = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => false,
+        ConfigSurface::PnpmOrFresh => pnpm_v11_incumbent,
+        ConfigSurface::NubIdentity(_) | ConfigSurface::NonPnpmCompat { .. } => true,
+    };
     // pnpm 11 began hoisting an optional peer that a package names only in
     // `peerDependenciesMeta` (debug's `supports-color`); pnpm 9 and 10 take
     // missing peers from `peerDependencies` alone. Only a declared pnpm 9/10
@@ -2557,6 +2568,7 @@ fn apply_engine_config_policy() -> ConfigSurface {
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
+        c.npmrc_lossy_env = npmrc_lossy_env;
         c.hoist_meta_only_peers = hoist_meta_only_peers;
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
         // package's manifest moved on from the lockfile.

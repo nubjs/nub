@@ -186,6 +186,7 @@ dependencies = [
  "aube-linker",
  "aube-lockfile",
  "aube-manifest",
+ "aube-npmrc",
  "aube-registry",
  "aube-resolver",
  "aube-runtime",
@@ -316,11 +317,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aube-npmrc"
+version = "2.2.9"
+
+[[package]]
 name = "aube-registry"
 version = "2.2.9"
 dependencies = [
  "aube-codes",
  "aube-manifest",
+ "aube-npmrc",
  "aube-settings",
  "aube-store",
  "aube-util",
@@ -2712,6 +2718,7 @@ dependencies = [
  "aube-linker",
  "aube-lockfile",
  "aube-manifest",
+ "aube-npmrc",
  "aube-registry",
  "aube-resolver",
  "aube-scripts",
@@ -2781,6 +2788,7 @@ name = "nub-core"
 version = "0.11.5"
 dependencies = [
  "anyhow",
+ "aube-npmrc",
  "aube-semver",
  "blake3",
  "camino",

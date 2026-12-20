@@ -721,16 +721,9 @@ pub(crate) fn apply_manifest_edits(
 /// migrated keys the file already sets. In the engine's precedence `.npmrc`
 /// already outranked the yaml, so skipping preserves the effective value.
 fn npmrc_existing_keys(content: &str) -> BTreeSet<String> {
-    content
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                return None;
-            }
-            line.split_once('=')
-                .map(|(k, _)| to_kebab_case(aube_settings::npmrc_base_key(k.trim())))
-        })
+    aube_npmrc::entries(content)
+        .into_iter()
+        .map(|(k, _)| to_kebab_case(aube_settings::npmrc_base_key(&k)))
         .collect()
 }
 
@@ -762,7 +755,11 @@ pub(crate) fn append_npmrc(
             skipped.push(key.clone());
             continue;
         }
-        body.push_str(&format!("{key}={value}\n"));
+        body.push_str(&format!(
+            "{}={}\n",
+            aube_npmrc::encode(key),
+            aube_npmrc::encode(value)
+        ));
         appended.push(format!("{key}={value}"));
     }
     if !body.is_empty() {

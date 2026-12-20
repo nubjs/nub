@@ -1160,17 +1160,19 @@ mod npmrc_first {
         };
         let mut out: Vec<String> = Vec::new();
         let mut written = false;
+        let assignment = format!(
+            "{}={}",
+            aube_npmrc::encode(write_key),
+            aube_npmrc::encode(value)
+        );
         for line in original.lines() {
-            let defines_key = line
-                .split_once('=')
-                .map(|(k, _)| k.trim())
-                .is_some_and(|k| {
-                    let base = aube_settings::npmrc_base_key(k);
-                    sweep.iter().any(|s| s == k || s == base)
-                });
+            let defines_key = aube_npmrc::entries(line).iter().any(|(k, _)| {
+                let base = aube_settings::npmrc_base_key(k);
+                sweep.iter().any(|s| s == k || s == base)
+            });
             if defines_key {
                 if !written {
-                    out.push(format!("{write_key}={value}"));
+                    out.push(assignment.clone());
                     written = true;
                 }
             } else {
@@ -1178,7 +1180,7 @@ mod npmrc_first {
             }
         }
         if !written {
-            out.push(format!("{write_key}={value}"));
+            out.push(assignment);
         }
         let mut text = out.join("\n");
         text.push('\n');
