@@ -722,6 +722,24 @@ mod tests {
     use super::*;
     use crate::git::read_codeload_integrity;
 
+    #[test]
+    fn git_ref_is_found_in_pnpm_order() {
+        let refs = "1111111\tHEAD\n\
+                    2222222\trefs/heads/main\n\
+                    3333333\trefs/pull/7/head\n\
+                    4444444\trefs/tags/v1.0.0\n\
+                    5555555\trefs/tags/v1.0.0^{}\n\
+                    6666666\trefs/heads/v1.0.0\n";
+        let find = |want| crate::git::find_ref(refs, want);
+        assert_eq!(find("HEAD").as_deref(), Some("1111111"));
+        assert_eq!(find("refs/heads/main").as_deref(), Some("2222222"));
+        assert_eq!(find("pull/7/head").as_deref(), Some("3333333"));
+        // A tag beats a branch of the same name, by its peeled commit.
+        assert_eq!(find("v1.0.0").as_deref(), Some("5555555"));
+        assert_eq!(find("main").as_deref(), Some("2222222"));
+        assert_eq!(find("missing"), None);
+    }
+
     /// Construct a Store with explicit root + cache_dir, bypassing the
     /// XDG resolution path. Test-only so the migration test can drive
     /// `migrate_legacy_index_dir` against a fully isolated layout

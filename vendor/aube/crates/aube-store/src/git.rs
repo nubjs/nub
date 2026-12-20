@@ -126,8 +126,6 @@ pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Er
     let mut head: Option<String> = None;
     let mut main_branch: Option<String> = None;
     let mut master_branch: Option<String> = None;
-    let mut tag_match: Option<String> = None;
-    let mut head_match: Option<String> = None;
     let mut first: Option<String> = None;
     for line in stdout.lines() {
         let mut parts = line.split('\t');
@@ -145,16 +143,9 @@ pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Er
             "refs/heads/master" => master_branch = Some(sha.to_string()),
             _ => {}
         }
-        if let Some(want) = committish {
-            if name == format!("refs/tags/{want}") || name == format!("refs/tags/{want}^{{}}") {
-                tag_match = Some(sha.to_string());
-            } else if name == format!("refs/heads/{want}") {
-                head_match = Some(sha.to_string());
-            }
-        }
     }
     if let Some(want) = committish {
-        if let Some(sha) = tag_match.or(head_match) {
+        if let Some(sha) = find_ref(&stdout, want) {
             return Ok(sha);
         }
         // ls-remote only advertises branches and tags, so an
@@ -189,6 +180,24 @@ pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Er
                 ))
             })
     }
+}
+
+/// The commit `want` names in `git ls-remote` output, looked up in
+/// pnpm's order: the ref exactly as advertised (`HEAD`,
+/// `refs/heads/main`), then under `refs/` (`pull/1/head`), then a tag,
+/// its peeled commit before the tag object, then a branch.
+pub(crate) fn find_ref(refs: &str, want: &str) -> Option<String> {
+    let lookup = |name: &str| {
+        refs.lines().find_map(|line| {
+            let (sha, advertised) = line.split_once('\t')?;
+            (advertised.trim() == name).then(|| sha.trim().to_string())
+        })
+    };
+    lookup(want)
+        .or_else(|| lookup(&format!("refs/{want}")))
+        .or_else(|| lookup(&format!("refs/tags/{want}^{{}}")))
+        .or_else(|| lookup(&format!("refs/tags/{want}")))
+        .or_else(|| lookup(&format!("refs/heads/{want}")))
 }
 
 /// Shallow-clone `url` at `commit` into a fresh temp directory and

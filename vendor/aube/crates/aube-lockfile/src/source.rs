@@ -875,7 +875,8 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
     // When a fragment names more than one ref, the kind of selector decides
     // rather than its position, as each tool reads it: Yarn takes commit,
     // then head, then tag, then semver, and pnpm takes a `semver:` range
-    // over a bare ref. Within one kind the first wins.
+    // over a bare ref. `branch=` is no Yarn selector, so it ranks as a bare
+    // ref. Within one kind the first wins.
     const COMMIT: u8 = 0;
     const HEAD: u8 = 1;
     const TAG: u8 = 2;
@@ -928,7 +929,8 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         }
         match key {
             "commit" => offer(&mut selected, COMMIT, value.into()),
-            "head" | "branch" => offer(&mut selected, HEAD, value.into()),
+            "head" => offer(&mut selected, HEAD, value.into()),
+            "branch" => offer(&mut selected, REF, value.into()),
             "tag" => offer(&mut selected, TAG, value.into()),
             // Yarn's `workspace=<name>` picks a package inside the
             // repository and names no ref, so the ref stays HEAD.
@@ -1276,6 +1278,8 @@ mod tests {
         for (fragment, want) in [
             ("semver=&tag=v1.0.0", "v1.0.0"),
             ("tag=v1.0.0&head=main", "main"),
+            ("tag=v1.0.0&branch=main", "v1.0.0"),
+            ("semver=^1&branch=main", "semver:^1"),
             ("head=main&commit=abc1234", "abc1234"),
             ("v1.0.0&semver:^1", "semver:^1"),
         ] {
