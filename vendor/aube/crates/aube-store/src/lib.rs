@@ -2221,6 +2221,48 @@ mod tests {
         assert!(matches!(err, Error::Git(_)));
     }
 
+    /// A full annotated tag id peels to the commit it tags. An abbreviated
+    /// pin must prefix HEAD even when a ref carries its name, which
+    /// `rev-parse` would resolve first.
+    #[test]
+    fn test_names_commit_peels_only_a_full_tag_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = git_command()
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "tag.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&["tag", "-a", "v1.0.0", "-m", "v1.0.0"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let tag = git(&["rev-parse", "v1.0.0"]);
+        let branch = if head.starts_with("abcdef12") {
+            "12abcdef"
+        } else {
+            "abcdef12"
+        };
+        git(&["branch", branch]);
+
+        assert!(crate::git::names_commit(tmp.path(), &tag, &head));
+        assert!(crate::git::names_commit(tmp.path(), &head[..7], &head));
+        assert!(!crate::git::names_commit(tmp.path(), branch, &head));
+    }
+
     #[test]
     fn test_git_commands_disable_terminal_prompts() {
         let command = git_command();

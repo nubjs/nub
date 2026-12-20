@@ -422,7 +422,9 @@ pub fn git_shallow_clone(
             )
             .is_ok();
         if !shallow_ok {
-            run_in(&scratch, &["fetch", "-q", "--", "origin"])?;
+            // `--tags` also brings tags on commits no branch reaches,
+            // where release tags often sit.
+            run_in(&scratch, &["fetch", "-q", "--tags", "--", "origin"])?;
         }
         // `git checkout -- <commit>` treats <commit> as a pathspec, so
         // we cannot use the argv separator here. `validate_git_positional`
@@ -926,12 +928,15 @@ pub(crate) fn extract_codeload_tarball_at(
 }
 
 /// Whether `head`, checked out at `dir`, is the commit `requested` names: the
-/// commit itself, an abbreviation of it, or an annotated tag object pointing at
-/// it. Yarn Berry pins a git dependency on an annotated tag by the tag object's
-/// id, and checking that id out lands on the tagged commit.
-fn names_commit(dir: &Path, requested: &str, head: &str) -> bool {
+/// commit itself, an abbreviation of it, or, for a full object id, an
+/// annotated tag object pointing at it. Yarn Berry pins a git dependency on an
+/// annotated tag by the tag object's id, and checking that id out lands on the
+/// tagged commit. An abbreviation is held to a prefix match: `rev-parse` reads
+/// a short hex string as a ref name before an object prefix.
+pub(crate) fn names_commit(dir: &Path, requested: &str, head: &str) -> bool {
     git_commit_matches(head, requested)
-        || (requested.bytes().all(|b| b.is_ascii_hexdigit())
+        || (matches!(requested.len(), 40 | 64)
+            && requested.bytes().all(|b| b.is_ascii_hexdigit())
             && git_command()
                 .args(["rev-parse", "--verify", "--quiet"])
                 .arg(format!("{requested}^{{commit}}"))
