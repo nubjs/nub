@@ -32,9 +32,10 @@ impl Fixture {
         std::fs::read_to_string(self.root.join(path)).unwrap()
     }
 
-    fn nub(&self, dir: &str, args: &[&str]) -> Output {
+    fn command(&self, dir: &str, args: &[&str]) -> Command {
         let home: &Path = &self.root.join("home");
-        Command::new(env!("CARGO_BIN_EXE_nub"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nub"));
+        command
             .args(args)
             .current_dir(self.root.join(dir))
             .env_remove("CI")
@@ -44,9 +45,22 @@ impl Fixture {
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_DATA_HOME", home.join("data"))
             .env("XDG_CACHE_HOME", home.join("cache"))
-            .env("NUB_SELF_SHIM", "0")
-            .output()
-            .expect("spawn nub")
+            .env("NUB_SELF_SHIM", "0");
+        command
+    }
+
+    fn nub(&self, dir: &str, args: &[&str]) -> Output {
+        self.command(dir, args).output().expect("spawn nub")
+    }
+
+    /// Pack `dep` with `index.js` holding `contents`, and return the archive.
+    fn pack(&self, contents: &str) -> Vec<u8> {
+        self.write("dep/index.js", contents);
+        self.succeeds("dep", &["pack"]);
+        let archive = self.root.join("dep/dep-1.0.0.tgz");
+        let bytes = std::fs::read(&archive).unwrap();
+        std::fs::remove_file(archive).unwrap();
+        bytes
     }
 
     #[track_caller]
@@ -163,13 +177,7 @@ fn a_rebuilt_tarball_is_installed_again() {
     );
     fixture.write("dep/package.json", &local_package("dep", ""));
     let pack = |contents: &str| {
-        fixture.write("dep/index.js", contents);
-        fixture.succeeds("dep", &["pack"]);
-        std::fs::rename(
-            fixture.root.join("dep/dep-1.0.0.tgz"),
-            fixture.root.join("app/dep.tgz"),
-        )
-        .unwrap();
+        std::fs::write(fixture.root.join("app/dep.tgz"), fixture.pack(contents)).unwrap();
     };
 
     pack("module.exports = 'first'\n");
@@ -199,6 +207,103 @@ fn a_rebuilt_tarball_is_installed_again() {
         fixture
             .read("app/node_modules/dep/index.js")
             .contains("second")
+    );
+}
+
+/// A rebuild that keeps the archive's size, mtime and mode is still a change:
+/// the next install reinstalls it and records its new checksum, under every
+/// format that records one. A frozen install refuses it, except under
+/// `package-lock.json`, where `npm ci` installs it as it is.
+#[test]
+fn a_tarball_rebuilt_in_place_is_installed_again() {
+    for (manager, lockfile) in [
+        (None, "nub.lock"),
+        (Some("pnpm@11.28.7"), "pnpm-lock.yaml"),
+        (Some("bun@1.2.0"), "bun.lock"),
+        (Some("npm@11.0.0"), "package-lock.json"),
+    ] {
+        let fixture = Fixture::new();
+        let pin = manager.map_or(String::new(), |pin| format!(r#""packageManager":"{pin}","#));
+        fixture.write(
+            "app/package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0",{pin}"dependencies":{{"dep":"file:./dep.tgz"}}}}"#
+            ),
+        );
+        fixture.write("dep/package.json", &local_package("dep", ""));
+        // The same bytes in another order pack to the same size.
+        let first = fixture.pack("module.exports = 'QZ'\n");
+        let second = fixture.pack("module.exports = 'ZQ'\n");
+        assert_eq!(first.len(), second.len(), "the rebuild must keep the size");
+
+        let archive = fixture.root.join("app/dep.tgz");
+        std::fs::write(&archive, &first).unwrap();
+        fixture.succeeds("app", &["install"]);
+        let locked = fixture.read(&format!("app/{lockfile}"));
+        let mtime = std::fs::metadata(&archive).unwrap().modified().unwrap();
+        std::fs::write(&archive, &second).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+
+        if lockfile == "package-lock.json" {
+            fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+            assert_eq!(fixture.read(&format!("app/{lockfile}")), locked);
+        } else {
+            fixture.frozen_refuses();
+        }
+        fixture.succeeds("app", &["install"]);
+        assert!(
+            fixture.read("app/node_modules/dep/index.js").contains("ZQ"),
+            "{lockfile}: the rebuilt archive was not installed"
+        );
+        assert_ne!(
+            fixture.read(&format!("app/{lockfile}")),
+            locked,
+            "{lockfile} must record the rebuilt archive's checksum"
+        );
+    }
+}
+
+/// The two verdicts a frozen install draws on a `file:` tarball, whether to
+/// refuse the lockfile and whether a plain install would still update it,
+/// come from one hash of the archive.
+#[test]
+fn a_frozen_install_hashes_each_local_archive_once() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        &local_package("app", r#""dep":"file:./dep.tgz""#),
+    );
+    fixture.write("dep/package.json", &local_package("dep", ""));
+    let archive = fixture.pack("module.exports = 'dep'\n");
+    std::fs::write(fixture.root.join("app/dep.tgz"), archive).unwrap();
+    fixture.succeeds("app", &["install"]);
+    // Without a tree the warm path stops before it hashes anything.
+    std::fs::remove_dir_all(fixture.root.join("app/node_modules")).unwrap();
+
+    let diag = fixture.root.join("diag.jsonl");
+    let out = fixture
+        .command("app", &["install", "--frozen-lockfile"])
+        .env("NUB_DIAG_FILE", &diag)
+        .output()
+        .expect("spawn nub");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let hashes = std::fs::read_to_string(&diag)
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains(r#""name":"local_archive_hash""#))
+        .count();
+    assert_eq!(
+        hashes, 1,
+        "the frozen install hashed dep.tgz {hashes} times"
     );
 }
 

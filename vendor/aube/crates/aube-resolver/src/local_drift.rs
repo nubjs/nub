@@ -50,29 +50,68 @@ pub struct LocalDependencyContext<'a> {
     pub frozen: bool,
 }
 
-/// Why a `file:` tarball and the checksum the lockfile records for it disagree. Kept apart
-/// from the manifest comparison: every pnpm refuses a changed archive under
-/// `--frozen-lockfile`. An entry with no checksum passes a frozen install, and is stale to
-/// one that may rewrite the lockfile, so that it gets one.
-pub fn local_archive_drift(
-    graph: &LockfileGraph,
-    project_root: &Path,
-    frozen: bool,
-) -> Option<String> {
-    graph.packages.values().find_map(|pkg| {
-        let Some(local @ LocalSource::Tarball(path)) = &pkg.local_source else {
-            return None;
-        };
-        // A missing archive fails the fetch with its own error.
-        let bytes = std::fs::read(project_root.join(path)).ok()?;
-        let reason = match pkg.integrity.as_deref() {
-            Some(integrity) => aube_store::verify_integrity(&bytes, integrity)
-                .is_err()
-                .then_some("the archive changed"),
-            None => (!frozen).then_some("the lockfile records no checksum for the archive"),
-        };
-        reason.map(|reason| format!("{} ({}): {reason}", pkg.name, local.specifier()))
-    })
+/// Each `file:` tarball a lockfile holds, hashed once and compared with the
+/// checksum its entry records. Every verdict an install draws about the archives
+/// reads this one value: a frozen install's own, and whether a plain install
+/// would still update the lockfile.
+pub struct LocalArchives(Vec<(String, ArchiveState)>);
+
+#[derive(Clone, Copy)]
+enum ArchiveState {
+    Matches,
+    Changed,
+    Unrecorded,
+}
+
+impl LocalArchives {
+    pub fn read(graph: &LockfileGraph, project_root: &Path) -> Self {
+        // Peer-context copies of one package share its archive and checksum.
+        let mut read: BTreeMap<(&Path, Option<&str>), Option<ArchiveState>> = BTreeMap::new();
+        let mut archives = Vec::new();
+        for pkg in graph.packages.values() {
+            let Some(local @ LocalSource::Tarball(path)) = &pkg.local_source else {
+                continue;
+            };
+            let integrity = pkg.integrity.as_deref();
+            let state = *read.entry((path.as_path(), integrity)).or_insert_with(|| {
+                let path = project_root.join(path);
+                // A missing archive fails the fetch with its own error.
+                match integrity {
+                    Some(integrity) => aube_store::local_archive_matches(&path, integrity)
+                        .ok()
+                        .map(|matches| {
+                            if matches {
+                                ArchiveState::Matches
+                            } else {
+                                ArchiveState::Changed
+                            }
+                        }),
+                    None => path.is_file().then_some(ArchiveState::Unrecorded),
+                }
+            });
+            if let Some(state) = state {
+                archives.push((format!("{} ({})", pkg.name, local.specifier()), state));
+            }
+        }
+        Self(archives)
+    }
+
+    /// Why the archives and the lockfile disagree. Kept apart from the
+    /// manifest comparison: every pnpm refuses a changed archive under
+    /// `--frozen-lockfile`. An entry with no checksum passes a frozen install,
+    /// and is stale to one that may rewrite the lockfile, so that it gets one.
+    pub fn drift(&self, frozen: bool) -> Option<String> {
+        self.0.iter().find_map(|(archive, state)| {
+            let reason = match state {
+                ArchiveState::Changed => "the archive changed",
+                ArchiveState::Unrecorded if !frozen => {
+                    "the lockfile records no checksum for the archive"
+                }
+                ArchiveState::Unrecorded | ArchiveState::Matches => return None,
+            };
+            Some(format!("{archive}: {reason}"))
+        })
+    }
 }
 
 /// Why a local package's locked dependencies no longer match its manifest, if they don't.

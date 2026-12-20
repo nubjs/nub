@@ -218,7 +218,13 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                     && matches!(g.check_catalogs_drift(workspace_catalogs), DriftStatus::Fresh)
                     && matches!(g.check_required_entries(k), DriftStatus::Fresh)
                     && matches!(
-                        local_package_drift(g, k, &local_project, false),
+                        local_package_drift(
+                            g,
+                            k,
+                            &local_project,
+                            &aube_resolver::LocalArchives::read(g, cwd),
+                            false
+                        ),
                         DriftStatus::Fresh
                     )
                     && matches!(
@@ -530,11 +536,13 @@ pub(super) struct LocalDriftProject<'a> {
 /// `bun.lock`, whose checksum bun itself enforces; bun keeps the recorded entry
 /// when only a manifest changes. `npm ci` installs a rebuilt tarball without a
 /// word, so under `package-lock.json` only a plain install updates its
-/// checksum. nub does not write classic `yarn.lock`.
+/// checksum. nub does not write classic `yarn.lock`. `archives` is the one
+/// reading of the `file:` tarballs every verdict on this graph shares.
 fn local_package_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
     project: &LocalDriftProject<'_>,
+    archives: &aube_resolver::LocalArchives,
     frozen: bool,
 ) -> DriftStatus {
     let LocalDriftProject {
@@ -554,7 +562,7 @@ fn local_package_drift(
         return DriftStatus::Fresh;
     }
     if !(npm && frozen)
-        && let Some(reason) = aube_resolver::local_archive_drift(graph, cwd, frozen)
+        && let Some(reason) = archives.drift(frozen)
     {
         return DriftStatus::Stale { reason };
     }
@@ -591,18 +599,37 @@ fn local_package_drift(
     }
 }
 
-/// Whether the `--frozen-lockfile` install of `graph` went ahead although a
-/// plain install would update it: the incumbent accepts the drift, or an archive
-/// has no checksum yet.
-pub(super) fn frozen_accepted_local_drift(
+/// A `--frozen-lockfile` install's verdict on its local packages: an error when
+/// the lockfile is behind them, and otherwise whether a plain install would
+/// still update it (the incumbent accepts the drift, or an archive has no
+/// checksum yet), so the next install does not warm-skip. Both read the
+/// archives once.
+fn frozen_local_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
     project: &LocalDriftProject<'_>,
-) -> bool {
-    matches!(
-        local_package_drift(graph, kind, project, false),
+) -> miette::Result<bool> {
+    let archives = aube_resolver::LocalArchives::read(graph, project.cwd);
+    if let DriftStatus::Stale { reason } =
+        local_package_drift(graph, kind, project, &archives, true)
+    {
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+            "lockfile is out of date with a local dependency: {reason}\n\
+             help: run without --frozen-lockfile to update the lockfile"
+        ));
+    }
+    Ok(matches!(
+        local_package_drift(graph, kind, project, &archives, false),
         DriftStatus::Stale { .. }
-    )
+    ))
+}
+
+/// The lockfile [`select_lockfile_result`] settled on.
+pub(super) struct SelectedLockfile {
+    pub lockfile: Result<(LockfileGraph, LockfileKind), aube_lockfile::Error>,
+    /// See [`crate::state::InstallState::local_drift_accepted`].
+    pub local_drift_accepted: bool,
 }
 
 /// Whether `--frozen-lockfile` installs a lockfile whose local packages'
@@ -649,6 +676,18 @@ pub(super) fn existing_graph_hint<'a>(
 
 pub(super) fn select_lockfile_result(
     input: SelectLockfileInput<'_>,
+) -> miette::Result<SelectedLockfile> {
+    let mut local_drift_accepted = false;
+    let lockfile = select_lockfile(input, &mut local_drift_accepted)?;
+    Ok(SelectedLockfile {
+        lockfile,
+        local_drift_accepted,
+    })
+}
+
+fn select_lockfile(
+    input: SelectLockfileInput<'_>,
+    local_drift_accepted: &mut bool,
 ) -> miette::Result<Result<(LockfileGraph, LockfileKind), aube_lockfile::Error>> {
     let SelectLockfileInput {
         lockfile_enabled,
@@ -744,15 +783,7 @@ pub(super) fn select_lockfile_result(
                          help: run without --frozen-lockfile to repair it"
                     ));
                 }
-                if let DriftStatus::Stale { reason } =
-                    local_package_drift(graph, kind, &local_project, true)
-                {
-                    return Err(miette!(
-                        code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
-                        "lockfile is out of date with a local dependency: {reason}\n\
-                         help: run without --frozen-lockfile to update the lockfile"
-                    ));
-                }
+                *local_drift_accepted = frozen_local_drift(graph, kind, &local_project)?;
                 // Same hard-fail for patch-config drift — pnpm rejects
                 // this as ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
                 let (effective_patch_paths, effective_patch_hashes) =
@@ -827,9 +858,13 @@ pub(super) fn select_lockfile_result(
                                         graph,
                                         effective_package_extensions_checksum.as_deref(),
                                     ) {
-                                        DriftStatus::Fresh => {
-                                            local_package_drift(graph, *kind, &local_project, false)
-                                        }
+                                        DriftStatus::Fresh => local_package_drift(
+                                            graph,
+                                            *kind,
+                                            &local_project,
+                                            &aube_resolver::LocalArchives::read(graph, cwd),
+                                            false,
+                                        ),
                                         stale => stale,
                                     },
                                     stale => stale,

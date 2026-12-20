@@ -1205,7 +1205,9 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     .clone(),
                 package_extensions: &dependency_policy.package_extensions,
                 member_lockfiles,
-            })? {
+            })?
+            .lockfile
+            {
                 Ok(_) => {}
                 Err(aube_lockfile::Error::NotFound(_)) => {
                     return Err(miette!(
@@ -1433,7 +1435,10 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         eprintln!("Waiting for a store prune to finish...");
     });
 
-    let lockfile_result = resolve::select_lockfile_result(resolve::SelectLockfileInput {
+    let resolve::SelectedLockfile {
+        lockfile: lockfile_result,
+        local_drift_accepted,
+    } = resolve::select_lockfile_result(resolve::SelectLockfileInput {
         lockfile_enabled,
         mode,
         cwd: &cwd,
@@ -1451,20 +1456,6 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         package_extensions: &dependency_policy.package_extensions,
         member_lockfiles,
     })?;
-    let local_drift_accepted = matches!(mode, FrozenMode::Frozen)
-        && lockfile_result.as_ref().is_ok_and(|(graph, kind)| {
-            resolve::frozen_accepted_local_drift(
-                graph,
-                *kind,
-                &resolve::LocalDriftProject {
-                    cwd: &cwd,
-                    manifest: &manifest,
-                    manifests: &manifests,
-                    ws_config: &ws_config_shared,
-                    package_extensions: &dependency_policy.package_extensions,
-                },
-            )
-        });
 
     // Deprecation messages from freshly-resolved packages. Only the
     // no-lockfile branch below populates this; the lockfile-reuse branch
