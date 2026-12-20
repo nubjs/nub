@@ -2250,7 +2250,7 @@ mod tests {
                 name,
             ]);
             if let Some(tag) = tag {
-                git(&["tag", tag]);
+                git(&["-c", "tag.gpgsign=false", "tag", tag]);
             }
             (dir.display().to_string(), git(&["rev-parse", "HEAD"]))
         };

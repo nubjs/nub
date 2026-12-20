@@ -467,12 +467,15 @@ pub fn git_shallow_clone(
             if !shallow_ok {
                 run_in(&scratch, &["fetch", "-q", "--", "origin"])?;
             }
-            Ok(())
+            // Checked out per remote: a full fetch can succeed from a
+            // remote that lacks `commit` (a mirror an `insteadOf` rule
+            // points at), and the next remote may have it.
+            //
+            // `git checkout -- <commit>` treats <commit> as a pathspec, so
+            // we cannot use the argv separator here. `validate_git_positional`
+            // at function entry already rejected a leading `-` on `commit`.
+            run_in(&scratch, &["checkout", "-q", commit])
         })?;
-        // `git checkout -- <commit>` treats <commit> as a pathspec, so
-        // we cannot use the argv separator here. `validate_git_positional`
-        // at function entry already rejected a leading `-` on `commit`.
-        run_in(&scratch, &["checkout", "-q", commit])?;
         // Confirm the checkout landed exactly on the expected commit
         // before the scratch clone is renamed into place. Git's own
         // SHA-1 object addressing protects against a server returning
