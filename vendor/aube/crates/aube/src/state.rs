@@ -190,6 +190,13 @@ pub struct InstallState {
     /// every clean install would read back as legacy-unknown.
     #[serde(default)]
     pub deferred_dep_builds: Option<Vec<String>>,
+    /// The install published a graph no advisory check covered: an offline
+    /// resolve, say, whose OSV check could not run. Its lockfile then carries
+    /// no vetting for the next install to inherit, so that one checks the
+    /// graph as a fresh resolve would before the `defaultTrust` floor trusts
+    /// anything in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub advisory_vetting_owed: bool,
     /// The importers a `--filter` install linked (`.` plus the selected
     /// members), or `None` when the install covered the whole workspace.
     /// The install warm path holds a filtered state only to a selection
@@ -262,6 +269,9 @@ struct FreshnessState {
     /// struct.
     #[serde(default)]
     deferred_dep_builds: Option<Vec<String>>,
+    /// See [`InstallState::advisory_vetting_owed`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    advisory_vetting_owed: bool,
     /// See [`InstallState::workspace_selection`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_selection: Option<BTreeSet<String>>,
@@ -416,6 +426,7 @@ impl From<&InstallState> for FreshnessState {
             layout: state.layout.clone(),
             unreviewed_builds: state.unreviewed_builds.clone(),
             deferred_dep_builds: state.deferred_dep_builds.clone(),
+            advisory_vetting_owed: state.advisory_vetting_owed,
             workspace_selection: state.workspace_selection.clone(),
             workspace_selection_recorded: state.workspace_selection_recorded,
             local_drift_accepted: state.local_drift_accepted,
@@ -1258,6 +1269,8 @@ pub struct WriteStateInput<'a> {
     /// owed", which is what distinguishes a fresh clean install from
     /// state written before the field existed.
     pub deferred_dep_builds: Vec<String>,
+    /// See [`InstallState::advisory_vetting_owed`].
+    pub advisory_vetting_owed: bool,
     /// See [`InstallState::workspace_selection`].
     pub workspace_selection: Option<BTreeSet<String>>,
     /// See [`InstallState::local_drift_accepted`].
@@ -1276,6 +1289,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         layout,
         unreviewed_builds,
         deferred_dep_builds,
+        advisory_vetting_owed,
         workspace_selection,
         local_drift_accepted,
     } = input;
@@ -1346,6 +1360,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         layout: Some(install_layout),
         unreviewed_builds,
         deferred_dep_builds: Some(deferred_dep_builds),
+        advisory_vetting_owed,
         workspace_selection,
         workspace_selection_recorded: true,
         local_drift_accepted,
@@ -1856,6 +1871,13 @@ pub fn read_state_unreviewed_builds(project_dir: &Path) -> Vec<String> {
 /// to heal it.
 pub fn read_state_deferred_dep_builds(project_dir: &Path) -> Option<Vec<String>> {
     read_or_migrate_fresh_state(&state_dir(project_dir))?.deferred_dep_builds
+}
+
+/// See [`InstallState::advisory_vetting_owed`]. False with no state, which is
+/// a clone's lockfile: what its author vetted.
+pub fn read_state_advisory_vetting_owed(project_dir: &Path) -> bool {
+    read_or_migrate_fresh_state(&state_dir(project_dir))
+        .is_some_and(|state| state.advisory_vetting_owed)
 }
 
 /// Remove the install state directory. Missing state is not an error.
@@ -3170,6 +3192,7 @@ mod tests {
             }),
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
@@ -3731,6 +3754,7 @@ mod tests {
             }),
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
@@ -3789,6 +3813,7 @@ mod tests {
                 "better-sqlite3@11.5.0".to_string(),
             ],
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
@@ -3842,6 +3867,7 @@ mod tests {
             layout: None,
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(vec!["esbuild@0.24.0".to_string()]),
+            advisory_vetting_owed: true,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
@@ -3857,6 +3883,7 @@ mod tests {
             Some(vec!["esbuild@0.24.0".to_string()]),
             "the owed build must survive into the sidecar the delta filter reads"
         );
+        assert!(super::read_state_advisory_vetting_owed(&project_dir));
     }
 
     /// The delta filter distinguishes three states, and collapsing the
@@ -4133,6 +4160,7 @@ mod tests {
             layout: None,
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
@@ -4202,6 +4230,7 @@ mod tests {
             layout: None,
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
@@ -4286,6 +4315,7 @@ mod tests {
             layout: None,
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
@@ -4349,6 +4379,7 @@ mod tests {
             layout: None,
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
@@ -4557,6 +4588,7 @@ mod tests {
                     },
                     unreviewed_builds: Vec::new(),
                     deferred_dep_builds: Vec::new(),
+                    advisory_vetting_owed: false,
                     workspace_selection: None,
                     local_drift_accepted: false,
                 },
@@ -4669,6 +4701,7 @@ mod tests {
                 layout: None,
                 unreviewed_builds: unreviewed,
                 deferred_dep_builds: deferred,
+                advisory_vetting_owed: false,
                 workspace_selection: None,
                 workspace_selection_recorded: true,
                 local_drift_accepted: false,

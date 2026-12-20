@@ -1,3 +1,4 @@
+use super::add_supply_chain::AdvisoryVerdict;
 use super::make_client;
 use crate::progress::InstallProgress;
 use miette::{Context, IntoDiagnostic, miette};
@@ -1513,10 +1514,10 @@ async fn run_inner(
     // frozen-lockfile path or when the prewarm short-circuits.
     let mut prewarm_graph_hashes: Option<std::sync::Arc<aube_lockfile::graph_hash::GraphHashes>> =
         None;
-    // Whether the post-resolve OSV routing actually covered this
-    // install (assigned by both branches below). Input to the
-    // `defaultTrust` floor.
-    let osv_gate_active;
+    // What the post-resolve OSV routing established about this install's
+    // graph (assigned by both branches below). Input to the `defaultTrust`
+    // floor.
+    let osv_verdict;
     // Whether this install's graph inherits resolution-time vetting
     // from an unchanged lockfile (frozen install / `aube ci` /
     // teammate clone, or a re-resolve that reproduced the locked
@@ -1540,6 +1541,7 @@ async fn run_inner(
     // unavailable must not leave state that lets the next (online) install
     // report "already up to date" without it.
     let mut offline_skipped_optional = false;
+    let advisory_vetting_owed = crate::state::read_state_advisory_vetting_owed(&cwd);
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok((mut graph, kind)) => {
             // Under `sharedWorkspaceLockfile=false` the project's own
@@ -1583,7 +1585,12 @@ async fn run_inner(
             } else {
                 None
             };
-            let provenance = default_trust::Provenance::of(&cwd, as_locked.as_ref(), &graph);
+            let provenance = default_trust::Provenance::of(
+                &cwd,
+                as_locked.as_ref(),
+                &graph,
+                advisory_vetting_owed,
+            );
             let mut missing = std::collections::BTreeSet::new();
             if !kind.records_package_metadata() {
                 missing = resolve::fill_package_metadata_before_fetch(
@@ -1753,7 +1760,7 @@ async fn run_inner(
             //
             // Scheduling: the gate is fired as a concurrent task that
             // overlaps the tarball-download phase below, then `await`ed
-            // at line `lock_osv_gate_active = …` BEFORE any build /
+            // at line `osv_verdict = …` BEFORE any build /
             // lifecycle script runs (those live in
             // `run_finalize_phase`, well after fetch + link). The set
             // of packages queried and the gating decision are
@@ -1777,7 +1784,7 @@ async fn run_inner(
             // it doesn't keep doing network I/O post-error. On the
             // normal path the verdict is consumed via `join_next()`
             // below, strictly before any build / lifecycle script.
-            let mut lock_osv_set: tokio::task::JoinSet<miette::Result<bool>> =
+            let mut lock_osv_set: tokio::task::JoinSet<miette::Result<AdvisoryVerdict>> =
                 tokio::task::JoinSet::new();
             lock_osv_set.spawn(async move {
                 super::add_supply_chain::run_post_resolve_osv_routing(
@@ -1798,7 +1805,8 @@ async fn run_inner(
             // `aube ci` / clone) carries the advisory + cooling vetting
             // performed when the lockfile was written, so the `defaultTrust`
             // floor inherits it rather than requiring a (correctly skipped)
-            // per-install OSV run. Picks a fill resolved do not.
+            // per-install OSV run. Picks a fill resolved do not, nor a
+            // lockfile whose writer's check was owed.
             lockfile_vetted = provenance.lockfile_vetted;
             inherited_picks = provenance.inherited_picks;
 
@@ -1950,7 +1958,7 @@ async fn run_inner(
             // instead of serializing ahead of them. `join_next()` is
             // `Some` (exactly one spawned task); inner `?` = OSV finding
             // / required-check failure, outer `?` = task-join panic.
-            osv_gate_active = match lock_osv_set.join_next().await {
+            osv_verdict = match lock_osv_set.join_next().await {
                 Some(joined) => joined.into_diagnostic()??,
                 None => unreachable!("OSV JoinSet had exactly one spawned task"),
             };
@@ -2704,7 +2712,12 @@ async fn run_inner(
             // scanner so a confirmed-malicious advisory aborts
             // without spawning the scanner.
             let prior_lockfile = lockfile_pre_parse.as_ref().map(|(g, _)| g);
-            let provenance = default_trust::Provenance::resolved(&cwd, prior_lockfile, &graph);
+            let provenance = default_trust::Provenance::resolved(
+                &cwd,
+                prior_lockfile,
+                &graph,
+                advisory_vetting_owed,
+            );
             let fresh_resolution = provenance.fresh_resolution;
             inherited_picks = provenance.inherited_picks;
             let osv_settings = resolve_osv_routing_settings(&cwd);
@@ -2732,7 +2745,7 @@ async fn run_inner(
             // drop cancels the in-flight probe so no detached task keeps
             // doing network I/O after the CLI has errored. The verdict
             // is consumed via `join_next()` on the success path below.
-            let mut fresh_osv_set: tokio::task::JoinSet<miette::Result<bool>> =
+            let mut fresh_osv_set: tokio::task::JoinSet<miette::Result<AdvisoryVerdict>> =
                 tokio::task::JoinSet::new();
             fresh_osv_set.spawn(async move {
                 super::add_supply_chain::run_post_resolve_osv_routing(
@@ -2873,7 +2886,7 @@ async fn run_inner(
             // `join_next()` Option is `Some` (we spawned exactly one
             // task); inner `?` surfaces an OSV finding / required-check
             // failure, outer `?` a task-join panic.
-            osv_gate_active = match fresh_osv_set.join_next().await {
+            osv_verdict = match fresh_osv_set.join_next().await {
                 Some(joined) => joined.into_diagnostic()??,
                 None => unreachable!("OSV JoinSet had exactly one spawned task"),
             };
@@ -3386,7 +3399,7 @@ async fn run_inner(
     let default_trust_floor = default_trust::DefaultTrustFloor::from_settings(
         &settings_ctx,
         opts.minimum_release_age_override,
-        osv_gate_active,
+        osv_verdict == AdvisoryVerdict::Vetted,
         lockfile_vetted,
         inherited_picks,
     );
@@ -3504,6 +3517,8 @@ async fn run_inner(
             &relinked_importers,
         ),
         local_drift_accepted,
+        // A check that could not run, over picks no vetting was inherited for.
+        advisory_vetting_owed: osv_verdict == AdvisoryVerdict::Owed && !lockfile_vetted,
         dep_selection: opts.dep_selection,
         cli_flags: &opts.cli_flags,
         cached_count,

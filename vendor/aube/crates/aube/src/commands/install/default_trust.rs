@@ -121,7 +121,8 @@ impl InheritedPicks {
 /// paths, so a graph the lockfile did not wholly supply never passes as one
 /// it did.
 pub(crate) struct Provenance {
-    /// The graph holds a public registry pick the lockfile did not, so the
+    /// The graph holds a public registry pick the lockfile did not, or the
+    /// lockfile holds picks the install that wrote it never vetted, so the
     /// advisory gate queries the live API.
     pub(crate) fresh_resolution: bool,
     /// It holds none, so the floor may inherit the lockfile's vetting.
@@ -130,14 +131,17 @@ pub(crate) struct Provenance {
 }
 
 impl Provenance {
-    /// The resolver produced `graph`, starting from `prior`.
+    /// The resolver produced `graph`, starting from `prior`. `owed`: the last
+    /// install left the lockfile's vetting owed
+    /// ([`crate::state::InstallState::advisory_vetting_owed`]).
     pub(crate) fn resolved(
         cwd: &std::path::Path,
         prior: Option<&aube_lockfile::LockfileGraph>,
         graph: &aube_lockfile::LockfileGraph,
+        owed: bool,
     ) -> Self {
         let fresh_resolution =
-            crate::commands::add_supply_chain::lockfile_has_new_picks(cwd, prior, graph);
+            owed || crate::commands::add_supply_chain::lockfile_has_new_picks(cwd, prior, graph);
         Self {
             fresh_resolution,
             lockfile_vetted: !fresh_resolution,
@@ -151,14 +155,15 @@ impl Provenance {
         cwd: &std::path::Path,
         as_locked: Option<&aube_lockfile::LockfileGraph>,
         graph: &aube_lockfile::LockfileGraph,
+        owed: bool,
     ) -> Self {
         match as_locked {
             None => Self {
-                fresh_resolution: false,
-                lockfile_vetted: true,
+                fresh_resolution: owed,
+                lockfile_vetted: !owed,
                 inherited_picks: InheritedPicks::All,
             },
-            Some(locked) => Self::resolved(cwd, Some(locked), graph),
+            Some(locked) => Self::resolved(cwd, Some(locked), graph, owed),
         }
     }
 }
@@ -501,11 +506,16 @@ mod tests {
         filled.packages.insert("child@1.0.0".into(), pkg("child"));
         let cwd = tempfile::tempdir().unwrap();
 
-        let unchanged = Provenance::of(cwd.path(), None, &locked);
+        let unchanged = Provenance::of(cwd.path(), None, &locked, false);
         assert!(!unchanged.fresh_resolution && unchanged.lockfile_vetted);
         assert!(unchanged.inherited_picks.contains("parent@1.0.0"));
 
-        let provenance = Provenance::of(cwd.path(), Some(&locked), &filled);
+        // A lockfile whose writer vetted nothing passes on nothing to inherit.
+        let owed = Provenance::of(cwd.path(), None, &locked, true);
+        assert!(owed.fresh_resolution && !owed.lockfile_vetted);
+        assert!(owed.inherited_picks.contains("parent@1.0.0"));
+
+        let provenance = Provenance::of(cwd.path(), Some(&locked), &filled, false);
         assert!(
             provenance.fresh_resolution,
             "the live advisory gate must run"
