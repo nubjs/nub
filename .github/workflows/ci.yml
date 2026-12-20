@@ -1211,10 +1211,12 @@ jobs:
         with:
           shared-key: ci-test-${{ runner.os }}${{ matrix.part == 'compile' && '-compile' || '' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Only the compile part builds the launcher. Listing it elsewhere would put
+          # its lockfile in the default legs' cache key. An empty last line is trimmed.
           workspaces: |
             .
             crates/nub-native
-            crates/nub-launcher
+            ${{ matrix.part == 'compile' && 'crates/nub-launcher' || '' }}
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320  # v5
         with:
           version: 10
