@@ -1351,10 +1351,12 @@ fn git_dep_prepare_is_refused_unless_the_allowlist_names_its_source() {
     }
 
     install(r#""prep-demo": false"#).success();
+    let installed = sbx.project.join("node_modules/prep-demo");
     assert!(
-        sbx.project.join("node_modules/prep-demo/build.js").exists()
-            && !sbx.project.join("node_modules/prep-demo/dist").exists(),
-        "a denied build installs the checkout as it is"
+        installed.join("package.json").exists()
+            && !installed.join("build.js").exists()
+            && !installed.join("dist").exists(),
+        "a denied build installs the unbuilt checkout's packed files, as pnpm does"
     );
 }
 
