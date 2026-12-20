@@ -63,10 +63,16 @@ fn run(cmd: &mut Command) -> (Option<i32>, String) {
     (status.code(), String::from_utf8_lossy(&stderr).into_owned())
 }
 
-/// stderr with every whitespace run collapsed to one space: the engine's errors
-/// are wrapped to the terminal width, so a phrase can straddle a line break.
+/// stderr with every whitespace run collapsed to one space and the report's `│`
+/// gutter dropped: the engine's errors are wrapped to the terminal width, so a
+/// phrase can straddle a line break, and where it breaks moves with the length
+/// of the temp path in the message.
 fn flat(stderr: &str) -> String {
-    stderr.split_whitespace().collect::<Vec<_>>().join(" ")
+    stderr
+        .split_whitespace()
+        .filter(|word| *word != "│")
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A project whose one dependency is a remote tarball, which `install` has to
