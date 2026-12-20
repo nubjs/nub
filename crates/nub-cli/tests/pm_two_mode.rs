@@ -502,6 +502,68 @@ fn pnpmfile_honored_under_pnpm_incumbent_without_warning() {
     );
 }
 
+/// pnpm 10 and 11 name a project's pnpmfiles with the `pnpmfile` setting,
+/// which replaces the default, and run `globalPnpmfile` first. pnpm 10 also
+/// reads both from `.npmrc`; pnpm 11 reads settings from YAML only. A named
+/// file that is missing fails the install.
+#[test]
+fn pnpmfile_settings_name_the_hooks_a_pnpm_project_runs() {
+    let hook = |name: &str| {
+        format!(
+            r#"module.exports = {{ hooks: {{ preResolution(ctx) {{ require('fs').appendFileSync('ran.txt', '{name} '); return ctx; }} }} }};"#
+        )
+    };
+    let manifest = |major: u32| {
+        format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{major}.0.0"}}"#)
+    };
+    let (default, a, b, g) = (hook("default"), hook("a"), hook("b"), hook("g"));
+    let dir = project(
+        "pnpmfile-settings",
+        &[
+            ("pnpm-lock.yaml", EMPTY_LOCK),
+            (".pnpmfile.cjs", &default),
+            ("a.cjs", &a),
+            ("b.cjs", &b),
+            ("g.cjs", &g),
+        ],
+    );
+    let npmrc = std::fs::read_to_string(dir.join(".npmrc")).unwrap();
+    let ran = |major: u32, yaml: Option<&str>, npmrc_extra: &str| {
+        std::fs::write(dir.join("package.json"), manifest(major)).unwrap();
+        std::fs::write(dir.join(".npmrc"), format!("{npmrc}{npmrc_extra}")).unwrap();
+        let _ = std::fs::remove_file(dir.join("pnpm-workspace.yaml"));
+        if let Some(yaml) = yaml {
+            std::fs::write(dir.join("pnpm-workspace.yaml"), yaml).unwrap();
+        }
+        let _ = std::fs::remove_file(dir.join("ran.txt"));
+        let (stdout, stderr, code) = run(&dir, &["install", "--no-frozen-lockfile"]);
+        let ran = std::fs::read_to_string(dir.join("ran.txt")).unwrap_or_default();
+        (code, ran, format!("{stdout}{stderr}"))
+    };
+    let yaml = "pnpmfile:\n  - a.cjs\n  - b.cjs\nglobalPnpmfile: g.cjs\n";
+    for major in [10, 11] {
+        let (code, order, out) = ran(major, Some(yaml), "");
+        assert_eq!((code, order.as_str()), (0, "g a b "), "pnpm {major}: {out}");
+    }
+    let npmrc_names = "pnpmfile=b.cjs\nglobal-pnpmfile=g.cjs\n";
+    let (code, order, out) = ran(10, None, npmrc_names);
+    assert_eq!((code, order.as_str()), (0, "g b "), "pnpm 10 .npmrc: {out}");
+    let (code, order, out) = ran(11, None, npmrc_names);
+    assert_eq!(
+        (code, order.as_str()),
+        (0, "default "),
+        "pnpm 11 .npmrc: {out}"
+    );
+    let (code, order, out) = ran(11, Some("pnpmfile: missing.cjs\n"), "");
+    assert_ne!(code, 0, "{out}");
+    assert_eq!(order, "", "{out}");
+    // The diagnostic wraps at the terminal width, so match its parts.
+    assert!(
+        out.contains("PNPMFILE_NOT_FOUND") && out.contains("missing.cjs"),
+        "{out}"
+    );
+}
+
 /// `nub pm pin` — the lightweight lock. It writes ONLY the two nub identity
 /// fields (the exact corepack `packageManager: nub@<v>` pin that arms the
 /// self-shim, plus the beside-it devEngines caret) and touches nothing else:

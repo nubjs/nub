@@ -264,28 +264,22 @@ readBy.npmrc = { nothing = "only package.json and the workspace file are consult
 readBy.workspaceYaml = { file = "aube-manifest/src/lib.rs", code = 'workspace.ignored_optional_dependencies' }
 examples = []
 
-[pnpmfilePath]
-description = "Location of the pnpmfile hook file."
-type = "string"
+[pnpmfile]
+description = "The project's pnpmfiles, run in place of the default one."
+type = "list<string>"
 default = "undefined"
 docs = """
-Override for the pnpmfile discovery path. Defaults to
-`<project>/.pnpmfile.mjs` when present, otherwise `<project>/.pnpmfile.cjs`.
-Relative paths resolve against the project root; absolute paths are used
-as-is. A path that points at a missing file is a hard miss — aube emits a
-warning and runs with no pnpmfile rather than silently falling back to the
-default.
+Names the project's pnpmfile, or several, run in order in place of
+`<project>/.pnpmfile.mjs` / `<project>/.pnpmfile.cjs`. Relative paths resolve
+against the project root and `~/` against the home directory. A named file
+that is missing fails the command, as it does in pnpm.
 
-`--pnpmfile <path>` mirrors pnpm's CLI flag and takes precedence over the
-workspace yaml entry.
+`--pnpmfile <path>` takes precedence over the setting.
 """
 sources.cli = ["--pnpmfile"]
-sources.env = ["AUBE_PNPMFILE_PATH"]
-sources.npmrc = []
-sources.workspaceYaml = ["pnpmfilePath"]
-readBy.cli = { file = "aube/src/pnpmfile.rs", code = 'if let Some(rel) = cli_pnpmfile' }
-readBy.env = { nothing = "no reader was ever written" }
-readBy.workspaceYaml = { file = "aube/src/commands/install/mod.rs", code = 'ws.pnpmfile_path.as_deref()' }
+sources.env = []
+sources.npmrc = ["pnpmfile"]
+sources.workspaceYaml = ["pnpmfile"]
 examples = [
     "aube install --pnpmfile config/hooks.cjs",
 ]
@@ -295,18 +289,16 @@ description = "Path to a second pnpmfile that runs before the project's pnpmfile
 type = "string"
 default = "undefined"
 docs = """
-Mirrors pnpm's `--global-pnpmfile <path>`. The global hook runs first and
-the local pnpmfile (if any) runs second, so per-project hooks can override
-org-wide rules. Relative paths resolve against the project root; absolute
-paths are used as-is. A typo (target missing) is a hard miss with a warning
-rather than a silent skip.
+Mirrors pnpm's `globalPnpmfile`. The global hook runs first and the
+project's pnpmfiles run after it, so per-project hooks can override
+org-wide rules. Relative paths resolve against the project root and `~/`
+against the home directory. A missing file fails the command, as it does
+in pnpm.
 """
 sources.cli = ["--global-pnpmfile"]
-sources.env = ["AUBE_GLOBAL_PNPMFILE"]
-sources.npmrc = []
-sources.workspaceYaml = []
-readBy.cli = { file = "aube/src/pnpmfile.rs", code = 'pub fn detect_global(' }
-readBy.env = { nothing = "no reader was ever written" }
+sources.env = []
+sources.npmrc = ["global-pnpmfile"]
+sources.workspaceYaml = ["globalPnpmfile"]
 examples = [
     "aube install --global-pnpmfile ~/.config/aube/hooks.cjs",
 ]

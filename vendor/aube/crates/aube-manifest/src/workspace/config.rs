@@ -308,12 +308,13 @@ pub struct WorkspaceConfig {
     #[serde(default, rename = "ignoredOptionalDependencies")]
     pub ignored_optional_dependencies: Vec<String>,
 
-    /// Override for the pnpmfile path. pnpm lets users point at a
-    /// non-default location; aube's default is `cwd/.pnpmfile.mjs`
-    /// when present, otherwise `cwd/.pnpmfile.cjs`.
-    /// Relative paths resolve against the workspace root.
-    #[serde(default, rename = "pnpmfilePath")]
-    pub pnpmfile_path: Option<String>,
+    /// The `pnpmfile` and `globalPnpmfile` settings, read through
+    /// `aube_settings::resolved`; typed here only so
+    /// `meta::workspace_yaml_keys_...` sees the keys as real fields.
+    #[serde(default)]
+    pub pnpmfile: Option<yaml_serde::Value>,
+    #[serde(default)]
+    pub global_pnpmfile: Option<String>,
 
     /// Extend package metadata during resolution.
     #[serde(default)]

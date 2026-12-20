@@ -115,7 +115,7 @@ pub struct UpdateArgs {
     ///
     /// Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve
     /// against the project root; absolute paths are used as-is. Wins
-    /// over `pnpmfilePath` from `pnpm-workspace.yaml`.
+    /// over the `pnpmfile` setting.
     #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
     pub pnpmfile: Option<std::path::PathBuf>,
     #[usage(flatten)]
@@ -895,16 +895,13 @@ async fn run_inner(
     // graph before we hand it to the lockfile writer; without this,
     // `aube install` runs in frozen-prefer mode below and never
     // re-evaluates the hook.
-    let pnpmfile_paths = if args.ignore_pnpmfile {
-        Vec::new()
-    } else {
-        let (ws, _) = aube_manifest::workspace::load_both(&cwd).unwrap_or_default();
-        crate::pnpmfile::ordered_paths(
-            crate::pnpmfile::detect_global(&cwd, args.global_pnpmfile.as_deref()).as_deref(),
-            crate::pnpmfile::detect(&cwd, args.pnpmfile.as_deref(), ws.pnpmfile_path.as_deref())
-                .as_deref(),
-        )
-    };
+    let pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
+        &cwd,
+        args.ignore_pnpmfile,
+        args.pnpmfile.as_deref(),
+        args.global_pnpmfile.as_deref(),
+    )?
+    .ordered();
     // No importer list to hand over here — `update` resolves against
     // the root manifest and the workspace members are only enumerated
     // below. The ids are consulted only when there is no lockfile at

@@ -1231,9 +1231,9 @@ mod npmrc_first {
             .map(no_npmrc_home_error)
     }
 
-    /// Name the surfaces that DO read the setting. Both settings in this class
-    /// today (`pnpmfilePath`, `globalPnpmfile`) carry a CLI flag, and only
-    /// `pnpmfilePath` also has a workspace-yaml key.
+    /// Name the surfaces that DO read the setting: its CLI flag, its
+    /// workspace-yaml key, or a non-engine env var. No scalar setting lacks an
+    /// `.npmrc` key today; the refusal is for the next one that does.
     ///
     /// An `AUBE_*` variable is never offered: `env_prefix: None` means nub does
     /// not read the engine's env family, so naming one would replace a dead
@@ -1417,26 +1417,41 @@ mod npmrc_first {
         ///
         /// Both halves matter and they pull opposite ways. `write_plan` falls
         /// back to the key verbatim, so without the refusal the line lands and
-        /// nothing reads it; but `pnpmfilePath` DOES have a workspace-yaml key,
-        /// which a pnpm-v11 incumbent reads back — so a blanket refusal would
-        /// take away the one home that works. The invariant is per-ROUTE, not
-        /// per-setting. `autoInstallPeers` is the control: an ordinary scalar
-        /// with an `.npmrc` alias is untouched on both routes.
+        /// nothing reads it; but a workspace-yaml key is read back by a pnpm-v11
+        /// incumbent, so a blanket refusal would take away the one home that
+        /// works. The invariant is per-ROUTE, not per-setting. No scalar is in
+        /// the class today, so the loop guards the next one; the pnpmfile
+        /// settings left it when they gained the `.npmrc` keys pnpm 10 reads.
+        /// `autoInstallPeers` is the control: an ordinary scalar with an
+        /// `.npmrc` alias is untouched on both routes.
         #[test]
         fn a_setting_with_no_npmrc_alias_is_refused_on_the_npmrc_route() {
-            for key in ["pnpmfilePath", "globalPnpmfile"] {
+            let homeless = meta::all()
+                .filter(|m| setting_for_key(m.name).is_some())
+                .filter(|m| m.npmrc_keys.is_empty() && m.type_ != "object" && !m.layout);
+            for meta in homeless {
+                let key = meta.name;
                 assert!(
                     matches!(classify_set(key, false), SetRoute::Refuse(_)),
                     "{key} has no .npmrc alias and must not be written there"
                 );
+                if !meta.workspace_yaml_keys.is_empty() {
+                    assert!(
+                        matches!(classify_set(key, true), SetRoute::ProjectWorkspaceYaml),
+                        "{key} has a workspace-yaml key a pnpm-v11 incumbent reads back"
+                    );
+                }
             }
-            assert!(
-                matches!(
-                    classify_set("pnpmfilePath", true),
-                    SetRoute::ProjectWorkspaceYaml
-                ),
-                "pnpmfilePath has a workspace-yaml key a pnpm-v11 incumbent reads back"
-            );
+            for key in ["pnpmfile", "globalPnpmfile"] {
+                assert!(
+                    matches!(classify_set(key, false), SetRoute::ProjectNpmrc),
+                    "{key} has an .npmrc key pnpm 10 reads"
+                );
+                assert!(
+                    matches!(classify_set(key, true), SetRoute::ProjectWorkspaceYaml),
+                    "{key} has a workspace-yaml key pnpm 11 reads"
+                );
+            }
             for scalar_to_yaml in [true, false] {
                 assert!(
                     no_npmrc_home_refusal("autoInstallPeers").is_none(),

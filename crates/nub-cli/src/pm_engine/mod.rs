@@ -2471,10 +2471,10 @@ fn apply_engine_config_policy() -> ConfigSurface {
     // dominant v10 model and leaves them unread.
     // `read_manifest_root_config` is true only under nub identity, where
     // root-level config migrated by `nub pm use nub` is the native surface.
-    // `pnpmfile_default_enabled` gates the cwd-default `.pnpmfile`; true only in
-    // the PnpmOrFresh arm. The probe
-    // is engine-free (plain manifest/lockfile-presence reads): ONE walk up the
-    // tree, ONE `current_dir()` read (see [`resolve_config_surface`]).
+    // `pnpmfile_default_enabled` gates the cwd-default `.pnpmfile` and the
+    // `pnpmfile`/`globalPnpmfile` settings; true only in the PnpmOrFresh arm.
+    // The probe is engine-free (plain manifest/lockfile-presence reads): ONE
+    // walk up the tree, ONE `current_dir()` read (see [`resolve_config_surface`]).
     let cwd = std::env::current_dir().ok();
     let surface = cwd
         .as_deref()

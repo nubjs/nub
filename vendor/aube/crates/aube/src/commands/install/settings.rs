@@ -681,17 +681,17 @@ pub(crate) fn effective_supported_architectures(
 /// `pnpmfileChecksum` stays pnpm-lock-only: the generic lockfile never
 /// carried it, and nub identity disables the default pnpmfile anyway.
 ///
-/// `local_pnpmfile` is the project-local pnpmfile that participates in
-/// the checksum — the caller resolves it via `crate::pnpmfile::detect`
+/// `local_pnpmfiles` are the project's own pnpmfiles, which the checksum
+/// covers — the caller resolves them via [`crate::pnpmfile::Pnpmfiles`]
 /// so this stays agnostic to `--ignore-pnpmfile` and the global-pnpmfile
-/// exclusion (pnpm hashes only the local file). Both checksums derive
-/// from the same inputs pnpm uses.
+/// exclusion (pnpm hashes only the project's files). Both checksums
+/// derive from the same inputs pnpm uses.
 pub(crate) async fn stamp_pnpm_config_checksums(
     graph: &mut aube_lockfile::LockfileGraph,
     write_kind: aube_lockfile::LockfileKind,
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
-    local_pnpmfile: Option<&std::path::Path>,
+    local_pnpmfiles: &[std::path::PathBuf],
 ) {
     let is_pnpm = matches!(write_kind, aube_lockfile::LockfileKind::Pnpm);
     let stamp_package_extensions = is_pnpm
@@ -719,30 +719,27 @@ pub(crate) async fn stamp_pnpm_config_checksums(
     // `.pnpmfile.cjs` — gets no checksum from pnpm; stamping one anyway
     // aborts pnpm's frozen install with ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
     // So gate on the export, not on file existence.
-    graph.pnpmfile_checksum = match local_pnpmfile {
-        Some(path) => match crate::pnpmfile::exports_hooks(path).await {
-            Ok(true) => match aube_lockfile::pnpm::pnpmfile_checksum(&[path.to_path_buf()]) {
-                Ok(checksum) => checksum,
-                Err(e) => {
-                    tracing::warn!(
-                        code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
-                        "failed to read pnpmfile {} for checksum: {e}",
-                        path.display()
-                    );
-                    None
-                }
-            },
-            Ok(false) => None,
-            Err(e) => {
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
-                    "failed to inspect pnpmfile {} for hooks: {e}",
-                    path.display()
-                );
-                None
-            }
-        },
-        None => None,
+    let mut hooked = false;
+    for path in local_pnpmfiles {
+        match crate::pnpmfile::exports_hooks(path).await {
+            Ok(exports) => hooked |= exports,
+            Err(e) => tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
+                "failed to inspect pnpmfile {} for hooks: {e}",
+                path.display()
+            ),
+        }
+    }
+    graph.pnpmfile_checksum = if hooked {
+        aube_lockfile::pnpm::pnpmfile_checksum(local_pnpmfiles).unwrap_or_else(|e| {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
+                "failed to read a pnpmfile for checksum: {e}"
+            );
+            None
+        })
+    } else {
+        None
     };
 }
 
@@ -782,18 +779,15 @@ pub(crate) async fn finalize_lockfile_graph(
     cli_pnpmfile: Option<&std::path::Path>,
 ) -> miette::Result<()> {
     let files = crate::commands::FileSources::load(cwd);
-    let (ws_config, raw_workspace) = aube_manifest::workspace::load_both(cwd)
+    let (_, raw_workspace) = aube_manifest::workspace::load_both(cwd)
         .into_diagnostic()
         .wrap_err("failed to load workspace config for lockfile finalization")?;
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let write_kind = crate::commands::lockfile_kind_for_write_with_ctx(cwd, &ctx);
-    let local_pnpmfile = if ignore_pnpmfile {
-        None
-    } else {
-        crate::pnpmfile::detect(cwd, cli_pnpmfile, ws_config.pnpmfile_path.as_deref())
-    };
-    stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, local_pnpmfile.as_deref()).await;
+    let local_pnpmfiles =
+        crate::pnpmfile::Pnpmfiles::resolve(cwd, ignore_pnpmfile, cli_pnpmfile, None)?.local;
+    stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, &local_pnpmfiles).await;
     crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
     Ok(())
 }
@@ -2052,8 +2046,8 @@ mod finalize_lockfile_graph_tests {
             eprintln!("skipping: `node` not on PATH");
             return;
         }
-        // Resolving `local_pnpmfile` reaches the cwd-default arm of
-        // `pnpmfile::detect`, whose gate is a process-global shared with
+        // Resolving the local pnpmfiles reaches the cwd-default arm of
+        // `Pnpmfiles::resolve`, whose gate is a process-global shared with
         // pnpmfile's own tests across this one lib test binary.
         let _lock = crate::pnpmfile::default_gate_lock();
         let dir = tempfile::tempdir().unwrap();

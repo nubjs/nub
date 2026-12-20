@@ -270,14 +270,9 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     super::control::check_cancelled()?;
     let client =
         std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(network_mode));
-    let pnpmfile_paths = if ignore_pnpmfile {
-        Vec::new()
-    } else {
-        crate::pnpmfile::ordered_paths(
-            crate::pnpmfile::detect_global(cwd, global_pnpmfile).as_deref(),
-            crate::pnpmfile::detect(cwd, pnpmfile, ws_config.pnpmfile_path.as_deref()).as_deref(),
-        )
-    };
+    let pnpmfile_paths =
+        crate::pnpmfile::Pnpmfiles::resolve(cwd, ignore_pnpmfile, pnpmfile, global_pnpmfile)?
+            .ordered();
     // `preResolution` already ran in `install::run_inner`, ahead of the
     // `--lockfile-only` short-circuit that reaches this function — and
     // ahead of the up-to-date early return above it, which used to skip
@@ -377,17 +372,14 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     // Mirror the streaming path: stamp pnpm's config checksums (pnpm-lock
     // only) before the graph hits disk so `--lockfile-only` and a regular
     // install stay byte-identical.
-    let lo_local_pnpmfile = if ignore_pnpmfile {
-        None
-    } else {
-        crate::pnpmfile::detect(cwd, pnpmfile, ws_config.pnpmfile_path.as_deref())
-    };
+    let lo_local_pnpmfiles =
+        crate::pnpmfile::Pnpmfiles::resolve(cwd, ignore_pnpmfile, pnpmfile, global_pnpmfile)?.local;
     stamp_pnpm_config_checksums(
         &mut graph,
         lo_write_kind,
         manifest,
         settings_ctx,
-        lo_local_pnpmfile.as_deref(),
+        &lo_local_pnpmfiles,
     )
     .await;
     // Annotate the resolved graph with pnpm-parity snapshot metadata

@@ -2631,8 +2631,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // like catalog, overrides, packageExtensions, onlyBuiltDependencies
     // where any change means a real re-resolve.
     let files = crate::commands::FileSources::load(project_dir);
-    let (ws_config, raw_workspace) =
-        aube_manifest::workspace::load_both(project_dir).unwrap_or_default();
+    let (_, raw_workspace) = aube_manifest::workspace::load_both(project_dir).unwrap_or_default();
     let env = aube_settings::values::capture_env();
     let ctx = files.ctx(&raw_workspace, &env, cli_flags);
     let mut hasher = blake3::Hasher::new();
@@ -2872,23 +2871,29 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         }
     }
     hasher.update(b"\0");
-    // pnpmfile content. A local `.pnpmfile.{cjs,mjs}` (or a
-    // `pnpmfilePath` override) `readPackage` / `afterAllResolved` hook
-    // rewrites the resolved tree, so editing it must re-resolve. The
-    // workspace-yaml hash above only catches the `pnpmfilePath` *setting*,
-    // not the hook file's bytes — without this a changed pnpmfile rode the
-    // warm path and the hook (e.g. dependency pins) silently never
-    // re-applied, leaving node_modules and the lockfile stale (and pnpm's
-    // `readPackage` log never reappeared). Mirrors pnpm folding the
-    // pnpmfile into its own up-to-date check.
+    // pnpmfile content. A pnpmfile's `readPackage` / `afterAllResolved`
+    // hook rewrites the resolved tree, so editing it must re-resolve. The
+    // settings hash above only catches the `pnpmfile` *setting*, not the
+    // hook file's bytes — without this a changed pnpmfile rode the warm
+    // path and the hook (e.g. dependency pins) silently never re-applied,
+    // leaving node_modules and the lockfile stale (and pnpm's `readPackage`
+    // log never reappeared). Mirrors pnpm folding the pnpmfile into its own
+    // up-to-date check. A named pnpmfile that is missing hashes apart from
+    // every real one, so the warm path misses and the install reports it.
     hasher.update(b"pnpmfile=");
-    if let Some(path) =
-        crate::pnpmfile::detect(project_dir, None, ws_config.pnpmfile_path.as_deref())
-    {
-        hasher.update(hashed_path(&path).as_os_str().as_encoded_bytes());
-        hasher.update(b"\x1f");
-        if let Ok(bytes) = std::fs::read(&path) {
-            hasher.update(&bytes);
+    match crate::pnpmfile::Pnpmfiles::resolve(project_dir, false, None, None) {
+        Ok(pnpmfiles) => {
+            for path in pnpmfiles.ordered() {
+                hasher.update(hashed_path(&path).as_os_str().as_encoded_bytes());
+                hasher.update(b"\x1f");
+                if let Ok(bytes) = std::fs::read(&path) {
+                    hasher.update(&bytes);
+                }
+                hasher.update(b"\x1e");
+            }
+        }
+        Err(_) => {
+            hasher.update(b"\x15missing");
         }
     }
     hasher.update(b"\0");
@@ -4410,7 +4415,7 @@ mod tests {
         // freshness verdict — otherwise the hook silently never re-applies
         // and the lockfile + node_modules go stale on the warm path.
         //
-        // `hash_settings` reaches the cwd-default arm of `pnpmfile::detect`, so
+        // `hash_settings` reaches the cwd-default arm of `Pnpmfiles::resolve`, so
         // this shares the process-global gate seam with pnpmfile's own tests
         // even though it lives in another module of the same test binary.
         let _lock = crate::pnpmfile::default_gate_lock();

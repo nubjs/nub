@@ -250,15 +250,6 @@ ignoredOptionalDependencies:
     }
 
     #[test]
-    fn test_pnpmfile_path() {
-        let yaml = r#"
-pnpmfilePath: config/pnpmfile.cjs
-"#;
-        let config: WorkspaceConfig = yaml_serde::from_str(yaml).unwrap();
-        assert_eq!(config.pnpmfile_path.as_deref(), Some("config/pnpmfile.cjs"));
-    }
-
-    #[test]
     fn test_patched_dependencies() {
         // pnpm v10 lets users declare patches in pnpm-workspace.yaml so
         // they can annotate each patch with YAML comments explaining

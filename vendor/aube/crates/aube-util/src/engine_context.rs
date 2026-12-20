@@ -285,10 +285,11 @@ pub struct EngineContext {
     /// mirroring another package manager.
     pub read_manifest_root_config: bool,
 
-    /// Whether the cwd-default `.pnpmfile` is detected. `true` (default) is
-    /// upstream. An embedder under a non-pnpm incumbent sets `false`: a stray
-    /// `.pnpmfile` is another tool's resolution-shaping config and is not
-    /// honored. Explicit `pnpmfilePath` overrides are unaffected.
+    /// Whether the cwd-default `.pnpmfile` is detected and the `pnpmfile` /
+    /// `globalPnpmfile` settings are read. `true` (default) is upstream. An
+    /// embedder under a non-pnpm incumbent sets `false`: a pnpmfile is
+    /// another tool's resolution-shaping config and is not honored. A path
+    /// named on the command line is unaffected.
     pub pnpmfile_default_enabled: bool,
 
     /// Additional user-scope `.npmrc`-shaped entries supplied by an embedder.

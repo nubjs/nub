@@ -125,9 +125,7 @@ pub struct InstallArgs {
     ///
     /// Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve
     /// against the project root; absolute paths are used as-is. Wins
-    /// over `pnpmfilePath` from `pnpm-workspace.yaml`. A typo (target
-    /// missing) is a hard miss with a warning rather than a silent
-    /// fallback to the default.
+    /// over the `pnpmfile` setting. A missing file fails the command.
     #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
     pub pnpmfile: Option<std::path::PathBuf>,
     /// Prefer cached metadata over revalidation; only hit the network on a miss.
@@ -385,9 +383,9 @@ pub struct InstallOptions {
     /// hooks for this install, even if one exists in the project root.
     pub ignore_pnpmfile: bool,
     /// `--pnpmfile <path>`: override the local pnpmfile location for
-    /// this run. Wins over `pnpmfilePath` in `pnpm-workspace.yaml` and
-    /// the `.pnpmfile.mjs` / `.pnpmfile.cjs` defaults. `None` falls
-    /// back to the workspace yaml + default search.
+    /// this run. Wins over the `pnpmfile` setting and the
+    /// `.pnpmfile.mjs` / `.pnpmfile.cjs` defaults. `None` falls back to
+    /// the setting, then the default search.
     pub pnpmfile: Option<std::path::PathBuf>,
     /// `--global-pnpmfile <path>`: add a second pnpmfile that runs
     /// *before* the local one, so org-wide rules can be layered under

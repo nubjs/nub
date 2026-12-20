@@ -8,7 +8,6 @@
 use crate::CodeMeta;
 
 // ── pnpmfile / hooks ────────────────────────────────────────────────
-pub const WARN_AUBE_PNPMFILE_NOT_FOUND: &str = "WARN_AUBE_PNPMFILE_NOT_FOUND";
 pub const WARN_AUBE_PNPMFILE_STDERR_FORWARDER: &str = "WARN_AUBE_PNPMFILE_STDERR_FORWARDER";
 pub const WARN_AUBE_PNPMFILE_CHECKSUM_FAILED: &str = "WARN_AUBE_PNPMFILE_CHECKSUM_FAILED";
 pub const WARN_AUBE_HOOK_IMPORTER_MUTATED: &str = "WARN_AUBE_HOOK_IMPORTER_MUTATED";
@@ -178,12 +177,6 @@ pub mod category {
 /// self-tests in `lib.rs`. New codes must be added here.
 pub const ALL: &[CodeMeta] = &[
     // pnpmfile / hooks
-    CodeMeta {
-        name: WARN_AUBE_PNPMFILE_NOT_FOUND,
-        category: category::PNPMFILE_HOOKS,
-        description: "A pnpmfile path (CLI arg, workspace setting, global) pointed at a missing file.",
-        exit_code: None,
-    },
     CodeMeta {
         name: WARN_AUBE_PNPMFILE_STDERR_FORWARDER,
         category: category::PNPMFILE_HOOKS,

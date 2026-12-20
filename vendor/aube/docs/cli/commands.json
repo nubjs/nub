@@ -7510,7 +7510,7 @@
             "name": "pnpmfile",
             "usage": "--pnpmfile <PATH>",
             "help": "Override the local pnpmfile location.",
-            "help_long": "Override the local pnpmfile location.\n\nMirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over `pnpmfilePath` from `pnpm-workspace.yaml`. A typo (target missing) is a hard miss with a warning rather than a silent fallback to the default.",
+            "help_long": "Override the local pnpmfile location.\n\nMirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over the `pnpmfile` setting. A missing file fails the command.",
             "help_first_line": "Override the local pnpmfile location.",
             "short": [],
             "long": [
@@ -15700,7 +15700,7 @@
             "name": "pnpmfile",
             "usage": "--pnpmfile <PATH>",
             "help": "Override the local pnpmfile location.",
-            "help_long": "Override the local pnpmfile location.\n\nMirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over `pnpmfilePath` from `pnpm-workspace.yaml`.",
+            "help_long": "Override the local pnpmfile location.\n\nMirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over the `pnpmfile` setting.",
             "help_first_line": "Override the local pnpmfile location.",
             "short": [],
             "long": [

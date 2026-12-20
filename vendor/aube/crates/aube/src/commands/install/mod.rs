@@ -660,26 +660,17 @@ async fn run_inner(
     if !opts.dry_run {
         apply_force_state_reset(&cwd, &opts)?;
     }
-    // The pnpmfiles this install will run, resolved once here because
-    // the `preResolution` gate below needs them before the settings
-    // context exists. Re-derived (not threaded) at the hook call site,
-    // which has the shared workspace config; both use the same
-    // `ordered_paths(global, local)` contract.
-    //
-    // The workspace load is not new I/O on the fast path: `hash_settings`
-    // — which `try_install_fast_path` calls a few lines down — already
-    // does `load_both` AND reads the pnpmfile's bytes to fold them into
-    // the settings hash. This reads the same warm files a second time.
-    let early_pnpmfile_paths = if opts.ignore_pnpmfile || opts.pre_resolution_hook_already_ran {
-        Vec::new()
-    } else {
-        let (ws, _) = aube_manifest::workspace::load_both(&cwd).unwrap_or_default();
-        crate::pnpmfile::ordered_paths(
-            crate::pnpmfile::detect_global(&cwd, opts.global_pnpmfile.as_deref()).as_deref(),
-            crate::pnpmfile::detect(&cwd, opts.pnpmfile.as_deref(), ws.pnpmfile_path.as_deref())
-                .as_deref(),
-        )
-    };
+    // The pnpmfiles this install will run, resolved here because the
+    // `preResolution` gate below needs them before the settings context
+    // exists, and because a named one that is missing fails the install
+    // before anything else, as in pnpm. Re-resolved at each hook call site.
+    let early_pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
+        &cwd,
+        opts.ignore_pnpmfile || opts.pre_resolution_hook_already_ran,
+        opts.pnpmfile.as_deref(),
+        opts.global_pnpmfile.as_deref(),
+    )?
+    .ordered();
     // pnpm calls `preResolution` on every install, before it decides
     // whether the lockfile is up to date — the hook is how a pnpmfile
     // observes (and logs) the lockfile it is about to resolve against.
@@ -1169,19 +1160,13 @@ async fn run_inner(
             } else {
                 None
             };
-        let pnpmfile_paths = if opts.ignore_pnpmfile || opts.pre_resolution_hook_already_ran {
-            Vec::new()
-        } else {
-            crate::pnpmfile::ordered_paths(
-                crate::pnpmfile::detect_global(&cwd, opts.global_pnpmfile.as_deref()).as_deref(),
-                crate::pnpmfile::detect(
-                    &cwd,
-                    opts.pnpmfile.as_deref(),
-                    ws_config_shared.pnpmfile_path.as_deref(),
-                )
-                .as_deref(),
-            )
-        };
+        let pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
+            &cwd,
+            opts.ignore_pnpmfile || opts.pre_resolution_hook_already_ran,
+            opts.pnpmfile.as_deref(),
+            opts.global_pnpmfile.as_deref(),
+        )?
+        .ordered();
         let importer_ids: Vec<String> = manifests.iter().map(|(path, _)| path.clone()).collect();
         super::run_pnpmfile_pre_resolution(
             &pnpmfile_paths,
@@ -2046,20 +2031,13 @@ async fn run_inner(
             let stream_capacity = fetch_network_concurrency.saturating_mul(16).max(1024);
             let (resolver, mut resolved_rx) =
                 aube_resolver::Resolver::with_stream_capacity(client, stream_capacity);
-            let pnpmfile_paths = if opts.ignore_pnpmfile {
-                Vec::new()
-            } else {
-                crate::pnpmfile::ordered_paths(
-                    crate::pnpmfile::detect_global(&cwd, opts.global_pnpmfile.as_deref())
-                        .as_deref(),
-                    crate::pnpmfile::detect(
-                        &cwd,
-                        opts.pnpmfile.as_deref(),
-                        ws_config_shared.pnpmfile_path.as_deref(),
-                    )
-                    .as_deref(),
-                )
-            };
+            let pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
+                &cwd,
+                opts.ignore_pnpmfile,
+                opts.pnpmfile.as_deref(),
+                opts.global_pnpmfile.as_deref(),
+            )?
+            .ordered();
             // `preResolution` already ran, up where every install path
             // passes through it. Only the `readPackage` host is started
             // here, because it belongs to the resolve that follows.
@@ -3015,21 +2993,19 @@ async fn run_inner(
                 // the written lockfile carries the same drift markers pnpm
                 // would. Resolve the local pnpmfile here where `opts` /
                 // `ws_config_shared` live; the helper skips non-pnpm formats.
-                let local_pnpmfile = if opts.ignore_pnpmfile {
-                    None
-                } else {
-                    crate::pnpmfile::detect(
-                        &cwd,
-                        opts.pnpmfile.as_deref(),
-                        ws_config_shared.pnpmfile_path.as_deref(),
-                    )
-                };
+                let local_pnpmfiles = crate::pnpmfile::Pnpmfiles::resolve(
+                    &cwd,
+                    opts.ignore_pnpmfile,
+                    opts.pnpmfile.as_deref(),
+                    opts.global_pnpmfile.as_deref(),
+                )?
+                .local;
                 settings::stamp_pnpm_config_checksums(
                     &mut graph,
                     write_kind,
                     &manifest,
                     &settings_ctx,
-                    local_pnpmfile.as_deref(),
+                    &local_pnpmfiles,
                 )
                 .await;
                 // Annotate the full (pre-host-filter) graph with pnpm-parity
