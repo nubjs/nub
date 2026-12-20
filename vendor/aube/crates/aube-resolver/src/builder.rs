@@ -47,6 +47,7 @@ impl Resolver {
             dependency_policy: DependencyPolicy::default(),
             highest_locked_version: false,
             preferred_versions: BTreeMap::new(),
+            manifest_specifiers: BTreeMap::new(),
             highest_preferred_version: false,
             npm_links: false,
             section_precedence: aube_lockfile::SectionPrecedence::default(),
@@ -105,6 +106,7 @@ impl Resolver {
                 dependency_policy: DependencyPolicy::default(),
                 highest_locked_version: false,
                 preferred_versions: BTreeMap::new(),
+                manifest_specifiers: BTreeMap::new(),
                 highest_preferred_version: false,
                 npm_links: false,
                 section_precedence: aube_lockfile::SectionPrecedence::default(),
@@ -407,20 +409,79 @@ impl Resolver {
         self
     }
 
-    /// The highest preferred version of `registry_name` within `range`.
-    pub(crate) fn preferred_version(&self, registry_name: &str, range: &str) -> Option<String> {
-        self.preferred_versions
-            .get(registry_name)?
-            .iter()
-            .filter(|version| crate::semver_util::version_satisfies(version, range))
-            .max_by(|a, b| {
-                match (
-                    node_semver::Version::parse(a),
-                    node_semver::Version::parse(b),
-                ) {
-                    (Ok(a), Ok(b)) => a.cmp(&b),
-                    _ => a.cmp(b),
+    /// Weigh what every importer's manifest specifies, as pnpm seeds its preferred
+    /// versions from all project manifests before it resolves anything. A range then
+    /// dedupes onto a version another manifest names whichever importer the resolve
+    /// reaches first, so a root `^1.0.0` locked to 1.1.1 moves onto a member's exact
+    /// `1.0.0` just as a member's range moves onto the root's.
+    pub fn with_manifest_preferences<'m>(
+        mut self,
+        manifests: impl IntoIterator<Item = &'m aube_manifest::PackageJson>,
+    ) -> Self {
+        for manifest in manifests {
+            let specs = manifest
+                .dependencies
+                .iter()
+                .chain(&manifest.dev_dependencies)
+                .chain(&manifest.optional_dependencies);
+            for (name, spec) in specs {
+                let (name, spec) = spec
+                    .strip_prefix("npm:")
+                    .and_then(|aliased| aliased.rsplit_once('@'))
+                    .filter(|(real, _)| !real.is_empty())
+                    .unwrap_or((name.as_str(), spec.as_str()));
+                if crate::semver_util::is_semver_range(spec) {
+                    self.manifest_specifiers
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(spec.to_string());
                 }
+            }
+        }
+        self
+    }
+
+    /// The preferred version of `registry_name` within `range`, weighed as pnpm's
+    /// resolver does: each manifest specifier other than `range` itself adds a million
+    /// to every version it admits, a version the lockfile holds adds one, and the
+    /// heaviest wins, the higher on a tie. Without manifest preferences that is the
+    /// highest version the lockfile holds.
+    pub(crate) fn preferred_version(&self, registry_name: &str, range: &str) -> Option<String> {
+        use crate::semver_util::version_satisfies;
+        let locked = self
+            .preferred_versions
+            .get(registry_name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let specifiers = self
+            .manifest_specifiers
+            .get(registry_name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let named = specifiers
+            .iter()
+            .filter(|spec| node_semver::Version::parse(spec.as_str()).is_ok());
+        let weight = |version: &String| {
+            let admitting = specifiers
+                .iter()
+                .filter(|spec| spec.as_str() != range && version_satisfies(version, spec))
+                .count() as u64;
+            admitting * 1_000_000 + u64::from(locked.contains(version))
+        };
+        locked
+            .iter()
+            .chain(named)
+            .filter(|version| version_satisfies(version, range))
+            .max_by(|a, b| {
+                weight(a).cmp(&weight(b)).then_with(|| {
+                    match (
+                        node_semver::Version::parse(a.as_str()),
+                        node_semver::Version::parse(b.as_str()),
+                    ) {
+                        (Ok(a), Ok(b)) => a.cmp(&b),
+                        _ => a.cmp(b),
+                    }
+                })
             })
             .cloned()
     }

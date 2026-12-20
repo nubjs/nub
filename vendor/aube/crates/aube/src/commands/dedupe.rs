@@ -6,8 +6,8 @@
 //! prefers the versions the lockfile holds, so a duplicate left over from past
 //! adds, removes and updates collapses while a release published since does not
 //! move anything. In a yarn.lock each range takes the highest of them that
-//! satisfies it, as Yarn's dedupe does; elsewhere a range settles on a version
-//! already resolved, as pnpm's does on one a project manifest names.
+//! satisfies it, as Yarn's dedupe does; elsewhere a range prefers a version some
+//! project manifest names, as pnpm's does.
 
 use super::install;
 use miette::{Context, IntoDiagnostic, miette};
@@ -61,6 +61,9 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         resolver = resolver
             .with_preferred_versions(locked)
             .with_highest_preferred_version(kind.dedupes_to_highest_version());
+        if !kind.dedupes_to_highest_version() {
+            resolver = resolver.with_manifest_preferences(manifests.iter().map(|(_, m)| m));
+        }
     }
     let mut graph = resolver
         .resolve_workspace(&manifests, None, &ws_package_versions)

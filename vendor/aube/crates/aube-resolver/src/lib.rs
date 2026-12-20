@@ -210,6 +210,8 @@ pub struct Resolver {
     highest_locked_version: bool,
     /// See [`Resolver::with_preferred_versions`].
     preferred_versions: BTreeMap<String, Vec<String>>,
+    /// See [`Resolver::with_manifest_preferences`].
+    manifest_specifiers: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_highest_preferred_version`].
     highest_preferred_version: bool,
     /// See [`Resolver::with_npm_links`].

@@ -2087,9 +2087,10 @@ fn dedupe_check_passes_on_a_lockfile_with_peers_and_a_newer_release() {
 }
 
 /// `dedupe --check` follows the format's own dedupe. Yarn's moves each range to
-/// the highest version the lockfile holds. pnpm's weighs a version a manifest
-/// names above the rest, so a member's `^1.0.0` moves onto the root's `1.0.0`.
-/// Both report a range that moves onto a version another importer keeps.
+/// the highest version the lockfile holds. pnpm's weighs a version any manifest
+/// names above the rest, so a member's `^1.0.0` moves onto the root's `1.0.0` and
+/// the root's onto a member's alike. Both report a range that moves onto a
+/// version another importer keeps.
 #[test]
 fn dedupe_check_follows_the_formats_own_dedupe() {
     let registry = Registry::start(&[
@@ -2105,7 +2106,7 @@ fn dedupe_check_follows_the_formats_own_dedupe() {
     // Each importer's picocolors specifier and locked version; then what Yarn
     // 4 and pnpm 10 report for the lockfile, and the lines Nub must print.
     type Importers<'a> = &'a [(&'a str, &'a str, &'a str)];
-    let cases: [(Importers, bool, bool, &[&str]); 2] = [
+    let cases: [(Importers, bool, bool, &[&str]); 3] = [
         (
             &[(".", "1.0.0", "1.0.0"), ("packages/m", "^1.0.0", "1.1.1")],
             true,
@@ -2114,6 +2115,12 @@ fn dedupe_check_follows_the_formats_own_dedupe() {
                 "- picocolors@1.1.1",
                 "~ packages/m: picocolors 1.1.1 → 1.0.0",
             ],
+        ),
+        (
+            &[(".", "^1.0.0", "1.1.1"), ("packages/m", "1.0.0", "1.0.0")],
+            true,
+            false,
+            &["- picocolors@1.1.1", "~ .: picocolors 1.1.1 → 1.0.0"],
         ),
         (
             &[
