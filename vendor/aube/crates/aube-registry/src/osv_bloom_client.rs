@@ -360,8 +360,13 @@ impl OsvBloomClient {
     /// younger than `max_age`, with no network: an offline install probes a
     /// fresh filter, and nothing older.
     pub fn load_if_fresh(&self, max_age: Duration) -> bool {
+        // The refresh time first: a refresh writes the filter before it, so a
+        // filter read after a fresh time is that refresh's or a newer one.
+        if is_stale(&self.load_state(), max_age) {
+            return false;
+        }
         let _ = self.try_load_from_disk();
-        !is_stale(&self.load_state(), max_age) && self.is_loaded()
+        self.is_loaded()
     }
 
     pub fn is_loaded(&self) -> bool {
