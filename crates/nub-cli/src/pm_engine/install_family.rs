@@ -600,6 +600,38 @@ fn wire_global_bin_path(code: i32) {
     }
 }
 
+/// The session for a verb with a global form. The global form installs or links
+/// into a directory nub owns, so the CWD project must not shape it
+/// ([`super::engine_session_detached`]).
+fn session_for(global: bool, dir: Option<&Path>) -> Result<EngineSession> {
+    if global {
+        super::engine_session_detached(dir)
+    } else {
+        super::engine_session(dir)
+    }
+}
+
+/// Stamp the project's tree with the engine it was built for, unless the
+/// session was detached and built none of it.
+fn record_engine(session: &EngineSession, code: i32) {
+    if !session.detached {
+        crate::install_engine::record(&session.cwd, code);
+    }
+}
+
+/// Record the run's age-gated fallback picks in the project's config, unless
+/// the session was detached: its lockfile is nub's own, and no other package
+/// manager reads it.
+fn persist_release_age(
+    session: &EngineSession,
+    success: bool,
+    output: &super::output::OutputFlags,
+) {
+    if !session.detached {
+        super::min_release_age::persist(&session.cwd, success, output);
+    }
+}
+
 fn run_add(typed: &str, args: &[String]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(AddCli, typed, args);
     // Before `engine_session`, for the reason `run_install` does it — and
@@ -607,7 +639,7 @@ fn run_add(typed: &str, args: &[String]) -> Result<i32> {
     if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile {
         super::note_explicit_pnpmfile_choice();
     }
-    let session = super::engine_session(globals.dir.as_deref())?;
+    let session = session_for(verb.global, globals.dir.as_deref())?;
     if let Some(code) = settled_empty_selection(
         &globals.output,
         &session,
@@ -633,12 +665,12 @@ fn run_add(typed: &str, args: &[String]) -> Result<i32> {
             .map(|()| None)
     });
     let code = exit.tree_code();
-    super::min_release_age::persist(&session.cwd, code == 0, &globals.output);
+    persist_release_age(&session, code == 0, &globals.output);
     if is_global {
         wire_global_bin_path(code);
     }
     stamp_if_virgin(&session, code);
-    crate::install_engine::record(&session.cwd, code);
+    record_engine(&session, code);
     // `nub add vite` (or adding any dep to a vite project) changes the graph;
     // refresh `.modules.yaml` + the < 8.1 patch. Note: a FIRST `nub add vite`
     // can't have disk-materialized vite yet (the manifest didn't declare it at
@@ -650,7 +682,7 @@ fn run_add(typed: &str, args: &[String]) -> Result<i32> {
 
 fn run_remove(typed: &str, args: &[String]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(RemoveCli, typed, args);
-    let session = super::engine_session(globals.dir.as_deref())?;
+    let session = session_for(verb.global, globals.dir.as_deref())?;
     if let Some(code) = settled_empty_selection(
         &globals.output,
         &session,
@@ -673,7 +705,7 @@ fn run_remove(typed: &str, args: &[String]) -> Result<i32> {
             .map(|()| None)
     });
     stamp_if_virgin(&session, exit.tree_code());
-    crate::install_engine::record(&session.cwd, exit.tree_code());
+    record_engine(&session, exit.tree_code());
     Ok(exit.code)
 }
 
@@ -692,7 +724,7 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
     if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile {
         super::note_explicit_pnpmfile_choice();
     }
-    let session = super::engine_session(globals.dir.as_deref())?;
+    let session = session_for(verb.global, globals.dir.as_deref())?;
     if let Some(code) = settled_empty_selection(
         &globals.output,
         &session,
@@ -731,9 +763,9 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
         aube::commands::update::run(verb, globals.effective_filter()),
     );
     let code = exit.tree_code();
-    super::min_release_age::persist(&session.cwd, code == 0, &globals.output);
+    persist_release_age(&session, code == 0, &globals.output);
     stamp_if_virgin(&session, code);
-    crate::install_engine::record(&session.cwd, code);
+    record_engine(&session, code);
     // `nub update` re-resolves; a vite bump can cross the 8.1 boundary, so
     // refresh `.modules.yaml` + the < 8.1 patch to match the new graph.
     apply_vite_compat(&session, code);
@@ -757,7 +789,7 @@ fn run_dedupe(typed: &str, args: &[String]) -> Result<i32> {
     let exit = finish_tree_quieted(&globals.output, &session, async {
         aube::commands::dedupe::run(verb).await.map(|()| None)
     });
-    super::min_release_age::persist(&session.cwd, exit.tree_code() == 0, &globals.output);
+    persist_release_age(&session, exit.tree_code() == 0, &globals.output);
     Ok(exit.code)
 }
 
@@ -800,13 +832,15 @@ fn run_fetch(typed: &str, args: &[String]) -> Result<i32> {
 
 fn run_link(typed: &str, args: &[String]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(LinkCli, typed, args);
-    let session = super::engine_session(globals.dir.as_deref())?;
+    // Bare `link` registers the current package in the global-links registry;
+    // only `link <pkg>` writes the project's `node_modules`.
+    let session = session_for(verb.package.is_none(), globals.dir.as_deref())?;
     finish_quieted(&globals.output, &session, aube::commands::link::run(verb))
 }
 
 fn run_unlink(typed: &str, args: &[String]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(UnlinkCli, typed, args);
-    let session = super::engine_session(globals.dir.as_deref())?;
+    let session = session_for(verb.global, globals.dir.as_deref())?;
     // The unlink-all path ends with a raw `` Run `aube install` … `` hint
     // on stderr; capture + rewrite (no children, no progress UI here). Under
     // `--silent` the output guard redirects stderr, suppressing the reprint.
@@ -916,10 +950,9 @@ fn run_dlx(typed: &str, args: &[String]) -> Result<i32> {
         println!("{}", DlxHelpCli::long_help(&format!("nub {typed}")));
         return Ok(0);
     }
-    // Transient fetch-and-run (see `engine_session_transient`): a dlx never
-    // touches the CWD project's lockfile, so a multi-lockfile project must not
-    // hard-error on identity ambiguity — it degrades to no-identity here.
-    let session = super::engine_session_transient(globals.dir.as_deref())?;
+    // Transient fetch-and-run into a scratch project (see
+    // `engine_session_detached`): the CWD project neither blocks nor shapes it.
+    let session = super::engine_session_detached(globals.dir.as_deref())?;
     // NOTE: on child failure the engine propagates the child's exit code via
     // std::process::exit — control does not return here on that path. Output
     // flags quiet the fetch; the run tool's own output is preserved (the
@@ -967,11 +1000,11 @@ pub fn run_dlx_for_nubx(
         clx::progress::set_output(clx::progress::ProgressOutput::Text);
     }
     let verb = nubx_dlx_args(bin, args, flags);
-    // Transient fetch-and-run (see `engine_session_transient`): `nubx <tool>`
-    // fetches a throwaway package and runs it; the CWD project's lockfile is
-    // irrelevant, so a multi-lockfile project must not raise
-    // ERR_NUB_LOCKFILE_AMBIGUOUS the way npm/pnpm/bun's npx/dlx/bunx don't.
-    let session = super::engine_session_transient(None)?;
+    // Transient fetch-and-run (see `engine_session_detached`): `nubx <tool>`
+    // fetches a throwaway package and runs it, so a multi-lockfile project must
+    // not raise ERR_NUB_LOCKFILE_AMBIGUOUS, the way npm/pnpm/bun's npx/dlx/bunx
+    // don't, and the project's overrides do not apply.
+    let session = super::engine_session_detached(None)?;
     // `Ok` = fetched + ran (the tool's own code via Ok(Some(code)), success via
     // Ok(None)); `Err` = the fetch/install failed before the tool ran. We surface
     // the Err's report exactly as `finish_code` would, but also report the
@@ -1025,9 +1058,8 @@ fn run_create(typed: &str, args: &[String]) -> Result<i32> {
         return Ok(0);
     }
     // Transient: `nub create` chains into dlx (fetch the create-* package and
-    // run it), so like dlx it must not hard-error on the CWD project's
-    // lockfile ambiguity (see `engine_session_transient`).
-    let session = super::engine_session_transient(globals.dir.as_deref())?;
+    // run it), so it takes dlx's detached session.
+    let session = super::engine_session_detached(globals.dir.as_deref())?;
     // The engine maps the template to its create-* package (foo → create-foo,
     // @scope/foo → @scope/create-foo) and chains into dlx; like dlx, on child
     // failure the engine propagates the exit code via std::process::exit.
@@ -1241,7 +1273,7 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
 /// `node_modules`-less parent. `nub ci` (project-local store) does not call this
 /// — its store is already under the workspace root, so Vite serves it unchanged.
 fn apply_vite_compat(session: &EngineSession, code: i32) {
-    if code != 0 {
+    if code != 0 || session.detached {
         return;
     }
     let has_node_modules = |d: &Path| d.join("node_modules").is_dir();
@@ -1635,7 +1667,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     super::min_release_age::arm();
     let exit = run_engine(&session, opts, "install", yarn, &flags.output)?;
     let code = exit.tree_code();
-    super::min_release_age::persist(&session.cwd, code == 0, &flags.output);
+    persist_release_age(&session, code == 0, &flags.output);
     // Vite symlink-GVS serving compat (#315): after a successful install, write
     // `node_modules/.modules.yaml` and (for Vite < 8.1) patch the ejected vite
     // dist so its dev server serves the machine-global store. Gated internally on
@@ -1659,7 +1691,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     // declaration). Any incumbent signal ⇒ `false` ⇒ no write — nub never imposes
     // its brand on another PM's project (the symmetric brand boundary).
     stamp_if_virgin(&session, code);
-    crate::install_engine::record(&session.cwd, code);
+    record_engine(&session, code);
     Ok(exit.code)
 }
 
@@ -1869,7 +1901,7 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
         }
     }
     let exit = run_engine(&session, opts, "ci", yarn, &flags.output)?;
-    crate::install_engine::record(&session.cwd, exit.tree_code());
+    record_engine(&session, exit.tree_code());
     Ok(exit.code)
 }
 
@@ -2791,6 +2823,7 @@ mod tests {
                 .unwrap(),
             truly_fresh,
             cwd: dir.path().to_path_buf(),
+            detached: false,
         };
         let stamped = |p: &Path| std::fs::read_to_string(p).unwrap().contains("devEngines");
 

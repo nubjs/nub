@@ -691,10 +691,16 @@ pub(crate) struct EngineSession {
     /// present ⇒ `detected` is `Some`) sees `false`. The install family reads
     /// this to stamp the `devEngines.packageManager` caret range exactly once,
     /// on the virgin install (and never over an existing `devEngines` pin).
+    /// Always `false` on a detached session, which has no project to stamp.
     pub(crate) truly_fresh: bool,
     /// The resolved working directory the session ran in (after `--dir`). The
     /// install family writes the virgin `devEngines` stamp relative to it.
     pub(crate) cwd: PathBuf,
+    /// Built by [`engine_session_detached`]: the command installs or links into
+    /// a directory nub owns, never the project at `cwd`, so the install
+    /// family's post-steps that write the project (the engine stamp, the
+    /// release-age exclusions, the Vite compat files) skip.
+    pub(crate) detached: bool,
 }
 
 /// Build the shared engine context for one verb invocation: apply `--dir`,
@@ -726,6 +732,7 @@ pub(crate) fn engine_session(dir: Option<&Path>) -> Result<EngineSession> {
         IdentityStrictness::Strict,
         VirtualStoreLocality::Default,
         ProjectInstallConfig::Apply,
+        SessionTarget::Project,
     )
 }
 
@@ -749,27 +756,34 @@ pub(crate) fn engine_session_ci(dir: Option<&Path>) -> Result<EngineSession> {
         IdentityStrictness::Strict,
         VirtualStoreLocality::ProjectLocal,
         ProjectInstallConfig::Apply,
+        SessionTarget::Project,
     )
 }
 
-/// [`engine_session`] for the TRANSIENT-package families (`nubx`/`dlx`,
-/// plain `exec` dlx-fallback, `create`). These fetch-and-run a package into a
-/// throwaway store and never read or write the CWD project's lockfile, so the
-/// project's PM identity is irrelevant to them. Identity resolution therefore
-/// runs in LENIENT mode: a multi-lockfile / declaration-contradiction project
-/// degrades to no-identity (engine defaults) instead of hard-erroring with
-/// `ERR_NUB_LOCKFILE_AMBIGUOUS`. npm/pnpm/bun likewise run `npx`/`dlx`/`bunx`
-/// regardless of lockfile ambiguity — the ambiguity guard belongs only to the
-/// mutating install family that actually writes a lockfile. Config-scoping
-/// warnings are suppressed (Silent) for the same reason: the CWD project's
-/// config does not shape a transient run.
-pub(crate) fn engine_session_transient(dir: Option<&Path>) -> Result<EngineSession> {
+/// [`engine_session`] for commands that install or link into a directory nub
+/// owns rather than the CWD project: the TRANSIENT families (`nubx`/`dlx`,
+/// plain `exec` dlx-fallback, `create`), which fetch into a scratch project,
+/// and the GLOBAL forms of `add`/`remove`/`update` (one install dir per global
+/// package), bare `link` and `unlink -g` (the global-links registry).
+///
+/// pnpm runs both shapes with no root project manifest and no workspace
+/// (`globalAdd.ts` and `dlx.ts` pass `rootProjectManifest: undefined`,
+/// `workspaceDir: undefined`), and so does this session: the CWD project's
+/// identity is never resolved, so a multi-lockfile, contradicted or Plug'n'Play
+/// project cannot block the command; its `overrides`/`packageExtensions` are not
+/// the override sources (the engine applies whatever source is registered to
+/// every manifest it installs, the scratch and global ones included); and the
+/// embedder defaults are a fresh Nub directory's, with no project scanned. The
+/// Node that runs lifecycle scripts still follows the CWD, as it would for any
+/// package manager a shell standing there runs.
+pub(crate) fn engine_session_detached(dir: Option<&Path>) -> Result<EngineSession> {
     engine_session_inner(
         dir,
         ConfigScopeNoise::Silent,
         IdentityStrictness::Lenient,
         VirtualStoreLocality::Default,
         ProjectInstallConfig::Ignore,
+        SessionTarget::Detached,
     )
 }
 
@@ -791,6 +805,7 @@ pub(crate) fn engine_session_quiet(dir: Option<&Path>) -> Result<EngineSession> 
         IdentityStrictness::Strict,
         VirtualStoreLocality::Default,
         ProjectInstallConfig::Apply,
+        SessionTarget::Project,
     )
 }
 
@@ -809,6 +824,10 @@ pub(crate) fn engine_session_quiet(dir: Option<&Path>) -> Result<EngineSession> 
 /// read class rather than the transient fetch-and-run class. The STRICT
 /// ambiguity guard remains for the mutating install family (writes the
 /// lockfile) and the project-graph readers above (see [`engine_session_quiet`]).
+/// A global-scope command that INSTALLS (`add -g`) takes
+/// [`engine_session_detached`] instead: this session still derives its defaults
+/// and override sources from the CWD project, which is what `nub config` should
+/// report and what a global install must not inherit.
 pub(crate) fn engine_session_global(dir: Option<&Path>) -> Result<EngineSession> {
     engine_session_inner(
         dir,
@@ -816,6 +835,7 @@ pub(crate) fn engine_session_global(dir: Option<&Path>) -> Result<EngineSession>
         IdentityStrictness::Lenient,
         VirtualStoreLocality::Default,
         ProjectInstallConfig::Ignore,
+        SessionTarget::Project,
     )
 }
 
@@ -823,11 +843,10 @@ pub(crate) fn engine_session_global(dir: Option<&Path>) -> Result<EngineSession>
 /// PM contradicted by the on-disk lockfile) is a HARD ERROR or degrades to
 /// no-identity. `Strict` — the default for every project-reading/-writing
 /// family — surfaces the loud diagnostic with the `nub pm use` remedy.
-/// `Lenient` — the transient-package families (dlx/create, see
-/// [`engine_session_transient`]) and the global-scope read class (store/cache/
-/// config/registry/path, see [`engine_session_global`]) — swallows it and
-/// proceeds with no resolved identity, because those commands never read or
-/// write the CWD project's lockfile.
+/// `Lenient` — the global-scope read class (store/cache/config/registry/path,
+/// see [`engine_session_global`]) — swallows it and proceeds with no resolved
+/// identity, because those commands never read or write the CWD project's
+/// lockfile. A detached session resolves no identity at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IdentityStrictness {
     Strict,
@@ -865,12 +884,22 @@ enum ProjectInstallConfig {
     Ignore,
 }
 
+/// Whether the CWD project shapes the session at all. `Detached` is
+/// [`engine_session_detached`]: no identity, no project override sources, a
+/// fresh Nub directory's defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionTarget {
+    Project,
+    Detached,
+}
+
 fn engine_session_inner(
     dir: Option<&Path>,
     noise: ConfigScopeNoise,
     strictness: IdentityStrictness,
     store_locality: VirtualStoreLocality,
     project_install_config: ProjectInstallConfig,
+    target: SessionTarget,
 ) -> Result<EngineSession> {
     // Register the embedder profile BEFORE initializing diagnostics: the diag
     // recorder reads its toggles through the active profile's `diag_env_prefix`
@@ -911,7 +940,12 @@ fn engine_session_inner(
     crate::cli::initialize_config_snapshot(false, false)?;
     engine_brand_preflight();
     let cwd = std::env::current_dir()?;
-    let detected = resolve_identity_walk_up(&cwd, strictness)?;
+    let detached = target == SessionTarget::Detached;
+    let detected = if detached {
+        None
+    } else {
+        resolve_identity_walk_up(&cwd, strictness)?
+    };
     // Role-first lifecycle UA (two-mode model, the maintainer 2026-06-10): in compat
     // mode nub plays the incumbent PM's role completely, so the UA dep
     // postinstalls sniff leads with that PM's token (`pnpm/<ver> nub/<ver>
@@ -919,7 +953,7 @@ fn engine_session_inner(
     // project the first token is nub's. Lifecycle-only — the registry UA and
     // stream-time tool naming stay on the `nub/<ver>` product identity set in
     // [`engine_brand_preflight`] (telemetry never lies).
-    let lifecycle_ua = lifecycle_ua_product(detected.as_ref(), &cwd);
+    let lifecycle_ua = lifecycle_ua_product(detected.as_ref(), &cwd, target);
     aube_util::update_engine_context(|c| c.lifecycle_user_agent_product = Some(lifecycle_ua));
     // Config-scoping policy (CP-3): mirror the active PM's graph-shaping
     // config (pins/catalogs), never silently. Computed AFTER identity
@@ -927,7 +961,11 @@ fn engine_session_inner(
     // run so the scoped override source and trusted-deps toggle are in place
     // when the resolver reads them. Filter applies in every family; warnings
     // + the catalog hard-error are install-family only (see `noise`).
-    apply_config_scope(detected.as_ref(), &cwd, noise)?;
+    if detached {
+        apply_detached_config_scope();
+    } else {
+        apply_config_scope(detected.as_ref(), &cwd, noise)?;
+    }
     // Abort the install when the project requests Plug'n'Play (nodeLinker: pnp
     // in .yarnrc.yml, or Yarn Berry's default): nub installs a node_modules
     // tree, so honoring the lockfile under PnP would silently produce a
@@ -947,11 +985,15 @@ fn engine_session_inner(
     // `truly_fresh` proves no other PM owns the project (the symmetric brand
     // boundary). `nub pm use nub@<exact>` remains the explicit opt-in for the
     // hard `packageManager: nub@<v>` pin.
-    let truly_fresh = is_truly_fresh_project(&cwd, detected.as_ref());
+    let truly_fresh = !detached && is_truly_fresh_project(&cwd, detected.as_ref());
     // Set-unless-user-set: ranks below CLI flags, env vars, and every
-    // config file in the engine's settings precedence.
-    let setting_defaults =
-        nub_setting_defaults(detected.as_ref(), truly_fresh, &cwd, store_locality);
+    // config file in the engine's settings precedence. A detached session's
+    // target is a directory nub made, so it gets a fresh Nub directory's.
+    let setting_defaults = if detached {
+        setting_defaults_for(None, true, store_locality)
+    } else {
+        nub_setting_defaults(detected.as_ref(), truly_fresh, &cwd, store_locality)
+    };
     let native_mode = native_pm_mode(detected.as_ref(), truly_fresh, &cwd);
     // The `nub.jsonc` layout fields apply under every identity. Resolution
     // fields remain Nub-identity-only in `scoped_install_settings`. Quiet
@@ -990,6 +1032,7 @@ fn engine_session_inner(
         runtime: build_runtime()?,
         truly_fresh,
         cwd,
+        detached,
     })
 }
 
@@ -1401,6 +1444,18 @@ pub(crate) fn cached_aube_manifest(
     path: &Path,
 ) -> Option<std::sync::Arc<aube_manifest::PackageJson>> {
     AUBE_MANIFEST_CACHE.get_or_read(path, || aube_manifest::PackageJson::from_path(path).ok())
+}
+
+/// The config-scoping seams for a detached session: empty override and
+/// `packageExtensions` sources, so nothing the CWD project declares reaches
+/// the install, and a fresh Nub directory's trusted-deps toggle.
+fn apply_detached_config_scope() {
+    let trusted = config_scope::honors_trusted_dependencies(config_scope::Role::Nub);
+    aube_util::update_engine_context(|c| {
+        c.embedder_overrides = Some(Default::default());
+        c.trusted_dependencies_honored = trusted;
+        c.embedder_package_extensions = Some(Default::default());
+    });
 }
 
 /// Apply the config-scoping policy for one verb invocation: resolve the
@@ -1829,16 +1884,21 @@ pub(crate) const PROJECT_VIRTUAL_STORE_LEAF: &str = ".store";
 /// provisioning — the project *said* who manages it — and the version token is
 /// the pinned version when declared, else the engine's parity version for
 /// pnpm and `?` (pnpm's own convention for an unknown version) for the roles
-/// whose real tool nub does not embed.
-fn lifecycle_ua_product(detected: Option<&DetectedLockfile>, cwd: &Path) -> String {
+/// whose real tool nub does not embed. A detached session plays no project's
+/// role, so it reads no declaration and leads with nub.
+fn lifecycle_ua_product(
+    detected: Option<&DetectedLockfile>,
+    cwd: &Path,
+    target: SessionTarget,
+) -> String {
     let node_version = nub_core::node::discovery::discover_node(cwd)
         .map(|n| n.version.to_string())
         .unwrap_or_else(|_| "?".to_string());
-    compose_lifecycle_ua(
-        nub_core::pm::resolve::declared_pm_raw(cwd),
-        detected.map(|d| d.kind),
-        &node_version,
-    )
+    let declared = match target {
+        SessionTarget::Project => nub_core::pm::resolve::declared_pm_raw(cwd),
+        SessionTarget::Detached => None,
+    };
+    compose_lifecycle_ua(declared, detected.map(|d| d.kind), &node_version)
 }
 
 /// Role-aware lifecycle UA *product tokens* for the `nub run` / `nub exec`
@@ -3152,6 +3212,20 @@ fn nub_setting_defaults(
     cwd: &Path,
     store_locality: VirtualStoreLocality,
 ) -> Vec<(String, String)> {
+    // The incumbent's root when detected, else the cwd — a fresh project
+    // (`detected.is_none()`) is rooted at the cwd.
+    let root = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
+    setting_defaults_for(Some(root), truly_fresh, store_locality)
+}
+
+/// [`nub_setting_defaults`] for the project rooted at `project`, or, for a
+/// detached session, for no project: then nothing is scanned and only the
+/// defaults every Nub directory gets apply.
+fn setting_defaults_for(
+    project: Option<&Path>,
+    truly_fresh: bool,
+    store_locality: VirtualStoreLocality,
+) -> Vec<(String, String)> {
     // `nub`, not `aube`: same format, but the value is user-visible — `nub
     // config` lists it — so the engine's brand must not be the answer to "what
     // will the first install write". The engine accepts both spellings.
@@ -3184,7 +3258,7 @@ fn nub_setting_defaults(
     // its materialization half.
     let disk_materialize = if store_locality == VirtualStoreLocality::Default
         && vite_compat::enabled()
-        && vite_compat::manifest_declares_vite(detected.map(|d| d.dir.as_path()).unwrap_or(cwd))
+        && project.is_some_and(vite_compat::manifest_declares_vite)
     {
         // Draw from the hook's allowlist so the embedder default and the seed the
         // hook keeps ([`phantom_closure::nub_internal_seed`]) can't drift.
@@ -3203,18 +3277,19 @@ fn nub_setting_defaults(
     // store named in `.modules.yaml`. See [`remix_compat`]. The list stays curated and small because there is no
     // manifest signal for "this tool canonicalizes symlinks"; it is unavoidably
     // a behavioral-property list.
-    // The incumbent's root when detected, else the cwd — a fresh project
-    // (`detected.is_none()`) is rooted at the cwd. Workspace discovery expands
-    // the member globs against the disk, so it runs ONCE here and the three
-    // manifest scans below (the two version gates and the injected-deps check)
-    // share the result.
-    let gvs_root = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
-    let workspace_members = aube_workspace::find_workspace_packages(gvs_root).unwrap_or_default();
+    // Workspace discovery expands the member globs against the disk, so it
+    // runs ONCE here and the three manifest scans below (the two version gates
+    // and the injected-deps check) share the result.
+    let workspace_members = project
+        .map(|root| aube_workspace::find_workspace_packages(root).unwrap_or_default())
+        .unwrap_or_default();
     let mut gvs_off: Vec<&str> = vec!["next", "react-native"];
-    if expo_compat::expo_below_gvs_floor(gvs_root, &workspace_members) {
+    if project.is_some_and(|root| expo_compat::expo_below_gvs_floor(root, &workspace_members)) {
         gvs_off.push("expo");
     }
-    if remix_compat::remix_needs_project_local_store(gvs_root, &workspace_members) {
+    if project
+        .is_some_and(|root| remix_compat::remix_needs_project_local_store(root, &workspace_members))
+    {
         gvs_off.push("remix");
     }
     let store_dir = format!("node_modules/{PROJECT_VIRTUAL_STORE_LEAF}");
@@ -3273,7 +3348,8 @@ fn nub_setting_defaults(
     }
     // Scan for injected deps at the same root, so a fresh project is still
     // excluded from the GVS default below if it declares injected deps.
-    let injected = unsupported_config::injected_deps_present(gvs_root, &workspace_members);
+    let injected = project
+        .is_some_and(|root| unsupported_config::injected_deps_present(root, &workspace_members));
     // EVERY project defaults to isolated. Hoisting is left GVS-AWARE via the
     // engine's `gvs_over_default_hoist` profile (nub's identity sets it): a
     // NON-injected project pushes NO `hoist`, so it resolves to the built-in
