@@ -2025,6 +2025,58 @@ fn a_yarn_1_fill_vets_only_what_the_install_reaches() {
     assert_eq!(project.load("parent"), "child 1.0.0");
 }
 
+/// The Yarn 1 fill's scanner sees the graph the install links, peers bound:
+/// a yarn.lock records no peers, so the provider of one is reached only once
+/// the packages' manifests are read.
+#[test]
+fn a_yarn_1_fill_vets_the_peer_its_install_binds() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            peers: &["provider@1.0.0"],
+            source: "module.exports = require('provider')",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "provider@1.0.0",
+            source: "module.exports = 'provider'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0", "provider@1.0.0"]);
+    let scanned = project.dir.join("scanned.txt");
+    project.write(
+        "scanner.mjs",
+        &format!(
+            "import {{ writeFileSync }} from 'node:fs';\n\
+             export const scanner = {{ version: '1', async scan({{ packages }}) {{\n\
+             \x20 writeFileSync({}, packages.map((p) => p.name).sort().join(' '));\n\
+             \x20 return [];\n\
+             }} }};\n",
+            json!(scanned.display().to_string()),
+        ),
+    );
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    let scanner = project.dir.join("scanner.mjs");
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}securityScanner={}\n", scanner.display()),
+    );
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("parent"), "provider");
+    let scanned = std::fs::read_to_string(&scanned).unwrap();
+    assert_eq!(scanned, "child parent provider");
+}
+
 /// Yarn 1 and pnpm install nothing for a lockfile entry no importer reaches,
 /// and so run no build of it, however its build is allowed.
 #[test]

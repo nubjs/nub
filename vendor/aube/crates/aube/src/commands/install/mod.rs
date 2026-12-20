@@ -1573,15 +1573,6 @@ async fn run_inner(
             } else {
                 None
             };
-            if as_locked.is_some() {
-                let scanner =
-                    super::with_settings_ctx(&cwd, aube_settings::resolved::security_scanner);
-                if !scanner.is_empty() {
-                    let scanner_packages =
-                        super::security_scanner::resolved_packages_for_scanner(&graph.reached());
-                    super::security_scanner::run_scanner(&scanner, &cwd, &scanner_packages).await?;
-                }
-            }
             let provenance = default_trust::Provenance::of(&cwd, as_locked.as_ref(), &graph);
             let mut missing = std::collections::BTreeSet::new();
             if !kind.records_package_metadata() {
@@ -1681,6 +1672,18 @@ async fn run_inner(
                 prefetched += fetched;
                 resolve::fill_package_metadata_from_disk(&mut graph, &store, &cwd);
             };
+            // A fill's picks go to the scanner a fresh resolve would run, with
+            // the graph the install links: the peer pass above can select a
+            // provider the locked edges alone never reach.
+            if as_locked.is_some() {
+                let scanner =
+                    super::with_settings_ctx(&cwd, aube_settings::resolved::security_scanner);
+                if !scanner.is_empty() {
+                    let scanner_packages =
+                        super::security_scanner::resolved_packages_for_scanner(&graph);
+                    super::security_scanner::run_scanner(&scanner, &cwd, &scanner_packages).await?;
+                }
+            }
             // The lockfile is the trust boundary: trustPolicy is enforced when
             // a version is selected, then the recorded version is trusted on
             // frozen and reused-lockfile installs. Re-fetching publishing
