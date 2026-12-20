@@ -54,7 +54,11 @@ fn nub(cwd: &Path, home: &Path, data: &Path) -> Command {
         .env_remove("ZDOTDIR")
         .env_remove("XDG_BIN_HOME")
         .env_remove("GITHUB_ACTIONS")
-        .env_remove("__NUB_DISPOSABLE_HOST");
+        .env_remove("__NUB_DISPOSABLE_HOST")
+        // Plain text, so `flat` can drop the report's gutter.
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1");
     cmd
 }
 
