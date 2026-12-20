@@ -3291,6 +3291,140 @@ async fn full_metadata_reads_the_full_packument_when_no_time_is_needed() {
     );
 }
 
+/// A cache-trusting mode answers a packument miss with the other cache
+/// tier's document where that one carries what the resolve reads: the full
+/// document for an abbreviated read under `--prefer-offline` and
+/// `--offline`; the abbreviated one for npm's `license` read only under
+/// `--offline`, leaving the license unknown; nothing for a read of `time`.
+#[tokio::test]
+async fn a_packument_miss_reads_the_other_cache_tier_only_where_it_suffices() {
+    use aube_registry::NetworkMode::{Offline, Online, PreferOffline};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let corgi_body = serde_json::to_vec(&make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
+    let mut full = serde_json::to_value(make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
+    full["versions"]["1.0.0"]["license"] = serde_json::json!("MIT");
+    full["time"] = serde_json::json!({"1.0.0": "2020-01-01T00:00:00.000Z"});
+    let full_body = serde_json::to_vec(&full).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = format!("http://{}/", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let requests = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let corgi_body = corgi_body.clone();
+                let full_body = full_body.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let body = if request.contains("application/vnd.npm.install-v1+json") {
+                        corgi_body
+                    } else {
+                        full_body
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(&body).await.unwrap();
+                });
+            }
+        })
+    };
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Read {
+        Abbreviated,
+        License,
+        Time,
+    }
+    // The license `foo` resolves with, or the resolve's error.
+    let resolve = |cache: &std::path::Path, read: Read, mode: aube_registry::NetworkMode| {
+        let client =
+            Arc::new(aube_registry::client::RegistryClient::new(&registry).with_network_mode(mode));
+        let trust_policy = if read == Read::Time {
+            crate::TrustPolicy::NoDowngrade
+        } else {
+            crate::TrustPolicy::Off
+        };
+        let mut resolver = Resolver::new(client)
+            .with_packument_cache(cache.join("packuments"))
+            .with_packument_full_cache(cache.join("packuments-full"))
+            .with_dependency_policy(crate::DependencyPolicy {
+                trust_policy,
+                ..crate::DependencyPolicy::default()
+            })
+            .with_full_metadata(read == Read::License);
+        let mut manifest = PackageJson::default();
+        manifest
+            .dependencies
+            .insert("foo".to_string(), "1.0.0".to_string());
+        async move {
+            match resolver.resolve(&manifest, None).await {
+                Ok(graph) => Ok(graph.packages["foo@1.0.0"].license.clone()),
+                Err(err) => Err(err.to_string()),
+            }
+        }
+    };
+
+    let abbreviated_only = tempfile::tempdir().unwrap();
+    let full_only = tempfile::tempdir().unwrap();
+    assert_eq!(
+        resolve(abbreviated_only.path(), Read::Abbreviated, Online).await,
+        Ok(None)
+    );
+    assert_eq!(
+        resolve(full_only.path(), Read::License, Online).await,
+        Ok(Some("MIT".to_string()))
+    );
+    let online_requests = requests.load(Ordering::SeqCst);
+
+    let mut answers = Vec::new();
+    for (cache, read, mode) in [
+        (&abbreviated_only, Read::License, Offline),
+        (&full_only, Read::Abbreviated, Offline),
+        (&full_only, Read::Abbreviated, PreferOffline),
+    ] {
+        answers.push((read, mode, resolve(cache.path(), read, mode).await));
+    }
+    assert_eq!(
+        answers,
+        [
+            (Read::License, Offline, Ok(None)),
+            (Read::Abbreviated, Offline, Ok(Some("MIT".to_string()))),
+            (
+                Read::Abbreviated,
+                PreferOffline,
+                Ok(Some("MIT".to_string()))
+            ),
+        ],
+        "(read, mode, license) answered by the other tier"
+    );
+    let time = resolve(abbreviated_only.path(), Read::Time, Offline).await;
+    assert!(
+        time.as_ref().is_err_and(|err| err.contains("offline")),
+        "an offline resolve that needs `time` must not read the abbreviated document: {time:?}"
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        online_requests,
+        "the cache-trusting resolves asked the registry"
+    );
+    // `--prefer-offline` asks the registry for the license rather than
+    // leaving it unknown.
+    assert_eq!(
+        resolve(abbreviated_only.path(), Read::License, PreferOffline).await,
+        Ok(Some("MIT".to_string()))
+    );
+    server.abort();
+}
+
 #[tokio::test]
 async fn trust_policy_no_downgrade_blocks_downgraded_install() {
     use aube_registry::Attestations;

@@ -1,6 +1,6 @@
 use crate::{Error, FxHashMap, FxHashSet, Resolver};
-use aube_registry::client::RegistryClient;
-use aube_registry::{Packument, VersionTrustMetadata};
+use aube_registry::client::{CachedPackumentLookup, RegistryClient};
+use aube_registry::{NetworkMode, Packument, VersionTrustMetadata};
 use aube_util::adaptive::AdaptiveLimit;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -37,7 +37,44 @@ pub(super) struct FetchScheduler {
     cache_dir: Option<PathBuf>,
     full_cache_dir: Option<PathBuf>,
     force_metadata_primer: bool,
-    full_packuments: bool,
+    need: PackumentNeed,
+}
+
+/// What a resolve reads from packuments. It picks the document fetched and
+/// whether a cached copy of the other document answers a miss in place of a
+/// registry request (`--prefer-offline`, `--offline`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PackumentNeed {
+    /// The abbreviated document carries every field read.
+    Abbreviated,
+    /// The full document, for a field the abbreviated one leaves out:
+    /// npm's lockfile records `license`.
+    Metadata,
+    /// The full document's `time` map (the age gate, time-based resolution,
+    /// `trustPolicy=no-downgrade`).
+    Time,
+}
+
+impl PackumentNeed {
+    pub(super) fn reads_full(self) -> bool {
+        self != Self::Abbreviated
+    }
+
+    pub(super) fn needs_time(self) -> bool {
+        self == Self::Time
+    }
+
+    /// The full document holds everything the abbreviated one does, so it
+    /// stands in whenever the cache is trusted over the registry. The
+    /// abbreviated one leaves `license` unknown, which beats failing only
+    /// when the registry cannot be asked, and it never stands in for `time`.
+    fn other_document_stands_in(self, mode: NetworkMode) -> bool {
+        match self {
+            Self::Abbreviated => mode != NetworkMode::Online,
+            Self::Metadata => mode == NetworkMode::Offline,
+            Self::Time => false,
+        }
+    }
 }
 
 /// What the fetch task knows about a packument it served from the primer.
@@ -88,7 +125,7 @@ fn primer_covers_cutoff() -> bool {
 }
 
 impl FetchScheduler {
-    pub(super) fn new(resolver: &Resolver, sem: Arc<AdaptiveLimit>, full_packuments: bool) -> Self {
+    pub(super) fn new(resolver: &Resolver, sem: Arc<AdaptiveLimit>, need: PackumentNeed) -> Self {
         Self {
             in_flight: JoinSet::new(),
             active_fetches: FxHashSet::default(),
@@ -99,7 +136,7 @@ impl FetchScheduler {
             cache_dir: resolver.packument_cache_dir.clone(),
             full_cache_dir: resolver.packument_full_cache_dir.clone(),
             force_metadata_primer: resolver.force_metadata_primer,
-            full_packuments,
+            need,
         }
     }
 
@@ -135,7 +172,7 @@ impl FetchScheduler {
             primer_covers_cutoff,
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
-            full_packuments: self.full_packuments,
+            need: self.need,
             force_refresh,
         };
         let task_key = key.clone();
@@ -163,7 +200,7 @@ impl FetchScheduler {
             primer_covers_cutoff,
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
-            full_packuments: self.full_packuments,
+            need: self.need,
             force_refresh: false,
         };
         let version = version.to_string();
@@ -242,9 +279,7 @@ struct FetchInputs {
     /// to the active registry).
     force_metadata_primer: bool,
     sem: Arc<AdaptiveLimit>,
-    /// Read the full packument: the caller needs its `time:` map, or a
-    /// field the abbreviated document leaves out.
-    full_packuments: bool,
+    need: PackumentNeed,
     /// Ignore an apparently fresh full-packument disk entry because a newer
     /// compact response proved that it is incomplete.
     force_refresh: bool,
@@ -266,9 +301,10 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         primer_covers_cutoff,
         force_metadata_primer,
         sem,
-        full_packuments,
+        need,
         force_refresh,
     } = inputs;
+    let full_packuments = need.reads_full();
     let _diag_span =
         aube_util::diag::Span::new(aube_util::diag::Category::Resolver, "packument_fetch")
             .with_meta_fn(|| format!(r#"{{"name":{}}}"#, aube_util::diag::jstr(&name)));
@@ -278,28 +314,11 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
     } else {
         cache_dir.clone()
     };
-    let mut cached = if let Some(cache_lookup_dir) = cache_lookup_dir {
-        let cache_io_permit = Arc::clone(&PACKUMENT_CACHE_IO)
-            .acquire_owned()
-            .await
-            .map_err(|e| Error::Registry(name.clone(), e.to_string()))?;
-        let lookup_client = Arc::clone(&client);
-        let lookup_name = name.clone();
-        tokio::task::spawn_blocking(move || {
-            let _cache_io_permit = cache_io_permit;
-            if force_refresh && full_packuments {
-                lookup_client.invalidate_full_packument_cache(&lookup_name, &cache_lookup_dir);
-            }
-            if full_packuments {
-                lookup_client.cached_full_packument_lookup(&lookup_name, &cache_lookup_dir)
-            } else {
-                lookup_client.cached_packument_lookup(&lookup_name, &cache_lookup_dir)
-            }
-        })
-        .await
-        .map_err(|e| Error::Registry(name.clone(), format!("packument cache lookup: {e}")))?
-    } else {
-        Default::default()
+    let mut cached = match cache_lookup_dir {
+        Some(dir) => {
+            read_cached_packument(&client, &name, dir, full_packuments, force_refresh).await?
+        }
+        None => Default::default(),
     };
     if let Some(packument) = cached.packument.take() {
         aube_util::diag::instant_lazy(
@@ -378,6 +397,25 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
             None,
         ));
     }
+    // A cache-trusting mode answers the miss with the other tier's copy where
+    // `other_document_stands_in` allows it. Never written to this tier: an
+    // abbreviated document there would pass for one carrying `license` and
+    // `time`.
+    let other_tier = if full_packuments {
+        &cache_dir
+    } else {
+        &full_cache_dir
+    };
+    if !force_refresh
+        && need.other_document_stands_in(client.network_mode())
+        && let Some(dir) = other_tier.clone()
+        && let Some(packument) = read_cached_packument(&client, &name, dir, !full_packuments, false)
+            .await?
+            .packument
+    {
+        tracing::debug!("{name}: no {need:?} packument cached; read the other tier's");
+        return Ok((name, packument, FetchSource::Disk, None));
+    }
     // The adaptive limit models registry capacity. Local metadata does not
     // consume that capacity and must not queue behind slow HTTP requests.
     let permit_wait = std::time::Instant::now();
@@ -440,6 +478,36 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         },
     );
     Ok((name, packument, FetchSource::Network, None))
+}
+
+/// Look `name` up in one packument cache tier off the async runtime.
+/// `invalidate` drops a full-tier entry a newer compact response proved
+/// incomplete before the read.
+async fn read_cached_packument(
+    client: &Arc<RegistryClient>,
+    name: &str,
+    dir: PathBuf,
+    full: bool,
+    invalidate: bool,
+) -> Result<CachedPackumentLookup, Error> {
+    let cache_io_permit = Arc::clone(&PACKUMENT_CACHE_IO)
+        .acquire_owned()
+        .await
+        .map_err(|e| Error::Registry(name.to_string(), e.to_string()))?;
+    let lookup_client = Arc::clone(client);
+    let lookup_name = name.to_string();
+    tokio::task::spawn_blocking(move || {
+        let _cache_io_permit = cache_io_permit;
+        if !full {
+            return lookup_client.cached_packument_lookup(&lookup_name, &dir);
+        }
+        if invalidate {
+            lookup_client.invalidate_full_packument_cache(&lookup_name, &dir);
+        }
+        lookup_client.cached_full_packument_lookup(&lookup_name, &dir)
+    })
+    .await
+    .map_err(|e| Error::Registry(name.to_string(), format!("packument cache lookup: {e}")))
 }
 
 async fn fetch_exact_optional_packument(
@@ -570,7 +638,8 @@ mod tests {
         let resolver = Resolver::new(Arc::clone(&client))
             .with_packument_full_cache(cache.path().to_path_buf())
             .with_force_metadata_primer(true);
-        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+        let mut scheduler =
+            FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), PackumentNeed::Time);
 
         scheduler.ensure_fetch(name, false);
         let Some(Ok((FetchKey::Full(_), Ok((_, first, _, _))))) = scheduler.join_next().await
@@ -611,7 +680,7 @@ mod tests {
         let limiter = AdaptiveLimit::new(1, 1, 1);
         let held_network_permit = limiter.acquire().await;
         let resolver = Resolver::new(client).with_packument_cache(cache.path().to_path_buf());
-        let mut scheduler = FetchScheduler::new(&resolver, limiter, false);
+        let mut scheduler = FetchScheduler::new(&resolver, limiter, PackumentNeed::Abbreviated);
 
         scheduler.ensure_fetch(name, false);
         let outcome =
@@ -637,7 +706,7 @@ mod tests {
         let held_network_permit = limiter.acquire().await;
         let resolver = Resolver::new(Arc::new(RegistryClient::new("https://registry.npmjs.org")))
             .with_force_metadata_primer(true);
-        let mut scheduler = FetchScheduler::new(&resolver, limiter, false);
+        let mut scheduler = FetchScheduler::new(&resolver, limiter, PackumentNeed::Abbreviated);
 
         scheduler.ensure_fetch(name, false);
         let outcome =
@@ -664,7 +733,8 @@ mod tests {
         .unwrap();
         let (registry, requests, server) = serve_registry(body).await;
         let resolver = Resolver::new(Arc::new(RegistryClient::new(&registry)));
-        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+        let mut scheduler =
+            FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), PackumentNeed::Time);
 
         scheduler.ensure_exact_optional_fetch("shared", "2.0.0");
         let Some(Ok((FetchKey::Exact(_, version), Err(Error::Registry(_, message))))) =
@@ -709,7 +779,8 @@ mod tests {
         let client = Arc::new(RegistryClient::new(&registry));
         client.seed_full_packument_cache("shared", cache.path(), &incomplete, None, None, true);
         let resolver = Resolver::new(client).with_packument_full_cache(cache.path().to_path_buf());
-        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+        let mut scheduler =
+            FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), PackumentNeed::Time);
 
         scheduler.ensure_exact_optional_fetch("shared", "2.0.0");
         let Some(Ok((FetchKey::Exact(_, _), Ok((_, packument, source, _))))) =
@@ -731,7 +802,11 @@ mod tests {
     #[tokio::test]
     async fn join_error_releases_the_active_fetch_key() {
         let resolver = Resolver::new(Arc::new(RegistryClient::new("http://127.0.0.1:0")));
-        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), false);
+        let mut scheduler = FetchScheduler::new(
+            &resolver,
+            AdaptiveLimit::new(1, 1, 1),
+            PackumentNeed::Abbreviated,
+        );
         let key = FetchKey::Full("shared".to_string());
         scheduler.active_fetches.insert(key.clone());
         let handle = scheduler.in_flight.spawn(panic_fetch(key.clone()));
@@ -745,7 +820,11 @@ mod tests {
     #[test]
     fn active_exact_fetch_is_reported_by_package_name() {
         let resolver = Resolver::new(Arc::new(RegistryClient::new("http://127.0.0.1:0")));
-        let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), false);
+        let mut scheduler = FetchScheduler::new(
+            &resolver,
+            AdaptiveLimit::new(1, 1, 1),
+            PackumentNeed::Abbreviated,
+        );
         scheduler
             .active_fetches
             .insert(FetchKey::Exact("shared".to_string(), "1.0.0".to_string()));
