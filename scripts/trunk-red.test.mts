@@ -23,9 +23,9 @@ function reportStep() {
 
 const STUB_GH = String.raw`#!/usr/bin/env bash
 d="$STUB_DIR"
-jqexpr=""; wf=""; prev=""
+jqexpr=""; wf=""; body=""; prev=""
 for a in "$@"; do
-  case "$prev" in --jq) jqexpr="$a" ;; --workflow) wf="$a" ;; esac
+  case "$prev" in --jq) jqexpr="$a" ;; --workflow) wf="$a" ;; --body) body="$a" ;; esac
   prev="$a"
 done
 case "$1 $2" in
@@ -33,14 +33,22 @@ case "$1 $2" in
   "issue view") [[ -e "$d/unreadable" ]] && exit 1; cat "$d/body"; exit 0 ;;
   "api --paginate") cat "$d/comments"; exit 0 ;;
   "run list") jq -r "$jqexpr" "$d/runs-$wf.json"; exit $? ;;
-  "issue close"|"issue comment"|"issue create") echo "$2" >> "$d/actions"; exit 0 ;;
+  "api graphql") jq -r "$jqexpr" "$d/suite.json"; exit $? ;;
+  "issue close"|"issue comment"|"issue create")
+    echo "$2" >> "$d/actions"; printf '%s\0' "$body" >> "$d/bodies"; exit 0 ;;
   "label create") exit 0 ;;
 esac
 echo "unexpected: gh $*" >&2; exit 99
 `;
 
 type Run = { conclusion: string; databaseId: number; event: string };
-type Scenario = { event: [string, string]; reports?: (string | [string, number])[]; runs?: Record<string, Run[]>; unreadable?: boolean };
+type Scenario = {
+  event: [string, string];
+  reports?: (string | [string, number])[];
+  runs?: Record<string, Run[]>;
+  unreadable?: boolean;
+  suite?: Record<string, string[]>;
+};
 
 const report = ([workflow, runId]: [string, number]) =>
   `\`${workflow}\` failed on main at \`abc123456\`.\n\n` +
@@ -51,8 +59,9 @@ const cancelled = (databaseId: number) => ({ conclusion: "cancelled", databaseId
 
 // `reports` are [workflow, failed run id] pairs, or raw text; the first is the issue body and
 // the rest its comments. `runs` maps a workflow to its completed runs, newest first; a workflow
-// with no entry makes `gh run list` fail. Omitting `reports` means no issue is open.
-function trigger({ event, reports, runs = {}, unreadable = false }: Scenario) {
+// with no entry makes `gh run list` fail. Omitting `reports` means no issue is open. `suite` maps
+// each cancelled job of the triggering run to its annotations; omitting it makes the query fail.
+function trigger({ event, reports, runs = {}, unreadable = false, suite }: Scenario) {
   const dir = mkdtempSync(join(tmpdir(), "trunk-red-"));
   try {
     writeFileSync(join(dir, "gh"), STUB_GH);
@@ -66,6 +75,13 @@ function trigger({ event, reports, runs = {}, unreadable = false }: Scenario) {
     for (const [wf, list] of Object.entries(runs)) {
       writeFileSync(join(dir, `runs-${wf}.json`), JSON.stringify(list));
     }
+    if (suite) {
+      const nodes = Object.entries(suite).map(([name, messages]) => ({
+        name,
+        annotations: { nodes: messages.map((message) => ({ message })) },
+      }));
+      writeFileSync(join(dir, "suite.json"), JSON.stringify({ data: { node: { checkRuns: { nodes } } } }));
+    }
     const [WORKFLOW, CONCLUSION] = event;
     const result = spawnSync("bash", ["-c", reportStep()], {
       encoding: "utf8",
@@ -77,17 +93,20 @@ function trigger({ event, reports, runs = {}, unreadable = false }: Scenario) {
         TITLE: "CI is failing on main",
         WORKFLOW,
         CONCLUSION,
-        RUN_URL: "https://example.test/run",
+        RUN_URL: "https://github.com/nubjs/nub/actions/runs/500",
         SHA: "0123456789abcdef",
+        SUITE: "CS_test",
       },
     });
     const log = `${result.stdout}${result.stderr}`;
     assert.equal(result.status, 0, `the step must not fail the notifier:\n${log}`);
     let actions: string[] = [];
+    let bodies: string[] = [];
     try {
       actions = readFileSync(join(dir, "actions"), "utf8").trim().split("\n");
+      bodies = readFileSync(join(dir, "bodies"), "utf8").split("\0").slice(0, -1);
     } catch {}
-    return { actions, log };
+    return { actions, bodies, log };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -189,6 +208,35 @@ void test("a failure comments on the open issue, or files one when none is open"
 
 void test("a green with no open issue does nothing", () => {
   assert.deepEqual(trigger({ event: CI_GREEN }).actions, []);
+});
+
+// Annotation text GitHub leaves on a job, copied from real cancelled runs on main.
+const TIMED_OUT = "The job has exceeded the maximum execution time of 1h0m0s";
+const SUPERSEDED = "Canceling since a higher priority waiting request for CI-push-refs/heads/main exists";
+const CANCELED = "The operation was canceled.";
+const CI_CANCELLED: [string, string] = ["CI", "cancelled"];
+
+void test("a cancelled run is reported when a job timed out, as a red a later green clears", () => {
+  const timedOut = trigger({
+    event: CI_CANCELLED,
+    suite: { "Test (windows-latest, node 24)": [TIMED_OUT, CANCELED], Lint: [CANCELED] },
+  });
+  assert.deepEqual(timedOut.actions, ["create"], timedOut.log);
+  const [body] = timedOut.bodies;
+  assert.match(body, /^`CI` failed on main at `012345678`: Test \(windows-latest, node 24\) timed out\.\n/);
+
+  // The close rule reads the report back, so the timeout's wording must keep its shape.
+  const cleared = trigger({ event: CI_GREEN, reports: [body], runs: { CI: [green(600)] } });
+  assert.deepEqual(cleared.actions, ["close"], cleared.log);
+});
+
+void test("a superseded cancelled run, or one whose annotations cannot be read, is not reported", () => {
+  const superseded = trigger({ event: CI_CANCELLED, suite: { Lint: [SUPERSEDED, CANCELED] } });
+  assert.deepEqual(superseded.actions, [], superseded.log);
+
+  const unreadable = trigger({ event: CI_CANCELLED, reports: [["CI", 200]] });
+  assert.deepEqual(unreadable.actions, [], unreadable.log);
+  assert.match(unreadable.log, /::warning::could not read/);
 });
 
 // Workflows that run on main but whose result is not a verdict on the code. Every other one
