@@ -240,8 +240,14 @@ fn a_git_dependency_prepare_is_refused_off_disposable_hosts() {
         r#"{"name":"prep-demo","version":"1.0.0","scripts":{"prepare":"node -e \"require('fs').writeFileSync('prepared','')\""}}"#,
     )
     .unwrap();
+    // No system or user git config, and no template, so no hook runs.
+    let git_env = [
+        ("HOME", dir.join("home").into_os_string()),
+        ("GIT_CONFIG_NOSYSTEM", "1".into()),
+        ("GIT_CONFIG_GLOBAL", dir.join("gitconfig").into_os_string()),
+    ];
     for args in [
-        &["init", "-q"][..],
+        &["init", "-q", "--template="][..],
         &["add", "-A"][..],
         &[
             "-c",
@@ -257,6 +263,7 @@ fn a_git_dependency_prepare_is_refused_off_disposable_hosts() {
     ] {
         let status = Command::new("git")
             .args(args)
+            .envs(git_env.iter().cloned())
             .current_dir(&repo)
             .status()
             .unwrap();
@@ -283,7 +290,9 @@ fn a_git_dependency_prepare_is_refused_off_disposable_hosts() {
     )
     .unwrap();
 
-    let (code, stderr) = run(nub(&project, &dir.join("home"), &dir).arg("install"));
+    let (code, stderr) = run(nub(&project, &dir.join("home"), &dir)
+        .envs(git_env.iter().cloned())
+        .arg("install"));
     assert_ne!(code, Some(0), "stderr: {stderr}");
     assert!(
         flat(&stderr).contains("refusing to run the prepare scripts of the git dependency"),
