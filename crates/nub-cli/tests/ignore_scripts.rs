@@ -170,6 +170,57 @@ fn every_verb_that_runs_install_time_scripts_obeys_the_setting() {
     }
 }
 
+/// A git dependency's `prepare` runs in a nested install of its checkout,
+/// which resolves the setting again, so the command line has to reach it.
+#[test]
+fn the_flag_reaches_a_git_dependency_prepare() {
+    let ran = |env: &[(&str, &str)], args: &[&str]| {
+        let app = Project::new("git", None, &[]);
+        let repo = app.0.join("repo");
+        let prepare = "node -e \"require('fs').appendFileSync(process.env.RAN_LOG,'prepare ')\"";
+        let dep = serde_json::json!({
+            "name": "prep", "version": "1.0.0", "scripts": { "prepare": prepare },
+        });
+        app.write("repo/package.json", &dep.to_string());
+        for args in [
+            &["init", "-q", "--template="][..],
+            &["add", "-A"],
+            &["-c", "user.name=t", "-c", "user.email=t@example.com"],
+        ] {
+            let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
+            let status = Command::new("git")
+                .args(args)
+                .args(if args[0] == "-c" { &commit[..] } else { &[] })
+                .current_dir(&repo)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", app.0.join("gitconfig"))
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        let url = format!(
+            "git+file:///{}",
+            repo.to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches('/')
+        );
+        let path = app.0.join("app/package.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        manifest["dependencies"]["prep"] = url.clone().into();
+        manifest["allowScripts"][format!("prep@{url}")] = true.into();
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let env = [env, &[("GIT_CONFIG_NOSYSTEM", "1")]].concat();
+        let ran = app.run(&[&["install"], args].concat(), &env).0;
+        ran.contains(&"prepare".to_string())
+    };
+    let env = [("npm_config_ignore_scripts", "true")];
+
+    assert!(ran(&[], &[]), "nothing configured");
+    assert!(!ran(&env, &[]), "npm_config_ environment");
+    assert!(ran(&env, &["--ignore-scripts=false"]), "the flag wins");
+}
+
 #[test]
 fn lifting_the_setting_runs_the_builds_it_skipped() {
     let app = Project::new("lifted", None, &[("app/.npmrc", OFF)]);

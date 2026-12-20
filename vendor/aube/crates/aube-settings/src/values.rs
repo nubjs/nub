@@ -797,7 +797,7 @@ fn cli_raw_for<'a>(
 /// `--config.strictDepBuilds=notabool`) is skipped rather than masking
 /// an earlier valid entry — caller still gets `None` if every match is
 /// invalid, matching how `bool_from_npmrc` handles the same case.
-pub(crate) fn bool_from_cli(setting: &str, cli: &[(String, String)]) -> Option<bool> {
+pub fn bool_from_cli(setting: &str, cli: &[(String, String)]) -> Option<bool> {
     let meta = meta::find(setting)?;
     if meta.type_ != "bool" {
         return None;

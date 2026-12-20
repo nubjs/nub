@@ -18,6 +18,8 @@ use super::FileSources;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LifecycleScripts {
     ignored: bool,
+    /// The command line's own answer, when it gave one.
+    flag: Option<bool>,
     in_project_script: bool,
 }
 
@@ -25,6 +27,7 @@ impl LifecycleScripts {
     /// For work that never runs scripts, whatever the configuration says.
     pub(crate) const OFF: Self = Self {
         ignored: true,
+        flag: None,
         in_project_script: false,
     };
 
@@ -32,12 +35,14 @@ impl LifecycleScripts {
     /// not read the setting.
     pub(crate) const REQUESTED: Self = Self {
         ignored: false,
+        flag: None,
         in_project_script: false,
     };
 
     pub(crate) fn resolve(ctx: &aube_settings::ResolveCtx<'_>) -> Self {
         Self {
             ignored: aube_settings::resolved::ignore_scripts(ctx),
+            flag: aube_settings::values::bool_from_cli("ignoreScripts", ctx.cli),
             in_project_script: false,
         }
     }
@@ -65,6 +70,15 @@ impl LifecycleScripts {
 
     pub(crate) fn ignored(self) -> bool {
         self.ignored
+    }
+
+    /// The `--ignore-scripts` for a nested install of a dependency's own
+    /// checkout, which resolves the setting again from its own files and the
+    /// environment. A run with scripts off keeps them off, and the command
+    /// line's `false` outranks those sources as it does here; otherwise the
+    /// checkout decides.
+    pub(crate) fn nested_flag(self) -> Option<bool> {
+        if self.ignored { Some(true) } else { self.flag }
     }
 
     /// Whether the project's own hooks run: the root's and each member's,

@@ -299,7 +299,8 @@ const GIT_PREPARE_MAX_DEPTH: u32 = 4;
 /// answer is forwarded all the same, so a nested install reached some other
 /// way stays off too. When scripts are on, the nested install still resolves
 /// `ignoreScripts` for itself, so a checkout whose own `.npmrc` turns them
-/// off keeps its `prepare` off, as under pnpm.
+/// off keeps its `prepare` off, as under pnpm, unless the command line said
+/// `--ignore-scripts=false` ([`LifecycleScripts::nested_flag`]).
 pub(super) async fn run_git_dep_prepare(
     clone_dir: &std::path::Path,
     spec: &str,
@@ -322,7 +323,7 @@ pub(super) async fn run_git_dep_prepare(
     }
     let mut opts = InstallOptions::with_mode(super::super::chained_frozen_mode(FrozenMode::Prefer));
     opts.project_dir = Some(clone_dir.to_path_buf());
-    opts.set_ignore_scripts(scripts.ignored().then_some(true));
+    opts.set_ignore_scripts(scripts.nested_flag());
     opts.git_prepare_depth = depth + 1;
     opts.inherited_build_policy = inherited_build_policy;
     // Override the chained-call default: this nested install's "root" IS
