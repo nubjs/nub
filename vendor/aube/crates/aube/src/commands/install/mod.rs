@@ -1754,6 +1754,7 @@ async fn run_inner(
             let lock_osv_cwd = cwd.clone();
             let lock_osv_graph = graph.clone();
             let lock_osv_transitive_check = opts.osv_transitive_check;
+            let lock_osv_network_mode = opts.network_mode;
             let lock_fresh_resolution = provenance.fresh_resolution;
             // Single-task `JoinSet` (abort-on-drop): a few fallible `?`
             // sites sit between here and the gate `await` below
@@ -1769,6 +1770,7 @@ async fn run_inner(
                 super::add_supply_chain::run_post_resolve_osv_routing(
                     &lock_osv_cwd,
                     &lock_osv_graph,
+                    lock_osv_network_mode,
                     lock_fresh_resolution,
                     lock_osv_transitive_check,
                     osv_settings.advisory_check,
@@ -2702,6 +2704,7 @@ async fn run_inner(
             let fresh_osv_cwd = cwd.clone();
             let fresh_osv_graph = graph.clone();
             let fresh_osv_transitive_check = opts.osv_transitive_check;
+            let fresh_osv_network_mode = opts.network_mode;
             // Single-task `JoinSet` rather than a bare `tokio::spawn`
             // so the OSV probe is aborted-on-drop: between here and the
             // gate `await` below sit several fallible `?` sites (the
@@ -2717,6 +2720,7 @@ async fn run_inner(
                 super::add_supply_chain::run_post_resolve_osv_routing(
                     &fresh_osv_cwd,
                     &fresh_osv_graph,
+                    fresh_osv_network_mode,
                     fresh_resolution,
                     fresh_osv_transitive_check,
                     osv_settings.advisory_check,
