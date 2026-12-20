@@ -50,6 +50,13 @@ pub(super) fn try_install_fast_path(
     if !compatibility_metadata_is_current(cwd, opts, &snapshot.layout) {
         return Ok(None);
     }
+    // An offline install that skipped a configured advisory check leaves a
+    // tree that is current but unvetted. An install that can reach OSV takes
+    // the pipeline, which runs the check and clears the debt.
+    if snapshot.advisory_vetting_owed && opts.network_mode != aube_registry::NetworkMode::Offline {
+        tracing::debug!("install warm path skipped: an advisory check is owed");
+        return Ok(None);
+    }
     opts.control.check_cancelled()?;
     let total = snapshot
         .package_count

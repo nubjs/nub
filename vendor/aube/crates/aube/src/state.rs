@@ -1529,11 +1529,13 @@ pub fn read_state_delta_snapshot(project_dir: &Path) -> Option<DeltaStateSnapsho
     })
 }
 
-/// Layout and package count from one read of the install state.
+/// What the install warm path reads, from one read of the install state.
 pub struct StartupStateSnapshot {
     pub layout: InstallLayoutState,
     /// Missing fingerprints retain the lockfile-count fallback for older state.
     pub package_count: Option<usize>,
+    /// See [`InstallState::advisory_vetting_owed`].
+    pub advisory_vetting_owed: bool,
 }
 
 pub fn read_state_startup_snapshot(project_dir: &Path) -> Option<StartupStateSnapshot> {
@@ -1542,6 +1544,7 @@ pub fn read_state_startup_snapshot(project_dir: &Path) -> Option<StartupStateSna
         layout: state.layout?,
         package_count: (!state.package_content_hashes.is_empty())
             .then_some(state.package_content_hashes.len()),
+        advisory_vetting_owed: state.advisory_vetting_owed,
     })
 }
 
@@ -3684,6 +3687,11 @@ mod tests {
         std::fs::write(&path, value.to_string()).unwrap();
         let snapshot = read_state_startup_snapshot(&project_dir).unwrap();
         assert_eq!(snapshot.package_count, Some(2));
+        assert!(!snapshot.advisory_vetting_owed);
+        value["advisory_vetting_owed"] = serde_json::json!(true);
+        std::fs::write(&path, value.to_string()).unwrap();
+        let snapshot = read_state_startup_snapshot(&project_dir).unwrap();
+        assert!(snapshot.advisory_vetting_owed);
         assert_eq!(
             snapshot.layout.gvs_nested_links.unwrap()["entry/dep"],
             "../other"
