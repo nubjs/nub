@@ -1482,7 +1482,8 @@ pub(crate) fn add_path_block_for(
             // A single target that can't be written (e.g. an unwritable, already
             // existing login file) doesn't sink the whole operation — another
             // target may still have landed. A target-level Manual is absorbed.
-            ProfileOutcome::Manual { .. } => {}
+            // (append_block never answers Ephemeral; that is decided per directory.)
+            ProfileOutcome::Manual { .. } | ProfileOutcome::Ephemeral { .. } => {}
         }
     }
     Ok(match (first_added, first_rewritten, first_present) {

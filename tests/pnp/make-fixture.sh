@@ -21,6 +21,10 @@ set -euo pipefail
 # shellcheck source=../lib/host-guard.sh
 . "$(cd "$(dirname "$0")" && pwd)/../lib/host-guard.sh"
 require_disposable_host "the PnP fixture installs lodash, chalk and cowsay from the registry with Yarn 4"
+# Corepack, Yarn's global cache and anything an install script writes per user
+# land in a scratch HOME. A fixed path, not a fresh one: the fixture's .pnp.cjs
+# points into that global cache, and a later run reuses the fixture.
+sandbox_user_env "${TMPDIR:-/tmp}/nub-pnp-fixture-env"
 
 DEST="${1:-/tmp/nub-pnp-fixture}"
 

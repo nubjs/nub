@@ -2343,6 +2343,11 @@ fn download_via_commands(
     curl: Option<&Path>,
     wget: Option<&Path>,
 ) -> Result<()> {
+    // Guard the download, not the downloader: a refused curl would otherwise
+    // fall through to wget. `file://` is the tests' local release seam.
+    if url.starts_with("https://") || url.starts_with("http://") {
+        nub_core::host_guard::check_code_fetch("a Node release", url)?;
+    }
     let muted = notice.owns_terminal() || !std::io::stderr().is_terminal();
     let mut failures = Vec::new();
 
@@ -3823,7 +3828,7 @@ mod tests {
         let curl = downloader_script(&dir, "curl", 19);
         let wget = downloader_script(&dir, "wget", 0);
         let result = download_via_commands(
-            "https://example.invalid/node.tar.xz",
+            "file:///nub-launcher-test/node.tar.xz",
             &dir.join("node.tar.xz"),
             &FirstRun::new(None),
             Some(&curl),
@@ -3841,7 +3846,7 @@ mod tests {
         let curl = downloader_script(&dir, "curl", 19);
         let wget = downloader_script(&dir, "wget", 23);
         let error = download_via_commands(
-            "https://example.invalid/node.tar.xz",
+            "file:///nub-launcher-test/node.tar.xz",
             &dir.join("node.tar.xz"),
             &FirstRun::new(None),
             Some(&curl),

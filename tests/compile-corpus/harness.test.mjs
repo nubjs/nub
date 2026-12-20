@@ -17,12 +17,15 @@ for (const scenario of ["matching", "control-failure", "wrong-prefix", "artifact
     try {
       mkdirSync(join(harness, "fixtures"), { recursive: true });
       mkdirSync(join(root, "lib"));
-      writeFileSync(join(root, "lib", "host-guard.sh"), "require_disposable_host() { :; }\n");
+      writeFileSync(
+        join(root, "lib", "host-guard.sh"),
+        'require_disposable_host() { :; }\nsandbox_user_env() { printf "%s\\n" "$1" > "$CORPUS_WORK/sandbox-root"; export HOME="$1/home"; mkdir -p "$HOME"; }\n',
+      );
       mkdirSync(join(root, "work", "node_modules"), { recursive: true });
       copyFileSync(join(here, "run.sh"), join(harness, "run.sh"));
       for (const file of ["package.json", "package-lock.json"]) copyFileSync(join(here, file), join(harness, file));
       mkdirSync(join(root, "bin"));
-      writeFileSync(join(root, "bin", "npm"), "#!/usr/bin/env bash\nset -eu\ntest \"$1\" = ci\nprintf '%s\\n' \"$@\" > install-args\nmkdir -p node_modules\n");
+      writeFileSync(join(root, "bin", "npm"), "#!/usr/bin/env bash\nset -eu\ntest \"$1\" = ci\nprintf '%s\\n' \"$@\" > install-args\nprintf '%s\\n' \"$HOME\" > install-home\nmkdir -p node_modules\n");
       chmodSync(join(root, "bin", "npm"), 0o755);
       writeFileSync(join(harness, "fixtures", "a-test.mjs"), `console.log("prefix"); console.log("ok:test"); process.exit(${scenario === "control-failure" ? 7 : 0});\n`);
       const compiler = join(root, "compiler");
@@ -54,6 +57,8 @@ chmod +x "$out"
       assert.ifError(result.error);
       assert.equal(result.status, scenario === "matching" ? 0 : 1, `${result.stdout}\n${result.stderr}`);
       assert.match(readFileSync(join(root, "work", "install-args"), "utf8"), /^ci\n--userconfig\n/);
+      const sandboxRoot = readFileSync(join(root, "work", "sandbox-root"), "utf8").trim();
+      assert.equal(readFileSync(join(root, "work", "install-home"), "utf8").trim(), join(sandboxRoot, "home"), "npm runs under the sandboxed HOME");
       assert.equal(readFileSync(join(root, "work", "package-lock.json"), "utf8"), readFileSync(join(here, "package-lock.json"), "utf8"));
       assert.ok(existsSync(join(root, "work", "a-test.mjs")), "source restored on failure");
       assert.ok(existsSync(join(root, "work", "node_modules")), "dependencies restored on failure");

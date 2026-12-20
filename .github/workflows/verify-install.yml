@@ -119,6 +119,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path $local, $roaming | Out-Null
           $pathFile = Join-Path $env:RUNNER_TEMP "nub-install-user-path.txt"
           [System.IO.File]::WriteAllText($pathFile, "")
+          # The runner's real User PATH, raw: a read through [Environment] expands
+          # %USERPROFILE% with the sandboxed value, so later reads would differ.
+          $raw = (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          [System.IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP "nub-real-user-path.txt"), $raw)
           @(
             "USERPROFILE=$root"
             "HOME=$root"
@@ -206,8 +210,9 @@ jobs:
           $ErrorActionPreference = "Stop"
           $user = [System.IO.File]::ReadAllText($env:__NUB_INSTALL_TEST_USER_PATH_FILE)
           if ($user -notlike "*\.nub\bin*") { throw "install.ps1 did not persist ~/.nub/bin to the User PATH: '$user'" }
-          $real = [Environment]::GetEnvironmentVariable("Path", "User")
-          if ($real -like "*$env:USERPROFILE*") { throw "install.ps1 wrote the runner's real User PATH" }
+          $before = [System.IO.File]::ReadAllText((Join-Path $env:RUNNER_TEMP "nub-real-user-path.txt"))
+          $real = (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          if ($real -ne $before) { throw "install.ps1 wrote the runner's real User PATH: '$before' became '$real'" }
           # Simulate a fresh terminal: resolve `nub` from the persisted User PATH only.
           $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + $user
           nub --version

@@ -13,6 +13,10 @@ set -euo pipefail
 # shellcheck source=../lib/host-guard.sh
 . "$(cd "$(dirname "$0")" && pwd)/../lib/host-guard.sh"
 require_disposable_host "the PnP workspace fixture installs registry packages with Yarn 4"
+# Corepack, Yarn's global cache and anything an install script writes per user
+# land in a scratch HOME. A fixed path, not a fresh one: the fixture's .pnp.cjs
+# points into that global cache, and a later run reuses the fixture.
+sandbox_user_env "${TMPDIR:-/tmp}/nub-pnp-ws-env"
 
 DEST="${1:-/tmp/nub-pnp-ws}"
 command -v corepack >/dev/null 2>&1 || { echo "error: corepack not found (need Node 18.19+)" >&2; exit 1; }

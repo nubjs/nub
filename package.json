@@ -48,7 +48,8 @@
       "crates/nub-native/.cargo",
       "vendor/aube/.cargo",
       "docs/content/docs",
-      "tests/docker-smoke"
+      "tests/docker-smoke",
+      "tests/lib"
     ]
   },
   "devEngines": {

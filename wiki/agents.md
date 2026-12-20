@@ -268,7 +268,9 @@ git add vendor/aube && git commit -m "aube: sync upstream <sha>"
 
 ## Docker is available — use it instead of declaring things "untestable"
 
-Before writing a behavior off as unverifiable, check whether a container closes the gap. **Where the container runs follows [the safety rules](#third-party-code-and-persistent-writes-never-run-on-a-developer-machine):** on a developer Mac Docker is fine only for synthetic, offline checks. A container that installs packages, downloads Node or nub, or runs `install.sh` is third-party code and goes in a CI job or a builder adhoc script, never `docker run` on the Mac.
+Before writing a behavior off as unverifiable, check whether a container closes the gap.
+
+**Where the container runs follows [the safety rules](#third-party-code-and-persistent-writes-never-run-on-a-developer-machine):** on a developer Mac Docker is fine only for synthetic, offline checks. A container that installs packages, downloads Node or nub, or runs `install.sh` is third-party code and goes in a CI job or a builder adhoc script, never `docker run` on the Mac.
 
 - **A clean, dependency-free environment** — `node:22.15-slim` or no-Node `debian:slim` with no `~/.cache/nub`, no global Node: the honest way to test first-run install, the curl `install.sh` flow, `nub upgrade`'s `~/.nub` channel, provisioning a Node from nodejs.org. Every one of these fetches code, so it runs off-host.
 - **A specific / floor Node version** — pin `node:22.15` for floor-only defects a modern host Node masks: `using`/`await using` down-leveling, the Temporal `toTemporalInstant` path, version-gated polyfills, the async-tier `module.register` loader.
