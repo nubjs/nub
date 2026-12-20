@@ -847,10 +847,9 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
 /// Parse a git URL fragment into `(committish, subpath)`. Handles the
 /// pnpm/hosted-git-info form `<ref>&path:/sub/dir` (the `path:` key
 /// uses a colon, not `=`, by historical convention) as well as the
-/// `key=value` form npm/Yarn Berry write. Unknown selectors are
-/// ignored. Subpath is returned without leading slash so the caller
-/// can join it with a clone dir without tripping the absolute-path
-/// branch of `Path::join`.
+/// `key=value` form npm/Yarn Berry write. Subpath is returned without
+/// leading slash so the caller can join it with a clone dir without
+/// tripping the absolute-path branch of `Path::join`.
 pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<String>) {
     // pnpm decodes the fragment before reading it, so `#semver:%3E%3D1.0.0`
     // is `#semver:>=1.0.0`. Decoding precedes the `&` split and the `path:`
@@ -864,6 +863,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
 
     let mut fallback: Option<&str> = None;
     let mut preferred: Option<&str> = None;
+    let mut unknown: Option<&str> = None;
     let mut subpath: Option<String> = None;
     for part in fragment.split('&') {
         if part.is_empty() {
@@ -920,11 +920,20 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
             "" => {
                 fallback.get_or_insert(value);
             }
-            _ => {}
+            // Not a selector, so a ref whose name holds `=`: pnpm reads
+            // anything but `semver:` and `path:` as the ref. Dropping it
+            // would install HEAD in its place, so it is kept, below the
+            // real selectors so it never overrides one.
+            _ => {
+                unknown.get_or_insert(part);
+            }
         }
     }
 
-    (preferred.or(fallback).map(ToString::to_string), subpath)
+    (
+        preferred.or(fallback).or(unknown).map(ToString::to_string),
+        subpath,
+    )
 }
 
 #[cfg(test)]
@@ -1186,6 +1195,21 @@ mod tests {
             parse_git_spec("github:org/dep#v1.0.0&path:/a%2F..%2F..%2Fetc").unwrap();
         assert_eq!(committish.as_deref(), Some("v1.0.0"));
         assert_eq!(subpath, None);
+    }
+
+    #[test]
+    fn unknown_selector_is_kept_as_the_ref_below_real_selectors() {
+        // A ref named `release=notes` (or its encoded form) must not
+        // silently become HEAD.
+        for spec in [
+            "github:org/dep#release=notes",
+            "github:org/dep#release%3Dnotes",
+        ] {
+            let (_, committish, _) = parse_git_spec(spec).unwrap();
+            assert_eq!(committish.as_deref(), Some("release=notes"), "{spec}");
+        }
+        let (_, committish, _) = parse_git_spec("github:org/dep#workspace=pkg&tag=v1.0.0").unwrap();
+        assert_eq!(committish.as_deref(), Some("v1.0.0"));
     }
 
     #[test]
@@ -1518,6 +1542,46 @@ mod tests {
                 shared_local_dep_path("dep", value).is_none(),
                 "{value:?} must not be treated as a shareable local source",
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod git_fragment_proptests {
+    use super::parse_git_spec;
+    use proptest::prelude::*;
+
+    fn comparator() -> impl Strategy<Value = String> {
+        (
+            prop::sample::select(vec!["", "^", "~", "=", ">", ">=", "<", "<="]),
+            0u32..30,
+            0u32..30,
+            0u32..30,
+        )
+            .prop_map(|(op, a, b, c)| format!("{op}{a}.{b}.{c}"))
+    }
+
+    fn encode(s: &str) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'.' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn semver_range_survives_raw_and_percent_encoded(
+            comparators in prop::collection::vec(comparator(), 1..3),
+        ) {
+            let range = comparators.join(" ");
+            let want = Some(format!("semver:{range}"));
+            for fragment in [format!("semver:{range}"), format!("semver:{}", encode(&range))] {
+                let (_, committish, _) =
+                    parse_git_spec(&format!("github:org/dep#{fragment}&path:/pkg")).unwrap();
+                prop_assert_eq!(&committish, &want, "fragment {}", fragment);
+            }
         }
     }
 }
