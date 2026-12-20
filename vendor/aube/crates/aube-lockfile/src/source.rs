@@ -587,14 +587,20 @@ fn git_identity_url(url: &str) -> Cow<'_, str> {
     identity
 }
 
-/// GitLab serves a project upload at `/<project>/uploads/<secret>/<file>`, the
-/// secret 32 hex digits.
-fn is_gitlab_upload(path: &str) -> bool {
-    let mut segs = path.split('/');
-    segs.by_ref().any(|s| s == "uploads")
-        && segs
-            .next()
-            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+/// A GitLab file route outside `/-/`, after a project path of at least two
+/// segments: a project upload, `uploads/<secret>/<file>` with a 32-hex secret,
+/// or the legacy raw file `raw/<ref>/<file>` (GitLab redirects it to
+/// `/-/raw/`). Subgroups make a bare `raw` segment ambiguous, so the raw route
+/// also has to name a tarball.
+fn is_gitlab_file_route(path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').collect();
+    (2..segs.len()).any(|i| match segs[i] {
+        "uploads" => segs
+            .get(i + 1)
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+        "raw" => segs.len() >= i + 3 && LocalSource::path_looks_like_tarball(Path::new(path)),
+        _ => false,
+    })
 }
 
 fn strip_dot_git(path: &str) -> &str {
@@ -614,11 +620,11 @@ fn strip_dot_git(path: &str) -> &str {
 ///   `/api/v4/projects/<id>/repository/archive?sha=<ref>` download) stay a
 ///   tarball. pnpm runs `git ls-remote` on `…/archive.git` and fails; `api` is
 ///   a reserved GitLab group name, so no repository lives there.
-/// - A file a repository serves for download stays a tarball: Bitbucket
-///   Downloads (`/<owner>/<repo>/downloads/<file>`), where pnpm clones the
-///   repository instead, and a GitLab project upload
-///   (`/<project>/uploads/<secret>/<file>`), where it clones a repository
-///   named after the file.
+/// - A file a repository serves stays a tarball: Bitbucket's
+///   `/<owner>/<repo>/{downloads,raw}/…`, where pnpm clones the repository
+///   instead, and GitLab's project uploads and legacy raw files (see
+///   [`is_gitlab_file_route`]), where it clones a repository named after the
+///   file.
 ///
 /// Returns the clone URL and, for GitHub's `/tree/<ref>`, that ref.
 fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
@@ -648,7 +654,7 @@ fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
             if path.contains("/-/")
                 || path.contains("/archive.tar.gz")
                 || path.starts_with("api/")
-                || is_gitlab_upload(path)
+                || is_gitlab_file_route(path)
             {
                 return None;
             }
@@ -658,7 +664,7 @@ fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
         HostedGitHost::Bitbucket => {
             let mut segs = path.split('/');
             let (owner, repo) = (segs.next()?, segs.next()?);
-            if matches!(segs.next(), Some("get" | "downloads")) {
+            if matches!(segs.next(), Some("get" | "downloads" | "raw")) {
                 return None;
             }
             (owner, repo, None)
@@ -1393,6 +1399,15 @@ mod tests {
             git("https://bitbucket.org/team/pkg.tgz").0,
             "https://bitbucket.org/team/pkg.tgz.git"
         );
+        // A subgroup may be named `raw` or `uploads`.
+        assert_eq!(
+            git("https://gitlab.com/org/sub/raw/pkg").0,
+            "https://gitlab.com/org/sub/raw/pkg.git"
+        );
+        assert_eq!(
+            git("https://gitlab.com/org/sub/uploads/pkg").0,
+            "https://gitlab.com/org/sub/uploads/pkg.git"
+        );
 
         for tarball in [
             "https://github.com/user/repo/tarball/main",
@@ -1402,6 +1417,8 @@ mod tests {
             "https://bitbucket.org/user/repo/get/v1.tar.gz",
             "https://bitbucket.org/user/repo/downloads/repo-1.0.0.tgz",
             "https://gitlab.com/group/repo/uploads/0123456789abcdef0123456789abcdef/pkg-1.0.0.tgz",
+            "https://bitbucket.org/workspace/repo/raw/main/package.tgz",
+            "https://gitlab.com/group/repo/raw/main/package.tgz",
             "http://gitlab.com/group/repo",
             "https://github.com/user",
         ] {
