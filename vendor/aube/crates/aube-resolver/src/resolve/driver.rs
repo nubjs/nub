@@ -3510,14 +3510,32 @@ impl<'a> ResolveDriver<'a> {
         };
         // The highest version the lockfile holds for the range outranks
         // whichever one this resolve settled first, so the lockfile reuse that
-        // follows binds the task to it.
-        if pin.is_none()
-            && self.resolver.highest_locked_version
-            && self
-                .locked_for_range(task)
-                .is_some_and(|locked| locked.version != matched_ver)
-        {
-            return false;
+        // follows binds the task to it. Under a Yarn dedupe the highest version
+        // the lockfile held does, for the pick.
+        if pin.is_none() {
+            if self.resolver.highest_locked_version
+                && self
+                    .locked_for_range(task)
+                    .is_some_and(|locked| locked.version != matched_ver)
+            {
+                return false;
+            }
+            let registry_name = task.registry_name();
+            if self.resolver.highest_preferred_version
+                && self
+                    .resolver
+                    .preferred_version(registry_name, &task.range)
+                    .is_some_and(|preferred| {
+                        preferred != matched_ver
+                            && !is_vulnerable(
+                                registry_name,
+                                &preferred,
+                                &self.resolver.vulnerable_ranges,
+                            )
+                    })
+            {
+                return false;
+            }
         }
         self.link_to_existing_version(task, &matched_ver);
         true

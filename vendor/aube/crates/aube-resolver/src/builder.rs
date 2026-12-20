@@ -47,6 +47,7 @@ impl Resolver {
             dependency_policy: DependencyPolicy::default(),
             highest_locked_version: false,
             preferred_versions: BTreeMap::new(),
+            highest_preferred_version: false,
             npm_links: false,
             section_precedence: aube_lockfile::SectionPrecedence::default(),
             linked_directories: BTreeSet::new(),
@@ -104,6 +105,7 @@ impl Resolver {
                 dependency_policy: DependencyPolicy::default(),
                 highest_locked_version: false,
                 preferred_versions: BTreeMap::new(),
+                highest_preferred_version: false,
                 npm_links: false,
                 section_precedence: aube_lockfile::SectionPrecedence::default(),
                 linked_directories: BTreeSet::new(),
@@ -392,6 +394,16 @@ impl Resolver {
                 }
             }
         }
+        self
+    }
+
+    /// Let the highest preferred version within a range outrank a version this
+    /// resolve already settled the name on, as Yarn's dedupe moves each range
+    /// to the highest version its lockfile holds. Without this a range dedupes
+    /// onto a settled version that satisfies it, as pnpm's does onto a version
+    /// a project manifest names.
+    pub fn with_highest_preferred_version(mut self, value: bool) -> Self {
+        self.highest_preferred_version = value;
         self
     }
 

@@ -125,6 +125,36 @@ impl LockfileKind {
         }
     }
 
+    /// Whether the format's dedupe moves each range to the highest version the
+    /// lockfile holds that satisfies it, as Yarn's does. pnpm's weighs the
+    /// versions project manifests name above the rest, so a range there dedupes
+    /// onto one of those, and the lockfile named for the embedder goes as pnpm's.
+    pub fn dedupes_to_highest_version(self) -> bool {
+        match self {
+            LockfileKind::Yarn | LockfileKind::YarnBerry => true,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Bun => false,
+        }
+    }
+
+    /// Whether the format's dedupe moves a direct dependency to another version
+    /// even when no package drops out, so a check reports the move alone.
+    /// pnpm's and Yarn's do. npm's moves one only to drop a copy. Bun has none,
+    /// and its lockfile and the one named for the embedder go as pnpm's.
+    pub fn dedupe_reports_moved_dependencies(self) -> bool {
+        match self {
+            LockfileKind::Npm | LockfileKind::NpmShrinkwrap => false,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => true,
+        }
+    }
+
     /// Whether the format's own tool writes the lockfile in place when a rename
     /// cannot replace it: one bind-mounted into a container (EBUSY), or held
     /// open on Windows without delete sharing. npm and Yarn write every file in

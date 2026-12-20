@@ -2086,6 +2086,146 @@ fn dedupe_check_passes_on_a_lockfile_with_peers_and_a_newer_release() {
     }
 }
 
+/// `dedupe --check` follows the format's own dedupe. Yarn's moves each range to
+/// the highest version the lockfile holds. pnpm's weighs a version a manifest
+/// names above the rest, so a member's `^1.0.0` moves onto the root's `1.0.0`.
+/// Both report a range that moves onto a version another importer keeps.
+#[test]
+fn dedupe_check_follows_the_formats_own_dedupe() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "picocolors@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "picocolors@1.1.1",
+            ..Default::default()
+        },
+    ]);
+    // Each importer's picocolors specifier and locked version; then what Yarn
+    // 4 and pnpm 10 report for the lockfile, and the lines Nub must print.
+    type Importers<'a> = &'a [(&'a str, &'a str, &'a str)];
+    let cases: [(Importers, bool, bool, &[&str]); 2] = [
+        (
+            &[(".", "1.0.0", "1.0.0"), ("packages/m", "^1.0.0", "1.1.1")],
+            true,
+            false,
+            &[
+                "- picocolors@1.1.1",
+                "~ packages/m: picocolors 1.1.1 → 1.0.0",
+            ],
+        ),
+        (
+            &[
+                (".", "^1.0.0", "1.0.0"),
+                ("packages/a", "1.0.0", "1.0.0"),
+                ("packages/b", "1.1.1", "1.1.1"),
+            ],
+            false,
+            false,
+            &["~ .: picocolors 1.0.0 → 1.1.1"],
+        ),
+    ];
+    for (importers, yarn_deduped, pnpm_deduped, changes) in cases {
+        for (kind, deduped) in [
+            (LockfileKind::YarnBerry, yarn_deduped),
+            (LockfileKind::Pnpm, pnpm_deduped),
+        ] {
+            let project = registry.project();
+            let mut root = json!({ "name": "app", "version": "1.0.0", "private": true });
+            for &(importer, specifier, _) in importers {
+                let deps = json!({ "picocolors": specifier });
+                if importer == "." {
+                    root["dependencies"] = deps;
+                    continue;
+                }
+                let name = importer.trim_start_matches("packages/");
+                std::fs::create_dir_all(project.dir.join(importer)).unwrap();
+                project.write(
+                    &format!("{importer}/package.json"),
+                    &json!({ "name": name, "version": "1.0.0", "dependencies": deps }).to_string(),
+                );
+            }
+            let lockfile = match kind {
+                LockfileKind::YarnBerry => {
+                    root["workspaces"] = json!(["packages/*"]);
+                    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+                    let mut blocks: Vec<String> = importers
+                        .iter()
+                        .map(|&(importer, specifier, _)| {
+                            let name = match importer {
+                                "." => "app",
+                                member => member.trim_start_matches("packages/"),
+                            };
+                            format!(
+                                "\n\"{name}@workspace:{importer}\":\n  version: 0.0.0-use.local\n  resolution: \"{name}@workspace:{importer}\"\n  dependencies:\n    picocolors: \"npm:{specifier}\"\n  languageName: unknown\n  linkType: soft\n"
+                            )
+                        })
+                        .collect();
+                    for version in ["1.0.0", "1.1.1"] {
+                        let mut descriptors: Vec<String> = importers
+                            .iter()
+                            .filter(|&&(_, _, locked)| locked == version)
+                            .map(|&(_, specifier, _)| format!("picocolors@npm:{specifier}"))
+                            .collect();
+                        descriptors.sort();
+                        descriptors.dedup();
+                        blocks.push(format!(
+                            "\n\"{}\":\n  version: {version}\n  resolution: \"picocolors@npm:{version}\"\n  languageName: node\n  linkType: hard\n",
+                            descriptors.join(", ")
+                        ));
+                    }
+                    format!(
+                        "__metadata:\n  version: 8\n  cacheKey: 10c0\n{}",
+                        blocks.concat()
+                    )
+                }
+                _ => {
+                    project.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+                    let importers: String = importers
+                        .iter()
+                        .map(|(importer, specifier, version)| {
+                            format!(
+                                "\n  {importer}:\n    dependencies:\n      picocolors:\n        specifier: {specifier}\n        version: {version}\n"
+                            )
+                        })
+                        .collect();
+                    let packages: String = ["1.0.0", "1.1.1"]
+                        .iter()
+                        .map(|version| {
+                            let integrity =
+                                &registry.integrity[format!("picocolors@{version}").as_str()];
+                            format!(
+                                "\n  picocolors@{version}:\n    resolution: {{integrity: {integrity}}}\n"
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n{importers}\npackages:\n{packages}\nsnapshots:\n\n  picocolors@1.0.0: {{}}\n\n  picocolors@1.1.1: {{}}\n"
+                    )
+                }
+            };
+            project.write(kind.filename(), &lockfile);
+            project.write("package.json", &root.to_string());
+            let out = project.run(&["dedupe", "--check"]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.success(),
+                deduped,
+                "{kind:?} {importers:?}:\n{stderr}"
+            );
+            if !deduped {
+                for change in changes {
+                    assert!(
+                        stderr.contains(change),
+                        "{kind:?} {importers:?}, {change}:\n{stderr}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Yarn 1 installs from a yarn.lock that has no entry for a package's
 /// dependency: it resolves that one from the registry and leaves the lockfile
 /// as it was, under `--frozen-lockfile` too. A conversion writes the entry out.

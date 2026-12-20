@@ -3,9 +3,11 @@
 //! The resolver's `resolve(&manifest, existing)` reuses versions from `existing`
 //! when they satisfy a range, along with the edges each locked package records.
 //! Passing `existing = None` re-reads every package's own ranges, and each range
-//! takes the highest version the lockfile holds that satisfies it, as pnpm's and
-//! Yarn's dedupe do, so a duplicate left over from past adds, removes and
-//! updates collapses while a release published since does not move anything.
+//! prefers the versions the lockfile holds, so a duplicate left over from past
+//! adds, removes and updates collapses while a release published since does not
+//! move anything. In a yarn.lock each range takes the highest of them that
+//! satisfies it, as Yarn's dedupe does; elsewhere a range settles on a version
+//! already resolved, as pnpm's does on one a project manifest names.
 
 use super::install;
 use miette::{Context, IntoDiagnostic, miette};
@@ -76,8 +78,10 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
 
     let workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
     let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs, None)?;
-    if let Some((locked, _)) = &existing {
-        resolver = resolver.with_preferred_versions(locked);
+    if let Some((locked, kind)) = &existing {
+        resolver = resolver
+            .with_preferred_versions(locked)
+            .with_highest_preferred_version(kind.dedupes_to_highest_version());
     }
     let mut graph = resolver
         .resolve_workspace(&manifests, None, &ws_package_versions)
@@ -85,10 +89,12 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         .map_err(miette::Report::new)
         .wrap_err("failed to resolve dependencies")?;
 
-    let (removed, added) = diff_graphs(existing.as_ref().map(|(g, kind)| (g, *kind)), &graph);
+    let existing_graph = existing.as_ref().map(|(g, kind)| (g, *kind));
+    let (removed, added) = diff_graphs(existing_graph, &graph);
+    let moved = moved_bindings(existing_graph, &graph);
 
     // No changes: report and exit cleanly.
-    if removed.is_empty() && added.is_empty() {
+    if removed.is_empty() && added.is_empty() && moved.is_empty() {
         eprintln!(
             "Lockfile is already deduped ({} packages)",
             graph.packages.len()
@@ -103,8 +109,16 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     for dep_path in &added {
         eprintln!("  + {dep_path}");
     }
+    for binding in &moved {
+        eprintln!("  ~ {binding}");
+    }
+    let moved_note = match moved.len() {
+        0 => String::new(),
+        1 => ", 1 dependency moved".to_string(),
+        n => format!(", {n} dependencies moved"),
+    };
     eprintln!(
-        "Dedupe: {} removed, {} added (net {} packages)",
+        "Dedupe: {} removed, {} added (net {} packages){moved_note}",
         removed.len(),
         added.len(),
         added.len() as i64 - removed.len() as i64,
@@ -180,10 +194,51 @@ fn diff_graphs(
     (removed, added)
 }
 
+/// The direct dependencies a fresh resolve binds to another version than the
+/// lockfile does, as `<importer>: <name> <old> → <new>`, in a format whose own
+/// dedupe moves them. A range can move to a version another importer keeps in
+/// the graph, which adds and removes no package, and pnpm's and Yarn's checks
+/// report it all the same. Only registry packages count, and only a dependency
+/// both graphs bind.
+fn moved_bindings(
+    existing: Option<(&aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
+    new: &aube_lockfile::LockfileGraph,
+) -> Vec<String> {
+    let Some((old, _)) = existing.filter(|(_, kind)| kind.dedupe_reports_moved_dependencies())
+    else {
+        return Vec::new();
+    };
+    let bindings = |graph: &aube_lockfile::LockfileGraph| {
+        let mut bindings: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        for (importer, deps) in &graph.importers {
+            for dep in deps {
+                if let Some(pkg) = graph.packages.get(&dep.dep_path)
+                    && pkg.local_source.is_none()
+                {
+                    bindings
+                        .entry((importer.clone(), dep.name.clone()))
+                        .or_default()
+                        .insert(pkg.version.clone());
+                }
+            }
+        }
+        bindings
+    };
+    let (old, new) = (bindings(old), bindings(new));
+    let list =
+        |versions: &BTreeSet<String>| versions.iter().cloned().collect::<Vec<_>>().join(", ");
+    old.iter()
+        .filter_map(|(key @ (importer, name), was)| {
+            let now = new.get(key)?;
+            (was != now).then(|| format!("{importer}: {name} {} → {}", list(was), list(now)))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aube_lockfile::{LockedPackage, LockfileGraph, LockfileKind};
+    use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph, LockfileKind};
 
     fn pkg(dep_path: &str, name: &str, version: &str, alias_of: Option<&str>) -> LockedPackage {
         LockedPackage {
@@ -283,6 +338,46 @@ snapshots:
             diff_graphs(Some((&parsed, LockfileKind::Pnpm)), &fresh),
             none
         );
+    }
+
+    /// A range moved onto a version another importer keeps adds and removes no
+    /// package. pnpm's and Yarn's checks report it; npm's dedupe moves a direct
+    /// dependency only to drop a copy.
+    #[test]
+    fn a_moved_range_counts_where_the_formats_dedupe_moves_it() {
+        let bound = |root: &str| {
+            let mut g = graph(vec![
+                pkg("picocolors@1.0.0", "picocolors", "1.0.0", None),
+                pkg("picocolors@1.1.1", "picocolors", "1.1.1", None),
+            ]);
+            for (importer, dep_path) in [
+                (".", root),
+                ("packages/a", "picocolors@1.0.0"),
+                ("packages/b", "picocolors@1.1.1"),
+            ] {
+                g.importers
+                    .entry(importer.to_string())
+                    .or_default()
+                    .push(DirectDep {
+                        name: "picocolors".to_string(),
+                        dep_path: dep_path.to_string(),
+                        dep_type: DepType::Production,
+                        specifier: None,
+                    });
+            }
+            g
+        };
+        let (parsed, fresh) = (bound("picocolors@1.0.0"), bound("picocolors@1.1.1"));
+        for kind in [LockfileKind::Pnpm, LockfileKind::YarnBerry] {
+            let existing = Some((&parsed, kind));
+            assert_eq!(diff_graphs(existing, &fresh), (Vec::new(), Vec::new()));
+            assert_eq!(
+                moved_bindings(existing, &fresh),
+                vec![".: picocolors 1.0.0 → 1.1.1".to_string()],
+                "{kind:?}"
+            );
+        }
+        assert!(moved_bindings(Some((&parsed, LockfileKind::Npm)), &fresh).is_empty());
     }
 
     /// The shape the reader must never hand back: a lingering canonical
