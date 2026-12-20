@@ -1948,6 +1948,125 @@ fn a_default_trusted_build_the_yarn_1_fill_resolves_runs() {
     }
 }
 
+/// What the Yarn 1 fill vets is what the install reaches, as a fresh resolve
+/// vets what it resolved: a leftover yarn.lock entry nothing requests is not a
+/// pick, so a scanner verdict on it stops nothing.
+#[test]
+fn a_yarn_1_fill_vets_only_what_the_install_reaches() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            source: "module.exports = require('child')",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child 1.0.0'",
+            ..Default::default()
+        },
+        Package {
+            spec: "leftover@1.0.0",
+            source: "module.exports = 'leftover'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0", "leftover@1.0.0"]);
+    let scanned = project.dir.join("scanned.txt");
+    project.write(
+        "scanner.mjs",
+        &format!(
+            "import {{ writeFileSync }} from 'node:fs';\n\
+             export const scanner = {{ version: '1', async scan({{ packages }}) {{\n\
+             \x20 writeFileSync({}, packages.map((p) => p.name).sort().join(' '));\n\
+             \x20 return packages.filter((p) => p.name === 'leftover')\n\
+             \x20   .map((p) => ({{ level: 'fatal', package: p.name, description: 'flagged by the test' }}));\n\
+             }} }};\n",
+            json!(scanned.display().to_string()),
+        ),
+    );
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    let scanner = project.dir.join("scanner.mjs");
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}securityScanner={}\n", scanner.display()),
+    );
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(std::fs::read_to_string(&scanned).unwrap(), "child parent");
+    assert_eq!(project.load("parent"), "child 1.0.0");
+}
+
+/// Yarn 1 and pnpm install nothing for a lockfile entry no importer reaches,
+/// and so run no build of it, however its build is allowed.
+#[test]
+fn an_entry_no_importer_reaches_is_neither_installed_nor_built() {
+    fn holds(dir: &Path, name: &str) -> bool {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let file = entry.file_name().into_string().unwrap();
+                file == name
+                    || file.starts_with(&format!("{name}@"))
+                    || (entry.file_type().unwrap().is_dir() && holds(&entry.path(), name))
+            })
+    }
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            source: "module.exports = 'parent'",
+            ..Default::default()
+        },
+        Package {
+            spec: "leftover@1.0.0",
+            postinstall: "require('fs').appendFileSync(process.env.BUILDS, 'leftover ')",
+            ..Default::default()
+        },
+    ]);
+    let log = registry.root.join("builds.log");
+    let specs = ["parent@1.0.0", "leftover@1.0.0"];
+    for (kind, file) in [
+        (LockfileKind::Yarn, "yarn.lock"),
+        (LockfileKind::Pnpm, "pnpm-lock.yaml"),
+    ] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0", "private": true,
+                "dependencies": ranges(&["parent@1.0.0"]),
+                "allowScripts": { "leftover": true },
+            })
+            .to_string(),
+        );
+        project.write(file, &registry.lockfile(kind, &["parent@1.0.0"], &specs));
+        let out = project
+            .command(&["install", "--frozen-lockfile"])
+            .env("CI", "true")
+            .env("BUILDS", &log)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{file}: {stderr}");
+        assert_eq!(project.load("parent"), "parent", "{file}");
+        let node_modules = project.dir.join("node_modules");
+        assert!(
+            !holds(&node_modules, "leftover"),
+            "{file}: leftover was installed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap_or_default(),
+            "",
+            "{file}"
+        );
+    }
+}
+
 /// Yarn installs none of a workspace member's own peers, but it links every
 /// workspace and hoists packages to the root, so the member reaches a peer that
 /// a workspace or the lockfile provides. The install links those into the

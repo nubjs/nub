@@ -1121,7 +1121,11 @@ impl LockfileGraph {
             let Some(pkg) = self.packages.get(&dep_path) else {
                 continue;
             };
-            for (child_name, child_version) in &pkg.dependencies {
+            // Readers mirror active optional edges into `dependencies`; a graph
+            // built by hand need not.
+            for (child_name, child_version) in
+                pkg.dependencies.iter().chain(&pkg.optional_dependencies)
+            {
                 // Resolve across reader conventions (yarn full dep_path,
                 // npm/pnpm tail, git/tarball URL); `None` = edge outside the
                 // graph, skip. A raw `name@tail` reconstruction doubled the
@@ -1408,6 +1412,25 @@ impl LockfileGraph {
             .filter(|(dep_path, _)| reachable.contains(*dep_path))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
+    }
+
+    /// The graph restricted to what some importer reaches. A lockfile can still
+    /// carry an entry nothing requests; Yarn 1 and pnpm install none, and the
+    /// install drops it through [`Self::retain_reached`], the same walk.
+    pub fn reached(&self) -> LockfileGraph {
+        self.filter_deps(|_| true)
+    }
+
+    /// Drop every package no importer reaches, in place.
+    pub fn retain_reached(&mut self) {
+        let reached = self.transitive_closure(
+            self.importers
+                .values()
+                .flatten()
+                .map(|dep| dep.dep_path.as_str()),
+        );
+        self.packages
+            .retain(|dep_path, _| reached.contains(dep_path));
     }
 
     /// Produce a new `LockfileGraph` containing only the direct deps that match

@@ -1578,7 +1578,7 @@ async fn run_inner(
                     super::with_settings_ctx(&cwd, aube_settings::resolved::security_scanner);
                 if !scanner.is_empty() {
                     let scanner_packages =
-                        super::security_scanner::resolved_packages_for_scanner(&graph);
+                        super::security_scanner::resolved_packages_for_scanner(&graph.reached());
                     super::security_scanner::run_scanner(&scanner, &cwd, &scanner_packages).await?;
                 }
             }
