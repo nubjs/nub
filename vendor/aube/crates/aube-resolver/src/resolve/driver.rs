@@ -1027,11 +1027,20 @@ impl<'a> ResolveDriver<'a> {
         // filter on the single name+range match (a vulnerable match is
         // dropped, not skipped past), so look up the first in-range
         // candidate and apply `.filter(..)` to it.
-        let locked_version = self
+        let preferred;
+        let locked_version = match self
             .locked_index
             .find_first_in_range(&task.name, &task.range)
-            .map(|p| p.version.as_str())
-            .filter(|v| !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges));
+        {
+            Some(locked) => Some(locked.version.as_str()),
+            None => {
+                preferred = self
+                    .resolver
+                    .preferred_version(task.registry_name(), &task.range);
+                preferred.as_deref()
+            }
+        }
+        .filter(|v| !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges));
 
         // Direct deps in time-based and lowest-direct modes pick the
         // lowest satisfying version; everything else picks highest.

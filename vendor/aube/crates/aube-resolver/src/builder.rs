@@ -47,6 +47,7 @@ impl Resolver {
             dependency_policy: DependencyPolicy::default(),
             keep_importer_pins: false,
             highest_locked_version: false,
+            preferred_versions: BTreeMap::new(),
             npm_links: false,
             section_precedence: aube_lockfile::SectionPrecedence::default(),
             linked_directories: BTreeSet::new(),
@@ -104,6 +105,7 @@ impl Resolver {
                 dependency_policy: DependencyPolicy::default(),
                 keep_importer_pins: false,
                 highest_locked_version: false,
+                preferred_versions: BTreeMap::new(),
                 npm_links: false,
                 section_precedence: aube_lockfile::SectionPrecedence::default(),
                 linked_directories: BTreeSet::new(),
@@ -383,6 +385,43 @@ impl Resolver {
     pub fn with_highest_locked_version(mut self, value: bool) -> Self {
         self.highest_locked_version = value;
         self
+    }
+
+    /// Pick, for a range, the highest of `graph`'s versions that satisfies it,
+    /// as pnpm's and Yarn's dedupe prefer the versions their lockfile holds.
+    /// Unlike an existing lockfile, the graph is reused for nothing else: each
+    /// package comes from its packument, with the dependencies it declares.
+    pub fn with_preferred_versions(mut self, graph: &aube_lockfile::LockfileGraph) -> Self {
+        for pkg in graph.packages.values() {
+            if pkg.local_source.is_none() && !pkg.in_bundle {
+                let versions = self
+                    .preferred_versions
+                    .entry(pkg.registry_name().to_string())
+                    .or_default();
+                if !versions.contains(&pkg.version) {
+                    versions.push(pkg.version.clone());
+                }
+            }
+        }
+        self
+    }
+
+    /// The highest preferred version of `registry_name` within `range`.
+    pub(crate) fn preferred_version(&self, registry_name: &str, range: &str) -> Option<String> {
+        self.preferred_versions
+            .get(registry_name)?
+            .iter()
+            .filter(|version| crate::semver_util::version_satisfies(version, range))
+            .max_by(|a, b| {
+                match (
+                    node_semver::Version::parse(a),
+                    node_semver::Version::parse(b),
+                ) {
+                    (Ok(a), Ok(b)) => a.cmp(&b),
+                    _ => a.cmp(b),
+                }
+            })
+            .cloned()
     }
 
     /// Link `file:` directories instead of copying them, and resolve each

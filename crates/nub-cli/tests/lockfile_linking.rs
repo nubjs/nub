@@ -1956,6 +1956,74 @@ fn a_new_range_takes_the_highest_locked_version_that_satisfies_it() {
     }
 }
 
+/// `dedupe --check` passes on a lockfile the package manager just wrote, as its
+/// own check does: a yarn.lock or package-lock.json keys a package with a peer
+/// by its version alone, and a release published since locking is no
+/// duplicate.
+#[test]
+fn dedupe_check_passes_on_a_lockfile_with_peers_and_a_newer_release() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "provider@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "consumer@1.0.0",
+            peers: &["provider@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "sv@7.5.1",
+            ..Default::default()
+        },
+        Package {
+            spec: "sv@7.6.0",
+            ..Default::default()
+        },
+    ]);
+    let specs = ["provider@1.0.0", "consumer@1.0.0", "sv@7.5.1"];
+    for (kind, file) in [
+        (LockfileKind::YarnBerry, "yarn.lock"),
+        (LockfileKind::Npm, "package-lock.json"),
+        (LockfileKind::Pnpm, "pnpm-lock.yaml"),
+    ] {
+        // The helper writes pnpm's file without the peer a sibling provides.
+        let locked = match kind {
+            LockfileKind::Pnpm => &specs[2..],
+            _ => &specs[..],
+        };
+        let project = registry.project();
+        let deps: Map<String, Value> = locked
+            .iter()
+            .map(|spec| match split(spec) {
+                ("sv", _) => ("sv".to_string(), "^7.0.0".into()),
+                (name, version) => (name.to_string(), version.into()),
+            })
+            .collect();
+        project.write(
+            "package.json",
+            &json!({ "name": "app", "version": "1.0.0", "dependencies": deps }).to_string(),
+        );
+        // As each tool records `sv@^7.0.0` resolved to 7.5.1.
+        let lockfile = registry.lockfile(kind, locked, locked);
+        let lockfile = match kind {
+            LockfileKind::YarnBerry => lockfile
+                .replace("\"sv@npm:7.5.1\":", "\"sv@npm:^7.0.0\":")
+                .replace("sv: \"npm:7.5.1\"", "sv: \"npm:^7.0.0\""),
+            LockfileKind::Npm => lockfile.replace("\"sv\":\"7.5.1\"", "\"sv\":\"^7.0.0\""),
+            _ => lockfile.replace("specifier: 7.5.1", "specifier: ^7.0.0"),
+        };
+        project.write(file, &lockfile);
+        if matches!(kind, LockfileKind::YarnBerry) {
+            project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        }
+        let out = project.run(&["dedupe", "--check"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{file}:\n{stderr}");
+        assert!(stderr.contains("already deduped"), "{file}:\n{stderr}");
+    }
+}
+
 /// Yarn 1 installs from a yarn.lock that has no entry for a package's
 /// dependency: it resolves that one from the registry and leaves the lockfile
 /// as it was, under `--frozen-lockfile` too. A conversion writes the entry out.

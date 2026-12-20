@@ -212,6 +212,8 @@ pub struct Resolver {
     keep_importer_pins: bool,
     /// See [`Resolver::with_highest_locked_version`].
     highest_locked_version: bool,
+    /// See [`Resolver::with_preferred_versions`].
+    preferred_versions: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_npm_links`].
     npm_links: bool,
     /// See [`Resolver::with_section_precedence`].
