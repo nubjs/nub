@@ -69,6 +69,13 @@ function insideTemp(root, base) {
   return false;
 }
 
+/**
+ * `base` with HOME, the XDG dirs and their Windows counterparts moved under
+ * `root`, an absolute path inside the temp dir: the env to start tools with.
+ * @param {string} root
+ * @param {Record<string, string | undefined>} [base]
+ * @returns {Record<string, string>}
+ */
 export function sandboxUserEnv(root, base = process.env) {
   if (!path.isAbsolute(root)) throw new Error(`host-guard: sandboxUserEnv needs an absolute path, got '${root}'`);
   if (root.split(/[\\/]/).some((part) => part === "." || part === "..")) {
