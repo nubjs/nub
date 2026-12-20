@@ -144,7 +144,10 @@ pub(super) async fn run_link_lifecycle_scripts(
     // A run inside one of the project's scripts builds only the directories no
     // run above it took: a directory it adds, say from the root's
     // `postinstall`, which comes after the pass above. A pass above that has
-    // not begun takes every directory of the tree it installs.
+    // not begun takes every directory of the tree it installs. Nor does it
+    // build one that a run inside an earlier script of the same holder built,
+    // which the holder's notes keep: two adds in one `postinstall` build the
+    // first one's directory once.
     let key = |path: &std::path::Path| {
         let dir = project_dir.join(path);
         std::fs::canonicalize(&dir)
@@ -152,7 +155,14 @@ pub(super) async fn run_link_lifecycle_scripts(
             .to_string_lossy()
             .into_owned()
     };
-    let above = aube_scripts::links_built_above();
+    let notes = scripts
+        .in_project_script()
+        .then(|| crate::commands::project_lock::project_holder_notes(project_dir))
+        .flatten();
+    let above = aube_scripts::links_built_above().map(|mut taken| {
+        taken.extend(notes.iter().flat_map(|notes| notes.lines()));
+        taken
+    });
     aube_scripts::begin_link_pass(links.keys().map(|path| key(path)));
     if scripts.in_project_script() {
         links.retain(|path, _| {
@@ -160,6 +170,9 @@ pub(super) async fn run_link_lifecycle_scripts(
                 .as_ref()
                 .is_some_and(|taken| !taken.contains(&key(path)))
         });
+        if let Some(notes) = &notes {
+            notes.add(links.keys().map(|path| key(path)));
+        }
     }
     // Decided per directory just above.
     let scripts = scripts.inside_project_script(false);

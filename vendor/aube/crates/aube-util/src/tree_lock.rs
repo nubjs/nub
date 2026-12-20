@@ -139,8 +139,55 @@ impl Drop for TreeLock {
     fn drop(&mut self) {
         let token = &self.token.0;
         if let (Some(Some(held)), Some(lock)) = (token.held.get(), &token.lock) {
+            let _ = std::fs::remove_file(notes_file(lock, &token.token));
             let _ = std::fs::remove_file(token_file(lock, &token.token));
             let _ = held.unlock();
+        }
+    }
+}
+
+/// Lines that the runs inside one holder's scripts leave for each other. Such
+/// a run cannot tell its holder anything, and its environment says only what
+/// the holder knew when the script began, so a run that a later script starts
+/// finds what an earlier one did here.
+///
+/// The file sits beside the holder's token, which Windows keeps others from
+/// reading while it is locked. It goes when the holder lets go of the lock, and
+/// a killed holder's goes with its token.
+pub struct HolderNotes(PathBuf);
+
+impl HolderNotes {
+    /// The notes of the holder of `lock` that waits for this process.
+    pub fn of_ancestor(lock: &Path) -> Option<Self> {
+        let token = inherited().find(|token| is_held(lock, token))?;
+        Some(Self(notes_file(lock, &token)))
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.0)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Best effort: a run that cannot leave its lines gets the behavior of one
+    /// that ran before notes existed.
+    pub fn add(&self, lines: impl IntoIterator<Item = String>) {
+        use std::io::Write;
+        let text: String = lines.into_iter().map(|line| line + "\n").collect();
+        if text.is_empty() {
+            return;
+        }
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        let written = options
+            .open(&self.0)
+            .and_then(|mut file| file.write_all(text.as_bytes()));
+        if let Err(e) = written {
+            tracing::debug!("cannot add to {}: {e}", self.0.display());
         }
     }
 }
@@ -205,6 +252,12 @@ fn token_file(lock: &Path, token: &str) -> PathBuf {
     let mut path = lock.as_os_str().to_owned();
     path.push(".holder-");
     path.push(token);
+    path.into()
+}
+
+fn notes_file(lock: &Path, token: &str) -> PathBuf {
+    let mut path = token_file(lock, token).into_os_string();
+    path.push(".notes");
     path.into()
 }
 
@@ -305,6 +358,23 @@ mod tests {
         assert!(passes(&path, &token));
         drop(later);
         assert!(!token_file(&path, &token).exists());
+    }
+
+    /// A run inside a script reads what an earlier run inside another script of
+    /// the same holder left, and nothing is left once the holder lets go.
+    #[test]
+    fn the_runs_inside_one_holders_scripts_share_its_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("project.lock");
+        let holder = acquire(&path);
+        let token = holder.token().publish().to_string();
+        let notes = HolderNotes(notes_file(&path, &token));
+        notes.add(["first".to_string()]);
+        notes.add(["second".to_string()]);
+        assert_eq!(notes.lines(), ["first", "second"]);
+
+        drop(holder);
+        assert!(!notes.0.exists());
     }
 
     #[cfg(unix)]

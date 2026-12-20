@@ -80,6 +80,7 @@ fn local_dep(dir: &Path) {
 struct Fixture {
     dir: PathBuf,
     log: PathBuf,
+    home: PathBuf,
     data: PathBuf,
     cache: PathBuf,
 }
@@ -90,6 +91,7 @@ impl Fixture {
         Fixture {
             dir: root.join("proj"),
             log: root.join("lc.log"),
+            home: root.join("home"),
             data: root.join("xdg-data"),
             cache: root.join("xdg-cache"),
         }
@@ -107,6 +109,10 @@ impl Fixture {
             .args(args)
             .current_dir(self.dir.join(sub))
             .env("LC_LOG", &self.log)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join("config"))
+            .env("XDG_STATE_HOME", self.home.join("state"))
             .env("XDG_DATA_HOME", &self.data)
             .env("XDG_CACHE_HOME", &self.cache)
             .env_remove("NODE_COMPAT")
@@ -396,12 +402,14 @@ fn a_project_script_can_run_nub_in_its_own_project() {
 
 /// npm builds each linked directory in its link pass. A run inside the root's
 /// `postinstall` comes after the outer run's pass, so it builds the directory
-/// it adds, and leaves the outer run's to the outer run.
+/// it adds, and leaves the outer run's to the outer run, and a second run in
+/// the same `postinstall` leaves the first one's to the first.
 #[test]
-fn a_directory_a_project_script_links_is_built_once() {
+fn the_directories_a_project_script_links_are_each_built_once() {
     let f = Fixture::new("link-pass");
-    project(&f.dir.join("old"), "old", serde_json::json!({}));
-    project(&f.dir.join("new"), "new", serde_json::json!({}));
+    for dir in ["old", "first", "second"] {
+        project(&f.dir.join(dir), dir, serde_json::json!({}));
+    }
     let manifest = serde_json::json!({
         "name": "app",
         "version": "1.0.0",
@@ -417,10 +425,12 @@ fn a_directory_a_project_script_links_is_built_once() {
     std::fs::write(
         f.dir.join("add.js"),
         "const fs = require('fs');
-         if (JSON.parse(fs.readFileSync('package.json')).dependencies.new) process.exit(0);
-         const add = require('child_process').spawnSync(
-         process.env.LC_NUB, ['add', 'file:./new'], { stdio: 'inherit' });
-         process.exit(add.status ?? 1);
+         if (JSON.parse(fs.readFileSync('package.json')).dependencies.first) process.exit(0);
+         for (const dir of ['first', 'second']) {
+           const add = require('child_process').spawnSync(
+             process.env.LC_NUB, ['add', `file:./${dir}`], { stdio: 'inherit' });
+           if (add.status !== 0) process.exit(add.status ?? 1);
+         }
 ",
     )
     .unwrap();
@@ -437,7 +447,7 @@ fn a_directory_a_project_script_links_is_built_once() {
     for hook in log.lines() {
         assert!(ran.insert(hook), "{hook} ran twice:\n{log}");
     }
-    for built in ["old:prepare", "new:prepare"] {
+    for built in ["old:prepare", "first:prepare", "second:prepare"] {
         assert!(ran.contains(built), "{built}:\n{log}");
     }
 }

@@ -92,6 +92,16 @@ pub(crate) fn inside_project_script(project_dir: &std::path::Path) -> bool {
     aube_util::tree_lock::inside_a_script() && TreeLock::held_by_ancestor(&lock_path(&install_dir))
 }
 
+/// The notes that the runs inside the scripts of the run holding the lock of
+/// [`inside_project_script`] share.
+pub(crate) fn project_holder_notes(
+    project_dir: &std::path::Path,
+) -> Option<aube_util::tree_lock::HolderNotes> {
+    let install_dir =
+        crate::dirs::find_workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
+    aube_util::tree_lock::HolderNotes::of_ancestor(&lock_path(&install_dir))
+}
+
 fn lock_path(cwd: &std::path::Path) -> PathBuf {
     let nm_path = super::project_modules_dir(cwd);
     shared_lock_path(&std::env::temp_dir(), &xx::hash::hash_to_str(&nm_path))
