@@ -20,9 +20,13 @@ fn nub_binary() -> PathBuf {
 
 // Inline `npm pack` output, so the fixture needs no test-only tar dependency.
 // `tool` has a `tool` bin and depends on `dep@^1.0.0`; `dep` has 1.0.0 and 1.1.0.
+// `builder`'s postinstall writes `String(process.versions.pnp)` to
+// `pnp-mark.txt` in its own directory. `@acme/tool` is an empty package.
 const TOOL_TGZ: &str = "H4sIACF2J2sAA+2XUU7bMBjHC489hcleQELJ5ziOC4iHgkBUQhPdpEnwMMlLPkGgtUOSVkWot+AqSDvMbrBLzF1XoQWxFpEWrfXvxXIcx46dn//KmRycoIwx81IZ3chLrFUPAAjOyag0lEsAnwKhnFEaCgYBJUB9TqFGBnOYyzN6eSEzM5W3Pqf8cv8JDEi3SLq4T8WOEEHD58INmdmNBqWizgU5bR00Px2etL4cuQNZFJkb6a4r07SDbprpPiqpItxvtlvN+ONdEPpXx8VFux7skM+m0+n5vzqtrdeKH99/Xh09PtTfex1WlT/We/McY5r/o8rf/kPoG//5PCc1YcX9n+z/WTkH3Otcq2rGMOsRBsFrzn8O3J7/C+GF8z8QPjBmz/+lZ+J/9dY/Mc1/ymjJf0aB1sibnZyFFff/3lGyi86uU2jdcbadPmZ5opW5QF1wwVz5lpja/bh914k6iflGnOG2E2OKKkYVJZiPbjB10/513G04fO8Xs8zE8/wf73CVY7w+/1kYCpv/i+Cl/79GA1hg83/pmfhfvfVPTPMfwnL+U+H7Nv8XwYcNr5dnngl5D1WfKB1jPdIq10bVjr7czPC2l2S4+Tvet7b2rKgWi8WyHPwCaIC70AAaAAA=";
 const DEP_1_0_0_TGZ: &str = "H4sIACF2J2sAA+2W3U7CMBSA0UueotkNN2acdu3KNFygwUBCDGhioncNawR1PxmDzBjfwlcx8WF8A1/CYpjEoaJhQIR+N02bdD3r9p1z2iJpSOHKqByK7o24koX8AQDOGBqPiuwIQDAgzCyMbW4BxQgwYRgKKFlCLDMMB7GIVCiLPif7cv8EC5AX9z1ZxdzhnFYI46ZNLbCwQ1mRcdRqHtZOjxrN87qZiDiOzG7gmSIMb6UZRsFI+sLvymqt06y5J3fUJr3j+LJTpA46U5taFz9t2tktxC/Pr73602Nx3fewrUysLy/zjHn+jyef/QebKP/ZMoNK2XL/0+/f/qgDfd+ViXk9yO8MdR82pX/J/5QQrvP/Kvgu/3NKK1zn/40n9T9/66fM8181G9n+T/2GBbSwk79hy/33AneorJRJGETxAFVRCZtgQulg3YFpVsJs/Z+sqFwQ+PmcMbf+A8/4z4DZuv6vAuJ8Vf+JY2OL6PK/+aT+52/9lLn13yYZ/y0MVNf/VXBv+MKTxr7hytDYM0YyGvQDX83f2wC14on+eJr2h8bDuiPWaDQaTR68AYJcN0IAGgAA";
 const DEP_1_1_0_TGZ: &str = "H4sIACF2J2sAA+2X3UrDMBSAq5d7itAbb6RL0qTplF1MmWwwZFMQ9C6swVXtD203KuJb+CqCD+Mb+BJmsjrsmHOs63DLdxMSSHOa9jsn6fK0JbgjomrI+/f8VmjFAyFklIJxK8m3EGIEAaImQhYzIUEAIkwR1EC6hlhmGMYJj2Qoqz4n/3L/BBMCL3E9UUesxhixMWWGRbFtY2zZFcpAp33SuDhtta+aRsqTJDL6gWfwMHwQRhgFI+Fzvy/qjV674Zw/EgsPzpKbXoXUwKWc1Ln+bdLevpa8v30Mmq8vlU3vw64ysb66zjUW+T/u/PQfWlj6T9cZVMaO+599/+53HXB9R6TGXVzcGnI/LEKWyf8EY6byfxnMyf81ExFmqfy/9WT+F2/9lEX+QxPlz3/yN9TAyk7+hR333wucobRSpGEQJTGogwNkIAMeHG86MEUpzNb/yYjMBYFfzBrL138Kqbr/lcK8+x+ybYpU/d96Mv+Lt37Kwvpv4Zz/JoJE1f8yeNJ97gn9SHdEqB/qIxHFbuDL/tcxQI543B13s/Oh/rzpiBUKhUJRBJ+I2bDJABoAAA==";
+const ACME_TOOL_TGZ: &str = "H4sIAKePJ2sAA+2V3UrDMBSAq5d7itBryU66JIcKA6dMNhiyKQh6F7rgpmtTujgn4lv4KoIP4xv4EnbgEOvYEDrFLd9NyB/nJOE76appS6u+zqqpim7UlfbKBwBQCDJrc4otQMCAMFFjDAElRwKMc1HzyHQNuXzjdmxVlqeSGWOXrbsbaD1aMl883D+hBiS2w1jXGYaIgmPIKAtkyEFyVhFIOu3DxulRq33epFNlbUYjE1OVpiNN08xMdKKSSNcbvXajf3LPZTA4tpe9Cg/JWb6pc7Fs086uZ19f3gbN56fKX9/DtvJhfXWdMVb5P+t89T8QMvdfrDOpOVvu//z9u8V/gF6PTVJOjPw+JOc/qf8IzNX/X2Fx/UcIEAPp6v/GM/e/fOs/WeU/iKL/Ajj3CJSdyCK23P8HP1Gx9vf9AxXFumqNGfl7/kRn46FJ8mFGgYL/6Px0OByODeMdIp/eTAASAAA=";
+const BUILDER_TGZ: &str = "H4sIABaMJ2sAA+2W0U7bMBiFu132KSxftRIzv5s4Tpm46CYQldAEVELa7rzUoxmJk9kuFCHeYq+CxMPsDfYSGNQOLYhWSGmnrv5urDi2/MfOOcdHYnIgxVDq7VIk5+JMNuoHADhj6KF1VFuADgVEWUAphwg6EQIahiFtoMkSannG2FihXSm6KOy8cZcjKbM576sftyYEgHKb5nKX8i7nLIh5TFgcxUAjGjcZR4f9D72Tjwf90z0yEdZqkhQ5EWWZSVLq4kIqoRK52zvu94afrsKoM9q3X46bYRcN3KTDz/MmvXnbsL/ufo/2bn82//U+bCpT1W8vc41F+n94+Fv/Hcac/tkyi5qx4fqfnf/RnxzIhT4n302Na7j9iMLwNf4fAQTe/1fBC/7fdYfi/X8DmOm/ftU/sUj/lAbV+x8EYQPBUqqpsOH61/LHONWyhb8Z3CaXOrVyP83k4EolLVyq8t3jj2EnFm+hgdWpOms5BSfSGHIhtUkLZYgb1m6/9xJeR57n/7THmUGh6lnj9fnPnSn4/F8FL+S/Oy/gkc///56Z/utX/ROL8z+q6J9BwHz+r4JrrEQu8Q7+Ok4zZ/94C09z3fVRAgRcj0l0WlqDd65xWRibKrdnWeYGqGIo0fTqiG9uvIo9Ho9nbbgHzQvdmgAaAAA=";
 
 struct Registry {
     url: String,
@@ -56,6 +60,8 @@ impl Registry {
                         "version": version,
                         "dependencies": dependencies,
                         "bin": if name == "tool" { serde_json::json!({ "tool": "cli.js" }) } else { serde_json::json!({}) },
+                        "scripts": if name == "builder" { serde_json::json!({ "postinstall": "node mark.js" }) } else { serde_json::json!({}) },
+                        "hasInstallScript": name == "builder",
                         "dist": { "tarball": format!("{url}{file}"), "integrity": integrity },
                     }),
                 );
@@ -69,11 +75,17 @@ impl Registry {
                 "versions": entries,
                 "time": times,
             });
-            responses.insert(format!("/{name}"), serde_json::to_vec(&body).unwrap());
+            let route = format!("/{}", name.replace('/', "%2F"));
+            responses.insert(route, serde_json::to_vec(&body).unwrap());
         };
         packument(
             "tool",
             &[("1.0.0", TOOL_TGZ, serde_json::json!({ "dep": "^1.0.0" }))],
+        );
+        packument("builder", &[("1.0.0", BUILDER_TGZ, serde_json::json!({}))]);
+        packument(
+            "@acme/tool",
+            &[("1.0.0", ACME_TOOL_TGZ, serde_json::json!({}))],
         );
         packument(
             "dep",
@@ -191,6 +203,18 @@ fn nub(project: &Path, home: &Path, args: &[&str]) -> Output {
         .expect("spawn nub")
 }
 
+/// A home whose user `.npmrc` points at `registry`.
+fn user_home(root: &Path, registry: &Registry) -> PathBuf {
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join(".npmrc"),
+        format!("registry={}\nfetch-retries=0\n", registry.url),
+    )
+    .unwrap();
+    home
+}
+
 fn assert_ok(out: &Output, what: &str) {
     assert!(
         out.status.success(),
@@ -199,12 +223,12 @@ fn assert_ok(out: &Output, what: &str) {
     );
 }
 
-/// The text of every lockfile under `dir`. Symlinks are not followed: the
-/// installs link into the store, which holds no lockfiles.
-fn lockfiles_under(dir: &Path) -> String {
-    let mut text = String::new();
+/// Every file under `dir` named one of `names`. Symlinks are not followed:
+/// each package directory is reached once, at its real path.
+fn files_named(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return text;
+        return found;
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -212,30 +236,32 @@ fn lockfiles_under(dir: &Path) -> String {
             continue;
         };
         if meta.is_dir() {
-            text.push_str(&lockfiles_under(&path));
+            found.extend(files_named(&path, names));
         } else if meta.is_file()
-            && matches!(
-                path.file_name().and_then(|n| n.to_str()),
-                Some("nub.lock" | "pnpm-lock.yaml")
-            )
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| names.contains(&n))
         {
-            text.push_str(&std::fs::read_to_string(&path).unwrap());
+            found.push(path);
         }
     }
-    text
+    found
+}
+
+/// The text of every lockfile under `dir`.
+fn lockfiles_under(dir: &Path) -> String {
+    files_named(dir, &["nub.lock", "pnpm-lock.yaml"])
+        .iter()
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect()
 }
 
 #[test]
 fn a_global_install_ignores_the_project_it_runs_from() {
     let registry = Registry::start();
     let root = tmpdir();
-    let home = root.join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(
-        home.join(".npmrc"),
-        format!("registry={}\nfetch-retries=0\n", registry.url),
-    )
-    .unwrap();
+    let home = user_home(&root, &registry);
 
     // The project pins the tool's dependency below its latest. That pin is the
     // project's, not the global install's.
@@ -264,7 +290,9 @@ fn a_global_install_ignores_the_project_it_runs_from() {
         "a global install must not stamp the project's tree as built"
     );
 
-    // A Yarn Plug'n'Play project, which nub refuses to install into.
+    // A Yarn Plug'n'Play project, which nub refuses to install into. Its
+    // `.pnp.cjs`, here only the `process.versions.pnp` mark Yarn's runtime
+    // sets, belongs to that project alone.
     let pnp = root.join("pnp");
     std::fs::create_dir_all(&pnp).unwrap();
     std::fs::write(
@@ -274,6 +302,7 @@ fn a_global_install_ignores_the_project_it_runs_from() {
     .unwrap();
     std::fs::write(pnp.join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
     std::fs::write(pnp.join(".yarnrc.yml"), "nodeLinker: pnp\n").unwrap();
+    std::fs::write(pnp.join(".pnp.cjs"), "process.versions.pnp = \"3\";\n").unwrap();
     let refused = nub(&pnp, &home, &["install"]);
     assert!(
         !refused.status.success()
@@ -286,13 +315,58 @@ fn a_global_install_ignores_the_project_it_runs_from() {
         &["link"],
         &["unlink", "-g"],
         &["remove", "-g", "tool"],
+        &["add", "-g", "builder", "--allow-build=builder"],
     ] {
         assert_ok(&nub(&pnp, &home, args), &args.join(" "));
+    }
+    let marks = files_named(&home, &["pnp-mark.txt"]);
+    assert!(!marks.is_empty(), "the approved postinstall should run");
+    for mark in marks {
+        assert_eq!(
+            std::fs::read_to_string(&mark).unwrap(),
+            "undefined",
+            "a global package's build must not load the caller's Plug'n'Play runtime"
+        );
     }
     assert_eq!(
         std::fs::read_to_string(pnp.join("yarn.lock")).unwrap(),
         "# yarn lockfile v1\n"
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn only_a_scratch_install_reads_the_project_registry_config() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    let home = user_home(&root, &registry);
+
+    // A Bun project whose `bunfig.toml` sends a scope to a registry nothing
+    // serves. A scope, because the user's own `registry` outranks a project's.
+    let bun = root.join("bun");
+    std::fs::create_dir_all(&bun).unwrap();
+    std::fs::write(
+        bun.join("package.json"),
+        r#"{"name":"bun-app","version":"1.0.0","packageManager":"bun@1.2.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        bun.join("bunfig.toml"),
+        "[install.scopes]\n\"@acme\" = \"http://127.0.0.1:9/\"\n",
+    )
+    .unwrap();
+
+    // `dlx` fetches from the project's registry, as `bunx` does. It runs
+    // first, so nothing is cached yet.
+    let scratch = nub(&bun, &home, &["dlx", "@acme/tool"]);
+    let stderr = String::from_utf8_lossy(&scratch.stderr);
+    assert!(
+        !scratch.status.success() && stderr.contains("127.0.0.1:9"),
+        "dlx should fetch from the bunfig.toml registry: {stderr}"
+    );
+    // A global install reads the user's config alone.
+    assert_ok(&nub(&bun, &home, &["add", "-g", "@acme/tool"]), "add -g");
 
     let _ = std::fs::remove_dir_all(&root);
 }

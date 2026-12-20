@@ -696,8 +696,8 @@ pub(crate) struct EngineSession {
     /// The resolved working directory the session ran in (after `--dir`). The
     /// install family writes the virgin `devEngines` stamp relative to it.
     pub(crate) cwd: PathBuf,
-    /// Built by [`engine_session_detached`]: the command installs or links into
-    /// a directory nub owns, never the project at `cwd`, so the install
+    /// Built by [`engine_session_global_install`] or [`engine_session_scratch`]:
+    /// the command installs or links into a directory nub owns, never the project at `cwd`, so the install
     /// family's post-steps that write the project (the engine stamp, the
     /// release-age exclusions, the Vite compat files) skip.
     pub(crate) detached: bool,
@@ -760,30 +760,48 @@ pub(crate) fn engine_session_ci(dir: Option<&Path>) -> Result<EngineSession> {
     )
 }
 
-/// [`engine_session`] for commands that install or link into a directory nub
-/// owns rather than the CWD project: the TRANSIENT families (`nubx`/`dlx`,
-/// plain `exec` dlx-fallback, `create`), which fetch into a scratch project,
-/// and the GLOBAL forms of `add`/`remove`/`update` (one install dir per global
-/// package), bare `link` and `unlink -g` (the global-links registry).
+/// [`engine_session`] for the GLOBAL forms of `add`/`remove`/`update` (one
+/// install dir per global package), bare `link` and `unlink -g` (the
+/// global-links registry): commands that install or link into a directory nub
+/// owns rather than the CWD project.
 ///
-/// pnpm runs both shapes with no root project manifest and no workspace
-/// (`globalAdd.ts` and `dlx.ts` pass `rootProjectManifest: undefined`,
-/// `workspaceDir: undefined`), and so does this session: the CWD project's
-/// identity is never resolved, so a multi-lockfile, contradicted or Plug'n'Play
-/// project cannot block the command; its `overrides`/`packageExtensions` are not
-/// the override sources (the engine applies whatever source is registered to
-/// every manifest it installs, the scratch and global ones included); and the
-/// embedder defaults are a fresh Nub directory's, with no project scanned. The
-/// Node that runs lifecycle scripts still follows the CWD, as it would for any
-/// package manager a shell standing there runs.
-pub(crate) fn engine_session_detached(dir: Option<&Path>) -> Result<EngineSession> {
+/// pnpm runs a global install with no root project manifest and no workspace
+/// (`globalAdd.ts` passes `rootProjectManifest: undefined`, `workspaceDir:
+/// undefined`), and so does this session: the CWD project's identity is never
+/// resolved, so a multi-lockfile, contradicted or Plug'n'Play project cannot
+/// block the command; its `overrides`/`packageExtensions` are not the override
+/// sources (the engine applies whatever source is registered to every manifest
+/// it installs, the global one included); and the embedder defaults are a fresh
+/// Nub directory's, with no project scanned. The registry config is the one a
+/// run from a fresh directory reads, user and global rc only, as npm reads no
+/// project config in global mode. The Node that runs lifecycle scripts still
+/// follows the CWD, as it would for any package manager a shell there runs, but
+/// without the caller's Plug'n'Play loader.
+pub(crate) fn engine_session_global_install(dir: Option<&Path>) -> Result<EngineSession> {
     engine_session_inner(
         dir,
         ConfigScopeNoise::Silent,
         IdentityStrictness::Lenient,
         VirtualStoreLocality::Default,
         ProjectInstallConfig::Ignore,
-        SessionTarget::Detached,
+        SessionTarget::Global,
+    )
+}
+
+/// [`engine_session_global_install`] for the TRANSIENT families (`nubx`/`dlx`,
+/// plain `exec` dlx-fallback, `create`), which fetch into a scratch project.
+/// Detached the same way, with one difference: the scratch install keeps the
+/// CWD project's registry config, as `npx`, `pnpm dlx` and `bunx` do (the
+/// engine copies the project `.npmrc` into the scratch project for the same
+/// reason).
+pub(crate) fn engine_session_scratch(dir: Option<&Path>) -> Result<EngineSession> {
+    engine_session_inner(
+        dir,
+        ConfigScopeNoise::Silent,
+        IdentityStrictness::Lenient,
+        VirtualStoreLocality::Default,
+        ProjectInstallConfig::Ignore,
+        SessionTarget::Scratch,
     )
 }
 
@@ -825,7 +843,7 @@ pub(crate) fn engine_session_quiet(dir: Option<&Path>) -> Result<EngineSession> 
 /// ambiguity guard remains for the mutating install family (writes the
 /// lockfile) and the project-graph readers above (see [`engine_session_quiet`]).
 /// A global-scope command that INSTALLS (`add -g`) takes
-/// [`engine_session_detached`] instead: this session still derives its defaults
+/// [`engine_session_global_install`] instead: this session still derives its defaults
 /// and override sources from the CWD project, which is what `nub config` should
 /// report and what a global install must not inherit.
 pub(crate) fn engine_session_global(dir: Option<&Path>) -> Result<EngineSession> {
@@ -884,13 +902,16 @@ enum ProjectInstallConfig {
     Ignore,
 }
 
-/// Whether the CWD project shapes the session at all. `Detached` is
-/// [`engine_session_detached`]: no identity, no project override sources, a
-/// fresh Nub directory's defaults.
+/// What the session installs into. `Global` ([`engine_session_global_install`])
+/// and `Scratch` ([`engine_session_scratch`]) are detached from the CWD
+/// project: no identity, no project override sources, a fresh Nub directory's
+/// defaults, no project Plug'n'Play loader. Only `Scratch` keeps the project's
+/// registry config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionTarget {
     Project,
-    Detached,
+    Global,
+    Scratch,
 }
 
 fn engine_session_inner(
@@ -938,9 +959,13 @@ fn engine_session_inner(
     // snapshot here; the ordinary CLI routes have already initialized theirs,
     // making this call an inert OnceLock read on those paths.
     crate::cli::initialize_config_snapshot(false, false)?;
-    engine_brand_preflight();
+    if target == SessionTarget::Global {
+        apply_engine_config_policy_for(SessionTarget::Global);
+    } else {
+        engine_brand_preflight();
+    }
     let cwd = std::env::current_dir()?;
-    let detached = target == SessionTarget::Detached;
+    let detached = target != SessionTarget::Project;
     let detected = if detached {
         None
     } else {
@@ -1021,7 +1046,7 @@ fn engine_session_inner(
     // share one source. Closes the ABI bug where dep build scripts (node-gyp)
     // compiled against ambient Node instead of the project's. Default-empty
     // overlay when augmentation can't engage ⇒ behavior preserved.
-    apply_lifecycle_augmentation(&cwd)?;
+    apply_lifecycle_augmentation(&cwd, detached)?;
     if let Some(extra) = LIFECYCLE_ENV_EXTRA.get() {
         let extra = extra.clone();
         aube_util::update_engine_context(move |c| c.env_overlay.extend(extra));
@@ -1896,7 +1921,7 @@ fn lifecycle_ua_product(
         .unwrap_or_else(|_| "?".to_string());
     let declared = match target {
         SessionTarget::Project => nub_core::pm::resolve::declared_pm_raw(cwd),
-        SessionTarget::Detached => None,
+        SessionTarget::Global | SessionTarget::Scratch => None,
     };
     compose_lifecycle_ua(declared, detected.map(|d| d.kind), &node_version)
 }
@@ -2086,7 +2111,7 @@ fn lifecycle_node_anchor(cwd: &Path) -> PathBuf {
 /// (behavior preserved) when augmentation can't be computed (compat /
 /// re-entrant / broken install); the resolved Node *version* is published to the
 /// engine either way. Called once per command from [`engine_session`].
-fn apply_lifecycle_augmentation(cwd: &Path) -> Result<()> {
+fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
     if LIFECYCLE_NODE_FROM_PATH.load(std::sync::atomic::Ordering::Relaxed) {
         return apply_lifecycle_path_node(cwd);
     }
@@ -2114,7 +2139,9 @@ fn apply_lifecycle_augmentation(cwd: &Path) -> Result<()> {
     let mut runtime = crate::project_config::runtime_config()?;
     let runtime_node_options = crate::cli::lifecycle_node_options(&mut runtime, &node)?;
     let runtime_json = crate::cli::runtime_config_json(&runtime)?;
-    let pnp_ctx = nub_core::pnp::detect(cwd);
+    // A detached install's packages are not the caller's Yarn project, so its
+    // dependency scripts must not load that project's Plug'n'Play runtime.
+    let pnp_ctx = (!detached).then(|| nub_core::pnp::detect(cwd)).flatten();
     let Some(mut aug) = nub_core::node::spawn::compute_augmentation_env(
         &nub_binary,
         node.version.clone(),
@@ -2481,6 +2508,14 @@ fn ensure_engine_config_policy() {
 /// sets the config-surface fields of the engine context for the cwd's project.
 /// Returns the surface for the caller's warnings.
 fn apply_engine_config_policy() -> ConfigSurface {
+    apply_engine_config_policy_for(SessionTarget::Project)
+}
+
+/// [`apply_engine_config_policy`] for a session target. A global install
+/// belongs to no project, so it takes the surface a run from a fresh directory
+/// gets: user and global rc, and none of the config the CWD project keeps for
+/// its own installs (its Bun or Yarn registries, its pnpm major's rules).
+fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     // Static identity FIRST, before anything reads project state or branding.
     // The whole compile-time profile — name, `nub/<ver>` UA, `nub.lock`
     // canonical lockfile, `["nub"]`/`["pnpm"]` detection names, and the five
@@ -2531,10 +2566,13 @@ fn apply_engine_config_policy() -> ConfigSurface {
     // is engine-free (plain manifest/lockfile-presence reads): ONE walk up the
     // tree, ONE `current_dir()` read (see [`resolve_config_surface`]).
     let cwd = std::env::current_dir().ok();
-    let surface = cwd
-        .as_deref()
-        .map(resolve_config_surface)
-        .unwrap_or(ConfigSurface::PnpmOrFresh);
+    let surface = match target {
+        SessionTarget::Global => ConfigSurface::NubIdentity(cwd.clone().unwrap_or_default()),
+        SessionTarget::Project | SessionTarget::Scratch => cwd
+            .as_deref()
+            .map(resolve_config_surface)
+            .unwrap_or(ConfigSurface::PnpmOrFresh),
+    };
     let read_branded_pnpm_config = matches!(surface, ConfigSurface::PnpmOrFresh);
     let pnpm_v11_incumbent = cwd
         .as_deref()

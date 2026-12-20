@@ -602,10 +602,10 @@ fn wire_global_bin_path(code: i32) {
 
 /// The session for a verb with a global form. The global form installs or links
 /// into a directory nub owns, so the CWD project must not shape it
-/// ([`super::engine_session_detached`]).
+/// ([`super::engine_session_global_install`]).
 fn session_for(global: bool, dir: Option<&Path>) -> Result<EngineSession> {
     if global {
-        super::engine_session_detached(dir)
+        super::engine_session_global_install(dir)
     } else {
         super::engine_session(dir)
     }
@@ -951,8 +951,9 @@ fn run_dlx(typed: &str, args: &[String]) -> Result<i32> {
         return Ok(0);
     }
     // Transient fetch-and-run into a scratch project (see
-    // `engine_session_detached`): the CWD project neither blocks nor shapes it.
-    let session = super::engine_session_detached(globals.dir.as_deref())?;
+    // `engine_session_scratch`): the CWD project neither blocks nor shapes it,
+    // beyond the registry config `npx` would read there too.
+    let session = super::engine_session_scratch(globals.dir.as_deref())?;
     // NOTE: on child failure the engine propagates the child's exit code via
     // std::process::exit — control does not return here on that path. Output
     // flags quiet the fetch; the run tool's own output is preserved (the
@@ -1000,11 +1001,11 @@ pub fn run_dlx_for_nubx(
         clx::progress::set_output(clx::progress::ProgressOutput::Text);
     }
     let verb = nubx_dlx_args(bin, args, flags);
-    // Transient fetch-and-run (see `engine_session_detached`): `nubx <tool>`
+    // Transient fetch-and-run (see `engine_session_scratch`): `nubx <tool>`
     // fetches a throwaway package and runs it, so a multi-lockfile project must
     // not raise ERR_NUB_LOCKFILE_AMBIGUOUS, the way npm/pnpm/bun's npx/dlx/bunx
     // don't, and the project's overrides do not apply.
-    let session = super::engine_session_detached(None)?;
+    let session = super::engine_session_scratch(None)?;
     // `Ok` = fetched + ran (the tool's own code via Ok(Some(code)), success via
     // Ok(None)); `Err` = the fetch/install failed before the tool ran. We surface
     // the Err's report exactly as `finish_code` would, but also report the
@@ -1058,8 +1059,8 @@ fn run_create(typed: &str, args: &[String]) -> Result<i32> {
         return Ok(0);
     }
     // Transient: `nub create` chains into dlx (fetch the create-* package and
-    // run it), so it takes dlx's detached session.
-    let session = super::engine_session_detached(globals.dir.as_deref())?;
+    // run it), so it takes dlx's scratch session.
+    let session = super::engine_session_scratch(globals.dir.as_deref())?;
     // The engine maps the template to its create-* package (foo → create-foo,
     // @scope/foo → @scope/create-foo) and chains into dlx; like dlx, on child
     // failure the engine propagates the exit code via std::process::exit.
