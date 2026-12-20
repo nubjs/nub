@@ -734,8 +734,11 @@ mod tests {
         assert_eq!(find("HEAD").as_deref(), Some("1111111"));
         assert_eq!(find("refs/heads/main").as_deref(), Some("2222222"));
         assert_eq!(find("pull/7/head").as_deref(), Some("3333333"));
-        // A tag beats a branch of the same name, by its peeled commit.
-        assert_eq!(find("v1.0.0").as_deref(), Some("5555555"));
+        // A tag beats a branch of the same name, by the commit it points
+        // at, however the tag is spelled.
+        for want in ["v1.0.0", "tags/v1.0.0", "refs/tags/v1.0.0"] {
+            assert_eq!(find(want).as_deref(), Some("5555555"), "{want}");
+        }
         assert_eq!(find("main").as_deref(), Some("2222222"));
         assert_eq!(find("missing"), None);
     }

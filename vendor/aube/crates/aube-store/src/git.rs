@@ -185,17 +185,19 @@ pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Er
 /// The commit `want` names in `git ls-remote` output, looked up in
 /// pnpm's order: the ref exactly as advertised (`HEAD`,
 /// `refs/heads/main`), then under `refs/` (`pull/1/head`), then a tag,
-/// its peeled commit before the tag object, then a branch.
+/// then a branch.
 pub(crate) fn find_ref(refs: &str, want: &str) -> Option<String> {
-    let lookup = |name: &str| {
+    let advertised = |name: &str| {
         refs.lines().find_map(|line| {
             let (sha, advertised) = line.split_once('\t')?;
             (advertised.trim() == name).then(|| sha.trim().to_string())
         })
     };
+    // An annotated tag is advertised as the tag object, then as `<ref>^{}`
+    // the commit it points at, which is what a checkout lands on.
+    let lookup = |name: &str| advertised(&format!("{name}^{{}}")).or_else(|| advertised(name));
     lookup(want)
         .or_else(|| lookup(&format!("refs/{want}")))
-        .or_else(|| lookup(&format!("refs/tags/{want}^{{}}")))
         .or_else(|| lookup(&format!("refs/tags/{want}")))
         .or_else(|| lookup(&format!("refs/heads/{want}")))
 }
