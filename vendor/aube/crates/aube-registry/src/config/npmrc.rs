@@ -55,7 +55,14 @@ fn parse_npmrc_inner(
 
         if let Some((key, value)) = line.split_once('=') {
             let key = maybe_substitute_env(key.trim(), expand_env);
-            let value = maybe_substitute_env(strip_matched_quotes(value.trim()), expand_env);
+            let value = value.trim();
+            let unquoted = strip_matched_quotes(value);
+            let value = if unquoted.len() == value.len() {
+                strip_inline_comment(value)
+            } else {
+                unquoted.to_string()
+            };
+            let value = maybe_substitute_env(&value, expand_env);
             entries.push((key, value));
         }
     }
@@ -69,6 +76,29 @@ fn maybe_substitute_env(value: &str, expand_env: bool) -> String {
     } else {
         value.to_string()
     }
+}
+
+/// npm's `ini` reading of an unquoted value: an unescaped `;` or `#` starts
+/// a comment, so `registry=https://r.example/ # mirror` is the URL alone,
+/// while `\;`, `\#` and `\\` stand for the character itself.
+fn strip_inline_comment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ';' | '#' => break,
+            '\\' => match chars.next() {
+                Some(next @ ('\\' | ';' | '#')) => out.push(next),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => out.push('\\'),
+            },
+            _ => out.push(c),
+        }
+    }
+    out.trim_end().to_string()
 }
 
 /// Strip a single layer of matched surrounding `"` or `'` from `value`.
