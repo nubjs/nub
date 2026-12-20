@@ -224,6 +224,10 @@ fn read_ledger(path: &std::path::Path) -> BTreeMap<String, Entry> {
 /// Atomic write so a concurrent reader never sees a half-written ledger:
 /// serialize to a sibling temp file, then rename into place.
 fn write_ledger(path: &std::path::Path, ledger: &BTreeMap<String, Entry>) -> std::io::Result<()> {
+    // A recorded consent is a standing grant for every later run, so a test or
+    // development build may not leave one in the user's real cache.
+    aube_util::host_guard::check_persistent_write(path, "dlx consent ledger")
+        .map_err(std::io::Error::other)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

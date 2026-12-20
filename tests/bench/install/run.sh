@@ -27,6 +27,9 @@ REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=tests/bench/install/provenance.sh
 source "$SCRIPT_DIR/provenance.sh"   # bench_env_json / bench_inject_env
+# shellcheck source=tests/lib/host-guard.sh
+source "$REPO_ROOT/tests/lib/host-guard.sh"
+require_disposable_host "the install benchmark installs real registry packages with nub, pnpm, bun and npm"
 DEFAULT_NUB="$REPO_ROOT/target/release/nub"
 NUB="${NUB:-$DEFAULT_NUB}"
 FIXTURE_DIR="$REPO_ROOT/tests/bench/install/fixtures"
@@ -37,6 +40,9 @@ TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 TRASH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bench-trash-$$-XXXXXX")"
 cleanup_trash() { rm -rf "$TRASH_DIR" 2>/dev/null || true; }
 trap cleanup_trash EXIT
+# Every tool's stores and config live in a sandboxed HOME. Before the npmrc
+# exports below, which this would otherwise unset.
+sandbox_user_env "$TRASH_DIR/sandbox"
 
 # Empty npmrc so a host ~/.npmrc can't redirect fetches (e.g. custom registry=).
 EMPTY_NPMRC="$TRASH_DIR/empty.npmrc"

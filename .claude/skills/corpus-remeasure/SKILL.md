@@ -101,6 +101,6 @@ Read the cell **one rung below the winner** — that is where the reason lives. 
 
 **Use it for** a hypothesis about one package, verifying a harness or nub fix on a real runner, or getting cell logs for a package whose artifact expired (30-day retention).
 
-**Not for** running the corpus — that is the self-dispatching queue chain (`chain=true`). Not for local iteration either: build nub locally and run `harness/search.mjs` directly against a `/tmp` fixture when the question does not need a specific OS.
+**Not for** running the corpus — that is the self-dispatching queue chain (`chain=true`). When the question does not need a specific OS, run `harness/search.mjs` inside a builder adhoc script (`nub scripts/remote-build.ts --job adhoc --script <file> --detach`) with HOME and every XDG dir sandboxed. **Never run `search.mjs` or any corpus cell on the dev Mac**: it installs registry packages and executes their lifecycle scripts, including an unjailed control arm.
 
 **Related:** `harness/divergence-scan.mjs` finds packages whose grant disagrees across OSes and ranks them — the usual source of the hypothesis you are about to test.

@@ -16,6 +16,9 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+# shellcheck source=tests/lib/host-guard.sh
+source "$REPO_ROOT/tests/lib/host-guard.sh"
+require_disposable_host "the 4-way install benchmark installs real registry packages with nub, bun, pnpm and npm"
 DEFAULT_NUB="$REPO_ROOT/target/release/nub"
 NUB="${NUB:-$DEFAULT_NUB}"
 case "$NUB" in /*) ;; *) NUB="$(cd "$(dirname "$NUB")" && pwd)/$(basename "$NUB")" ;; esac
@@ -71,6 +74,8 @@ ensure_fresh_nub
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nub-4way-XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+# Every tool's stores and config live in a sandboxed HOME.
+sandbox_user_env "$WORK/sandbox"
 for t in nub bun pnpm npm; do cp -R "$FIX" "$WORK/$t"; done
 
 # A fixture ships every lockfile; each tool must install from its OWN. Strip the

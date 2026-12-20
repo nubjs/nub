@@ -884,6 +884,11 @@ export CARGO_TARGET_DIR="$HOME/.cargo-shared-target"
 # npm-registry crawl that only release.yml's dedicated \`primer\` job performs. This is why
 # the tool had never completed a clippy or test run.
 cd ~/src
+# A builder is disposable: a fresh spot VM with no developer credentials and no user files.
+# Debug nub builds refuse to download packages or runtimes unless the host says so
+# (crates/nub-host-guard), so the test suite and ad-hoc scripts need this marker here, and
+# only here: the guard ignores it on macOS.
+export __NUB_DISPOSABLE_HOST=1
 # A lint/test gate ships nothing, so it opts out of the vendored-runtime requirement exactly as
 # ci.yml's clippy job does. Same reasoning as the placeholder addon staged below.
 export NUB_ALLOW_INCOMPLETE_RUNTIME=1

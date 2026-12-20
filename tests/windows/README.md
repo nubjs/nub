@@ -36,6 +36,8 @@ Vagrant, Parallels, and Hyper-V all expose snapshot/restore via CLI; use the mec
 
 ## Running the survey
 
+The survey fetches and runs registry packages (`nubx cowsay`, esbuild's postinstall), so it runs only on GitHub Actions or a disposable cloud VM on which `$env:__NUB_DISPOSABLE_HOST = "1"` is set, and exits 2 anywhere else. It points `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` and the XDG dirs at a sandbox under its work dir.
+
 ```powershell
 # On the Windows VM (PowerShell 5.1+)
 cd <repo>\tests\windows

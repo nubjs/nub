@@ -18,16 +18,20 @@ description: >-
   test invocations, and the exact CI cheap gates. SCOPE — the local loop is the
   EXCEPTION, not the default: a cold build, `clippy --all-targets
   --all-features`, a full `cargo test`, a `release` build or a multi-fixture
-  sweep goes OFF-HOST, via a CI-run test or the `remote-build` skill. This skill
-  covers only what must stay local — the ~5s warm rebuild you are actively
-  iterating against, and macOS-native checks.
+  sweep goes OFF-HOST, via a CI-run test or the `remote-build` skill, and any
+  test or fixture that installs packages, runs lifecycle scripts or another PM,
+  or writes PATH/profile/global state NEVER runs on the dev Mac (safety). This
+  skill covers only what may stay local — the ~5s warm rebuild you are actively
+  iterating against, and synthetic, offline macOS-native checks.
 metadata:
   internal: true
 ---
 
 # Building & testing nub
 
-**Before you build anything here: does this belong on the local box at all?** The default home for a build, a gate, or a test run is off-host — a committed test that CI runs, or an ephemeral spot VM via the `remote-build` skill (`--job clippy|test|adhoc --detach`, collected with `--attach`). What stays local is a rebuild of what this worktree has already built, while `scripts/build-status.sh` shows no other build compiling or queued, and macOS-native behavior. A cold build, `clippy --all-targets --all-features`, a full `cargo test`, a `release` build or a multi-fixture sweep goes remote unless you have a stated reason. See `AGENTS.md` → "Builds and tests go REMOTE by default".
+**Before you build anything here: does this belong on the local box at all?** The default home for a build, a gate, or a test run is off-host — a committed test that CI runs, or an ephemeral spot VM via the `remote-build` skill (`--job clippy|test|adhoc --detach`, collected with `--attach`). What stays local is a rebuild of what this worktree has already built, while `scripts/build-status.sh` shows no other build compiling or queued, and synthetic, offline macOS-native behavior. **Safety comes before load:** third-party code (registry or Verdaccio packages, lifecycle scripts, external projects, dlx, global installs, Node downloads, other PMs) runs only on the builder or in CI, and no test writes a real PATH, shell profile, global bin or user config on any host — "macOS-native", "a tight loop" or "the box is idle" never change that. A full `cargo test`, a multi-fixture sweep, or any test file that installs packages is therefore always remote; a cold build, `clippy --all-targets --all-features` or a `release` build goes remote unless you have a stated reason. See `AGENTS.md` → "Builds and tests go REMOTE by default" and "Third-party code and persistent writes never run on a developer machine".
+
+**Your dev build enforces this.** Every debug-assertion nub (`--profile fast`, `nub-dev`, `cargo run`, every `cargo test` build) carries a host guard: it refuses to write a persistent user location (shell profile, PATH dir, global package dir or bin, user config or credentials) outside the temp dir, and on the Mac refuses to download third-party code (tarballs, git deps, Node binaries, upgrades). A guard refusal in a local run means the run belongs off-host or needs `sandbox_user_env` (`tests/lib/host-guard.sh`) — never work around it, and never set `__NUB_DISPOSABLE_HOST` here.
 
 nub is a Rust workspace — `nub-cli`, `nub-core`, `nub-native` plus the vendored aube PM engine (`vendor/aube`, plain in-tree files, its own Cargo workspace, linked in-process as a library).
 
@@ -86,10 +90,12 @@ There is **no `nub build` command**.
 
 ## Step 3 — Run tests
 
+**Install-backed test files run on the builder, not here.** `install_engine`, `pm_verbs`, `info_engine`, `workspace_run`, `package_extensions`, `pm_publish_store_config` and the `*_config` files that seed a Verdaccio registry install real packages; run them as a `remote-build --job adhoc` script (or `--job test`), where the job's `__NUB_DISPOSABLE_HOST=1` lets the guarded debug build fetch. Locally, run only test files that stay offline and sandbox HOME. The invocations below are the same in either place.
+
 ```bash
 # A specific integration-test file (file stem under crates/nub-cli/tests/):
-cargo test -p nub-cli --test pm_verbs
-cargo test -p nub-cli --test install_engine
+cargo test -p nub-cli --test pm_verbs          # install-backed: inside a builder adhoc script
+cargo test -p nub-cli --test install_engine    # install-backed: inside a builder adhoc script
 
 # A single test by name substring (across the crate):
 cargo test -p nub-cli <substring>
@@ -115,7 +121,7 @@ cargo test -p nub-core
 # cargo test --manifest-path vendor/aube/Cargo.toml -p aube-resolver
 #   ^ WRONG from the repo root: resolves the crate but drops the pin.
 
-# Everything (slow):
+# Everything — builder only (`nub scripts/remote-build.ts --job test --detach`):
 cargo test          # or `make test`
 ```
 
@@ -161,7 +167,7 @@ Keep `--profile fast` on clippy — it is what CI's check and clippy jobs run an
 
 **The heavy gates run on a remote builder BY DEFAULT — local is the exception.** `cargo clippy --all-targets --all-features`, a full `cargo test`, and any cold build are what saturate the host when many worktrees are building (the bottleneck is disk churn on one APFS volume, not cores). The same tool also runs ad-hoc fixture probes off-box: `--job adhoc --script <file>` builds the fast-profile `nub` on the VM and runs your script against it (the `ad-hoc-test` skill). Run the gates off-box — `nub scripts/remote-build.ts --job clippy --detach`, then `--attach <vm-name>` to collect (the `remote-build` skill) — for a few cents each, with the byte-identical CI invocation. **Use `--detach`/`--attach`, not the plain foreground form**: a foreground run is SIGKILLed at the agent harness's timeout, which no handler can catch, so cleanup is skipped and the builder leaks until its server-side TTL. The `--profile fast` inner loop stays local. For a macOS binary, `nub scripts/mac-build.ts` builds natively on a real macOS runner and pulls the signed artifact back.
 
-Then run the full [pre-push local verification loop in AGENTS.md](../../../AGENTS.md). For the e2e probe loop, use the `ad-hoc-test` skill. Get it green locally and push ONCE.
+Then run the full [pre-push verification loop in AGENTS.md](../../../AGENTS.md). For the e2e probe loop, use the `ad-hoc-test` skill (a builder adhoc script). Get it green before pushing and push ONCE.
 
 ---
 

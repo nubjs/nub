@@ -28,6 +28,12 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh" || exit 2
+require_disposable_host "the compile augmentation harness installs react and reflect-metadata from the registry"
+# npm's cache, nub's caches (the compiled artifacts' cache root among them) and
+# anything an install script writes per user land in a scratch HOME.
+sandbox_user_env "$(mktemp -d "${TMPDIR:-/tmp}/nub-compile-augmentation-env.XXXXXX")"
 NUB="${NUB:?set NUB to the nub binary under test}"
 NODE_VERSION="${1:-26.5.0}"
 WORK="${WORK:-${TMPDIR:-/tmp}/nub-compile-augmentation}"

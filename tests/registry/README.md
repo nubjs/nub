@@ -4,7 +4,10 @@ A [Verdaccio](https://verdaccio.org) registry served from the committed `storage
 
 ## Run the tests against it
 
+On CI or the disposable builder only, never a developer machine: the registry serves real third-party packages, so `start.bash` refuses anywhere else (`tests/lib/host-guard.sh`). It runs the Verdaccio pinned in this directory's `package-lock.json` and never installs one globally.
+
 ```sh
+(cd tests/registry && npm ci)         # the pinned Verdaccio, as CI installs it
 source tests/registry/start.bash      # sets NUB_TEST_REGISTRY once the registry serves
 cargo test -p nub-cli --test package_extensions --test install_engine --test info_engine --test pm_verbs
 stop_registry
@@ -16,7 +19,7 @@ The conformance tight set uses the same variable: `NUB_TEST_REGISTRY=http://loca
 
 ## Add a package
 
-Every seeded version is checked against Socket's malware API first, so seeding needs `SOCKET_API_KEY`.
+Every seeded version is checked against Socket's malware API first, so seeding needs `SOCKET_API_KEY`. Seeding downloads from npm, so `seed.mts` and `resolve-fixtures.mts` also run only on CI or the disposable builder.
 
 ```sh
 cd tests/registry && npm ci

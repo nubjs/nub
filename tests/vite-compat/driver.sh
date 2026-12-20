@@ -30,9 +30,14 @@
 # floor and is what this script encodes.
 set -u
 
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh" || exit 2
+require_disposable_host "the Vite compat driver installs a scaffolded app's registry dependencies and runs its dev server and build"
+
 NUB="${NUB:-$HOME/.cache/nub/worktrees/vite-build-target/fast/nub}"
 proj="$1"; dev_cmd="$2"; build_cmd="$3"; port="$4"
 name="$(basename "$proj")"
+sandbox_user_env "$(mktemp -d "${TMPDIR:-/tmp}/nub-vite-compat.XXXXXX")"
 
 fail() { echo "FAIL[$name]: $*" >&2; }
 

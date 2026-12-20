@@ -47,7 +47,7 @@ pub(super) async fn run_global(
 ) -> miette::Result<()> {
     use crate::commands::global;
 
-    let mut layout = global::GlobalLayout::resolve()?;
+    let mut layout = global::GlobalLayout::resolve_for_write()?;
     let install_dir_raw = global::create_install_dir(&layout.pkg_dir)?;
 
     // Canonicalize both the install dir and the layout's pkg dir so the

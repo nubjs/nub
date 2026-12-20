@@ -39,9 +39,8 @@ on:
       - install.ps1
       - site/public/install.sh
       - site/public/install.ps1
-      - tests/installer/checksums.sh
-      - tests/installer/checksums.ps1
-      - tests/installer/stalls.test.mjs
+      - tests/installer/**
+      - tests/lib/**
       - .github/workflows/verify-install.yml
   pull_request:
     # PR CI is opt-in — request a run with `gh pr edit <n> --add-label ci`. Rationale: ci.yml.
@@ -51,9 +50,8 @@ on:
       - install.ps1
       - site/public/install.sh
       - site/public/install.ps1
-      - tests/installer/checksums.sh
-      - tests/installer/checksums.ps1
-      - tests/installer/stalls.test.mjs
+      - tests/installer/**
+      - tests/lib/**
       - .github/workflows/verify-install.yml
 
 concurrency:
@@ -107,12 +105,40 @@ jobs:
         run: pwsh -NoProfile -File tests/installer/checksums.ps1
       - name: Verify that a stalled download ends
         run: node --test tests/installer/stalls.test.mjs
+      # Every step below installs into a scratch profile under RUNNER_TEMP, and the
+      # checked-out install.ps1 records its User PATH edit in a scratch file (its
+      # __NUB_INSTALL_TEST_USER_PATH_FILE seam) instead of the registry. No step
+      # writes the runner's real profile or User PATH.
+      - name: Sandbox the user profile and User PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:RUNNER_TEMP "nub-install-home"
+          $local = Join-Path $root "AppData\Local"
+          $roaming = Join-Path $root "AppData\Roaming"
+          New-Item -ItemType Directory -Force -Path $local, $roaming | Out-Null
+          $pathFile = Join-Path $env:RUNNER_TEMP "nub-install-user-path.txt"
+          [System.IO.File]::WriteAllText($pathFile, "")
+          # The runner's real User PATH, raw: a read through [Environment] expands
+          # %USERPROFILE% with the sandboxed value, so later reads would differ.
+          $raw = (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          [System.IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP "nub-real-user-path.txt"), $raw)
+          @(
+            "USERPROFILE=$root"
+            "HOME=$root"
+            "LOCALAPPDATA=$local"
+            "APPDATA=$roaming"
+            "__NUB_INSTALL_TEST_USER_PATH_FILE=$pathFile"
+          ) | Add-Content -LiteralPath $env:GITHUB_ENV
       - name: Install via install.ps1 (the real `irm | iex` path)
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INSTALL_SOURCE: ${{ github.event.inputs.source || 'https://raw.githubusercontent.com/nubjs/nub/main' }}
           INSTALL_VERSION: ${{ github.event.inputs.version || 'latest' }}
+          # The fetched copy can predate the User PATH seam, so it must not touch
+          # PATH at all. The checked-out copy's PATH edit is checked further down.
+          NUB_NO_MODIFY_PATH: "1"
         run: |
           $ErrorActionPreference = "Stop"
           $src = $env:INSTALL_SOURCE
@@ -176,13 +202,18 @@ jobs:
             if (Test-Path -LiteralPath "$shims\$n.exe") { throw "installer created $n.exe, a shim the user never opted into" }
           }
           if (Test-Path -LiteralPath "$env:USERPROFILE\.nub\shims.lock") { throw "shim lock left behind" }
+      # The reinstall above ran the checked-out install.ps1 without NUB_NO_MODIFY_PATH,
+      # so its User PATH edit landed in the seam file.
       - name: PATH persisted for a brand-new shell
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $user = [Environment]::GetEnvironmentVariable("Path", "User")
-          if ($user -notlike "*\.nub\bin*") { throw "install.ps1 did not persist ~/.nub/bin to the User PATH" }
-          # Simulate a fresh terminal: resolve `nub` from the persisted registry PATH only.
+          $user = [System.IO.File]::ReadAllText($env:__NUB_INSTALL_TEST_USER_PATH_FILE)
+          if ($user -notlike "*\.nub\bin*") { throw "install.ps1 did not persist ~/.nub/bin to the User PATH: '$user'" }
+          $before = [System.IO.File]::ReadAllText((Join-Path $env:RUNNER_TEMP "nub-real-user-path.txt"))
+          $real = (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          if ($real -ne $before) { throw "install.ps1 wrote the runner's real User PATH: '$before' became '$real'" }
+          # Simulate a fresh terminal: resolve `nub` from the persisted User PATH only.
           $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + $user
           nub --version
 
@@ -195,6 +226,24 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
+      # install.sh edits $HOME's shell profile, so point HOME at a scratch dir with a
+      # synthetic .bashrc; the runner's real profile is never touched.
+      - name: Sandbox HOME
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/nub-install-home"
+          mkdir -p "$root/.config" "$root/.local/share" "$root/.cache" "$root/.local/state"
+          : > "$root/.bashrc"
+          {
+            echo "HOME=$root"
+            echo "ZDOTDIR=$root"
+            echo "XDG_CONFIG_HOME=$root/.config"
+            echo "XDG_DATA_HOME=$root/.local/share"
+            echo "XDG_CACHE_HOME=$root/.cache"
+            echo "XDG_STATE_HOME=$root/.local/state"
+            echo "SHELL=/bin/bash"
+          } >> "$GITHUB_ENV"
       - name: Install via install.sh (the real `curl | bash` path)
         shell: bash
         env:
@@ -231,12 +280,13 @@ jobs:
             exit 1
           fi
           "$nubx_path" --version
-      - name: PATH line written to a shell rc
+      - name: PATH line written to the sandboxed shell rc
         shell: bash
         run: |
           set -euo pipefail
-          grep -RqsE '\.nub/bin' "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile" "$HOME/.zshrc" \
-            || { echo "install.sh did not add ~/.nub/bin to any shell rc"; exit 1; }
+          case "$HOME" in "$RUNNER_TEMP"/*) ;; *) echo "HOME is not sandboxed: $HOME"; exit 1 ;; esac
+          grep -qxF 'export PATH="$HOME/.nub/bin:$PATH"' "$HOME/.bashrc" \
+            || { echo "install.sh did not add ~/.nub/bin to the sandboxed ~/.bashrc"; cat "$HOME/.bashrc"; exit 1; }
 
   musl:
     if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
@@ -254,6 +304,24 @@ jobs:
       # needs a `node` on PATH to report its version, same as a real musl user.
       - name: Tooling (bash, curl, tar, node)
         run: apk add --no-cache bash curl tar gzip nodejs
+      # Same scratch HOME as the sh job: the container's HOME is a mount the
+      # runner keeps between jobs, so install.sh must not write a profile there.
+      - name: Sandbox HOME
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/nub-install-home"
+          mkdir -p "$root/.config" "$root/.local/share" "$root/.cache" "$root/.local/state"
+          : > "$root/.bashrc"
+          {
+            echo "HOME=$root"
+            echo "ZDOTDIR=$root"
+            echo "XDG_CONFIG_HOME=$root/.config"
+            echo "XDG_DATA_HOME=$root/.local/share"
+            echo "XDG_CACHE_HOME=$root/.cache"
+            echo "XDG_STATE_HOME=$root/.local/state"
+            echo "SHELL=/bin/bash"
+          } >> "$GITHUB_ENV"
       - name: Install via install.sh
         shell: bash
         # No GITHUB_TOKEN auth here: the Alpine container runs as a non-Actions user

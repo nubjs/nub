@@ -9162,6 +9162,7 @@ fn upgrade_is_current(resolved: &str, running: &str, version_spec: &str) -> bool
 /// `sha256_hex`, and sidecar parsing — are individually exercised; the glue here
 /// is kept deliberately linear and small so its correctness is reviewable by eye.
 fn perform_selfowned_upgrade(install_dir: &Path, version_spec: &str) -> Result<()> {
+    aube_util::host_guard::check_persistent_write(install_dir, "nub install directory")?;
     let target = platform_target().ok_or_else(|| {
         anyhow::anyhow!(
             "nub upgrade: no published archive for this platform ({}/{}). \
@@ -11658,6 +11659,11 @@ fn run_pm_shim_install(args: &[String]) -> Result<i32> {
             ProfileOutcome::Manual { line } => println!(
                 "  PATH: no known shell profile to edit — add this line to your shell config:\n    {line}"
             ),
+            ProfileOutcome::Ephemeral { line } => println!(
+                "  PATH: {} is in the temporary directory, so no shell profile was edited\n  \
+                 for this session only, run:\n    {line}",
+                dir.display()
+            ),
         }
     }
 
@@ -11842,6 +11848,11 @@ fn run_node_shim_install(args: &[String]) -> Result<i32> {
             ),
             ProfileOutcome::Manual { line } => println!(
                 "  PATH: no known shell profile to edit — add this line to your shell config:\n    {line}"
+            ),
+            ProfileOutcome::Ephemeral { line } => println!(
+                "  PATH: {} is in the temporary directory, so no shell profile was edited\n  \
+                 for this session only, run:\n    {line}",
+                dir.display()
             ),
         }
     }

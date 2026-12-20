@@ -3,7 +3,8 @@
 # a root-owned 0o644 binary + a non-root runner. Builds a Linux image (root install,
 # drop to USER app, postinstall NOT run), then runs `nub` as the non-root user and
 # asserts ensureExecutable staged a user-owned 0o755 copy under ~/.cache/nub/bin/ and
-# exec'd it. Mirrors the canonical `npm i -g --ignore-scripts` container pattern.
+# exec'd it. Mirrors the canonical container pattern: npm's global install with
+# `--ignore-scripts`.
 #
 # Requires Docker (Linux containers). On a macOS/arm64 host the image runs as
 # linux/arm64 — fine, the heal is arch-independent.

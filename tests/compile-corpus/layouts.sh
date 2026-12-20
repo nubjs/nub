@@ -16,10 +16,17 @@
 # Usage: NUB=/path/to/nub tests/compile-corpus/layouts.sh [workdir]
 set -uo pipefail
 
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh" || exit 2
+require_disposable_host "the compile layouts harness installs native npm packages, with their install scripts"
+
 NUB="${NUB:?set NUB to the nub binary under test}"
 WORK="${1:-${TMPDIR:-/tmp}/nub-compile-layouts}"
 : "${NODE_PIN:=26.5.0}"
 pass=0; fail=0
+# `nub add` and any Node the compile provisions land in a sandboxed HOME.
+mkdir -p "$WORK"
+sandbox_user_env "$(cd "$WORK" && pwd)/.home"
 
 report() { # name result detail
   printf '%-22s %-6s %s\n' "$1" "$2" "${3:-}"

@@ -1,6 +1,6 @@
 ---
 name: benchmarking
-description: Comparative install-benchmarking methodology for nub vs npm/pnpm/bun — cold/warm protocol, genuine-cold cache isolation, load-robust measurement, and the anti-juicing honesty bar. Invoke (via the Skill tool) whenever you need to benchmark `nub install` against another package manager, produce or update the homepage/blog install numbers, or verify a perf claim before it ships. Encodes the hard-won gotchas: time setup OUTSIDE the measurement (hyperfine `--prepare`), the cache lives on DISK so env-var isolation is NOT trustworthy (bun ignores `BUN_INSTALL_CACHE_DIR`/`$HOME` — wipe the real path), VERIFY every cold is genuine via an offline-fails check, and only measure wall-clock on a quiet machine (gate on low load) with file counts as a load-independent cross-check. Pairs with `pm-perf-tracing` for the internal Rust phase decomposition.
+description: Comparative install-benchmarking methodology for nub vs npm/pnpm/bun — cold/warm protocol, genuine-cold cache isolation, load-robust measurement, and the anti-juicing honesty bar. Invoke (via the Skill tool) whenever you need to benchmark `nub install` against another package manager, produce or update the homepage/blog install numbers, or verify a perf claim before it ships. Encodes the hard-won gotchas: time setup OUTSIDE the measurement (hyperfine `--prepare`), the cache lives on DISK so env-var isolation is NOT trustworthy (bun ignores `BUN_INSTALL_CACHE_DIR`/`$HOME` — wipe the real path), VERIFY every cold is genuine via an offline-fails check, and only measure wall-clock on a quiet machine (gate on low load) with file counts as a load-independent cross-check. Install benches fetch third-party packages, so they run only on the builder VM or CI with HOME and every XDG dir sandboxed — never on the dev Mac. Pairs with `pm-perf-tracing` for the internal Rust phase decomposition.
 metadata:
   internal: true
 ---
@@ -11,9 +11,13 @@ Honest, reproducible **comparative install benchmarks** of `nub install` against
 
 Applies to: benchmarking against another PM, refreshing homepage/blog install numbers, verifying a perf claim before it ships. **A single non-genuine cell discredits the whole table.**
 
+## Where it runs: never on a developer machine
+
+An install bench downloads registry packages with four package managers, so it is third-party code: it runs only on a disposable host with no developer credentials — a builder adhoc script (`nub scripts/remote-build.ts --job adhoc --script <file> --detach`, as `tests/bench/runtime/` already does) or a dedicated CI runner. Never on the dev Mac, nor in a container or VM on it. Each tool runs under a fresh HOME and every XDG dir at a temp root (`sandbox_user_env` in `tests/lib/host-guard.sh`); redirecting only `XDG_*` or a cache-dir variable is not isolation. A macOS-specific number (clonefile, APFS) comes from a macOS CI runner, not the dev Mac. The harness entry point calls `require_disposable_host`.
+
 ## The tool: hyperfine
 
-`/opt/homebrew/bin/hyperfine` is the canonical timer. The load-bearing flag is `--prepare`, which runs setup BEFORE each timed run, untimed. **Never time setup.**
+`hyperfine` is the canonical timer (install it inside the bench script on the builder). The load-bearing flag is `--prepare`, which runs setup BEFORE each timed run, untimed. **Never time setup.**
 
 ```sh
 # COLD: empty the tool's REAL cache + wipe node_modules before each run (untimed), then time the install.
@@ -46,7 +50,7 @@ A "cold" run is only cold if the tool's real on-disk cache is gone. Setting a ca
 
 | tool | real cache path | clear command for cold |
 |---|---|---|
-| nub | its store (`NUB_CACHE_DIR` + `XDG_DATA_HOME`/`XDG_CACHE_HOME`) | `rm -rf "$NUB_CACHE_DIR" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"` |
+| nub | its store (`NUB_CACHE_DIR` + `XDG_DATA_HOME`/`XDG_CACHE_HOME`, all under the sandboxed HOME) | `rm -rf "$NUB_CACHE_DIR" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"` — only ever the sandbox paths `sandbox_user_env` set |
 | npm | `~/.npm/_cacache` (or `--cache <dir>`) | `rm -rf <cache>` (the `--cache` dir you pass) |
 | pnpm | `pnpm store path` (or `--store-dir <dir>`) | `rm -rf <store>` (or `pnpm store prune`) |
 | **bun** | **`bun pm cache`** = the real `~/.bun/install/cache` | **`rm -rf "$(bun pm cache)"`** — env vars do NOT relocate it |
@@ -62,7 +66,7 @@ After wiping a cache, an `--offline` install MUST FAIL. A pass means the cache w
 | npm | `rc≠0`, cache-miss error | FAIL → genuine |
 | bun | if `bun install --offline` SUCCEEDS → cache NOT cleared → bun cold is NOT genuine |
 
-A true bun cold needs a clean container, or wiping the user's real cache (destructive — don't, unless in Docker).
+A true bun cold needs a clean container or a throwaway builder VM, where the passwd home bun resolves belongs to the disposable host. Never wipe a real user's cache.
 
 ## Apples-to-apples isolation
 
@@ -73,8 +77,8 @@ A true bun cold needs a clean container, or wiping the user's real cache (destru
 
 ## Load discipline — measure only on a quiet machine
 
-- **Check the load average before measuring and only proceed when the machine is quiet.** A dedicated quiet box or a CI runner near zero load is ideal for anything that will be published.
-- **On a shared dev host, WAIT for load to fall below a threshold — don't measure above it.** A practical gate is a 1-minute load average under ~40 (pick a threshold the machine actually reaches; below ~5 is ideal on a dedicated box). Poll, wait, then run; abort and retry if it spikes mid-run.
+- **Check the load average before measuring and only proceed when the machine is quiet.** A dedicated builder VM or a CI runner near zero load is the venue; a shared dev host is not one, because install benches never run there.
+- **Gate on a threshold the box actually reaches** (below ~5 on a dedicated VM). Poll, wait, then run; abort and retry if it spikes mid-run.
 - **Report the load that held during the run** alongside the numbers.
 - **File counts and store-entry counts are exact and load-independent** — a robust cross-check, and the clearest way to tell the dedup story. They complement a properly-measured time, not replace it.
 
@@ -95,7 +99,7 @@ Reach for this first — exact, reproducible, immune to load.
 - The homepage cites the WARM number because it is the honest, reproducible one.
 - A single non-genuine cell discredits the whole table. When in doubt, exclude the cell and say why.
 
-## Process hygiene (this runs on the maintainer's machine)
+## Process hygiene
 
 Short-lived install/measurement processes reap themselves. The hazard is a **long-lived process a bench starts and forgets**:
 
@@ -104,7 +108,7 @@ Short-lived install/measurement processes reap themselves. The hazard is a **lon
 
 ## Reference template
 
-`/tmp/cs-bench-final.sh` is a working 4-tool harness (nub / npm / bun / pnpm) — per-tool isolated cache dirs, `--ignore-scripts` for all, interleaved round-robin order, `node_modules` wiped before every run, median/spread helpers. Read its structure before hand-rolling a new one; adapt the cache paths and fixture, keep the protocol.
+`tests/bench/install/` (`run-4way.sh`, `run-warm-gvs.sh`) is the committed 4-tool harness (nub / npm / bun / pnpm) — per-tool isolated cache dirs, `--ignore-scripts` for all, interleaved round-robin order, `node_modules` wiped before every run. Read its structure before hand-rolling a new one, run it inside a builder adhoc script, and check that it sandboxes HOME as well as the XDG dirs before trusting its isolation.
 
 ## Internal decomposition
 

@@ -920,5 +920,6 @@ yarn.lock
 !crates/nub-native/.cargo
 !docs/content/docs
 !tests/docker-smoke
+!tests/lib
 !vendor/aube/.cargo
 ### finished auto generated using `untracked`

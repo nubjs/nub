@@ -217,6 +217,7 @@ aube-scripts = { path = "crates/aube-scripts", version = "2" }
 aube-workspace = { path = "crates/aube-workspace", version = "2" }
 aube-semver = { path = "crates/aube-semver", version = "2" }
 aube-util = { path = "crates/aube-util", version = "2" }
+nub-host-guard = { path = "../../crates/nub-host-guard" }
 
 [profile.dev]
 debug = 1

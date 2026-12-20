@@ -22,6 +22,10 @@ pub mod version_management;
 pub mod windows_security;
 pub mod workspace;
 
+/// The host guard, re-exported for crates that reach it only through nub-core
+/// (the launcher).
+pub use nub_host_guard as host_guard;
+
 /// The platform's PATH-list separator: `;` on Windows, `:` elsewhere (A9). The
 /// standard library exposes no constant for this — only `env::join_paths` /
 /// `env::split_paths` use it internally — so it's named once here for the

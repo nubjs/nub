@@ -11,6 +11,12 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 FIXTURE_DIR="$REPO_ROOT/tests/bench/install/fixtures"
 NUB="${NUB:-$REPO_ROOT/target/release/nub}"
+# shellcheck source=tests/lib/host-guard.sh
+source "$REPO_ROOT/tests/lib/host-guard.sh"
+require_disposable_host "regenerating the bench lockfiles installs real registry packages with pnpm and nub"
+SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/nub-bench-gen-XXXXXX")"
+trap 'rm -rf "$SANDBOX"' EXIT
+sandbox_user_env "$SANDBOX"
 
 echo "=== Regenerating simple fixture lockfile ==="
 (
