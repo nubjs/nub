@@ -491,13 +491,16 @@ pub fn resolve_dep_edge(name: &str, tail: &str, contains: impl Fn(&str) -> bool)
 /// - `git+ssh://git@host/user/repo.git[#ref]`
 /// - `git://host/user/repo.git[#ref]`
 /// - `https://host/user/repo.git[#ref]` (only when ending in `.git`)
+/// - `https://github.com/user/repo[/tree/ref]`, `https://gitlab.com/group/repo`,
+///   `https://bitbucket.org/user/repo` (a hosted repo's web address, see
+///   [`hosted_web_git_url`]) → `https://host/…/repo.git`
 /// - `user@host:path[.git][#ref]` (scp-form, only for github.com / gitlab.com /
 ///   bitbucket.org — matches pnpm 11 behavior, where unknown SCP hosts are
 ///   treated as local paths) → `ssh://user@host/path[.git]`
-/// - `github:user/repo[#ref]` → `https://github.com/user/repo.git`
-/// - `gitlab:user/repo[#ref]` → `https://gitlab.com/user/repo.git`
-/// - `bitbucket:user/repo[#ref]` → `https://bitbucket.org/user/repo.git`
-/// - `user/repo[#ref]` (bare GitHub shorthand, npm/pnpm compat)
+/// - `github:user/repo[.git][#ref]` → `https://github.com/user/repo.git`
+/// - `gitlab:user/repo[.git][#ref]` → `https://gitlab.com/user/repo.git`
+/// - `bitbucket:user/repo[.git][#ref]` → `https://bitbucket.org/user/repo.git`
+/// - `user/repo[.git][#ref]` (bare GitHub shorthand, npm/pnpm compat)
 ///   → `https://github.com/user/repo.git`
 ///
 /// Returns `None` for any specifier that doesn't look like a git URL,
@@ -530,11 +533,6 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
         format!("https://bitbucket.org/{}.git", strip_dot_git(path))
     } else if is_bare_transport && body.ends_with(".git") {
         body.to_string()
-    } else if let Some((url, tree_ref)) = hosted_web_git_url(body) {
-        if committish.is_none() {
-            committish = tree_ref;
-        }
-        url
     } else if is_bare_transport
         && committish
             .as_deref()
@@ -543,8 +541,18 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
         // Lockfile round-trip form: `specifier()` writes the stored
         // URL verbatim plus `#<sha>`. URLs that dropped the `git+`
         // prefix (and happen to lack `.git`) are disambiguated from
-        // plain tarball URLs by the 40-hex committish suffix.
+        // plain tarball URLs by the 40-hex committish suffix. Ahead of
+        // the hosted web-URL rewrite below: a lockfile edge must re-parse
+        // to the URL its package was keyed under, so
+        // `https://github.com/org/repo#<sha>` keeps its exact spelling.
         body.to_string()
+    } else if let Some((url, tree_ref)) = hosted_web_git_url(body) {
+        // As in hosted-git-info, a `/tree/<ref>` path names the ref and
+        // the fragment is a page anchor (`/tree/main#readme`).
+        if tree_ref.is_some() {
+            committish = tree_ref;
+        }
+        url
     } else if is_bare_github_shorthand(body) {
         // npm/pnpm bare GitHub shorthand: `user/repo` expands to
         // `github:user/repo`. Placed last so all explicit URL/scheme
@@ -571,11 +579,15 @@ fn strip_dot_git(path: &str) -> &str {
 /// `/<group>[/<subgroup>…]/<repo>` without `/-/` or `/archive.tar.gz`, and
 /// Bitbucket `/<user>/<repo>` without a `/get/` archive, both over https only.
 /// Anything else (`/tarball/…`, `/archive/…`, codeload) stays a tarball.
-/// One deliberate divergence: GitLab's `/api/…` routes (the documented
-/// `/api/v4/projects/<id>/repository/archive?sha=<ref>` download) stay a
-/// tarball. hosted-git-info lets them through, so pnpm runs `git ls-remote`
-/// on `…/archive.git` and fails; `api` is a reserved GitLab group name, so
-/// no repository lives there.
+/// Two deliberate divergences, where the GitLab and Bitbucket rules accept
+/// any path under a repository:
+/// - GitLab's `/api/…` routes (the documented
+///   `/api/v4/projects/<id>/repository/archive?sha=<ref>` download) stay a
+///   tarball. pnpm runs `git ls-remote` on `…/archive.git` and fails; `api` is
+///   a reserved GitLab group name, so no repository lives there.
+/// - A path naming a tarball (a Bitbucket Downloads `…/downloads/<file>.tgz`)
+///   stays a tarball, where pnpm clones the repository it sits under.
+///
 /// Returns the clone URL and, for GitHub's `/tree/<ref>`, that ref.
 fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
     let (rest, https) = match body.strip_prefix("https://") {
@@ -584,10 +596,14 @@ fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
     };
     let (host, path) = rest.split_once('/')?;
     let host = host.to_ascii_lowercase();
-    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let host = HostedGitHost::from_domain(host.strip_prefix("www.").unwrap_or(&host))?;
+    if !https && host != HostedGitHost::GitHub {
+        return None;
+    }
     let path = path.split_once('?').map_or(path, |(p, _)| p);
-    let (domain, owner, repo, tree_ref) = match host {
-        "github.com" => {
+    let names_tarball = LocalSource::path_looks_like_tarball(Path::new(path));
+    let (owner, repo, tree_ref) = match host {
+        HostedGitHost::GitHub => {
             let mut segs = path.split('/');
             let (owner, repo) = (segs.next()?, segs.next()?);
             let tree_ref = match segs.next() {
@@ -595,31 +611,38 @@ fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
                 Some("tree") => segs.next().filter(|r| !r.is_empty()).map(str::to_string),
                 Some(_) => return None,
             };
-            ("github.com", owner.to_string(), repo, tree_ref)
+            (owner, repo, tree_ref)
         }
-        "gitlab.com" if https => {
-            if path.starts_with("api/") || path.contains("/-/") || path.contains("/archive.tar.gz")
+        HostedGitHost::GitLab => {
+            if path.contains("/-/")
+                || path.contains("/archive.tar.gz")
+                || path.starts_with("api/")
+                || names_tarball
             {
                 return None;
             }
             let (owner, repo) = path.rsplit_once('/')?;
-            ("gitlab.com", owner.to_string(), repo, None)
+            (owner, repo, None)
         }
-        "bitbucket.org" if https => {
+        HostedGitHost::Bitbucket => {
             let mut segs = path.split('/');
             let (owner, repo) = (segs.next()?, segs.next()?);
-            if segs.next() == Some("get") {
+            if segs.next() == Some("get") || names_tarball {
                 return None;
             }
-            ("bitbucket.org", owner.to_string(), repo, None)
+            (owner, repo, None)
         }
-        _ => return None,
     };
     let repo = strip_dot_git(repo);
     if owner.is_empty() || repo.is_empty() {
         return None;
     }
-    Some((format!("https://{domain}/{owner}/{repo}.git"), tree_ref))
+    let hosted = HostedGit {
+        host,
+        owner: owner.to_string(),
+        repo: repo.to_string(),
+    };
+    Some((hosted.https_url(), tree_ref))
 }
 
 /// pnpm's `correctUrl`: in `ssh://git@host:owner/repo.git` the colon starts an
@@ -932,9 +955,7 @@ fn parse_scp_url(body: &str) -> Option<String> {
     // pnpm 11 only resolves SCP-form as hosted Git for the three known
     // providers; other hosts (e.g. `git@example.com:foo/bar.git`) are
     // treated as local paths, and `host:path` without a user errors.
-    if !matches!(host, "github.com" | "gitlab.com" | "bitbucket.org") {
-        return None;
-    }
+    HostedGitHost::from_domain(host)?;
     Some(format!("ssh://{user}@{host}/{path}"))
 }
 
@@ -1146,6 +1167,34 @@ mod tests {
         assert_eq!(round_url, "https://host/user/repo");
         assert_eq!(round_committish.as_deref(), Some(sha));
         assert_eq!(round_subpath, None);
+
+        // Whatever URL a git package is stored under, a lockfile edge names
+        // it by `specifier()`, and that must hash back to the package's own
+        // key or the edge dangles. A hosted repo cloned over HTTPS (private,
+        // or with a subpath) keeps a URL without `.git`.
+        for url in [
+            "https://github.com/org/private",
+            "http://github.com/org/private",
+            "https://github.com/org/private.git",
+            "ssh://git@github.com/org/private.git",
+            "https://gitlab.com/group/sub/repo.git",
+        ] {
+            for subpath in [None, Some("packages/a".to_string())] {
+                let source = LocalSource::Git(GitSource {
+                    url: url.to_string(),
+                    committish: None,
+                    resolved: sha.to_string(),
+                    integrity: None,
+                    subpath,
+                });
+                assert_eq!(
+                    shared_local_dep_path("dep", &source.specifier()),
+                    Some(source.dep_path("dep")),
+                    "{}",
+                    source.specifier()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1283,6 +1332,10 @@ mod tests {
             git("https://github.com/kevva/is-negative/tree/main"),
             (repo.clone(), Some("main".into()))
         );
+        assert_eq!(
+            git("https://github.com/kevva/is-negative/tree/main#readme"),
+            (repo.clone(), Some("main".into()))
+        );
         assert_eq!(git("kevva/is-negative.git"), (repo.clone(), None));
         assert_eq!(git("github:kevva/is-negative.git"), (repo, None));
         assert_eq!(
@@ -1300,6 +1353,8 @@ mod tests {
             "https://gitlab.com/group/repo/-/archive/v1/repo-v1.tar.gz",
             "https://gitlab.com/api/v4/projects/123/repository/archive?sha=v1",
             "https://bitbucket.org/user/repo/get/v1.tar.gz",
+            "https://bitbucket.org/user/repo/downloads/repo-1.0.0.tgz",
+            "https://gitlab.com/group/repo/uploads/0123abcd/pkg-1.0.0.tgz",
             "http://gitlab.com/group/repo",
             "https://github.com/user",
         ] {
