@@ -51,6 +51,7 @@ permissions:
   contents: read
   issues: write
   actions: read  # each reported workflow's latest main verdict, before closing the issue
+  checks: read  # a cancelled run's job annotations, which tell a timeout from a superseded run
 
 # Serialize so two failing workflows finishing together can't both create the
 # tracking issue (the find-or-create below is read-then-write, not atomic). `queue: max`
@@ -63,11 +64,12 @@ concurrency:
 
 jobs:
   report:
-    # `skipped` and `cancelled` are not signal: main's CI concurrency group is
-    # cancel-in-progress, so a merge burst routinely cancels superseded runs. A
-    # pull-request run is not trunk either, but `branches: [main]` matches a fork PR
-    # opened from the fork's own main branch, so it is excluded by event.
-    if: ${{ github.event.workflow_run.event != 'pull_request' && (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'success') }}
+    # `skipped` is not signal, and neither is a superseded `cancelled`: main's CI
+    # concurrency group is cancel-in-progress, so a merge burst routinely cancels runs.
+    # A job that ran past its `timeout-minutes` also ends `cancelled`, so the step tells
+    # the two apart. A pull-request run is not trunk either, but `branches: [main]`
+    # matches a fork PR opened from the fork's own main branch, so it is excluded by event.
+    if: ${{ github.event.workflow_run.event != 'pull_request' && contains(fromJSON('["failure", "success", "cancelled"]'), github.event.workflow_run.conclusion) }}
     runs-on: ubuntu-latest
     steps:
       - name: File / update / resolve the trunk-red tracking issue
@@ -79,9 +81,38 @@ jobs:
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
           SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         shell: bash
         run: |
           set -euo pipefail
+
+          # A job past its `timeout-minutes` and a job a newer push superseded both end
+          # `cancelled`; only the timeout leaves GitHub's "exceeded the maximum execution
+          # time" annotation. Skipping every cancelled run hid a Windows test leg that timed
+          # out on main at 4c86f0c60. The jobs are this attempt's, because a re-run replaces
+          # the timed-out check in the run's check suite. A run whose jobs or annotations
+          # cannot be read counts as superseded, as every cancelled run did before, with a
+          # warning on this run.
+          timed_out=""
+          if [[ "$CONCLUSION" == "cancelled" ]]; then
+            unreadable="::warning::could not read the cancelled run's jobs; treating it as superseded"
+            cancelled_jobs=$(gh api --paginate \
+              "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "cancelled") | "\(.id)\t\(.name)"') \
+              || { echo "$unreadable"; exit 0; }
+            while IFS=$'\t' read -r job name; do
+              [[ -n "$job" ]] || continue
+              hit=$(gh api --paginate "repos/$REPO/check-runs/$job/annotations" \
+                --jq '.[] | select(.message | test("exceeded the maximum execution time")) | .message') \
+                || { echo "$unreadable"; exit 0; }
+              [[ -z "$hit" ]] || timed_out="${timed_out:+$timed_out, }$name"
+            done <<< "$cancelled_jobs"
+            if [[ -z "$timed_out" ]]; then
+              echo "cancelled, and no job ran past its time limit: superseded, not a verdict"
+              exit 0
+            fi
+          fi
 
           # The single open tracking issue, matched on exact title so this can
           # never collide with a human-filed issue that merely mentions CI.
@@ -153,7 +184,9 @@ jobs:
             exit 0
           fi
 
-          body="\`$WORKFLOW\` failed on main at \`$short\`.
+          detail="."
+          [[ -z "$timed_out" ]] || detail=": $timed_out timed out."
+          body="\`$WORKFLOW\` failed on main at \`$short\`$detail
 
           $RUN_URL
 
