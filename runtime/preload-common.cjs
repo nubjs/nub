@@ -1242,16 +1242,16 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
   // A user's `module.register` hooks run beneath these hooks from Node 24.12 and 25.2,
   // whose default step asks them synchronously; before then that step is a stub that
   // throws (`isAsyncLoaderSyncStub`). A `--loader` registers without the wrapped
-  // `module.register`, so its flag counts too, where Nub's hooks in the hook thread sit
-  // beneath it. Without those, Nub's hooks go in beneath the user's first `register()`.
+  // `module.register`, so its flag counts too. Where this preload does not run in the
+  // hook thread, Nub's hooks go in beneath the user's first `register()`, and a
+  // `--loader`, registered before any preload runs, has none beneath it.
   const asyncHooksReachable = !nodeHookComposeBroken();
   let loaderFlag;
   let nubBeneath = false;
   function asyncHooksBelow() {
     if (!asyncHooksReachable) return false;
-    if (!hookThreadArmed) return nubBeneath;
     loaderFlag ??= core.loaderFlagPresent();
-    return __userAsyncLoaderRegistered || loaderFlag;
+    return loaderFlag || (hookThreadArmed ? __userAsyncLoaderRegistered : nubBeneath);
   }
   installUserHookDetector(core);
   installUserAsyncLoaderDetector(hookThreadArmed || !asyncHooksReachable ? null : (register) => {
@@ -1468,7 +1468,16 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
   // compile it beneath the user's; TypeScript coming back means they never saw it, so
   // it compiles here.
   function fromAsyncLoadHooks(url, ext, context, nextLoad) {
-    const answer = nextLoad(url, { ...context, [core.MAIN_THREAD_LOAD]: { commonJsEmit } });
+    let answer;
+    try {
+      answer = nextLoad(url, { ...context, [core.MAIN_THREAD_LOAD]: { commonJsEmit } });
+    } catch (err) {
+      // With no Nub hooks beneath theirs (a `--loader` beside the runner's `--import`
+      // entry), what the user's hooks pass on reaches Node's own loader, which can't
+      // read `.tsx`.
+      if (err?.code !== "ERR_UNKNOWN_FILE_EXTENSION") throw err;
+      return core.loadTranspile(url, ext);
+    }
     const format = answer?.format;
     if (format === "commonjs" || format === "commonjs-sync") {
       // A hook that drops the source leaves Node to read the file, which for a file

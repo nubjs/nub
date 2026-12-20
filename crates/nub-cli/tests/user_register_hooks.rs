@@ -68,7 +68,8 @@ fn node_version(node: &Path) -> [u32; 2] {
 /// swaps, a `.cts` file Nub compiles to CommonJS, an extensionless specifier only Nub
 /// resolves, a `.ts` file under `"module": "commonjs"`, which must still compile to
 /// CommonJS when the hook thread compiles it, and a `.tsx` file, which Node's own loader
-/// can't read. `main.cts` requires a `.cts` file.
+/// can't read. `main.cts` requires a `.cts` file. `loader.mjs`, a `--loader`, answers
+/// `l.tsx` itself and passes `m.tsx` on, which `loaded.ts` imports.
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -100,6 +101,22 @@ export async function load(url, context, next) {
     write(root, "f.cts", "export const v: string = 'typed';\n");
     write(root, "w.ts", "export const w: string = 'typed';\n");
     write(root, "t.tsx", "export const t: string = 'typed';\n");
+    write(
+        root,
+        "loader.mjs",
+        r#"export async function load(url, context, next) {
+  if (url.endsWith("/l.tsx")) return { format: "module", source: "export const l = 'loader';", shortCircuit: true };
+  return next(url, context);
+}
+"#,
+    );
+    write(
+        root,
+        "loaded.ts",
+        "import { l } from './l.tsx';\nimport { m } from './m.tsx';\nconsole.log(l, m);\n",
+    );
+    write(root, "l.tsx", "export const l: string = 'typed';\n");
+    write(root, "m.tsx", "export const m: string = 'typed';\n");
     std::fs::create_dir(root.join("cjs")).unwrap();
     write(root, "cjs/package.json", "{}");
     write(
@@ -154,40 +171,28 @@ fn a_users_register_hooks_see_the_typescript_nub_compiles() {
             );
             continue;
         }
-        for (entry, expected) in [
+        for (hooks, entry, expected) in [
             (
+                ["--import", "./hook.mjs"],
                 "main.ts",
                 "edited edited swapped edited edited string edited edited\n",
             ),
-            ("main.cts", "edited typed\n"),
+            (["--import", "./hook.mjs"], "main.cts", "edited typed\n"),
+            (["--loader", "./loader.mjs"], "loaded.ts", "loader typed\n"),
         ] {
+            let [flag, hook] = hooks;
             let legs = [
                 (
                     "nub",
-                    run(
-                        &nub,
-                        node_dir.as_deref(),
-                        root,
-                        &["--import", "./hook.mjs", entry],
-                    ),
+                    run(&nub, node_dir.as_deref(), root, &[flag, hook, entry]),
                 ),
                 (
                     "the standalone runner's --require entry",
-                    run(
-                        &node,
-                        None,
-                        root,
-                        &[&runner, "--import", "./hook.mjs", entry],
-                    ),
+                    run(&node, None, root, &[&runner, flag, hook, entry]),
                 ),
                 (
                     "the standalone runner's --import entry",
-                    run(
-                        &node,
-                        None,
-                        root,
-                        &[&runner_import, "--import", "./hook.mjs", entry],
-                    ),
+                    run(&node, None, root, &[&runner_import, flag, hook, entry]),
                 ),
             ];
             for (how, out) in legs {

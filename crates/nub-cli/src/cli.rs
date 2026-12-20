@@ -4834,8 +4834,9 @@ fn validate_runtime_node_option(
 pub(crate) fn runtime_config_json(
     runtime: &crate::project_config::RuntimeConfig,
 ) -> Result<String> {
+    // JSON carries only UTF-8, and a path that isn't leaves the runtime to its own rule.
     let runtime = crate::project_config::RuntimeConfig {
-        cache_root: nub_core::node::discovery::cache_dir(),
+        cache_root: nub_core::node::discovery::cache_dir().filter(|root| root.to_str().is_some()),
         ..runtime.clone()
     };
     serde_json::to_string(&runtime).context("could not serialize the resolved runtime config")
