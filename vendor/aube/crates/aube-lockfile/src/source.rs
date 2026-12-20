@@ -861,7 +861,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         return (None, None);
     }
 
-    let mut fallback: Option<&str> = None;
+    let mut fallback: Option<std::borrow::Cow<'_, str>> = None;
     let mut preferred: Option<&str> = None;
     let mut unknown: Option<&str> = None;
     let mut subpath: Option<String> = None;
@@ -874,7 +874,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         // before the `=` split, which would otherwise cut `>=1.2.0` in
         // two and drop the selector.
         if part.starts_with("semver:") {
-            fallback.get_or_insert(part);
+            fallback.get_or_insert(part.into());
             continue;
         }
         // Try `key=value` first; fall back to `key:value` only for
@@ -893,8 +893,15 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
                 preferred.get_or_insert(value);
             }
             "tag" | "head" | "branch" => {
-                fallback.get_or_insert(value);
+                fallback.get_or_insert(value.into());
             }
+            // Yarn's spelling of the `semver:` selector.
+            "semver" => {
+                fallback.get_or_insert_with(|| format!("semver:{value}").into());
+            }
+            // Yarn's `workspace=<name>` picks a package inside the
+            // repository and names no ref, so the ref stays HEAD.
+            "workspace" => {}
             "path" => {
                 // Strip leading slashes (pnpm writes `path:/sub`) and
                 // reject any `..` / `.` component. Without this, a
@@ -918,7 +925,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
                 subpath = Some(trimmed.to_string());
             }
             "" => {
-                fallback.get_or_insert(value);
+                fallback.get_or_insert(value.into());
             }
             // Not a selector, so a ref whose name holds `=`: pnpm reads
             // anything but `semver:` and `path:` as the ref. Dropping it
@@ -930,10 +937,12 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         }
     }
 
-    (
-        preferred.or(fallback).or(unknown).map(ToString::to_string),
-        subpath,
-    )
+    let committish = match (preferred, fallback, unknown) {
+        (Some(commit), _, _) => Some(commit.to_string()),
+        (None, Some(selected), _) => Some(selected.into_owned()),
+        (None, None, unknown) => unknown.map(ToString::to_string),
+    };
+    (committish, subpath)
 }
 
 #[cfg(test)]
@@ -1208,8 +1217,23 @@ mod tests {
             let (_, committish, _) = parse_git_spec(spec).unwrap();
             assert_eq!(committish.as_deref(), Some("release=notes"), "{spec}");
         }
+        let (_, committish, _) = parse_git_spec("github:org/dep#release=notes&tag=v1.0.0").unwrap();
+        assert_eq!(committish.as_deref(), Some("v1.0.0"));
+    }
+
+    #[test]
+    fn yarn_selectors_are_read_as_yarn_reads_them() {
+        // `workspace=` names a package in the repository, not a ref, so
+        // a spec with no pin still resolves HEAD.
+        let (_, committish, subpath) =
+            parse_git_spec("github:org/dep#workspace=pkg&path:/packages/pkg").unwrap();
+        assert_eq!(committish, None);
+        assert_eq!(subpath.as_deref(), Some("packages/pkg"));
         let (_, committish, _) = parse_git_spec("github:org/dep#workspace=pkg&tag=v1.0.0").unwrap();
         assert_eq!(committish.as_deref(), Some("v1.0.0"));
+        // `semver=` is Yarn's spelling of `semver:`.
+        let (_, committish, _) = parse_git_spec("github:org/dep#semver=>=1.2.0 <2").unwrap();
+        assert_eq!(committish.as_deref(), Some("semver:>=1.2.0 <2"));
     }
 
     #[test]
