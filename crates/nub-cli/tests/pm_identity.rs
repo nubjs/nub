@@ -505,9 +505,11 @@ fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
         std::fs::write(dir.join(".yarnrc.yml"), yarnrc).unwrap();
         let (_, stderr, code) = run(&dir, &["install"]);
         assert_ne!(code, 0, "{yarnrc:?} must refuse the first install");
+        // Nothing pins a release, so the `yarn` on PATH is Yarn 1, which ignores
+        // `.yarnrc.yml`: the remedy pins Berry before it installs.
         assert!(
             stderr.contains("its .yarnrc.yml makes this a Yarn project")
-                && stderr.contains("yarn install")
+                && stderr.contains("    yarn set version stable\n    yarn install\n")
                 && stderr.contains("nub pm use nub"),
             "{yarnrc:?}: {stderr}"
         );
@@ -518,13 +520,13 @@ fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
             std::fs::read_to_string(dir.join("package.json")).unwrap(),
             manifest
         );
-        // A verb that never writes the project lockfile is not refused: bare
-        // `link` only registers the package in the global link registry.
         let (_, stderr, _) = run(&dir, &["update", "--latest", "is-number"]);
         assert!(
-            stderr.contains("yarn up is-number"),
+            stderr.contains("yarn set version stable\n    yarn up is-number"),
             "{yarnrc:?}: Berry's update is `yarn up`: {stderr}"
         );
+        // A verb that never writes the project lockfile is not refused: bare
+        // `link` only registers the package in the global link registry.
         if cfg!(unix) {
             let (_, stderr, code) = run(&dir, &["link"]);
             assert!(
@@ -533,6 +535,21 @@ fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
             );
         }
     }
+
+    // A committed `yarnPath` already runs Berry, so the remedy is the install alone.
+    let dir = project("yarnrc-yarnpath", manifest);
+    std::fs::create_dir_all(dir.join(".yarn/releases")).unwrap();
+    std::fs::write(dir.join(".yarn/releases/yarn-4.cjs"), "").unwrap();
+    std::fs::write(
+        dir.join(".yarnrc.yml"),
+        "yarnPath: .yarn/releases/yarn-4.cjs\n",
+    )
+    .unwrap();
+    let (_, stderr, code) = run(&dir, &["install"]);
+    assert!(
+        code != 0 && stderr.contains("    yarn install\n") && !stderr.contains("set version"),
+        "{stderr}"
+    );
 
     // `nub ci` from a member refuses before cleaning the root's tree.
     let dir = project(

@@ -1310,11 +1310,19 @@ fn refuse_fresh_yarn(verb: &str, session: &EngineSession, yarn_command: &str) ->
     let (cause, remedy) = if declared {
         ("this project declares yarn", yarn_command.to_string())
     } else {
+        // With nothing pinning a release, `yarn` is Yarn 1 (Corepack's default,
+        // or the npm-global install), which ignores `.yarnrc.yml` and writes a
+        // v1 lockfile. Classic's `set version` pins a Berry release first.
+        let pinned = nub_core::pm::resolve::committed_yarn_path(&detected.dir)
+            .is_some_and(|release| release.is_file());
+        let command = if pinned {
+            yarn_command.to_string()
+        } else {
+            format!("yarn set version stable\n    {yarn_command}")
+        };
         (
             "its .yarnrc.yml makes this a Yarn project",
-            format!(
-                "{yarn_command}\n  To make it a Nub project instead, run `nub pm use nub` first."
-            ),
+            format!("{command}\n  To make it a Nub project instead, run `nub pm use nub` first."),
         )
     };
     Err(yarn_gate_error(
