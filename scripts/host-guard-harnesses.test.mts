@@ -4,7 +4,8 @@
 // tests/lib/host-guard.mjs, so it refuses to run on a developer machine and runs
 // only on GitHub Actions or the cloud builder. Once gated, it must also point the
 // tools it starts at scratch user directories (sandbox_user_env / sandboxUserEnv),
-// because a builder's HOME is still a real one. A global install (`npm install -g`)
+// because a builder's HOME is still a real one; every gated file is held to that,
+// whether or not a marker names the tool. A global install (`npm install -g`)
 // is banned outright, because it writes the real global prefix on any host.
 //
 // The scan is textual and line-oriented on purpose: harnesses are shell scripts as
@@ -68,7 +69,7 @@ const GATE_CALL = /\b(require_disposable_host|disposable_host_or_explain|require
 const GATE_LIB = /lib\/host-guard\.(sh|mjs)/;
 // PowerShell has no shared library here; its inline check carries this marker.
 const PS1_GATE = "host-guard:require-disposable-host";
-const SANDBOX_CALL = /\b(sandbox_user_env|sandboxUserEnv)\b/;
+const SANDBOX_CALL = /\b(sandbox_user_env|sandbox_user_env_unless_set|sandboxUserEnv)\b/;
 const PS1_SANDBOX = "host-guard:sandbox-user-env";
 
 // Files that match a marker but fetch and run nothing third-party.
@@ -79,13 +80,18 @@ const UNGATED: Record<string, string> = {
   "tests/verb-dispatch/probe.mjs": "the only marker is a trailing comment naming `nubx --help`",
 };
 
-// Gated files that leave HOME alone, and why no tool they start writes the user's
-// PATH, profile, global bin or config.
+// Gated files that leave HOME alone, and why nothing they start writes the user's
+// directories.
 const UNSANDBOXED: Record<string, string> = {
   "tests/agent-sandbox/run.mjs": "runs nub inside agent sandboxes that make HOME read-only; their effect on the real HOME is what it records",
-  "tests/bench/windows-dispatch/run.sh": "installs only into the scratch npm prefix under RUNNER_TEMP that its workflow sets, and refuses any other",
+  "tests/aube-bats/run.sh": "aube's bats setup (vendor/aube/test/test_helper/common_setup.bash) gives every test a scratch HOME",
+  "tests/bench/windows-dispatch/run.sh": "its workflow points the user profile and the npm prefix at RUNNER_TEMP before the install, and run.sh refuses any other prefix",
   "tests/compile-native-islands/driver.mjs": "gives every nub it runs a scratch HOME and XDG dirs of its own",
+  "tests/docker-smoke/docker-smoke.sh": "every install runs inside a container it starts",
+  "tests/launcher/make-fixture.sh": "writes a fixture tree and a fake native under its destination; starts no tool",
   "tests/launcher/run-launcher-matrix.sh": "the markers are `nubx` in result labels; it runs the launcher against its own fixture tree",
+  "tests/pnp/docker-matrix.sh": "every install runs inside a container it starts",
+  "tests/registry/seed.mts": "downloads tarballs with fetch into the registry's storage; starts no tool",
   "tests/registry/start.bash": "starts Verdaccio from tests/registry/node_modules with the repo's config and storage; its curl calls probe localhost",
   "tests/vm/tart-vm.sh": "its one marker is a curl in a probe script that runs inside the guest VM",
   "vendor/aube/benchmarks/hermetic.bash": "gives each package manager it warms a scratch HOME of its own",
@@ -186,7 +192,7 @@ void test("every harness that fetches or runs third-party code calls the disposa
 });
 
 void test("every gated harness starts its tools with scratch user directories", () => {
-  const bare = hits.filter((f) => scans.get(f)?.gated && !scans.get(f)?.sandboxed && !(f in UNSANDBOXED));
+  const bare = files.filter((f) => scans.get(f)?.gated && !scans.get(f)?.sandboxed && !(f in UNSANDBOXED));
   assert.deepEqual(
     bare,
     [],
@@ -208,7 +214,7 @@ void test("every allowlist entry is still needed", () => {
   for (const [f, reason] of Object.entries(UNSANDBOXED)) {
     assert.ok(reason.length > 0, `${f}: give a reason`);
     const s = scans.get(f);
-    assert.ok(isHit(f) && s?.gated === true && s.sandboxed === false, `${f} no longer needs its UNSANDBOXED entry; remove it`);
+    assert.ok(s?.gated === true && s.sandboxed === false, `${f} no longer needs its UNSANDBOXED entry; remove it`);
   }
   for (const [f, reason] of Object.entries(GLOBAL_OK)) {
     assert.ok(reason.length > 0, `${f}: give a reason`);

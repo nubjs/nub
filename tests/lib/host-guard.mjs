@@ -110,6 +110,8 @@ export function sandboxUserEnv(root, base = process.env) {
   }
   env.npm_config_userconfig = path.join(home, ".npmrc");
   env.__NUB_HOST_GUARD = "1";
+  // Lets a shell harness this one drives see it is already sandboxed.
+  env.__NUB_SANDBOX_ROOT = root;
   // Off a disposable host, nub's shim dirs leave PATH: `node` or `npm` looked up by
   // name there is the installed nub, which downloads a runtime into the empty HOME.
   if (!isDisposableHost(base)) {

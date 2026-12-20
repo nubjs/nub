@@ -87,6 +87,7 @@ sandbox_user_env() {
     exit 2
   fi
   mkdir -p "$root/home" || exit 2
+  export __NUB_SANDBOX_ROOT="$root"
 
   # cargo and rustup locate themselves from HOME; pin them before it moves.
   if [ -z "${RUSTUP_HOME:-}" ] && [ -d "${HOME:-}/.rustup" ]; then export RUSTUP_HOME="$HOME/.rustup"; fi
@@ -129,4 +130,13 @@ sandbox_user_env() {
     IFS="$old_ifs"
     export PATH="$kept"
   fi
+}
+
+# sandbox_user_env, unless the caller already sandboxed this process: a harness
+# another harness drives keeps the scratch dirs it was handed (a matrix's shared
+# store, say), and still sandboxes itself when run directly. $1 names the mktemp
+# directory it creates otherwise.
+sandbox_user_env_unless_set() {
+  case "${HOME:-}/" in "${__NUB_SANDBOX_ROOT:-/nonexistent}"/home/*) return 0 ;; esac
+  sandbox_user_env "$(mktemp -d "${TMPDIR:-/tmp}/${1:-nub-sandbox}.XXXXXX")"
 }

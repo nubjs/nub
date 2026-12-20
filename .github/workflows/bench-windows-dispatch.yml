@@ -34,14 +34,21 @@ jobs:
           Expand-Archive hyperfine.zip -DestinationPath "$env:RUNNER_TEMP/hyperfine"
           "$env:RUNNER_TEMP/hyperfine/$dir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      # npm's global prefix moves to a scratch dir, so the install and the
-      # benchmark's launcher repair never touch the runner's own global bin.
-      - name: Scratch npm global prefix
+      # The user profile and npm's global prefix move to scratch dirs, so npm's
+      # cache and config, nub's caches, the install and the benchmark's launcher
+      # repair never touch the runner's own profile or global bin.
+      - name: Scratch user profile and npm global prefix
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/npm-global"
+          home="$RUNNER_TEMP/user-home"
+          mkdir -p "$RUNNER_TEMP/npm-global" "$home/AppData/Roaming" "$home/AppData/Local"
           prefix="$(cygpath -w "$RUNNER_TEMP/npm-global")"
-          echo "npm_config_prefix=$prefix" >> "$GITHUB_ENV"
+          {
+            echo "USERPROFILE=$(cygpath -w "$home")"
+            echo "APPDATA=$(cygpath -w "$home/AppData/Roaming")"
+            echo "LOCALAPPDATA=$(cygpath -w "$home/AppData/Local")"
+            echo "npm_config_prefix=$prefix"
+          } >> "$GITHUB_ENV"
           echo "$prefix" >> "$GITHUB_PATH"
 
       - name: Install nub from npm
