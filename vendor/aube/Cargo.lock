@@ -566,6 +566,7 @@ dependencies = [
  "blake3",
  "bytes",
  "foldhash",
+ "icu_normalizer",
  "libc",
  "reflink-copy",
  "reqwest",
