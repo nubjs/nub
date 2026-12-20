@@ -908,15 +908,12 @@ impl LockfileGraph {
                     // a direct dep, so a pnpm-generated lockfile shows
                     // `specifier: ">=3.0.5"` even though `package.json`
                     // still reads `^3.0.4`. Accept that as fresh when
-                    // the override resolution picks for this dependency
-                    // is the lockfile's recorded spec — otherwise any
+                    // the recorded spec is what an override that applies
+                    // to this dependency rewrites it to — otherwise any
                     // pnpm-written lockfile with overrides reads stale
                     // on every frozen install.
-                    if let Some(override_spec) = aube_util::overrides::pick_root_override_spec(
-                        &override_rules,
-                        name.as_str(),
-                        spec,
-                    ) && override_spec == *locked_spec
+                    if aube_util::overrides::root_override_specs(&override_rules, name, spec)
+                        .contains(locked_spec)
                     {
                         continue;
                     }
@@ -2320,9 +2317,18 @@ mod drift_tests {
             DriftStatus::Stale { .. }
         ));
         // Of two equally specific selectors that both apply, resolution
-        // records the last one's value.
-        let two = [("semver@>=7.5.0", "7.6.0"), ("semver@>=7.6.0", "7.7.0")];
+        // records the last in key order and pnpm the last declared, so
+        // either value is fresh.
+        let two = [
+            ("semver@>=7.0.0 <7.7.0", "7.6.0"),
+            ("semver@>=7.5.0 <8", "7.7.0"),
+        ];
         assert_eq!(drift(&two, "7.7.0", "^7.0.0"), DriftStatus::Fresh);
+        assert_eq!(drift(&two, "7.6.0", "^7.0.0"), DriftStatus::Fresh);
+        assert!(matches!(
+            drift(&two, "7.5.0", "^7.0.0"),
+            DriftStatus::Stale { .. }
+        ));
     }
 
     #[test]
