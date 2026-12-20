@@ -12,16 +12,21 @@ use std::process::Command;
 pub(crate) fn git_command() -> Command {
     let mut command = Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0");
-    // Unit tests run git with the user's and the system's config shut out,
-    // so a global hook, signing rule or `insteadOf` cannot decide a fixture.
-    // A global config path that does not exist reads as empty.
+    // Unit tests run git with no user, system or inherited command-scoped
+    // config, so a global hook, signing rule, `insteadOf` or
+    // `protocol.*.allow` cannot decide a fixture. HOME points at a directory
+    // that does not exist, and a missing config file reads as empty.
     #[cfg(test)]
-    command
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            std::env::temp_dir().join("aube-test-no-git-config/config"),
-        )
-        .env("GIT_CONFIG_NOSYSTEM", "1");
+    {
+        let home = std::env::temp_dir().join("git-tests-no-global-config");
+        command
+            .env("GIT_CONFIG_GLOBAL", home.join("config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_COUNT");
+    }
     command
 }
 
