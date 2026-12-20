@@ -599,22 +599,42 @@ impl LockfileGraph {
 
     /// Every dependency edge, required or optional, that names no package in the
     /// lockfile, as `(declaring dep_path, name, the edge's text)`: what a reader
-    /// keeps when it cannot resolve an edge.
+    /// keeps when it cannot resolve an edge. Only packages some importer reaches
+    /// count, through any section: Yarn 1 requests every section of every
+    /// workspace, `--production` included, and never looks at an entry nothing
+    /// requests, so a leftover entry's broken edge cannot fail its install.
     pub fn edges_without_entry(&self) -> Vec<(String, String, String)> {
+        let mut queue: Vec<&str> = self
+            .importers
+            .values()
+            .flatten()
+            .filter_map(|dep| self.packages.get_key_value(&dep.dep_path))
+            .map(|(key, _)| key.as_str())
+            .collect();
+        let mut seen: BTreeSet<&str> = queue.iter().copied().collect();
         let mut out = Vec::new();
-        for (dep_path, pkg) in &self.packages {
+        while let Some(dep_path) = queue.pop() {
+            let pkg = &self.packages[dep_path];
             if !locks_its_dependencies(pkg) {
                 continue;
             }
             for (name, tail) in &pkg.dependencies {
-                if locks_edge(pkg, name, tail)
-                    && crate::resolve_dep_edge(name, tail, |k| self.packages.contains_key(k))
-                        .is_none()
-                {
-                    out.push((dep_path.clone(), name.clone(), tail.clone()));
+                if !locks_edge(pkg, name, tail) {
+                    continue;
+                }
+                match crate::resolve_dep_edge(name, tail, |k| self.packages.contains_key(k)) {
+                    None => out.push((dep_path.to_string(), name.clone(), tail.clone())),
+                    Some(child) => {
+                        if let Some((key, _)) = self.packages.get_key_value(&child)
+                            && seen.insert(key.as_str())
+                        {
+                            queue.push(key.as_str());
+                        }
+                    }
                 }
             }
         }
+        out.sort();
         out
     }
 
@@ -3630,6 +3650,28 @@ mod required_entries_tests {
         assert!(
             reason.contains("gone@^2.0.0"),
             "reason must name it: {reason}"
+        );
+    }
+
+    /// Yarn 1 never requests an entry nothing reaches, so a leftover entry's
+    /// missing child is no hole; one in a dev-only subtree still is.
+    #[test]
+    fn only_a_reached_package_has_holes() {
+        let g = graph(
+            DepType::Dev,
+            vec![
+                package("root-dep", &[("mid", "1.0.0")]),
+                package("mid", &[("gone", "^2.0.0")]),
+                package("leftover", &[("absent", "^3.0.0")]),
+            ],
+        );
+        assert_eq!(
+            g.edges_without_entry(),
+            [(
+                "mid@1.0.0".to_string(),
+                "gone".to_string(),
+                "^2.0.0".to_string()
+            )]
         );
     }
 

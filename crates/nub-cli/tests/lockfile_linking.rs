@@ -1877,6 +1877,33 @@ fn an_offline_yarn_1_fill_reads_only_the_cache() {
     );
 }
 
+/// Yarn 1 installs only what the manifests request, so a leftover yarn.lock
+/// entry whose own dependency has no entry, and exists nowhere, stops nothing.
+#[test]
+fn a_leftover_yarn_1_entry_is_not_filled() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            source: "module.exports = 'parent'",
+            ..Default::default()
+        },
+        Package {
+            spec: "leftover@1.0.0",
+            dependencies: &["ghost@1.0.0"],
+            source: "module.exports = 'leftover'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0", "leftover@1.0.0"]);
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("parent"), "parent");
+    assert!(!project.dir.join("node_modules/leftover").exists());
+}
+
 /// Yarn installs none of a workspace member's own peers, but it links every
 /// workspace and hoists packages to the root, so the member reaches a peer that
 /// a workspace or the lockfile provides. The install links those into the
