@@ -42,13 +42,16 @@
 #     --no-rss             skip the peak-RSS measurement pass
 #     --save               write JSON results under results/ (default: temp dir)
 #
-# Requires: hyperfine, /usr/bin/time; target/release/nub built. Verdaccio is
-# auto-installed by hermetic.bash on first hermetic run (npm i -g verdaccio@6).
+# Requires: hyperfine, /usr/bin/time; target/release/nub built. The hermetic run
+# uses the repo-local Verdaccio from `npm ci` in tests/registry.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 # shellcheck source=tests/bench/install/provenance.sh
 source "$(cd "$(dirname "$0")" && pwd)/provenance.sh"   # bench_env_json / bench_inject_env
+# shellcheck source=tests/lib/host-guard.sh
+source "$REPO_ROOT/tests/lib/host-guard.sh"
+require_disposable_host "the cold-CAS benchmark installs real registry packages, through Verdaccio or the public registry"
 NUB="${NUB:-$REPO_ROOT/target/release/nub}"
 FIXTURE_DIR="$REPO_ROOT/tests/bench/install/fixtures"
 HERMETIC_BASH="$REPO_ROOT/vendor/aube/benchmarks/hermetic.bash"
@@ -90,6 +93,9 @@ cleanup() {
   rm -rf "$SCRATCH" 2>/dev/null || true
 }
 trap cleanup EXIT
+# A sandboxed HOME, which also holds hermetic.bash's registry cache. Before the
+# npmrc exports below, which this would otherwise unset.
+sandbox_user_env "$SCRATCH/sandbox"
 
 # Empty npmrc so a host ~/.npmrc (custom registry=, https-proxy=, etc.) can't
 # route tarball fetches away from the hermetic Verdaccio and break the run.

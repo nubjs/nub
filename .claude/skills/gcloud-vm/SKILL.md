@@ -15,6 +15,8 @@ keyward --reason "nub: list the VMs" -- \
 
 Set `ZONE` and `NAME` from the listing for an existing VM. For a new VM, choose the zone explicitly. Check local operator instructions before starting or stopping a shared instance.
 
+**Third-party code (registry packages, lifecycle scripts, external projects, dlx, other PMs, Node downloads) goes on a fresh VM created for the job and deleted after it**, never a standing shared instance whose disk outlives the run, and never the developer Mac. On such a throwaway Linux box, export `__NUB_DISPOSABLE_HOST=1` for the run so a debug nub's host guard allows the downloads; the guard still refuses persistent user-location writes outside the temp dir, so sandbox HOME and every XDG dir per fixture (`sandbox_user_env` in `tests/lib/host-guard.sh`). The marker has no effect on macOS and must never be set on a developer machine.
+
 ## Idle shutdown for interactive VMs
 
 A running instance cannot extend its time budget:

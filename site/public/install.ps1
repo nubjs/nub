@@ -315,11 +315,28 @@ if ($NoModifyPath -in @("1", "yes", "true", "on")) {
     exit 1
 }
 
-$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+# Reads the User PATH, or writes it when -Value is given. This exists for the
+# installer tests: they set __NUB_INSTALL_TEST_USER_PATH_FILE to a scratch file,
+# read and written in place of the registry, so a test run never edits the real
+# User PATH. It is not a user setting.
+function NubUserPath {
+    param([string] $Value)
+    $file = $env:__NUB_INSTALL_TEST_USER_PATH_FILE
+    $write = $PSBoundParameters.ContainsKey('Value')
+    if ($file) {
+        if ($write) { [System.IO.File]::WriteAllText($file, $Value); return }
+        if (Test-Path -LiteralPath $file) { return ([System.IO.File]::ReadAllText($file)).TrimEnd([char[]]"`r`n") }
+        return ""
+    }
+    if ($write) { [Environment]::SetEnvironmentVariable("Path", $Value, "User"); return }
+    return [Environment]::GetEnvironmentVariable("Path", "User")
+}
+
+$UserPath = NubUserPath
 # Compare against the exact segments rather than a substring match: a custom
 # NUB_INSTALL_DIR could be a substring of an unrelated existing entry.
 if (($UserPath -split ';') -notcontains $BinDir) {
-    [Environment]::SetEnvironmentVariable("Path", "$BinDir;$UserPath", "User")
+    NubUserPath -Value "$BinDir;$UserPath"
     $env:Path = "$BinDir;$env:Path"
     Write-Host "Added $BinDir to PATH" -ForegroundColor Green
 } else {

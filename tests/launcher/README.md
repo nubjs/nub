@@ -18,7 +18,7 @@ Neither heal depends on postinstall having run — that's the whole point.
 2. `run-launcher-matrix.sh [node-bin-dir ...]` runs every host scenario against fresh fixtures, once per Node version. With no args it sweeps `~/.nvm/versions/node/*`; pass explicit bin dirs to target versions (or a container's `/usr/local/bin`).
 3. `docker-non-owner.sh` builds a Linux image (root install → drop to non-root `USER app` → postinstall NOT run) and asserts the staged-copy fallback. This leg is **only** reproducible in a container.
 
-The fast inner loop while editing `launch.js`: `run-launcher-matrix.sh "$(dirname "$(command -v node)")"` (one Node, ~5s). Before trusting a result, sweep multiple Nodes and run the Docker leg.
+All three stage generated wrappers and executables on a temporary PATH, and the matrix runs up to 200 heals at once, so they run only in CI or on the disposable builder (`nub scripts/remote-build.ts --job adhoc --script <file>`) and exit 2 on a developer machine. One Node takes about 5s: `run-launcher-matrix.sh "$(dirname "$(command -v node)")"`. Before trusting a result, sweep multiple Nodes and run the Docker leg.
 
 ## The shim styles
 

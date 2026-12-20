@@ -12,10 +12,15 @@
 # Every measurement is also printed as one machine-readable `ROW {...}` line, so a chart generator
 # reads the run's output rather than numbers typed by hand (see .claude/skills/nub-charts).
 set -u
+# Runs at the synced repo root (the remote-build adhoc contract).
+. tests/lib/host-guard.sh || exit 2
+require_disposable_host "this benchmark downloads Node from nodejs.org and installs registry packages"
 echo "NUB_BIN=$NUB_BIN"; "$NUB_BIN" --version
 ARCH=$(uname -m); case "$ARCH" in x86_64) NA=x64;; aarch64|arm64) NA=arm64;; *) echo "unknown arch $ARCH"; exit 1;; esac
 NV=${NODE_VERSION:-v26.8.1}
 W=$(mktemp -d /tmp/acf.XXXX); cd "$W" || exit 1; pwd
+# npm and Node keep caches and config under HOME; keep them in the work dir.
+sandbox_user_env "$W/env"
 curl -fsSL "https://nodejs.org/dist/$NV/node-$NV-linux-$NA.tar.xz" -o node.tar.xz || exit 1
 mkdir n22 && tar -xJf node.tar.xz -C n22 --strip-components=1 || exit 1
 N22="$W/n22/bin"; "$N22/node" --version

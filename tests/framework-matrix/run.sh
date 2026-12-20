@@ -15,6 +15,13 @@
 # (HTTP status, build exit code) are load-INDEPENDENT — no wall-clock gating.
 set -u
 
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh" || exit 2
+require_disposable_host "a framework acceptance run installs the app's registry dependencies and runs its dev server and build"
+# matrix.sh hands in its shared sandbox (and, with --isolate-store, a store per
+# framework); run directly, this sandboxes itself.
+sandbox_user_env_unless_set nub-framework-matrix-env
+
 NUB="${NUB:?set NUB to the nub binary path}"
 name="$1"; proj="$2"; dev_cmd="$3"; build_cmd="$4"; preview_cmd="$5"; probe="${6:-}"
 

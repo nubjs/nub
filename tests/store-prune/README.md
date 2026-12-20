@@ -6,6 +6,8 @@ That last check is the point. A reviewer reads code and a unit test asserts on a
 
 ## The loop
 
+On CI or the disposable builder only, never a developer machine: the sweep's `nub install` fetches real packages, so the script exits 2 anywhere else (`tests/lib/host-guard.sh`).
+
 ```sh
 scripts/rust-build.sh build -p nub-cli --profile fast
 bash tests/store-prune/run-prune-sweep.sh target/fast/nub

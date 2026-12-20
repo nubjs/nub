@@ -5,18 +5,25 @@ description: >-
   Linux-specific sandbox, kernel, distro, architecture, package, or runtime
   behavior that Docker cannot reproduce faithfully. Selects persistent Lima
   for source-mounted iteration or ephemeral Tart for clean-image reproduction.
+  Local guests run on the developer Mac, so they take only synthetic, offline
+  probes of first-party code; anything that fetches or runs third-party code
+  goes to a Google Cloud VM (`remote-build`, `gcloud-vm`) or CI instead.
 metadata:
   internal: true
 ---
 
 # Linux VM testing
 
-Use a real VM only when the behavior depends on a Linux kernel or guest OS. Prefer Docker for userspace-only clean-cache/config experiments and `ci-adhoc-test` for unavailable architectures, distributions, or release-platform proof.
+Use a real VM only when the behavior depends on a Linux kernel or guest OS. Prefer containers for userspace-only clean-cache/config experiments (inside a builder script or CI when they fetch anything) and `ci-adhoc-test` for unavailable architectures, distributions, or release-platform proof.
 
 Two local backends serve different purposes:
 
 - Lima `landlock-vm`: persistent Ubuntu arm64 debugger with the host home mounted read-only.
 - Tart: disposable Ubuntu arm64 guest for clean-machine or alternate-image reproduction.
+
+## What a local guest may run
+
+**A local VM is not disposable infrastructure for third-party code.** It shares the Mac's network, and Lima as configured mounts the host home, so anything inside can read the developer's credentials (`~/.ssh`, `~/.npmrc`, tokens). Both backends take only **synthetic, offline probes of first-party code**: hand-written fixtures exercising kernel, Landlock, seccomp or syscall behavior, with no registry or Verdaccio packages, lifecycle scripts, external projects, dlx, global installs, Node downloads or other package managers. Those go to a Google Cloud VM — a `remote-build --job adhoc` script, or a fresh `gcloud-vm` box for kernel-level work — or to CI (AGENTS.md § Third-party code and persistent writes never run on a developer machine). Inside a guest, still point HOME and every XDG dir at a temp root (`sandbox_user_env` in `tests/lib/host-guard.sh`) for anything that could write PATH, a profile or a global dir. A guest is not marked disposable; never set `__NUB_DISPOSABLE_HOST` in one.
 
 ## Preflight
 
@@ -68,7 +75,7 @@ limactl shell landlock-vm -- bash -lc '
   cd "$dest"
   export CARGO_TARGET_DIR="$HOME/.cache/nub/linux-vm-target/<slug>"
   cargo build -p nub-cli --profile fast
-  cargo test -p nub-cli --test <test_stem>
+  cargo test -p nub-cli --test <test_stem>    # an offline test file only; install-backed suites go to remote-build
 ' _ "$PWD"
 ```
 
@@ -93,7 +100,7 @@ tests/vm/tart-vm.sh down <name>
 tests/vm/tart-vm.sh rm <name>
 ```
 
-Use a unique VM name. The `run` operation copies one script when `sshpass` is installed and otherwise streams its body; it does not copy a fixture tree or checkout. Fetch or copy multi-file fixtures deliberately. Finish a throwaway run with `rm`; `down` intentionally preserves the disk.
+Use a unique VM name. A Tart guest is disposable but still runs on the Mac, so the same first-party-only limit applies. The `run` operation copies one script when `sshpass` is installed and otherwise streams its body; it does not copy a fixture tree or checkout. Fetch or copy multi-file fixtures deliberately. Finish a throwaway run with `rm`; `down` intentionally preserves the disk.
 
 ## Evidence
 

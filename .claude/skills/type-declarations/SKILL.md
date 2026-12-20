@@ -89,10 +89,12 @@ Preserve the rest of the matrix:
 - `stepaside-dom` and `stepaside-stub` verify global-owner coexistence.
 - `negative-export` must fail only because YAML resolution and `reportError` disappear after `common.d.ts` is converted into a module.
 
-Run the fixture package through Nub against a freshly packed tarball. Do not rely on the checked-in `file:..` dependency for release verification: a package-manager content store may reuse an older local-package snapshot, which can hide or invent routing failures. The tarball workflow also proves the artifact users receive:
+Run the fixture package through Nub against a freshly packed tarball. Do not rely on the checked-in `file:..` dependency for release verification: a package-manager content store may reuse an older local-package snapshot, which can hide or invent routing failures. The tarball workflow also proves the artifact users receive. `nub install` here fetches TypeScript compilers (preview builds included) from the registry, so run it as a builder adhoc script (`nub scripts/remote-build.ts --job adhoc --script <file> --detach`, with `"$NUB_BIN"` in place of `nub`) or in CI, never on the dev Mac:
 
 ```bash
+. tests/lib/host-guard.sh; require_disposable_host "@nubjs/types tarball fixture"
 tmp=$(mktemp -d)
+sandbox_user_env "$tmp/env"           # HOME and every XDG dir under the temp root
 cp -R npm/nub-types "$tmp/nub-types"
 cd "$tmp/nub-types"
 nub pack --json

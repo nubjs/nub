@@ -537,7 +537,7 @@ fn manifest_present_deps(
 /// dir; if found, the whole install (hash symlink + physical dir + bins)
 /// is removed atomically.
 fn run_global(packages: &[String]) -> miette::Result<()> {
-    let layout = super::global::GlobalLayout::resolve()?;
+    let layout = super::global::GlobalLayout::resolve_for_write()?;
 
     let mut any_removed = false;
     for name in packages {

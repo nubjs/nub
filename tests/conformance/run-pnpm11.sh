@@ -16,8 +16,8 @@
 #   1. (Default) npx pnpm@latest-11 — runs the current pnpm 11.x release
 #      via npx, no global install required.  Works as long as npm is on PATH.
 #   2. (Explicit) PNPM11_BIN=<path> — use an already-installed binary.
-#   3. (Docker) PNPM11_USE_DOCKER=1 — pull node:22-slim, install pnpm 11
-#      inside, and run pnpm ops via `docker run`.  Fallback for environments
+#   3. (Docker) PNPM11_USE_DOCKER=1 — pull node:22-slim and run each pnpm 11
+#      op inside it via `docker run` + npx.  Fallback for environments
 #      where npm/npx is absent.  Skips silently if Docker daemon is unreachable.
 #
 # Usage:
@@ -37,6 +37,9 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh" || exit 2
+require_disposable_host "pnpm 11 conformance installs real registry packages and runs pnpm through npx or docker"
 
 # ── Host nub binary ──
 NUB_HOST="${1:-}"
@@ -62,15 +65,10 @@ if [ -z "${SANDBOX_ROOT:-}" ]; then
   SANDBOX_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/nub-pnpm11.XXXXXX")"
   CREATED_SANDBOX=1
 fi
-mkdir -p "$SANDBOX_ROOT/home" "$SANDBOX_ROOT/runs" "$SANDBOX_ROOT/logs"
+mkdir -p "$SANDBOX_ROOT/runs" "$SANDBOX_ROOT/logs"
 
 # Hermetic: redirect HOME + XDG like run.sh does.
-export HOME="$SANDBOX_ROOT/home"
-export XDG_DATA_HOME="$HOME/.local/share"
-export XDG_CACHE_HOME="$HOME/.cache"
-export XDG_CONFIG_HOME="$HOME/.config"
-export XDG_STATE_HOME="$HOME/.local/state"
-mkdir -p "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
+sandbox_user_env "$SANDBOX_ROOT"
 unset npm_config_default_lockfile_format NPM_CONFIG_DEFAULT_LOCKFILE_FORMAT 2>/dev/null || true
 
 # ── Resolve how to invoke pnpm 11 ──
@@ -155,7 +153,7 @@ pnpm11() {
         -v "$cwd:/fixture" \
         -w /fixture \
         "$DOCKER_IMAGE" \
-        bash -c "npm install -g pnpm@${PNPM11_VERSION} --quiet 2>&1 >/dev/null; pnpm $*"
+        bash -c "npx --yes pnpm@${PNPM11_VERSION} $*"
       ;;
   esac
 }

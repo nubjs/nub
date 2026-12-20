@@ -27,6 +27,7 @@ import { cpSync, mkdtempSync, rmSync, readFileSync, existsSync, realpathSync } f
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { argv, exit, stderr } from 'node:process'
+import { requireDisposableHost, sandboxUserEnv } from '../lib/host-guard.mjs'
 
 const HERE = import.meta.dirname
 const FIXTURES_DIR = join(HERE, '..', 'conformance', 'fixtures')
@@ -216,6 +217,8 @@ function resolveFixture(
   workDir: string,
 ): Set<Spec> | null {
   const proj = join(workDir, `${fixture}--${pm}`)
+  // Each package manager keeps its cache and config under a scratch HOME.
+  const env = sandboxUserEnv(join(workDir, 'user-env'))
   rmSync(proj, { recursive: true, force: true })
   cpSync(join(FIXTURES_DIR, fixture), proj, { recursive: true })
 
@@ -234,6 +237,7 @@ function resolveFixture(
         cwd: proj,
         stdio: 'pipe',
         encoding: 'utf8',
+        env,
       })
       if (result.status !== 0) return null
       return parseNpmLock(join(proj, 'package-lock.json'))
@@ -243,7 +247,7 @@ function resolveFixture(
         cwd: proj,
         stdio: 'pipe',
         encoding: 'utf8',
-        env: { ...process.env, CI: '1' },
+        env: { ...env, CI: '1' },
       })
       if (result.status !== 0) {
         // Retry without --no-optional (the platform-optional fixture needs
@@ -253,7 +257,7 @@ function resolveFixture(
           cwd: proj,
           stdio: 'pipe',
           encoding: 'utf8',
-          env: { ...process.env, CI: '1' },
+          env: { ...env, CI: '1' },
         })
       }
       if (result.status !== 0) return null
@@ -265,7 +269,7 @@ function resolveFixture(
         cwd: proj,
         stdio: 'pipe',
         encoding: 'utf8',
-        env: { ...process.env, BUN_INSTALL_CACHE_DIR: join(workDir, 'bun-cache') },
+        env: { ...env, BUN_INSTALL_CACHE_DIR: join(workDir, 'bun-cache') },
       })
       if (result.status !== 0) return null
       return parseBunLock(join(proj, 'bun.lock'))
@@ -273,6 +277,7 @@ function resolveFixture(
 }
 
 function main(): void {
+  requireDisposableHost('tests/registry/resolve-fixtures.mts resolves fixtures with npm, pnpm and bun against the public registry')
   const fixtures = argv.slice(2).filter(a => !a.startsWith('-'))
   if (fixtures.length === 0) {
     fixtures.push(...TIGHT_SET)

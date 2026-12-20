@@ -27,6 +27,8 @@ macOS arm64, 2026-08-22. The retry pass flipped 7 node, 1 nub, 4 bun, 2 deno and
 
 ## Reproduce it yourself
 
+Step 2 clones Node and fetches `node-gyp` through `npx`, so run this on the disposable builder (`nub scripts/remote-build.ts --job adhoc --script <file> --detach`) or in CI, never on a developer machine.
+
 ```sh
 # 1. Node 26.7.0 first on PATH (nub augments whatever Node it resolves).
 export PATH="$HOME/.nvm/versions/node/v26.7.0/bin:$PATH"; node --version   # v26.7.0

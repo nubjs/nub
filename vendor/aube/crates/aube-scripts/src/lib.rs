@@ -2186,6 +2186,13 @@ pub async fn run_dep_hook(
             _ => return Ok(false),
         },
     };
+    let package = match (manifest.name.as_deref(), manifest.version.as_deref()) {
+        (Some(name), Some(version)) => format!("{name}@{version}"),
+        (Some(name), None) => name.to_string(),
+        _ => package_dir.display().to_string(),
+    };
+    aube_util::host_guard::check_dependency_code(&format!("the {name} script of {package}"))
+        .map_err(|refusal| Error::Spawn(name.to_string(), refusal.to_string()))?;
     let chain = dep_bin_chain(package_dir, project_root, modules_dir_name);
     let mut bin_dirs: Vec<&Path> = Vec::with_capacity(chain.len() + tool_bin_dirs.len());
     bin_dirs.extend(chain.iter().map(PathBuf::as_path));

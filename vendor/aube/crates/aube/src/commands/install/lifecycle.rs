@@ -145,9 +145,15 @@ pub(super) async fn run_link_lifecycle_scripts(
             .iter()
             .any(|hook| link.manifest.scripts.contains_key(hook.script_name()))
     };
-    if !links.values().any(has_work) {
+    let Some(first) = links.values().find(|link| has_work(link)) else {
         return Ok(LinkLifecycleOutcome::default());
-    }
+    };
+    // A linked directory is dependency code although nothing was downloaded.
+    aube_util::host_guard::check_dependency_code(&format!(
+        "the lifecycle scripts of the linked directory {}",
+        first.spec
+    ))
+    .map_err(|refusal| miette!("{refusal}"))?;
     tracing::debug!("phase:link_lifecycle {} linked directories", links.len());
     let mut failed: std::collections::BTreeSet<std::path::PathBuf> =
         std::collections::BTreeSet::new();

@@ -4,8 +4,9 @@ Measures local binary dispatch overhead for `nub exec` / `nubx` against `pnpm ex
 
 ## Quick run
 
+On the disposable builder or CI only: `npm exec` and `bun x` fetch and run a registry package of the same name when the local `.bin` is missing, so `run-pure.sh` exits 2 on a developer machine (`tests/lib/host-guard.sh`).
+
 ```bash
-cd /path/to/dun
 cargo build --release -p nub-cli
 bash tests/bench/bin-runner/run-pure.sh
 ```

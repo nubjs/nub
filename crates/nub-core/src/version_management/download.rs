@@ -65,6 +65,15 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// to. `--retry-max-time` refuses that wait, but curl 8.14 to 8.23 then exit 0
 /// with nothing downloaded.
 pub fn run_curl(curl: &mut Command) -> std::io::Result<ExitStatus> {
+    // A `file://` source is a local copy (the release-asset test seam), not a
+    // download, so only a network URL meets the host guard.
+    if let Some(url) = curl
+        .get_args()
+        .filter_map(|arg| arg.to_str())
+        .find(|arg| arg.starts_with("https://") || arg.starts_with("http://"))
+    {
+        nub_host_guard::check_code_fetch("a release asset", url).map_err(std::io::Error::other)?;
+    }
     curl.args(["--connect-timeout", "30"])
         .args(["--speed-limit", "1", "--speed-time", "60"])
         .args(["--write-out", "%{http_code}"])
@@ -427,6 +436,7 @@ pub fn download_to_file_auth(
     auth: Option<&Auth>,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<String> {
+    nub_host_guard::check_code_fetch("a package or runtime archive", url)?;
     let client = client()?;
     let mut attempt = 0;
     loop {
@@ -516,6 +526,7 @@ pub fn download_and_extract_tar_xz(
     stage_parent: &Path,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(String, PathBuf)> {
+    nub_host_guard::check_code_fetch("a runtime archive", url)?;
     let client = client()?;
     let source_name = url.rsplit('/').next().unwrap_or(url).to_string();
     let mut attempt = 0;

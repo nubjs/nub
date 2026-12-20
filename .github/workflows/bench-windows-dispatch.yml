@@ -34,6 +34,30 @@ jobs:
           Expand-Archive hyperfine.zip -DestinationPath "$env:RUNNER_TEMP/hyperfine"
           "$env:RUNNER_TEMP/hyperfine/$dir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
+      # The user profile and npm's global prefix move to scratch dirs, so npm's
+      # cache and config, nub's caches, the install and the benchmark's launcher
+      # repair never touch the runner's own profile or global bin.
+      - name: Scratch user profile and npm global prefix
+        shell: bash
+        run: |
+          home="$RUNNER_TEMP/user-home"
+          mkdir -p "$RUNNER_TEMP/npm-global" "$home/AppData/Roaming" "$home/AppData/Local" \
+            "$home/.cache" "$home/.local/share" "$home/.config" "$home/.local/state"
+          prefix="$(cygpath -w "$RUNNER_TEMP/npm-global")"
+          {
+            echo "USERPROFILE=$(cygpath -w "$home")"
+            echo "APPDATA=$(cygpath -w "$home/AppData/Roaming")"
+            echo "LOCALAPPDATA=$(cygpath -w "$home/AppData/Local")"
+            # nub resolves its caches from XDG_* first, then the Known Folder
+            # profile, which ignores USERPROFILE.
+            echo "XDG_CACHE_HOME=$(cygpath -w "$home/.cache")"
+            echo "XDG_DATA_HOME=$(cygpath -w "$home/.local/share")"
+            echo "XDG_CONFIG_HOME=$(cygpath -w "$home/.config")"
+            echo "XDG_STATE_HOME=$(cygpath -w "$home/.local/state")"
+            echo "npm_config_prefix=$prefix"
+          } >> "$GITHUB_ENV"
+          echo "$prefix" >> "$GITHUB_PATH"
+
       - name: Install nub from npm
         shell: bash
         # The published CLI is what this benchmark measures, so it comes from the

@@ -3,12 +3,14 @@
 set -e # errexit
 set -u # nounset
 
-# Local end-to-end harness for install.sh. Each case runs the REAL installer
-# against a throwaway HOME/NUB_INSTALL_DIR sandbox (so it downloads the actual
-# latest release from GitHub — network required) and asserts the resulting on-disk
-# state: the binaries, the `.nub-receipt` marker, and the shell-profile edits for
-# each shell + the NUB_INSTALL_DIR / NUB_NO_MODIFY_PATH knobs. Cross-OS coverage of
-# the same paths runs in CI via .github/workflows/verify-install.yml.
+# End-to-end harness for install.sh. Each case runs the REAL installer against a
+# throwaway sandbox — HOME, every XDG dir, npm's config, NUB_INSTALL_DIR cleared
+# (tests/lib/host-guard.sh) — so it downloads the actual latest release from
+# GitHub, and asserts the resulting on-disk state: the binaries, the
+# `.nub-receipt` marker, and the shell-profile edits for each shell + the
+# NUB_INSTALL_DIR / NUB_NO_MODIFY_PATH knobs. Runs on GitHub Actions or the
+# disposable builder only. Cross-OS coverage of the same paths runs in CI via
+# .github/workflows/verify-install.yml.
 #
 # Usage: tests/installer/run.sh   (set TEST_CLEAN=0 to keep the sandbox for debugging)
 
@@ -17,6 +19,10 @@ case "$(dirname "$0")" in
     /*|./*) Dir=$(cd "$(dirname "$0")" && pwd);;
     *) Dir=$(cd "$PWD/$(dirname "$0")" && pwd);;
 esac
+
+# shellcheck source=../lib/host-guard.sh
+. "$Dir/../lib/host-guard.sh"
+require_disposable_host "the installer harness downloads and runs the latest nub release from GitHub"
 
 ResetStyle=
 BoldStyle=
@@ -119,7 +125,7 @@ test_begin 'install for Bash shell'
 (
     set -e
     export SHELL=/bin/bash
-    export HOME=$(mksandboxdir)
+    sandbox_user_env "$(mksandboxdir)"
 
     # bash appends only to an EXISTING writable rc (unchanged from the shipped
     # script; the zsh/fish branches create theirs). A real bash user has one.
@@ -137,7 +143,7 @@ test_begin 'install for ZSH shell'
 (
     set -e
     export SHELL=/bin/zsh
-    export HOME=$(mksandboxdir)
+    sandbox_user_env "$(mksandboxdir)"
 
     test_install "$HOME/.nub"
 
@@ -152,7 +158,7 @@ test_begin 'install for Fish shell'
 (
     set -e
     export SHELL=/bin/fish
-    export HOME=$(mksandboxdir)
+    sandbox_user_env "$(mksandboxdir)"
     unset XDG_CONFIG_HOME
 
     test_install "$HOME/.nub"
@@ -168,7 +174,7 @@ test_begin 'install for Dash shell (unknown shell prints the manual line)'
 (
     set -e
     export SHELL=/bin/dash
-    export HOME=$(mksandboxdir)
+    sandbox_user_env "$(mksandboxdir)"
 
     output=$(test_install "$HOME/.nub")
 
@@ -181,7 +187,7 @@ test_begin 'install with NUB_NO_MODIFY_PATH does not create a shell profile'
 (
     set -e
     export SHELL=/bin/bash
-    export HOME=$(mksandboxdir)
+    sandbox_user_env "$(mksandboxdir)"
     export NUB_NO_MODIFY_PATH=1
 
     test_install "$HOME/.nub"
@@ -195,7 +201,7 @@ test_begin 'install with NUB_NO_MODIFY_PATH does not alter an existing shell pro
 (
     set -e
     export SHELL=/bin/bash
-    export HOME=$(mksandboxdir)
+    sandbox_user_env "$(mksandboxdir)"
     export NUB_NO_MODIFY_PATH=true
 
     touch "$HOME/.bashrc"
@@ -210,7 +216,7 @@ test_begin 'install with NUB_INSTALL_DIR relocates the install and PATH line'
 (
     set -e
     export SHELL=/bin/bash
-    export HOME=$(mksandboxdir home)
+    sandbox_user_env "$(mksandboxdir home)"
     export NUB_INSTALL_DIR=$(mksandboxdir install)
 
     touch "$HOME/.bashrc"
@@ -228,7 +234,7 @@ test_begin 'install for Fish with a custom dir containing a space (quoted PATH l
 (
     set -e
     export SHELL=/bin/fish
-    export HOME=$(mksandboxdir home)
+    sandbox_user_env "$(mksandboxdir home)"
     unset XDG_CONFIG_HOME
     export NUB_INSTALL_DIR="$(mksandboxdir 'my tools')/nub"
 
@@ -255,7 +261,7 @@ test_begin 'reinstall re-links PRE-MOVE PM shims and creates no new ones'
 (
     set -e
     export SHELL=/bin/bash
-    export HOME=$(mksandboxdir)
+    sandbox_user_env "$(mksandboxdir)"
     # CONTAINMENT, not tidiness. refresh_pm_shims sweeps
     # ${XDG_DATA_HOME:-$HOME/.local/share}/nub/shims, expanded at run time — so if
     # the invoking shell exports XDG_DATA_HOME to a real path outside this
@@ -303,7 +309,7 @@ test_begin 'reinstall re-links PM shims at the live XDG location'
 (
     set -e
     export SHELL=/bin/bash
-    export HOME=$(mksandboxdir)
+    sandbox_user_env "$(mksandboxdir)"
     export XDG_DATA_HOME="$HOME/xdg-data"
 
     touch "$HOME/.bashrc"

@@ -20,12 +20,17 @@
 #                    build error.
 set -uo pipefail
 
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh" || exit 2
+require_disposable_host "the real-app matrix installs Next.js and Vite apps from the registry, with their native postinstalls, and builds them"
+
 NUB="${1:?usage: real-apps.sh <nub-binary> [--require-pass]}"
 REQUIRE_PASS=0
 [[ "${2:-}" == "--require-pass" ]] && REQUIRE_PASS=1
 NODE_VER="$(node --version 2>/dev/null || echo unknown)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/nub-realapps.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+sandbox_user_env "$WORK/sandbox"
 echo "== real-apps on Node $NODE_VER ==  nub: $NUB  work: $WORK"
 
 fails=0

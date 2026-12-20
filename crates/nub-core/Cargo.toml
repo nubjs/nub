@@ -80,6 +80,9 @@ semver = "1"
 aube-semver = { path = "../../vendor/aube/crates/aube-semver" }
 # `.npmrc` read as npm reads it, by the same grammar the vendored engine uses.
 aube-ini = { path = "../../vendor/aube/crates/aube-ini" }
+# The host guard: refuses persistent-environment writes outside temp and
+# third-party downloads off disposable hosts in test and development builds.
+nub-host-guard = { path = "../nub-host-guard" }
 serde = { version = "1", features = ["derive"] }
 # `preserve_order` makes serde_json::Map keep INSERTION order (IndexMap-backed).
 # Load-bearing for the pin writers in `pm::resolve`: a `package.json` round-trip

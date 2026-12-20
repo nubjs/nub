@@ -17,25 +17,21 @@ The three-part pass condition for floor-allowed builds is:
 
 ## Prerequisites
 
-`node-gyp` requires a C++ compiler and Python 3 to compile `better-sqlite3`. On most CI runners this is pre-installed. Locally:
-
-- **macOS**: `xcode-select --install`
-- **Ubuntu**: `apt-get install -y build-essential python3`
+`node-gyp` requires a C++ compiler and Python 3 to compile `better-sqlite3`. GitHub's runners have both; on a fresh Ubuntu builder, `apt-get install -y build-essential python3`.
 
 ## The loop
 
+Runs on CI or the disposable builder only, never on a developer machine: it installs real packages and runs their build scripts, so `run.sh` exits 2 anywhere else (`tests/lib/host-guard.sh`). HOME and the XDG dirs point into the sandbox, so the cache starts cold, as on CI.
+
 ```sh
-# Build nub first
-cargo build -p nub-cli
+# In a script for: nub scripts/remote-build.ts --job adhoc --script <file> --detach
+tests/native-deps/run.sh "$NUB_BIN"
 
-# Run the harness
-tests/native-deps/run.sh target/debug/nub
-
-# Inspect the sandbox on failure
-KEEP=1 tests/native-deps/run.sh target/debug/nub
+# Keep the sandbox for inspection
+KEEP=1 tests/native-deps/run.sh "$NUB_BIN"
 ```
 
-`SANDBOX_ROOT=<dir>` pins the sandbox directory (implies `KEEP=1`).
+`SANDBOX_ROOT=<dir>` (inside the temp dir) pins the sandbox directory (implies `KEEP=1`).
 
 ## CI gating
 

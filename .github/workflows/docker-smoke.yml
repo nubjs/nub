@@ -21,6 +21,7 @@ on:
       - "vendor/aube/**"
       - "vendor/libsui/**"
       - "tests/docker-smoke/**"
+      - "tests/lib/**"
       - ".dockerignore"
       - ".github/workflows/docker-smoke.yml"
   pull_request:
@@ -33,6 +34,7 @@ on:
       - "vendor/aube/**"
       - "vendor/libsui/**"
       - "tests/docker-smoke/**"
+      - "tests/lib/**"
       - ".dockerignore"
       - ".github/workflows/docker-smoke.yml"
 
@@ -76,8 +78,9 @@ jobs:
           # Written from main only: a PR's cache is visible to that PR alone but counts
           # against the repo's 10 GB cache limit.
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=docker-smoke-glibc' || '' }}
+      # smoke.sh refuses to run unless it sees GITHUB_ACTIONS (tests/lib/host-guard.sh).
       - name: Run glibc smoke
-        run: docker run --rm nub-smoke:glibc
+        run: docker run --rm -e GITHUB_ACTIONS nub-smoke:glibc
 
   musl:
     name: Docker smoke (musl, node:22-alpine)
@@ -107,4 +110,4 @@ jobs:
           # against the repo's 10 GB cache limit.
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=docker-smoke-musl' || '' }}
       - name: Run musl smoke
-        run: docker run --rm nub-smoke:musl
+        run: docker run --rm -e GITHUB_ACTIONS nub-smoke:musl

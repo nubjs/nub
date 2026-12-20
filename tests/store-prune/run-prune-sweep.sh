@@ -2,10 +2,12 @@
 # End-to-end sweep for the virtual-store / trees garbage collector.
 # Runs entirely inside a throwaway HOME, so a developer's real store cannot be touched.
 set -u
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh" || exit 2
+require_disposable_host "the store prune sweep installs real registry packages"
 NUB=$(cd "$(dirname "${1:-${NUB:-target/fast/nub}}")" && pwd)/$(basename "${1:-${NUB:-target/fast/nub}}")
 SANDBOX=$(mktemp -d /tmp/gvsgc.XXXXXX)
-export HOME="$SANDBOX/home" XDG_CACHE_HOME="$SANDBOX/home/.cache" XDG_DATA_HOME="$SANDBOX/home/.local/share"
-mkdir -p "$HOME/.cache" "$HOME/.local/share"
+sandbox_user_env "$SANDBOX"
 unset CI
 GVS="$HOME/.cache/nub/pm/store"
 PASS=0; FAIL=0

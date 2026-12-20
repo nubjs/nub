@@ -313,6 +313,14 @@ pub(super) async fn run_git_dep_prepare(
             "git dep {spec}: `prepare` nesting exceeded {GIT_PREPARE_MAX_DEPTH} levels"
         ));
     }
+    // The nested install runs the dependency as its own root, so the check on
+    // dependency hooks never sees these scripts.
+    if !ignore_scripts {
+        aube_util::host_guard::check_dependency_code(&format!(
+            "the prepare scripts of the git dependency {spec}"
+        ))
+        .map_err(|refusal| miette!("{refusal}"))?;
+    }
     let mut opts = InstallOptions::with_mode(super::super::chained_frozen_mode(FrozenMode::Prefer));
     opts.project_dir = Some(clone_dir.to_path_buf());
     opts.ignore_scripts = ignore_scripts;
