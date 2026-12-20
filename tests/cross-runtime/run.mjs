@@ -48,10 +48,11 @@ import { requireDisposableHost, sandboxUserEnv } from "../lib/host-guard.mjs";
 
 // Node's own test files, and the other runtimes under comparison, are third-party code.
 requireDisposableHost("runs Node's own test suite across runtimes");
-// Every runtime and test runs with a scratch HOME and user dirs, the same for all.
+// Every runtime, test and version probe runs with a scratch HOME and user dirs,
+// the same for all, plus the disposable-host verdict the gate above accepted.
 const USER_DIRS = Object.fromEntries(
   Object.entries(sandboxUserEnv(fs.mkdtempSync(path.join(os.tmpdir(), "nub-cross-runtime-env-")))).filter(([k]) =>
-    /^(HOME|USERPROFILE|ZDOTDIR|XDG_\w+|APPDATA|LOCALAPPDATA|npm_config_userconfig|__NUB_HOST_GUARD)$/.test(k),
+    /^(HOME|USERPROFILE|ZDOTDIR|XDG_\w+|APPDATA|LOCALAPPDATA|npm_config_userconfig|__NUB_HOST_GUARD|__NUB_SANDBOX_ROOT|__NUB_DISPOSABLE_HOST|GITHUB_ACTIONS)$/.test(k),
   ),
 );
 
@@ -949,7 +950,11 @@ async function main() {
 
 import { execSync } from "node:child_process";
 function capture(cmd, cwd) {
-  try { return execSync(cmd, { encoding: "utf8", cwd, stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return "?"; }
+  try {
+    return execSync(cmd, { encoding: "utf8", cwd, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, ...USER_DIRS } }).trim();
+  } catch {
+    return "?";
+  }
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
