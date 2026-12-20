@@ -33,6 +33,7 @@ New-Item -ItemType Directory -Force -Path $work | Out-Null
 # Per-user dirs live under the work dir (the PowerShell form of sandbox_user_env
 # in tests/lib/host-guard.sh), so npm's cache and config and nub's caches stay out
 # of the runner's profile while the cache root stays user-owned.
+# host-guard:sandbox-user-env
 $sandboxHome = Join-Path $work 'home'
 foreach ($pair in @(
     @('APPDATA', 'AppData\Roaming'), @('LOCALAPPDATA', 'AppData\Local'),

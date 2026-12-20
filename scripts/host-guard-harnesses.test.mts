@@ -2,7 +2,9 @@
 // fetches or runs third-party code (a package install, a dlx/exec runner, a clone,
 // a download) must call the disposable-host gate from tests/lib/host-guard.sh or
 // tests/lib/host-guard.mjs, so it refuses to run on a developer machine and runs
-// only on GitHub Actions or the cloud builder. A global install (`npm install -g`)
+// only on GitHub Actions or the cloud builder. Once gated, it must also point the
+// tools it starts at scratch user directories (sandbox_user_env / sandboxUserEnv),
+// because a builder's HOME is still a real one. A global install (`npm install -g`)
 // is banned outright, because it writes the real global prefix on any host.
 //
 // The scan is textual and line-oriented on purpose: harnesses are shell scripts as
@@ -14,9 +16,11 @@
 // Run: node --test scripts/host-guard-harnesses.test.mts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { sandboxUserEnv } from "../tests/lib/host-guard.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const EXTENSIONS = /\.(sh|bash|mjs|mts|js|cjs|ps1)$/;
@@ -64,6 +68,8 @@ const GATE_CALL = /\b(require_disposable_host|disposable_host_or_explain|require
 const GATE_LIB = /lib\/host-guard\.(sh|mjs)/;
 // PowerShell has no shared library here; its inline check carries this marker.
 const PS1_GATE = "host-guard:require-disposable-host";
+const SANDBOX_CALL = /\b(sandbox_user_env|sandboxUserEnv)\b/;
+const PS1_SANDBOX = "host-guard:sandbox-user-env";
 
 // Files that match a marker but fetch and run nothing third-party.
 const UNGATED: Record<string, string> = {
@@ -71,6 +77,19 @@ const UNGATED: Record<string, string> = {
   "tests/installer/stalls.test.mjs": "serves fake releases from a local stall server; the markers are assertion text and a test name",
   "tests/registry-stall/run-stall-matrix.sh": "nub install talks only to the harness's own blackhole registry",
   "tests/verb-dispatch/probe.mjs": "the only marker is a trailing comment naming `nubx --help`",
+};
+
+// Gated files that leave HOME alone, and why no tool they start writes the user's
+// PATH, profile, global bin or config.
+const UNSANDBOXED: Record<string, string> = {
+  "tests/agent-sandbox/run.mjs": "runs nub inside agent sandboxes that make HOME read-only; their effect on the real HOME is what it records",
+  "tests/bench/windows-dispatch/run.sh": "installs only into the scratch npm prefix under RUNNER_TEMP that its workflow sets, and refuses any other",
+  "tests/compile-native-islands/driver.mjs": "gives every nub it runs a scratch HOME and XDG dirs of its own",
+  "tests/launcher/run-launcher-matrix.sh": "the markers are `nubx` in result labels; it runs the launcher against its own fixture tree",
+  "tests/registry/start.bash": "starts Verdaccio from tests/registry/node_modules with the repo's config and storage; its curl calls probe localhost",
+  "tests/vm/tart-vm.sh": "its one marker is a curl in a probe script that runs inside the guest VM",
+  "vendor/aube/benchmarks/hermetic.bash": "gives each package manager it warms a scratch HOME of its own",
+  "vendor/aube/test/registry/start.bash": "starts Verdaccio from tests/registry/node_modules with the repo's config and storage; its curl calls probe localhost",
 };
 
 // Files that mention a global install without writing the real global prefix.
@@ -85,6 +104,7 @@ interface Scan {
   /** The first non-comment line that matches a third-party marker. */
   marker: string | null;
   gated: boolean;
+  sandboxed: boolean;
   /** Every line, comments included, that runs or names a global install. */
   globals: string[];
 }
@@ -95,8 +115,9 @@ function scan(file: string, text: string): Scan {
   const hit = code.find((l) => THIRD_PARTY.some((re) => re.test(l)));
   const body = code.join("\n");
   const gated = file.endsWith(".ps1") ? text.includes(PS1_GATE) : GATE_CALL.test(body) && GATE_LIB.test(body);
+  const sandboxed = file.endsWith(".ps1") ? text.includes(PS1_SANDBOX) : SANDBOX_CALL.test(body);
   const globals = lines.filter((l) => GLOBAL_INSTALL.some((re) => re.test(l)));
-  return { marker: hit === undefined ? null : hit.trim(), gated, globals };
+  return { marker: hit === undefined ? null : hit.trim(), gated, sandboxed, globals };
 }
 
 function harnesses(): string[] {
@@ -140,6 +161,8 @@ void test("the markers catch the incident and its spellings, and skip what fetch
   assert.equal(scan("x.sh", sourcedOnly).gated, false, "sourcing the library without calling the gate is not a gate");
   assert.equal(scan("x.sh", `${sourcedOnly}\nrequire_disposable_host "x"`).gated, true);
   assert.deepEqual(scan("x.sh", "npm i -g verdaccio").globals, ["npm i -g verdaccio"]);
+  assert.equal(scan("x.sh", '# sandbox_user_env "$root"\nnpm install').sandboxed, false, "a comment is not a sandbox");
+  assert.equal(scan("x.sh", 'sandbox_user_env "$root"\nnpm install').sandboxed, true);
 });
 
 void test("the scan reads the real tree (instrument check)", () => {
@@ -162,6 +185,16 @@ void test("every harness that fetches or runs third-party code calls the disposa
   );
 });
 
+void test("every gated harness starts its tools with scratch user directories", () => {
+  const bare = hits.filter((f) => scans.get(f)?.gated && !scans.get(f)?.sandboxed && !(f in UNSANDBOXED));
+  assert.deepEqual(
+    bare,
+    [],
+    "call sandbox_user_env (tests/lib/host-guard.sh) or sandboxUserEnv (tests/lib/host-guard.mjs) before the first " +
+      "package tool starts, or add the file to UNSANDBOXED with the reason nothing it starts writes the user's dirs",
+  );
+});
+
 void test("no harness runs a global install", () => {
   const found = files.flatMap((f) => (f in GLOBAL_OK ? [] : (scans.get(f)?.globals ?? []).map((l) => `${f}: ${l.trim()}`)));
   assert.deepEqual(found, [], "a global install writes the real global prefix; install into a --prefix under the temp dir instead");
@@ -172,8 +205,34 @@ void test("every allowlist entry is still needed", () => {
     assert.ok(reason.length > 0, `${f}: give a reason`);
     assert.ok(isHit(f) && scans.get(f)?.gated === false, `${f} no longer needs its UNGATED entry; remove it`);
   }
+  for (const [f, reason] of Object.entries(UNSANDBOXED)) {
+    assert.ok(reason.length > 0, `${f}: give a reason`);
+    const s = scans.get(f);
+    assert.ok(isHit(f) && s?.gated === true && s.sandboxed === false, `${f} no longer needs its UNSANDBOXED entry; remove it`);
+  }
   for (const [f, reason] of Object.entries(GLOBAL_OK)) {
     assert.ok(reason.length > 0, `${f}: give a reason`);
     assert.ok((scans.get(f)?.globals.length ?? 0) > 0, `${f} no longer needs its GLOBAL_OK entry; remove it`);
+  }
+});
+
+void test("sandboxUserEnv checks where its root resolves before it creates anything", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "nub-host-guard-lint-"));
+  try {
+    const env = sandboxUserEnv(join(scratch, "missing", "root"), {});
+    assert.equal(env.HOME, join(scratch, "missing", "root", "home"), "a root under temp that does not exist yet is accepted");
+    assert.ok(existsSync(env.HOME));
+    assert.throws(() => sandboxUserEnv([scratch, "a", "..", "b"].join(sep), {}), /without \. or \.\. segments/);
+
+    // The checkout stands in for a persistent location: a symlink to it reads as temp.
+    const repo = realpathSync(ROOT);
+    const tmp = realpathSync(tmpdir());
+    if (process.platform !== "win32" && !repo.startsWith(tmp + sep)) {
+      symlinkSync(repo, join(scratch, "out"));
+      assert.throws(() => sandboxUserEnv(join(scratch, "out", "nub-host-guard-probe"), {}), /must be inside the temp dir/);
+      assert.ok(!existsSync(join(repo, "nub-host-guard-probe")), "nothing is created at a refused root");
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
 });

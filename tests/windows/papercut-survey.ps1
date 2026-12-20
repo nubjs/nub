@@ -61,6 +61,7 @@ New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 # Per-user dirs live under the work dir, so the Node that `nub node install`
 # provisions, and anything else written per user, stays out of the real profile
 # (the PowerShell form of sandbox_user_env in tests/lib/host-guard.sh).
+# host-guard:sandbox-user-env
 $sandboxHome = Join-Path $WorkDir "home"
 $sandboxDirs = [ordered]@{
     APPDATA         = "AppData\Roaming"

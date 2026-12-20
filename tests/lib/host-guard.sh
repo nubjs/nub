@@ -48,28 +48,45 @@ nub_host_physical_dir() {
   if [ -n "${1:-}" ] && [ -d "$1" ]; then (cd "$1" 2>/dev/null && pwd -P) || true; fi
 }
 
+# Prints the physical path an absolute path names, which need not exist yet: its
+# longest existing ancestor with symlinks resolved, then the rest.
+nub_host_resolved_path() {
+  local p="${1%/}" rest="" real
+  while [ -n "$p" ] && [ ! -d "$p" ]; do
+    rest="/${p##*/}$rest"
+    p="${p%/*}"
+  done
+  real="$(nub_host_physical_dir "${p:-/}")"
+  [ "$real" != / ] || real=""
+  printf '%s%s\n' "$real" "$rest"
+}
+
 sandbox_user_env() {
   local root="${1:-}" real t tr inside=0
   case "$root" in
     /*) ;;
     *) echo "host-guard: sandbox_user_env needs an absolute path, got '$root'" >&2; exit 2 ;;
   esac
-  mkdir -p "$root/home" || exit 2
-  real="$(nub_host_physical_dir "$root")"
+  case "/$root/" in
+    */../* | */./*) echo "host-guard: sandbox_user_env needs a path without . or .. segments, got '$root'" >&2; exit 2 ;;
+  esac
+  # Decided on where the root resolves, before anything is created: a root that
+  # only reads as temp (a symlink out of it) is refused.
+  real="$(nub_host_resolved_path "$root")"
   # /tmp is listed literally because Git Bash mounts it over %TEMP%, so its
   # physical path never matches the Windows-style TEMP value.
   for t in "${TMPDIR:-}" /tmp "${RUNNER_TEMP:-}" "${TEMP:-}" "${TMP:-}"; do
     [ -n "$t" ] || continue
     tr="$(nub_host_physical_dir "$t")"
-    t="${t%/}" tr="${tr%/}"
+    tr="${tr%/}"
     # A temp dir of `/` would admit every path, so a root strips to nothing and is skipped.
-    if [ -n "$t" ]; then case "$root/" in "$t"/?*) inside=1 ;; esac; fi
     if [ -n "$tr" ]; then case "$real/" in "$tr"/?*) inside=1 ;; esac; fi
   done
   if [ "$inside" != 1 ]; then
     echo "host-guard: sandbox root must be inside the temp dir, got '$root'" >&2
     exit 2
   fi
+  mkdir -p "$root/home" || exit 2
 
   # cargo and rustup locate themselves from HOME; pin them before it moves.
   if [ -z "${RUSTUP_HOME:-}" ] && [ -d "${HOME:-}/.rustup" ]; then export RUSTUP_HOME="$HOME/.rustup"; fi

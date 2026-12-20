@@ -19,6 +19,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 # shellcheck source=tests/lib/host-guard.sh
 source "$REPO_ROOT/tests/lib/host-guard.sh"
 require_disposable_host "this benchmark runs corepack, which downloads the pinned pnpm from the registry"
+sandbox_user_env "$(mktemp -d "${TMPDIR:-/tmp}/nub-script-runner-env.XXXXXX")"
 NUB="$REPO_ROOT/target/release/nub"
 TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 

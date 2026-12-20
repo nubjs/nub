@@ -13,6 +13,7 @@ set -u
 # shellcheck source=../lib/host-guard.sh
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh" || exit 2
 require_disposable_host "scaffolding runs create-* generators fetched from the registry"
+sandbox_user_env "$(mktemp -d "${TMPDIR:-/tmp}/nub-vite-compat-env.XXXXXX")"
 case_name="$1"; dest="$2"
 rm -rf "$dest"; mkdir -p "$(dirname "$dest")"
 

@@ -43,28 +43,44 @@ function physical(dir) {
   }
 }
 
+/** The physical path `p` names, which need not exist yet: its longest existing
+ * ancestor with symlinks resolved, then the rest. */
+function resolvedPath(p) {
+  let dir = p;
+  const rest = [];
+  while (!fs.existsSync(dir) && path.dirname(dir) !== dir) {
+    rest.unshift(path.basename(dir));
+    dir = path.dirname(dir);
+  }
+  return path.join(physical(dir) || dir, ...rest);
+}
+
 function insideTemp(root, base) {
   const fold = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
   const temps = [os.tmpdir(), "/tmp", base.RUNNER_TEMP, base.TMPDIR, base.TEMP, base.TMP].filter(Boolean);
-  const candidates = [root, physical(root)].filter(Boolean).map(fold);
+  const resolved = fold(resolvedPath(root));
   for (const t of temps) {
-    for (const tp of [path.resolve(t), physical(t)].filter(Boolean).map(fold)) {
-      // A temp dir of `/` (or a bare drive) would admit every path.
-      if (path.dirname(tp) === tp) continue;
-      const prefix = tp.endsWith(path.sep) ? tp : tp + path.sep;
-      if (candidates.some((c) => c.startsWith(prefix) && c.length > prefix.length)) return true;
-    }
+    const tp = physical(t) && fold(physical(t));
+    // A temp dir of `/` (or a bare drive) would admit every path.
+    if (!tp || path.dirname(tp) === tp) continue;
+    const prefix = tp.endsWith(path.sep) ? tp : tp + path.sep;
+    if (resolved.startsWith(prefix) && resolved.length > prefix.length) return true;
   }
   return false;
 }
 
 export function sandboxUserEnv(root, base = process.env) {
   if (!path.isAbsolute(root)) throw new Error(`host-guard: sandboxUserEnv needs an absolute path, got '${root}'`);
-  const home = path.join(root, "home");
-  fs.mkdirSync(home, { recursive: true });
-  if (!insideTemp(path.resolve(root), base)) {
+  if (root.split(/[\\/]/).some((part) => part === "." || part === "..")) {
+    throw new Error(`host-guard: sandboxUserEnv needs a path without . or .. segments, got '${root}'`);
+  }
+  // Decided on where the root resolves, before anything is created: a root that
+  // only reads as temp (a symlink out of it) is refused.
+  if (!insideTemp(root, base)) {
     throw new Error(`host-guard: sandbox root must be inside the temp dir, got '${root}'`);
   }
+  const home = path.join(root, "home");
+  fs.mkdirSync(home, { recursive: true });
   const env = {};
   for (const [k, v] of Object.entries(base)) if (!UNSET.has(k.toLowerCase()) && v !== undefined) env[k] = v;
   // cargo and rustup locate themselves from HOME; pin them before it moves.
