@@ -10,10 +10,11 @@
 // On its FIRST POSIX invocation this launcher SELF-HEALS into a tiny `#!/bin/sh`
 // sh/node POLYGLOT trampoline that exec's the native binary. Under pnpm it rewrites the
 // on-PATH cmd-shim that dispatched it; under npm/bun/yarn, whose on-PATH entry is a
-// symlink to this package's `bin/<verb>`, it rewrites that `bin/<verb>` and leaves the
-// symlink alone. Every later call then resolves PATH -> trampoline -> native, skipping
-// Node entirely (~native cold-start; the sh hop is ~1-2ms on Linux dash/busybox, ~4ms
-// on macOS bash — vs ~50ms for this Node launcher).
+// symlink to this package's `bin/<verb>`, it rewrites that `bin/<verb>` (an installed
+// copy only, see healPathEntry) and leaves the symlink alone. Every later call then
+// resolves PATH -> trampoline -> native, skipping Node entirely (~native cold-start; the
+// sh hop is ~1-2ms on Linux dash/busybox, ~4ms on macOS bash — vs ~50ms for this Node
+// launcher).
 //
 // CRITICAL: the heal target is a SCRIPT, never a native binary (a script->binary swap
 // has an irreducible exec-format TOCTOU race), AND it is an sh/node polyglot so the
@@ -370,10 +371,8 @@ function healPathEntry(verb, nativePath) {
         fs.writeFileSync(tmp, content, { mode: 0o755 });
         fs.chmodSync(tmp, 0o755);
         fs.renameSync(tmp, target);
-        return true;
       } catch {
         try { fs.unlinkSync(tmp); } catch {}
-        return false;
       }
     };
 
@@ -388,10 +387,15 @@ function healPathEntry(verb, nativePath) {
       // Renaming a regular file over the symlink changed the entry's TYPE mid-resolve:
       // Node resolves its main script with realpath (lstat, then readlink, no retry), so
       // a concurrent first call that had lstat'd the symlink got EINVAL from readlink and
-      // died before any of this code ran — 1 of 200 concurrent first calls on CI. pnpm's
-      // cmd-shim is a regular file, replaced file for file. If our own directory is not
-      // writable, the symlink itself is replaced rather than losing the fast path.
-      if (!(st.isSymbolicLink() && replace(ourReal))) replace(entry);
+      // died before any of this code ran — 1 of 200 concurrent first calls on CI. So a
+      // symlink is never replaced. We write through only to an INSTALLED copy, one under
+      // node_modules: every package manager's store and global dir is, while a linked
+      // source checkout (`npm link`, a workspace or `file:` dependency) is not, and
+      // rewriting it would edit a tracked file that `npm pack` then ships. A read-only
+      // package dir or a linked checkout keeps the Node launcher on every call.
+      // pnpm's cmd-shim is a regular file, replaced file for file.
+      if (!st.isSymbolicLink()) replace(entry);
+      else if (ourReal.split(path.sep).includes("node_modules")) replace(ourReal);
       break; // the first matching PATH entry is the one that dispatched us
     }
   } catch {}

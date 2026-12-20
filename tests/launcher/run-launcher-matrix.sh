@@ -22,7 +22,8 @@
 #   foreign        `nub` files on PATH that do NOT resolve to us are left untouched —
 #                  including ones that NAME our launcher without dispatching to it
 #   concurrency    N concurrent first-calls -> 0 failures
-#   readonly-pkg   a symlink entry whose package dir is read-only is itself replaced
+#   readonly-pkg   a symlink entry whose package bin/ is read-only is left alone
+#   linked-src     a symlink into a linked source checkout never rewrites the source
 #
 # Usage: run-launcher-matrix.sh [node-bin-dir ...]
 # With no node dirs it sweeps ~/.nvm/versions/node/* (so the heal is validated on
@@ -206,27 +207,43 @@ run_foreign() {
     "# cmd-shim-target=$ourreal\nexec echo foreign-untouched\n" 0644
 }
 
-# --- read-only package dir: the symlink entry itself is replaced -----------------
-# The heal writes through a symlink entry to our own bin/<verb>. When that directory is
-# not writable, it falls back to replacing the entry, so the layout keeps its fast path.
-run_readonly_pkg() {
-  local nodedir="$1"
-  local dest="$FIXTURE_BASE-readonly"
+# --- write-through limits: read-only package dir, linked source checkout ---------
+# The heal writes through a symlink entry to our own bin/<verb> and never replaces the
+# symlink. Where it must not write through, nothing is rewritten and the call still runs
+# through the Node launcher: a read-only package bin/, and a package that is a linked
+# source checkout (`npm link`, a workspace) rather than an installed copy under
+# node_modules, whose bin/nub is a tracked file `npm pack` would ship.
+untouched() { # label dest pkgbin
+  local label="$1" dest="$2" pkgbin="$3"
+  if [ -L "$dest/bin/nub" ] && [ "$(head -1 "$pkgbin/nub")" = "#!/usr/bin/env node" ]; then
+    ok "entry and package file left alone ($label)"
+  else no "$label: entry $(ls -l "$dest/bin/nub"), package file $(head -1 "$pkgbin/nub")"; fi
+}
+run_write_through_limits() {
+  local nodedir="$1" dest o
+  dest="$FIXTURE_BASE-readonly"
   bash "$SCRIPT_DIR/make-fixture.sh" "$dest" symlink >/dev/null
-  echo "== read-only package dir (symlink entry replaced) =="
-  if [ "$(id -u)" = 0 ]; then echo "  skip: root writes through a read-only directory"; return; fi
-  local pkgbin="$dest/node_modules/@nubjs/nub/bin"
-  chmod 555 "$pkgbin"
-  local o; o=$(PATH="$dest/bin:$dest/fakenode:$nodedir:$PATH" "$dest/bin/nub" --version 2>&1)
-  chmod 755 "$pkgbin"
-  case "$o" in *9.9.9-ci*) ok "first call runs (readonly-pkg)";; *) no "first call (readonly-pkg): $o";; esac
-  if [ ! -L "$dest/bin/nub" ] && [ "$(head -1 "$dest/bin/nub")" = "#!/bin/sh" ] \
-    && [ "$(head -1 "$pkgbin/nub")" = "#!/usr/bin/env node" ]; then
-    ok "symlink entry replaced by the trampoline (readonly-pkg)"
-  else no "readonly-pkg: entry $(ls -l "$dest/bin/nub"), package file $(head -1 "$pkgbin/nub")"; fi
+  echo "== read-only package dir =="
+  if [ "$(id -u)" = 0 ]; then echo "  skip: root writes through a read-only directory"
+  else
+    chmod 555 "$dest/node_modules/@nubjs/nub/bin"
+    o=$(PATH="$dest/bin:$dest/fakenode:$nodedir:$PATH" "$dest/bin/nub" --version 2>&1)
+    chmod 755 "$dest/node_modules/@nubjs/nub/bin"
+    case "$o" in *9.9.9-ci*) ok "first call runs (readonly-pkg)";; *) no "first call (readonly-pkg): $o";; esac
+    untouched readonly-pkg "$dest" "$dest/node_modules/@nubjs/nub/bin"
+  fi
+
+  dest="$FIXTURE_BASE-linked"
+  bash "$SCRIPT_DIR/make-fixture.sh" "$dest" symlink >/dev/null
+  echo "== linked source checkout =="
+  mv "$dest/node_modules/@nubjs/nub" "$dest/src-nub"
+  ln -s ../../src-nub "$dest/node_modules/@nubjs/nub"
+  o=$(PATH="$dest/bin:$dest/fakenode:$nodedir:$PATH" "$dest/bin/nub" --version 2>&1)
+  case "$o" in *9.9.9-ci*) ok "first call runs (linked-src)";; *) no "first call (linked-src): $o";; esac
+  untouched linked-src "$dest" "$dest/src-nub/bin"
 }
 
-# Sweep the matrix. Concurrency, foreign and readonly-pkg run once per Node.
+# Sweep the matrix. Concurrency, foreign and the write-through limits run once per Node.
 #
 # `scan`/`decl`/`declrel` are parse-isolating styles, so they run through run_block
 # only. The concurrency scenario guards the polyglot WRITE race, which is identical
@@ -240,7 +257,7 @@ for nodedir in "${NODE_DIRS[@]}"; do
     run_concurrency "$style" "$nodedir"
   done
   run_foreign "$nodedir"
-  run_readonly_pkg "$nodedir"
+  run_write_through_limits "$nodedir"
 done
 
 echo
