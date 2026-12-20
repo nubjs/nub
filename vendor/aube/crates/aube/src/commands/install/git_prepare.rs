@@ -314,7 +314,7 @@ pub(super) async fn run_git_dep_prepare(
     }
     // The nested install runs the dependency as its own root, so the check on
     // dependency hooks never sees these scripts.
-    if !ignore_scripts {
+    if !scripts.ignored() {
         aube_util::host_guard::check_dependency_code(&format!(
             "the prepare scripts of the git dependency {spec}"
         ))
