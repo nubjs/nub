@@ -30,6 +30,8 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
+# shellcheck source=tests/lib/retry.sh
+. "$HERE/../lib/retry.sh"
 
 # ── Args ─────────────────────────────────────────────────────────────────────
 NUB_BIN_ARG="${1:-}"
@@ -78,7 +80,7 @@ echo "==> clone dir:    $CLONE_DIR"
 
 if [ ! -d "$CLONE_DIR/.git" ]; then
   echo "==> cloning pnpm/pnpm @ $PNPM_TAG (shallow)"
-  git clone --depth 1 --branch "$PNPM_TAG" https://github.com/pnpm/pnpm.git "$CLONE_DIR"
+  retry git clone --depth 1 --branch "$PNPM_TAG" https://github.com/pnpm/pnpm.git "$CLONE_DIR"
 else
   # Reusing a clone is the proximate cause of the historical fork bomb: a stale
   # v11 clone reused for a v10 pin exercised a version-specific re-entrant path,
@@ -92,7 +94,7 @@ else
     echo "==> reusing existing clone at $CLONE_DIR (at $PNPM_TAG)"
   else
     echo "==> existing clone is at '${CURRENT_TAG:-unknown}', need '$PNPM_TAG' — re-checking out"
-    if ! git -C "$CLONE_DIR" fetch --depth 1 origin "refs/tags/$PNPM_TAG:refs/tags/$PNPM_TAG" 2>/dev/null; then
+    if ! retry git -C "$CLONE_DIR" fetch --depth 1 origin "refs/tags/$PNPM_TAG:refs/tags/$PNPM_TAG"; then
       echo "error: cannot fetch $PNPM_TAG into existing clone at $CLONE_DIR" >&2
       echo "       remove that dir (or unset PNPM_CLONE_DIR) and re-run for a fresh clone." >&2
       exit 2

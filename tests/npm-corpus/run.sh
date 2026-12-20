@@ -8,6 +8,8 @@
 #   FAIL         nub fails where `npm ci` succeeds — a nub defect
 #   XFAIL        listed in expected-failures.txt (a known, tracked red); passing is XPASS-STALE
 #   XFAIL-ENV    `npm ci` fails on this runner too, so the red is the environment or the pin
+#   PIN-RED      the pinned commit cannot be fetched after retries, or has no package-lock.json:
+#                nub never ran, but the corpus entry needs a look, so it fails the run
 #
 # Usage: run.sh <path-to-nub> [owner/repo ...]      (no repos = the whole corpus)
 # Env:   CONTROL=on-failure|always|never  run `npm ci` on a second, pristine checkout of the
@@ -23,6 +25,8 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tests/lib/retry.sh
+. "$HERE/../lib/retry.sh"
 NUB_ARG="${1:?usage: run.sh <path-to-nub> [owner/repo ...]}"
 shift
 NUB="$(cd "$(dirname "$NUB_ARG")" && pwd)/$(basename "$NUB_ARG")"
@@ -74,7 +78,7 @@ expected_reason() { # expected_reason <repo> → prints the reason, exits 1 if u
 elapsed() { echo $(( $(date +%s) - $1 )); }
 
 echo "== npm corpus: ${#entries[@]} project(s), nub $("$NUB" --version 2>/dev/null | head -1), node $(node --version), mode=$MODE, control=$CONTROL =="
-fails=0; stale=0; envreds=0; passes=0; xfails=0
+fails=0; pinreds=0; stale=0; envreds=0; passes=0; xfails=0
 RESULTS=()
 for entry in "${entries[@]}"; do
   IFS=$'\t' read -r repo commit node <<< "$entry"
@@ -85,13 +89,16 @@ for entry in "${entries[@]}"; do
   export XDG_DATA_HOME="$xdg/data" XDG_CACHE_HOME="$xdg/cache" npm_config_cache="$xdg/npm-cache" CI=1
   echo
   echo "-- $repo @ ${commit:0:12} (their CI runs node $node)"
-  if ! ( cd "$dir" && git init -q && git remote add origin "https://github.com/$repo.git" \
-         && git fetch -q --depth 1 origin "$commit" && git checkout -q FETCH_HEAD ) > "$WORK/$name.clone.log" 2>&1; then
-    echo "  FAIL  $repo — clone at $commit failed:"; tail -5 "$WORK/$name.clone.log" | sed 's/^/        /'
-    fails=$((fails + 1)); RESULTS+=("$repo|FAIL|clone"); continue
+  clone_log="$WORK/$name.clone.log"
+  if ! ( cd "$dir" && export GIT_TERMINAL_PROMPT=0 && git init -q && git remote add origin "https://github.com/$repo.git" \
+         && retry git fetch -q --depth 1 origin "$commit" && git checkout -q FETCH_HEAD ) > "$clone_log" 2>&1; then
+    echo "  PIN-RED $repo — clone at $commit failed:"; tail -5 "$clone_log" | sed 's/^/        /'
+    pinreds=$((pinreds + 1)); RESULTS+=("$repo|PIN-RED|clone"); continue
   fi
+  retried=$(grep -c '^retry:' "$clone_log")
+  [ "$retried" -eq 0 ] || echo "  (the fetch from github.com passed on attempt $((retried + 1)))"
   if [ ! -f "$dir/package-lock.json" ]; then
-    echo "  FAIL  $repo — no package-lock.json at $commit"; fails=$((fails + 1)); RESULTS+=("$repo|FAIL|no lockfile"); continue
+    echo "  PIN-RED $repo — no package-lock.json at $commit"; pinreds=$((pinreds + 1)); RESULTS+=("$repo|PIN-RED|no lockfile"); continue
   fi
 
   nub_log="$WORK/$name.nub.log"
@@ -173,8 +180,8 @@ echo
 echo "== summary =="
 for r in "${RESULTS[@]}"; do IFS='|' read -r repo verdict note <<< "$r"; printf "  %-12s %-36s %s\n" "$verdict" "$repo" "$note"; done
 echo
-if [ "$fails" -gt 0 ] || [ "$stale" -gt 0 ]; then
-  echo "RESULT: FAIL ($fails nub failure(s), $stale stale expected-failure entry/entries; $passes passed, $xfails expected red, $envreds environment red)"
+if [ "$fails" -gt 0 ] || [ "$pinreds" -gt 0 ] || [ "$stale" -gt 0 ]; then
+  echo "RESULT: FAIL ($fails nub failure(s), $pinreds unusable pin(s), $stale stale expected-failure entry/entries; $passes passed, $xfails expected red, $envreds environment red)"
   exit 1
 fi
 echo "RESULT: OK ($passes passed, $xfails expected red, $envreds environment red)"
