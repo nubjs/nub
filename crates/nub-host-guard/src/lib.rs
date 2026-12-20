@@ -102,7 +102,7 @@ pub fn check_persistent_write(path: &Path, what: &str) -> Result<(), Refusal> {
 /// Refuse to download `what` (third-party code) from `source` on a host that is
 /// not disposable. Call it before the request is sent.
 pub fn check_code_fetch(what: &str, source: &str) -> Result<(), Refusal> {
-    refuse_off_disposable_host(|| format!("download {what} from {}", redact_userinfo(source)))
+    refuse_off_disposable_host(|| format!("download {what} from {}", redact_source(source)))
 }
 
 /// Refuse to run `what` (a dependency's lifecycle script or native build) on a
@@ -175,9 +175,10 @@ fn resolve(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// `scheme://user:token@host/…` → `scheme://***@host/…`, so a refusal never
-/// prints a registry credential embedded in a URL.
-fn redact_userinfo(source: &str) -> String {
+/// `scheme://user:token@host/…?q#f` → `scheme://***@host/…`, so a refusal never
+/// prints a credential carried in a URL's userinfo, query or fragment.
+fn redact_source(source: &str) -> String {
+    let source = source.find(['?', '#']).map_or(source, |end| &source[..end]);
     let Some(scheme_end) = source.find("://") else {
         return source.to_string();
     };
@@ -329,17 +330,22 @@ mod tests {
     #[test]
     fn a_refused_download_never_prints_url_credentials() {
         assert_eq!(
-            redact_userinfo("https://user:secret@registry.example.com/pkg/-/pkg-1.0.0.tgz"),
+            redact_source("https://user:secret@registry.example.com/pkg/-/pkg-1.0.0.tgz"),
             "https://***@registry.example.com/pkg/-/pkg-1.0.0.tgz"
         );
         assert_eq!(
-            redact_userinfo("https://registry.example.com/a@1/-/a.tgz"),
+            redact_source("https://registry.example.com/a@1/-/a.tgz"),
             "https://registry.example.com/a@1/-/a.tgz",
             "an `@` after the authority is not userinfo"
         );
         assert_eq!(
-            redact_userinfo("git@github.com:o/r.git"),
+            redact_source("git@github.com:o/r.git"),
             "git@github.com:o/r.git"
+        );
+        assert_eq!(
+            redact_source("https://u:p@registry.example.com/p/-/p-1.0.0.tgz?token=secret#x"),
+            "https://***@registry.example.com/p/-/p-1.0.0.tgz",
+            "a query or fragment can carry a token too"
         );
     }
 }
