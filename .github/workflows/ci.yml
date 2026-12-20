@@ -1587,7 +1587,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
       # The plain debug nub-cli + nub-native build, so it shares daily-driver's,
-      # native-deps', npm-corpus' and wpt-worker's cache; rust-cache adds the OS to
+      # native-deps', npm-corpus', wpt-worker's and node-matrix's cache; rust-cache adds the OS to
       # the key. save-if:main → PRs restore main's warm cache read-only.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
