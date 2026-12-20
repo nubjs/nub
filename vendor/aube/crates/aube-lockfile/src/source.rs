@@ -558,10 +558,11 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
 /// pnpm's `correctUrl`: in `ssh://git@host:owner/repo.git` the colon starts an
 /// SCP-style path, but git reads it as a port and dials host `git@host:owner`.
 /// npm's own docs use this form (`git+ssh://git@github.com:npm/cli.git`). A
-/// colon followed only by digits is a real port and is kept.
+/// port git itself accepts, digits after an optional `+` or nothing at all,
+/// is kept, where pnpm would move it into the path.
 ///
 /// Applied where a URL is parsed ([`parse_git_spec`]) and again where one is
-/// used ([`parse_hosted_git`], [`git_remote_url`]): Yarn Berry's lockfile
+/// used ([`parse_hosted_git`], [`git_remote_urls`]): Yarn Berry's lockfile
 /// records this spelling verbatim, and its reader builds a [`GitSource`]
 /// without going through [`parse_git_spec`].
 fn correct_scp_like_ssh_url(url: &str) -> Cow<'_, str> {
@@ -578,9 +579,11 @@ fn correct_scp_like_ssh_url(url: &str) -> Cow<'_, str> {
         return Cow::Borrowed(url);
     };
     let port = &authority[colon + 1..];
+    let digits = port.strip_prefix('+').unwrap_or(port);
+    let is_port =
+        port.is_empty() || (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
     // A colon in the userinfo (`user:pass@host`) or inside an IPv6 literal
     // (`[::1]`) is not the host's.
-    let is_port = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
     if is_port || port.contains(['@', ']']) {
         return Cow::Borrowed(url);
     }
@@ -591,17 +594,20 @@ fn correct_scp_like_ssh_url(url: &str) -> Cow<'_, str> {
     ))
 }
 
-/// The URL to hand `git` for a stored clone URL. A hosted repo is fetched
-/// over HTTPS, so a host with no SSH key can install it; npm and pnpm do the
-/// same. Anything else keeps its transport, with the `git+` tag dropped (git
-/// knows `git+ssh://` but no `git+https://` or `git+file://`) and an
-/// SCP-style path after `ssh://` corrected.
-pub fn git_remote_url(url: &str) -> String {
+/// The URLs to hand `git` for a stored clone URL, in the order to try them,
+/// so two stored URLs name the same repository when their lists are equal.
+/// A hosted repo goes over HTTPS first, so a host with no SSH key can install
+/// a public one, and over SSH second, so a private one installs on a host
+/// whose only credential is an SSH key; npm and pnpm do the same. Anything
+/// else keeps its transport, with the `git+` tag dropped (git knows
+/// `git+ssh://` but no `git+https://` or `git+file://`) and an SCP-style path
+/// after `ssh://` corrected.
+pub fn git_remote_urls(url: &str) -> Vec<String> {
     if let Some(hosted) = parse_hosted_git(url) {
-        return hosted.https_url();
+        return vec![hosted.https_url(), hosted.ssh_url()];
     }
     let url = correct_scp_like_ssh_url(url);
-    url.strip_prefix("git+").unwrap_or(&url).to_string()
+    vec![url.strip_prefix("git+").unwrap_or(&url).to_string()]
 }
 
 /// `user/repo` — a single `/`, both segments non-empty, ASCII
@@ -1167,30 +1173,63 @@ mod tests {
     }
 
     #[test]
-    fn git_remote_url_is_a_url_git_can_dial() {
+    fn git_remote_urls_are_urls_git_can_dial() {
         for stored in [
             "git+ssh://git@github.com/npm/cli.git",
             "git+ssh://git@github.com:npm/cli.git",
             "ssh://git@github.com:npm/cli",
+            "git+https://github.com/npm/cli.git",
         ] {
             assert_eq!(
-                git_remote_url(stored),
-                "https://github.com/npm/cli.git",
+                git_remote_urls(stored),
+                [
+                    "https://github.com/npm/cli.git",
+                    "ssh://git@github.com/npm/cli.git"
+                ],
                 "{stored}"
             );
         }
-        assert_eq!(
-            git_remote_url("git+ssh://git@git.example.com:group/repo.git"),
-            "ssh://git@git.example.com/group/repo.git"
-        );
-        assert_eq!(
-            git_remote_url("git+https://git.example.com/group/repo.git"),
-            "https://git.example.com/group/repo.git"
-        );
-        assert_eq!(
-            git_remote_url("ssh://git@git.example.com:2222/group/repo.git"),
-            "ssh://git@git.example.com:2222/group/repo.git"
-        );
+        for (stored, remote) in [
+            (
+                "git+ssh://git@git.example.com:group/repo.git",
+                "ssh://git@git.example.com/group/repo.git",
+            ),
+            (
+                "git+https://git.example.com/group/repo.git",
+                "https://git.example.com/group/repo.git",
+            ),
+            (
+                "ssh://git@git.example.com:2222/group/repo.git",
+                "ssh://git@git.example.com:2222/group/repo.git",
+            ),
+            (
+                "ssh://git@git.example.com:+22/group/repo.git",
+                "ssh://git@git.example.com:+22/group/repo.git",
+            ),
+            (
+                "ssh://git@git.example.com:/~git/repo.git",
+                "ssh://git@git.example.com:/~git/repo.git",
+            ),
+        ] {
+            assert_eq!(git_remote_urls(stored), [remote], "{stored}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn an_scp_style_path_after_ssh_names_the_same_repo_as_a_slash(
+            owner in "[a-z][a-z0-9-]{0,12}",
+            repo in "[a-z0-9][a-z0-9._-]{0,12}",
+            host in "(github\\.com|gitlab\\.com|bitbucket\\.org|git\\.example\\.com)",
+            port in 1u16..,
+        ) {
+            proptest::prop_assert_eq!(
+                git_remote_urls(&format!("git+ssh://git@{host}:{owner}/{repo}.git")),
+                git_remote_urls(&format!("git+ssh://git@{host}/{owner}/{repo}.git"))
+            );
+            let with_port = format!("ssh://git@{host}:{port}/{owner}/{repo}.git");
+            proptest::prop_assert_eq!(correct_scp_like_ssh_url(&with_port), with_port.as_str());
+        }
     }
 
     #[test]

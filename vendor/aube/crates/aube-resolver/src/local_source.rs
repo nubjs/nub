@@ -1,5 +1,5 @@
 use crate::{Error, ResolveTask};
-use aube_lockfile::{GitSource, LocalSource, LockedPackage, git_commits_match, git_remote_url};
+use aube_lockfile::{GitSource, LocalSource, LockedPackage, git_commits_match, git_remote_urls};
 use aube_registry::client::RegistryClient;
 use aube_util::path::normalize_lexical;
 use std::collections::BTreeMap;
@@ -386,7 +386,7 @@ pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> 
             let names_a_commit = |git_ref: &&str| {
                 git_ref.len() >= 7 && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
             };
-            git_remote_url(&held.url) == git_remote_url(&declared.url)
+            git_remote_urls(&held.url) == git_remote_urls(&declared.url)
                 && held.subpath == declared.subpath
                 && declared
                     .committish
@@ -537,7 +537,9 @@ fn read_git_package_manifest(
 /// Hosted-tarball routing matches npm/pnpm semantics: the lockfile's
 /// stored `url` is canonical-identity only — even when it carries an
 /// SSH form the user has no key for, we re-derive an HTTPS URL from
-/// the `(host, owner, repo)` tuple at fetch time. Returns the
+/// the `(host, owner, repo)` tuple at fetch time, and fall back to its
+/// SSH URL when HTTPS cannot reach the repo, as a private one on a host
+/// with only an SSH key ([`aube_lockfile::git_remote_urls`]). Returns the
 /// original URL unchanged in `LocalSource::Git.url` so a subsequent
 /// `aube install` produces the same lockfile bytes (cross-tool
 /// compat with pnpm / npm / yarn).
@@ -552,18 +554,18 @@ pub(crate) async fn resolve_git_source(
     let committish = git.committish.clone();
     let subpath = git.subpath.clone();
     let hosted = aube_lockfile::parse_hosted_git(&original_url);
-    let runtime_url = aube_lockfile::git_remote_url(&original_url);
+    let remotes = aube_lockfile::git_remote_urls(&original_url);
 
     // Resolve the committish to a 40-char SHA. `git_resolve_ref`
     // short-circuits on a SHA and shells `git ls-remote` for branch /
-    // tag / HEAD. Passing the rewritten HTTPS URL means hosted
+    // tag / HEAD. Trying the rewritten HTTPS URL first means hosted
     // branch/tag refs are pinnable from a host with no SSH key
     // configured.
-    let runtime_url_for_ref = runtime_url.clone();
+    let remotes_for_ref = remotes.clone();
     let committish_for_ref = committish.clone();
     let name_for_ref = name.to_string();
     let resolved_sha = tokio::task::spawn_blocking(move || -> Result<String, Error> {
-        let seed = aube_store::git_resolve_ref(&runtime_url_for_ref, committish_for_ref.as_deref())
+        let seed = aube_store::git_resolve_ref(&remotes_for_ref, committish_for_ref.as_deref())
             .map_err(|e| Error::Registry(name_for_ref.clone(), e.to_string()))?;
         // Only full SHAs survive — abbreviated user-written prefixes
         // come back unchanged from `git_resolve_ref` and need to fall
@@ -728,17 +730,16 @@ pub(crate) async fn resolve_git_source(
         }
     }
 
-    // Fallback: shallow git clone over the rewritten HTTPS URL (or the
-    // original URL for non-hosted hosts). Same `spawn_blocking` dance
-    // the original implementation used.
-    let runtime_url_for_clone = runtime_url;
+    // Fallback: shallow git clone over the rewritten HTTPS URL, then SSH
+    // (or the original URL for non-hosted hosts). Same `spawn_blocking`
+    // dance the original implementation used.
     let original_url_for_lockfile = original_url.clone();
     let resolved_sha_for_clone = resolved_sha.clone();
     let subpath_for_clone = subpath.clone();
     let name_for_clone = name.to_string();
     let (local, manifest) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
         let (clone_dir, resolved) =
-            aube_store::git_shallow_clone(&runtime_url_for_clone, &resolved_sha_for_clone, shallow)
+            aube_store::git_shallow_clone(&remotes, &resolved_sha_for_clone, shallow)
                 .map_err(|e| Error::Registry(name_for_clone.clone(), e.to_string()))?;
         let pkg_root = match &subpath_for_clone {
             Some(sub) => clone_dir.join(sub),

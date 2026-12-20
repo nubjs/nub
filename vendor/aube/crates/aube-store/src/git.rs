@@ -76,29 +76,11 @@ pub(crate) fn validate_git_positional(value: &str, kind: &str) -> Result<(), Err
     Ok(())
 }
 
-/// Resolve a git ref (branch name, tag, or partial commit) to a full
-/// 40-char commit SHA by shelling out to `git ls-remote`. `committish`
-/// of `None` means resolve `HEAD`. An input that already looks like a
-/// full 40-char hex SHA is returned as-is without touching the network.
-///
-/// Matches the pnpm flow: try exact ref, then `refs/tags/<ref>`,
-/// `refs/heads/<ref>`, falling back to the HEAD of the repo when the
-/// caller passes `None`.
-pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Error> {
+/// Every ref `url` advertises, as `git ls-remote` prints them: one
+/// `<sha>\t<ref>` line each, annotated tags followed by their peeled
+/// `<tag>^{}` line.
+pub fn git_ls_remote(url: &str) -> Result<String, Error> {
     validate_git_positional(url, "git url")?;
-    // Already a full commit SHA? No network round-trip needed.
-    if let Some(c) = committish
-        && c.len() == 40
-        && c.chars().all(|ch| ch.is_ascii_hexdigit())
-    {
-        return Ok(c.to_ascii_lowercase());
-    }
-    // Always list all refs in one shot — filtering server-side with
-    // `git ls-remote <url> HEAD` only works when the remote's HEAD
-    // symbolic ref resolves, and some hosts (and our bare-repo test
-    // fixtures) leave HEAD dangling. Listing everything also lets us
-    // fall back to `main` / `master` without a second network call.
-    //
     // `--` terminates git's own option parsing so an attacker-supplied
     // url that slips a leading `-` past `validate_git_positional` (we
     // don't expect this, but defense in depth) can't land as an option.
@@ -114,7 +96,62 @@ pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Er
             redact_url(stderr.trim())
         )));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Runs `op` against each of `remotes`, the URLs one repository answers
+/// at, in order, and returns the first success. A git failure moves on to
+/// the next remote and every one is reported if all fail; anything else
+/// stops at once.
+fn first_remote<'a, T>(
+    remotes: &'a [String],
+    mut op: impl FnMut(&'a str) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut failures = Vec::new();
+    for remote in remotes {
+        match op(remote) {
+            Ok(value) => return Ok(value),
+            Err(Error::Git(message)) => failures.push(message),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::Git(if failures.is_empty() {
+        "no git remote to fetch from".to_string()
+    } else {
+        failures.join("; then ")
+    }))
+}
+
+/// Resolve a git ref (branch name, tag, or partial commit) to a full
+/// 40-char commit SHA by shelling out to `git ls-remote`. `committish`
+/// of `None` means resolve `HEAD`. An input that already looks like a
+/// full 40-char hex SHA is returned as-is without touching the network.
+///
+/// Matches the pnpm flow: try exact ref, then `refs/tags/<ref>`,
+/// `refs/heads/<ref>`, falling back to the HEAD of the repo when the
+/// caller passes `None`.
+///
+/// `remotes` are the URLs the repository answers at, tried in order. Only
+/// a remote that cannot be listed at all moves on to the next; one that
+/// lists no matching ref is the answer, so a mistyped tag does not go on
+/// to dial SSH.
+pub fn git_resolve_ref(remotes: &[String], committish: Option<&str>) -> Result<String, Error> {
+    for url in remotes {
+        validate_git_positional(url, "git url")?;
+    }
+    // Already a full commit SHA? No network round-trip needed.
+    if let Some(c) = committish
+        && c.len() == 40
+        && c.chars().all(|ch| ch.is_ascii_hexdigit())
+    {
+        return Ok(c.to_ascii_lowercase());
+    }
+    // Always list all refs in one shot — filtering server-side with
+    // `git ls-remote <url> HEAD` only works when the remote's HEAD
+    // symbolic ref resolves, and some hosts (and our bare-repo test
+    // fixtures) leave HEAD dangling. Listing everything also lets us
+    // fall back to `main` / `master` without a second network call.
+    let (url, stdout) = first_remote(remotes, |url| Ok((url, git_ls_remote(url)?)))?;
     let mut head: Option<String> = None;
     let mut main_branch: Option<String> = None;
     let mut master_branch: Option<String> = None;
@@ -274,12 +311,22 @@ pub fn git_url_host(url: &str) -> Option<&str> {
 /// `commit` as either a full SHA or an abbreviated hex prefix; the
 /// returned SHA is always the canonical full-length form so the
 /// resolver can pin the lockfile to it.
+///
+/// `remotes` are the URLs the repository answers at: the fetch tries each
+/// in order, and the first keys the cache, so the checkout is shared
+/// whichever remote served it.
 pub fn git_shallow_clone(
-    url: &str,
+    remotes: &[String],
     commit: &str,
     shallow: bool,
 ) -> Result<(PathBuf, String), Error> {
-    validate_git_positional(url, "git url")?;
+    for url in remotes {
+        validate_git_positional(url, "git url")?;
+    }
+    let url = remotes
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| Error::Git("no git remote to fetch from".to_string()))?;
     validate_git_positional(commit, "git commit")?;
     // Deterministic path keyed by url+commit so two callers in the
     // same process (resolver → installer) reuse the same checkout
@@ -403,21 +450,25 @@ pub fn git_shallow_clone(
     let do_clone = || -> Result<String, Error> {
         run_in(&scratch, &["init", "-q"])?;
         run_in(&scratch, &["remote", "add", "--", "origin", url])?;
-        // Shallow fetch by raw SHA only works when the remote allows
-        // uploads of any reachable object (GitHub/GitLab/Bitbucket
-        // do; many self-hosted servers don't). Fall back to a full
-        // fetch on any failure. When `shallow` is false — caller
-        // said the host isn't on the shallow list — skip the depth=1
-        // attempt entirely to avoid a guaranteed-wasted round trip.
-        let shallow_ok = shallow
-            && run_in(
-                &scratch,
-                &["fetch", "--depth", "1", "-q", "--", "origin", commit],
-            )
-            .is_ok();
-        if !shallow_ok {
-            run_in(&scratch, &["fetch", "-q", "--", "origin"])?;
-        }
+        first_remote(remotes, |remote| {
+            run_in(&scratch, &["remote", "set-url", "--", "origin", remote])?;
+            // Shallow fetch by raw SHA only works when the remote allows
+            // uploads of any reachable object (GitHub/GitLab/Bitbucket
+            // do; many self-hosted servers don't). Fall back to a full
+            // fetch on any failure. When `shallow` is false — caller
+            // said the host isn't on the shallow list — skip the depth=1
+            // attempt entirely to avoid a guaranteed-wasted round trip.
+            let shallow_ok = shallow
+                && run_in(
+                    &scratch,
+                    &["fetch", "--depth", "1", "-q", "--", "origin", commit],
+                )
+                .is_ok();
+            if !shallow_ok {
+                run_in(&scratch, &["fetch", "-q", "--", "origin"])?;
+            }
+            Ok(())
+        })?;
         // `git checkout -- <commit>` treats <commit> as a pathspec, so
         // we cannot use the argv separator here. `validate_git_positional`
         // at function entry already rejected a leading `-` on `commit`.
