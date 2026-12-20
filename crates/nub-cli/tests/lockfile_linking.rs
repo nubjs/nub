@@ -2226,6 +2226,99 @@ fn dedupe_check_follows_the_formats_own_dedupe() {
     }
 }
 
+/// Yarn's dedupe moves a package's dependency as it moves an importer's: with
+/// `1.0.0` and `1.1.1` both kept by the workspaces, `parent`'s `^1.0.0` moves from
+/// 1.0.0 to 1.1.1, which adds and removes no package, and Yarn 4's `dedupe --check`
+/// reports it.
+#[test]
+fn dedupe_check_reports_a_moved_transitive_dependency() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "picocolors@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "picocolors@1.1.1",
+            ..Default::default()
+        },
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["picocolors@^1.0.0"],
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        &json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": { "parent": "1.0.0", "picocolors": "1.0.0" },
+        })
+        .to_string(),
+    );
+    std::fs::create_dir_all(project.dir.join("packages/m")).unwrap();
+    project.write(
+        "packages/m/package.json",
+        &json!({ "name": "m", "version": "1.0.0", "dependencies": { "picocolors": "1.1.1" } })
+            .to_string(),
+    );
+    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+    project.write(
+        "yarn.lock",
+        r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:."
+  dependencies:
+    parent: "npm:1.0.0"
+    picocolors: "npm:1.0.0"
+  languageName: unknown
+  linkType: soft
+
+"m@workspace:packages/m":
+  version: 0.0.0-use.local
+  resolution: "m@workspace:packages/m"
+  dependencies:
+    picocolors: "npm:1.1.1"
+  languageName: unknown
+  linkType: soft
+
+"parent@npm:1.0.0":
+  version: 1.0.0
+  resolution: "parent@npm:1.0.0"
+  dependencies:
+    picocolors: "npm:^1.0.0"
+  languageName: node
+  linkType: hard
+
+"picocolors@npm:1.0.0, picocolors@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "picocolors@npm:1.0.0"
+  languageName: node
+  linkType: hard
+
+"picocolors@npm:1.1.1":
+  version: 1.1.1
+  resolution: "picocolors@npm:1.1.1"
+  languageName: node
+  linkType: hard
+"#,
+    );
+    let out = project.run(&["dedupe", "--check"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("~ parent@1.0.0: picocolors 1.0.0 → 1.1.1"),
+        "{stderr}"
+    );
+}
+
 /// Yarn 1 installs from a yarn.lock that has no entry for a package's
 /// dependency: it resolves that one from the registry and leaves the lockfile
 /// as it was, under `--frozen-lockfile` too. A conversion writes the entry out.

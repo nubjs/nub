@@ -200,31 +200,56 @@ fn diff_graphs(
     (removed, added)
 }
 
-/// The direct dependencies a fresh resolve binds to another version than the
-/// lockfile does, as `<importer>: <name> <old> → <new>`, in a format whose own
-/// dedupe moves them. A range can move to a version another importer keeps in
-/// the graph, which adds and removes no package, and pnpm's and Yarn's checks
-/// report it all the same. Only registry packages count, and only a dependency
-/// both graphs bind.
+/// The dependency edges a fresh resolve binds to another version than the
+/// lockfile does, in a format whose own dedupe moves them: an importer's direct
+/// dependency as `<importer>: <name> <old> → <new>`, a package's as
+/// `<package>: <name> <old> → <new>`. A range can move to a version the graph
+/// keeps elsewhere, which adds and removes no package; pnpm's check diffs every
+/// importer's and every snapshot's dependencies, and Yarn's every descriptor, so
+/// both report it. Only registry targets count, and only an edge both graphs hold.
 fn moved_bindings(
     existing: Option<(&aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
     new: &aube_lockfile::LockfileGraph,
 ) -> Vec<String> {
-    let Some((old, _)) = existing.filter(|(_, kind)| kind.dedupe_reports_moved_dependencies())
+    let Some((old, kind)) = existing.filter(|(_, kind)| kind.dedupe_reports_moved_dependencies())
     else {
         return Vec::new();
     };
+    let peer_contexts = kind.records_peer_contexts();
     let bindings = |graph: &aube_lockfile::LockfileGraph| {
+        let version_of = |dep_path: &str| {
+            graph
+                .packages
+                .get(dep_path)
+                .filter(|pkg| pkg.local_source.is_none())
+                .map(|pkg| pkg.version.clone())
+        };
         let mut bindings: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for (importer, deps) in &graph.importers {
             for dep in deps {
-                if let Some(pkg) = graph.packages.get(&dep.dep_path)
-                    && pkg.local_source.is_none()
-                {
+                if let Some(version) = version_of(&dep.dep_path) {
                     bindings
                         .entry((importer.clone(), dep.name.clone()))
                         .or_default()
-                        .insert(pkg.version.clone());
+                        .insert(version);
+                }
+            }
+        }
+        for (key, pkg) in &graph.packages {
+            if pkg.local_source.is_some() {
+                continue;
+            }
+            let owner = if peer_contexts {
+                key.as_str()
+            } else {
+                key.split('(').next().unwrap_or(key)
+            };
+            for (name, tail) in &pkg.dependencies {
+                if let Some(version) = version_of(&format!("{name}@{tail}")) {
+                    bindings
+                        .entry((owner.to_string(), name.clone()))
+                        .or_default()
+                        .insert(version);
                 }
             }
         }
@@ -234,9 +259,9 @@ fn moved_bindings(
     let list =
         |versions: &BTreeSet<String>| versions.iter().cloned().collect::<Vec<_>>().join(", ");
     old.iter()
-        .filter_map(|(key @ (importer, name), was)| {
+        .filter_map(|(key @ (owner, name), was)| {
             let now = new.get(key)?;
-            (was != now).then(|| format!("{importer}: {name} {} → {}", list(was), list(now)))
+            (was != now).then(|| format!("{owner}: {name} {} → {}", list(was), list(now)))
         })
         .collect()
 }
