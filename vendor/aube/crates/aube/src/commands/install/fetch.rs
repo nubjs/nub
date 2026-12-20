@@ -37,6 +37,32 @@ pub(crate) fn fetch_failure(e: &aube_registry::Error, message: String) -> miette
     }
 }
 
+/// Import a `file:` directory or an unbuilt git checkout as pnpm installs both: the files
+/// `pack` would publish (`files`, `.npmignore` / `.gitignore`, the always-included names),
+/// or every file when `deployAllFiles` is set. A built git checkout already goes through
+/// `pack::build_archive`, so all three paths install the same selection.
+fn import_package_directory(
+    store: &aube_store::Store,
+    project_root: &std::path::Path,
+    dir: &std::path::Path,
+) -> Result<aube_store::PackageIndex, String> {
+    let files = crate::commands::FileSources::load(project_root);
+    let raw_workspace = aube_manifest::workspace::load_raw(project_root).unwrap_or_default();
+    let ctx = files.ctx(&raw_workspace, aube_settings::values::process_env(), &[]);
+    if aube_settings::resolved::deploy_all_files(&ctx) {
+        return store.import_directory(dir).map_err(|e| e.to_string());
+    }
+    let manifest_path = dir.join("package.json");
+    let manifest = if manifest_path.is_file() {
+        aube_manifest::PackageJson::from_path(&manifest_path).map_err(|e| e.to_string())?
+    } else {
+        aube_manifest::PackageJson::default()
+    };
+    let packed =
+        crate::commands::pack::collect_package_files(dir, &manifest).map_err(|e| e.to_string())?;
+    store.import_files(&packed).map_err(|e| e.to_string())
+}
+
 /// Materialize a local-source package into the store.
 ///
 /// `Directory` walks the target and hash-imports every file; `Tarball`
@@ -76,9 +102,13 @@ pub(super) async fn import_local_source(
                     abs.display()
                 ));
             }
-            let index = store
-                .import_directory(&abs)
-                .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
+            // A portal is a link that also carries its dependencies, so it keeps every file.
+            let index = if matches!(local, LocalSource::Portal(_)) {
+                store.import_directory(&abs).map_err(|e| e.to_string())
+            } else {
+                import_package_directory(store, project_root, &abs)
+            }
+            .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
             Ok(Some(index))
         }
         LocalSource::Exec(_) => {
@@ -319,8 +349,7 @@ pub(super) async fn import_local_source(
                 return Ok(Some(index));
             }
 
-            let index = store
-                .import_directory(&pkg_root)
+            let index = import_package_directory(store, project_root, &pkg_root)
                 .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
             Ok(Some(index))
         }
@@ -1637,6 +1666,70 @@ mod tests {
             .unwrap();
         let imported = import().await.unwrap().expect("an index");
         assert!(imported.contains_key("package.json"));
+    }
+
+    // pnpm installs a `file:` directory as `pack` would publish it: the `files` field and
+    // `.npmignore` decide, and `deployAllFiles` brings every file back.
+    #[tokio::test]
+    async fn a_file_directory_installs_the_files_pack_would_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        // Two project roots, as the npmrc reader caches one per directory.
+        for (rel, body) in [
+            (
+                "pkg/package.json",
+                r#"{"name":"dep","version":"1.0.0","files":["dist"]}"#,
+            ),
+            ("pkg/dist/index.js", ""),
+            ("pkg/src/index.js", ""),
+            ("pkg/README.md", ""),
+            (
+                "other/package.json",
+                r#"{"name":"other","version":"1.0.0"}"#,
+            ),
+            ("other/index.js", ""),
+            ("other/secret.txt", ""),
+            ("other/.npmignore", "secret.txt\n"),
+        ] {
+            for root in ["plain", "all"] {
+                let path = dir.path().join(root).join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, body).unwrap();
+            }
+        }
+        std::fs::write(dir.path().join("all/.npmrc"), "deploy-all-files=true\n").unwrap();
+        let store = std::sync::Arc::new(aube_store::Store::at(dir.path().join("store")));
+        store.prepare_for_write().unwrap();
+        let installed = async |root: &str, rel: &str| {
+            let local = aube_lockfile::LocalSource::Directory(std::path::PathBuf::from(rel));
+            let index = super::import_local_source(
+                &store,
+                &dir.path().join(root),
+                &local,
+                None,
+                crate::commands::LifecycleScripts::OFF,
+                0,
+                None,
+                &[],
+                rel,
+                "1.0.0",
+            )
+            .await
+            .unwrap()
+            .expect("an index");
+            let mut files: Vec<String> = index.keys().cloned().collect();
+            files.sort();
+            files.join(" ")
+        };
+
+        assert_eq!(
+            installed("plain", "pkg").await,
+            "README.md dist/index.js package.json"
+        );
+        assert_eq!(installed("plain", "other").await, "index.js package.json");
+        assert_eq!(
+            installed("all", "pkg").await,
+            "README.md dist/index.js package.json src/index.js"
+        );
     }
 
     fn one_file_index() -> aube_store::PackageIndex {

@@ -1,5 +1,5 @@
 use crate::{Error, PackageIndex, Store, StoredFile};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Deterministic fingerprint of what a `file:` package points at.
 ///
@@ -215,26 +215,44 @@ impl Store {
             if !file_type.is_file() {
                 continue;
             }
-            let content = std::fs::read(&path)
-                .map_err(|e| Error::Tar(format!("read {}: {e}", path.display())))?;
-            #[cfg(unix)]
-            let executable = {
-                use std::os::unix::fs::PermissionsExt;
-                let meta = entry
-                    .metadata()
-                    .map_err(|e| Error::Tar(format!("metadata: {e}")))?;
-                meta.permissions().mode() & 0o111 != 0
-            };
-            #[cfg(not(unix))]
-            let executable = false;
             let rel = path
                 .strip_prefix(base)
                 .map_err(|e| Error::Tar(format!("strip_prefix: {e}")))?
                 .to_string_lossy()
                 .replace('\\', "/");
-            let stored = self.import_bytes_gated(&rel, &content, executable)?;
-            index.insert(rel, stored);
+            self.import_file_into(&path, rel, index)?;
         }
+        Ok(())
+    }
+
+    /// Import exactly the listed `(absolute path, package-relative path)` files, the
+    /// selection a caller made itself (a package's packed file set), into one index.
+    pub fn import_files(&self, files: &[(PathBuf, String)]) -> Result<PackageIndex, Error> {
+        let mut index = PackageIndex::default();
+        for (path, rel) in files {
+            self.import_file_into(path, rel.clone(), &mut index)?;
+        }
+        Ok(index)
+    }
+
+    fn import_file_into(
+        &self,
+        path: &Path,
+        rel: String,
+        index: &mut PackageIndex,
+    ) -> Result<(), Error> {
+        let content =
+            std::fs::read(path).map_err(|e| Error::Tar(format!("read {}: {e}", path.display())))?;
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(path).map_err(|e| Error::Tar(format!("metadata: {e}")))?;
+            meta.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = false;
+        let stored = self.import_bytes_gated(&rel, &content, executable)?;
+        index.insert(rel, stored);
         Ok(())
     }
 
