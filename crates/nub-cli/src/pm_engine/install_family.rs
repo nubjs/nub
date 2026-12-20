@@ -1776,7 +1776,7 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
     refuse_fresh_yarn(
         "ci",
         &session,
-        "yarn install\n  Then commit the yarn.lock it writes: `nub ci` installs only from a committed lockfile.",
+        "yarn install\n  Run outside CI and commit the yarn.lock this writes: `nub ci` installs only from a committed lockfile.",
     )?;
     // Clean first, like `aube ci` / `npm ci`, at the root where the lockfile
     // lives. With no lockfile the strict install below refuses, so leave the

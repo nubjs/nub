@@ -570,7 +570,7 @@ fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
     assert!(
         code != 0
             && stderr.contains("no yarn.lock yet")
-            && stderr.contains("commit the yarn.lock it writes"),
+            && stderr.contains("Run outside CI and commit the yarn.lock"),
         "{stderr}"
     );
     assert!(
