@@ -62,7 +62,7 @@ impl GlobalLayout {
         // under our own namespaced data root ([`prefix_dir`]). They used to
         // share one root, which is how bins ended up in a directory named
         // after another package manager and on nobody's PATH.
-        let setting_bin = super::with_settings_ctx(&cwd, |ctx| {
+        let setting_bin = super::with_user_settings_ctx(&cwd, |ctx| {
             aube_settings::resolved::global_bin_dir(ctx)
                 .and_then(|raw| super::expand_setting_path(&raw, &cwd))
         });
@@ -78,7 +78,7 @@ impl GlobalLayout {
 /// `global-<embedder>` leaf is what the migration scan still looks for.
 fn resolve_pkg_dir() -> miette::Result<PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let setting_pkg = super::with_settings_ctx(&cwd, |ctx| {
+    let setting_pkg = super::with_user_settings_ctx(&cwd, |ctx| {
         aube_settings::resolved::global_dir(ctx)
             .and_then(|raw| super::expand_setting_path(&raw, &cwd))
     });

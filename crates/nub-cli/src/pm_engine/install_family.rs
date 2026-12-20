@@ -856,7 +856,7 @@ fn run_unlink(typed: &str, args: &[String]) -> Result<i32> {
 
 fn run_approve_builds(typed: &str, args: &[String]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(ApproveBuildsCli, typed, args);
-    let session = super::engine_session(globals.dir.as_deref())?;
+    let session = session_for(verb.global, globals.dir.as_deref())?;
     // No fd capture: the engine's remaining prints brand through
     // `prog()`/`cmd()` (already profile-aware), and the verb now runs the
     // approved packages' build scripts in-process — buffering fd 1 for the
@@ -871,7 +871,7 @@ fn run_approve_builds(typed: &str, args: &[String]) -> Result<i32> {
 
 fn run_ignored_builds(typed: &str, args: &[String]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(IgnoredBuildsCli, typed, args);
-    let session = super::engine_session(globals.dir.as_deref())?;
+    let session = session_for(verb.global, globals.dir.as_deref())?;
     finish_quieted(
         &globals.output,
         &session,

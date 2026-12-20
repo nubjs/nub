@@ -263,12 +263,19 @@ fn a_global_install_ignores_the_project_it_runs_from() {
     let root = tmpdir();
     let home = user_home(&root, &registry);
 
-    // The project pins the tool's dependency below its latest. That pin is the
-    // project's, not the global install's.
+    // The project pins the tool's dependency below its latest, and its `.npmrc`
+    // names other global directories. Both are the project's, not the global
+    // install's.
     let pinned = root.join("pinned");
     std::fs::create_dir_all(pinned.join("node_modules")).unwrap();
     let manifest = r#"{"name":"pinned","version":"1.0.0","overrides":{"dep":"1.0.0"}}"#;
     std::fs::write(pinned.join("package.json"), manifest).unwrap();
+    let elsewhere = root.join("elsewhere");
+    std::fs::write(
+        pinned.join(".npmrc"),
+        format!("globalDir={0}\nglobalBinDir={0}\n", elsewhere.display()),
+    )
+    .unwrap();
 
     assert_ok(&nub(&pinned, &home, &["add", "-g", "tool"]), "add -g");
     let locks = lockfiles_under(&home);
@@ -288,6 +295,25 @@ fn a_global_install_ignores_the_project_it_runs_from() {
     assert!(
         !pinned.join("node_modules/.nub-engine").exists(),
         "a global install must not stamp the project's tree as built"
+    );
+    assert!(
+        !elsewhere.exists(),
+        "a project's .npmrc must not move the global directories"
+    );
+    for verb in ["root", "bin"] {
+        let out = nub(&pinned, &home, &[verb, "-g"]);
+        assert_ok(&out, verb);
+        let path = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            Path::new(path.trim()).starts_with(&home),
+            "{verb} -g should report the directory add -g used: {path}"
+        );
+    }
+    let outdated = nub(&pinned, &home, &["outdated", "-g"]);
+    assert_ok(&outdated, "outdated -g");
+    assert!(
+        !String::from_utf8_lossy(&outdated.stderr).contains("No lockfile"),
+        "outdated -g reads the global packages, not the project's lockfile"
     );
 
     // A Yarn Plug'n'Play project, which nub refuses to install into. Its
@@ -316,6 +342,8 @@ fn a_global_install_ignores_the_project_it_runs_from() {
         &["unlink", "-g"],
         &["remove", "-g", "tool"],
         &["add", "-g", "builder", "--allow-build=builder"],
+        &["ls", "-g"],
+        &["ignored-builds", "-g"],
     ] {
         assert_ok(&nub(&pnp, &home, args), &args.join(" "));
     }

@@ -763,7 +763,9 @@ pub(crate) fn engine_session_ci(dir: Option<&Path>) -> Result<EngineSession> {
 /// [`engine_session`] for the GLOBAL forms of `add`/`remove`/`update` (one
 /// install dir per global package), bare `link` and `unlink -g` (the
 /// global-links registry): commands that install or link into a directory nub
-/// owns rather than the CWD project.
+/// owns rather than the CWD project. The `-g` forms that read those
+/// directories (`list`, `outdated`, `root`, `bin`, `approve-builds`,
+/// `ignored-builds`) take it too, so each finds them where `add -g` put them.
 ///
 /// pnpm runs a global install with no root project manifest and no workspace
 /// (`globalAdd.ts` passes `rootProjectManifest: undefined`, `workspaceDir:
@@ -842,10 +844,10 @@ pub(crate) fn engine_session_quiet(dir: Option<&Path>) -> Result<EngineSession> 
 /// read class rather than the transient fetch-and-run class. The STRICT
 /// ambiguity guard remains for the mutating install family (writes the
 /// lockfile) and the project-graph readers above (see [`engine_session_quiet`]).
-/// A global-scope command that INSTALLS (`add -g`) takes
-/// [`engine_session_global_install`] instead: this session still derives its defaults
-/// and override sources from the CWD project, which is what `nub config` should
-/// report and what a global install must not inherit.
+/// A command's `-g` form (`add -g`, `root -g`) takes
+/// [`engine_session_global_install`] instead: this session still derives its
+/// defaults, override sources and config policy from the CWD project, which is
+/// what `nub config` should report and what a global install must not inherit.
 pub(crate) fn engine_session_global(dir: Option<&Path>) -> Result<EngineSession> {
     engine_session_inner(
         dir,

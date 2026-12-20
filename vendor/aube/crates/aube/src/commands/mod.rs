@@ -166,7 +166,7 @@ pub(crate) use settings_context::{
     set_global_virtual_store_flags, set_registry_override,
     set_skip_auto_install_on_package_manager_mismatch,
     skip_auto_install_on_package_manager_mismatch, store_v1_dir, store_v1_dirs, with_settings_ctx,
-    with_settings_ctx_and_cli,
+    with_settings_ctx_and_cli, with_user_settings_ctx,
 };
 pub use settings_context::{
     StoreV1Dirs, load_global_config_yaml, resolved_project_store_dir,
