@@ -851,26 +851,29 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
 /// leading slash so the caller can join it with a clone dir without
 /// tripping the absolute-path branch of `Path::join`.
 pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<String>) {
-    // Yarn reads `semver=<range>` as a query-string value, where `+` is a
-    // space (`semver=%3E%3D1.2.0+%3C2`). It is mapped before decoding so an
-    // encoded `%2B` stays a `+`.
-    let form = fragment
-        .split('&')
-        .map(|part| match part.strip_prefix("semver=") {
-            Some(range) => format!("semver={}", range.replace('+', " ")),
-            None => part.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("&");
-    // pnpm decodes the fragment before reading it, so `#semver:%3E%3D1.0.0`
-    // is `#semver:>=1.0.0`. Decoding precedes the `&` split and the `path:`
-    // checks, so an encoded `&` or `..` is judged as what it decodes to. A
-    // fragment that is not valid percent-encoding is read as written.
-    let decoded = percent_decode(&form);
-    let fragment = decoded.as_deref().unwrap_or(&form);
-    if fragment.is_empty() {
-        return (None, None);
-    }
+    // Each tool decodes its own spelling. Yarn reads a fragment that opens
+    // with `<key>=` as a query string, splitting at `&` before decoding each
+    // field, so `tag=a%26b` names the tag `a&b`; in a `semver=` range `+` is
+    // a space (`semver=%3E%3D1.2.0+%3C2`) while `%2B` stays a plus. pnpm
+    // decodes the whole fragment and then splits it, so `#semver:%3E%3D1.0.0`
+    // is `#semver:>=1.0.0`. Either way the `path:` checks below see decoded
+    // text, so an encoded `..` is judged as what it decodes to. Text that is
+    // not valid percent-encoding is read as written.
+    let decode = |s: &str| percent_decode(s).unwrap_or_else(|| s.to_string());
+    let yarn_query = fragment
+        .split_once('=')
+        .is_some_and(|(key, _)| !key.is_empty() && key.bytes().all(|b| b.is_ascii_lowercase()));
+    let parts: Vec<String> = if yarn_query {
+        fragment
+            .split('&')
+            .map(|field| match field.strip_prefix("semver=") {
+                Some(range) => format!("semver={}", decode(&range.replace('+', " "))),
+                None => decode(field),
+            })
+            .collect()
+    } else {
+        decode(fragment).split('&').map(str::to_string).collect()
+    };
 
     // When a fragment names more than one ref, the kind of selector decides
     // rather than its position, as each tool reads it: Yarn takes commit,
@@ -894,7 +897,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
     }
     let mut selected = None;
     let mut subpath: Option<String> = None;
-    for part in fragment.split('&') {
+    for part in parts.iter().map(String::as_str) {
         if part.is_empty() {
             continue;
         }
@@ -1247,6 +1250,13 @@ mod tests {
             parse_git_spec("github:org/dep#v1.0.0&path:/a%2F..%2F..%2Fetc").unwrap();
         assert_eq!(committish.as_deref(), Some("v1.0.0"));
         assert_eq!(subpath, None);
+        // pnpm decodes before splitting, so an encoded `&` separates fields;
+        // Yarn's query form splits first, so it stays inside the value.
+        let (_, committish, subpath) = parse_git_spec("github:org/dep#v1.0.0%26path:/pkg").unwrap();
+        assert_eq!(committish.as_deref(), Some("v1.0.0"));
+        assert_eq!(subpath.as_deref(), Some("pkg"));
+        let (_, committish, _) = parse_git_spec("github:org/dep#tag=release%26qa").unwrap();
+        assert_eq!(committish.as_deref(), Some("refs/tags/release&qa"));
     }
 
     #[test]
@@ -1681,6 +1691,14 @@ mod git_fragment_proptests {
                     parse_git_spec(&format!("github:org/dep#{fragment}&path:/pkg")).unwrap();
                 prop_assert_eq!(&committish, &want, "fragment {}", fragment);
             }
+        }
+
+        #[test]
+        fn yarn_tag_survives_percent_encoding(name in "[a-z0-9.&+=/_-]{1,12}") {
+            let (_, committish, subpath) =
+                parse_git_spec(&format!("github:org/dep#tag={}&path:/pkg", encode(&name))).unwrap();
+            prop_assert_eq!(committish, Some(format!("refs/tags/{name}")));
+            prop_assert_eq!(subpath.as_deref(), Some("pkg"));
         }
     }
 }
