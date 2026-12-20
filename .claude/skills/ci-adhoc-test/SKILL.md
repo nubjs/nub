@@ -2,7 +2,7 @@
 name: ci-adhoc-test
 description: >-
   Run ad-hoc / exploratory tests on a real OS or platform via CI when the
-  behavior CANNOT be reproduced on the local host or in Docker — macOS Seatbelt
+  behavior CANNOT be reproduced on the Linux builder VM — macOS Seatbelt
   / sandbox-exec / codesigning, Windows cmd.exe / --script-shell shell
   selection / .cmd resolution / Authenticode, musl-vs-glibc, Linux-arm64, a
   specific Node floor.
@@ -11,9 +11,12 @@ description: >-
   ad-hoc cross-platform check", or any validation that needs a real macOS or
   Windows runner. THE KEY FACT this skill exists to carry: a pull request is NOT
   required — a branch-scoped GitHub Actions workflow (workflow_dispatch + push
-  to the branch) runs the probe with no PR open. Pairs with `ad-hoc-test` (local
-  host probing), `dev-loop` (build), `ci-watch` (await the run), and AGENTS.md's
-  Docker section (Linux-only; this skill covers what Docker can't).
+  to the branch) runs the probe with no PR open. It is also the venue for any
+  macOS-specific probe that runs third-party code (packages, lifecycle scripts,
+  other PMs, global installs) — those never run on the dev Mac. Pairs with
+  `ad-hoc-test` (fixture probing on the builder VM), `dev-loop` (build),
+  `ci-watch` (await the run), and AGENTS.md's Docker section (Linux-only; this
+  skill covers what Docker can't).
 metadata:
   internal: true
 ---
@@ -48,7 +51,7 @@ Keep the probe self-contained under `tests/<probe-name>/`, mirroring the existin
 
 - A generator / runner (e.g. an SBPL profile generator + a `sandbox-exec` runner; a `.cmd` resolver harness).
 - Fast unit + smoke tests asserting the enforcement and the bypass/fail-closed cases.
-- A `README.md` (what it validates, how to reproduce locally) and a `results.md` (findings, plus heavy runs reproduced on demand).
+- A `README.md` (what it validates, how to reproduce — the CI or builder command, never a "run it on your machine" recipe for anything that fetches or writes persistent state) and a `results.md` (findings, plus heavy runs reproduced on demand).
 - The branch-scoped workflow `.github/workflows/<wf>.yml`.
 
 Mirror `tests/sandbox-macos-writeconfine/` + `.github/workflows/sandbox-macos-writeconfine.yml`, or its Windows counterpart `tests/sandbox-win-probes/` (each on its own probe branch, not `main`).
@@ -90,6 +93,6 @@ A cross-compile is a necessary pre-flight, never the evidence. If you are un-gat
 
 ## When to reach for this vs the alternatives
 
-- **Local host probe** (`ad-hoc-test`) — the behavior reproduces on your dev machine. Default for anything not platform-gated.
-- **Docker** (AGENTS.md) — a **Linux** corner: musl/glibc, a Node floor, a clean dependency-free environment, first-run install.
-- **This skill (CI branch probe)** — a **macOS or Windows** behavior, or a real multi-runner matrix, that neither the host nor Docker can show.
+- **Builder VM probe** (`ad-hoc-test`, `remote-build --job adhoc`) — the behavior reproduces on Linux. Default for anything not platform-gated. The dev Mac only for a hand-written, dependency-free, offline fixture under a sandboxed HOME.
+- **Containers** (AGENTS.md) — a **Linux** corner: musl/glibc, a Node floor, a clean dependency-free environment, first-run install. Anything that fetches runs them inside a builder script or a CI job, never `docker run` on the dev Mac.
+- **This skill (CI branch probe)** — a **macOS or Windows** behavior, or a real multi-runner matrix, that the builder cannot show. Harness scripts that fetch or run third-party code call `require_disposable_host` from `tests/lib/host-guard.sh` and sandbox every fixture with `sandbox_user_env`.

@@ -24,6 +24,8 @@ small as *"does the binary spawn?"* — seconds with `is-odd`. About two hours b
 | 4 | one tiny package that DOES run a script | a child process spawns under confinement |
 | 5 | the real canary (large, real download) | end-to-end — a FINAL GATE, never a debugging instrument |
 
+Steps 3–5 install registry packages and run their scripts, so the whole ladder runs on a disposable host — a CI runner, a builder adhoc script, or a throwaway `gcloud-vm` box (with `__NUB_DISPOSABLE_HOST=1` on Linux) — never the developer Mac or a local VM on it, with HOME, `USERPROFILE`, `APPDATA`/`LOCALAPPDATA` and every XDG dir at a scratch root (`sandbox_user_env` in `tests/lib/host-guard.sh`).
+
 Each step is seconds. Each isolates one layer. **When one passes, expect the next to fail** — do not
 read a green step as "the platform works."
 
