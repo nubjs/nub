@@ -42,8 +42,17 @@ pub(super) fn reformat_for_pnpm_parity(yaml: &str) -> String {
         let stripped = line.trim_start();
         let indent = line.len() - stripped.len();
         let key = stripped.strip_suffix(':');
-        let is_flow_candidate = matches!(key, Some("resolution") | Some("engines"));
-        if is_flow_candidate && i + 1 < lines.len() {
+        // `engines` holds whatever the package declared (pnpm 9 to 11),
+        // nested maps such as a cordova plugin's `cordovaDependencies`
+        // included.
+        if key == Some("engines")
+            && let Some((flow, next)) = flow_map(&lines, i + 1, indent + 2)
+        {
+            compact.push(format!("{}engines: {flow}", " ".repeat(indent)));
+            i = next;
+            continue;
+        }
+        if key == Some("resolution") && i + 1 < lines.len() {
             let inner_indent = indent + 2;
             let mut entries: Vec<String> = Vec::new();
             let mut all_scalar = true;
@@ -84,9 +93,7 @@ pub(super) fn reformat_for_pnpm_parity(yaml: &str) -> String {
                 compact.push(format!(
                     "{}{}: {{{}}}",
                     " ".repeat(indent),
-                    // `is_flow_candidate` already matched `key` as
-                    // `Some("resolution" | "engines")`, so this can't panic.
-                    key.unwrap(),
+                    "resolution",
                     entries.join(", ")
                 ));
                 i = j;
@@ -253,6 +260,52 @@ fn starts_block_map(rest: &str) -> bool {
             .is_some_and(|end| rest[1 + end + 1..].starts_with(':')),
         Some('{' | '[') => false,
         _ => rest.ends_with(':') || rest.contains(": "),
+    }
+}
+
+/// The block map whose entries start at `lines[start]`, indented `indent`,
+/// in flow form, nested maps and scalar sequences included:
+/// `{node: '>=4', dependencies: {a: '>=1'}}`. `None` for a shape it does not
+/// render (a sequence of maps), which then keeps its block form.
+fn flow_map(lines: &[&str], start: usize, indent: usize) -> Option<(String, usize)> {
+    let mut entries = Vec::new();
+    let mut i = start;
+    while let Some(line) = lines.get(i) {
+        let stripped = line.trim_start();
+        let n_indent = line.len() - stripped.len();
+        if stripped.is_empty() || n_indent < indent {
+            break;
+        }
+        if n_indent > indent {
+            return None;
+        }
+        if let Some((k, v)) = stripped.split_once(": ") {
+            entries.push(format!("{k}: {}", js_yaml_scalar(v)));
+            i += 1;
+            continue;
+        }
+        let k = stripped.strip_suffix(':')?;
+        let (value, next) = match gather_block_seq(lines, i, indent) {
+            Some((items, next)) => (format!("[{}]", items.join(", ")), next),
+            None => flow_map(lines, i + 1, indent + 2)?,
+        };
+        entries.push(format!("{k}: {value}"));
+        i = next;
+    }
+    (!entries.is_empty()).then(|| (format!("{{{}}}", entries.join(", ")), i))
+}
+
+/// A plain scalar as js-yaml writes it. js-yaml quotes a string that starts
+/// with `=`, `-`, `?` or `:`, which libyaml leaves plain unless a space
+/// follows: pnpm writes the `=` of a character-split `engines` string as
+/// `'='`.
+fn js_yaml_scalar(plain: &str) -> std::borrow::Cow<'_, str> {
+    let is_string =
+        || yaml_serde::from_str::<yaml_serde::Value>(plain).is_ok_and(|value| value.is_string());
+    if plain.starts_with(['=', '-', '?', ':']) && is_string() {
+        format!("'{}'", plain.replace('\'', "''")).into()
+    } else {
+        plain.into()
     }
 }
 

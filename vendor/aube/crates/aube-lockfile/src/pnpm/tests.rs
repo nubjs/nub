@@ -2018,38 +2018,81 @@ fn test_write_and_reparse_roundtrip() {
     assert_eq!(root_deps[0].dep_type, DepType::Production);
 }
 
-/// pnpm strips engines entries whose value is exactly `*` and omits the
-/// field when nothing survives (verified against pnpm v11 + its
-/// `updateLockfile.ts`: `if (version === '*') continue`). Everything
-/// else is kept verbatim — including the array-shaped
-/// `{'0': node >=0.6.0}` pnpm emits for packages that declared `engines`
-/// as an array, so the filter must key off the *value*, not the shape.
+/// pnpm 9 to 11 record `Object.entries` of a package's declared `engines`,
+/// minus the entries whose value is exactly `*`, each value as declared: a
+/// legacy array by index, a string one character per entry, a number or a
+/// nested map as is. pnpm 12 records the string ranges of the object form.
+/// Either way the lockfile reads back to what was written.
 #[test]
-fn engines_star_values_are_dropped_like_pnpm() {
-    let mk = |name: &str, engines: &[(&str, &str)]| {
+fn engines_are_recorded_as_the_pnpm_major_records_each_declared_shape() {
+    use serde_json::json;
+    // (package, declared, what pnpm 9 to 11 write, what pnpm 12 writes),
+    // measured against pnpm 9.15.9, 10.34.10, 11.29.1 and 12.30.1.
+    let shapes = [
         (
-            format!("{name}@1.0.0"),
-            LockedPackage {
-                name: name.to_string(),
-                version: "1.0.0".to_string(),
-                integrity: Some(format!("sha512-{name}")),
-                dep_path: format!("{name}@1.0.0"),
-                engines: engines
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect(),
-                ..Default::default()
-            },
-        )
-    };
-
-    let packages = BTreeMap::from([
-        mk("arrayform", &[("0", "node >=0.6.0")]),
-        mk("real", &[("node", ">=14")]),
-        mk("starnode", &[("node", "*")]),
-        mk("starplusnpm", &[("node", "*"), ("npm", ">=6")]),
-    ]);
-
+            "array",
+            json!(["node >= 0.8", "npm >= 1"]),
+            Some("{'0': node >= 0.8, '1': npm >= 1}"),
+            None,
+        ),
+        (
+            "indexed",
+            json!({"0": "node >= 0.8.0"}),
+            Some("{'0': node >= 0.8.0}"),
+            Some("{'0': node >= 0.8.0}"),
+        ),
+        (
+            "object",
+            json!({"npm": ">=6", "node": ">=14"}),
+            Some("{node: '>=14', npm: '>=6'}"),
+            Some("{node: '>=14', npm: '>=6'}"),
+        ),
+        (
+            "star",
+            json!({"node": "*", "npm": ">=6"}),
+            Some("{npm: '>=6'}"),
+            Some("{npm: '>=6'}"),
+        ),
+        ("all-star", json!({"node": "*"}), None, None),
+        (
+            "mixed",
+            json!({"node": ">=4", "npm": 3, "strict": true, "yarn": null}),
+            Some("{node: '>=4', npm: 3, strict: true, yarn: null}"),
+            Some("{node: '>=4'}"),
+        ),
+        (
+            "nested",
+            json!({"node": ">=4", "cordovaDependencies": {"1.0.0": {"cordova": ">=3.1.0"}, "0.2.3": {"cordova": ">=2"}}}),
+            Some(
+                "{cordovaDependencies: {0.2.3: {cordova: '>=2'}, 1.0.0: {cordova: '>=3.1.0'}}, node: '>=4'}",
+            ),
+            Some("{node: '>=4'}"),
+        ),
+        (
+            "string",
+            json!("node >= 0.10"),
+            Some(
+                "{'0': n, '1': o, '2': d, '3': e, '4': ' ', '5': '>', '6': '=', '7': ' ', '8': '0', '9': ., '10': '1', '11': '0'}",
+            ),
+            None,
+        ),
+    ];
+    let packages: BTreeMap<_, _> = shapes
+        .iter()
+        .map(|(name, declared, _, _)| {
+            (
+                format!("{name}@1.0.0"),
+                LockedPackage {
+                    name: name.to_string(),
+                    version: "1.0.0".to_string(),
+                    integrity: Some(format!("sha512-{name}")),
+                    dep_path: format!("{name}@1.0.0"),
+                    engines: serde_json::from_value(declared.clone()).unwrap(),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
     let graph = LockfileGraph {
         packages,
         ..Default::default()
@@ -2059,53 +2102,54 @@ fn engines_star_values_are_dropped_like_pnpm() {
         version: Some("0.0.0".to_string()),
         ..Default::default()
     };
-
-    let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("pnpm-lock.yaml");
-    write(&out, &graph, &manifest).unwrap();
-    let yaml = std::fs::read_to_string(&out).unwrap();
-
-    // `{node: '*'}` collapses to nothing → exactly three engines lines
-    // survive (starplusnpm keeps only npm, plus arrayform + real).
-    assert_eq!(
-        yaml.matches("    engines: {").count(),
-        3,
-        "expected 3 engines lines (starnode fully dropped):\n{yaml}"
-    );
-    assert!(
-        yaml.contains("engines: {npm: '>=6'}"),
-        "node:'*' dropped but npm kept:\n{yaml}"
-    );
-    assert!(
-        yaml.contains("engines: {'0': node >=0.6.0}"),
-        "array-shaped engines must be preserved (pnpm keeps them):\n{yaml}"
-    );
-    assert!(
-        yaml.contains("engines: {node: '>=14'}"),
-        "ordinary engines must be preserved:\n{yaml}"
-    );
-
-    // Round-trip: the fully-dropped entry stays empty, survivors reparse.
-    let reparsed = parse(&out).unwrap();
-    assert!(
-        reparsed.packages["starnode@1.0.0"].engines.is_unset(),
-        "starnode must round-trip with no engines"
-    );
-    assert_eq!(
-        reparsed.packages["starplusnpm@1.0.0"].engines.get("npm"),
-        Some(">=6")
-    );
-    assert!(
-        reparsed.packages["starplusnpm@1.0.0"]
-            .engines
-            .get("node")
-            .is_none(),
-        "node:'*' must not come back on reparse"
-    );
-    assert_eq!(
-        reparsed.packages["arrayform@1.0.0"].engines.get("0"),
-        Some("node >=0.6.0")
-    );
+    let written = |graph: &LockfileGraph, dir: &Path| {
+        let out = dir.join("pnpm-lock.yaml");
+        write(&out, graph, &manifest).unwrap();
+        std::fs::read_to_string(out).unwrap()
+    };
+    // The writer reads the pnpm major from the engine context; put it back
+    // whatever happens.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let verbatim = self.0;
+            aube_util::update_engine_context(|c| c.pnpm_engines_verbatim = verbatim);
+        }
+    }
+    let _restore = Restore(aube_util::engine_context().pnpm_engines_verbatim);
+    for (verbatim, pnpm) in [(true, "pnpm 9 to 11"), (false, "pnpm 12")] {
+        aube_util::update_engine_context(|c| c.pnpm_engines_verbatim = verbatim);
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = written(&graph, dir.path());
+        let engines_of = |name: &str| {
+            let entry = format!("  {name}@1.0.0:\n");
+            let at = yaml
+                .find(&entry)
+                .unwrap_or_else(|| panic!("{entry}in:\n{yaml}"));
+            yaml[at..]
+                .lines()
+                .skip(1)
+                .take_while(|line| line.starts_with("    "))
+                .find_map(|line| line.strip_prefix("    engines: "))
+        };
+        assert_eq!(
+            shapes
+                .iter()
+                .map(|(name, ..)| (*name, engines_of(name)))
+                .collect::<Vec<_>>(),
+            shapes
+                .iter()
+                .map(|(name, _, old, new)| (*name, if verbatim { *old } else { *new }))
+                .collect::<Vec<_>>(),
+            "{pnpm}: (package, `engines:` written) in:\n{yaml}"
+        );
+        let reparsed = parse(&dir.path().join("pnpm-lock.yaml")).unwrap();
+        assert_eq!(
+            written(&reparsed, tempfile::tempdir().unwrap().path()),
+            yaml,
+            "{pnpm}: rewriting the parsed lockfile changed it"
+        );
+    }
 }
 
 /// pnpm records the registry `deprecated:` reason on `packages:`

@@ -117,6 +117,7 @@ pub(super) fn build(
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name == "pnpm-lock.yaml");
+    let engines_verbatim = aube_util::engine_context().pnpm_engines_verbatim;
     // pnpm never records workspace members in `packages:`/`snapshots:`;
     // the consuming importer carries `version: link:<dir relative to
     // that importer>` with the manifest's `workspace:` specifier
@@ -698,22 +699,7 @@ pub(super) fn build(
             WritablePackageInfo {
                 resolution,
                 version: write_version,
-                // pnpm drops every engines entry whose value is exactly
-                // `*` and omits the field when nothing survives
-                // (updateLockfile.ts: `if (version === '*') continue`).
-                // Mirror that so e.g. `engines: {node: '*'}` never lands
-                // in the lockfile, while real constraints (including the
-                // array-shaped `{'0': node >=0.6.0}` pnpm keeps verbatim)
-                // are preserved.
-                engines: {
-                    let filtered: BTreeMap<String, String> = pkg
-                        .engines
-                        .iter()
-                        .filter(|(_, v)| *v != "*")
-                        .map(|(k, v)| (k.to_string(), v.to_string()))
-                        .collect();
-                    (!filtered.is_empty()).then_some(filtered)
-                },
+                engines: pnpm_engines(&pkg.engines, engines_verbatim),
                 cpu: pkg.cpu.to_vec(),
                 os: pkg.os.to_vec(),
                 libc: pkg.libc.to_vec(),
@@ -1295,6 +1281,78 @@ struct WritablePeerDepMeta {
     optional: bool,
 }
 
+/// What pnpm records of a package's declared `engines`, without the
+/// entries whose value is exactly `*` (`updateLockfile.ts`). pnpm 9 to 11
+/// (`verbatim`) record `Object.entries` of the value: a legacy array
+/// `["node >= 0.8.0"]` becomes `{'0': node >= 0.8.0}`, a string one entry
+/// per character, and a number or a nested map stays as declared. pnpm 12
+/// records the string ranges of the object form. Keys at every depth are in
+/// the order pnpm's sorted object keeps them ([`js_key_order`]).
+pub(super) fn pnpm_engines(
+    engines: &aube_manifest::Engines,
+    verbatim: bool,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use serde_json::{Map, Value};
+    fn ordered(entries: impl IntoIterator<Item = (String, Value)>) -> Map<String, Value> {
+        let mut entries: Vec<_> = entries
+            .into_iter()
+            .filter(|(_, value)| value != "*")
+            .map(|(key, value)| (key, nested(value)))
+            .collect();
+        entries.sort_by(|(a, _), (b, _)| js_key_order(a, b));
+        entries.into_iter().collect()
+    }
+    fn nested(value: Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut entries: Vec<_> = map.into_iter().map(|(k, v)| (k, nested(v))).collect();
+                entries.sort_by(|(a, _), (b, _)| js_key_order(a, b));
+                Value::Object(entries.into_iter().collect())
+            }
+            Value::Array(items) => Value::Array(items.into_iter().map(nested).collect()),
+            other => other,
+        }
+    }
+    let entries = match engines.declared()? {
+        _ if !verbatim => ordered(
+            engines
+                .iter()
+                .map(|(engine, range)| (engine.to_string(), Value::from(range))),
+        ),
+        Value::Object(map) => ordered(map.clone()),
+        Value::Array(items) => ordered(
+            items
+                .iter()
+                .enumerate()
+                .map(|(i, value)| (i.to_string(), value.clone())),
+        ),
+        Value::String(s) => ordered(
+            s.chars()
+                .enumerate()
+                .map(|(i, c)| (i.to_string(), Value::String(c.to_string()))),
+        ),
+        _ => return None,
+    };
+    (!entries.is_empty()).then_some(entries)
+}
+
+/// The order a JavaScript object keeps its keys in, which is how pnpm's
+/// lockfile sort leaves them: array-index keys first, numerically (`'9'`
+/// before `'10'`), then the rest by code unit.
+fn js_key_order(a: &str, b: &str) -> std::cmp::Ordering {
+    fn index(key: &str) -> Option<u32> {
+        key.parse::<u32>()
+            .ok()
+            .filter(|n| *n != u32::MAX && n.to_string() == key)
+    }
+    match (index(a), index(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
+}
+
 // Field order matches pnpm v9's `packages:` entries: resolution, then
 // engines, then os/cpu/libc, then hasBin, then peerDependencies /
 // peerDependenciesMeta. Don't reorder.
@@ -1310,14 +1368,11 @@ struct WritablePackageInfo {
     /// ordinary registry entries — the version lives in the key.
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
-    /// pnpm writes `engines: {node: '>=8'}` in flow form immediately
-    /// after `resolution:` when the package declared any engines —
-    /// minus entries whose value is exactly `*`, which pnpm drops (so a
-    /// manifest's `engines: {node: '*'}` yields no `engines:` line).
+    /// [`pnpm_engines`], written in flow form right after `resolution:`.
     /// Emitted as a block map here — `reformat_for_pnpm_parity` flips it
     /// to flow form to match pnpm byte-for-byte.
     #[serde(skip_serializing_if = "Option::is_none")]
-    engines: Option<BTreeMap<String, String>>,
+    engines: Option<serde_json::Map<String, serde_json::Value>>,
     // pnpm v9 emits `cpu`, then `os`, then `libc` after `engines` and
     // before `hasBin` (see pnpm's `sortLockfileKeys` ORDERED_KEYS:
     // cpu=6, os=7, libc=8). Keep this order to stay byte-identical with

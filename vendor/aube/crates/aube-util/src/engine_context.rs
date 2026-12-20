@@ -217,6 +217,13 @@ pub struct EngineContext {
     /// Refusing it is the default.
     pub frozen_accepts_local_drift: bool,
 
+    /// Whether `pnpm-lock.yaml` records a package's `engines` as pnpm 9 to
+    /// 11 do: every entry of the declared value but a `*` one, so a legacy
+    /// array is recorded by index (`{'0': node >= 0.8}`), a string by
+    /// character, and a number or a nested map as declared. pnpm 12 records
+    /// only the string ranges of the object form, which is the default.
+    pub pnpm_engines_verbatim: bool,
+
     /// Whether a list setting's plain `key=value` line in a `.npmrc` file is
     /// one element, as npm's `ini` reads it and pnpm keeps it:
     /// `public-hoist-pattern=a,b` is the single pattern `a,b`. An embedder
@@ -521,6 +528,7 @@ impl Default for EngineContext {
             npmrc_settings_allowlist: false,
             hoist_meta_only_peers: true,
             frozen_accepts_local_drift: false,
+            pnpm_engines_verbatim: false,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
             invocation_dir: None,

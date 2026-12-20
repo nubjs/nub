@@ -27,6 +27,8 @@ struct Package {
     source: &'static str,
     /// Has a `postinstall` that writes a `built` file.
     builds: bool,
+    /// The `engines` value as JSON, when it declares one.
+    engines: &'static str,
 }
 
 fn split(spec: &str) -> (&str, &str) {
@@ -82,6 +84,9 @@ impl Registry {
                 manifest["scripts"] = json!({
                     "postinstall": "node -e \"require('fs').writeFileSync('built','')\"",
                 });
+            }
+            if !pkg.engines.is_empty() {
+                manifest["engines"] = serde_json::from_str(pkg.engines).unwrap();
             }
             std::fs::write(src.join("package.json"), manifest.to_string()).unwrap();
             std::fs::write(src.join("index.js"), pkg.source).unwrap();
@@ -893,6 +898,50 @@ fn bracketed_public_hoist_pattern_lines_hoist_under_every_pnpm_major() {
             "pnpm {pnpm}"
         );
     }
+}
+
+/// pnpm 9 to 11 record a legacy array `engines` in `pnpm-lock.yaml` by
+/// index; pnpm 12 leaves it out. Nub writes what the declared pnpm writes,
+/// and an unpinned project gets pnpm 12's lockfile.
+#[test]
+fn a_legacy_array_engines_is_recorded_as_the_declared_pnpm_records_it() {
+    let registry = Registry::start(&[Package {
+        spec: "legacy@1.0.0",
+        engines: r#"["node >= 0.8.0"]"#,
+        ..Default::default()
+    }]);
+    let mut written = Vec::new();
+    for pnpm in ["9.15.9", "10.34.10", "11.29.1", "12.30.1", ""] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(&["legacy@1.0.0"]),
+        });
+        if !pnpm.is_empty() {
+            manifest["packageManager"] = format!("pnpm@{pnpm}").into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        let engines = lockfile
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("engines: "))
+            .map(str::to_string);
+        written.push((pnpm, engines));
+    }
+    let indexed = || Some("{'0': node >= 0.8.0}".to_string());
+    assert_eq!(
+        written,
+        [
+            ("9.15.9", indexed()),
+            ("10.34.10", indexed()),
+            ("11.29.1", indexed()),
+            ("12.30.1", None),
+            ("", None),
+        ],
+        "(declared pnpm, the `engines` pnpm-lock.yaml records)"
+    );
 }
 
 /// Nub recorded age-gate exclusions in `.npmrc` as one comma list, pnpm

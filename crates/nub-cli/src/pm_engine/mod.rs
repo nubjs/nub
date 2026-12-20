@@ -2510,6 +2510,10 @@ fn apply_engine_config_policy() -> ConfigSurface {
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
         // package's manifest moved on from the lockfile.
         c.frozen_accepts_local_drift = frozen_accepts_local_drift;
+        // pnpm 12 records only the string ranges of a package's `engines`;
+        // only a declared pnpm 9 to 11 pin selects the verbatim record.
+        c.pnpm_engines_verbatim =
+            read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 11);
         c.npmrc_lists_verbatim = read_branded_pnpm_config;
         c.workspace_npmrc = workspace_npmrc;
         c.invocation_dir = cwd.clone();
