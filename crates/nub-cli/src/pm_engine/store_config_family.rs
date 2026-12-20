@@ -1146,7 +1146,8 @@ mod npmrc_first {
     /// Minimal format-preserving `.npmrc` edit: the first line defining
     /// any swept spelling is replaced in place, later duplicates drop,
     /// everything else (comments, unrelated keys, ordering) is untouched;
-    /// a missing key appends. (The engine's `NpmrcEdit` is crate-private
+    /// a missing key goes after the other settings. A `[section]` and every
+    /// line after it is left alone, since no reader takes a key there. (The engine's `NpmrcEdit` is crate-private
     /// at the pinned API.)
     fn npmrc_set(path: &Path, sweep: &[String], write_key: &str, value: &str) -> Result<()> {
         // Only a missing file is empty, as in the engine's `NpmrcEdit::load`:
@@ -1165,11 +1166,14 @@ mod npmrc_first {
             aube_npmrc::encode(write_key),
             aube_npmrc::encode(value)
         );
+        let mut in_section = false;
         for line in original.lines() {
-            let defines_key = aube_npmrc::entries(line).iter().any(|(k, _)| {
-                let base = aube_settings::npmrc_base_key(k);
-                sweep.iter().any(|s| s == k || s == base)
-            });
+            in_section |= aube_npmrc::is_section_header(line);
+            let defines_key = !in_section
+                && aube_npmrc::entries(line).iter().any(|(k, _)| {
+                    let base = aube_settings::npmrc_base_key(k);
+                    sweep.iter().any(|s| s == k || s == base)
+                });
             if defines_key {
                 if !written {
                     out.push(assignment.clone());
@@ -1180,7 +1184,8 @@ mod npmrc_first {
             }
         }
         if !written {
-            out.push(assignment);
+            let at = aube_npmrc::setting_insert_index(&out);
+            out.insert(at, assignment);
         }
         let mut text = out.join("\n");
         text.push('\n');
@@ -1525,6 +1530,16 @@ mod npmrc_first {
                 std::fs::read_to_string(&path)
                     .unwrap()
                     .ends_with("store-dir=/tmp/s\n")
+            );
+
+            // A `[section]` holds no settings: the write goes above it, and the
+            // same key inside it stays.
+            std::fs::write(&path, "store-dir=/a\n[meta]\nstore-dir=/x\n").unwrap();
+            npmrc_set(&path, &["store-dir".to_string()], "store-dir", "/b").unwrap();
+            npmrc_set(&path, &["registry".to_string()], "registry", "https://r/").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "store-dir=/b\nregistry=https://r/\n[meta]\nstore-dir=/x\n"
             );
         }
 

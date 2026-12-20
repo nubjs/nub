@@ -727,9 +727,9 @@ fn npmrc_existing_keys(content: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Append migrated settings to `<root>/.npmrc` (created if absent), skipping
-/// keys the file already sets. Returns `(appended, skipped)` lines for the
-/// summary.
+/// Add migrated settings to `<root>/.npmrc` (created if absent) after its
+/// other settings, above any `[section]`, skipping keys the file already sets.
+/// Returns `(appended, skipped)` lines for the summary.
 pub(crate) fn append_npmrc(
     root: &Path,
     lines: &[(String, String)],
@@ -763,11 +763,18 @@ pub(crate) fn append_npmrc(
         appended.push(format!("{key}={value}"));
     }
     if !body.is_empty() {
-        let mut content = existing;
-        if !content.is_empty() && !content.ends_with('\n') {
-            content.push('\n');
-        }
-        content.push_str(&body);
+        let mut lines: Vec<&str> = existing.lines().collect();
+        let at = aube_npmrc::setting_insert_index(&lines);
+        let content = if at == lines.len() {
+            let mut content = existing.clone();
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content + &body
+        } else {
+            lines.splice(at..at, body.lines());
+            lines.join("\n") + "\n"
+        };
         std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
     }
     Ok((appended, skipped))
@@ -1602,6 +1609,17 @@ mod tests {
         assert!(
             body.contains("public-hoist-pattern[]=*eslint*\nstore-dir=/tmp/store\n"),
             "{body}"
+        );
+
+        // A key inside a `[section]` is no setting: it doesn't count as set,
+        // and the migrated line goes above the section.
+        std::fs::write(dir.path().join(".npmrc"), "a=1\n[meta]\nnode-linker=x\n").unwrap();
+        let (appended, _) =
+            append_npmrc(dir.path(), &[("node-linker".into(), "hoisted".into())]).unwrap();
+        assert_eq!(appended, vec!["node-linker=hoisted"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".npmrc")).unwrap(),
+            "a=1\nnode-linker=hoisted\n[meta]\nnode-linker=x\n"
         );
     }
 

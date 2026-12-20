@@ -27,7 +27,7 @@ pub fn entries(content: &str) -> Vec<(String, String)> {
         if start.is_empty() || start.starts_with([';', '#']) {
             continue;
         }
-        in_section |= is_section(line);
+        in_section |= is_section_header(line);
         if in_section {
             continue;
         }
@@ -43,11 +43,31 @@ pub fn entries(content: &str) -> Vec<(String, String)> {
     out
 }
 
-/// `ini`'s `^\[([^\]]*)\]\s*$`: no leading space, and no `]` inside.
-fn is_section(line: &str) -> bool {
+/// Whether `line` opens a `[section]` (`ini`'s `^\[([^\]]*)\]\s*$`: no
+/// leading space, and no `]` inside). `ini` reads every key after one as part
+/// of that section, never as a setting.
+pub fn is_section_header(line: &str) -> bool {
     line.strip_prefix('[')
         .and_then(|rest| rest.trim_end().strip_suffix(']'))
         .is_some_and(|name| !name.contains(']'))
+}
+
+/// Where a new setting goes among a file's `lines`: above its first
+/// `[section]` header and the comments and blank lines directly over it, the
+/// last place a key still reads as a setting. `lines.len()` with no section.
+pub fn setting_insert_index<S: AsRef<str>>(lines: &[S]) -> usize {
+    let Some(header) = lines.iter().position(|l| is_section_header(l.as_ref())) else {
+        return lines.len();
+    };
+    let mut at = header;
+    while at > 0 {
+        let line = lines[at - 1].as_ref().trim_start();
+        if !(line.is_empty() || line.starts_with([';', '#'])) {
+            break;
+        }
+        at -= 1;
+    }
+    at
 }
 
 /// `ini`'s `unsafe`: one key or value, trimmed, unquoted, comment cut.
@@ -256,6 +276,16 @@ mod tests {
                 pair("[x]", "true"),
             ]
         );
+    }
+
+    #[test]
+    fn a_new_setting_goes_above_the_first_section() {
+        assert_eq!(setting_insert_index(&["a=1", "b=2"]), 2);
+        assert_eq!(
+            setting_insert_index(&["a=1", "", "; tool x", "[x]", "k=v", "[y]"]),
+            1
+        );
+        assert_eq!(setting_insert_index(&["# only", "[x]"]), 0);
     }
 
     #[test]
