@@ -108,6 +108,8 @@ jobs:
               - 'Cargo.lock'
               - 'Makefile'
               - 'rust-toolchain*'
+              # Cargo config carries the shared dev/test profile.
+              - '.cargo/**'
               - 'tests/**'
               - 'runtime/**'
               - '.github/workflows/**'
@@ -213,7 +215,12 @@ jobs:
           # Linux-only Node-version tier representatives (same on PR and trunk).
           test_tiers='[{"os":"ubuntu-latest","node":"26"},{"os":"ubuntu-latest","node":"22.15"},{"os":"ubuntu-latest","node":"22.13"},{"os":"ubuntu-latest","node":"20.11"},{"os":"ubuntu-latest","node":"18.19"}]'
           pnp_tiers='[{"os":"ubuntu-latest","node":"22.15"},{"os":"ubuntu-latest","node":"18.19"}]'
-          test=$(jq -cn --argjson a "$test_os" --argjson b "$test_tiers" '{include: ($a + $b)}')
+          # Each current-line OS leg also gets a `part: compile` twin that runs the
+          # `--features compile` builds and tests in parallel with the main suite.
+          # They are a second full compile; serial, they pushed the Windows and
+          # Ubuntu legs toward the 60-minute cap.
+          test_compile=$(jq -c 'map(. + {part: "compile"})' <<<"$test_os")
+          test=$(jq -cn --argjson a "$test_os" --argjson c "$test_compile" --argjson b "$test_tiers" '{include: ($a + $c + $b)}')
           pnp=$(jq -cn --argjson a "$pnp_os" --argjson b "$pnp_tiers" '{include: ($a + $b)}')
           echo "test=$test" >> "$GITHUB_OUTPUT"
           echo "pnp=$pnp" >> "$GITHUB_OUTPUT"
@@ -1106,7 +1113,7 @@ jobs:
       - run: node --test scripts/native-worker.test.mts
 
   test:
-    name: Test (${{ matrix.os }}, node ${{ matrix.node }})
+    name: Test (${{ matrix.os }}, node ${{ matrix.node }}${{ matrix.part && format(', {0}', matrix.part) || '' }})
     needs: matrix-plan
     if: (github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full') && (needs.matrix-plan.outputs.run_rust == 'true')
     runs-on: ${{ matrix.os }}
@@ -1198,14 +1205,18 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
       # Keyed by OS only (not the node version) so the ubuntu node-tier legs
-      # share ONE cache instead of writing one each. save-if:main → read-only on PRs.
+      # share ONE cache instead of writing one each; the compile part builds a
+      # different feature set and keeps its own. save-if:main → read-only on PRs.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          shared-key: ci-test-${{ runner.os }}
+          shared-key: ci-test-${{ runner.os }}${{ matrix.part == 'compile' && '-compile' || '' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Only the compile part builds the launcher. Listing it elsewhere would put
+          # its lockfile in the default legs' cache key. An empty last line is trimmed.
           workspaces: |
             .
             crates/nub-native
+            ${{ matrix.part == 'compile' && 'crates/nub-launcher' || '' }}
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320  # v5
         with:
           version: 10
@@ -1385,7 +1396,7 @@ jobs:
       # under tests/registry/storage/) so converted integration tests run against
       # it instead of self-skipping. Keep the variable scoped to its test step.
       - name: Start offline Verdaccio test registry
-        if: runner.os == 'Linux' && matrix.node == '24'
+        if: matrix.part != 'compile' && runner.os == 'Linux' && matrix.node == '24'
         shell: bash
         run: |
           set -euo pipefail
@@ -1400,15 +1411,16 @@ jobs:
           done
           curl --silent --fail http://localhost:4874/is-positive >/dev/null
       - run: cargo test
+        if: matrix.part != 'compile'
       - name: Verdaccio integration tests
-        if: runner.os == 'Linux' && matrix.node == '24'
+        if: matrix.part != 'compile' && runner.os == 'Linux' && matrix.node == '24'
         shell: bash
         run: |
           NUB_TEST_REGISTRY=http://localhost:4874 NO_PROXY=localhost,127.0.0.1 \
             cargo test -p nub-cli --test package_extensions --test install_engine \
                        --test info_engine --test pm_verbs
       - name: Constrained-memory GC acceptance
-        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        if: matrix.part != 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: python3 tests/gc-tuning/verify.py --nub target/debug/nub
       # `compile` is not a default feature, so the bare `cargo test` above never
       # builds `src/compile/**` — including the bundler's emitted-chunk validity
@@ -1416,7 +1428,7 @@ jobs:
       # that cannot load. Its unit assertions are OS-independent, so keep the
       # Rolldown-heavy unit invocation to one leg.
       - name: Compile-pipeline unit tests
-        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        if: matrix.part == 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
         # QUOTED, and it has to stay quoted: a plain YAML scalar ending in `:`
         # parses as a mapping key, so the unquoted form made this whole workflow
         # unparseable. GitHub then produced runs named `.github/workflows/ci.yml`
@@ -1434,7 +1446,7 @@ jobs:
       # anyway, because `set -e` aborts this step at the first failure and topology
       # runs first. One Linux leg is the cost; running the whole target is the point.
       - name: Compile artifact process topology
-        if: matrix.node == '24'
+        if: matrix.part == 'compile' && matrix.node == '24'
         shell: bash
         run: |
           set -euo pipefail
@@ -1464,7 +1476,7 @@ jobs:
       # unusable, and no CI leg could see it. The launcher is already built above,
       # so covering the OS legs it actually targets costs one `cargo test`.
       - name: nub-launcher cache chain + libsui units (per-OS)
-        if: matrix.node == '24' && runner.os != 'Linux'
+        if: matrix.part == 'compile' && matrix.node == '24' && runner.os != 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -1482,7 +1494,7 @@ jobs:
       # checkout's root node_modules. Copy the same locked pure-JS set release.yml
       # stages, rather than duplicating its per-platform release assembly here.
       - name: Stage runtime dependencies for embedded compile
-        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        if: matrix.part == 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
         shell: bash
         run: |
           set -euo pipefail
@@ -1501,7 +1513,7 @@ jobs:
       # makes compile_runtime_dir extract and integrity-verify the embedded tree
       # before Rolldown reads the prelude, then runs the resulting Node-embedded app.
       - name: Build and run default embedded compile artifact
-        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        if: matrix.part == 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
         shell: bash
         run: |
           set -euo pipefail
@@ -1529,7 +1541,7 @@ jobs:
       # npm_config_user_agent's first token == nub/<ver>. One leg is enough:
       # the assertions are OS- and Node-version-independent.
       - name: Brand sweep (embedded PM engine)
-        if: matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        if: matrix.part != 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: |
           cargo build -p nub-cli
           tests/brand-sweep/run.sh target/debug/nub
@@ -1544,7 +1556,7 @@ jobs:
       # under ~/.nvm. Run on the 18.19 floor leg AND the 24 fast leg to cover both
       # tiers; the contract is OS-independent so one OS suffices.
       - name: Brand sweep (globalThis runtime surface)
-        if: matrix.os == 'ubuntu-latest' && (matrix.node == '18.19' || matrix.node == '24')
+        if: matrix.part != 'compile' && matrix.os == 'ubuntu-latest' && (matrix.node == '18.19' || matrix.node == '24')
         run: |
           cargo build -p nub-cli
           tests/brand-global/run.sh target/debug/nub
@@ -1574,11 +1586,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      # Keyed by OS only so the node-tier legs share one cache; save-if:main →
-      # PRs restore main's warm cache read-only.
+      # The plain debug nub-cli + nub-native build, so it shares daily-driver's,
+      # native-deps', npm-corpus' and wpt-worker's cache; rust-cache adds the OS to
+      # the key. save-if:main → PRs restore main's warm cache read-only.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          shared-key: ci-pnp-${{ runner.os }}
+          shared-key: nub-dev-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             .

@@ -105,7 +105,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          shared-key: npm-corpus
+          # One cache for the plain debug `nub-cli` + `nub-native` build, shared by
+          # daily-driver, native-deps, npm-corpus, wpt-worker and ci.yml's pnp job,
+          # which all build exactly that. A cache each overran the repo's 10 GB limit.
+          shared-key: nub-dev-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             .
