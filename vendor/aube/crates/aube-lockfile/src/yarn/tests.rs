@@ -2507,7 +2507,7 @@ fn berry_resolves_a_packages_dependencies_as_every_major_writes_them() {
 }
 
 /// Yarn writes a header of any length; YAML limits an implicit key to 1024
-/// characters.
+/// characters. A comment that long is not a header.
 #[test]
 fn berry_reads_a_header_longer_than_a_yaml_key() {
     let header = (0..40)
@@ -2515,8 +2515,9 @@ fn berry_reads_a_header_longer_than_a_yaml_key() {
         .collect::<Vec<_>>()
         .join(", ");
     assert!(header.len() > 1024);
+    let comment = format!("# {header}:\n");
     let lock = format!(
-        "__metadata:\n  version: 6\n\n\"{header}\":\n  version: 1.22.0\n  resolution: \"resolve@patch:resolve@npm%3A1.22.0#~builtin<compat/resolve>::version=1.22.0&hash=07638b\"\n\n\"resolve@npm:^1.20.0\":\n  version: 1.22.0\n  resolution: \"resolve@npm:1.22.0\"\n"
+        "{comment}{comment}__metadata:\n  version: 6\n\n\"{header}\":\n  version: 1.22.0\n  resolution: \"resolve@patch:resolve@npm%3A1.22.0#~builtin<compat/resolve>::version=1.22.0&hash=07638b\"\n\n\"resolve@npm:^1.20.0\":\n  version: 1.22.0\n  resolution: \"resolve@npm:1.22.0\"\n"
     );
     let tmp = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(tmp.path(), lock).unwrap();

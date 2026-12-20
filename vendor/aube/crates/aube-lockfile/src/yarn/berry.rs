@@ -783,7 +783,7 @@ pub(super) fn parse_berry_str(
 /// which has no limit.
 fn explicit_long_headers(content: &str) -> std::borrow::Cow<'_, str> {
     const LIMIT: usize = 1024;
-    let long = |line: &str| line.len() > LIMIT && !line.starts_with(' ');
+    let long = |line: &str| line.len() > LIMIT && !line.starts_with([' ', '#']);
     if !content.lines().any(long) {
         return std::borrow::Cow::Borrowed(content);
     }
