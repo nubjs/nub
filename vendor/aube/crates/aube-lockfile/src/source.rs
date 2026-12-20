@@ -291,17 +291,7 @@ impl LocalSource {
         let mut hasher = Sha256::new();
         match self {
             LocalSource::Git(g) => {
-                // Hash the clone URL as `parse_git_spec` spells it. A lockfile
-                // edge names the package by a URL that `shared_local_dep_path`
-                // re-parses, and a stored URL can be a spelling the parser
-                // rewrites (pnpm's SSH `git@github.com:org/repo.git` under an
-                // edge `git+ssh://git@github.com/org/repo.git`, a `git+`
-                // prefix, a hosted repo's web address), so hashing it
-                // verbatim leaves the edge pointing at no package.
-                match parse_git_spec(&g.url) {
-                    Some((url, _, _)) => hasher.update(url.as_bytes()),
-                    None => hasher.update(g.url.as_bytes()),
-                }
+                hasher.update(git_identity_url(&g.url).as_bytes());
                 hasher.update(b"#");
                 hasher.update(g.resolved.as_bytes());
                 if let Some(sub) = &g.subpath {
@@ -578,6 +568,35 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
     ))
 }
 
+/// The clone URL a git package is keyed under: [`parse_git_spec`]'s spelling,
+/// re-parsed until it settles. A lockfile edge names the package by a URL that
+/// [`shared_local_dep_path`] parses before keying, and a stored URL can be one
+/// the parser rewrites, sometimes over two passes
+/// (`git+https://github.com/org/repo` → `https://github.com/org/repo` →
+/// `….git`). Keying on the fixed point gives the stored URL and every URL
+/// parsed from it one key; hashing it verbatim left pnpm's SSH
+/// `git@github.com:org/repo.git` under an edge `git+ssh://…` naming no package.
+fn git_identity_url(url: &str) -> Cow<'_, str> {
+    let mut identity = Cow::Borrowed(url);
+    for _ in 0..4 {
+        match parse_git_spec(&identity) {
+            Some((next, _, _)) if next != *identity => identity = Cow::Owned(next),
+            _ => break,
+        }
+    }
+    identity
+}
+
+/// GitLab serves a project upload at `/<project>/uploads/<secret>/<file>`, the
+/// secret 32 hex digits.
+fn is_gitlab_upload(path: &str) -> bool {
+    let mut segs = path.split('/');
+    segs.by_ref().any(|s| s == "uploads")
+        && segs
+            .next()
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn strip_dot_git(path: &str) -> &str {
     path.strip_suffix(".git").unwrap_or(path)
 }
@@ -595,8 +614,11 @@ fn strip_dot_git(path: &str) -> &str {
 ///   `/api/v4/projects/<id>/repository/archive?sha=<ref>` download) stay a
 ///   tarball. pnpm runs `git ls-remote` on `…/archive.git` and fails; `api` is
 ///   a reserved GitLab group name, so no repository lives there.
-/// - A path naming a tarball (a Bitbucket Downloads `…/downloads/<file>.tgz`)
-///   stays a tarball, where pnpm clones the repository it sits under.
+/// - A file a repository serves for download stays a tarball: Bitbucket
+///   Downloads (`/<owner>/<repo>/downloads/<file>`), where pnpm clones the
+///   repository instead, and a GitLab project upload
+///   (`/<project>/uploads/<secret>/<file>`), where it clones a repository
+///   named after the file.
 ///
 /// Returns the clone URL and, for GitHub's `/tree/<ref>`, that ref.
 fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
@@ -611,7 +633,6 @@ fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
         return None;
     }
     let path = path.split_once('?').map_or(path, |(p, _)| p);
-    let names_tarball = LocalSource::path_looks_like_tarball(Path::new(path));
     let (owner, repo, tree_ref) = match host {
         HostedGitHost::GitHub => {
             let mut segs = path.split('/');
@@ -627,7 +648,7 @@ fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
             if path.contains("/-/")
                 || path.contains("/archive.tar.gz")
                 || path.starts_with("api/")
-                || names_tarball
+                || is_gitlab_upload(path)
             {
                 return None;
             }
@@ -637,7 +658,7 @@ fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
         HostedGitHost::Bitbucket => {
             let mut segs = path.split('/');
             let (owner, repo) = (segs.next()?, segs.next()?);
-            if segs.next() == Some("get") || names_tarball {
+            if matches!(segs.next(), Some("get" | "downloads")) {
                 return None;
             }
             (owner, repo, None)
@@ -1191,6 +1212,7 @@ mod tests {
             "git@github.com:org/private.git",
             "git+ssh://git@github.com/org/private.git",
             "git+https://github.com/org/private.git",
+            "git+https://github.com/org/private",
             "https://gitlab.com/group/sub/repo.git",
             "git+ssh://git@example.com/org/repo.git",
             "git+https://example.com/org/repo",
@@ -1362,6 +1384,15 @@ mod tests {
             git("https://bitbucket.org/user/repo").0,
             "https://bitbucket.org/user/repo.git"
         );
+        // A repository slug may end in a tarball suffix.
+        assert_eq!(
+            git("https://gitlab.com/team/pkg.tgz").0,
+            "https://gitlab.com/team/pkg.tgz.git"
+        );
+        assert_eq!(
+            git("https://bitbucket.org/team/pkg.tgz").0,
+            "https://bitbucket.org/team/pkg.tgz.git"
+        );
 
         for tarball in [
             "https://github.com/user/repo/tarball/main",
@@ -1370,7 +1401,7 @@ mod tests {
             "https://gitlab.com/api/v4/projects/123/repository/archive?sha=v1",
             "https://bitbucket.org/user/repo/get/v1.tar.gz",
             "https://bitbucket.org/user/repo/downloads/repo-1.0.0.tgz",
-            "https://gitlab.com/group/repo/uploads/0123abcd/pkg-1.0.0.tgz",
+            "https://gitlab.com/group/repo/uploads/0123456789abcdef0123456789abcdef/pkg-1.0.0.tgz",
             "http://gitlab.com/group/repo",
             "https://github.com/user",
         ] {

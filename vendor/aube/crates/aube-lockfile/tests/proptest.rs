@@ -381,6 +381,7 @@ proptest! {
                 format!("https://github.com/{owner}/{repo}"),
                 format!("http://github.com/{owner}/{repo}"),
                 format!("git+https://github.com/{owner}/{repo}.git"),
+                format!("git+https://github.com/{owner}/{repo}"),
             ],
             vec![
                 format!("git@github.com:{owner}/{repo}.git"),
