@@ -170,6 +170,12 @@ pub(crate) async fn stream_to_file(
     path: &PathBuf,
     progress: &dyn DownloadProgress,
 ) -> Result<[u8; 32], Error> {
+    aube_util::host_guard::check_code_fetch("a runtime archive", url).map_err(|refusal| {
+        Error::DownloadFailed {
+            url: url.to_string(),
+            reason: refusal.to_string(),
+        }
+    })?;
     let resp = http.get(url, None, None, true).await?;
     let mut body = resp.body.ok_or_else(|| Error::DownloadFailed {
         url: url.to_string(),
