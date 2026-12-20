@@ -2225,10 +2225,10 @@ pub(crate) struct DetectedLockfile {
     pub(crate) kind: LockfileKind,
     /// Directory the identity resolved in (project / workspace root).
     pub(crate) dir: PathBuf,
-    /// True when the kind comes from the manifest declaration alone
-    /// (`ResolvedLockfileKind::DeclaredFresh`) — no lockfile exists on disk
-    /// yet. The yarn write gate branches on this: a fresh declared-yarn
-    /// install would *create* yarn.lock, which is gated.
+    /// True when no lockfile exists on disk yet: the kind comes from the
+    /// manifest declaration alone (`ResolvedLockfileKind::DeclaredFresh`) or
+    /// from a `.yarnrc.yml` beside `package.json`. The yarn write gate branches
+    /// on this: a fresh Yarn install would *create* yarn.lock, which is gated.
     pub(crate) fresh: bool,
 }
 
@@ -2260,8 +2260,17 @@ fn resolve_identity_walk_up(
         cwd.starts_with(&canon).then_some(canon)
     });
     let mut dir = cwd.to_path_buf();
+    // The nearest Yarn config root passed on the way up. It decides only when
+    // no lockfile or declaration does anywhere above it, the precedence a
+    // pnpm-named file has in `is_truly_fresh_project`.
+    let mut yarn_config_root = None;
     for _ in 0..16 {
-        match aube_lockfile::resolve_project_lockfile_kind(&dir) {
+        let level = if speaks_for_project(&dir, cwd) {
+            aube_lockfile::resolve_project_lockfile_kind(&dir)
+        } else {
+            Ok(ResolvedLockfileKind::Fresh)
+        };
+        match level {
             Ok(ResolvedLockfileKind::Existing(kind)) => {
                 return Ok(Some(DetectedLockfile {
                     kind,
@@ -2277,7 +2286,11 @@ fn resolve_identity_walk_up(
                 }));
             }
             // Nothing at this level decides the identity — keep walking.
-            Ok(ResolvedLockfileKind::Fresh) => {}
+            Ok(ResolvedLockfileKind::Fresh) => {
+                if yarn_config_root.is_none() && is_yarn_config_root(&dir) {
+                    yarn_config_root = Some(dir.clone());
+                }
+            }
             // An ambiguity / declaration-contradiction is a HARD error only
             // for the project-touching families (Strict). The transient
             // fetch-and-run families (Lenient) never read or write the CWD
@@ -2295,7 +2308,40 @@ fn resolve_identity_walk_up(
             break;
         }
     }
-    Ok(None)
+    // A Yarn project before its first `yarn install`: an install would create
+    // yarn.lock, so the yarn write gate refuses it exactly as it refuses a
+    // declared-yarn project with no yarn.lock yet.
+    Ok(yarn_config_root.map(|dir| DetectedLockfile {
+        kind: LockfileKind::YarnBerry,
+        dir,
+        fresh: true,
+    }))
+}
+
+/// Whether `dir`, reached walking up from `cwd`, can speak for a project's
+/// package manager. The directory a command runs in always can: `nub fetch`
+/// reads a lockfile with no `package.json` beside it (a Docker layer that
+/// copies the lockfile first). An ancestor can only as a project directory,
+/// holding a `package.json` or a `pnpm-workspace.yaml`: the two roots the
+/// engine installs at (`aube::dirs::find_project_root` /
+/// `find_workspace_root`). A lockfile or rc file in any other ancestor belongs
+/// to no project, and reading it as one let a stray `~/nub.lock` turn every
+/// fresh project below it pnpm-shaped and a user-global `~/.yarnrc.yml`
+/// withhold the first install's declaration. Every identity walk filters its
+/// levels through this, so they agree on which directories count. The yaml is
+/// matched by name, not through `workspace_yaml_existing`, whose answer
+/// depends on the config surface these walks feed.
+fn speaks_for_project(dir: &Path, cwd: &Path) -> bool {
+    dir == cwd || dir.join("package.json").is_file() || dir.join("pnpm-workspace.yaml").is_file()
+}
+
+/// A Yarn Berry project by its config alone: `.yarnrc.yml` beside the
+/// project's `package.json`, as `yarn init -2` writes it. Berry cascades rc
+/// files from every ancestor, so one with no manifest beside it is the user's
+/// own config, never a project marker; Berry's project root is likewise a
+/// manifest directory (`Configuration.findProjectCwd`).
+fn is_yarn_config_root(dir: &Path) -> bool {
+    dir.join(".yarnrc.yml").is_file() && dir.join("package.json").is_file()
 }
 
 /// Render the engine's structured identity errors (contradiction /
@@ -2760,53 +2806,66 @@ fn resolve_config_surface(cwd: &Path) -> ConfigSurface {
     // no lockfile yet, so the terminal default stays pnpm-shaped; absent any
     // such file the terminal default flips to NUB identity (truly-fresh).
     let mut saw_pnpm_named = false;
+    let mut yarn_config_root = None;
     let truly_fresh_root = cwd.to_path_buf();
     let mut dir = cwd.to_path_buf();
     for _ in 0..16 {
-        if !saw_pnpm_named && dir_has_pnpm_named_file(&dir) {
-            saw_pnpm_named = true;
-        }
-        if let Some(decl) = aube_lockfile::declared_package_manager(&dir) {
-            return match decl.name.as_str() {
-                "nub" => ConfigSurface::NubIdentity(dir),
-                "npm" => ConfigSurface::NonPnpmCompat { role: "npm", dir },
-                "yarn" => ConfigSurface::NonPnpmCompat { role: "yarn", dir },
-                "bun" => ConfigSurface::NonPnpmCompat { role: "bun", dir },
-                // pnpm / unknown tool: keep the full pnpm-shaped surface.
-                _ => ConfigSurface::PnpmOrFresh,
-            };
-        }
-        let nub_lock = nub_lockfile_present(&dir);
-        let pnpm_lock = dir.join("pnpm-lock.yaml").is_file();
-        let foreign = FOREIGN_NON_PNPM
-            .iter()
-            .find(|(f, _)| dir.join(f).is_file())
-            .map(|(_, name)| *name);
-        // A pnpm-lock.yaml present (even beside a foreign one — the ambiguity
-        // the engine errors on) keeps the pnpm surface, outranking everything.
-        if pnpm_lock {
-            return ConfigSurface::PnpmOrFresh;
-        }
-        // A foreign npm/yarn/bun lockfile (with or without a lock.yaml beside
-        // it — the ambiguity state) → non-pnpm compat.
-        if let Some(name) = foreign {
-            return ConfigSurface::NonPnpmCompat { role: name, dir };
-        }
-        // No pnpm/foreign lockfile: a lone lock.yaml decides nub identity.
-        if nub_lock {
-            return ConfigSurface::NubIdentity(dir);
+        // A directory that is no project root carries no signal, the same
+        // filter `resolve_identity_walk_up` applies.
+        if speaks_for_project(&dir, cwd) {
+            if !saw_pnpm_named && dir_has_pnpm_named_file(&dir) {
+                saw_pnpm_named = true;
+            }
+            if yarn_config_root.is_none() && is_yarn_config_root(&dir) {
+                yarn_config_root = Some(dir.clone());
+            }
+            if let Some(decl) = aube_lockfile::declared_package_manager(&dir) {
+                return match decl.name.as_str() {
+                    "nub" => ConfigSurface::NubIdentity(dir),
+                    "npm" => ConfigSurface::NonPnpmCompat { role: "npm", dir },
+                    "yarn" => ConfigSurface::NonPnpmCompat { role: "yarn", dir },
+                    "bun" => ConfigSurface::NonPnpmCompat { role: "bun", dir },
+                    // pnpm / unknown tool: keep the full pnpm-shaped surface.
+                    _ => ConfigSurface::PnpmOrFresh,
+                };
+            }
+            let nub_lock = nub_lockfile_present(&dir);
+            let pnpm_lock = dir.join("pnpm-lock.yaml").is_file();
+            let foreign = FOREIGN_NON_PNPM
+                .iter()
+                .find(|(f, _)| dir.join(f).is_file())
+                .map(|(_, name)| *name);
+            // A pnpm-lock.yaml present (even beside a foreign one — the
+            // ambiguity the engine errors on) keeps the pnpm surface,
+            // outranking everything.
+            if pnpm_lock {
+                return ConfigSurface::PnpmOrFresh;
+            }
+            // A foreign npm/yarn/bun lockfile (with or without a lock.yaml
+            // beside it — the ambiguity state) → non-pnpm compat.
+            if let Some(name) = foreign {
+                return ConfigSurface::NonPnpmCompat { role: name, dir };
+            }
+            // No pnpm/foreign lockfile: a lone lock.yaml decides nub identity.
+            if nub_lock {
+                return ConfigSurface::NubIdentity(dir);
+            }
         }
         // Completely empty level — keep walking.
         if !dir.pop() {
             break;
         }
     }
-    // Nothing decided anywhere within the walk. A truly-fresh project (no
-    // PM-preference signal of any kind, no pnpm-named file) becomes NUB
-    // identity: the next install writes `nub.lock` and stamps the manifest,
-    // and the project self-reinforces as nub-identity thereafter. A
-    // pnpm-named file seen in the walk keeps the pnpm-shaped surface.
-    if saw_pnpm_named {
+    // Nothing decided anywhere within the walk. A `.yarnrc.yml` beside a
+    // manifest makes it a Yarn project before its first `yarn install`, and
+    // identity resolution says Yarn too, so its config is read. A truly-fresh
+    // project (no PM-preference signal of any kind, no pnpm-named file) becomes
+    // NUB identity: the next install writes `nub.lock` and stamps the manifest,
+    // and the project self-reinforces as nub-identity thereafter. A pnpm-named
+    // file seen in the walk keeps the pnpm-shaped surface.
+    if let Some(dir) = yarn_config_root {
+        ConfigSurface::NonPnpmCompat { role: "yarn", dir }
+    } else if saw_pnpm_named {
         ConfigSurface::PnpmOrFresh
     } else {
         ConfigSurface::NubIdentity(truly_fresh_root)
@@ -2937,6 +2996,13 @@ fn pnp_fatal_if_requested(detected: Option<&DetectedLockfile>, cwd: &Path) -> Re
     else {
         return Ok(());
     };
+    // With no yarn.lock there is no Yarn layout to diverge from. The verbs that
+    // would create one refuse in the yarn write gate, whose remedy is the right
+    // one; this one's `nodeLinker` advice would only lead into it, and a verb
+    // that never touches the lockfile (`add -g`, bare `link`) has nothing to refuse.
+    if detected.is_some_and(|d| d.fresh) {
+        return Ok(());
+    }
     let root = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
     if effective_yarn_node_linker(root, cwd, kind == LockfileKind::YarnBerry).as_deref()
         == Some("pnp")
@@ -3242,21 +3308,25 @@ fn nub_setting_defaults(
 
 /// Whether the project at `cwd` is TRULY fresh — no package-manager preference
 /// signal of any kind in the walk-up. `detected.is_none()` already establishes
-/// that no lockfile (of any format) and no `packageManager`/`devEngines`
-/// declaration exists anywhere up the tree (`resolve_identity_walk_up` returns
-/// `None` only then); this additionally requires that no pnpm-NAMED file
-/// (`pnpm-workspace.yaml`, `.pnpmfile.*`, `.pnpmrc`) sits in the walk — a
-/// pnpm-named file is a genuine pnpm signal that makes the project pnpm-shaped,
-/// not nub's to claim. On the truly-fresh path nub writes `nub.lock` and
-/// stamps the manifest with its own identity; any incumbent signal is
-/// respected and left untouched.
+/// that no lockfile the engine detects, no `packageManager`/`devEngines`
+/// declaration and no Yarn `.yarnrc.yml` exists anywhere up the tree
+/// (`resolve_identity_walk_up` returns `None` only then); this additionally
+/// requires that no pnpm-NAMED file (`pnpm-workspace.yaml`, `.pnpmfile.*`,
+/// `.pnpmrc`) and no binary `bun.lockb` (absent from the engine's candidate
+/// list) sits in the walk — each is a genuine signal that the project belongs
+/// to another manager, not nub's to claim. On the truly-fresh path nub writes
+/// `nub.lock` and stamps the manifest with its own identity; any incumbent
+/// signal is respected and left untouched. This is the ONE ownership predicate
+/// the stamp, the lockfile format and the native-config gate all read.
 fn is_truly_fresh_project(cwd: &Path, detected: Option<&DetectedLockfile>) -> bool {
     if detected.is_some() {
         return false;
     }
     let mut dir = cwd.to_path_buf();
     for _ in 0..16 {
-        if dir_has_pnpm_named_file(&dir) {
+        if speaks_for_project(&dir, cwd)
+            && (dir_has_pnpm_named_file(&dir) || dir.join("bun.lockb").is_file())
+        {
             return false;
         }
         if !dir.pop() {
@@ -5129,6 +5199,124 @@ mod tests {
                 dir: d.path().to_path_buf()
             }
         );
+    }
+
+    /// Only the command's own directory or a project directory (a
+    /// `package.json` or `pnpm-workspace.yaml`) speaks for the package manager,
+    /// and every identity walk agrees on it. A
+    /// `.yarnrc.yml` beside a manifest makes a Yarn project before its first
+    /// `yarn install`; the same file, or a lockfile, in a bare ancestor (Yarn's
+    /// user-global `~/.yarnrc.yml`, a stray `~/nub.lock`) leaves the project
+    /// below it Nub's to claim.
+    #[test]
+    fn identity_signals_count_only_in_project_directories() {
+        let tree = |files: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            for rel in files {
+                let path = dir.path().join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let body = if rel.ends_with("package.json") {
+                    "{}"
+                } else {
+                    "\n"
+                };
+                std::fs::write(path, body).unwrap();
+            }
+            dir
+        };
+        let identity = |cwd: &Path| {
+            resolve_identity_walk_up(cwd, IdentityStrictness::Strict)
+                .unwrap()
+                .map(|d| (d.kind, d.dir, d.fresh))
+        };
+        let truly_fresh = |cwd: &Path| {
+            let detected = resolve_identity_walk_up(cwd, IdentityStrictness::Strict).unwrap();
+            is_truly_fresh_project(cwd, detected.as_ref())
+        };
+
+        // `.yarnrc.yml` beside the manifest: a fresh Yarn Berry project, from
+        // the root and from a member alike, and its config surface is Yarn's.
+        let d = tree(&["package.json", ".yarnrc.yml", "packages/a/package.json"]);
+        let root = d.path().to_path_buf();
+        for cwd in [root.clone(), root.join("packages/a")] {
+            assert_eq!(
+                identity(&cwd),
+                Some((LockfileKind::YarnBerry, root.clone(), true)),
+                "a .yarnrc.yml project root decides for {}",
+                cwd.display()
+            );
+            assert!(!truly_fresh(&cwd));
+            assert_eq!(
+                resolve_config_surface(&cwd),
+                ConfigSurface::NonPnpmCompat {
+                    role: "yarn",
+                    dir: root.clone()
+                }
+            );
+        }
+
+        // A lockfile anywhere above still outranks a member's `.yarnrc.yml`.
+        let d = tree(&[
+            "package.json",
+            "package-lock.json",
+            "packages/a/package.json",
+            "packages/a/.yarnrc.yml",
+        ]);
+        assert_eq!(
+            identity(&d.path().join("packages/a")),
+            Some((LockfileKind::Npm, d.path().to_path_buf(), false))
+        );
+
+        // The command's own directory counts with no manifest: `nub fetch` in a
+        // Docker layer holding only the lockfile and its Yarn config.
+        let d = tree(&["yarn.lock", ".yarnrc.yml"]);
+        assert_eq!(
+            identity(d.path()).map(|(_, dir, fresh)| (dir, fresh)),
+            Some((d.path().to_path_buf(), false))
+        );
+        assert_eq!(
+            resolve_config_surface(d.path()),
+            ConfigSurface::NonPnpmCompat {
+                role: "yarn",
+                dir: d.path().to_path_buf()
+            }
+        );
+
+        // A pnpm workspace root needs no `package.json` to keep its lockfile.
+        let d = tree(&[
+            "pnpm-workspace.yaml",
+            "pnpm-lock.yaml",
+            "packages/a/package.json",
+        ]);
+        assert_eq!(
+            identity(&d.path().join("packages/a")),
+            Some((LockfileKind::Pnpm, d.path().to_path_buf(), false))
+        );
+
+        // The same files in an ancestor with no manifest speak for nothing.
+        for stray in [".yarnrc.yml", "package-lock.json", "bun.lockb", ".pnpmrc"] {
+            let d = tree(&[stray, "app/package.json"]);
+            let app = d.path().join("app");
+            assert_eq!(
+                identity(&app),
+                None,
+                "a bare-ancestor {stray} decides nothing"
+            );
+            assert!(
+                truly_fresh(&app),
+                "a bare-ancestor {stray} leaves the project fresh"
+            );
+            assert_eq!(
+                resolve_config_surface(&app),
+                ConfigSurface::NubIdentity(app)
+            );
+        }
+
+        // `bun.lockb` is not an engine lockfile candidate, but beside the
+        // manifest it is still bun's project.
+        let d = tree(&["package.json", "bun.lockb"]);
+        assert_eq!(identity(d.path()), None);
+        assert!(!truly_fresh(d.path()));
     }
 
     /// The gate on pnpm-11-only branded config: the global
