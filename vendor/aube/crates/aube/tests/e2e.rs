@@ -1586,10 +1586,23 @@ fn hosted_git_tarball_dep_runs_its_prepare_script() {
         "the prepared package is what `files` publishes, not the raw archive"
     );
 
-    // Scripts disabled: the archive is linked as fetched, unbuilt.
+    // Unbuilt, with scripts disabled or the build denied, it installs the
+    // archive's packed files, as the same dependency recorded as a git
+    // clone does and as pnpm's git-hosted tarball fetcher does.
+    let unbuilt = |what: &str| {
+        let installed = sbx.project.join("node_modules/demo");
+        assert!(
+            installed.join("package.json").exists()
+                && !installed.join("build.js").exists()
+                && !installed.join("dist").exists(),
+            "{what} installs the unbuilt archive's packed files"
+        );
+    };
     install(&["--ignore-scripts"]).success();
-    assert!(sbx.project.join("node_modules/demo/build.js").exists());
-    assert!(!sbx.project.join("node_modules/demo/dist").exists());
+    unbuilt("--ignore-scripts");
+    manifest(r#""demo@git+https://github.com/acme/demo.git": false"#);
+    install(&[]).success();
+    unbuilt("a denied build");
 }
 
 /// A member's lockfile records a `file:` dep relative to the member, which

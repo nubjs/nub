@@ -383,18 +383,22 @@ pub(super) async fn import_local_source(
             // A hosted git dep pinned to a commit is recorded as its
             // codeload archive (`hosted_git_local_source` in the
             // resolver), so it arrives here rather than in the `Git`
-            // arm. It is still a source checkout and gets the same
-            // build, under the same gate. The manifest is read from the
-            // just-imported index so a dep with nothing to build costs
-            // one small file read, not an extract.
-            let hosted_git = if scripts.ignored() {
+            // arm. It is still a source checkout: it gets the same
+            // build under the same gate, and unbuilt it installs the
+            // files `pack` would publish, as the `Git` arm and pnpm's
+            // git-hosted tarball fetcher do. The cached index stays the
+            // raw archive, which a later build needs.
+            let Some(g) = local
+                .git_prepared_source()
+                .map(std::borrow::Cow::into_owned)
+            else {
+                return Ok(Some(index));
+            };
+            let manifest = if scripts.ignored() {
                 None
             } else {
-                local
-                    .git_prepared_source()
-                    .map(std::borrow::Cow::into_owned)
+                index_manifest(&index)
             };
-            let manifest = hosted_git.as_ref().and_then(|_| index_manifest(&index));
             let build = match &manifest {
                 Some(manifest)
                     if checkout_needs_build(manifest, |p| archive_has_path(&index, p)) =>
@@ -403,59 +407,31 @@ pub(super) async fn import_local_source(
                 }
                 _ => false,
             };
-            if build && let Some(g) = hosted_git {
-                let spec = format!("{}#{}", g.url, g.resolved);
-                let integrity = (!t.integrity.is_empty()).then(|| t.integrity.clone());
-                // The build needs the archive's files on disk: the
-                // extracted checkout if it is still cached, else the store's
-                // copy, so a restored store alone still builds offline, else
-                // the downloaded bytes.
-                let cached_checkout =
-                    aube_store::codeload_cache_lookup(&g.url, &g.resolved, integrity.as_deref());
-                let scratch = match (cached_checkout, fetched) {
-                    (Some((dir, _)), _) => prepare_scratch_copy(&dir, &spec)?,
-                    (None, Some(bytes)) => {
-                        extract_codeload_scratch(
-                            bytes,
-                            &g.url,
-                            &g.resolved,
-                            integrity,
-                            &spec,
-                            &chain,
-                        )
-                        .await?
-                    }
-                    (None, None) => match scratch_from_index(&index, &spec) {
-                        Ok(scratch) => scratch,
-                        // A store missing some of the archive's files is a
-                        // miss, not a failure: download it as before.
-                        Err(e) => {
-                            tracing::debug!("{spec}: store copy incomplete, downloading: {e}");
-                            let bytes = fetch_remote_tarball(client, t, local, &chain).await?;
-                            extract_codeload_scratch(
-                                bytes,
-                                &g.url,
-                                &g.resolved,
-                                integrity,
-                                &spec,
-                                &chain,
-                            )
-                            .await?
-                        }
-                    },
-                };
-                let index = build_git_scratch(
-                    store,
-                    scratch,
-                    &spec,
-                    scripts,
-                    git_prepare_depth,
-                    inherited_build_policy,
-                    &chain,
-                )
-                .await?;
+            let spec = format!("{}#{}", g.url, g.resolved);
+            let integrity = (!t.integrity.is_empty()).then(|| t.integrity.clone());
+            let checkout = codeload_checkout(
+                client, t, local, &g, integrity, fetched, &index, &spec, &chain,
+            )
+            .await?;
+            if !build {
+                let index = import_package_directory(store, project_root, checkout.path())
+                    .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
                 return Ok(Some(index));
             }
+            let scratch = match checkout {
+                CodeloadCheckout::Cached(dir) => prepare_scratch_copy(&dir, &spec)?,
+                CodeloadCheckout::Scratch(scratch) => scratch,
+            };
+            let index = build_git_scratch(
+                store,
+                scratch,
+                &spec,
+                scripts,
+                git_prepare_depth,
+                inherited_build_policy,
+                &chain,
+            )
+            .await?;
             Ok(Some(index))
         }
     }
@@ -548,29 +524,63 @@ async fn prepare_git_checkout(
     .await
 }
 
-/// Extract a hosted git dep's codeload archive into the shared checkout
-/// cache and copy it to a scratch tree for its build.
-async fn extract_codeload_scratch(
-    bytes: bytes::Bytes,
-    url: &str,
-    resolved: &str,
+/// A hosted git dep's codeload archive on disk: the shared extracted
+/// checkout, which nothing may write to, or a private scratch tree.
+enum CodeloadCheckout {
+    Cached(std::path::PathBuf),
+    Scratch(ScratchDir),
+}
+
+impl CodeloadCheckout {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            CodeloadCheckout::Cached(dir) => dir,
+            CodeloadCheckout::Scratch(scratch) => scratch.path(),
+        }
+    }
+}
+
+/// The archive's files on disk: the extracted checkout if it is still
+/// cached, else the downloaded bytes extracted into that cache, else the
+/// store's copy, so a restored store alone still installs offline, else
+/// a fresh download.
+#[allow(clippy::too_many_arguments)]
+async fn codeload_checkout(
+    client: Option<&std::sync::Arc<aube_registry::client::RegistryClient>>,
+    t: &aube_lockfile::RemoteTarballSource,
+    local: &aube_lockfile::LocalSource,
+    g: &aube_lockfile::GitSource,
     integrity: Option<String>,
+    fetched: Option<bytes::Bytes>,
+    index: &aube_store::PackageIndex,
     spec: &str,
     chain: &str,
-) -> miette::Result<ScratchDir> {
-    let (url_owned, resolved_owned) = (url.to_string(), resolved.to_string());
+) -> miette::Result<CodeloadCheckout> {
+    if let Some((dir, _)) =
+        aube_store::codeload_cache_lookup(&g.url, &g.resolved, integrity.as_deref())
+    {
+        return Ok(CodeloadCheckout::Cached(dir));
+    }
+    let bytes = match fetched {
+        Some(bytes) => bytes,
+        None => match scratch_from_index(index, spec) {
+            Ok(scratch) => return Ok(CodeloadCheckout::Scratch(scratch)),
+            // A store missing some of the archive's files is a miss, not
+            // a failure: download it as before.
+            Err(e) => {
+                tracing::debug!("{spec}: store copy incomplete, downloading: {e}");
+                fetch_remote_tarball(client, t, local, chain).await?
+            }
+        },
+    };
+    let (url, resolved) = (g.url.clone(), g.resolved.clone());
     let (dir, _) = tokio::task::spawn_blocking(move || {
-        aube_store::extract_codeload_tarball(
-            &bytes,
-            &url_owned,
-            &resolved_owned,
-            integrity.as_deref(),
-        )
+        aube_store::extract_codeload_tarball(&bytes, &url, &resolved, integrity.as_deref())
     })
     .await
     .map_err(|e| miette!("codeload extract task panicked: {e}"))?
     .map_err(|e| miette!("git dep {spec}: extract codeload archive: {e}{chain}"))?;
-    prepare_scratch_copy(&dir, spec)
+    Ok(CodeloadCheckout::Cached(dir))
 }
 
 async fn build_git_scratch(
