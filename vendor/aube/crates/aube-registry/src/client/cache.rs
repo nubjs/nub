@@ -2,9 +2,23 @@ use crate::Packument;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Bump when the parse of a [`Packument`] field changes what an
+/// abbreviated-tier entry keeps; the full tier stores the registry's JSON
+/// and re-parses it on every read. An entry from an older parse is never
+/// trusted while the registry can be asked, and is refetched without
+/// validators: a 304 carries no body, so revalidating would keep the old
+/// parse for as long as the registry's copy is unchanged. `--offline` still
+/// serves it, after anything current. 2: `funding` and `engines` as
+/// declared.
+pub(super) const PACKUMENT_CACHE_FORMAT: u32 = 2;
+
 /// Disk-cached packument with revalidation metadata.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct CachedPackument {
+    /// The [`PACKUMENT_CACHE_FORMAT`] that wrote the entry; 1 for entries
+    /// written before the field existed.
+    #[serde(default = "first_cache_format")]
+    pub(super) format: u32,
     pub(super) etag: Option<String>,
     pub(super) last_modified: Option<String>,
     /// Unix epoch seconds when this entry was written
@@ -32,6 +46,10 @@ pub(super) struct CachedFullPackument {
 pub struct CachedPackumentLookup {
     pub packument: Option<Packument>,
     pub stale: bool,
+    /// `packument` is from an entry an older parse wrote
+    /// ([`PACKUMENT_CACHE_FORMAT`]), served only because the registry
+    /// cannot be asked: anything current should answer first.
+    pub outdated: bool,
     pub(super) cached: Option<CachedPackumentLookupEntry>,
 }
 
@@ -136,12 +154,27 @@ fn registry_origin_segment(registry_url: &str) -> String {
     format!("origin-{}", &digest.as_str()[..16])
 }
 
+fn first_cache_format() -> u32 {
+    1
+}
+
+impl CachedPackument {
+    pub(super) fn is_outdated(&self) -> bool {
+        self.format < PACKUMENT_CACHE_FORMAT
+    }
+}
+
 pub(super) fn read_cached_packument(path: &Path) -> Option<CachedPackument> {
     // sonic-rs is faster than serde_json on packument-shape JSON and,
     // unlike simd-json, takes an immutable `&[u8]` so the file content
     // doesn't need to be kept mutable for the parse to be zero-copy.
     let content = std::fs::read(path).ok()?;
-    sonic_rs::from_slice(&content).ok()
+    let mut cached: CachedPackument = sonic_rs::from_slice(&content).ok()?;
+    if cached.is_outdated() {
+        cached.etag = None;
+        cached.last_modified = None;
+    }
+    Some(cached)
 }
 
 /// Serialize a cache entry that reaches a `serde_json::Value`.
@@ -262,12 +295,14 @@ pub(super) fn read_cached_full_packument_typed_lookup(
         return CachedPackumentLookup {
             packument: None,
             stale: true,
+            outdated: false,
             cached: Some(CachedPackumentLookupEntry::Full(typed)),
         };
     }
     CachedPackumentLookup {
         packument: Some(typed.packument),
         stale: false,
+        outdated: false,
         cached: None,
     }
 }

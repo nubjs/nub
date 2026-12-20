@@ -320,6 +320,13 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         }
         None => Default::default(),
     };
+    // An entry an older parse wrote (`--offline` only) answers after the
+    // primer and the other tier.
+    let mut last_resort = if cached.outdated {
+        cached.packument.take()
+    } else {
+        None
+    };
     if let Some(packument) = cached.packument.take() {
         aube_util::diag::instant_lazy(
             aube_util::diag::Category::Resolver,
@@ -409,11 +416,21 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
     if !force_refresh
         && need.other_document_stands_in(client.network_mode())
         && let Some(dir) = other_tier.clone()
-        && let Some(packument) = read_cached_packument(&client, &name, dir, !full_packuments, false)
-            .await?
-            .packument
     {
-        tracing::debug!("{name}: no {need:?} packument cached; read the other tier's");
+        let other = read_cached_packument(&client, &name, dir, !full_packuments, false).await?;
+        match other.packument {
+            Some(packument) if !other.outdated => {
+                tracing::debug!("{name}: no {need:?} packument cached; read the other tier's");
+                return Ok((name, packument, FetchSource::Disk, None));
+            }
+            Some(packument) => {
+                last_resort.get_or_insert(packument);
+            }
+            None => {}
+        }
+    }
+    if let Some(packument) = last_resort {
+        tracing::debug!("{name}: only an entry an older parse wrote is cached");
         return Ok((name, packument, FetchSource::Disk, None));
     }
     // The adaptive limit models registry capacity. Local metadata does not
