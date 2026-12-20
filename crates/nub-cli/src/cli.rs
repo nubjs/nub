@@ -4834,7 +4834,12 @@ fn validate_runtime_node_option(
 pub(crate) fn runtime_config_json(
     runtime: &crate::project_config::RuntimeConfig,
 ) -> Result<String> {
-    serde_json::to_string(runtime).context("could not serialize the resolved runtime config")
+    // JSON carries only UTF-8, and a path that isn't leaves the runtime to its own rule.
+    let runtime = crate::project_config::RuntimeConfig {
+        cache_root: nub_core::node::discovery::cache_dir().filter(|root| root.to_str().is_some()),
+        ..runtime.clone()
+    };
+    serde_json::to_string(&runtime).context("could not serialize the resolved runtime config")
 }
 
 /// [`nub_core::node::spawn::apply_expected_augmentation_marker`] against a child
@@ -12570,6 +12575,20 @@ fn resolution_source(cwd: &Path, node: &nub_core::node::discovery::ResolvedNode)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runtime takes its cache root from this answer (runtime/cache-root.cjs), and a
+    /// nested launch resolves its own rather than inheriting the parent's.
+    #[test]
+    fn the_runtime_config_carries_the_launchers_cache_root() {
+        let json = runtime_config_json(&crate::project_config::RuntimeConfig::default()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["cacheRoot"].as_str().map(PathBuf::from),
+            nub_core::node::discovery::cache_dir()
+        );
+        let inherited: crate::project_config::RuntimeConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(inherited.cache_root, None);
+    }
 
     #[test]
     fn nubr_fast_path_takes_only_a_lone_snapshot_blob() {
