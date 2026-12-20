@@ -1312,7 +1312,11 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         .graph
         .packages
         .values()
-        .any(|pkg| matches!(pkg.local_source, Some(aube_lockfile::LocalSource::Git(_))))
+        .any(|pkg| {
+            pkg.local_source
+                .as_ref()
+                .is_some_and(aube_lockfile::LocalSource::is_git_prepared)
+        })
         .then(|| git_prepare_flag(project_dir, cli_flags) == Some(false));
     let install_layout = InstallLayoutState::from_graph(project_dir, &layout)?;
 

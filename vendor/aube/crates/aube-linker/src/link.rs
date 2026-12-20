@@ -234,22 +234,7 @@ impl Linker {
                 continue;
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
-            // `file:` directories, tarballs and portals are mutable while
-            // their dep_path is intentionally stable (it identifies the
-            // source path, not one generation of its contents). A git
-            // dep_path names a commit, which imports with or without the
-            // output of its `prepare`, as scripts ran for it. A full
-            // install has just re-imported them, so replace the existing
-            // materialization instead of treating the path-keyed entry as a
-            // cache hit. The install-state warm path prevents this work when
-            // the source fingerprint is unchanged.
-            if matches!(
-                local,
-                LocalSource::Directory(_)
-                    | LocalSource::Tarball(_)
-                    | LocalSource::Portal(_)
-                    | LocalSource::Git(_)
-            ) {
+            if replaced_on_full_install(local) {
                 try_remove_entry(&aube_entry);
                 if aube_entry.exists() {
                     return Err(Error::Io(
@@ -816,14 +801,7 @@ impl Linker {
                 continue;
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
-            // Replaced for the reasons in `link_all` step 1.
-            if matches!(
-                local,
-                LocalSource::Directory(_)
-                    | LocalSource::Tarball(_)
-                    | LocalSource::Portal(_)
-                    | LocalSource::Git(_)
-            ) {
+            if replaced_on_full_install(local) {
                 try_remove_entry(&aube_entry);
                 if aube_entry.exists() {
                     return Err(Error::Io(
@@ -1930,6 +1908,21 @@ impl Linker {
 /// symlink, Windows normalizes to an absolute path before calling
 /// `junction::create`. A plain `read_link == expected` check that
 /// works on Unix would miss every warm run on Windows.
+/// Whether a project-local entry for `local` is materialized again on every
+/// full install rather than kept as a cache hit. `file:` directories,
+/// tarballs and portals are mutable while their dep_path is intentionally
+/// stable (it identifies the source path, not one generation of its
+/// contents), and a git-prepared package's dep_path names a commit that
+/// imports with or without the output of its `prepare`. A full install has
+/// just re-imported them. The install-state warm path prevents this work when
+/// the source fingerprint is unchanged.
+fn replaced_on_full_install(local: &LocalSource) -> bool {
+    matches!(
+        local,
+        LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Portal(_)
+    ) || local.is_git_prepared()
+}
+
 pub(crate) fn reconcile_top_level_link(
     link_path: &Path,
     expected_target: &Path,

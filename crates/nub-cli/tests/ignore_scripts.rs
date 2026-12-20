@@ -170,50 +170,132 @@ fn every_verb_that_runs_install_time_scripts_obeys_the_setting() {
     }
 }
 
+/// How a test's git dependency reaches the install.
+#[derive(Clone, Copy, Debug)]
+enum Via {
+    /// A `git+file:` clone of a local repository.
+    Clone,
+    /// A hosted git dependency recorded as its codeload archive, served by a
+    /// proxy on loopback: the host name is what marks a tarball as a checkout.
+    Archive,
+}
+
 /// `app/package.json` gains the approved git dependency `prep`, from a repo
 /// holding `files` beside its manifest, whose `prepare` logs itself and writes
-/// the `index.js` it would generate.
-fn add_git_dependency(app: &Project, files: &[(&str, &str)]) {
-    let repo = app.0.join("repo");
+/// the `index.js` it would generate. Returns the environment that reaches it.
+fn add_git_dependency(
+    app: &Project,
+    via: Via,
+    files: &[(&str, &str)],
+) -> Vec<(&'static str, String)> {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let repo = match via {
+        Via::Clone => "repo".to_string(),
+        Via::Archive => format!("acme-prep-{sha}"),
+    };
     let prepare = "node -e \"require('fs').appendFileSync(process.env.RAN_LOG,'prepare ');require('fs').writeFileSync('index.js','')\"";
     let dep = serde_json::json!({
         "name": "prep", "version": "1.0.0", "scripts": { "prepare": prepare },
     });
-    app.write("repo/package.json", &dep.to_string());
+    app.write(&format!("{repo}/package.json"), &dep.to_string());
     for (path, text) in files {
-        app.write(&format!("repo/{path}"), text);
+        app.write(&format!("{repo}/{path}"), text);
     }
-    for args in [
-        &["init", "-q", "--template="][..],
-        &["add", "-A"],
-        &["-c", "user.name=t", "-c", "user.email=t@example.com"],
-    ] {
-        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
-        let status = Command::new("git")
-            .args(args)
-            .args(if args[0] == "-c" { &commit[..] } else { &[] })
-            .current_dir(&repo)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", app.0.join("gitconfig"))
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?}");
-    }
-    let url = format!(
-        "git+file:///{}",
-        repo.to_string_lossy()
-            .replace('\\', "/")
-            .trim_start_matches('/')
-    );
+    let mut env = vec![("GIT_CONFIG_NOSYSTEM", "1".to_string())];
+    let (spec, approved) = match via {
+        Via::Clone => {
+            let repo = app.0.join(repo);
+            for args in [
+                &["init", "-q", "--template="][..],
+                &["add", "-A"],
+                &["-c", "user.name=t", "-c", "user.email=t@example.com"],
+            ] {
+                let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
+                let status = Command::new("git")
+                    .args(args)
+                    .args(if args[0] == "-c" { &commit[..] } else { &[] })
+                    .current_dir(&repo)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", app.0.join("gitconfig"))
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?}");
+            }
+            let url = format!(
+                "git+file:///{}",
+                repo.to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+            );
+            (url.clone(), url)
+        }
+        Via::Archive => {
+            // Relative paths: GNU tar reads a drive letter's colon as a host.
+            let status = Command::new("tar")
+                .args(["-czf", "prep.tgz", &repo])
+                .current_dir(&app.0)
+                .status()
+                .unwrap();
+            assert!(status.success(), "tar");
+            let body = std::fs::read(app.0.join("prep.tgz")).unwrap();
+            let path = format!("/acme/prep/tar.gz/{sha}");
+            let proxy = serve_through_proxy(path.clone(), body);
+            env.push(("npm_config_proxy", format!("http://{proxy}/")));
+            let url = format!("http://codeload.github.com{path}");
+            (url, "git+https://github.com/acme/prep.git".to_string())
+        }
+    };
     let path = app.0.join("app/package.json");
     let mut manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    manifest["dependencies"]["prep"] = url.clone().into();
-    manifest["allowScripts"][format!("prep@{url}")] = true.into();
+    manifest["dependencies"]["prep"] = spec.into();
+    manifest["allowScripts"][format!("prep@{approved}")] = true.into();
     std::fs::write(&path, manifest.to_string()).unwrap();
+    env
 }
 
-const GIT: (&str, &str) = ("GIT_CONFIG_NOSYSTEM", "1");
+/// Serves `body` at `path` through a plain-HTTP forward proxy on loopback, so
+/// an install reaches a URL on a real host name without the network. Any other
+/// request gets a 404.
+fn serve_through_proxy(path: String, body: Vec<u8>) -> std::net::SocketAddr {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            let _ = reader.read_line(&mut request);
+            let mut header = String::new();
+            while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                header.clear();
+            }
+            let found = request
+                .split(' ')
+                .nth(1)
+                .is_some_and(|url| url.ends_with(&path));
+            let (status, body) = if found {
+                ("200 OK", &body[..])
+            } else {
+                ("404 Not Found", &[][..])
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+        }
+    });
+    addr
+}
+
+fn refs<'a>(env: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    env.iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect()
+}
 
 /// A git dependency's `prepare` runs in a nested install of its checkout,
 /// which resolves the setting again, so the command line has to reach it.
@@ -221,8 +303,8 @@ const GIT: (&str, &str) = ("GIT_CONFIG_NOSYSTEM", "1");
 fn the_flag_reaches_a_git_dependency_prepare() {
     let ran = |env: &[(&str, &str)], args: &[&str]| {
         let app = Project::new("git", None, &[]);
-        add_git_dependency(&app, &[]);
-        let env = [env, &[GIT]].concat();
+        let git = add_git_dependency(&app, Via::Clone, &[]);
+        let env = [env, &refs(&git)].concat();
         let ran = app.run(&[&["install"], args].concat(), &env).0;
         ran.contains(&"prepare".to_string())
     };
@@ -238,25 +320,25 @@ fn the_flag_reaches_a_git_dependency_prepare() {
 /// one whose `--ignore-scripts=false` would run it.
 #[test]
 fn an_up_to_date_project_prepares_a_git_dependency_the_flag_turns_on() {
-    let app = Project::new("git-warm", None, &[]);
-    add_git_dependency(&app, &[(".npmrc", OFF)]);
-    let prepared = || app.0.join("app/node_modules/prep/index.js").exists();
+    for via in [Via::Clone, Via::Archive] {
+        let app = Project::new("git-warm", None, &[]);
+        let env = add_git_dependency(&app, via, &[(".npmrc", OFF)]);
+        let env = refs(&env);
+        let prepared = || app.0.join("app/node_modules/prep/index.js").exists();
 
-    assert!(
-        !app.run(&["install"], &[GIT])
-            .0
-            .contains(&"prepare".to_string())
-    );
-    assert!(!prepared());
-    let (ran, text) = app.run(&["install"], &[GIT]);
-    assert!(
-        ran.is_empty() && text.contains("Already up to date"),
-        "{text}"
-    );
+        let (ran, text) = app.run(&["install"], &env);
+        assert!(!ran.contains(&"prepare".to_string()), "{via:?}: {text}");
+        assert!(!prepared(), "{via:?}");
+        let (ran, text) = app.run(&["install"], &env);
+        assert!(
+            ran.is_empty() && text.contains("Already up to date"),
+            "{via:?}: {text}"
+        );
 
-    let (ran, text) = app.run(&["install", "--ignore-scripts=false"], &[GIT]);
-    assert!(ran.contains(&"prepare".to_string()), "{text}");
-    assert!(prepared(), "{text}");
+        let (ran, text) = app.run(&["install", "--ignore-scripts=false"], &env);
+        assert!(ran.contains(&"prepare".to_string()), "{via:?}: {text}");
+        assert!(prepared(), "{via:?}: {text}");
+    }
 }
 
 /// An install that ignores scripts packs a git dependency without its
@@ -265,21 +347,27 @@ fn an_up_to_date_project_prepares_a_git_dependency_the_flag_turns_on() {
 /// on disk rather than keep it.
 #[test]
 fn a_git_dependency_prepared_later_replaces_its_unprepared_copy() {
-    for linker in ["isolated", "hoisted"] {
-        let npmrc = format!("node-linker={linker}\n");
-        let app = Project::new("git-local", None, &[("app/.npmrc", &npmrc)]);
-        add_git_dependency(&app, &[]);
-        let prepared = || app.0.join("app/node_modules/prep/index.js").exists();
-        let local = [GIT, ("CI", "true")];
+    for via in [Via::Clone, Via::Archive] {
+        for linker in ["isolated", "hoisted"] {
+            let npmrc = format!("node-linker={linker}\n");
+            let app = Project::new("git-local", None, &[("app/.npmrc", &npmrc)]);
+            let mut env = add_git_dependency(&app, via, &[]);
+            env.push(("CI", "true".to_string()));
+            let env = refs(&env);
+            let prepared = || app.0.join("app/node_modules/prep/index.js").exists();
 
-        app.run(&["install"], &local);
-        assert!(prepared(), "{linker}");
-        std::fs::remove_dir_all(app.0.join("app/node_modules")).unwrap();
-        app.run(&["install", "--ignore-scripts"], &local);
-        assert!(!prepared(), "{linker}");
-        let (ran, text) = app.run(&["install"], &local);
-        assert!(ran.contains(&"prepare".to_string()), "{linker}: {text}");
-        assert!(prepared(), "{linker}: {text}");
+            app.run(&["install"], &env);
+            assert!(prepared(), "{via:?} {linker}");
+            std::fs::remove_dir_all(app.0.join("app/node_modules")).unwrap();
+            app.run(&["install", "--ignore-scripts"], &env);
+            assert!(!prepared(), "{via:?} {linker}");
+            let (ran, text) = app.run(&["install"], &env);
+            assert!(
+                ran.contains(&"prepare".to_string()),
+                "{via:?} {linker}: {text}"
+            );
+            assert!(prepared(), "{via:?} {linker}: {text}");
+        }
     }
 }
 

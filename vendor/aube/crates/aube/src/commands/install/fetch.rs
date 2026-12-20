@@ -361,7 +361,9 @@ pub(super) async fn import_local_source(
             let hosted_git = if scripts.ignored() {
                 None
             } else {
-                t.as_hosted_git_source()
+                local
+                    .git_prepared_source()
+                    .map(std::borrow::Cow::into_owned)
             };
             let manifest = hosted_git.as_ref().and_then(|_| index_manifest(&index));
             let build = match &manifest {
