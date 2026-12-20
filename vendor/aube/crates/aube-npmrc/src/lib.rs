@@ -19,11 +19,10 @@
 ///
 /// Nothing is expanded here; see [`expand`].
 pub fn entries(content: &str) -> Vec<(String, String)> {
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut out = Vec::new();
     let mut in_section = false;
     for line in content.split(['\r', '\n']) {
-        let start = line.trim_start();
+        let start = line.trim_start_matches(is_js_space);
         if start.is_empty() || start.starts_with([';', '#']) {
             continue;
         }
@@ -72,7 +71,7 @@ pub fn setting_insert_index<S: AsRef<str>>(lines: &[S]) -> usize {
 
 /// `ini`'s `unsafe`: one key or value, trimmed, unquoted, comment cut.
 fn unescape(raw: &str) -> String {
-    let value = raw.trim();
+    let value = raw.trim_matches(is_js_space);
     let quoted = |q: char| value.starts_with(q) && value.ends_with(q);
     if quoted('"') {
         return json_string(value).unwrap_or_else(|| value.to_string());
@@ -101,7 +100,14 @@ fn unescape(raw: &str) -> String {
     if escaped {
         out.push('\\');
     }
-    out.trim().to_string()
+    out.trim_matches(is_js_space).to_string()
+}
+
+/// JavaScript's `trim()` and `\s`, which `ini` uses: whitespace plus the byte
+/// order mark. So a leading BOM drops from a key or a comment, while a line
+/// it opens is never a `[section]` header, since `ini` tests `^\[` first.
+fn is_js_space(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
 }
 
 /// `JSON.parse` of a JSON string literal, or `None` where it would throw.
@@ -276,6 +282,16 @@ mod tests {
                 pair("[x]", "true"),
             ]
         );
+    }
+
+    #[test]
+    fn a_byte_order_mark_opens_no_section() {
+        assert_eq!(
+            decoded("\u{feff}[s]\nk=v\n"),
+            [pair("[s]", "true"), pair("k", "v")]
+        );
+        assert_eq!(setting_insert_index(&["\u{feff}[s]", "k=v"]), 2);
+        assert_eq!(decoded("\u{feff}# c\nk=v"), [pair("k", "v")]);
     }
 
     #[test]
