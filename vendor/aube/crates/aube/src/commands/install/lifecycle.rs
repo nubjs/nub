@@ -147,7 +147,8 @@ pub(super) async fn run_link_lifecycle_scripts(
     // not begun takes every directory of the tree it installs. Nor does it
     // build one that a run inside an earlier script of the same holder built,
     // which the holder's notes keep: two adds in one `postinstall` build the
-    // first one's directory once.
+    // first one's directory once. A directory is noted once its last hook has
+    // run, so a retry after one failed builds it again.
     let key = |path: &std::path::Path| {
         let dir = project_dir.join(path);
         std::fs::canonicalize(&dir)
@@ -170,9 +171,6 @@ pub(super) async fn run_link_lifecycle_scripts(
                 .as_ref()
                 .is_some_and(|taken| !taken.contains(&key(path)))
         });
-        if let Some(notes) = &notes {
-            notes.add(links.keys().map(|path| key(path)));
-        }
     }
     // Decided per directory just above.
     let scripts = scripts.inside_project_script(false);
@@ -216,6 +214,11 @@ pub(super) async fn run_link_lifecycle_scripts(
             )
             .await;
             match result {
+                Ok(()) if HOOKS.last() == Some(&hook) => {
+                    if let Some(notes) = &notes {
+                        notes.add([key(path)]);
+                    }
+                }
                 Ok(()) => {}
                 Err(error) if link.optional => {
                     tracing::warn!(

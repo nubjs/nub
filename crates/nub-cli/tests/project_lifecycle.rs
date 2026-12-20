@@ -452,6 +452,58 @@ fn the_directories_a_project_script_links_are_each_built_once() {
     }
 }
 
+/// A run inside the project's script notes a directory once its hooks have
+/// run, so an add retried after the directory's `prepare` failed builds it.
+#[test]
+fn a_retried_add_builds_the_directory_whose_hook_failed() {
+    let f = Fixture::new("link-retry");
+    project(&f.dir.join("dep"), "dep", serde_json::json!({}));
+    std::fs::write(
+        f.dir.join("dep/log.js"),
+        "const fs = require('fs');
+         const hook = process.env.npm_lifecycle_event;
+         if (hook === 'prepare' && !fs.existsSync('failed')) {
+           fs.writeFileSync('failed', '');
+           process.exit(1);
+         }
+         fs.appendFileSync(process.env.LC_LOG, `dep:${hook}\n`);
+",
+    )
+    .unwrap();
+    let manifest = serde_json::json!({
+        "name": "app",
+        "version": "1.0.0",
+        "scripts": { "postinstall": "node add.js" },
+    });
+    std::fs::write(f.dir.join("package.json"), manifest.to_string()).unwrap();
+    std::fs::write(
+        f.dir.join("package-lock.json"),
+        r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"app","version":"1.0.0"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        f.dir.join("add.js"),
+        "if (process.env.LC_RETRY) process.exit(0);
+         const add = () => require('child_process').spawnSync(
+           process.env.LC_NUB, ['add', 'file:./dep'],
+           { stdio: 'inherit', env: { ...process.env, LC_RETRY: '1' } }).status;
+         process.exit(add() === 0 || add() === 0 ? 0 : 1);
+",
+    )
+    .unwrap();
+    std::fs::write(&f.log, "").unwrap();
+
+    let out = f
+        .command(".", &["install"])
+        .env("LC_NUB", nub_binary())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = std::fs::read_to_string(&f.log).unwrap();
+    let prepared = log.lines().filter(|line| *line == "dep:prepare").count();
+    assert_eq!(prepared, 1, "{log}");
+}
+
 /// The install state describes the last install that finished. One that failed
 /// after it relinked the tree, followed by putting `package.json` back, leaves
 /// that state matching every input while `node_modules` holds the other tree.
