@@ -1623,30 +1623,41 @@ fn registry_auth_matches_the_host_in_any_case_on_either_side() {
 }
 
 #[test]
-fn login_and_logout_find_a_token_key_in_every_spelling_the_reader_accepts() {
-    let registry_key = registry_uri_key("https://registry.example.com/");
-    for key in [
-        "//registry.example.com/:_authToken",
-        "//Registry.Example.com/:_authToken",
-        "//registry.example.com:443/:_authToken",
-        "//registry.example.com:_authToken",
+fn login_and_logout_select_exactly_the_tokens_the_reader_sends_to_the_registry() {
+    // No key here sits above its registry's path, so the reader's prefix walk
+    // adds nothing: it sends the token exactly when the matcher selects it.
+    for (registry, key, selected) in [
+        ("https://reg.example/", "//reg.example/", true),
+        ("https://reg.example/", "//Reg.Example/", true),
+        ("https://reg.example/", "//reg.example:443/", true),
+        ("https://reg.example/", "//reg.example", true),
+        ("https://reg.example/", "//reg.example/npm/", false),
+        ("https://reg.example/", "//reg.other/", false),
+        ("https://reg.example/Repo/", "//reg.example/Repo", true),
+        ("https://reg.example/Repo/", "//reg.example/Repo//", false),
     ] {
+        let token_key = format!("{key}:_authToken");
+        let registry_key = registry_uri_key(registry);
         assert_eq!(
-            npmrc_token_key_scope(key, &registry_key),
-            Some(None),
-            "{key}"
+            npmrc_token_key_scope(&token_key, &registry_key).is_some(),
+            selected,
+            "matcher: {token_key} for {registry}"
+        );
+        let mut cfg = NpmConfig::default();
+        cfg.apply(vec![(token_key.clone(), "tok".into())]);
+        assert_eq!(
+            cfg.auth_token_for(registry).is_some(),
+            selected,
+            "reader: {token_key} for {registry}"
         );
     }
+
+    let registry_key = registry_uri_key("https://registry.example.com/");
     assert_eq!(
         npmrc_token_key_scope("//Registry.Example.com/:@Acme:_authToken", &registry_key),
         Some(Some("@Acme"))
     );
-    for key in [
-        "//registry.example.com/:_auth",
-        "//registry.example.com/npm/:_authToken",
-        "//registry.example.org/:_authToken",
-        "@acme:registry",
-    ] {
+    for key in ["//registry.example.com/:_auth", "@acme:registry"] {
         assert_eq!(npmrc_token_key_scope(key, &registry_key), None, "{key}");
     }
 }

@@ -87,15 +87,22 @@ pub(super) fn npmrc_uri_key_parts(key: &str) -> Option<(String, Option<&str>, &s
 }
 
 /// The scope of `key` when it is an `_authToken` entry the config reader files
-/// under `registry_key` (a [`registry_uri_key_pub`] result), however the key
-/// is spelled (`//Host:443/`, no trailing slash): `Some(None)` for the
+/// and looks up as `registry_key` (a [`registry_uri_key_pub`] result), however
+/// the key is spelled (`//Host:443/`, no trailing slash): `Some(None)` for the
 /// unscoped token, `Some(Some(scope))` for a scoped one. `login` replaces and
 /// `logout` removes entries by this, so neither leaves behind a token the
-/// reader would still send.
+/// reader would still send, nor touches one it would send elsewhere.
 pub fn npmrc_token_key_scope<'k>(key: &'k str, registry_key: &str) -> Option<Option<&'k str>> {
     let (uri, scope, field) = npmrc_uri_key_parts(key)?;
-    (field == "_authToken" && uri.trim_end_matches('/') == registry_key.trim_end_matches('/'))
+    (field == "_authToken" && exact_uri_key_spellings(registry_key).any(|exact| exact == uri))
         .then_some(scope)
+}
+
+/// The spellings of `key` that [`lookup_by_uri_prefix`] matches before it walks
+/// up the path: as given, and without its trailing slashes.
+fn exact_uri_key_spellings(key: &str) -> impl Iterator<Item = &str> {
+    let trimmed = key.trim_end_matches('/');
+    std::iter::once(key).chain((!trimmed.is_empty() && trimmed != key).then_some(trimmed))
 }
 
 /// Strip a trailing `:N` from the authority of an `//host[:N]/path...`
@@ -125,17 +132,10 @@ pub(crate) fn lookup_by_uri_prefix<'a, V>(
     map: &'a BTreeMap<String, V>,
     key: &str,
 ) -> Option<&'a V> {
-    if let Some(v) = map.get(key) {
+    if let Some(v) = exact_uri_key_spellings(key).find_map(|exact| map.get(exact)) {
         return Some(v);
     }
-    let trimmed = key.trim_end_matches('/');
-    if !trimmed.is_empty()
-        && trimmed != key
-        && let Some(v) = map.get(trimmed)
-    {
-        return Some(v);
-    }
-    let mut cursor = trimmed;
+    let mut cursor = key.trim_end_matches('/');
     while let Some(idx) = cursor.rfind('/') {
         cursor = &cursor[..idx];
         // Stop at or before the leading "//" — anything that short is a
