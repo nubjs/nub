@@ -22,6 +22,7 @@ on:
       - "vendor/aube/**"
       - "vendor/libsui/**"
       - "tests/daily-driver/**"
+      - "tests/lib/**"
       - ".github/workflows/daily-driver.yml"
   pull_request:
     # Not part of plain `ci`: request a run with `gh pr edit <n> --add-label ci-full`. Rationale: ci.yml.
@@ -33,6 +34,7 @@ on:
       - "vendor/aube/**"
       - "vendor/libsui/**"
       - "tests/daily-driver/**"
+      - "tests/lib/**"
       - ".github/workflows/daily-driver.yml"
 
 concurrency:
@@ -58,14 +60,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      # Trunk writes, pull requests read. A cache saved from a PR ref is visible only to
-      # that ONE pull request, yet it still counts against the repository-wide 10 GB
-      # budget — so unconditional saving here evicted the shared trunk caches that every
-      # other job restores from. Same reasoning in native-deps, lockfile-roundtrip,
-      # aube-parity and verb-dispatch.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restores ci.yml's Test leg cache and writes none. This debug `nub-cli` +
+          # `nub-native` build is a subset of that leg's `cargo test` build, so it costs
+          # about a minute more than a cache of its own did, and that cache pushed the
+          # repo past GitHub's 10 GB cache limit, evicting the Test legs' caches.
+          shared-key: ci-test-${{ runner.os }}
+          save-if: false
+          workspaces: |
+            .
+            crates/nub-native
       - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320  # v5
         with:
           version: 10

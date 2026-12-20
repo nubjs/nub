@@ -469,6 +469,7 @@ dependencies = [
  "bytes",
  "foldhash 0.2.0",
  "libc",
+ "nub-host-guard",
  "reflink-copy",
  "reqwest",
  "rustc-hash",
@@ -2703,7 +2704,7 @@ dependencies = [
 
 [[package]]
 name = "nub-cli"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "anyhow",
  "aube",
@@ -2777,7 +2778,7 @@ dependencies = [
 
 [[package]]
 name = "nub-core"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "anyhow",
  "aube-semver",
@@ -2791,6 +2792,7 @@ dependencies = [
  "hex",
  "libc",
  "liblzma",
+ "nub-host-guard",
  "num_cpus",
  "regex",
  "reqwest",
@@ -2824,12 +2826,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nub-host-guard"
+version = "0.1.0"
+
+[[package]]
 name = "nub-json-guard"
 version = "0.1.0"
 
 [[package]]
 name = "nub-phantom-core"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -2840,7 +2846,7 @@ dependencies = [
 
 [[package]]
 name = "nub-phantom-scan"
-version = "0.11.4"
+version = "0.11.5"
 dependencies = [
  "nub-phantom-core",
  "serde",

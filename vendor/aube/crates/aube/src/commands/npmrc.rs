@@ -135,6 +135,13 @@ impl NpmrcEdit {
     /// the original `~/.npmrc` intact rather than truncated (which
     /// would silently wipe every stored auth token).
     pub fn save(&self, path: &Path) -> miette::Result<()> {
+        // The user file holds settings and credentials for every project, so it
+        // is a persistent user location the host guard sees; a project's own
+        // `.npmrc` is not.
+        if user_npmrc_path().is_ok_and(|user| user == path) {
+            aube_util::host_guard::check_persistent_write(path, "user .npmrc")
+                .map_err(|refusal| miette!("{refusal}"))?;
+        }
         let write_path = symlink_target_or_self(path).into_diagnostic()?;
         let mut out = String::new();
         for line in &self.lines {

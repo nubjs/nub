@@ -13,11 +13,18 @@ pub mod pm;
 pub mod pnp;
 pub mod quarantine;
 pub mod resource_limits;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 pub mod version_management;
 #[cfg(windows)]
 #[doc(hidden)]
 pub mod windows_security;
 pub mod workspace;
+
+/// The host guard, re-exported for crates that reach it only through nub-core
+/// (the launcher).
+pub use nub_host_guard as host_guard;
 
 /// A random suffix for a staging path. `RandomState` is std's only door to the
 /// OS random source, and every instance has its own keys.

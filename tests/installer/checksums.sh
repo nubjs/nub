@@ -5,6 +5,12 @@ repo_root=$(cd "$(dirname "$0")/../.." && pwd)
 fixture=$(mktemp -d)
 original_path=$PATH
 trap 'rm -rf "$fixture"' EXIT
+# The curl here is a mock, so nothing is fetched. The sandbox is for the
+# installer's writes: its shim refresh sweeps ${XDG_DATA_HOME}/nub/shims, which
+# must never be the caller's. Each case still sets its own HOME below.
+# shellcheck source=../lib/host-guard.sh
+. "$repo_root/tests/lib/host-guard.sh"
+sandbox_user_env "$fixture/sandbox"
 
 case "$(uname -ms)" in
     'Darwin arm64') target=darwin-arm64 ;;

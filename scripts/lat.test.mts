@@ -11,19 +11,19 @@ import { test } from "node:test";
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const read = (path: string) => readFileSync(join(root, path), "utf8");
 const scripts = JSON.parse(read("package.json")).scripts;
-const spec = scripts.lat.match(/^npx --yes (lat\.md@\d+\.\d+\.\d+)$/)?.[1];
+const spec = scripts.lat.match(/^npx --yes --ignore-scripts (lat\.md@\d+\.\d+\.\d+)$/)?.[1];
 const mcp = JSON.parse(read(".mcp.json")).mcpServers.lat;
 const hook = "scripts/lat-prompt.mjs";
 
-void test("CLI and both MCP clients use the same exact Lat version", () => {
-  assert.ok(spec, "lat must use an exact version outside root dependencies");
-  assert.equal(scripts["lat:check"], `npx --yes ${spec} check`);
-  assert.equal(scripts["lat:index"], `npx --yes ${spec} reindex --local --yes`);
-  assert.deepEqual(mcp, { command: "npx", args: ["--yes", spec, "mcp"] });
+void test("CLI and both MCP clients use the same exact Lat version, fetched without install scripts", () => {
+  assert.ok(spec, "lat must use an exact version outside root dependencies, fetched with --ignore-scripts");
+  assert.equal(scripts["lat:check"], `npx --yes --ignore-scripts ${spec} check`);
+  assert.equal(scripts["lat:index"], `npx --yes --ignore-scripts ${spec} reindex --local --yes`);
+  assert.deepEqual(mcp, { command: "npx", args: ["--yes", "--ignore-scripts", spec, "mcp"] });
   const codex = read(".codex/config.toml").split("[mcp_servers.lat]\n")[1]?.split(/\n\[/)[0];
   assert.ok(codex);
   assert.match(codex, /^command = "npx"$/m);
-  assert.ok(codex.includes(`args = ["--yes", "${spec}", "mcp"]`));
+  assert.ok(codex.includes(`args = ["--yes", "--ignore-scripts", "${spec}", "mcp"]`));
   assert.match(codex, /^tool_timeout_sec = 600$/m);
 });
 
@@ -101,7 +101,7 @@ void test("local indexing, refresh, cache recovery, and MCP search", {
     NO_COLOR: "1",
   };
   const run = (...args: string[]) => {
-    const result = spawnSync("npx", ["--yes", spec, ...args], {
+    const result = spawnSync("npx", ["--yes", "--ignore-scripts", spec, ...args], {
       cwd, env, encoding: "utf8", timeout: 60000,
     });
     assert.equal(result.status, 0, `${args.join(" ")}\n${result.error ?? ""}\n${result.stderr}\n${result.stdout}`);

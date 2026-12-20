@@ -48,6 +48,10 @@
 
 set -euo pipefail
 
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh"
+require_disposable_host "the runtime brand sweep installs real registry packages"
+
 NUB_ARG=${1:?usage: run.sh <path-to-nub>}
 NUB=$(cd "$(dirname "$NUB_ARG")" && pwd)/$(basename "$NUB_ARG")
 [ -x "$NUB" ] || { echo "FAIL: nub binary not executable: $NUB"; exit 1; }
@@ -55,12 +59,7 @@ NUB=$(cd "$(dirname "$NUB_ARG")" && pwd)/$(basename "$NUB_ARG")
 SANDBOX=$(mktemp -d "${TMPDIR:-/tmp}/nub-brand-runtime.XXXXXX")
 trap 'rm -rf "$SANDBOX"' EXIT
 
-export HOME="$SANDBOX/home"
-export XDG_DATA_HOME="$SANDBOX/xdg/data"
-export XDG_CACHE_HOME="$SANDBOX/xdg/cache"
-export XDG_CONFIG_HOME="$SANDBOX/xdg/config"
-export XDG_STATE_HOME="$SANDBOX/xdg/state"
-mkdir -p "$HOME"
+sandbox_user_env "$SANDBOX"
 
 # Failure tracking via a temp file so subshell (cd ... && check_clean ...)
 # calls correctly propagate failures back to the parent.

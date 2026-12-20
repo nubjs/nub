@@ -429,6 +429,12 @@ pub(crate) fn set_json_path(
 /// a regular file holding the edit while the file the link named — the one the
 /// reader just read, and the one the user versions — kept the old content.
 fn write_preserving_mode(path: &Path, text: &str) -> std::io::Result<()> {
+    // The global file configures every project this user runs; a project's
+    // `nub.jsonc` is the project's own and not a persistent user location.
+    if config_path().is_some_and(|global| global == path) {
+        aube_util::host_guard::check_persistent_write(path, "global nub config")
+            .map_err(std::io::Error::other)?;
+    }
     let target = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     } else {

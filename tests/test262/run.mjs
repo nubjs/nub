@@ -5,6 +5,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } 
 import { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { requireDisposableHost, sandboxUserEnv } from "../lib/host-guard.mjs";
+
+requireDisposableHost("the Test262 runner fetches tc39/test262 and runs it through test262-harness from npx");
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, "../..");
@@ -75,7 +78,8 @@ const command = harness ? process.execPath : process.platform === "win32" ? "npx
 const commandArgs = harness ? [resolve(harness), ...harnessArgs] : ["--yes", `--package=test262-harness@${config.harnessVersion}`, "test262-harness", ...harnessArgs];
 const result = spawnSync(command, commandArgs, {
   cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
-  env: { ...process.env, NUB_TEST262_POLYFILLS: join(root, "runtime/polyfills.cjs") },
+  // npx's cache and the harness's per-user writes land in a scratch HOME.
+  env: { ...sandboxUserEnv(mkdtempSync(join(tmpdir(), "nub-test262-env-"))), NUB_TEST262_POLYFILLS: join(root, "runtime/polyfills.cjs") },
 });
 if (result.error) throw result.error;
 process.stdout.write(result.stdout || "");

@@ -14,6 +14,12 @@
 set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$repo/tests/lib/host-guard.sh"
+require_disposable_host "the runner matrix installs @js-temporal/polyfill (and tsx) from the registry"
+# nvm's versions live under the real HOME; npm's cache and config go to a scratch one.
+nvm_dir="${NVM_DIR:-$HOME/.nvm}"
+sandbox_user_env "$(mktemp -d "${TMPDIR:-/tmp}/nub-runner-env.XXXXXX")"
 fixtures="$repo/tests/runner/fixtures"
 addon="$repo/runtime/addons/nub-native.node"
 [[ -f "$addon" ]] || { echo "missing $addon — build the addon first"; exit 2; }
@@ -162,7 +168,7 @@ run_version() {
 
 if [[ -n "${NODE_VERSIONS:-}" ]]; then
   for v in $NODE_VERSIONS; do
-    bin="$HOME/.nvm/versions/node/v$v/bin"
+    bin="$nvm_dir/versions/node/v$v/bin"
     [[ -x "$bin/node" ]] || { echo "== node $v: not installed under ~/.nvm — skipping"; continue; }
     PATH="$bin:$PATH" run_version
   done

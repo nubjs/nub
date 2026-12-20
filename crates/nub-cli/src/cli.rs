@@ -4828,7 +4828,12 @@ fn validate_runtime_node_option(
 pub(crate) fn runtime_config_json(
     runtime: &crate::project_config::RuntimeConfig,
 ) -> Result<String> {
-    serde_json::to_string(runtime).context("could not serialize the resolved runtime config")
+    // JSON carries only UTF-8, and a path that isn't leaves the runtime to its own rule.
+    let runtime = crate::project_config::RuntimeConfig {
+        cache_root: nub_core::node::discovery::cache_dir().filter(|root| root.to_str().is_some()),
+        ..runtime.clone()
+    };
+    serde_json::to_string(&runtime).context("could not serialize the resolved runtime config")
 }
 
 /// [`nub_core::node::spawn::apply_expected_augmentation_marker`] against a child
@@ -9151,6 +9156,7 @@ fn upgrade_is_current(resolved: &str, running: &str, version_spec: &str) -> bool
 /// `sha256_hex`, and sidecar parsing — are individually exercised; the glue here
 /// is kept deliberately linear and small so its correctness is reviewable by eye.
 fn perform_selfowned_upgrade(install_dir: &Path, version_spec: &str) -> Result<()> {
+    aube_util::host_guard::check_persistent_write(install_dir, "nub install directory")?;
     let target = platform_target().ok_or_else(|| {
         anyhow::anyhow!(
             "nub upgrade: no published archive for this platform ({}/{}). \
@@ -11647,6 +11653,11 @@ fn run_pm_shim_install(args: &[String]) -> Result<i32> {
             ProfileOutcome::Manual { line } => println!(
                 "  PATH: no known shell profile to edit — add this line to your shell config:\n    {line}"
             ),
+            ProfileOutcome::Ephemeral { line } => println!(
+                "  PATH: {} is in the temporary directory, so no shell profile was edited\n  \
+                 for this session only, run:\n    {line}",
+                dir.display()
+            ),
         }
     }
 
@@ -11831,6 +11842,11 @@ fn run_node_shim_install(args: &[String]) -> Result<i32> {
             ),
             ProfileOutcome::Manual { line } => println!(
                 "  PATH: no known shell profile to edit — add this line to your shell config:\n    {line}"
+            ),
+            ProfileOutcome::Ephemeral { line } => println!(
+                "  PATH: {} is in the temporary directory, so no shell profile was edited\n  \
+                 for this session only, run:\n    {line}",
+                dir.display()
             ),
         }
     }
@@ -12549,6 +12565,20 @@ fn resolution_source(cwd: &Path, node: &nub_core::node::discovery::ResolvedNode)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runtime takes its cache root from this answer (runtime/cache-root.cjs), and a
+    /// nested launch resolves its own rather than inheriting the parent's.
+    #[test]
+    fn the_runtime_config_carries_the_launchers_cache_root() {
+        let json = runtime_config_json(&crate::project_config::RuntimeConfig::default()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["cacheRoot"].as_str().map(PathBuf::from),
+            nub_core::node::discovery::cache_dir()
+        );
+        let inherited: crate::project_config::RuntimeConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(inherited.cache_root, None);
+    }
 
     #[test]
     fn nubr_fast_path_takes_only_a_lone_snapshot_blob() {

@@ -756,7 +756,6 @@ fn the_node_hijack_does_not_serve() {
 /// than from one nub spawned directly.
 #[cfg(unix)]
 fn wrapped_project(tag: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("nub-fetch-wrapped-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let bin = dir.join("node_modules/.bin");
@@ -773,7 +772,7 @@ fn wrapped_project(tag: &str) -> PathBuf {
     )
     .unwrap();
     let loader = bin.join("varlock");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &loader,
         "#!/usr/bin/env node\n\
          const { spawnSync } = require(\"node:child_process\");\n\
@@ -781,9 +780,7 @@ fn wrapped_project(tag: &str) -> PathBuf {
          const cmd = argv.slice(argv.indexOf(\"--\") + 1);\n\
          const res = spawnSync(cmd[0], cmd.slice(1), { stdio: \"inherit\", env: { ...process.env, FROM_LOADER: \"yes\" } });\n\
          process.exit(res.status ?? 1);\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&loader, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     dir
 }
 

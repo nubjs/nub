@@ -29,6 +29,9 @@
 # same JS on every Node, but the version sweep is cheap insurance.
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$SCRIPT_DIR/../lib/host-guard.sh" || exit 2
+require_disposable_host "the launcher matrix rewrites generated wrappers on a temporary PATH and runs up to ${NUB_LAUNCHER_CONCURRENCY:-200} heals at once"
 FIXTURE_BASE="${NUB_LAUNCHER_FIXTURE:-/tmp/nub-launcher-fixture}"
 CONCURRENCY_N="${NUB_LAUNCHER_CONCURRENCY:-200}"
 

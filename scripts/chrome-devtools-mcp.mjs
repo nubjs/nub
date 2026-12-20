@@ -6,10 +6,11 @@
 // so this resolves the `chrome-headless-shell` that puppeteer downloads and passes that in, with
 // `--headless` (no window) and `--isolated` (a temp profile per server). It fails closed: with no
 // headless shell it exits rather than let the server fall back to the installed Chrome.
-// `npx @puppeteer/browsers@3.2.6 install chrome-headless-shell@stable --path ~/.cache/puppeteer` provides one.
+// `npx --ignore-scripts @puppeteer/browsers@3.2.6 install chrome-headless-shell@stable --path ~/.cache/puppeteer` provides one.
 //
 // The version is exact, not `latest`, so a newly published release never runs here unreviewed.
-// Raise the pin by hand after checking the release on npm (publisher, provenance, install scripts).
+// Raise the pin by hand after checking the release on npm (publisher, provenance). `--ignore-scripts`
+// keeps any install script in its dependency tree from running when npx fetches it.
 //
 // Extra arguments pass through: `node scripts/chrome-devtools-mcp.mjs --logFile=/tmp/x.log`.
 import { spawn } from "node:child_process"
@@ -42,11 +43,11 @@ async function headlessShellPath() {
 
 const executablePath = await headlessShellPath()
 if (!executablePath) {
-  console.error("chrome-devtools-mcp: no chrome-headless-shell found. Install one with `npx @puppeteer/browsers@3.2.6 install chrome-headless-shell@stable --path ~/.cache/puppeteer`. Refusing to fall back to the installed Chrome.")
+  console.error("chrome-devtools-mcp: no chrome-headless-shell found. Install one with `npx --ignore-scripts @puppeteer/browsers@3.2.6 install chrome-headless-shell@stable --path ~/.cache/puppeteer`. Refusing to fall back to the installed Chrome.")
   process.exit(1)
 }
 
-const args = ["-y", PACKAGE, "--headless", "--isolated", "--no-usage-statistics", `--executablePath=${executablePath}`, ...process.argv.slice(2)]
+const args = ["--yes", "--ignore-scripts", PACKAGE, "--headless", "--isolated", "--no-usage-statistics", `--executablePath=${executablePath}`, ...process.argv.slice(2)]
 
 // Become npx rather than parent it, so no extra node process stays alive for this file.
 if (typeof process.execve === "function") {

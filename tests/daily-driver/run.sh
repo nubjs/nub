@@ -18,6 +18,9 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh"
+require_disposable_host "the daily-driver smoke installs a real Vite + React app from the registry and runs its build and tests"
 
 NUB_ARG="${1:?usage: run.sh <path-to-nub>}"
 NUB="$(cd "$(dirname "$NUB_ARG")" && pwd)/$(basename "$NUB_ARG")"
@@ -45,12 +48,7 @@ fail() { echo "FAIL [$1]: $2"; exit 1; }
 pass() { echo "ok: $1"; }
 
 # Sandbox user dirs.
-export HOME="$SANDBOX_ROOT/home"
-export XDG_CACHE_HOME="$SANDBOX_ROOT/xdg/cache"
-export XDG_DATA_HOME="$SANDBOX_ROOT/xdg/data"
-export XDG_CONFIG_HOME="$SANDBOX_ROOT/xdg/config"
-export XDG_STATE_HOME="$SANDBOX_ROOT/xdg/state"
-mkdir -p "$HOME"
+sandbox_user_env "$SANDBOX_ROOT"
 
 # Build or reuse fixture.
 FIXTURE="${FIXTURE:-}"

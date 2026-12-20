@@ -19,6 +19,9 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh"
+require_disposable_host "aube's bats suites install real packages from the seeded Verdaccio registry and run their lifecycle scripts"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 AUBE_TEST_DIR="$REPO_ROOT/vendor/aube/test"
 SKIPLIST="$HERE/skips.txt"

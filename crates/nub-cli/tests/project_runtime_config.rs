@@ -236,14 +236,11 @@ console.log(JSON.stringify({
         // `.bin` are gated on this; the rest of the fixture is portable.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
             let bin = project.join("node_modules/.bin/probe");
-            std::fs::write(
+            nub_core::test_support::write_executable(
                 &bin,
                 "#!/usr/bin/env node\n(async () => { await import('../../main.ts'); })();\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
         }
 
         Self {
@@ -975,8 +972,6 @@ process.exit(child.status ?? 1);
 #[cfg(unix)]
 #[test]
 fn fresh_nested_nub_and_nubx_keep_the_parent_project_bin_path() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let fixture = Fixture::new();
     let nested = fixture.temp.path().join("nested-bin-path");
     std::fs::create_dir_all(&nested).unwrap();
@@ -998,8 +993,7 @@ console.log(JSON.stringify({
 "#;
     std::fs::write(nested.join("file-probe.cjs"), probe).unwrap();
     let nubx_probe = outer_bin.join("nested-bin-probe");
-    std::fs::write(&nubx_probe, format!("#!/usr/bin/env node\n{probe}")).unwrap();
-    std::fs::set_permissions(&nubx_probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    nub_core::test_support::write_executable(&nubx_probe, &format!("#!/usr/bin/env node\n{probe}"));
     std::fs::write(
         fixture.project.join("nested-bin-launcher.cjs"),
         r#"const { spawnSync } = require('node:child_process');
@@ -2004,16 +1998,13 @@ fn a_node_executable_that_is_really_nub_is_refused() {
 #[cfg(unix)]
 #[test]
 fn the_path_recipe_looks_past_nubs_own_node_shim() {
-    use std::os::unix::fs::PermissionsExt;
-
     let fixture = NodeExecutableFixture::new();
     // A shim in the shape nub installs, and one that would fail loudly if it were
     // ever chosen — so a regression cannot pass by quietly running the wrong file.
     let shim_dir = fixture.project.join(".nub").join("node-shim");
     std::fs::create_dir_all(&shim_dir).unwrap();
     let shim_node = shim_dir.join("node");
-    std::fs::write(&shim_node, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&shim_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+    nub_core::test_support::write_executable(&shim_node, "#!/bin/sh\nexit 1\n");
 
     let real_dir = fixture.project.join("realbin");
     std::fs::create_dir_all(&real_dir).unwrap();

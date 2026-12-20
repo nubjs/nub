@@ -11,7 +11,7 @@ This directory is the working system for nub's behavior when a registry accepts 
 
 It takes about three minutes, needs no network, runs all five cases, and exits non-zero if any of them missed its window. It is deliberately not fail-fast: which bounds moved *together* is what localises a regression, and that is only visible if every case runs.
 
-Each case runs with the ambient `npm_config_*` / `AUBE_*` / `NUB_*` environment stripped, because `env` outranks the project `.npmrc` in the settings precedence chain — without that, a developer who exports `npm_config_registry` would silently measure something other than what the case claims.
+The harness points HOME and the XDG dirs at a temp sandbox (`tests/lib/host-guard.sh`). Each case runs with the ambient `npm_config_*` / `AUBE_*` / `NUB_*` environment stripped, because `env` outranks the project `.npmrc` in the settings precedence chain — without that, a developer who exports `npm_config_registry` would silently measure something other than what the case claims.
 
 **Pass the binary path explicitly.** The build wrapper writes to a content-hashed bucket that moves whenever a depended-on crate (`vendor/aube`, `nub-core`) changes, so a stale artifact can sit at the obvious path looking valid. That is not hypothetical — it happened while this harness was being written, and a stale binary reports a confusing out-of-window failure rather than an error. The script warns when the binary has no `fetchStallTimeout` symbol.
 

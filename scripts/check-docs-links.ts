@@ -53,7 +53,7 @@ function resolveGithubSlugger(): any {
     console.error(
       "check-docs-links: could not resolve github-slugger from docs/ or site/ node_modules.",
     );
-    console.error("Run `pnpm install` in docs/ or site/ first.");
+    console.error("Run `pnpm install --ignore-scripts` in docs/ or site/ first.");
     console.error(String((err as Error)?.message ?? err));
     process.exit(2);
   }

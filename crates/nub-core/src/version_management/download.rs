@@ -44,12 +44,12 @@ impl Auth {
 }
 
 /// Bounded retry for transient transport failures (connection reset mid-stream,
-/// 5xx, timeout). Refusals and integrity mismatches are NOT transient and fail on the
-/// first attempt. Three total attempts with brief linear backoff is enough to
-/// ride out a flaky proxy / a registry hiccup without turning a hard failure into
-/// a multi-minute hang.
+/// DNS, 5xx, timeout). Refusals and integrity mismatches are NOT transient and fail
+/// on the first attempt. Three attempts, 1s then 2s apart — the schedule install.sh
+/// and install.ps1 use — so a hard failure still surfaces in seconds. A 400ms base
+/// gave up after 1.2s, which a macOS CI runner's DNS miss for nodejs.org outlasted.
 const MAX_ATTEMPTS: u32 = 3;
-const RETRY_BACKOFF: Duration = Duration::from_millis(400);
+const RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
 /// How long a connection may send nothing before it counts as dead and the
 /// attempt fails. The limit is on silence, never on total time: a slow download
@@ -65,6 +65,15 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// to. `--retry-max-time` refuses that wait, but curl 8.14 to 8.23 then exit 0
 /// with nothing downloaded.
 pub fn run_curl(curl: &mut Command) -> std::io::Result<ExitStatus> {
+    // A `file://` source is a local copy (the release-asset test seam), not a
+    // download, so only a network URL meets the host guard.
+    if let Some(url) = curl
+        .get_args()
+        .filter_map(|arg| arg.to_str())
+        .find(|arg| arg.starts_with("https://") || arg.starts_with("http://"))
+    {
+        nub_host_guard::check_code_fetch("a release asset", url).map_err(std::io::Error::other)?;
+    }
     curl.args(["--connect-timeout", "30"])
         .args(["--speed-limit", "1", "--speed-time", "60"])
         .args(["--write-out", "%{http_code}"])
@@ -427,6 +436,7 @@ pub fn download_to_file_auth(
     auth: Option<&Auth>,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<String> {
+    nub_host_guard::check_code_fetch("a package or runtime archive", url)?;
     let client = client()?;
     let mut attempt = 0;
     loop {
@@ -516,6 +526,7 @@ pub fn download_and_extract_tar_xz(
     stage_parent: &Path,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(String, PathBuf)> {
+    nub_host_guard::check_code_fetch("a runtime archive", url)?;
     let client = client()?;
     let source_name = url.rsplit('/').next().unwrap_or(url).to_string();
     let mut attempt = 0;
@@ -922,6 +933,39 @@ not-a-valid-hash  node-v22.13.0-win-x64.zip
         file.map_err(|e| e.error).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"complete");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_outage_shorter_than_the_backoff_is_ridden_out() {
+        // 503 until 1.5s after the first request, which outlasts a 400ms base's
+        // three attempts. A DNS miss takes the same retries and backoff. Timing
+        // from the first request, not from bind, means a late client start
+        // cannot skip the outage.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut first = None;
+            let mut answers = Vec::new();
+            for _ in 0..MAX_ATTEMPTS {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0u8; 4096]);
+                let since = first.get_or_insert_with(std::time::Instant::now).elapsed();
+                let up = since >= Duration::from_millis(1500);
+                let head = if up { "200 OK" } else { "503 Busy" };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {head}\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                );
+                answers.push(head);
+                if up {
+                    break;
+                }
+            }
+            answers
+        });
+        assert_eq!(fetch_text(&url).unwrap(), "ok");
+        let answers = server.join().unwrap();
+        assert!(answers.len() > 1, "never retried: {answers:?}");
     }
 
     /// Answer one connection with each of `responses`, then stop listening.

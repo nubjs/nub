@@ -103,9 +103,17 @@ cd /tmp/aube-venue && git add -A
 export CARGO_TARGET_DIR=~/.cache/nub/aube-venue-target
 cargo check --workspace --all-targets --message-format short   # iterate until exit 0
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-REAL_HOME="$HOME"; mkdir -p /tmp/clean-aube-home
-env HOME=/tmp/clean-aube-home RUSTUP_HOME="$REAL_HOME/.rustup" CARGO_HOME="$REAL_HOME/.cargo" \
-  cargo test --workspace                # registry/config tests read ~/.npmrc
+```
+
+**Run the test suite on the builder, not here.** It executes freshly merged, not-yet-reviewed upstream code, and its registry tests install packages, so it goes in a `remote-build` adhoc script once step 5 has synced the venue into your worktree's `vendor/aube` (`nub scripts/remote-build.ts --job adhoc --script <file> --detach`). The script keeps a sandboxed HOME, because registry/config tests read `~/.npmrc`:
+
+```sh
+# body of the adhoc script (runs at the synced repo root)
+set -euo pipefail
+. tests/lib/host-guard.sh; require_disposable_host "aube bump test suite"
+export CARGO_TARGET_DIR="$HOME/aubet"     # keep the warm target outside the sandbox
+sandbox_user_env "$(mktemp -d)"           # HOME, ZDOTDIR, every XDG dir; pins RUSTUP_HOME/CARGO_HOME first
+cd vendor/aube && cargo test --workspace
 ```
 
 - **`--workspace` with NO `--lib` — that is what CI runs** (`aube-parity.yml`, `working-directory: vendor/aube`). `--lib` skips `crates/*/tests/**` entirely, including the fork-discipline integration tests that pin default-preservation — exactly what a bump is most likely to break.
@@ -135,8 +143,10 @@ mkdir -p runtime/addons && printf 'placeholder-addon' > runtime/addons/nub-nativ
 # grant the opt-out (as CI's clippy job does) instead of vendoring them — see `rust-build`.
 NUB_ALLOW_INCOMPLETE_RUNTIME=1 scripts/rust-build.sh clippy --all-targets --all-features -- -D warnings
 cargo fmt --check
-rm -f runtime/addons/nub-native.node && make addon-fast    # REQUIRED before any test run
+rm -f runtime/addons/nub-native.node && make addon-fast    # REQUIRED before any local run
 ```
+
+The nub test suite runs on the builder (`nub scripts/remote-build.ts --job test --detach`): its install suites fetch packages through Verdaccio and never run on the dev Mac.
 
 Then open an ordinary nub PR with the `vendor/aube/**` diff: summarize behavior-affecting upstream changes, and flag anything touching a default or security posture for maintainer sign-off.
 

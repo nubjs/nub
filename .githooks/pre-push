@@ -15,15 +15,15 @@
 # `pnpm run typecheck` (~2s) — it catches the type-error class but not build- or
 # render-time failures.
 #
-# NEVER BLOCKS ON INFRASTRUCTURE. Missing deps, absent pnpm, a failed install —
-# all warn and exit 0. Only a genuine build failure exits non-zero. A hook that
-# hard-fails on setup gets bypassed permanently, which protects nothing.
+# NEVER BLOCKS ON INFRASTRUCTURE. Missing deps or absent pnpm warn and exit 0.
+# Only a genuine build failure exits non-zero. A hook that hard-fails on setup
+# gets bypassed permanently, which protects nothing.
 #
-# It DOES auto-install site deps when absent (~4s against a warm pnpm store),
-# because worktrees start without them: .worktreeinclude cannot carry
-# node_modules (a copy is multi-GB, and Turbopack rejects a symlinked
-# node_modules outright — "points out of the filesystem root"). Without this the
-# hook would silently skip in exactly the worktrees where the work happens.
+# It NEVER INSTALLS deps. It used to install site and docs deps when absent,
+# which ran their lifecycle scripts (third-party code) on the developer's
+# machine. So it builds only a checkout that already has them, and a fresh
+# worktree skips the local build; the branch's Vercel preview and CI's Site
+# build job still build it off the machine.
 #
 # CAVEAT: it builds the WORKING TREE, while the range it inspects is the commits
 # being pushed. Those agree in the normal commit-then-push flow, but not when you
@@ -378,20 +378,17 @@ MSG
   fi
 fi
 
+# The builds below run only where the deps are ALREADY installed. This hook never
+# installs them: an install runs dependencies' lifecycle scripts, which are
+# third-party code, and a hook would run them on every developer machine at its
+# first push touching site/ or docs/. A checkout without deps skips the local
+# build; the Vercel preview of the pushed branch and CI's 'Site build' job
+# build it instead.
 if { [ "$docs_touched" = 1 ] || [ "$undecidable" = 1 ]; } && [ -d "$ROOT/docs" ]; then
   if [ ! -x "$ROOT/docs/node_modules/.bin/vite" ]; then
-    if ! command -v pnpm >/dev/null 2>&1; then
-      echo "pre-push: docs/ changed, but docs deps are absent and pnpm is not on PATH — skipping." >&2
-      echo "          CI's 'Site build' job is the backstop for anything reaching main." >&2
-    else
-      echo "pre-push: docs/ changed — installing docs deps (first run in this worktree)…"
-      if ! (cd "$ROOT/docs" && pnpm install --frozen-lockfile) >/dev/null 2>&1; then
-        echo "pre-push: docs dep install failed — skipping the build rather than blocking the push." >&2
-        echo "          Run it by hand to see why:  (cd docs && pnpm install)" >&2
-      fi
-    fi
-  fi
-  if [ -x "$ROOT/docs/node_modules/.bin/vite" ]; then
+    echo "pre-push: docs/ changed, but docs deps are not installed here — skipping the local build." >&2
+    echo "          The Vercel preview and CI's 'Site build' job build it." >&2
+  else
     echo "pre-push: docs/ changed — running \`pnpm run build\` in docs/ (the build Vercel runs)…"
     LOG=$(mktemp) || exit 0
     if (cd "$ROOT/docs" && pnpm run build) >"$LOG" 2>&1; then
@@ -413,17 +410,9 @@ fi
 [ "$site_touched" = 1 ] || [ "$undecidable" = 1 ] || exit 0
 
 if [ ! -x "$ROOT/site/node_modules/.bin/next" ]; then
-  if ! command -v pnpm >/dev/null 2>&1; then
-    echo "pre-push: site/ changed, but site deps are absent and pnpm is not on PATH — skipping." >&2
-    echo "          CI's 'Site build' job is the backstop for anything reaching main." >&2
-    exit 0
-  fi
-  echo "pre-push: site/ changed — installing site deps (first run in this worktree)…"
-  if ! (cd "$ROOT/site" && pnpm install --frozen-lockfile --config.strictDepBuilds=false) >/dev/null 2>&1; then
-    echo "pre-push: site dep install failed — skipping the build rather than blocking the push." >&2
-    echo "          Run it by hand to see why:  (cd site && pnpm install)" >&2
-    exit 0
-  fi
+  echo "pre-push: site/ changed, but site deps are not installed here — skipping the local build." >&2
+  echo "          The Vercel preview and CI's 'Site build' job build it." >&2
+  exit 0
 fi
 
 echo "pre-push: site/ changed — running \`next build\` (the build Vercel runs)…"

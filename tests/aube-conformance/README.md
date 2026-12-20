@@ -28,16 +28,18 @@ Every nub invocation's captured output is additionally swept for the string `aub
 
 [`expected-failures.txt`](expected-failures.txt) holds the scenarios that are red *on purpose* — same discipline as `tests/aube-bats/known-gaps.txt`: each line is `<fixture> <format> <reason>`, the list must shrink, and a listed scenario that starts passing fails the run as `XPASS-STALE` so the fix and the entry deletion land in the same commit. Every entry is a fork-fixable lockfile-writer bug; the founding one is `peer-heavy pnpm` (the P1 phantom-peer-specifier blocker, fixed fork-side in task P; the vendor pin bump flips it green). Scenarios the *ecosystem* makes impossible are a different category: they live in `skip_reason()` in `run.sh` and report `SKIP (by design)` — today that's `workspace × npm`, because npm errors `EUNSUPPORTEDPROTOCOL` parsing `workspace:` specs in the member manifests themselves, so no lockfile nub writes can ever satisfy `npm ci` there.
 
-## Running locally
+## Running it
+
+On CI or the disposable builder only, never a developer machine: these are real installs, so `run.sh` exits 2 anywhere else (`tests/lib/host-guard.sh`).
 
 ```sh
-cargo build -p nub-cli
-tests/aube-conformance/run.sh target/debug/nub                 # full matrix
-tests/aube-conformance/run.sh target/debug/nub peer-heavy      # one fixture
-FORMATS="pnpm yarn" tests/aube-conformance/run.sh target/debug/nub   # subset of legs
-SANDBOX_ROOT=/abs/path KEEP=1 tests/aube-conformance/run.sh target/debug/nub  # keep evidence
+# In a script for: nub scripts/remote-build.ts --job adhoc --script <file> --detach
+tests/aube-conformance/run.sh "$NUB_BIN"                 # full matrix
+tests/aube-conformance/run.sh "$NUB_BIN" peer-heavy      # one fixture
+FORMATS="pnpm yarn" tests/aube-conformance/run.sh "$NUB_BIN"   # subset of legs
+SANDBOX_ROOT=/tmp/aube-conf KEEP=1 tests/aube-conformance/run.sh "$NUB_BIN"  # keep evidence
 ```
 
-Requirements: network access to registry.npmjs.org and github.com (these are real installs — that is the point), `node`/`npx` on `PATH`, and `bun` on `PATH` for the bun leg. pnpm and npm are exact-pinned inside `run.sh` (`PNPM_PIN`, `NPM_PIN`) and fetched per-run via npx into the sandbox; bun is pinned in CI via `oven-sh/setup-bun` and only soft-checked locally. The sandbox redirects `HOME` and all `XDG_*` dirs to absolute paths under a fresh temp root (aube mis-handles relative `XDG_DATA_HOME`), so nothing from the dev box leaks in and nothing leaks out; on failure the sandbox is kept and each scenario's full log (`logs/<fixture>--<format>.log`) plus the staged project (`runs/<fixture>--<format>/`) are available for forensics.
+Requirements: network access to registry.npmjs.org and github.com (these are real installs — that is the point), `node`/`npx` on `PATH`, and `bun` on `PATH` for the bun leg. pnpm and npm are exact-pinned inside `run.sh` (`PNPM_PIN`, `NPM_PIN`) and fetched per-run via npx into the sandbox; bun is pinned in CI via `oven-sh/setup-bun` and only soft-checked elsewhere. The sandbox (`sandbox_user_env` in `tests/lib/host-guard.sh`; `SANDBOX_ROOT` must be inside the temp dir) redirects `HOME` and all `XDG_*` dirs to absolute paths under a fresh temp root (aube mis-handles relative `XDG_DATA_HOME`), so nothing from the dev box leaks in and nothing leaks out; on failure the sandbox is kept and each scenario's full log (`logs/<fixture>--<format>.log`) plus the staged project (`runs/<fixture>--<format>/`) are available for forensics.
 
-CI: the `aube-conformance` job in [`.github/workflows/aube-parity.yml`](../../.github/workflows/aube-parity.yml), one ubuntu shard, gated on the vendor gitlink + this harness's paths (same cost rationale as the parity job — the dominant variable in the verdict is the engine pin; nub-side `pm_engine` changes that need a conformance check can always re-run it locally or touch the harness).
+CI: the `aube-conformance` job in [`.github/workflows/aube-parity.yml`](../../.github/workflows/aube-parity.yml), one ubuntu shard, gated on the vendor gitlink + this harness's paths (same cost rationale as the parity job — the dominant variable in the verdict is the engine pin; nub-side `pm_engine` changes that need a conformance check can always re-run it on the builder or touch the harness).

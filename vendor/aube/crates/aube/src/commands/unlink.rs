@@ -156,6 +156,8 @@ fn unlink_global(cwd: &std::path::Path, explicit_name: Option<&str>) -> miette::
     if link_path.symlink_metadata().is_err() {
         return Err(miette!("{name} is not registered as a global link"));
     }
+    aube_util::host_guard::check_persistent_write(&link_path, "global link registry")
+        .map_err(|refusal| miette!("{refusal}"))?;
     std::fs::remove_file(&link_path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to remove {}", link_path.display()))?;

@@ -80,6 +80,14 @@ impl AubeConfigEdit {
     }
 
     pub(super) fn save(&self, path: &Path) -> miette::Result<()> {
+        if user_aube_config_path()
+            .ok()
+            .flatten()
+            .is_some_and(|user| user == path)
+        {
+            aube_util::host_guard::check_persistent_write(path, "user config file")
+                .map_err(|refusal| miette!("{refusal}"))?;
+        }
         let out = self.document.to_string();
         // Follow symlinks so a user-managed `~/.config/aube/config.toml`
         // pointing at e.g. a dotfiles repo keeps its symlink intact;

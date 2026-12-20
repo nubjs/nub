@@ -14,7 +14,7 @@ This harness verifies the built Linux nub binary in a clean, dependency-free con
 
 ## The loop
 
-1. `make` (or `cargo build --release`) on macOS produces a macOS binary. Run the Docker harness to get the Linux result instead.
+1. `make` (or `cargo build --release`) on macOS produces a macOS binary. Run the Docker harness to get the Linux result instead, on CI or the disposable builder: the smoke installs a registry package, so `docker-smoke.sh` exits 2 on a developer machine (`tests/lib/host-guard.sh`) and forwards the disposable-host signal into the containers.
 2. `tests/docker-smoke/docker-smoke.sh` builds + runs both variants:
    - **glibc** — `Dockerfile.glibc`: `rust:1-bookworm` builder → `node:22-slim` runner
    - **musl** — `Dockerfile.musl`: `rust:alpine` builder → `node:22-alpine` runner

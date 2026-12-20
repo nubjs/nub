@@ -30,6 +30,11 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh"
+require_disposable_host "pnpm conformance clones pnpm, installs its monorepo, and runs its suite against a Verdaccio of real packages"
+# shellcheck source=tests/lib/retry.sh
+. "$HERE/../lib/retry.sh"
 
 # ── Args ─────────────────────────────────────────────────────────────────────
 NUB_BIN_ARG="${1:-}"
@@ -64,12 +69,18 @@ if [ -z "$CLONE_DIR" ]; then
   CLONE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nub-pnpm-conf.XXXXXX")"
   CLEANUP_CLONE=1
 fi
+# A sandboxed HOME for the whole run. pnpm's createEnv() strips HOME and SHELL
+# before it spawns the command under test, so the shim bakes this HOME in too:
+# without one, nub would resolve the real home from the password database.
+SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/nub-pnpm-conf-home.XXXXXX")"
 cleanup() {
   if [ "$CLEANUP_CLONE" = 1 ] && [ "${KEEP_CLONE:-0}" != 1 ]; then
     rm -rf "$CLONE_DIR"
   fi
+  rm -rf "$SANDBOX"
 }
 trap cleanup EXIT
+sandbox_user_env "$SANDBOX"
 
 echo "==> nub binary:   $NUB_BIN"
 echo "==> nub version:  $("$NUB_BIN" --version 2>/dev/null || echo '?')"
@@ -78,7 +89,7 @@ echo "==> clone dir:    $CLONE_DIR"
 
 if [ ! -d "$CLONE_DIR/.git" ]; then
   echo "==> cloning pnpm/pnpm @ $PNPM_TAG (shallow)"
-  git clone --depth 1 --branch "$PNPM_TAG" https://github.com/pnpm/pnpm.git "$CLONE_DIR"
+  retry git clone --depth 1 --branch "$PNPM_TAG" https://github.com/pnpm/pnpm.git "$CLONE_DIR"
 else
   # Reusing a clone is the proximate cause of the historical fork bomb: a stale
   # v11 clone reused for a v10 pin exercised a version-specific re-entrant path,
@@ -92,7 +103,7 @@ else
     echo "==> reusing existing clone at $CLONE_DIR (at $PNPM_TAG)"
   else
     echo "==> existing clone is at '${CURRENT_TAG:-unknown}', need '$PNPM_TAG' — re-checking out"
-    if ! git -C "$CLONE_DIR" fetch --depth 1 origin "refs/tags/$PNPM_TAG:refs/tags/$PNPM_TAG" 2>/dev/null; then
+    if ! retry git -C "$CLONE_DIR" fetch --depth 1 origin "refs/tags/$PNPM_TAG:refs/tags/$PNPM_TAG"; then
       echo "error: cannot fetch $PNPM_TAG into existing clone at $CLONE_DIR" >&2
       echo "       remove that dir (or unset PNPM_CLONE_DIR) and re-run for a fresh clone." >&2
       exit 2
@@ -139,9 +150,14 @@ cd "$CLONE_DIR"
 # pnpm's CI (.github/workflows/ci.yml) does `pn compile-only` then runs jest.
 # We use Corepack-pinned pnpm to install the monorepo, then compile only what
 # the `pnpm` front-door package and the registry-mock need.
+# Corepack's shims go into the sandbox and onto this run's PATH, never next to
+# the runner's node binary.
+COREPACK_BIN="$SANDBOX/corepack-bin"
+mkdir -p "$COREPACK_BIN"
+corepack enable --install-directory "$COREPACK_BIN" >/dev/null 2>&1 || true
+export PATH="$COREPACK_BIN:$PATH"
 if [ ! -d "$CLONE_DIR/node_modules" ]; then
-  echo "==> enabling corepack + installing monorepo deps (this is the slow step)"
-  corepack enable >/dev/null 2>&1 || true
+  echo "==> installing monorepo deps (this is the slow step)"
   # The repo's own packageManager field pins the pnpm used to bootstrap.
   corepack pnpm install --frozen-lockfile
 fi
@@ -214,6 +230,8 @@ fi
 SHIM_BODY="$(sed -e "s#__NUB_BIN__#${NUB_BIN}#" \
                  -e "s#__ORIG_PNPM__#${ORIG_BACKUP}#" \
                  -e "s#__CLONE_DIR__#${CLONE_DIR}#" \
+                 -e "s#__SANDBOX_HOME__#${HOME}#" \
+                 -e "s#__DISPOSABLE_HOST__#$(nub_host_is_disposable && echo 1)#" \
                  "$HERE/nub-pnpm-shim.cjs")"
 case "$SEAM" in
   *.mjs)

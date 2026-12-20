@@ -36,6 +36,7 @@ on:
       - crates/nub-cli/**
       - npm/nub/**
       - tests/verb-dispatch/**
+      - tests/lib/**
       - .github/workflows/verb-dispatch.yml
   # Keep this list in step with the pull_request one above. GitHub Actions does not
   # support YAML anchors, so the two are duplicated rather than shared.
@@ -45,6 +46,7 @@ on:
       - crates/nub-cli/**
       - npm/nub/**
       - tests/verb-dispatch/**
+      - tests/lib/**
       - .github/workflows/verb-dispatch.yml
   workflow_dispatch:
 

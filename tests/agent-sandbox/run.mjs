@@ -15,6 +15,11 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writ
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { requireDisposableHost } from "../lib/host-guard.mjs";
+
+// HOME is deliberately not sandboxed: what the agent sandboxes do to the real,
+// read-only HOME is part of the recorded behavior.
+requireDisposableHost("the agent-sandbox harness installs registry packages and runs cowsay through nub x");
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const BIN = join(HERE, "node_modules", ".bin");

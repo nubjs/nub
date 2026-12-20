@@ -21,6 +21,7 @@ on:
       - 'tests/compile-corpus/**'
       - 'tests/compile-metadata/**'
       - 'tests/compile-hide-console/**'
+      - 'tests/lib/**'
       - '.github/workflows/compile-native.yml'
   pull_request:
     # Not part of plain `ci`: request a run with `gh pr edit <n> --add-label ci-full`. Rationale: ci.yml.
@@ -41,6 +42,7 @@ on:
       - 'tests/compile-corpus/**'
       - 'tests/compile-metadata/**'
       - 'tests/compile-hide-console/**'
+      - 'tests/lib/**'
       - '.github/workflows/compile-native.yml'
   workflow_dispatch:
 
@@ -375,6 +377,7 @@ jobs:
             --volume "$RUNNER_TEMP/compile-native-islands-logs:/logs" \
             --workdir /work \
             --env COMPILE_NATIVE_LOG_DIR=/logs \
+            --env GITHUB_ACTIONS \
             node:22-alpine \
             sh -ec 'apk add --no-cache bash && bash tests/compile-native-islands/run.sh --nub /work/.native-ci/musl/nub --launcher /work/.native-ci/musl/nub-launcher --target "$(node -p process.versions.node | cut -d. -f1)" --platform linux-x64-musl --mode prebuilt'
       - name: Upload musl native-island failure logs
