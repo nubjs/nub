@@ -395,10 +395,16 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
+      # Restores the Test leg's cache and writes none. A cache of its own took about
+      # 1.3 GB of the repo's 10 GB cache limit across three OSes, to save about two
+      # minutes; the Test leg's cache already holds nearly all of this build.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          shared-key: ci-embed-runtime-${{ runner.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: ci-test-${{ runner.os }}
+          save-if: false
+          workspaces: |
+            .
+            crates/nub-native
       - name: Stage placeholder addon for the embed build
         shell: bash
         run: |
@@ -1586,13 +1592,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      # The plain debug nub-cli + nub-native build, so it shares daily-driver's,
-      # native-deps', npm-corpus', wpt-worker's and node-matrix's cache; rust-cache adds the OS to
-      # the key. save-if:main → PRs restore main's warm cache read-only.
+      # Restores the Test leg's cache and writes none: this debug nub-cli + nub-native
+      # build is a subset of that leg's, and a cache of its own pushed the repo past
+      # GitHub's 10 GB cache limit (see daily-driver.yml).
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          shared-key: nub-dev-build
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: ci-test-${{ runner.os }}
+          save-if: false
           workspaces: |
             .
             crates/nub-native

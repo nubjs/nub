@@ -73,7 +73,9 @@ jobs:
           tags: nub-smoke:glibc
           load: true
           cache-from: type=gha,scope=docker-smoke-glibc
-          cache-to: type=gha,mode=max,scope=docker-smoke-glibc
+          # Written from main only: a PR's cache is visible to that PR alone but counts
+          # against the repo's 10 GB cache limit.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=docker-smoke-glibc' || '' }}
       - name: Run glibc smoke
         run: docker run --rm nub-smoke:glibc
 
@@ -101,6 +103,8 @@ jobs:
           tags: nub-smoke:musl
           load: true
           cache-from: type=gha,scope=docker-smoke-musl
-          cache-to: type=gha,mode=max,scope=docker-smoke-musl
+          # Written from main only: a PR's cache is visible to that PR alone but counts
+          # against the repo's 10 GB cache limit.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=docker-smoke-musl' || '' }}
       - name: Run musl smoke
         run: docker run --rm nub-smoke:musl
