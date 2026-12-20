@@ -1803,6 +1803,39 @@ fn a_yarn_1_lockfile_missing_an_entry_gets_it_from_the_registry() {
     );
 }
 
+/// The fill resolves in the install's own network mode, so under `--offline`
+/// it reads only the cache and names the entry it could not resolve there.
+#[test]
+fn an_offline_yarn_1_fill_reads_only_the_cache() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            source: "module.exports = require('child')",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child 1.0.0'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    // Both tarballs in the store, and no metadata: a complete yarn.lock needs none.
+    registry
+        .yarn_project(manifest.clone(), &["parent@1.0.0", "child@1.0.0"])
+        .nub(&["install", "--frozen-lockfile"]);
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    let stderr = project.nub_fails(&["install", "--frozen-lockfile", "--offline"]);
+    assert!(
+        stderr.contains("no entry for child@1.0.0") && stderr.contains("offline"),
+        "{stderr}"
+    );
+}
+
 /// Yarn installs none of a workspace member's own peers, but it links every
 /// workspace and hoists packages to the root, so the member reaches a peer that
 /// a workspace or the lockfile provides. The install links those into the

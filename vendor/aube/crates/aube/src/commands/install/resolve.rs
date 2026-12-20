@@ -1030,10 +1030,13 @@ pub(super) async fn fill_package_metadata_before_fetch(
 /// ships such a lockfile). This does the same: each edge with no entry is resolved
 /// against the lockfile's own packages and then the registry, what that brings in
 /// joins the graph, and the edge points at it. Nothing is written.
+///
+/// `resolver` builds each round's resolver, configured as the caller's own
+/// resolve would be (network mode, release age, policy).
 pub async fn fill_yarn_classic_holes(
     graph: &mut LockfileGraph,
-    project_dir: &Path,
     manifest: &aube_manifest::PackageJson,
+    resolver: impl Fn() -> miette::Result<aube_resolver::Resolver>,
 ) -> miette::Result<()> {
     let mut holes = graph.edges_without_entry();
     while !holes.is_empty() {
@@ -1070,13 +1073,18 @@ pub async fn fill_yarn_classic_holes(
             };
             map.insert(name, range);
         }
-        let mut resolver =
-            crate::commands::build_resolver(project_dir, manifest, Default::default(), None)?;
-        let resolved = resolver
+        let missing = round
+            .iter()
+            .map(|(owner, name, range)| format!("{name}@{range} (from {owner})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let resolved = resolver()?
             .resolve(&fill, Some(&*graph))
             .await
             .map_err(miette::Report::new)
-            .wrap_err("failed to resolve what yarn.lock has no entry for")?;
+            .wrap_err_with(|| {
+                format!("yarn.lock has no entry for {missing}, and resolving it failed")
+            })?;
         let targets: std::collections::BTreeMap<String, String> = resolved
             .importers
             .get(".")
@@ -1139,7 +1147,10 @@ pub async fn backfill_imported_graph(
     if kind == LockfileKind::Yarn {
         let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
             .into_diagnostic()?;
-        fill_yarn_classic_holes(graph, project_dir, &manifest).await?;
+        fill_yarn_classic_holes(graph, &manifest, || {
+            crate::commands::build_resolver(project_dir, &manifest, Default::default(), None)
+        })
+        .await?;
     }
     if let DriftStatus::Stale { reason } = graph.check_required_entries(kind) {
         return Err(miette!("{} is broken: {reason}", kind.filename()));

@@ -1540,8 +1540,31 @@ async fn run_inner(
             if !shared_workspace_lockfile && has_workspace {
                 let _ = merge_member_lockfile_graphs(&cwd, &mut graph, &manifests);
             }
+            // What a classic yarn.lock lacks is resolved with the resolver this
+            // install would use.
             if kind == aube_lockfile::LockfileKind::Yarn {
-                resolve::fill_yarn_classic_holes(&mut graph, &cwd, &manifest).await?;
+                resolve::fill_yarn_classic_holes(&mut graph, &manifest, || {
+                    Ok(configure_resolver(
+                        aube_resolver::Resolver::new(std::sync::Arc::new(
+                            make_client(&cwd).with_network_mode(opts.network_mode),
+                        )),
+                        &cwd,
+                        &manifest,
+                        ResolverConfigInputs {
+                            settings_ctx: &settings_ctx,
+                            workspace_config: &ws_config_shared,
+                            workspace_catalogs: &workspace_catalogs,
+                            named_registries: &named_registries,
+                            minimum_release_age_override: opts.minimum_release_age_override,
+                            // Nothing is written, so no platform widening.
+                            target_lockfile_kind: None,
+                            dependency_policy: dependency_policy.clone(),
+                            cache_full_packuments: true,
+                        },
+                        None,
+                    ))
+                })
+                .await?;
             }
             let mut missing = std::collections::BTreeSet::new();
             if !kind.records_package_metadata() {
