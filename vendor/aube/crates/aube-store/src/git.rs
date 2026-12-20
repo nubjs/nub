@@ -422,9 +422,15 @@ pub fn git_shallow_clone(
             )
             .is_ok();
         if !shallow_ok {
-            // `--tags` also brings tags on commits no branch reaches,
-            // where release tags often sit.
-            run_in(&scratch, &["fetch", "-q", "--tags", "--", "origin"])?;
+            run_in(&scratch, &["fetch", "-q", "--", "origin"])?;
+            // A tag on a commit no branch reaches, where release tags
+            // often sit, arrives only with `--tags`, which also brings
+            // every other tag's history, so it is fetched only when the
+            // branches lacked `commit`.
+            let wanted = format!("{commit}^{{commit}}");
+            if run_in(&scratch, &["cat-file", "-e", &wanted]).is_err() {
+                run_in(&scratch, &["fetch", "-q", "--tags", "--", "origin"])?;
+            }
         }
         // `git checkout -- <commit>` treats <commit> as a pathspec, so
         // we cannot use the argv separator here. `validate_git_positional`
