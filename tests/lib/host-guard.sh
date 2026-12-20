@@ -106,7 +106,7 @@ sandbox_user_env() {
     local entry kept="" old_ifs="$IFS"
     IFS=:
     for entry in $PATH; do
-      case "${entry%/}" in */nub/shims | */nub/node-shim | */.nub/shims) continue ;; esac
+      case "${entry%/}" in */nub/shims | */nub/node-shim | */.nub/shims | */.nub/node-shim) continue ;; esac
       kept="${kept:+$kept:}$entry"
     done
     IFS="$old_ifs"

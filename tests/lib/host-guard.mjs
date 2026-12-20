@@ -97,7 +97,7 @@ export function sandboxUserEnv(root, base = process.env) {
   // Off a disposable host, nub's shim dirs leave PATH: `node` or `npm` looked up by
   // name there is the installed nub, which downloads a runtime into the empty HOME.
   if (!isDisposableHost(base)) {
-    const shimDir = /[\\/](nub[\\/](shims|node-shim)|\.nub[\\/]shims)[\\/]?$/i;
+    const shimDir = /[\\/]\.?nub[\\/](shims|node-shim)[\\/]?$/i;
     for (const key of Object.keys(env)) {
       if (key.toUpperCase() !== "PATH") continue;
       env[key] = env[key].split(path.delimiter).filter((entry) => !shimDir.test(entry)).join(path.delimiter);
