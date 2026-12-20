@@ -1326,8 +1326,10 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
         const fallback = resolveViaParentRequire(specifier, context.parentURL);
         if (fallback) return fallback;
       }
-      // A hook thread that runs no Nub hooks of its own found nothing Nub would add.
-      if (beneathUserHooks && err && err.code === "ERR_MODULE_NOT_FOUND") {
+      // A hook thread that runs no Nub hooks of its own found nothing Nub would add:
+      // no file, a directory (`./lib` for `lib/index.ts`), or a `#` alias that only
+      // tsconfig `paths` names.
+      if (beneathUserHooks && isResolveMiss(errorCode(err))) {
         const own = core.resolveSpec(specifier, context.parentURL);
         if (own && !own.redirect) return own;
       }
@@ -3620,6 +3622,12 @@ const URL_SPECIFIER = /^[a-zA-Z][a-zA-Z\d+.-]+:/;
 
 function errorCode(error) {
   return error !== null && typeof error === "object" ? error.code : undefined;
+}
+
+// What Node's resolver throws for a specifier Nub's own resolution can still answer.
+function isResolveMiss(code) {
+  return code === "ERR_MODULE_NOT_FOUND" || code === "ERR_UNSUPPORTED_DIR_IMPORT" ||
+    code === "ERR_PACKAGE_IMPORT_NOT_DEFINED";
 }
 
 function isResolveRefusal(code) {
