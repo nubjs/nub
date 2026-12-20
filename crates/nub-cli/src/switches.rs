@@ -9,7 +9,10 @@
 //! negative (`negate`, or a `--no-x` sibling), or disappears when it has none,
 //! because absence is then what false means. A switch whose absence would leave
 //! a setting in charge needs a declared negative, which
-//! `every_switch_takes_pnpms_value_grammar` enforces.
+//! `every_switch_takes_pnpms_value_grammar` enforces. A switch declared only as
+//! `--no-x` takes `--x[=BOOL]` the same way, with absence as its true. As in
+//! nopt the last spelling of a switch decides, so each one drops the earlier
+//! spellings of the same switch and of its negative.
 //!
 //! Each word is classified in the scope the parser itself would use for it: the
 //! words kept so far are replayed through the real parser, so a value, a
@@ -32,17 +35,23 @@ pub(crate) fn normalize(
     words: &[String],
     forwarding: &[&str],
 ) -> Result<Vec<String>, String> {
-    let mut out = Vec::with_capacity(words.len());
-    // The words the parser accepted, replayed to find each next word's scope.
-    // A word it refuses (an unknown flag) is kept in `out` for the real parse to
-    // report, but left out of the replay so it cannot hide the words after it.
-    let mut kept: Vec<String> = Vec::with_capacity(words.len());
+    let mut words = words.to_vec();
+    let mut out: Vec<Word> = Vec::with_capacity(words.len());
     let mut i = 0;
     while i < words.len() {
-        let scope = replay(root, &kept, forwarding);
+        let scope = replay(root, &replayed(&out), forwarding);
         if scope.stopped {
-            out.extend_from_slice(&words[i..]);
+            out.extend(words[i..].iter().map(|w| Word::plain(w.clone())));
             break;
+        }
+        // nopt reads `-Pg` as `-P -g`, and so does the parser for a cluster of
+        // switches. Spelled out, each letter takes part in the rewrites below,
+        // and `install -Pg` reaches the routing that looks for a whole `-g`.
+        if !scope.awaiting_value
+            && let Some(letters) = switch_cluster(&scope.flags, &words[i])
+        {
+            words.splice(i..=i, letters);
+            continue;
         }
         let word = &words[i];
         i += 1;
@@ -58,7 +67,7 @@ pub(crate) fn normalize(
             negated,
         }) = spelled
         else {
-            keep(root, &mut out, &mut kept, word.clone(), forwarding);
+            keep(root, &mut out, Word::plain(word.clone()), forwarding);
             continue;
         };
         let mut on = match attached {
@@ -87,11 +96,51 @@ pub(crate) fn normalize(
         if negated {
             on = !on;
         }
-        if let Some(word) = render(&scope.flags, flag, &typed, on) {
-            keep(root, &mut out, &mut kept, word, forwarding);
+        let family = [Some(flag), partner(&scope.flags, flag)];
+        out.retain(|w| {
+            !w.flag
+                .is_some_and(|f| family.iter().flatten().any(|&g| std::ptr::eq(f, g)))
+        });
+        if let Some(text) = render(&scope.flags, flag, &typed, on) {
+            keep(
+                root,
+                &mut out,
+                Word {
+                    text,
+                    flag: Some(flag),
+                    replayed: false,
+                },
+                forwarding,
+            );
         }
     }
-    Ok(out)
+    Ok(out.into_iter().map(|w| w.text).collect())
+}
+
+/// An output word, the switch it was written for, and whether the parser
+/// accepted it. A word it refuses (an unknown flag) is kept for the real parse
+/// to report, but left out of the replay so it cannot hide the words after it.
+struct Word {
+    text: String,
+    flag: Option<Switch>,
+    replayed: bool,
+}
+
+impl Word {
+    fn plain(text: String) -> Self {
+        Word {
+            text,
+            flag: None,
+            replayed: false,
+        }
+    }
+}
+
+fn replayed(out: &[Word]) -> Vec<String> {
+    out.iter()
+        .filter(|w| w.replayed)
+        .map(|w| w.text.clone())
+        .collect()
 }
 
 /// A word naming a switch in scope: the flag, the spelling typed without any
@@ -131,9 +180,22 @@ fn spelling<'w>(flags: &[Switch], word: &'w str) -> Option<Spelled<'w>> {
                 negated: true,
             });
         }
-        let positive = name.strip_prefix("no-")?;
-        let &flag = flags.iter().find(|f| f.longs.contains(&positive))?;
-        return (is_switch(flag) || is_boolean_value(flag)).then_some(Spelled {
+        if let Some(positive) = name.strip_prefix("no-")
+            && let Some(&flag) = flags.iter().find(|f| f.longs.contains(&positive))
+        {
+            return (is_switch(flag) || is_boolean_value(flag)).then_some(Spelled {
+                flag,
+                typed,
+                attached,
+                negated: true,
+            });
+        }
+        // `--x` for a switch declared only as `--no-x`.
+        let negative = format!("no-{name}");
+        let &flag = flags
+            .iter()
+            .find(|f| is_switch(f) && f.longs.contains(&negative.as_str()))?;
+        return Some(Spelled {
             flag,
             typed,
             attached,
@@ -155,6 +217,16 @@ fn spelling<'w>(flags: &[Switch], word: &'w str) -> Option<Spelled<'w>> {
         attached,
         negated: false,
     })
+}
+
+/// `-xyz` spelled `-x -y -z`, when every letter is a switch in scope.
+fn switch_cluster(flags: &[Switch], word: &str) -> Option<Vec<String>> {
+    let letters = word.strip_prefix('-')?.as_bytes();
+    let switch = |b: &u8| {
+        b.is_ascii_alphabetic() && flags.iter().any(|f| is_switch(f) && f.shorts.contains(b))
+    };
+    (letters.len() > 1 && letters.iter().all(switch))
+        .then(|| letters.iter().map(|&b| format!("-{}", b as char)).collect())
 }
 
 /// The word that gives `flag` the value `on`, or `None` when leaving it out does.
@@ -204,6 +276,19 @@ pub(crate) fn negative(flags: &[Switch], flag: Switch) -> Option<String> {
     })
 }
 
+/// The other switch of a `--x`/`--no-x` (or enable/disable) pair.
+fn partner(flags: &[Switch], flag: Switch) -> Option<Switch> {
+    if flag.negate.is_some() {
+        return None;
+    }
+    let negative = negative(flags, flag)?;
+    let long = negative.strip_prefix("--")?;
+    flags
+        .iter()
+        .copied()
+        .find(|f| is_switch(f) && f.longs.contains(&long))
+}
+
 /// A flag given without a value that binds a field.
 pub(crate) fn is_switch(flag: &Flag<'_>) -> bool {
     !flag.takes_value && flag.action == usage_rs::argv::ArgAction::Set
@@ -214,17 +299,10 @@ pub(crate) fn is_boolean_value(flag: &Flag<'_>) -> bool {
     flag.takes_value && flag.binding_type.is_some_and(|t| t.name() == "bool")
 }
 
-fn keep(
-    root: Table,
-    out: &mut Vec<String>,
-    kept: &mut Vec<String>,
-    word: String,
-    forwarding: &[&str],
-) {
-    kept.push(word.clone());
-    if replay(root, kept, forwarding).refused {
-        kept.pop();
-    }
+fn keep(root: Table, out: &mut Vec<Word>, mut word: Word, forwarding: &[&str]) {
+    let mut words = replayed(out);
+    words.push(word.text.clone());
+    word.replayed = !replay(root, &words, forwarding).refused;
     out.push(word);
 }
 
@@ -388,6 +466,37 @@ mod tests {
                 if norm(&[&on, "true"]).as_ref() != Ok(&plain) {
                     fail("a detached `true` differs from the bare switch".into());
                 }
+                if norm(&[&on, &format!("{on}=false")]).as_ref() != Ok(&off)
+                    || norm(&[&format!("{on}=false"), &on]).as_ref() != Ok(&plain)
+                {
+                    fail("the last spelling does not decide".into());
+                }
+                if let Some(positive) = long.strip_prefix("no-")
+                    && is_switch(flag)
+                    && !scope.flags.iter().any(|f| f.longs.contains(&positive))
+                {
+                    let positive = format!("--{positive}");
+                    for spelled in [
+                        vec![format!("{positive}=false")],
+                        vec![positive.clone(), "false".into()],
+                    ] {
+                        let spelled: Vec<&str> = spelled.iter().map(String::as_str).collect();
+                        if norm(&spelled).as_ref() != Ok(&plain) {
+                            fail(format!("{spelled:?} differs from {on}"));
+                        }
+                    }
+                    for spelled in [
+                        vec![positive.clone()],
+                        vec![format!("{positive}=true")],
+                        vec![positive.clone(), "true".into()],
+                        vec![on.clone(), positive.clone()],
+                    ] {
+                        let spelled: Vec<&str> = spelled.iter().map(String::as_str).collect();
+                        if norm(&spelled).as_ref() != Ok(&path) {
+                            fail(format!("{spelled:?} is not the default"));
+                        }
+                    }
+                }
                 if norm(&[&format!("{on}=yes")]).is_ok() {
                     fail("`=yes` accepted".into());
                 }
@@ -396,6 +505,18 @@ mod tests {
                 }
                 if is_switch(flag) && norm(&[&on, "pkg"]).as_ref() != Ok(&here(&[&on, "pkg"])) {
                     fail("swallowed the word after it".into());
+                }
+                for &other in scope.flags.iter().filter(|f| is_switch(f)) {
+                    let (Some(&a), Some(&b)) = (flag.shorts.first(), other.shorts.first()) else {
+                        continue;
+                    };
+                    let (a, b) = (a as char, b as char);
+                    if is_switch(flag)
+                        && norm(&[&format!("-{a}{b}")])
+                            != norm(&[&format!("-{a}"), &format!("-{b}")])
+                    {
+                        fail(format!("-{a}{b} differs from -{a} -{b}"));
+                    }
                 }
                 for &short in flag.shorts {
                     let short = format!("-{}", short as char);

@@ -1507,6 +1507,11 @@ pub enum Command {
         #[usage(short = 'D', long, conflicts("--prod"))]
         dev: bool,
 
+        /// `install -g` is an `add`, routed before the native install. Declared
+        /// so pnpm's `--global false` reads as a project install.
+        #[usage(short = 'g', long, hide)]
+        global: bool,
+
         /// Skip all lifecycle scripts (root and dependency).
         #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
         ignore_scripts: Option<bool>,
@@ -3488,6 +3493,13 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             run_help(sub, false);
             Ok(0)
         }
+        // A `-g` the routing above did not see as a word of its own, inside a
+        // cluster with a value flag (`-gCdir`): the same `add` as a whole `-g`.
+        Some(Command::Install { global: true, .. }) => {
+            let spec = crate::pm_engine::lookup_verb("add").expect("add is an engine verb");
+            let pm = suggest_package_manager(&env::current_dir()?);
+            crate::pm_engine::dispatch_verb(spec, &subcommand, &parser_argv[2..], &pm)
+        }
         Some(Command::Install {
             frozen_lockfile,
             no_frozen_lockfile,
@@ -3496,6 +3508,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             fix_lockfile,
             prod,
             dev,
+            global: _,
             ignore_scripts,
             pnpmfile,
             global_pnpmfile,
@@ -13359,6 +13372,34 @@ mod tests {
             .is_err(),
             "the frozen-lockfile flags are mutually exclusive"
         );
+    }
+
+    #[test]
+    fn a_false_global_keeps_install_on_the_project() {
+        let args = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let route = |parts: &[&str]| {
+            let words =
+                crate::switches::normalize(Cli::command(), &args(parts), FORWARDING_SUBCOMMANDS)
+                    .unwrap();
+            install_to_add_args(&words)
+        };
+        for spelled in [
+            &["install", "--global", "false"][..],
+            &["install", "-g", "false"],
+            &["i", "--global=false"],
+            &["install", "-g=false"],
+        ] {
+            assert_eq!(route(spelled), None, "{spelled:?} installs the project");
+        }
+        assert_eq!(
+            route(&["install", "--global", "false", "express"]),
+            Some(args(&["add", "express"]))
+        );
+        assert_eq!(
+            route(&["install", "--global", "true", "express"]),
+            Some(args(&["add", "--global", "express"]))
+        );
+        assert_eq!(route(&["install", "-Pg"]), Some(args(&["add", "-g"])));
     }
 
     #[test]
