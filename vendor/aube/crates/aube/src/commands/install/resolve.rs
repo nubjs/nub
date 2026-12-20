@@ -534,10 +534,10 @@ pub(super) struct LocalDriftProject<'a> {
 /// sections under its path, so each directory inside the project is compared
 /// as an importer of its own. A rebuilt tarball is caught for these and for
 /// `bun.lock`, whose checksum bun itself enforces; bun keeps the recorded entry
-/// when only a manifest changes. `npm ci` installs a rebuilt tarball without a
-/// word, so under `package-lock.json` only a plain install updates its
-/// checksum. nub does not write classic `yarn.lock`. `archives` is the one
-/// reading of the `file:` tarballs every verdict on this graph shares.
+/// when only a manifest changes. `npm ci` never installs a rebuilt tarball
+/// either: it fails the checksum, or installs the recorded archive from a cache
+/// that still holds it. nub does not write classic `yarn.lock`. `archives` is
+/// the one reading of the `file:` tarballs every verdict on this graph shares.
 fn local_package_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
@@ -561,9 +561,7 @@ fn local_package_drift(
     {
         return DriftStatus::Fresh;
     }
-    if !(npm && frozen)
-        && let Some(reason) = archives.drift(frozen)
-    {
+    if let Some(reason) = archives.drift(frozen) {
         return DriftStatus::Stale { reason };
     }
     if kind == LockfileKind::Bun || frozen && frozen_accepts_local_drift(kind) {

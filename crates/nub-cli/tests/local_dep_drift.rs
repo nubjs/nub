@@ -211,9 +211,9 @@ fn a_rebuilt_tarball_is_installed_again() {
 }
 
 /// A rebuild that keeps the archive's size, mtime and mode is still a change:
-/// the next install reinstalls it and records its new checksum, under every
-/// format that records one. A frozen install refuses it, except under
-/// `package-lock.json`, where `npm ci` installs it as it is.
+/// the next install reinstalls it and records its new checksum, and a frozen
+/// install refuses it, under every format that records one. `npm ci` refuses it
+/// too, as a checksum failure.
 #[test]
 fn a_tarball_rebuilt_in_place_is_installed_again() {
     for (manager, lockfile) in [
@@ -237,34 +237,44 @@ fn a_tarball_rebuilt_in_place_is_installed_again() {
         assert_eq!(first.len(), second.len(), "the rebuild must keep the size");
 
         let archive = fixture.root.join("app/dep.tgz");
+        let lockfile_path = format!("app/{lockfile}");
+        // An in-place write keeps the mode; the mtime is put back by hand.
+        let rebuild = |bytes: &[u8]| {
+            let mtime = std::fs::metadata(&archive).unwrap().modified().unwrap();
+            std::fs::write(&archive, bytes).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&archive)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        };
+        let installed = || fixture.read("app/node_modules/dep/index.js");
         std::fs::write(&archive, &first).unwrap();
         fixture.succeeds("app", &["install"]);
-        let locked = fixture.read(&format!("app/{lockfile}"));
-        let mtime = std::fs::metadata(&archive).unwrap().modified().unwrap();
-        std::fs::write(&archive, &second).unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&archive)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
+        let locked = fixture.read(&lockfile_path);
 
-        if lockfile == "package-lock.json" {
-            fixture.succeeds("app", &["install", "--frozen-lockfile"]);
-            assert_eq!(fixture.read(&format!("app/{lockfile}")), locked);
-        } else {
-            fixture.frozen_refuses();
-        }
+        // The same command again, so nothing but the archive tells it apart.
+        rebuild(&second);
         fixture.succeeds("app", &["install"]);
         assert!(
-            fixture.read("app/node_modules/dep/index.js").contains("ZQ"),
-            "{lockfile}: the rebuilt archive was not installed"
+            installed().contains("ZQ"),
+            "{lockfile}: the warm install kept the old archive"
         );
+        let relocked = fixture.read(&lockfile_path);
         assert_ne!(
-            fixture.read(&format!("app/{lockfile}")),
-            locked,
+            relocked, locked,
             "{lockfile} must record the rebuilt archive's checksum"
         );
+
+        rebuild(&first);
+        fixture.frozen_refuses();
+        fixture.succeeds("app", &["install"]);
+        assert!(
+            installed().contains("QZ"),
+            "{lockfile}: the rebuilt archive was not installed"
+        );
+        assert_ne!(fixture.read(&lockfile_path), relocked);
     }
 }
 
