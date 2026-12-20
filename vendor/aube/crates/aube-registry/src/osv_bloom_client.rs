@@ -304,6 +304,7 @@ impl OsvBloomClient {
         if self.load_if_fresh(max_age) {
             return Ok(());
         }
+        let _ = self.try_load_from_disk();
         let state = self.load_state();
 
         let manifest = fetch_manifest(client, manifest_url).await?;
