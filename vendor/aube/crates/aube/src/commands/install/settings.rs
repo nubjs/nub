@@ -1232,9 +1232,9 @@ pub(crate) fn configure_resolver(
     // below consumes it — the portable kinds take `accept_all` instead.
     let (sup_os, sup_cpu, sup_libc) =
         effective_supported_architectures(manifest, workspace_config, settings_ctx);
-    // pnpm-lock.yaml, aube-lock.yaml, bun.lock, package-lock.json, and
-    // npm-shrinkwrap.json are committed, cross-platform artifacts that
-    // carry per-package os/cpu metadata.
+    // pnpm-lock.yaml, aube-lock.yaml, bun.lock, package-lock.json,
+    // npm-shrinkwrap.json and yarn.lock are committed, cross-platform
+    // artifacts: every one of those tools locks each platform's variants.
     // Record EVERY optional-dep variant a package declares (`accept_all`) in
     // portable lockfiles, even when the user configured
     // `supportedArchitectures`. pnpm applies that setting when deciding what
@@ -1245,8 +1245,10 @@ pub(crate) fn configure_resolver(
     // lockfile aube regenerates stays diff-clean against the native tool.
     // Install-time filtering (`filter_graph`) and the streaming-fetch gate
     // still use the configured architectures, so the wider lockfile costs
-    // only bytes, never extra installs. Yarn lockfiles don't carry the same
-    // per-package os/cpu metadata, so widening there would only bloat them.
+    // only bytes, never extra installs. Yarn 4 and Yarn 1 lock every variant
+    // too, on any host (Yarn 4 with its `os`/`cpu`/`libc` as the block's
+    // `conditions:`), so a yarn.lock gets the same widening; without it
+    // `dedupe --check` read every other platform's variant as a removal.
     let writes_cross_platform_lock = matches!(
         target_lockfile_kind,
         Some(
@@ -1255,6 +1257,8 @@ pub(crate) fn configure_resolver(
                 | aube_lockfile::LockfileKind::Bun
                 | aube_lockfile::LockfileKind::Npm
                 | aube_lockfile::LockfileKind::NpmShrinkwrap
+                | aube_lockfile::LockfileKind::Yarn
+                | aube_lockfile::LockfileKind::YarnBerry
         )
     );
     let supported_architectures = if writes_cross_platform_lock {

@@ -24,6 +24,8 @@ struct Package {
     /// Peers named in `peerDependenciesMeta` alone.
     meta_peers: &'static [&'static str],
     optional: &'static [&'static str],
+    /// The `os` list its manifest declares.
+    os: &'static [&'static str],
     source: &'static str,
     /// Has a `postinstall` that writes a `built` file.
     builds: bool,
@@ -80,6 +82,9 @@ impl Registry {
                 "peerDependenciesMeta": optional(pkg.meta_peers),
                 "optionalDependencies": ranges(pkg.optional),
             });
+            if !pkg.os.is_empty() {
+                manifest["os"] = json!(pkg.os);
+            }
             if pkg.builds {
                 manifest["scripts"] = json!({
                     "postinstall": "node -e \"require('fs').writeFileSync('built','')\"",
@@ -2231,6 +2236,75 @@ fn dedupe_check_follows_the_formats_own_dedupe() {
             }
         }
     }
+}
+
+/// Yarn locks every platform's optional variant, with its `os` as the block's
+/// `conditions:`, whatever host writes the lockfile. `dedupe --check` passes on
+/// such a lockfile; the re-resolve it compares against once dropped the variant
+/// this host never installs and read it as a removal.
+#[test]
+fn dedupe_check_keeps_another_platforms_optional_dependency_in_a_yarn_lockfile() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "tool@1.0.0",
+            optional: &["tool-aix@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "tool-aix@1.0.0",
+            os: &["aix"],
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        &json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": { "tool": "1.0.0" },
+        })
+        .to_string(),
+    );
+    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+    project.write(
+        "yarn.lock",
+        r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:."
+  dependencies:
+    tool: "npm:1.0.0"
+  languageName: unknown
+  linkType: soft
+
+"tool-aix@npm:1.0.0":
+  version: 1.0.0
+  resolution: "tool-aix@npm:1.0.0"
+  conditions: os=aix
+  languageName: node
+  linkType: hard
+
+"tool@npm:1.0.0":
+  version: 1.0.0
+  resolution: "tool@npm:1.0.0"
+  dependencies:
+    tool-aix: "npm:1.0.0"
+  dependenciesMeta:
+    tool-aix:
+      optional: true
+  languageName: node
+  linkType: hard
+"#,
+    );
+    let out = project.run(&["dedupe", "--check"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("already deduped"), "{stderr}");
 }
 
 /// Yarn's dedupe moves a package's dependency as it moves an importer's: with
