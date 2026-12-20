@@ -226,3 +226,67 @@ fn a_dependency_install_script_runs_only_on_a_disposable_host() {
         );
     }
 }
+
+/// A git dependency's `prepare` runs as the root of a nested install, out of
+/// reach of the dependency-hook check, so it carries its own. The repository is
+/// local (`git+file:`), which the download rule allows.
+#[test]
+fn a_git_dependency_prepare_is_refused_off_disposable_hosts() {
+    let dir = temp_root("git-prepare");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"prep-demo","version":"1.0.0","scripts":{"prepare":"node -e \"require('fs').writeFileSync('prepared','')\""}}"#,
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "init",
+        ][..],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    let url = format!(
+        "git+file:///{}",
+        repo.to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    let project = dir.join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("package.json"),
+        format!(
+            r#"{{"name":"app","version":"1.0.0","private":true,"dependencies":{{"prep-demo":"{url}"}},"allowScripts":{{"prep-demo@{url}":true}}}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join(".npmrc"),
+        "registry=http://127.0.0.1:1/\nfetch-retries=0\n",
+    )
+    .unwrap();
+
+    let (code, stderr) = run(nub(&project, &dir.join("home"), &dir).arg("install"));
+    assert_ne!(code, Some(0), "stderr: {stderr}");
+    assert!(
+        flat(&stderr).contains("refusing to run the prepare scripts of the git dependency"),
+        "stderr: {stderr}"
+    );
+}
