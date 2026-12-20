@@ -73,6 +73,12 @@ if [ ${#NODE_DIRS[@]} -eq 0 ]; then
 fi
 [ ${#NODE_DIRS[@]} -gt 0 ] || { echo "error: no node bin dirs to test" >&2; exit 1; }
 
+# The probes run the fixture's packages, so from here on HOME and every per-user
+# dir live in the sandbox make-fixture.sh installed with, where Corepack's Yarn
+# and the global package cache already sit. (The nvm default above needs the
+# real HOME, so it comes first.)
+sandbox_user_env "${TMPDIR:-/tmp}/nub-pnp-fixture-env"
+
 # The standalone loader from this checkout, as the file URL `--import` takes.
 LOADER="$("${NODE_DIRS[0]}/node" -p 'require("url").pathToFileURL(process.argv[1]).href' "$REPO_DIR/runtime/loader-register.mjs")"
 

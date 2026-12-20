@@ -65,18 +65,18 @@ fn run(cmd: &mut Command) -> (Option<i32>, String) {
 
 /// A project whose only dependency is a tarball URL on a host that cannot
 /// resolve, with retries off so a fetch that is let through fails at once.
+/// A project whose one dependency is a remote tarball, which `install` has to
+/// download to resolve. (`add` would stop earlier, at its package-age check.)
 fn tarball_project(tag: &str) -> PathBuf {
     let dir = temp_root(tag);
     std::fs::write(
         dir.join("package.json"),
-        r#"{"name":"host-guard-fetch","version":"1.0.0"}"#,
+        r#"{"name":"host-guard-fetch","version":"1.0.0","dependencies":{"probe":"https://registry.invalid/probe/-/probe-1.0.0.tgz"}}"#,
     )
     .unwrap();
     std::fs::write(dir.join(".npmrc"), "fetch-retries=0\n").unwrap();
     dir
 }
-
-const UNRESOLVABLE_TARBALL: &str = "https://registry.invalid/probe/-/probe-1.0.0.tgz";
 
 #[test]
 fn a_shim_install_into_a_persistent_home_is_refused() {
@@ -135,27 +135,24 @@ fn a_global_install_with_scratch_data_dirs_leaves_the_profiles_alone() {
     );
 }
 
+/// A tarball download is refused off disposable hosts, and the builder's marker
+/// lifts that everywhere but macOS, where only CI runners are disposable. The
+/// two runs differ only in the marker, so the refusal in the first one is also
+/// what proves the second reached the download.
 #[test]
-fn a_package_download_is_refused_off_disposable_hosts() {
-    let dir = tarball_project("fetch-refused");
-    let (code, stderr) =
-        run(nub(&dir, &dir.join("home"), &dir).args(["add", UNRESOLVABLE_TARBALL]));
+fn a_package_download_is_refused_unless_the_host_is_disposable() {
+    let dir = tarball_project("fetch");
+    let (code, stderr) = run(nub(&dir, &dir.join("home"), &dir).arg("install"));
     assert_ne!(code, Some(0), "stderr: {stderr}");
     assert!(
         stderr.contains("refusing to download a package tarball"),
         "stderr: {stderr}"
     );
-}
 
-/// The builder's marker lets the download through (it then fails on the
-/// unresolvable host), except on macOS, where only CI runners are disposable.
-#[test]
-fn the_builder_marker_admits_downloads_except_on_macos() {
-    let dir = tarball_project("fetch-marker");
     let (code, stderr) = run(nub(&dir, &dir.join("home"), &dir)
         .env("__NUB_DISPOSABLE_HOST", "1")
-        .args(["add", UNRESOLVABLE_TARBALL]));
-    assert_ne!(code, Some(0), "stderr: {stderr}");
+        .arg("install"));
+    assert_ne!(code, Some(0), "the host does not resolve; stderr: {stderr}");
     assert_eq!(
         stderr.contains("refusing to download"),
         cfg!(target_os = "macos"),
