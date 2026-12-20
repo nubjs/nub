@@ -851,12 +851,23 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
 /// leading slash so the caller can join it with a clone dir without
 /// tripping the absolute-path branch of `Path::join`.
 pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<String>) {
+    // Yarn reads `semver=<range>` as a query-string value, where `+` is a
+    // space (`semver=%3E%3D1.2.0+%3C2`). It is mapped before decoding so an
+    // encoded `%2B` stays a `+`.
+    let form = fragment
+        .split('&')
+        .map(|part| match part.strip_prefix("semver=") {
+            Some(range) => format!("semver={}", range.replace('+', " ")),
+            None => part.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
     // pnpm decodes the fragment before reading it, so `#semver:%3E%3D1.0.0`
     // is `#semver:>=1.0.0`. Decoding precedes the `&` split and the `path:`
     // checks, so an encoded `&` or `..` is judged as what it decodes to. A
     // fragment that is not valid percent-encoding is read as written.
-    let decoded = percent_decode(fragment);
-    let fragment = decoded.as_deref().unwrap_or(fragment);
+    let decoded = percent_decode(&form);
+    let fragment = decoded.as_deref().unwrap_or(&form);
     if fragment.is_empty() {
         return (None, None);
     }
@@ -872,9 +883,12 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         // `semver:<range>` stays whole for the resolver, which picks the
         // highest tag in the range (`pick_semver_tag`). It is matched
         // before the `=` split, which would otherwise cut `>=1.2.0` in
-        // two and drop the selector.
-        if part.starts_with("semver:") {
-            fallback.get_or_insert(part.into());
+        // two and drop the selector. pnpm and npm read an empty range as
+        // no range at all.
+        if let Some(range) = part.strip_prefix("semver:") {
+            if !range.is_empty() {
+                fallback.get_or_insert(part.into());
+            }
             continue;
         }
         // Try `key=value` first; fall back to `key:value` only for
@@ -885,6 +899,13 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
                 .filter(|(k, _)| matches!(*k, "commit" | "tag" | "head" | "branch" | "path"))
         });
         let (key, value) = split.unwrap_or(("", part));
+        // Yarn's spelling of the `semver:` selector. Yarn reads an empty
+        // range as the one that admits every release, which is `*`.
+        if key == "semver" {
+            let range = if value.is_empty() { "*" } else { value };
+            fallback.get_or_insert_with(|| format!("semver:{range}").into());
+            continue;
+        }
         if value.is_empty() {
             continue;
         }
@@ -894,10 +915,6 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
             }
             "tag" | "head" | "branch" => {
                 fallback.get_or_insert(value.into());
-            }
-            // Yarn's spelling of the `semver:` selector.
-            "semver" => {
-                fallback.get_or_insert_with(|| format!("semver:{value}").into());
             }
             // Yarn's `workspace=<name>` picks a package inside the
             // repository and names no ref, so the ref stays HEAD.
@@ -1192,6 +1209,9 @@ mod tests {
             assert_eq!(committish, Some(format!("semver:{range}")));
             assert_eq!(subpath.as_deref(), Some("pkg"));
         }
+        // pnpm and npm read an empty range as none, so HEAD resolves.
+        let (_, committish, _) = parse_git_spec("github:npm/ini#semver:").unwrap();
+        assert_eq!(committish, None);
     }
 
     #[test]
@@ -1231,9 +1251,17 @@ mod tests {
         assert_eq!(subpath.as_deref(), Some("packages/pkg"));
         let (_, committish, _) = parse_git_spec("github:org/dep#workspace=pkg&tag=v1.0.0").unwrap();
         assert_eq!(committish.as_deref(), Some("v1.0.0"));
-        // `semver=` is Yarn's spelling of `semver:`.
-        let (_, committish, _) = parse_git_spec("github:org/dep#semver=>=1.2.0 <2").unwrap();
-        assert_eq!(committish.as_deref(), Some("semver:>=1.2.0 <2"));
+        // `semver=` is Yarn's spelling of `semver:`, read as a query-string
+        // value: `+` is a space, `%2B` a plus, and an empty range is `*`.
+        for (fragment, want) in [
+            ("semver=>=1.2.0 <2", "semver:>=1.2.0 <2"),
+            ("semver=%3E%3D1.2.0+%3C2", "semver:>=1.2.0 <2"),
+            ("semver=1.0.0%2Bbuild", "semver:1.0.0+build"),
+            ("semver=", "semver:*"),
+        ] {
+            let (_, committish, _) = parse_git_spec(&format!("github:org/dep#{fragment}")).unwrap();
+            assert_eq!(committish.as_deref(), Some(want), "{fragment}");
+        }
     }
 
     #[test]
@@ -1596,12 +1624,21 @@ mod git_fragment_proptests {
 
     proptest! {
         #[test]
-        fn semver_range_survives_raw_and_percent_encoded(
+        fn semver_range_survives_every_spelling(
             comparators in prop::collection::vec(comparator(), 1..3),
         ) {
             let range = comparators.join(" ");
             let want = Some(format!("semver:{range}"));
-            for fragment in [format!("semver:{range}"), format!("semver:{}", encode(&range))] {
+            // pnpm's `semver:` raw and percent-encoded, and Yarn's `semver=`
+            // raw, percent-encoded and form-encoded (`+` for a space).
+            let form = encode(&range).replace("%20", "+");
+            for fragment in [
+                format!("semver:{range}"),
+                format!("semver:{}", encode(&range)),
+                format!("semver={range}"),
+                format!("semver={}", encode(&range)),
+                format!("semver={form}"),
+            ] {
                 let (_, committish, _) =
                     parse_git_spec(&format!("github:org/dep#{fragment}&path:/pkg")).unwrap();
                 prop_assert_eq!(&committish, &want, "fragment {}", fragment);
