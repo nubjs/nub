@@ -41,6 +41,7 @@ pub(crate) use tarball::{
 };
 pub use tarball::{
     directory_content_fingerprint, directory_fingerprints, directory_metadata_fingerprint,
+    is_package_file,
 };
 
 #[cfg(test)]
@@ -2674,8 +2675,8 @@ mod tests {
     // absolute roots, Windows drive prefixes, or smuggled separators
     // inside a single component. `normalize_tar_entry_path` must
     // refuse every such shape before the key enters the
-    // `PackageIndex`, and `import_tarball` must refuse symlink /
-    // hardlink / device / fifo entries regardless of their path.
+    // `PackageIndex`. Link and device entries are skipped, whatever
+    // their path or target.
     // ---------------------------------------------------------------
 
     fn build_raw_named_tarball(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -2809,50 +2810,84 @@ mod tests {
         assert!(matches!(err, Error::Tar(_)));
     }
 
-    #[test]
-    fn test_import_tarball_rejects_symlink_entry() {
-        // Symlink entries let a malicious package place the eventual
-        // `pkg_dir.join(key)` file through a symlink that points
-        // outside the package root. Refuse the entire class.
+    /// An archive whose link entries try to reach outside the package: a
+    /// relative and an absolute symlink, a file written through the absolute
+    /// one's path (the node-tar CVE-2021-37701 shape), a hardlink and a fifo.
+    /// `outside` is the directory the absolute link names.
+    fn link_entry_tarball(wrapper: &str, outside: &Path) -> Vec<u8> {
         let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut ar = tar::Builder::new(gz);
-        let mut h = tar::Header::new_gnu();
-        h.set_path("package/sneaky").unwrap();
-        h.set_size(0);
-        h.set_mode(0o644);
-        h.set_entry_type(tar::EntryType::Symlink);
-        h.set_link_name("/etc/passwd").unwrap();
-        h.set_cksum();
-        ar.append(&h, &[][..]).unwrap();
-        let tarball = ar.into_inner().unwrap().finish().unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::at(dir.path().join("files"));
-        store.ensure_shards_exist().unwrap();
-        let err = store.import_tarball(&tarball).unwrap_err();
-        assert!(matches!(err, Error::Tar(_)));
+        let mut append = |path: &str, kind: tar::EntryType, link: Option<&Path>, body: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_path(format!("{wrapper}/{path}")).unwrap();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o644);
+            h.set_entry_type(kind);
+            if let Some(link) = link {
+                h.set_link_name(link).unwrap();
+            }
+            h.set_cksum();
+            ar.append(&h, body).unwrap();
+        };
+        append("package.json", tar::EntryType::Regular, None, b"{}");
+        let up = Path::new("../../x");
+        append("up", tar::EntryType::Symlink, Some(up), b"");
+        append("abs", tar::EntryType::Symlink, Some(outside), b"");
+        append("abs/evil", tar::EntryType::Regular, None, b"pwn");
+        let target = format!("{wrapper}/package.json");
+        append("hard", tar::EntryType::Link, Some(Path::new(&target)), b"");
+        append("fifo", tar::EntryType::Fifo, None, b"");
+        ar.into_inner().unwrap().finish().unwrap()
     }
 
     #[test]
-    fn test_import_tarball_rejects_hardlink_entry() {
-        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        let mut ar = tar::Builder::new(gz);
-        let mut h = tar::Header::new_gnu();
-        h.set_path("package/clobber").unwrap();
-        h.set_size(0);
-        h.set_mode(0o644);
-        h.set_entry_type(tar::EntryType::Link);
-        h.set_link_name("../../../../home/victim/.ssh/authorized_keys")
-            .unwrap();
-        h.set_cksum();
-        ar.append(&h, &[][..]).unwrap();
-        let tarball = ar.into_inner().unwrap().finish().unwrap();
-
+    fn test_import_tarball_skips_link_and_device_entries() {
+        // npm extracts only file entries, so a package that ships a link
+        // installs without it rather than failing.
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path().join("files"));
         store.ensure_shards_exist().unwrap();
-        let err = store.import_tarball(&tarball).unwrap_err();
-        assert!(matches!(err, Error::Tar(_)));
+        let tarball = link_entry_tarball("package", &dir.path().join("outside"));
+        let index = store
+            .import_tarball(&tarball)
+            .expect("a tarball holding links installs without them");
+        let mut keys: Vec<&str> = index.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["abs/evil", "package.json"]);
+    }
+
+    #[test]
+    fn extract_codeload_tarball_skips_link_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let sha = "2222222222222222222222222222222222222222";
+        let bytes = link_entry_tarball("owner-repo-2222222", &outside);
+        let (target, _) = extract_codeload_tarball_at(
+            &tmp.path().join("cache"),
+            &bytes,
+            "https://example.com/r.git",
+            sha,
+            None,
+        )
+        .expect("an archive holding links extracts without them");
+        fn walk(dir: &Path, root: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+                assert!(!kind.is_symlink(), "{} is a link", path.display());
+                if kind.is_dir() {
+                    walk(&path, root, found);
+                } else {
+                    found.push(path.strip_prefix(root).unwrap().to_owned());
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&target, &target, &mut found);
+        found.sort();
+        assert_eq!(found, [Path::new("abs/evil"), Path::new("package.json")]);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     }
 
     #[test]

@@ -204,10 +204,11 @@ fn read_tarball_package_json_capped(
     for entry in archive.entries().map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let entry_path = entry.path().map_err(|e| e.to_string())?.to_path_buf();
-        if entry_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "package.json")
+        if aube_store::is_package_file(&entry)
+            && entry_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "package.json")
             && entry_path.components().count() == 2
         {
             let mut buf = Vec::new();
