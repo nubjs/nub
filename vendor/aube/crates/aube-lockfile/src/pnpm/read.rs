@@ -1482,6 +1482,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             .collect(),
         times,
         skipped_optional_dependencies,
+        recorded_declarations: BTreeMap::new(),
         catalogs,
         bun_config_version: None,
         patched_dependencies,

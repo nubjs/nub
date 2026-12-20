@@ -767,6 +767,13 @@ impl LockfileGraph {
         {
             return DriftStatus::Fresh;
         }
+        if let Some(recorded) = self.recorded_declarations.get(importer_path)
+            && let Some(reason) = recorded_declarations_drift(manifest, recorded)
+        {
+            return DriftStatus::Stale {
+                reason: format!("{label}{reason}"),
+            };
+        }
         let lockfile_specs: BTreeMap<&str, &str> = importer_deps
             .iter()
             .filter_map(|d| d.specifier.as_deref().map(|s| (d.name.as_str(), s)))
@@ -846,31 +853,37 @@ impl LockfileGraph {
                     .map(|(k, v)| (k, v, false, DepType::Production)),
             );
 
-        // A declaration another section replaces resolves nothing, and the
-        // formats that leave it out record no row for it.
+        // The declaration each name is installed from. One another section
+        // replaces resolves nothing, and the formats that leave it out record
+        // no row for it: their one row per name is the installed declaration's,
+        // under the section it is installed as, which for npm's root link to a
+        // member is production whatever section declares it.
         let precedence = kind.map(SectionPrecedence::of).unwrap_or_default();
         let root = importer_path == ".";
-        let resolved: BTreeMap<&str, DepType> =
+        let installed: BTreeMap<&str, crate::Declaration<'_>> =
             crate::declared_dependencies(manifest, ignored, precedence, |name| {
                 root && workspace_link_names.contains(name)
             })
-            .map(|(name, _, section)| (name.as_str(), section))
+            .map(|dep| (dep.name.as_str(), dep))
             .collect();
         let omits_replaced = kind_omits_replaced_declarations(kind);
         for (name, spec, is_optional, section) in manifest_deps {
-            // A name declared in several sections has a row per section; match
-            // this declaration against ITS row before falling back.
-            match lockfile_specs_by_section.get(&(name.as_str(), section)) {
-                Some(locked) if *locked == spec => continue,
-                None if omits_replaced
+            let row_section = match installed.get(name.as_str()) {
+                Some(dep) if dep.section == section => dep.dep_type,
+                _ if omits_replaced
                     && (manifest.dependencies.contains_key(name)
                         || manifest.dev_dependencies.contains_key(name)
-                        || manifest.optional_dependencies.contains_key(name))
-                    && resolved.get(name.as_str()) != Some(&section) =>
+                        || manifest.optional_dependencies.contains_key(name)) =>
                 {
                     continue;
                 }
-                _ => {}
+                _ => section,
+            };
+            // A name declared in several sections has a row per section; match
+            // this declaration against ITS row before falling back.
+            if lockfile_specs_by_section.get(&(name.as_str(), row_section)) == Some(&spec.as_str())
+            {
+                continue;
             }
             match lockfile_specs.get(name.as_str()) {
                 None => {
@@ -1009,10 +1022,10 @@ impl LockfileGraph {
             };
             // A format with one row per name records it under the section the
             // name is installed from, which decides whether `--prod` keeps it.
-            let installed_from = resolved
+            let installed_from = installed
                 .get(dep.name.as_str())
                 .filter(|_| omits_replaced)
-                .map(std::slice::from_ref);
+                .map(|kept| std::slice::from_ref(&kept.dep_type));
             let expected = installed_from.unwrap_or(expected.as_slice());
             if !expected.contains(&dep.dep_type) {
                 let declared = expected
@@ -1100,6 +1113,52 @@ impl LockfileGraph {
 
         DriftStatus::Fresh
     }
+}
+
+/// How `manifest`'s declarations, as npm reads them, differ from the ones its
+/// importer's lockfile entry `recorded`. npm writes every section that
+/// declares a name, and `npm install` rewrites the entry when one changes, so
+/// this sees a change to a declaration the installed row does not carry.
+fn recorded_declarations_drift(
+    manifest: &aube_manifest::PackageJson,
+    recorded: &BTreeMap<(DepType, String), String>,
+) -> Option<String> {
+    let declared: BTreeMap<(DepType, String), &String> = manifest
+        .dependencies
+        .iter()
+        .filter(|(name, _)| crate::npm_reads_dependency(manifest, name))
+        .map(|(name, spec)| (DepType::Production, name, spec))
+        .chain(
+            manifest
+                .dev_dependencies
+                .iter()
+                .map(|(name, spec)| (DepType::Dev, name, spec)),
+        )
+        .chain(
+            manifest
+                .optional_dependencies
+                .iter()
+                .map(|(name, spec)| (DepType::Optional, name, spec)),
+        )
+        .map(|(section, name, spec)| ((section, name.clone()), spec))
+        .collect();
+    let label = |key: &(DepType, String)| format!("{}.{}", dep_type_label(key.0), key.1);
+    for (key, locked) in recorded {
+        match declared.get(key) {
+            None => return Some(format!("manifest removed {}", label(key))),
+            Some(spec) if *spec != locked => {
+                return Some(format!(
+                    "{}: manifest says {spec}, lockfile says {locked}",
+                    label(key)
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    declared
+        .iter()
+        .find(|(key, _)| !recorded.contains_key(*key))
+        .map(|(key, spec)| format!("manifest adds {}@{spec}", label(key)))
 }
 
 fn retained_peer_spec_is_compatible(peer_range: &str, locked_spec: &str) -> bool {
@@ -3065,6 +3124,114 @@ mod drift_tests {
             ),
             DriftStatus::Fresh
         );
+    }
+
+    #[test]
+    fn drift_reads_an_npm_member_link_from_the_declaration_npm_keeps() {
+        // npm never reads a `dependencies` entry that `optionalDependencies`
+        // also names, so its lockfile records the root's link to member `a`
+        // from the optional declaration, as a production row.
+        let mut importers = BTreeMap::new();
+        importers.insert(
+            ".".to_string(),
+            vec![DirectDep {
+                name: "a".into(),
+                dep_path: "a@1.0.0".into(),
+                dep_type: DepType::Production,
+                specifier: Some("file:./packages/a".into()),
+            }],
+        );
+        importers.insert("packages/a".into(), Vec::new());
+        let graph = LockfileGraph {
+            importers,
+            ..Default::default()
+        };
+        let mut member = make_manifest(&[]);
+        member.name = Some("a".into());
+        let check = |dependency: &str, optional: Option<&str>| {
+            let mut root = make_manifest(&[("a", dependency)]);
+            root.optional_dependencies
+                .extend(optional.map(|spec| ("a".to_string(), spec.to_string())));
+            graph.check_drift_workspace_for_kind(
+                &[
+                    (".".to_string(), root),
+                    ("packages/a".to_string(), member.clone()),
+                ],
+                &BTreeMap::new(),
+                &[],
+                &BTreeMap::new(),
+                true,
+                LockfileKind::Npm,
+            )
+        };
+        assert_eq!(
+            check("file:./other", Some("file:./packages/a")),
+            DriftStatus::Fresh
+        );
+        for (dependency, optional) in [("file:./other", Some("*")), ("file:./other", None)] {
+            assert!(
+                matches!(check(dependency, optional), DriftStatus::Stale { .. }),
+                "dependencies.a = {dependency}, optionalDependencies.a = {optional:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn drift_stale_when_any_declaration_npm_records_changes() {
+        // npm records every section that declares a name and rewrites its
+        // lockfile when one changes, though only `devDependencies` installs.
+        use DepType::{Dev, Production};
+        let check = |recorded: &[(DepType, &str)], declared: &[(DepType, &str)]| {
+            let graph = LockfileGraph {
+                importers: [(
+                    ".".to_string(),
+                    vec![DirectDep {
+                        name: "foo".into(),
+                        dep_path: "foo@2.0.0".into(),
+                        dep_type: Dev,
+                        specifier: Some("^2".into()),
+                    }],
+                )]
+                .into(),
+                recorded_declarations: [(
+                    ".".to_string(),
+                    recorded
+                        .iter()
+                        .map(|(section, spec)| ((*section, "foo".to_string()), spec.to_string()))
+                        .collect(),
+                )]
+                .into(),
+                ..Default::default()
+            };
+            let mut manifest = make_manifest(&[]);
+            for (section, spec) in declared {
+                let into = match section {
+                    Dev => &mut manifest.dev_dependencies,
+                    _ => &mut manifest.dependencies,
+                };
+                into.insert("foo".into(), spec.to_string());
+            }
+            graph.check_drift_workspace_for_kind(
+                &[(".".to_string(), manifest)],
+                &BTreeMap::new(),
+                &[],
+                &BTreeMap::new(),
+                true,
+                LockfileKind::Npm,
+            )
+        };
+        let both = [(Production, "^1"), (Dev, "^2")];
+        assert_eq!(check(&both[..], &both[..]), DriftStatus::Fresh);
+        for (recorded, declared) in [
+            (&both[..], &[(Production, "^3"), (Dev, "^2")][..]),
+            (&both[..], &[(Dev, "^2")][..]),
+            (&[(Dev, "^2")][..], &both[..]),
+        ] {
+            assert!(
+                matches!(check(recorded, declared), DriftStatus::Stale { .. }),
+                "recorded {recorded:?}, declared {declared:?}"
+            );
+        }
     }
 
     #[test]

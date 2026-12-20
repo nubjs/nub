@@ -51,8 +51,8 @@ pub fn npm_linked_directories(
             SectionPrecedence::Npm,
             |name| root && workspace_members.contains_key(name),
         )
-        .filter(|(name, _, _)| !(root && workspace_members.contains_key(name.as_str())))
-        .map(|(_, spec, _)| spec)
+        .filter(|dep| !(root && workspace_members.contains_key(dep.name.as_str())))
+        .map(|dep| dep.range)
         .filter(|spec| spec.starts_with("file:"));
         for spec in specs {
             let Some(local @ LocalSource::Directory(_)) = LocalSource::parse(spec, &importer_root)

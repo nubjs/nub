@@ -504,3 +504,153 @@ fn an_install_selection_follows_npm_file_links() {
         "a filtered install should install the directories its selection links"
     );
 }
+
+fn npm_fixture(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../vendor/aube/crates/aube-lockfile/tests/fixtures")
+        .join(name);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+        .replace("\r\n", "\n")
+}
+
+/// npm never reads a `dependencies` entry that `optionalDependencies` also
+/// names, so its lockfile (npm 11.19.0) records the root's link to member `a`
+/// from the other two sections. Every declaration it records is compared, as
+/// `npm install` rewrites the entry when any of them changes.
+#[test]
+fn npm_s_lockfile_records_the_declarations_npm_reads() {
+    let npm_lock = npm_fixture("npm-native-member-optional-dedupe.json");
+    let fx = Fixture::new();
+    let root = |dependency: &str, dev: Option<&str>, optional: &str| {
+        let dev = dev.map_or(String::new(), |spec| {
+            format!(r#","devDependencies":{{"a":"{spec}"}}"#)
+        });
+        format!(
+            r#"{{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{{"a":"{dependency}"}},"optionalDependencies":{{"a":"{optional}"}}{dev}}}"#
+        )
+    };
+    fx.write("app/packages/a/package.json", &local_package("a", ""));
+    fx.write(
+        "app/other/package.json",
+        r#"{"name":"a","version":"2.0.0"}"#,
+    );
+    fx.write(
+        "app/package.json",
+        &root("file:./other", Some("*"), "file:./packages/a"),
+    );
+    fx.write("app/package-lock.json", &npm_lock);
+
+    fx.succeeds("app", &["install", "--frozen-lockfile"]);
+    assert!(
+        fx.read("app/node_modules/a/package.json")
+            .contains(r#""version":"1.0.0""#),
+        "the root links the member"
+    );
+    fx.succeeds("app", &["install"]);
+    assert_eq!(fx.read("app/package-lock.json"), npm_lock);
+    // The entry npm drops says nothing.
+    fx.write(
+        "app/package.json",
+        &root("file:./packages/a", Some("*"), "file:./packages/a"),
+    );
+    fx.succeeds("app", &["install", "--frozen-lockfile"]);
+
+    for (dev, optional) in [
+        (Some("1.0.0"), "file:./packages/a"),
+        (None, "file:./packages/a"),
+        (Some("*"), "*"),
+    ] {
+        fx.write("app/package.json", &root("file:./other", dev, optional));
+        fx.frozen_refuses();
+    }
+}
+
+/// npm installs member `a`'s dev link to member `b` under another name with
+/// `a`'s dev dependencies, so `npm ci --omit=dev` leaves it out of the root it
+/// hoists it to. A production install leaves it out from npm's lockfile
+/// (npm 11.19.0), from a first resolve, and from Nub's own lockfile.
+#[test]
+fn a_member_s_dev_link_to_another_member_is_left_out_of_a_production_install() {
+    let fx = Fixture::new();
+    fx.write("app/.npmrc", "default-lockfile-format=npm\n");
+    fx.write(
+        "app/package.json",
+        r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+    );
+    fx.write(
+        "app/packages/a/package.json",
+        r#"{"name":"a","version":"1.0.0","devDependencies":{"alias":"file:../b"}}"#,
+    );
+    fx.write("app/packages/b/package.json", &local_package("b", ""));
+    let linked = |path: &str| fx.root.join("app").join(path).join("package.json").exists();
+    let clean = || {
+        for dir in [
+            "node_modules",
+            "packages/a/node_modules",
+            "packages/b/node_modules",
+        ] {
+            let _ = std::fs::remove_dir_all(fx.root.join("app").join(dir));
+        }
+    };
+    let production = |install: &str| {
+        for (path, expected) in [
+            ("node_modules/a", true),
+            ("node_modules/b", true),
+            ("node_modules/alias", false),
+            ("packages/a/node_modules/alias", false),
+        ] {
+            assert_eq!(linked(path), expected, "{install}: {path}");
+        }
+    };
+
+    fx.write(
+        "app/package-lock.json",
+        &npm_fixture("npm-native-member-alias-of-member.json"),
+    );
+    fx.succeeds("app", &["install", "--frozen-lockfile", "--prod"]);
+    production("npm's lockfile");
+
+    clean();
+    std::fs::remove_file(fx.root.join("app/package-lock.json")).unwrap();
+    fx.succeeds("app", &["install", "--prod"]);
+    production("a first resolve");
+
+    clean();
+    fx.succeeds("app", &["install", "--frozen-lockfile", "--prod"]);
+    production("Nub's lockfile");
+
+    clean();
+    fx.succeeds("app", &["install", "--frozen-lockfile"]);
+    assert!(
+        linked("packages/a/node_modules/alias"),
+        "a full install links it"
+    );
+}
+
+/// npm's lockfile (npm 11.19.0) records a member's name declared in two
+/// sections under both, so an edit to the one `devDependencies` replaces is
+/// compared as well.
+#[test]
+fn a_member_s_replaced_declaration_is_compared_with_npm_s_lockfile() {
+    let fx = Fixture::new();
+    fx.write(
+        "app/package.json",
+        r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+    );
+    let a = |dependency: &str| {
+        format!(
+            r#"{{"name":"a","version":"1.0.0","dependencies":{{"tool":"{dependency}"}},"devDependencies":{{"tool":"file:../b"}}}}"#
+        )
+    };
+    fx.write("app/packages/a/package.json", &a("file:../c"));
+    fx.write("app/packages/b/package.json", &local_package("b", ""));
+    fx.write("app/packages/c/package.json", &local_package("c", ""));
+    fx.write(
+        "app/package-lock.json",
+        &npm_fixture("npm-native-member-two-sections.json"),
+    );
+    fx.succeeds("app", &["install", "--frozen-lockfile"]);
+    fx.write("app/packages/a/package.json", &a("file:../b"));
+    fx.frozen_refuses();
+}

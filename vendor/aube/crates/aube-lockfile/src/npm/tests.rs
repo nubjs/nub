@@ -5930,6 +5930,14 @@ fn test_the_root_s_link_to_a_member_is_installed_whatever_declares_it() {
             with_dependency,
             vec![("alias", DepType::Dev), ("a", DepType::Production)],
         ),
+        // npm never reads a `dependencies` entry `optionalDependencies` also
+        // names, so the root's entry records the other two.
+        (
+            "npm-native-member-optional-dedupe.json",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"a":"file:./other"},"optionalDependencies":{"a":"file:./packages/a"},"devDependencies":{"a":"*"}}"#,
+            bare,
+            vec![("a", DepType::Production)],
+        ),
     ] {
         let (_tmp, path, manifest) =
             file_link_project(fixture, &[(".", root), ("packages/a", member)]);
@@ -5944,6 +5952,89 @@ fn test_the_root_s_link_to_a_member_is_installed_whatever_declares_it() {
             .collect();
         assert_eq!(rows, expected, "{fixture}");
         if member == bare {
+            assert_writes_native_npm(&path, &manifest);
+        }
+    }
+}
+
+#[test]
+fn test_a_member_s_link_to_another_member_is_its_own_edge() {
+    // npm hoists member `a`'s link to member `b` under another name to the
+    // root, and leaves it out with `a`'s dev dependencies under
+    // `--omit=dev`. The root links each member under its own name only. The
+    // member's entry records every section that declares the name.
+    use DepType::{Dev, Production};
+    let root = r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#;
+    let bare = |name| format!(r#"{{"name":"{name}","version":"1.0.0"}}"#);
+    // The second member entry declares one name twice, which only a write
+    // from the member's manifest reproduces.
+    for (fixture, a, members, link, recorded, rewrite) in [
+        (
+            "npm-native-member-alias-of-member.json",
+            r#"{"name":"a","version":"1.0.0","devDependencies":{"alias":"file:../b"}}"#,
+            &["a", "b"][..],
+            "alias",
+            &[(Dev, "alias", "file:../b")][..],
+            true,
+        ),
+        (
+            "npm-native-member-two-sections.json",
+            r#"{"name":"a","version":"1.0.0","dependencies":{"tool":"file:../c"},"devDependencies":{"tool":"file:../b"}}"#,
+            &["a", "b", "c"][..],
+            "tool",
+            &[
+                (Production, "tool", "file:../c"),
+                (Dev, "tool", "file:../b"),
+            ][..],
+            false,
+        ),
+    ] {
+        let others: Vec<(String, String)> = members[1..]
+            .iter()
+            .map(|name| (format!("packages/{name}"), bare(name)))
+            .collect();
+        let mut manifests = vec![(".", root), ("packages/a", a)];
+        manifests.extend(
+            others
+                .iter()
+                .map(|(dir, json)| (dir.as_str(), json.as_str())),
+        );
+        let (_tmp, path, manifest) = file_link_project(fixture, &manifests);
+        let graph = super::read::parse(&path, &manifest).unwrap();
+        let rows = |importer: &str| -> Vec<(String, DepType, Option<String>)> {
+            graph.importers[importer]
+                .iter()
+                .map(|dep| {
+                    let target = graph.link_importer(dep).map(str::to_string);
+                    (dep.name.clone(), dep.dep_type, target)
+                })
+                .collect()
+        };
+        let members_at_root: Vec<_> = members
+            .iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    Production,
+                    Some(format!("packages/{name}")),
+                )
+            })
+            .collect();
+        assert_eq!(rows("."), members_at_root, "{fixture}");
+        assert_eq!(
+            rows("packages/a"),
+            [(link.to_string(), Dev, Some("packages/b".to_string()))],
+            "{fixture}"
+        );
+        let recorded: BTreeMap<(DepType, String), String> = recorded
+            .iter()
+            .map(|(section, name, spec)| ((*section, name.to_string()), spec.to_string()))
+            .collect();
+        assert_eq!(
+            graph.recorded_declarations["packages/a"], recorded,
+            "{fixture}"
+        );
+        if rewrite {
             assert_writes_native_npm(&path, &manifest);
         }
     }

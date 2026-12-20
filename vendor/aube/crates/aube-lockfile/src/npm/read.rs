@@ -26,7 +26,8 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
     // importer pipeline reused verbatim. Re-reading the file on this
     // rare path keeps the common v2/v3 path a single allocation-free
     // parse.
-    if raw.lockfile_version.unwrap_or(1) < 2 {
+    let lifted = raw.lockfile_version.unwrap_or(1) < 2;
+    if lifted {
         let content = crate::read_lockfile(path)?;
         let legacy: RawNpmLegacyLockfile = crate::parse_json(path, content)?;
         raw = lift_legacy_to_packages(&legacy, manifest);
@@ -583,11 +584,14 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
     // entry simply isn't created. Sorted by name for deterministic
     // ordering.
     //
-    // Not a link to a `file:` directory that is no member: that one is its
-    // dependent's edge, placed at the root only because npm hoists all it
-    // can. The root sees it when it declares it, which `direct` covers, and
-    // a fresh resolve gives the root no other edge to it. Nor a member's link
-    // back to the root itself, which npm records with an empty target.
+    // Not a link to a `file:` directory that is no member, nor a link to a
+    // member under another name: that one is its dependent's edge, placed at
+    // the root only because npm hoists all it can, and npm leaves it out with
+    // its dependent (a member's dev alias of another member under
+    // `--omit=dev`). The root sees it when it declares it, which `direct`
+    // covers, and a fresh resolve gives the root no other edge to it. Nor a
+    // member's link back to the root itself, which npm records with an empty
+    // target.
     let file_targets = file_dependency_targets(&raw, &link_targets, &install_path_info);
     let already_added: BTreeSet<&str> = direct.iter().map(|d| d.name.as_str()).collect();
     let mut workspace_links: Vec<DirectDep> = Vec::new();
@@ -595,14 +599,19 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
         if !raw_entry.link {
             continue;
         }
-        if raw_entry.resolved.as_ref().is_some_and(|target| {
-            target.is_empty() || file_targets.contains(target) && !is_member(target)
-        }) {
-            continue;
-        }
         let Some(rest) = install_path.strip_prefix("node_modules/") else {
             continue;
         };
+        if raw_entry.resolved.as_ref().is_some_and(|target| {
+            target.is_empty()
+                || if is_member(target) {
+                    !links_a_member(rest)
+                } else {
+                    file_targets.contains(target)
+                }
+        }) {
+            continue;
+        }
         // Only consider top-level entries: `node_modules/<name>` or
         // `node_modules/@scope/<name>`. A nested `node_modules/`
         // segment means this is a non-hoisted nested link, not a
@@ -632,6 +641,13 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
     direct.extend(workspace_links);
 
     graph.importers.insert(".".to_string(), direct);
+    // A legacy lockfile records no declarations: the root entry lifted from
+    // it is the manifest itself.
+    if !lifted && raw.packages.contains_key("") {
+        graph
+            .recorded_declarations
+            .insert(".".to_string(), recorded_declarations(&root));
+    }
 
     // Importers: npm records a linked directory twice. `node_modules/<name>`
     // is the link, and the target path (`web`, `packages/app`, `vendor/local`)
@@ -704,8 +720,30 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
             }
         }
         graph.importers.insert(target.clone(), direct);
+        if !lifted {
+            graph
+                .recorded_declarations
+                .insert(target.clone(), recorded_declarations(package_entry));
+        }
     }
     Ok(graph)
+}
+
+/// The dependencies `entry` declares, by section: npm writes each one an
+/// importer's `package.json` declares, as npm reads it.
+fn recorded_declarations(entry: &RawNpmPackage) -> BTreeMap<(DepType, String), String> {
+    [
+        (DepType::Production, &entry.dependencies),
+        (DepType::Dev, &entry.dev_dependencies),
+        (DepType::Optional, &entry.optional_dependencies),
+    ]
+    .into_iter()
+    .flat_map(|(section, declared)| {
+        declared
+            .iter()
+            .map(move |(name, spec)| ((section, name.clone()), spec.clone()))
+    })
+    .collect()
 }
 
 /// The link targets of the `file:` dependencies the project declares, in the
