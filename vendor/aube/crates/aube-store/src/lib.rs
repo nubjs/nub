@@ -740,6 +740,8 @@ mod tests {
             assert_eq!(find(want).as_deref(), Some("5555555"), "{want}");
         }
         assert_eq!(find("main").as_deref(), Some("2222222"));
+        // A full ref name reaches the branch the same-named tag shadows.
+        assert_eq!(find("refs/heads/v1.0.0").as_deref(), Some("6666666"));
         assert_eq!(find("missing"), None);
     }
 

@@ -929,12 +929,16 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         }
         match key {
             "commit" => offer(&mut selected, COMMIT, value.into()),
-            "head" => offer(&mut selected, HEAD, value.into()),
+            // Yarn looks `head=` up among branches and `tag=` among tags
+            // only; the full ref name keeps the lookup there when a branch
+            // and a tag share a name. `head=HEAD` is the default branch.
+            "head" if value == "HEAD" => offer(&mut selected, HEAD, value.into()),
+            "head" => offer(&mut selected, HEAD, format!("refs/heads/{value}").into()),
             "branch" => offer(&mut selected, REF, value.into()),
-            "tag" => offer(&mut selected, TAG, value.into()),
+            "tag" => offer(&mut selected, TAG, format!("refs/tags/{value}").into()),
             // Yarn's `workspace=<name>` picks a package inside the
             // repository and names no ref, so the ref stays HEAD.
-            "workspace" => {}
+            "workspace" => continue,
             "path" => {
                 // Strip leading slashes (pnpm writes `path:/sub`) and
                 // reject any `..` / `.` component. Without this, a
@@ -1207,7 +1211,17 @@ mod tests {
     fn named_selector_fragment_normalizes_to_ref() {
         let (url, committish, _) = parse_git_spec("git+https://host/user/repo#tag=v1.2.3").unwrap();
         assert_eq!(url, "https://host/user/repo");
-        assert_eq!(committish.as_deref(), Some("v1.2.3"));
+        assert_eq!(committish.as_deref(), Some("refs/tags/v1.2.3"));
+        // Each selector keeps its namespace, so a branch and a tag sharing
+        // a name stay apart; `head=HEAD` is the default branch.
+        for (fragment, want) in [
+            ("tag:v1.2.3", "refs/tags/v1.2.3"),
+            ("head=main", "refs/heads/main"),
+            ("head=HEAD", "HEAD"),
+        ] {
+            let (_, committish, _) = parse_git_spec(&format!("github:org/dep#{fragment}")).unwrap();
+            assert_eq!(committish.as_deref(), Some(want), "{fragment}");
+        }
     }
 
     #[test]
@@ -1247,7 +1261,7 @@ mod tests {
             assert_eq!(committish.as_deref(), Some("release=notes"), "{spec}");
         }
         let (_, committish, _) = parse_git_spec("github:org/dep#release=notes&tag=v1.0.0").unwrap();
-        assert_eq!(committish.as_deref(), Some("v1.0.0"));
+        assert_eq!(committish.as_deref(), Some("refs/tags/v1.0.0"));
     }
 
     #[test]
@@ -1259,7 +1273,7 @@ mod tests {
         assert_eq!(committish, None);
         assert_eq!(subpath.as_deref(), Some("packages/pkg"));
         let (_, committish, _) = parse_git_spec("github:org/dep#workspace=pkg&tag=v1.0.0").unwrap();
-        assert_eq!(committish.as_deref(), Some("v1.0.0"));
+        assert_eq!(committish.as_deref(), Some("refs/tags/v1.0.0"));
         // `semver=` is Yarn's spelling of `semver:`, read as a query-string
         // value: `+` is a space, `%2B` a plus, and an empty range is `*`.
         for (fragment, want) in [
@@ -1276,9 +1290,9 @@ mod tests {
     #[test]
     fn several_selectors_resolve_by_kind_not_position() {
         for (fragment, want) in [
-            ("semver=&tag=v1.0.0", "v1.0.0"),
-            ("tag=v1.0.0&head=main", "main"),
-            ("tag=v1.0.0&branch=main", "v1.0.0"),
+            ("semver=&tag=v1.0.0", "refs/tags/v1.0.0"),
+            ("tag=v1.0.0&head=main", "refs/heads/main"),
+            ("tag=v1.0.0&branch=main", "refs/tags/v1.0.0"),
             ("semver=^1&branch=main", "semver:^1"),
             ("head=main&commit=abc1234", "abc1234"),
             ("v1.0.0&semver:^1", "semver:^1"),
