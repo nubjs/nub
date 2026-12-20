@@ -225,7 +225,11 @@ void test("sandboxUserEnv checks where its root resolves before it creates anyth
   const scratch = mkdtempSync(join(tmpdir(), "nub-host-guard-lint-"));
   try {
     const env = sandboxUserEnv(join(scratch, "missing", "root"), {});
-    assert.equal(env.HOME, join(scratch, "missing", "root", "home"), "a root under temp that does not exist yet is accepted");
+    assert.equal(
+      env.HOME,
+      join(realpathSync(scratch), "missing", "root", "home"),
+      "a root under temp that does not exist yet is accepted, and the env names its physical path",
+    );
     assert.ok(existsSync(env.HOME));
     assert.throws(() => sandboxUserEnv([scratch, "a", "..", "b"].join(sep), {}), /without \. or \.\. segments/);
 

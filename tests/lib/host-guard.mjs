@@ -86,8 +86,12 @@ export function sandboxUserEnv(root, base = process.env) {
   if (!insideTemp(root, base)) {
     throw new Error(`host-guard: sandbox root must be inside the temp dir, got '${root}'`);
   }
-  const home = path.join(root, "home");
-  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(path.join(root, "home"), { recursive: true });
+  // The env names the physical root: tools compare paths after resolving symlinks
+  // (Node realpaths a script before Yarn PnP looks up its owner), and macOS's temp
+  // dir sits behind /var -> /private/var.
+  const real = physical(root) || root;
+  const home = path.join(real, "home");
   const env = {};
   for (const [k, v] of Object.entries(base)) if (!UNSET.has(k.toLowerCase()) && v !== undefined) env[k] = v;
   // cargo and rustup locate themselves from HOME; pin them before it moves.
@@ -118,7 +122,7 @@ export function sandboxUserEnv(root, base = process.env) {
   env.npm_config_userconfig = path.join(home, ".npmrc");
   env.__NUB_HOST_GUARD = "1";
   // Lets a shell harness this one drives see it is already sandboxed.
-  env.__NUB_SANDBOX_ROOT = root;
+  env.__NUB_SANDBOX_ROOT = real;
   // Off a disposable host, nub's shim dirs leave PATH: `node` or `npm` looked up by
   // name there is the installed nub, which downloads a runtime into the empty HOME.
   if (!isDisposableHost(base)) {
