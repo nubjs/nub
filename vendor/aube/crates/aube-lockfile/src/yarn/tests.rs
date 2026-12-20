@@ -3988,19 +3988,20 @@ fn test_berry_member_links_workspace_sibling() {
     }
 }
 
-/// A workspace member's own required peers link to what the lockfile holds: a
-/// workspace in range, else the root's copy, else the newest locked version in
-/// range. An optional peer, or one nothing satisfies, stays out.
+/// A workspace member's own required peers link to what the install holds: a
+/// workspace in range, else the root's copy, else the newest version in range
+/// that the declared graph reaches. An optional peer, one nothing satisfies,
+/// or one only a leftover entry nothing requests satisfies, stays out.
 #[test]
-fn a_members_own_peers_link_to_what_the_lockfile_holds() {
-    let classic = "# yarn lockfile v1\n\nleaf@~1.0.0:\n  version \"1.0.0\"\n\nleaf@^1.2.0:\n  version \"1.5.0\"\n\nrooted@1.1.0:\n  version \"1.1.0\"\n\nrooted@^1.5.0:\n  version \"1.9.0\"\n\nopt@^1.0.0:\n  version \"1.0.0\"\n";
-    let berry = "__metadata:\n  version: 6\n\n\"leaf@npm:~1.0.0\":\n  version: 1.0.0\n  resolution: \"leaf@npm:1.0.0\"\n\n\"leaf@npm:^1.2.0\":\n  version: 1.5.0\n  resolution: \"leaf@npm:1.5.0\"\n\n\"rooted@npm:1.1.0\":\n  version: 1.1.0\n  resolution: \"rooted@npm:1.1.0\"\n\n\"rooted@npm:^1.5.0\":\n  version: 1.9.0\n  resolution: \"rooted@npm:1.9.0\"\n\n\"opt@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"opt@npm:1.0.0\"\n";
+fn a_members_own_peers_link_to_what_the_install_holds() {
+    let classic = "# yarn lockfile v1\n\nhub@^1.0.0:\n  version \"1.0.0\"\n  dependencies:\n    leaf \"^1.2.0\"\n\nleaf@~1.0.0:\n  version \"1.0.0\"\n\nleaf@^1.2.0:\n  version \"1.5.0\"\n\nrooted@1.1.0:\n  version \"1.1.0\"\n  dependencies:\n    leaf \"~1.0.0\"\n\nrooted@^1.5.0:\n  version \"1.9.0\"\n\nopt@^1.0.0:\n  version \"1.0.0\"\n\nleftover@^1.0.0:\n  version \"1.0.0\"\n";
+    let berry = "__metadata:\n  version: 6\n\n\"hub@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"hub@npm:1.0.0\"\n  dependencies:\n    leaf: ^1.2.0\n\n\"leaf@npm:~1.0.0\":\n  version: 1.0.0\n  resolution: \"leaf@npm:1.0.0\"\n\n\"leaf@npm:^1.2.0\":\n  version: 1.5.0\n  resolution: \"leaf@npm:1.5.0\"\n\n\"rooted@npm:1.1.0\":\n  version: 1.1.0\n  resolution: \"rooted@npm:1.1.0\"\n  dependencies:\n    leaf: ~1.0.0\n\n\"rooted@npm:^1.5.0\":\n  version: 1.9.0\n  resolution: \"rooted@npm:1.9.0\"\n\n\"opt@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"opt@npm:1.0.0\"\n\n\"leftover@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"leftover@npm:1.0.0\"\n";
     for (lock, records_specifier) in [(classic, true), (berry, false)] {
         let root = tempfile::tempdir().unwrap();
         for (dir, body) in [
             (
                 "pkgs/app",
-                r#"{"name":"app","version":"1.0.0","peerDependencies":{"utils":"^1.0.0","leaf":"^1.0.0","rooted":"^1.0.0","opt":"^1.0.0","absent":"^1.0.0"},"peerDependenciesMeta":{"opt":{"optional":true}}}"#,
+                r#"{"name":"app","version":"1.0.0","peerDependencies":{"utils":"^1.0.0","leaf":"^1.0.0","rooted":"^1.0.0","opt":"^1.0.0","absent":"^1.0.0","leftover":"^1.0.0"},"peerDependenciesMeta":{"opt":{"optional":true}}}"#,
             ),
             ("pkgs/utils", r#"{"name":"utils","version":"1.0.0"}"#),
         ] {
@@ -4008,7 +4009,7 @@ fn a_members_own_peers_link_to_what_the_lockfile_holds() {
             std::fs::write(root.path().join(dir).join("package.json"), body).unwrap();
         }
         std::fs::write(root.path().join("yarn.lock"), lock).unwrap();
-        let mut manifest = make_manifest(&[("rooted", "1.1.0")], &[]);
+        let mut manifest = make_manifest(&[("rooted", "1.1.0"), ("hub", "^1.0.0")], &[]);
         manifest.workspaces = serde_json::from_str(r#"["pkgs/*"]"#).unwrap();
         let graph = parse(&root.path().join("yarn.lock"), &manifest).unwrap();
 

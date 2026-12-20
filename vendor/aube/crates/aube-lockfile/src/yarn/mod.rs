@@ -220,17 +220,20 @@ pub fn classic_sections(
 }
 
 /// A project's own required peers that none of its sections declares, linked
-/// to what the lockfile already holds: a workspace in range, the root's own
-/// copy, or else the newest locked version in range. Yarn installs none of
-/// them, but it links every workspace and hoists most packages to the root,
-/// where the project finds them; an isolated layout has to link them, as the
-/// npm reader and a fresh resolve with `auto-install-peers` do. A peer nothing
-/// in range satisfies stays out, as Yarn leaves it unmet, and the project still
-/// reaches whatever copy the root has.
+/// to what the install already holds: a workspace in range, the root's own
+/// copy, or else the newest version in range among the packages `reached`.
+/// Yarn installs none of them, but it links every workspace and hoists most
+/// packages to the root, where the project finds them; an isolated layout has
+/// to link them, as the npm reader and a fresh resolve with
+/// `auto-install-peers` do. A peer nothing installed satisfies stays out, as
+/// Yarn leaves it unmet, and the project still reaches whatever copy the root
+/// has. A leftover entry nothing requests is not installed, so it is no
+/// candidate.
 pub(super) fn importer_peers(
     pj: &aube_manifest::PackageJson,
     root: &[crate::DirectDep],
     packages: &std::collections::BTreeMap<String, crate::LockedPackage>,
+    reached: &std::collections::BTreeSet<String>,
     workspace_link: impl Fn(&str, &str) -> Option<String>,
     record_specifier: bool,
 ) -> Vec<crate::DirectDep> {
@@ -260,8 +263,9 @@ pub(super) fn importer_peers(
                         .map(|d| d.dep_path.clone())
                 })
                 .or_else(|| {
-                    packages
-                        .values()
+                    reached
+                        .iter()
+                        .filter_map(|key| packages.get(key))
                         .filter(|p| p.name == *name && in_range(p, range))
                         .filter_map(|p| Some((node_semver::Version::parse(&p.version).ok()?, p)))
                         .max_by(|a, b| a.0.cmp(&b.0))
@@ -275,6 +279,30 @@ pub(super) fn importer_peers(
             })
         })
         .collect()
+}
+
+/// Every package the importers' declared dependencies reach, through any
+/// section and any edge: what Yarn installs.
+pub(super) fn reached<'a>(
+    declared: impl IntoIterator<Item = &'a crate::DirectDep>,
+    packages: &std::collections::BTreeMap<String, crate::LockedPackage>,
+) -> std::collections::BTreeSet<String> {
+    let mut queue: Vec<String> = declared
+        .into_iter()
+        .filter(|dep| packages.contains_key(&dep.dep_path))
+        .map(|dep| dep.dep_path.clone())
+        .collect();
+    let mut seen: std::collections::BTreeSet<String> = queue.iter().cloned().collect();
+    while let Some(key) = queue.pop() {
+        for (name, tail) in &packages[&key].dependencies {
+            if let Some(child) = crate::resolve_dep_edge(name, tail, |k| packages.contains_key(k))
+                && seen.insert(child.clone())
+            {
+                queue.push(child);
+            }
+        }
+    }
+    seen
 }
 
 /// Does `version` satisfy the semver `range`? An empty/whitespace range

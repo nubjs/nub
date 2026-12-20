@@ -392,8 +392,6 @@ pub(super) fn parse_classic_str(
         )?;
     }
 
-    let peers = super::importer_peers(manifest, &direct, &packages, workspace_link, true);
-    direct.extend(peers);
     let mut importers = BTreeMap::new();
     importers.insert(".".to_string(), direct);
 
@@ -441,14 +439,29 @@ pub(super) fn parse_classic_str(
                 &mut skipped_optional,
             )?;
         }
-        member_direct.extend(super::importer_peers(
-            &member_pj,
-            &importers["."],
-            &packages,
-            workspace_link,
-            true,
-        ));
         importers.insert(member_dir.clone(), member_direct);
+    }
+    // Peers last: a candidate has to be something the declared graph installs.
+    let reached = super::reached(importers.values().flatten(), &packages);
+    let peers: Vec<(String, Vec<DirectDep>)> = std::iter::once((".".to_string(), manifest))
+        .chain(member_manifests.iter().map(|(dir, pj)| (dir.clone(), pj)))
+        .map(|(dir, pj)| {
+            let pj = super::classic_sections(pj);
+            let peers = super::importer_peers(
+                &pj,
+                &importers["."],
+                &packages,
+                &reached,
+                workspace_link,
+                true,
+            );
+            (dir, peers)
+        })
+        .collect();
+    for (dir, peers) in peers {
+        if let Some(direct) = importers.get_mut(&dir) {
+            direct.extend(peers);
+        }
     }
 
     Ok(LockfileGraph {

@@ -707,9 +707,7 @@ pub(super) fn parse_berry_str(
     };
 
     let mut importers = BTreeMap::new();
-    let mut root = build_importer(".", manifest, &mut skipped_optional)?;
-    let peers = super::importer_peers(manifest, &root, &packages, workspace_link, false);
-    root.extend(peers);
+    let root = build_importer(".", manifest, &mut skipped_optional)?;
     importers.insert(".".to_string(), root);
 
     // Reconstruct each workspace-member importer from its on-disk manifest.
@@ -717,15 +715,29 @@ pub(super) fn parse_berry_str(
     // and silently skips every member (the cal.com 114-workspace bug: exit 0,
     // members absent).
     for (member_dir, member_pj) in &member_manifests {
-        let mut member_direct = build_importer(member_dir, member_pj, &mut skipped_optional)?;
-        member_direct.extend(super::importer_peers(
-            member_pj,
-            &importers["."],
-            &packages,
-            workspace_link,
-            false,
-        ));
+        let member_direct = build_importer(member_dir, member_pj, &mut skipped_optional)?;
         importers.insert(member_dir.clone(), member_direct);
+    }
+    // Peers last: a candidate has to be something the declared graph installs.
+    let reached = super::reached(importers.values().flatten(), &packages);
+    let peers: Vec<(String, Vec<DirectDep>)> = std::iter::once((".".to_string(), manifest))
+        .chain(member_manifests.iter().map(|(dir, pj)| (dir.clone(), pj)))
+        .map(|(dir, pj)| {
+            let peers = super::importer_peers(
+                pj,
+                &importers["."],
+                &packages,
+                &reached,
+                workspace_link,
+                false,
+            );
+            (dir, peers)
+        })
+        .collect();
+    for (dir, peers) in peers {
+        if let Some(direct) = importers.get_mut(&dir) {
+            direct.extend(peers);
+        }
     }
 
     // A direct npm alias (`choice: npm:is-odd@1.0.0`) resolves to the real
