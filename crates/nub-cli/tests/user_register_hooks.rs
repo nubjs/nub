@@ -71,8 +71,9 @@ fn node_version(node: &Path) -> [u32; 2] {
 /// can't read. `main.cts` requires a `.cts` file. `loader.mjs`, a `--loader`, answers
 /// `l.tsx` itself and passes on `m.tsx`, a directory and a tsconfig `paths` alias of a
 /// package, which only Nub resolves, and `example`, which tsconfig `paths` sends to
-/// `alias.ts` over the installed package. It answers `mocked` itself, which `paths`
-/// also maps. `loaded.ts` imports them all.
+/// `alias.ts` over the installed package, and `example/local`, which `paths` sends to
+/// `local.ts` and the package's `exports` leave out. It answers `mocked` itself, which
+/// `paths` also maps. `loaded.ts` imports them all.
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -120,13 +121,14 @@ export async function load(url, context, next) {
     write(
         root,
         "loaded.ts",
-        "import { l } from './l.tsx';\nimport { m } from './m.tsx';\nimport { lib } from './lib';\nimport { pkg } from '#pkg';\nimport { which } from 'example';\nimport { mocked } from 'mocked';\nconsole.log(l, m, lib, pkg, which, mocked);\n",
+        "import { l } from './l.tsx';\nimport { m } from './m.tsx';\nimport { lib } from './lib';\nimport { pkg } from '#pkg';\nimport { which } from 'example';\nimport { mocked } from 'mocked';\nimport { local } from 'example/local';\nconsole.log(l, m, lib, pkg, which, mocked, local);\n",
     );
     write(root, "l.tsx", "export const l: string = 'typed';\n");
     write(root, "m.tsx", "export const m: string = 'typed';\n");
     std::fs::create_dir(root.join("lib")).unwrap();
     write(root, "lib/index.ts", "export const lib: string = 'lib';\n");
     write(root, "alias.ts", "export const which: string = 'alias';\n");
+    write(root, "local.ts", "export const local: string = 'local';\n");
     write(
         root,
         "mocked.ts",
@@ -135,7 +137,7 @@ export async function load(url, context, next) {
     write(
         root,
         "tsconfig.json",
-        r##"{"compilerOptions":{"paths":{"#pkg":["./node_modules/example"],"example":["./alias.ts"],"mocked":["./mocked.ts"]}}}"##,
+        r##"{"compilerOptions":{"paths":{"#pkg":["./node_modules/example"],"example":["./alias.ts"],"mocked":["./mocked.ts"],"example/local":["./local.ts"]}}}"##,
     );
     std::fs::create_dir_all(root.join("node_modules/example")).unwrap();
     write(
@@ -212,7 +214,7 @@ fn a_users_register_hooks_see_the_typescript_nub_compiles() {
             (
                 ["--loader", "./loader.mjs"],
                 "loaded.ts",
-                "loader typed lib pkg alias loader\n",
+                "loader typed lib pkg alias loader local\n",
             ),
         ] {
             let [flag, hook] = hooks;

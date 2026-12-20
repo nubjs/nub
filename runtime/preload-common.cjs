@@ -1321,14 +1321,21 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       // below, and no Nub hook sits beneath a `--loader` here to apply it. The loader
       // is asked first, as it is where Nub's hooks do sit beneath it: an answer it
       // gives stands, and the package Node's own lookup finds means it passed the
-      // specifier on, so the alias goes down the chain in its place. A `#` import's
+      // specifier on, so the alias goes down the chain in its place, as it does when
+      // Node finds no such package or the package withholds that path. A `#` import's
       // answer lies in the importer's own package either way, so its alias goes first.
       if (beneathUserHooks && loaderOverNothing() && isBareSpecifier(specifier)) {
         const own = core.resolveSpec(specifier, context.parentURL);
         if (own !== null) {
           if (specifier[0] !== "#") {
-            const asked = restoreSchemeOnlyBuiltinURL(core.nextResolveRequireSide(specifier, nextContext, nextResolve));
-            if (!isPackageAnswer(asked.url, specifier, context.parentURL)) return asked;
+            let asked = null;
+            try {
+              asked = restoreSchemeOnlyBuiltinURL(core.nextResolveRequireSide(specifier, nextContext, nextResolve));
+            } catch (err) {
+              const code = errorCode(err);
+              if (!isResolveMiss(code) && !isResolveRefusal(code)) throw err;
+            }
+            if (asked !== null && !isPackageAnswer(asked.url, specifier, context.parentURL)) return asked;
           }
           const hit = own.redirect ? core.resolveRedirect(own.redirect, nextContext, nextResolve)
             : nextResolve(own.url, nextContext);
