@@ -1904,6 +1904,31 @@ fn a_leftover_yarn_1_entry_is_not_filled() {
     assert!(!project.dir.join("node_modules/leftover").exists());
 }
 
+/// OSV says nothing about packages from another registry, so an offline install
+/// of them owes no advisory check, even a required one.
+#[test]
+fn an_offline_install_with_nothing_to_ask_osv_passes_a_required_check() {
+    let registry = Registry::start(&[Package {
+        spec: "parent@1.0.0",
+        source: "module.exports = 'parent'",
+        ..Default::default()
+    }]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    project.nub(&["install", "--frozen-lockfile"]);
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}advisoryCheckOnInstall=required\n"),
+    );
+    project.nub(&["install", "--offline", "--frozen-lockfile"]);
+    assert_eq!(project.load("parent"), "parent");
+}
+
 /// A package the Yarn 1 fill resolves keeps the publish time the resolve
 /// recorded, so the `defaultTrust` floor's cooling window can clear its build.
 /// The complete lockfile is the control: its pick is inherited, and an

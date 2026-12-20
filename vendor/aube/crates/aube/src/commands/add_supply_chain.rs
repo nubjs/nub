@@ -388,14 +388,14 @@ fn is_new_package_name(created: &str, cutoff: &str) -> bool {
 /// listed package when the advisory machinery vouched for the graph,
 /// so turning every advisory check off turns the floor off with it.
 ///
-/// Every backend needs the network — the live API, the bloom's refresh
-/// and its escalation, the mirror's refresh — so an `--offline` install
-/// runs none of them: see [`advisory_check_offline`].
+/// An `--offline` install runs what needs no network: see
+/// [`advisory_check_offline`]. `cache_dir` holds the bloom and the mirror.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_post_resolve_osv_routing(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     network_mode: aube_registry::NetworkMode,
+    cache_dir: Option<&Path>,
     fresh_resolution: bool,
     osv_transitive_check: bool,
     advisory_check: AdvisoryCheck,
@@ -408,16 +408,24 @@ pub async fn run_post_resolve_osv_routing(
     if needs_live_api {
         if !matches!(advisory_check, AdvisoryCheck::Off) {
             if offline {
-                let required = matches!(advisory_check, AdvisoryCheck::Required);
-                return advisory_check_offline("advisoryCheck", required);
+                return advisory_check_offline(
+                    cwd,
+                    graph,
+                    cache_dir,
+                    Offline::Live(advisory_check),
+                );
             }
             run_transitive_osv_gate(cwd, graph, advisory_check).await?;
             return Ok(true);
         }
     } else if !matches!(advisory_bloom_check, AdvisoryBloomCheck::Off) {
         if offline {
-            let required = matches!(advisory_bloom_check, AdvisoryBloomCheck::Required);
-            return advisory_check_offline("advisoryBloomCheck", required);
+            return advisory_check_offline(
+                cwd,
+                graph,
+                cache_dir,
+                Offline::Bloom(advisory_bloom_check),
+            );
         }
         // Bloom preferred over the local-mirror fallback when both
         // are configured: it's <1 MB on the wire vs the mirror's
@@ -425,24 +433,78 @@ pub async fn run_post_resolve_osv_routing(
         // oracle the fresh-resolution path uses, so a confirmed
         // hit produces the identical `ERR_AUBE_MALICIOUS_PACKAGE`
         // either way.
-        run_transitive_osv_gate_via_bloom(cwd, graph, advisory_bloom_check).await?;
+        run_transitive_osv_gate_via_bloom(cwd, graph, cache_dir, advisory_bloom_check).await?;
         return Ok(true);
     } else if !matches!(advisory_check_on_install, AdvisoryCheckOnInstall::Off) {
         if offline {
-            let required = matches!(advisory_check_on_install, AdvisoryCheckOnInstall::Required);
-            return advisory_check_offline("advisoryCheckOnInstall", required);
+            let policy = Offline::Mirror(advisory_check_on_install);
+            return advisory_check_offline(cwd, graph, cache_dir, policy);
         }
-        run_transitive_osv_gate_via_mirror(cwd, graph, advisory_check_on_install).await?;
+        run_transitive_osv_gate_via_mirror(cwd, graph, cache_dir, advisory_check_on_install)
+            .await?;
         return Ok(true);
     }
     Ok(false)
 }
 
-/// The verdict of an advisory check an `--offline` install cannot run. A policy
-/// that requires a verdict fails, as an unreachable OSV does; any other skips
-/// the check, so no gate covers the install and the `defaultTrust` floor defers
-/// what only vetting would allow to the next install that can vet it.
-fn advisory_check_offline(setting: &str, required: bool) -> miette::Result<bool> {
+/// The advisory backend an `--offline` install was routed to, with its policy.
+#[derive(Clone, Copy)]
+enum Offline {
+    Live(AdvisoryCheck),
+    Bloom(AdvisoryBloomCheck),
+    Mirror(AdvisoryCheckOnInstall),
+}
+
+/// The verdict of an `--offline` install's advisory check. A graph with nothing
+/// to ask OSV about needs no network, and a mirror or bloom synced within its
+/// refresh window answers from disk, as an online install would without a
+/// refresh, except that a bloom hit needs the live API to confirm. Anything else
+/// needs OSV: a policy that requires a verdict fails, as an unreachable OSV
+/// does, and any other skips the check, so no gate covers the install and the
+/// `defaultTrust` floor defers what only vetting would allow to the next
+/// install that can vet it.
+fn advisory_check_offline(
+    cwd: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+    cache_dir: Option<&Path>,
+    backend: Offline,
+) -> miette::Result<bool> {
+    let pairs = transitive_registry_pairs(cwd, graph);
+    if pairs.is_empty() {
+        return Ok(true);
+    }
+    let (setting, required) = match backend {
+        Offline::Live(policy) => ("advisoryCheck", matches!(policy, AdvisoryCheck::Required)),
+        Offline::Bloom(policy) => (
+            "advisoryBloomCheck",
+            matches!(policy, AdvisoryBloomCheck::Required),
+        ),
+        Offline::Mirror(policy) => (
+            "advisoryCheckOnInstall",
+            matches!(policy, AdvisoryCheckOnInstall::Required),
+        ),
+    };
+    match (backend, cache_dir) {
+        (Offline::Mirror(_), Some(dir)) => {
+            let mirror = OsvMirror::open(dir);
+            if mirror.load_if_fresh(aube_registry::osv_mirror::DEFAULT_MAX_AGE)
+                && let Ok(hits) = mirror.lookup_advisories_versioned(&pairs)
+            {
+                return mirror_verdict(&hits).map(|()| true);
+            }
+        }
+        (Offline::Bloom(_), Some(dir)) => {
+            let bloom = OsvBloomClient::open(dir);
+            if bloom.load_if_fresh(aube_registry::osv_bloom_client::DEFAULT_MAX_AGE)
+                && bloom
+                    .probe_lockfile(&pairs)
+                    .is_ok_and(|hits| hits.is_empty())
+            {
+                return Ok(true);
+            }
+        }
+        _ => {}
+    }
     if required {
         return Err(miette!(
             code = ERR_AUBE_ADVISORY_CHECK_FAILED,
@@ -451,6 +513,22 @@ fn advisory_check_offline(setting: &str, required: bool) -> miette::Result<bool>
     }
     tracing::debug!("offline install; skipping the `{setting}` advisory check");
     Ok(false)
+}
+
+/// What the mirror's hits say about an install.
+fn mirror_verdict(hits: &[MaliciousAdvisory]) -> miette::Result<()> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    Err(miette!(
+        code = ERR_AUBE_MALICIOUS_PACKAGE,
+        "{}",
+        format_malicious_message(
+            "refusing to install malicious package(s):",
+            hits,
+            "Set `advisoryCheckOnInstall = off` to bypass (not recommended).",
+        ),
+    ))
 }
 
 /// Live-API transitive OSV `MAL-*` check.
@@ -530,6 +608,7 @@ pub async fn run_transitive_osv_gate(
 pub async fn run_transitive_osv_gate_via_mirror(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
+    cache_dir: Option<&Path>,
     policy: AdvisoryCheckOnInstall,
 ) -> miette::Result<()> {
     if matches!(policy, AdvisoryCheckOnInstall::Off) {
@@ -539,7 +618,7 @@ pub async fn run_transitive_osv_gate_via_mirror(
     if pairs.is_empty() {
         return Ok(());
     }
-    let Some(cache_dir) = aube_store::dirs::cache_dir() else {
+    let Some(cache_dir) = cache_dir else {
         // `$HOME` (or platform equivalent) is unset, so we can't
         // open the mirror. Same policy split as a refresh failure
         // — `Required` is a hard stop, `On` is a warning.
@@ -555,7 +634,7 @@ pub async fn run_transitive_osv_gate_via_mirror(
         }
         return Ok(());
     };
-    let mirror = OsvMirror::open(&cache_dir);
+    let mirror = OsvMirror::open(cache_dir);
     let client = match OsvMirror::build_client() {
         Ok(c) => c,
         Err(e) => {
@@ -607,18 +686,7 @@ pub async fn run_transitive_osv_gate_via_mirror(
             return Ok(());
         }
     };
-    if hits.is_empty() {
-        return Ok(());
-    }
-    Err(miette!(
-        code = ERR_AUBE_MALICIOUS_PACKAGE,
-        "{}",
-        format_malicious_message(
-            "refusing to install malicious package(s):",
-            &hits,
-            "Set `advisoryCheckOnInstall = off` to bypass (not recommended).",
-        ),
-    ))
+    mirror_verdict(&hits)
 }
 
 /// Bloom-prefilter transitive OSV `MAL-*` check for lockfile-driven
@@ -642,6 +710,7 @@ pub async fn run_transitive_osv_gate_via_mirror(
 pub async fn run_transitive_osv_gate_via_bloom(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
+    cache_dir: Option<&Path>,
     policy: AdvisoryBloomCheck,
 ) -> miette::Result<()> {
     if matches!(policy, AdvisoryBloomCheck::Off) {
@@ -651,7 +720,7 @@ pub async fn run_transitive_osv_gate_via_bloom(
     if pkgs.is_empty() {
         return Ok(());
     }
-    let Some(cache_dir) = aube_store::dirs::cache_dir() else {
+    let Some(cache_dir) = cache_dir else {
         tracing::warn!(
             code = WARN_AUBE_OSV_BLOOM_REFRESH_FAILED,
             "OSV bloom cache dir unavailable (HOME/XDG_CACHE_HOME unset); skipping bloom check"
@@ -664,7 +733,7 @@ pub async fn run_transitive_osv_gate_via_bloom(
         }
         return Ok(());
     };
-    let bloom_client = OsvBloomClient::open(&cache_dir);
+    let bloom_client = OsvBloomClient::open(cache_dir);
     let http = match OsvBloomClient::build_client() {
         Ok(c) => c,
         Err(e) => {
@@ -2363,9 +2432,14 @@ mod tests {
         };
         let tmp = tempfile::tempdir().expect("tempdir");
         assert!(
-            run_transitive_osv_gate_via_mirror(tmp.path(), &graph, AdvisoryCheckOnInstall::Off,)
-                .await
-                .is_ok()
+            run_transitive_osv_gate_via_mirror(
+                tmp.path(),
+                &graph,
+                Some(tmp.path()),
+                AdvisoryCheckOnInstall::Off
+            )
+            .await
+            .is_ok()
         );
     }
 
@@ -2376,21 +2450,27 @@ mod tests {
         let graph = aube_lockfile::LockfileGraph::default();
         let tmp = tempfile::tempdir().expect("tempdir");
         assert!(
-            run_transitive_osv_gate_via_mirror(tmp.path(), &graph, AdvisoryCheckOnInstall::On,)
-                .await
-                .is_ok()
+            run_transitive_osv_gate_via_mirror(
+                tmp.path(),
+                &graph,
+                Some(tmp.path()),
+                AdvisoryCheckOnInstall::On
+            )
+            .await
+            .is_ok()
         );
     }
 
-    /// Every advisory backend needs the network, so an `--offline` install runs
-    /// none: a policy that requires a verdict fails, and any other is skipped
-    /// rather than counted as covering the install.
+    /// An `--offline` install checks what needs no network: a graph with
+    /// nothing to ask OSV about, and a mirror synced within its window. Any
+    /// other check fails under a policy that requires a verdict, and is
+    /// otherwise skipped rather than counted as covering the install.
     #[tokio::test]
-    async fn an_offline_install_runs_no_advisory_check() {
+    async fn an_offline_install_checks_only_what_needs_no_network() {
         use AdvisoryBloomCheck as Bloom;
         use AdvisoryCheck as Live;
         use AdvisoryCheckOnInstall as Mirror;
-        let graph = aube_lockfile::LockfileGraph {
+        let registry = aube_lockfile::LockfileGraph {
             packages: [(
                 "lodash@4.17.21".to_string(),
                 registry_pkg("lodash", "4.17.21"),
@@ -2398,13 +2478,20 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let (tmp, graph) = (&tmp, &graph);
-        let route = move |fresh, live, bloom, mirror| {
+        let mut linked = registry_pkg("@workspace/util", "1.0.0");
+        linked.local_source = Some(aube_lockfile::LocalSource::Link("../util".into()));
+        let local = aube_lockfile::LockfileGraph {
+            packages: [("@workspace/util@1.0.0".to_string(), linked)].into(),
+            ..Default::default()
+        };
+        let (tmp, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (tmp, cache) = (&tmp, &cache);
+        let route = move |graph, fresh, live, bloom, mirror| {
             run_post_resolve_osv_routing(
                 tmp.path(),
                 graph,
                 aube_registry::NetworkMode::Offline,
+                Some(cache.path()),
                 fresh,
                 false,
                 live,
@@ -2413,32 +2500,72 @@ mod tests {
                 false,
             )
         };
-        for (verdict, setting) in [
+        let required = [
             (
-                route(true, Live::Required, Bloom::Off, Mirror::Off).await,
+                true,
+                Live::Required,
+                Bloom::Off,
+                Mirror::Off,
                 "advisoryCheck",
             ),
             (
-                route(false, Live::On, Bloom::Required, Mirror::Off).await,
+                false,
+                Live::On,
+                Bloom::Required,
+                Mirror::Off,
                 "advisoryBloomCheck",
             ),
             (
-                route(false, Live::On, Bloom::Off, Mirror::Required).await,
+                false,
+                Live::On,
+                Bloom::Off,
+                Mirror::Required,
                 "advisoryCheckOnInstall",
             ),
-        ] {
-            let error = verdict.expect_err(setting).to_string();
+        ];
+        for (fresh, live, bloom, mirror, setting) in required {
+            let error = route(&registry, fresh, live, bloom, mirror).await;
+            let error = error.expect_err(setting).to_string();
             assert!(
                 error.contains("offline") && error.contains(setting),
                 "{error}"
             );
+            let nothing_to_ask = route(&local, fresh, live, bloom, mirror).await;
+            assert!(nothing_to_ask.expect(setting), "{setting}");
         }
-        for verdict in [
-            route(true, Live::On, Bloom::Off, Mirror::Off).await,
-            route(false, Live::On, Bloom::On, Mirror::Off).await,
-            route(false, Live::On, Bloom::Off, Mirror::On).await,
+        for (fresh, bloom, mirror) in [
+            (true, Bloom::Off, Mirror::Off),
+            (false, Bloom::On, Mirror::Off),
+            (false, Bloom::Off, Mirror::On),
         ] {
-            assert!(!verdict.expect("a check that is not required is skipped"));
+            let skipped = route(&registry, fresh, Live::On, bloom, mirror).await;
+            assert!(!skipped.expect("a check that is not required is skipped"));
         }
+
+        let index = OsvMirror::open(cache.path()).index_path();
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        let synced = |minutes_ago, version| {
+            let fetched_at = aube_resolver::MinimumReleaseAge {
+                minutes: minutes_ago,
+                ..Default::default()
+            }
+            .cutoff();
+            let advisories =
+                serde_json::json!({ "lodash": [{ "id": "MAL-1", "versions": [version] }] });
+            let index_file = serde_json::json!({ "fetched_at": fetched_at, "format": 2, "advisories": advisories });
+            std::fs::write(&index, index_file.to_string()).unwrap();
+            route(&registry, false, Live::On, Bloom::Off, Mirror::Required)
+        };
+        assert!(
+            synced(1, "4.17.20")
+                .await
+                .expect("a fresh mirror answers offline")
+        );
+        let flagged = synced(1, "4.17.21").await.expect_err("the mirror's hit");
+        assert!(flagged.to_string().contains("lodash@4.17.21"), "{flagged}");
+        let stale = synced(2 * 24 * 60, "4.17.20")
+            .await
+            .expect_err("a stale mirror");
+        assert!(stale.to_string().contains("offline"), "{stale}");
     }
 }
