@@ -739,7 +739,7 @@ async fn write_fix_lockfile_update(
         cwd,
         &mut new_graph,
         &output_manifest,
-        false,
+        None,
         None,
     )
     .await?;

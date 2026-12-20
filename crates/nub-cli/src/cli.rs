@@ -1526,9 +1526,9 @@ pub enum Command {
         #[usage(long, value_name = "PATH", conflicts("--ignore-pnpmfile"))]
         global_pnpmfile: Option<PathBuf>,
 
-        /// Skip `.pnpmfile.cjs` / `.pnpmfile.mjs` hooks for this install.
-        #[usage(long)]
-        ignore_pnpmfile: bool,
+        /// Run no pnpmfile for this install, overriding `ignorePnpmfile`.
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        ignore_pnpmfile: Option<bool>,
 
         /// Skip optionalDependencies.
         #[usage(long)]

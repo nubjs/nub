@@ -614,7 +614,7 @@ fn run_add(typed: &str, args: &[String]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(AddCli, typed, args);
     // Before `engine_session`, for the reason `run_install` does it — and
     // this is also the path `nub install <pkg> --pnpmfile <p>` lands on.
-    if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile {
+    if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile.is_some() {
         super::note_explicit_pnpmfile_choice();
     }
     let session = super::engine_session(globals.dir.as_deref())?;
@@ -699,7 +699,7 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
         ));
     }
     // Same ordering requirement as `run_install` / `run_add`.
-    if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile {
+    if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile.is_some() {
         super::note_explicit_pnpmfile_choice();
     }
     let session = super::engine_session(globals.dir.as_deref())?;
@@ -1415,7 +1415,7 @@ pub struct InstallFlags {
     /// user exactly that, so the flags have to exist for the advice to hold.
     pub pnpmfile: Option<std::path::PathBuf>,
     pub global_pnpmfile: Option<std::path::PathBuf>,
-    pub ignore_pnpmfile: bool,
+    pub ignore_pnpmfile: Option<bool>,
     pub no_optional: bool,
     pub offline: bool,
     pub prefer_offline: bool,
@@ -1500,7 +1500,10 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     // Before `engine_session`, which drives the brand preflight that emits the
     // "pnpmfile ignored" scope warning: an invocation that named its own
     // pnpmfile has already answered the question that warning asks.
-    if flags.pnpmfile.is_some() || flags.global_pnpmfile.is_some() || flags.ignore_pnpmfile {
+    if flags.pnpmfile.is_some()
+        || flags.global_pnpmfile.is_some()
+        || flags.ignore_pnpmfile.is_some()
+    {
         super::note_explicit_pnpmfile_choice();
     }
     let session = super::engine_session(flags.dir.as_deref())?;

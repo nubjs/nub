@@ -303,6 +303,23 @@ examples = [
     "aube install --global-pnpmfile ~/.config/aube/hooks.cjs",
 ]
 
+[ignorePnpmfile]
+description = "Run no pnpmfile at all, the global one included."
+type = "bool"
+default = "false"
+docs = """
+Mirrors pnpm's `ignorePnpmfile`: neither the project's pnpmfiles nor
+`globalPnpmfile` run. `--ignore-pnpmfile` and `--ignore-pnpmfile=false`
+override it for one command.
+"""
+sources.cli = ["--ignore-pnpmfile"]
+sources.env = []
+sources.npmrc = ["ignore-pnpmfile"]
+sources.workspaceYaml = ["ignorePnpmfile"]
+examples = [
+    "aube install --ignore-pnpmfile",
+]
+
 [minimumReleaseAge]
 description = "Delay installation of newly published versions (minutes)."
 type = "int"

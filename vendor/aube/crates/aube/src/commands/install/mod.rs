@@ -666,7 +666,11 @@ async fn run_inner(
     // before anything else, as in pnpm. Re-resolved at each hook call site.
     let early_pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
         &cwd,
-        opts.ignore_pnpmfile || opts.pre_resolution_hook_already_ran,
+        if opts.pre_resolution_hook_already_ran {
+            Some(true)
+        } else {
+            opts.ignore_pnpmfile
+        },
         opts.pnpmfile.as_deref(),
         opts.global_pnpmfile.as_deref(),
     )?
@@ -1162,7 +1166,11 @@ async fn run_inner(
             };
         let pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
             &cwd,
-            opts.ignore_pnpmfile || opts.pre_resolution_hook_already_ran,
+            if opts.pre_resolution_hook_already_ran {
+                Some(true)
+            } else {
+                opts.ignore_pnpmfile
+            },
             opts.pnpmfile.as_deref(),
             opts.global_pnpmfile.as_deref(),
         )?

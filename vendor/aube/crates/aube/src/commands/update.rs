@@ -75,9 +75,9 @@ pub struct UpdateArgs {
     /// first and the local hook (if any) runs second.
     #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
     pub global_pnpmfile: Option<std::path::PathBuf>,
-    /// Skip running `.pnpmfile.mjs` / `.pnpmfile.cjs` hooks for this update.
-    #[usage(long)]
-    pub ignore_pnpmfile: bool,
+    /// Run no pnpmfile for this update, overriding `ignorePnpmfile`.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_pnpmfile: Option<bool>,
     /// Skip lifecycle scripts.
     ///
     /// Skips the root `pnpm:devPreinstall` hook and all approved
@@ -2333,7 +2333,7 @@ async fn merge_filtered_update_lockfile(
     pkg_manifest: &aube_manifest::PackageJson,
     root_manifest: &aube_manifest::PackageJson,
     root_graph: aube_lockfile::LockfileGraph,
-    ignore_pnpmfile: bool,
+    ignore_pnpmfile: Option<bool>,
     cli_pnpmfile: Option<&std::path::Path>,
 ) -> miette::Result<()> {
     let importer_path = super::workspace_importer_path(workspace_root, pkg_dir)?;
@@ -2396,7 +2396,7 @@ async fn write_update_lockfile(
     graph: &aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
     source_importer: &str,
-    ignore_pnpmfile: bool,
+    ignore_pnpmfile: Option<bool>,
     cli_pnpmfile: Option<&std::path::Path>,
 ) -> miette::Result<()> {
     let Some(workspace_root) = crate::dirs::find_workspace_root(cwd) else {
@@ -2441,7 +2441,7 @@ async fn merge_update_graph_into_workspace_lockfile(
     mut root_graph: aube_lockfile::LockfileGraph,
     mut pkg_graph: aube_lockfile::LockfileGraph,
     source_importer: &str,
-    ignore_pnpmfile: bool,
+    ignore_pnpmfile: Option<bool>,
     cli_pnpmfile: Option<&std::path::Path>,
 ) -> miette::Result<()> {
     let importer_path = super::workspace_importer_path(workspace_root, pkg_dir)?;

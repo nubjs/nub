@@ -503,9 +503,10 @@ fn pnpmfile_honored_under_pnpm_incumbent_without_warning() {
 }
 
 /// pnpm 10 and 11 name a project's pnpmfiles with the `pnpmfile` setting,
-/// which replaces the default, and run `globalPnpmfile` first. pnpm 10 also
-/// reads both from `.npmrc`; pnpm 11 reads settings from YAML only. A named
-/// file that is missing fails the install.
+/// which replaces the default, run `globalPnpmfile` first, and run none
+/// under `ignorePnpmfile` unless `--ignore-pnpmfile=false` says otherwise.
+/// pnpm 10 also reads all three from `.npmrc`; pnpm 11 reads settings from
+/// YAML only. A named file that is missing fails the install.
 #[test]
 fn pnpmfile_settings_name_the_hooks_a_pnpm_project_runs() {
     let hook = |name: &str| {
@@ -528,7 +529,7 @@ fn pnpmfile_settings_name_the_hooks_a_pnpm_project_runs() {
         ],
     );
     let npmrc = std::fs::read_to_string(dir.join(".npmrc")).unwrap();
-    let ran = |major: u32, yaml: Option<&str>, npmrc_extra: &str| {
+    let ran_with = |major: u32, yaml: Option<&str>, npmrc_extra: &str, flags: &[&str]| {
         std::fs::write(dir.join("package.json"), manifest(major)).unwrap();
         std::fs::write(dir.join(".npmrc"), format!("{npmrc}{npmrc_extra}")).unwrap();
         let _ = std::fs::remove_file(dir.join("pnpm-workspace.yaml"));
@@ -536,10 +537,13 @@ fn pnpmfile_settings_name_the_hooks_a_pnpm_project_runs() {
             std::fs::write(dir.join("pnpm-workspace.yaml"), yaml).unwrap();
         }
         let _ = std::fs::remove_file(dir.join("ran.txt"));
-        let (stdout, stderr, code) = run(&dir, &["install", "--no-frozen-lockfile"]);
+        let args = [&["install", "--no-frozen-lockfile"][..], flags].concat();
+        let (stdout, stderr, code) = run(&dir, &args);
         let ran = std::fs::read_to_string(dir.join("ran.txt")).unwrap_or_default();
         (code, ran, format!("{stdout}{stderr}"))
     };
+    let ran =
+        |major: u32, yaml: Option<&str>, npmrc_extra: &str| ran_with(major, yaml, npmrc_extra, &[]);
     let yaml = "pnpmfile:\n  - a.cjs\n  - b.cjs\nglobalPnpmfile: g.cjs\n";
     for major in [10, 11] {
         let (code, order, out) = ran(major, Some(yaml), "");
@@ -554,6 +558,33 @@ fn pnpmfile_settings_name_the_hooks_a_pnpm_project_runs() {
         (0, "default "),
         "pnpm 11 .npmrc: {out}"
     );
+    for (major, yaml, npmrc_extra, flags, want) in [
+        (10, None, "ignore-pnpmfile=true\n", &[][..], ""),
+        (
+            10,
+            None,
+            "ignore-pnpmfile=true\n",
+            &["--ignore-pnpmfile=false"][..],
+            "default ",
+        ),
+        (11, None, "ignore-pnpmfile=true\n", &[][..], "default "),
+        (11, Some("ignorePnpmfile: true\n"), "", &[][..], ""),
+        (
+            11,
+            Some("ignorePnpmfile: true\n"),
+            "",
+            &["--ignore-pnpmfile=false"][..],
+            "default ",
+        ),
+        (11, None, "", &["--ignore-pnpmfile"][..], ""),
+    ] {
+        let (code, order, out) = ran_with(major, yaml, npmrc_extra, flags);
+        assert_eq!(
+            (code, order.as_str()),
+            (0, want),
+            "pnpm {major} {yaml:?} {npmrc_extra:?} {flags:?}: {out}"
+        );
+    }
     let (code, order, out) = ran(11, Some("pnpmfile: missing.cjs\n"), "");
     assert_ne!(code, 0, "{out}");
     assert_eq!(order, "", "{out}");

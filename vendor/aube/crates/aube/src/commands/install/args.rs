@@ -47,9 +47,9 @@ pub struct InstallArgs {
     /// win on conflicts — matching pnpm's composition order.
     #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
     pub global_pnpmfile: Option<std::path::PathBuf>,
-    /// Skip running `.pnpmfile.mjs` / `.pnpmfile.cjs` hooks for this install.
-    #[usage(long)]
-    pub ignore_pnpmfile: bool,
+    /// Run no pnpmfile for this install, overriding `ignorePnpmfile`.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_pnpmfile: Option<bool>,
     /// Skip all lifecycle scripts, the project's own and its dependencies'.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
@@ -381,7 +381,7 @@ pub struct InstallOptions {
     pub dep_selection: DepSelection,
     /// `--ignore-pnpmfile`: don't load or execute `.pnpmfile.mjs` / `.pnpmfile.cjs`
     /// hooks for this install, even if one exists in the project root.
-    pub ignore_pnpmfile: bool,
+    pub ignore_pnpmfile: Option<bool>,
     /// `--pnpmfile <path>`: override the local pnpmfile location for
     /// this run. Wins over the `pnpmfile` setting and the
     /// `.pnpmfile.mjs` / `.pnpmfile.cjs` defaults. `None` falls back to
@@ -596,7 +596,7 @@ impl InstallOptions {
             mode,
             rewrite_lockfile: false,
             dep_selection: DepSelection::All,
-            ignore_pnpmfile: false,
+            ignore_pnpmfile: None,
             pnpmfile: None,
             global_pnpmfile: None,
             pre_resolution_hook_already_ran: false,

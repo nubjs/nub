@@ -2881,7 +2881,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // up-to-date check. A named pnpmfile that is missing hashes apart from
     // every real one, so the warm path misses and the install reports it.
     hasher.update(b"pnpmfile=");
-    match crate::pnpmfile::Pnpmfiles::resolve(project_dir, false, None, None) {
+    match crate::pnpmfile::Pnpmfiles::resolve(project_dir, None, None, None) {
         Ok(pnpmfiles) => {
             for path in pnpmfiles.ordered() {
                 hasher.update(hashed_path(&path).as_os_str().as_encoded_bytes());

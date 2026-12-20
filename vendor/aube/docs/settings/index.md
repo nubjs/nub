@@ -24,6 +24,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`ignoredOptionalDependencies`](#setting-ignoredoptionaldependencies) | `list<string>` | Skip optional dependencies by name. |
 | [`pnpmfile`](#setting-pnpmfile) | `list<string>` | The project's pnpmfiles, run in place of the default one. |
 | [`globalPnpmfile`](#setting-globalpnpmfile) | `string` | Path to a second pnpmfile that runs before the project's pnpmfile. |
+| [`ignorePnpmfile`](#setting-ignorepnpmfile) | `bool` | Run no pnpmfile at all, the global one included. |
 | [`minimumReleaseAge`](#setting-minimumreleaseage) | `int` | Delay installation of newly published versions (minutes). |
 | [`minimumPackageAge`](#setting-minimumpackageage) | `int` | Challenge newly registered package names during `aube add` (minutes). |
 | [`minimumReleaseAgeExclude`](#setting-minimumreleaseageexclude) | `list<string>` | Packages exempt from the `minimumReleaseAge` requirement. |
@@ -369,6 +370,24 @@ in pnpm.
 Examples:
 
 - `aube install --global-pnpmfile ~/.config/aube/hooks.cjs`
+
+### `ignorePnpmfile` {#setting-ignorepnpmfile}
+
+Run no pnpmfile at all, the global one included.
+
+- Type: `bool`
+- Default: `false`
+- CLI flags: `--ignore-pnpmfile`
+- .npmrc keys: `ignore-pnpmfile`
+- Workspace YAML keys: `ignorePnpmfile`
+
+Mirrors pnpm's `ignorePnpmfile`: neither the project's pnpmfiles nor
+`globalPnpmfile` run. `--ignore-pnpmfile` and `--ignore-pnpmfile=false`
+override it for one command.
+
+Examples:
+
+- `aube install --ignore-pnpmfile`
 
 ### `minimumReleaseAge` {#setting-minimumreleaseage}
 

@@ -107,10 +107,11 @@ const HOOK_STDOUT_SENTINEL: &str = "__AUBE_HOOK_STDOUT__ ";
 /// directory), and a named file that is missing is an error, as in pnpm 10
 /// and 11; only the default may be absent.
 ///
-/// The engine context's `pnpmfile_default_enabled` (off for a non-pnpm
-/// embedder, for whom a pnpmfile is another tool's resolution-shaping
-/// config) gates the default and both settings. A path named on the command
-/// line still loads.
+/// None run when `--ignore-pnpmfile` says so, or, with no such flag, the
+/// `ignorePnpmfile` setting. The engine context's `pnpmfile_default_enabled`
+/// (off for a non-pnpm embedder, for whom a pnpmfile is another tool's
+/// resolution-shaping config) gates the default and all three settings. A
+/// path named on the command line still loads.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Pnpmfiles {
     pub global: Option<PathBuf>,
@@ -118,27 +119,31 @@ pub struct Pnpmfiles {
 }
 
 impl Pnpmfiles {
-    /// The pnpmfiles to run at `cwd`, none under `--ignore-pnpmfile`.
+    /// The pnpmfiles to run at `cwd`. `ignore` is `--ignore-pnpmfile[=BOOL]`.
     pub fn resolve(
         cwd: &Path,
-        ignore: bool,
+        ignore: Option<bool>,
         cli: Option<&Path>,
         cli_global: Option<&Path>,
     ) -> Result<Self> {
-        if ignore {
+        if ignore == Some(true) {
             return Ok(Self::default());
         }
         let configured = pnpmfile_default_enabled();
-        let (local, global) = if configured {
+        let (local, global, ignored) = if configured {
             crate::commands::with_settings_ctx(cwd, |ctx| {
                 (
                     aube_settings::resolved::pnpmfile(ctx),
                     aube_settings::resolved::global_pnpmfile(ctx),
+                    aube_settings::resolved::ignore_pnpmfile(ctx),
                 )
             })
         } else {
-            (None, None)
+            (None, None, false)
         };
+        if ignore.unwrap_or(ignored) {
+            return Ok(Self::default());
+        }
         Self::from_names(
             cwd,
             cli.map(|p| vec![p.to_path_buf()])
@@ -1393,13 +1398,39 @@ mod tests {
             "pnpmfile=a.cjs\nglobal-pnpmfile=a.cjs\n",
         )
         .unwrap();
-        let resolve =
-            |cli: Option<&Path>| Pnpmfiles::resolve(dir.path(), false, cli, None).unwrap();
+        let resolve = |cli: Option<&Path>| Pnpmfiles::resolve(dir.path(), None, cli, None).unwrap();
         assert_eq!(resolve(None), Pnpmfiles::default());
         assert_eq!(
             resolve(Some(Path::new("a.cjs"))).local,
             [dir.path().join("a.cjs")]
         );
+    }
+
+    /// `ignorePnpmfile` drops every pnpmfile, and `--ignore-pnpmfile[=BOOL]`
+    /// outranks it in both directions.
+    #[test]
+    fn the_ignore_setting_yields_to_the_flag() {
+        let _lock = default_gate_lock();
+        let _gate = DefaultGateGuard::set(true);
+        let project = |npmrc: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+            std::fs::write(dir.path().join(".npmrc"), npmrc).unwrap();
+            std::fs::write(dir.path().join(PNPMFILE_CJS_NAME), "").unwrap();
+            dir
+        };
+        let run = |dir: &tempfile::TempDir, flag: Option<bool>| {
+            Pnpmfiles::resolve(dir.path(), flag, None, None)
+                .unwrap()
+                .ordered()
+                .len()
+        };
+        let plain = project("");
+        assert_eq!(run(&plain, None), 1);
+        assert_eq!(run(&plain, Some(true)), 0);
+        let ignored = project("ignore-pnpmfile=true\n");
+        assert_eq!(run(&ignored, None), 0);
+        assert_eq!(run(&ignored, Some(false)), 1);
     }
 
     /// Node cannot dereference a Windows verbatim path — the shim's

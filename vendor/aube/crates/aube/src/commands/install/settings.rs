@@ -775,7 +775,7 @@ pub(crate) async fn finalize_lockfile_graph(
     cwd: &std::path::Path,
     graph: &mut aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
-    ignore_pnpmfile: bool,
+    ignore_pnpmfile: Option<bool>,
     cli_pnpmfile: Option<&std::path::Path>,
 ) -> miette::Result<()> {
     let files = crate::commands::FileSources::load(cwd);
@@ -1971,8 +1971,8 @@ mod finalize_lockfile_graph_tests {
 
         let mut graph = aube_lockfile::LockfileGraph::default();
         assert!(graph.package_extensions_checksum.is_none());
-        // ignore_pnpmfile=true keeps this assertion node-free.
-        finalize_lockfile_graph(cwd, &mut graph, &manifest(), true, None)
+        // ignore_pnpmfile=Some(true) keeps this assertion node-free.
+        finalize_lockfile_graph(cwd, &mut graph, &manifest(), Some(true), None)
             .await
             .unwrap();
         assert!(
@@ -2006,7 +2006,7 @@ mod finalize_lockfile_graph_tests {
 
         // Default posture (standalone aube): no checksum on aube-lock.yaml.
         let mut graph = aube_lockfile::LockfileGraph::default();
-        finalize_lockfile_graph(cwd, &mut graph, &manifest(), false, None)
+        finalize_lockfile_graph(cwd, &mut graph, &manifest(), None, None)
             .await
             .unwrap();
         assert!(
@@ -2019,7 +2019,7 @@ mod finalize_lockfile_graph_tests {
         // but never the pnpmfile checksum.
         aube_util::update_engine_context(|c| c.enforce_package_extensions_checksum = true);
         let mut graph = aube_lockfile::LockfileGraph::default();
-        finalize_lockfile_graph(cwd, &mut graph, &manifest(), false, None)
+        finalize_lockfile_graph(cwd, &mut graph, &manifest(), None, None)
             .await
             .unwrap();
         aube_util::update_engine_context(|c| c.enforce_package_extensions_checksum = false);
@@ -2065,7 +2065,7 @@ mod finalize_lockfile_graph_tests {
         .unwrap();
 
         let mut graph = aube_lockfile::LockfileGraph::default();
-        finalize_lockfile_graph(cwd, &mut graph, &manifest(), false, None)
+        finalize_lockfile_graph(cwd, &mut graph, &manifest(), None, None)
             .await
             .unwrap();
         assert!(
@@ -2075,7 +2075,7 @@ mod finalize_lockfile_graph_tests {
 
         // --ignore-pnpmfile clears it, matching pnpm.
         let mut ignored = aube_lockfile::LockfileGraph::default();
-        finalize_lockfile_graph(cwd, &mut ignored, &manifest(), true, None)
+        finalize_lockfile_graph(cwd, &mut ignored, &manifest(), Some(true), None)
             .await
             .unwrap();
         assert!(

@@ -19,7 +19,7 @@ pub(super) struct GlobalAddOptions {
     /// temporary directory instead of one beside the user's project.
     pub(super) pnpmfile: Option<std::path::PathBuf>,
     pub(super) global_pnpmfile: Option<std::path::PathBuf>,
-    pub(super) ignore_pnpmfile: bool,
+    pub(super) ignore_pnpmfile: Option<bool>,
     pub(super) ignore_scripts: Option<bool>,
 }
 

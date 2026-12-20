@@ -308,13 +308,15 @@ pub struct WorkspaceConfig {
     #[serde(default, rename = "ignoredOptionalDependencies")]
     pub ignored_optional_dependencies: Vec<String>,
 
-    /// The `pnpmfile` and `globalPnpmfile` settings, read through
-    /// `aube_settings::resolved`; typed here only so
+    /// The `pnpmfile`, `globalPnpmfile` and `ignorePnpmfile` settings, read
+    /// through `aube_settings::resolved`; typed here only so
     /// `meta::workspace_yaml_keys_...` sees the keys as real fields.
     #[serde(default)]
     pub pnpmfile: Option<yaml_serde::Value>,
     #[serde(default)]
     pub global_pnpmfile: Option<String>,
+    #[serde(default)]
+    pub ignore_pnpmfile: Option<bool>,
 
     /// Extend package metadata during resolution.
     #[serde(default)]

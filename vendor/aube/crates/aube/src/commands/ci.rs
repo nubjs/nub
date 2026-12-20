@@ -76,7 +76,7 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
         mode: install::FrozenMode::Frozen,
         rewrite_lockfile: false,
         dep_selection: install::DepSelection::from_flags(false, false, no_optional),
-        ignore_pnpmfile: false,
+        ignore_pnpmfile: None,
         pnpmfile: None,
         global_pnpmfile: None,
         // `ci` is an install in its own right, not a stage chained after

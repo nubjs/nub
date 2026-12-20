@@ -351,7 +351,7 @@ pub async fn run(
             register_in_store: true,
             mode,
             dep_selection: dep_selection_for_args(&args),
-            ignore_pnpmfile: false,
+            ignore_pnpmfile: None,
             pnpmfile: None,
             global_pnpmfile: None,
             // A fresh install into the deploy target, not a stage

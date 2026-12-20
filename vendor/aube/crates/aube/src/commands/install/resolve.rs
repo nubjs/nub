@@ -67,7 +67,7 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub shared_workspace_lockfile: bool,
     pub has_workspace: bool,
     pub is_workspace_project: bool,
-    pub ignore_pnpmfile: bool,
+    pub ignore_pnpmfile: Option<bool>,
     pub network_mode: aube_registry::NetworkMode,
     pub global_pnpmfile: Option<&'a Path>,
     pub pnpmfile: Option<&'a Path>,
