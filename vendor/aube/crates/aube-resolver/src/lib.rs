@@ -210,6 +210,8 @@ pub struct Resolver {
     /// lockfile records for that importer whenever it still satisfies the
     /// range. See [`Resolver::with_keep_importer_pins`].
     keep_importer_pins: bool,
+    /// See [`Resolver::with_highest_locked_version`].
+    highest_locked_version: bool,
     /// See [`Resolver::with_npm_links`].
     npm_links: bool,
     /// See [`Resolver::with_section_precedence`].

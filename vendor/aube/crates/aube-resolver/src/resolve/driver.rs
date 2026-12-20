@@ -3102,15 +3102,10 @@ impl<'a> ResolveDriver<'a> {
     /// Returns true when a lockfile entry handled the task (whether
     /// fully resolved or dropped as a platform-mismatched optional).
     async fn try_lockfile_reuse(&mut self, task: &mut ResolveTask) -> Result<bool, Error> {
-        let Some(locked_pkg) = self.importer_pin(task).or_else(|| {
-            self.locked_index.find_satisfying(
-                &task.name,
-                &task.range,
-                task.registry_name(),
-                task.is_root || task.real_name.is_some(),
-                &self.resolver.vulnerable_ranges,
-            )
-        }) else {
+        let Some(locked_pkg) = self
+            .importer_pin(task)
+            .or_else(|| self.locked_for_range(task))
+        else {
             return Ok(false);
         };
         // Drop optional deps whose platform constraints don't match
@@ -3501,8 +3496,44 @@ impl<'a> ResolveDriver<'a> {
         }) else {
             return false;
         };
+        // The highest version the lockfile holds for the range outranks
+        // whichever one this resolve settled first, so the lockfile reuse that
+        // follows binds the task to it.
+        if pin.is_none()
+            && self.resolver.highest_locked_version
+            && self
+                .locked_for_range(task)
+                .is_some_and(|locked| locked.version != matched_ver)
+        {
+            return false;
+        }
         self.link_to_existing_version(task, &matched_ver);
         true
+    }
+
+    /// The locked package a task without an importer pin reuses: the first
+    /// satisfying one in dep-path order, or the highest under
+    /// [`Resolver::with_highest_locked_version`](crate::Resolver::with_highest_locked_version).
+    fn locked_for_range(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
+        let exact_identity = task.is_root || task.real_name.is_some();
+        let (name, range, vulnerable) = (&task.name, &task.range, &self.resolver.vulnerable_ranges);
+        if self.resolver.highest_locked_version {
+            self.locked_index.find_highest_satisfying(
+                name,
+                range,
+                task.registry_name(),
+                exact_identity,
+                vulnerable,
+            )
+        } else {
+            self.locked_index.find_satisfying(
+                name,
+                range,
+                task.registry_name(),
+                exact_identity,
+                vulnerable,
+            )
+        }
     }
 
     /// Bind a parked auto-installed peer to the HIGHEST already-resolved

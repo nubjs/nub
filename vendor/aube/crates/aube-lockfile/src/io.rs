@@ -109,6 +109,22 @@ impl LockfileKind {
         }
     }
 
+    /// Whether the format's own tool binds a range its lockfile does not hold
+    /// yet to the highest locked version that satisfies it, rather than asking
+    /// the registry. pnpm takes it from the versions the lockfile prefers, and
+    /// Bun does too. npm reuses only the copy a package would find on its
+    /// `node_modules` path, and Yarn resolves a new range from the registry.
+    /// The lockfile named for the embedder is pnpm's format and goes as pnpm's.
+    pub fn reuses_highest_locked_version(self) -> bool {
+        match self {
+            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun => true,
+            LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry => false,
+        }
+    }
+
     /// Whether the format's own tool writes the lockfile in place when a rename
     /// cannot replace it: one bind-mounted into a container (EBUSY), or held
     /// open on Windows without delete sharing. npm and Yarn write every file in

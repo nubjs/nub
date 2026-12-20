@@ -46,6 +46,7 @@ impl Resolver {
             read_package_hook: None,
             dependency_policy: DependencyPolicy::default(),
             keep_importer_pins: false,
+            highest_locked_version: false,
             npm_links: false,
             section_precedence: aube_lockfile::SectionPrecedence::default(),
             linked_directories: BTreeSet::new(),
@@ -102,6 +103,7 @@ impl Resolver {
                 read_package_hook: None,
                 dependency_policy: DependencyPolicy::default(),
                 keep_importer_pins: false,
+                highest_locked_version: false,
                 npm_links: false,
                 section_precedence: aube_lockfile::SectionPrecedence::default(),
                 linked_directories: BTreeSet::new(),
@@ -371,6 +373,15 @@ impl Resolver {
     /// needed rather than the one the importer was locked to.
     pub fn with_keep_importer_pins(mut self, value: bool) -> Self {
         self.keep_importer_pins = value;
+        self
+    }
+
+    /// Bind a range the existing lockfile has no answer for to the highest
+    /// version it locks that satisfies the range, as pnpm and Bun do. Without
+    /// this, the first such version in dep-path order wins, and so does the
+    /// first one settled earlier in the same resolve.
+    pub fn with_highest_locked_version(mut self, value: bool) -> Self {
+        self.highest_locked_version = value;
         self
     }
 

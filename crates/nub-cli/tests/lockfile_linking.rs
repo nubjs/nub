@@ -1896,6 +1896,66 @@ fn a_yarn_1_entry_without_integrity_is_checked_against_its_resolved_sha1() {
     assert!(installed());
 }
 
+/// pnpm and Bun give a range their lockfile has no answer for the highest
+/// version it locks that satisfies the range. Dep-path order, and the order a
+/// resolve settles versions in, both put `7.3.8` first.
+#[test]
+fn a_new_range_takes_the_highest_locked_version_that_satisfies_it() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "sv@7.3.8",
+            source: "module.exports = '7.3.8'",
+            ..Default::default()
+        },
+        Package {
+            spec: "sv@7.5.1",
+            source: "module.exports = '7.5.1'",
+            ..Default::default()
+        },
+        Package {
+            spec: "sv@7.6.0",
+            source: "module.exports = '7.6.0'",
+            ..Default::default()
+        },
+        Package {
+            spec: "pa@1.0.0",
+            dependencies: &["sv@7.3.8"],
+            ..Default::default()
+        },
+        Package {
+            spec: "pb@1.0.0",
+            dependencies: &["sv@7.5.1"],
+            ..Default::default()
+        },
+        Package {
+            spec: "pc@1.0.0",
+            dependencies: &["sv@^7.0.0"],
+            source: "module.exports = require('sv')",
+            ..Default::default()
+        },
+    ]);
+    let pnpm = Some("lockfileVersion: '9.0'\n");
+    for (lockfile, seed) in [("nub.lock", None), ("pnpm-lock.yaml", pnpm)] {
+        // A new package's dependency, then a new range of the project's own.
+        for (added, from) in [("pc@1.0.0", "pc"), ("sv@^7.0.0", "sv")] {
+            let project = registry.project();
+            let manifest = |deps: &[&str]| {
+                json!({ "name": "app", "version": "1.0.0", "dependencies": ranges(deps) })
+                    .to_string()
+            };
+            project.write("package.json", &manifest(&["pa@1.0.0", "pb@1.0.0"]));
+            if let Some(seed) = seed {
+                project.write(lockfile, seed);
+            }
+            project.nub_shared_store(&["install"]);
+            assert!(project.dir.join(lockfile).exists(), "{lockfile}");
+            project.write("package.json", &manifest(&["pa@1.0.0", "pb@1.0.0", added]));
+            project.nub_shared_store(&["install"]);
+            assert_eq!(project.load(from), "7.5.1", "{lockfile}, adding {added}");
+        }
+    }
+}
+
 /// Yarn 1 installs from a yarn.lock that has no entry for a package's
 /// dependency: it resolves that one from the registry and leaves the lockfile
 /// as it was, under `--frozen-lockfile` too. A conversion writes the entry out.
