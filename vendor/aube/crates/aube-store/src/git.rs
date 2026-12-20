@@ -364,7 +364,7 @@ pub fn git_shallow_clone(
         && out.status.success()
     {
         let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if git_commit_matches(&head, commit) {
+        if names_commit(&target, commit, &head) {
             return Ok((target, head));
         }
     }
@@ -448,7 +448,7 @@ pub fn git_shallow_clone(
             )));
         }
         let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !git_commit_matches(&actual, commit) {
+        if !names_commit(&scratch, commit, &actual) {
             return Err(Error::Git(format!(
                 "git clone HEAD {actual} does not match requested commit {commit}"
             )));
@@ -483,7 +483,7 @@ pub fn git_shallow_clone(
                 && out.status.success()
             {
                 let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if git_commit_matches(&head, commit) {
+                if names_commit(&target, commit, &head) {
                     let _ = std::fs::remove_dir_all(&scratch);
                     return Ok((
                         canonicalize_clone_dir(&target, commit, &head, &cache_key),
@@ -521,7 +521,9 @@ fn canonicalize_clone_dir(
     head_sha: &str,
     cache_key: &dyn Fn(&str) -> (String, String),
 ) -> PathBuf {
-    if commit.eq_ignore_ascii_case(head_sha) {
+    // Only an abbreviation re-keys. A full id that differs from HEAD names an
+    // annotated tag, and keeps its own key so the next lookup by it hits.
+    if commit.len() >= head_sha.len() || !git_commit_matches(head_sha, commit) {
         return target.to_path_buf();
     }
     let parent = match target.parent() {
@@ -921,6 +923,23 @@ pub(crate) fn extract_codeload_tarball_at(
             Ok((target, head_sha))
         }
     }
+}
+
+/// Whether `head`, checked out at `dir`, is the commit `requested` names: the
+/// commit itself, an abbreviation of it, or an annotated tag object pointing at
+/// it. Yarn Berry pins a git dependency on an annotated tag by the tag object's
+/// id, and checking that id out lands on the tagged commit.
+fn names_commit(dir: &Path, requested: &str, head: &str) -> bool {
+    git_commit_matches(head, requested)
+        || (requested.bytes().all(|b| b.is_ascii_hexdigit())
+            && git_command()
+                .args(["rev-parse", "--verify", "--quiet"])
+                .arg(format!("{requested}^{{commit}}"))
+                .current_dir(dir)
+                .output()
+                .is_ok_and(|out| {
+                    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == head
+                }))
 }
 
 pub(crate) fn git_commit_matches(actual: &str, requested: &str) -> bool {
