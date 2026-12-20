@@ -1,7 +1,7 @@
 use super::berry::{
     PatchSelector, parse_berry_spec, patch_protocol_path, range_has_protocol, split_berry_header,
 };
-use super::classic::{parse_npm_alias_real_name, parse_spec_name};
+use super::classic::{parse_npm_alias_real_name, parse_spec_name, resolved_sha1_integrity};
 use super::*;
 use crate::{DepType, LocalSource, LockedPackage};
 use proptest::prelude::*;
@@ -113,6 +113,48 @@ bar@^1.0.0:
         graph.packages["bar@1.0.0"].integrity.as_deref(),
         Some("sha512-bar")
     );
+}
+
+/// A `resolved` fragment that is not 40 hex digits: one short or long, or one
+/// with a character that is not a hex digit, ASCII or otherwise.
+fn malformed_sha1_fragment() -> impl Strategy<Value = String> {
+    prop_oneof![
+        "[0-9a-fA-F]{0,39}",
+        "[0-9a-fA-F]{41,60}",
+        ("[0-9a-fA-F]{0,39}", "[^0-9a-fA-F#]", "[0-9a-fA-F]{0,39}")
+            .prop_map(|(head, odd, tail)| format!("{head}{odd}{tail}")),
+    ]
+}
+
+proptest! {
+    /// Any 40-digit fragment, in either case, stands for the SHA-1 it spells.
+    #[test]
+    fn a_resolved_sha1_fragment_reads_as_its_digest(
+        digest in prop::array::uniform20(any::<u8>()),
+        upper in prop::collection::vec(any::<bool>(), 40),
+        url in "https://[a-z]{1,8}\\.example/[a-z/-]{0,20}\\.tgz",
+    ) {
+        use base64::Engine;
+        let hex: String = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            .chars()
+            .zip(&upper)
+            .map(|(c, &up)| if up { c.to_ascii_uppercase() } else { c })
+            .collect();
+        let sri = format!("sha1-{}", base64::engine::general_purpose::STANDARD.encode(digest));
+        prop_assert_eq!(resolved_sha1_integrity(&format!("{url}#{hex}")), Some(sri));
+    }
+
+    /// Any other fragment, or none, stands for no digest, and never panics.
+    #[test]
+    fn a_malformed_resolved_fragment_reads_as_no_digest(fragment in malformed_sha1_fragment()) {
+        let after_hash = format!("https://r.example/p.tgz#{fragment}");
+        prop_assert_eq!(resolved_sha1_integrity(&after_hash), None);
+        let no_hash = format!("https://r.example/p-{fragment}.tgz");
+        prop_assert_eq!(resolved_sha1_integrity(&no_hash), None);
+    }
 }
 
 #[test]

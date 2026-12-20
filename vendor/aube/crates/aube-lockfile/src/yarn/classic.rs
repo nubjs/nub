@@ -596,7 +596,7 @@ fn unquote_yarn_scalar(value: &str) -> &str {
 /// The `sha1-` SRI of a `resolved "<url>#<sha1>"` fragment: what Yarn 1
 /// verifies the tarball against when the entry has no `integrity`, as every
 /// lockfile written before Yarn 1.10 does.
-fn resolved_sha1_integrity(resolved: &str) -> Option<String> {
+pub(super) fn resolved_sha1_integrity(resolved: &str) -> Option<String> {
     use base64::Engine;
     let (_, hex) = resolved.rsplit_once('#')?;
     if hex.len() != 40 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
