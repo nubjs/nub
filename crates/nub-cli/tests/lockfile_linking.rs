@@ -1767,6 +1767,52 @@ fn a_failed_install_inside_a_script_leaves_the_tree_unfinished() {
     assert_eq!(installed(), "1.0.0");
 }
 
+/// npm installs what a linked `file:` directory's `package.json` declares as
+/// the install read it. A `prepare` there that adds a dependency edits it after
+/// that read, so the next install installs the dependency.
+#[test]
+fn a_dependency_a_linked_directory_adds_while_it_builds_is_installed_next() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "one@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "two@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    std::fs::create_dir_all(project.dir.join("dep")).unwrap();
+    project.write(
+        "dep/add.js",
+        "const fs = require('fs');\n\
+         const manifest = JSON.parse(fs.readFileSync('package.json'));\n\
+         manifest.dependencies = { two: '1.0.0' };\n\
+         fs.writeFileSync('package.json', JSON.stringify(manifest));\n",
+    );
+    project.write(
+        "dep/package.json",
+        r#"{"name":"dep","version":"1.0.0","scripts":{"prepare":"node add.js"}}"#,
+    );
+    project.write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,
+            "dependencies":{"dep":"file:./dep","one":"1.0.0"}}"#,
+    );
+    project.write(
+        "package-lock.json",
+        r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"app","version":"1.0.0"}}}"#,
+    );
+    let two = project.dir.join("dep/node_modules/two");
+
+    project.nub_shared_store(&["install"]);
+    assert!(!two.exists(), "control: added after the install read it");
+    project.nub_shared_store(&["install"]);
+
+    assert!(two.exists(), "the next install installs it");
+}
+
 /// Yarn 1 installs from a yarn.lock that has no entry for a package's
 /// dependency: it resolves that one from the registry and leaves the lockfile
 /// as it was, under `--frozen-lockfile` too. A conversion writes the entry out.

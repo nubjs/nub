@@ -1,7 +1,7 @@
 use crate::FxHashMap;
 use crate::{
-    DependencyPolicy, MinimumReleaseAge, ReadPackageHook, ResolutionMode, ResolvedPackage,
-    Resolver, SupportedArchitectures, override_rule,
+    DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, ReadPackageHook, ResolutionMode,
+    ResolvedPackage, Resolver, SupportedArchitectures, override_rule,
 };
 use aube_registry::client::RegistryClient;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +49,7 @@ impl Resolver {
             npm_links: false,
             section_precedence: aube_lockfile::SectionPrecedence::default(),
             linked_directories: BTreeSet::new(),
+            linked_manifest_reader: None,
             workspace_members: BTreeMap::new(),
             vulnerable_ranges: BTreeMap::new(),
             git_shallow_hosts: Vec::new(),
@@ -104,6 +105,7 @@ impl Resolver {
                 npm_links: false,
                 section_precedence: aube_lockfile::SectionPrecedence::default(),
                 linked_directories: BTreeSet::new(),
+                linked_manifest_reader: None,
                 workspace_members: BTreeMap::new(),
                 vulnerable_ranges: BTreeMap::new(),
                 git_shallow_hosts: Vec::new(),
@@ -377,6 +379,13 @@ impl Resolver {
     /// an npm lockfile. See [`crate::npm_linked_directories`].
     pub fn with_npm_links(mut self, value: bool) -> Self {
         self.npm_links = value;
+        self
+    }
+
+    /// Read each linked directory's `package.json` with `read`, so the caller
+    /// can record the manifests the resolve was made from.
+    pub fn with_linked_manifest_reader(mut self, read: LinkedManifestReader) -> Self {
+        self.linked_manifest_reader = Some(read);
         self
     }
 

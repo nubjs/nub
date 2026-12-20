@@ -1226,6 +1226,9 @@ async fn run_inner(
                     .clone(),
                 package_extensions: &dependency_policy.package_extensions,
                 member_lockfiles,
+                read_manifest: &|path: &std::path::Path| {
+                    aube_manifest::PackageJson::from_path(path).ok()
+                },
             })? {
                 Ok(_) => {}
                 Err(aube_lockfile::Error::NotFound(_)) => {
@@ -1447,6 +1450,11 @@ async fn run_inner(
         eprintln!("Waiting for a store prune to finish...");
     });
 
+    // What the drift check and the resolver read of each directory an npm
+    // lockfile links: the state records the read the lockfile was made from.
+    let drift_reads = crate::state::ManifestLog::default();
+    let resolver_reads = crate::state::ManifestLog::default();
+    let read_for_drift = |path: &std::path::Path| drift_reads.read(path);
     let lockfile_result = resolve::select_lockfile_result(resolve::SelectLockfileInput {
         lockfile_enabled,
         mode,
@@ -1464,6 +1472,7 @@ async fn run_inner(
         effective_package_extensions_checksum,
         package_extensions: &dependency_policy.package_extensions,
         member_lockfiles,
+        read_manifest: &read_for_drift,
     })?;
     let local_drift_accepted = matches!(mode, FrozenMode::Frozen)
         && lockfile_result.as_ref().is_ok_and(|(graph, kind)| {
@@ -1476,6 +1485,7 @@ async fn run_inner(
                     manifests: &manifests,
                     ws_config: &ws_config_shared,
                     package_extensions: &dependency_policy.package_extensions,
+                    read_manifest: &read_for_drift,
                 },
             )
         });
@@ -2076,7 +2086,11 @@ async fn run_inner(
                 },
                 read_package_hook,
             )
-            .with_keep_importer_pins(matches!(mode, FrozenMode::Fix));
+            .with_keep_importer_pins(matches!(mode, FrozenMode::Fix))
+            .with_linked_manifest_reader({
+                let reads = resolver_reads.clone();
+                std::sync::Arc::new(move |path: &std::path::Path| reads.read(path))
+            });
 
             // Spawn the tarball fetch coordinator — it starts fetching as
             // packages arrive from the resolver, overlapping network I/O.
@@ -3434,6 +3448,12 @@ async fn run_inner(
         && (shared_workspace_lockfile || !has_workspace)
     {
         sync_package_manager_pin(&lockfile_dir, opts.network_mode).await;
+    }
+    for linked in graph.file_link_importers() {
+        let path = cwd.join(linked).join("package.json");
+        if let Some(read) = resolver_reads.get(&path).or_else(|| drift_reads.get(&path)) {
+            manifest_reads.entry(linked.to_string()).or_insert(read);
+        }
     }
     let finalized = finalize::run_finalize_phase(finalize::FinalizePhaseInput {
         cwd: &cwd,

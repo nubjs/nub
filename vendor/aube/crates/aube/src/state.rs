@@ -364,6 +364,33 @@ impl ManifestRead {
     }
 }
 
+/// The `package.json`s that one step of an install read, by path, each as that
+/// step first read it. An npm `file:` directory's manifest is read by the
+/// drift check and, when that finds drift, again by the resolver, and the state
+/// records the read the lockfile was made from.
+#[derive(Clone, Default)]
+pub struct ManifestLog(std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, ManifestRead>>>);
+
+impl ManifestLog {
+    pub fn read(&self, path: &Path) -> Option<aube_manifest::PackageJson> {
+        let (manifest, read) = crate::commands::read_manifest(path).ok()?;
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(path.to_path_buf())
+            .or_insert(read);
+        Some(manifest)
+    }
+
+    pub fn get(&self, path: &Path) -> Option<ManifestRead> {
+        let reads = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reads.get(path).cloned()
+    }
+}
+
 impl From<&InstallState> for FreshnessState {
     fn from(state: &InstallState) -> Self {
         Self {

@@ -81,13 +81,15 @@ impl LockfileGraph {
     /// `package.json` in its directory, the way a workspace member is
     /// compared against its own. No workspace lists these, so
     /// [`check_drift_workspace`](Self::check_drift_workspace) never reaches
-    /// them. Overrides are the root's, as for a member.
+    /// them. Overrides are the root's, as for a member. Each manifest is read
+    /// with `read`, which lets an install record what it compared.
     pub fn check_file_link_drift(
         &self,
         project_root: &std::path::Path,
         root_manifest: &aube_manifest::PackageJson,
         workspace_overrides: &BTreeMap<String, String>,
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
+        read: &(dyn Fn(&std::path::Path) -> Option<aube_manifest::PackageJson> + Sync),
     ) -> DriftStatus {
         let file_links = self.file_link_importers();
         if file_links.is_empty() {
@@ -100,9 +102,7 @@ impl LockfileGraph {
         root_manifest.resolve_override_refs(&mut effective);
         let no_members = std::collections::HashSet::new();
         for importer in file_links {
-            let Ok(manifest) = aube_manifest::PackageJson::from_path(
-                &project_root.join(importer).join("package.json"),
-            ) else {
+            let Some(manifest) = read(&project_root.join(importer).join("package.json")) else {
                 return DriftStatus::Stale {
                     reason: format!("{importer}/package.json can no longer be read"),
                 };

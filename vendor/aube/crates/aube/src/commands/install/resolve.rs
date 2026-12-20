@@ -191,12 +191,14 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         } else {
             None
         };
+    let read_manifest = |path: &Path| aube_manifest::PackageJson::from_path(path).ok();
     let local_project = LocalDriftProject {
         cwd,
         manifest,
         manifests,
         ws_config,
         package_extensions: &dependency_policy.package_extensions,
+        read_manifest: &read_manifest,
     };
     let fresh = !(force_resolve || revalidate_release_policy && matches!(mode, FrozenMode::Prefer))
         && matches!(
@@ -488,6 +490,8 @@ pub(super) struct SelectLockfileInput<'a> {
     /// Fold each workspace member's own lockfile into the parsed graph
     /// (`sharedWorkspaceLockfile=false`).
     pub member_lockfiles: bool,
+    /// See [`LocalDriftProject::read_manifest`].
+    pub read_manifest: &'a (dyn Fn(&Path) -> Option<aube_manifest::PackageJson> + Sync),
 }
 
 /// packageExtensions drift, gated on the embedder posture. Returns `Fresh`
@@ -513,6 +517,9 @@ pub(super) struct LocalDriftProject<'a> {
     pub ws_config: &'a aube_manifest::workspace::WorkspaceConfig,
     /// The extensions the resolver applies to each local package's manifest.
     pub package_extensions: &'a [aube_resolver::PackageExtension],
+    /// Reads the `package.json` of each directory an npm lockfile links, so the
+    /// install can record what it compared.
+    pub read_manifest: &'a (dyn Fn(&Path) -> Option<aube_manifest::PackageJson> + Sync),
 }
 
 /// Drift between a local package on disk and its locked entry. The importer
@@ -540,6 +547,7 @@ fn local_package_drift(
         manifests,
         ws_config,
         package_extensions,
+        read_manifest,
     } = *project;
     let npm = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
     if !npm
@@ -559,8 +567,13 @@ fn local_package_drift(
         return DriftStatus::Fresh;
     }
     if npm
-        && let stale @ DriftStatus::Stale { .. } =
-            graph.check_file_link_drift(cwd, manifest, &ws_config.overrides, &Default::default())
+        && let stale @ DriftStatus::Stale { .. } = graph.check_file_link_drift(
+            cwd,
+            manifest,
+            &ws_config.overrides,
+            &Default::default(),
+            read_manifest,
+        )
     {
         return stale;
     }
@@ -664,6 +677,7 @@ pub(super) fn select_lockfile_result(
         effective_package_extensions_checksum,
         package_extensions,
         member_lockfiles,
+        read_manifest,
     } = input;
     let local_project = LocalDriftProject {
         cwd,
@@ -671,6 +685,7 @@ pub(super) fn select_lockfile_result(
         manifests,
         ws_config,
         package_extensions,
+        read_manifest,
     };
     if !lockfile_enabled {
         tracing::debug!("lockfile=false: skipping lockfile parse, re-resolving");

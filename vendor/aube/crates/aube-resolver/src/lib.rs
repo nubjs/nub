@@ -111,6 +111,11 @@ use tokio::sync::mpsc;
 pub(crate) use aube_util::collections::FxMap as FxHashMap;
 pub(crate) use aube_util::collections::FxSet as FxHashSet;
 
+/// Reads a linked directory's `package.json`. See
+/// [`Resolver::with_linked_manifest_reader`].
+pub type LinkedManifestReader =
+    std::sync::Arc<dyn Fn(&std::path::Path) -> Option<aube_manifest::PackageJson> + Send + Sync>;
+
 /// BFS dependency resolver.
 pub struct Resolver {
     client: Arc<RegistryClient>,
@@ -212,6 +217,8 @@ pub struct Resolver {
     /// The `file:` directories a resolve links, project-relative, found from
     /// the importers when `npm_links` is set.
     linked_directories: BTreeSet<String>,
+    /// See [`Resolver::with_linked_manifest_reader`].
+    linked_manifest_reader: Option<LinkedManifestReader>,
     /// Each workspace member's name and directory. An npm root links a
     /// member's name to the member, whatever section declares it and with
     /// whatever specifier. Set by each resolve from its importers and
