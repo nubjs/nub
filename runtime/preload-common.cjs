@@ -350,7 +350,9 @@ function armFacadeHooks(register, core) {
       MapPrototypeDelete(facadesPending, url);
       if (!result || result.format !== "commonjs" || result.source == null) return result;
       const facade = core.forImport(url, { format: "commonjs", source: compiled });
-      if (facade.format !== "module") return result;
+      // As in nub's load hook: the CommonJS loader runs a compiled file, whichever
+      // thread its source came from.
+      if (facade.format !== "module") return { ...result, format: "commonjs-sync" };
       MapPrototypeSet(requireSources, url, result.source);
       return facade;
     },
@@ -438,11 +440,14 @@ function installUserAsyncLoaderDetector() {
     // user's. (registerLoaderWorker — nub's only register caller — is the compat /
     // require(esm)-off path, which does not run the fast-tier sync load hook that
     // performs the commonjs-sync relabel, so a false positive there is harmless.)
+    const result = ReflectApply(orig, this, args);
     __userAsyncLoaderRegistered = true;
-    return ReflectApply(orig, this, args);
+    return result;
   };
   wrapped.__nubAsyncWrapped = true;
   try { module_.register = wrapped; } catch {}
+  // A user's `import { register } from "node:module"` reads the live binding.
+  try { module_.syncBuiltinESMExports(); } catch {}
 }
 
 // Did the process start with a CLI flag that registers a user async ESM loader?
@@ -841,6 +846,10 @@ function registerFirstInHookThread(core, data) {
     if (failure !== null) throw failure.err;
     return hooks.resolve(specifier, context, nextResolve);
   };
+  // CommonJS Nub compiled goes to this thread's loader as `commonjs-sync`, which runs
+  // it with the CommonJS loader. A load the main thread's hooks asked for
+  // (`core.MAIN_THREAD_LOAD`) runs there and is handed to that loader there, so the user's
+  // hooks see it as `commonjs`, as a `registerHooks` hook does.
   const load = async (url, context, nextLoad) => {
     if (failure !== null) throw failure.err;
     let passed = false;
@@ -848,7 +857,8 @@ function registerFirstInHookThread(core, data) {
       passed = true;
       return ReflectApply(nextLoad, undefined, args);
     });
-    return !passed && result?.format === "commonjs" ? { ...result, format: "commonjs-sync" } : result;
+    if (passed || result?.format !== "commonjs" || context?.[core.MAIN_THREAD_LOAD] !== undefined) return result;
+    return { ...result, format: "commonjs-sync" };
   };
   globalThis[HOOK_THREAD_HOOKS] = { resolve, load, ready };
   withoutRegisterDeprecation(() => ReflectApply(module_.register, module_, [HOOK_THREAD_MODULE]));
@@ -1206,6 +1216,19 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
   installUserAsyncLoaderDetector();
   const { resolveUtilRateFacade } = require("./util/rate.cjs");
 
+  // A user's `module.register` hooks run beneath these hooks from Node 24.12 and 25.2,
+  // whose default step asks them synchronously; before then that step is a stub that
+  // throws (`isAsyncLoaderSyncStub`). A `--loader` registers without the wrapped
+  // `module.register`, so its flag counts too.
+  const asyncHooksReachable = !nodeHookComposeBroken();
+  let loaderFlag;
+  function asyncHooksBelow() {
+    if (!asyncHooksReachable) return false;
+    loaderFlag ??= core.loaderFlagPresent();
+    return __userAsyncLoaderRegistered || loaderFlag;
+  }
+  const textOf = (source) => (typeof source === "string" ? source : new TextDecoder().decode(source));
+
   function resolve(specifier, context, nextResolve) {
     // The fetch-handler pass tells the entry's own load from a preload's import of
     // the same file by Node resolving it first as the main, with no parent.
@@ -1222,8 +1245,15 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     // Node's default step, with the parent module and any `require.resolve` options;
     // this hook sees only the parent's URL. The hook keeps it under PnP, and where no
     // such patch is installed (the runner's `/esm` entry).
+    //
+    // An import goes to the user's `module.register` hooks first where Node can run them
+    // from here, as its load does (`transpiled`): Nub's own resolution runs beneath
+    // theirs in the hook thread, so they see the specifier as written and can answer
+    // it. What Nub owns outright, its runtime's own imports, the helpers compiled output
+    // imports and a replaced package, is answered here.
+    const beneathUserHooks = !fromRequire && asyncHooksBelow();
     const r = core.resolveSpec(specifier, context.parentURL, fromRequire,
-      fromRequire && nodeFirst && !process.versions.pnp);
+      beneathUserHooks || (fromRequire && nodeFirst && !process.versions.pnp));
     if (r && !r.redirect) return r;
     const nextContext = core.nextResolveContext(context);
     // Yarn PnP (ESM): PnP doesn't patch the ESM loader, so `import` of a PnP dep must
@@ -1263,6 +1293,11 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       if (isAsyncLoaderSyncStub(err)) {
         const fallback = resolveViaParentRequire(specifier, context.parentURL);
         if (fallback) return fallback;
+      }
+      // A hook thread that runs no Nub hooks of its own found nothing Nub would add.
+      if (beneathUserHooks && err && err.code === "ERR_MODULE_NOT_FOUND") {
+        const own = core.resolveSpec(specifier, context.parentURL);
+        if (own && !own.redirect) return own;
       }
       // An unbuilt workspace package's source, answered only by the outermost layer
       // (see `outDirPending`). A `require()` recorded it in the `_resolveFilename`
@@ -1362,14 +1397,61 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
   // source, and an import gets the facade that loads it there (transform-core
   // `commonJsFacade`), made above a user's hooks where there are any
   // (`armFacadeHooks`).
-  function transpiled(url, ext, context) {
-    const result = core.loadTranspile(url, ext);
-    if (context && context.importAttributes === undefined) return result;
-    if (facadeHooks !== null && result && result.format === "commonjs" && typeof result.source === "string") {
+  //
+  // An import goes through the user's `module.register` hooks first, as it would
+  // without Nub, wherever Node can run them from here (`asyncHooksBelow`). Nub's
+  // own hooks sit beneath theirs in the hook thread (`registerFirstInHookThread`) and
+  // compile the file there, so their hooks see Nub's output, as a `registerHooks` hook
+  // does, and what they return is what runs: the facade's `require()` of the file gets
+  // it (`requireSources`). A `require()` stays in Node's CommonJS loader, which asks no
+  // `module.register` hook, as with `tsc`'s output. Plain Node's own type stripping
+  // sends a CommonJS file's `require()` calls through those hooks, and an
+  // import-in-the-middle 1.x hook then hands `require("express")` back as a namespace.
+  function transpiled(url, ext, context, nextLoad) {
+    if (context && context.importAttributes === undefined) {
+      const kept = MapPrototypeGet(requireSources, url);
+      if (kept === undefined) return core.loadTranspile(url, ext);
+      MapPrototypeDelete(requireSources, url);
+      return { format: "commonjs", source: kept, responseURL: url, shortCircuit: true };
+    }
+    const viaHooks = asyncHooksBelow();
+    const result = viaHooks ? fromAsyncLoadHooks(url, ext, context, nextLoad) : core.loadTranspile(url, ext);
+    if (!result || result.format !== "commonjs" || typeof result.source !== "string") return result;
+    if (facadeHooks !== null) {
       MapPrototypeSet(facadesPending, url, result.source);
       return result;
     }
-    return core.forImport(url, result);
+    const facade = core.forImport(url, result);
+    // With its source, Node runs a `commonjs` file in the ES module loader, whose
+    // `require()` sends its loads through every `module.register` hook, has no
+    // `.cache` on Node 22, 24.12 and earlier, and 25, and on 22.15 answers a file another
+    // import already loaded with an empty `module.exports` (22.20 does not);
+    // `commonjs-sync` hands it to the CommonJS loader, as Node runs `tsc`'s output.
+    if (facade === result) return { ...result, format: "commonjs-sync" };
+    if (viaHooks && !module_._cache[fileURLToPath(url)]?.loaded) MapPrototypeSet(requireSources, url, result.source);
+    return facade;
+  }
+
+  // The file as the `module.register` hooks returned it. Nub's hooks in the hook thread
+  // compile it beneath the user's; TypeScript coming back means they never saw it, so
+  // it compiles here.
+  function fromAsyncLoadHooks(url, ext, context, nextLoad) {
+    const answer = nextLoad(url, { ...context, [core.MAIN_THREAD_LOAD]: { commonJsEmit } });
+    const format = answer?.format;
+    if (format === "commonjs" || format === "commonjs-sync") {
+      // A hook that drops the source leaves Node to read the file, which for a file
+      // Nub compiles means Nub's compile.
+      if (answer.source == null) {
+        const own = core.loadTranspile(url, ext);
+        return own.format === "commonjs" ? own : answer;
+      }
+      return { format: "commonjs", source: textOf(answer.source), responseURL: url, shortCircuit: true };
+    }
+    if (answer == null || answer.source == null) return answer;
+    if (format === "module-typescript" || format === "commonjs-typescript" || format === "typescript") {
+      return core.loadTranspile(url, ext, textOf(answer.source));
+    }
+    return answer;
   }
 
   function loadInner(url, context, nextLoad) {
@@ -1465,7 +1547,7 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     // the resolve hook is intended and stays — only this load-time transpile is
     // gated.)
     if (SetPrototypeHas(core.TRANSPILE_EXTS, ext) && !core.isDependency(url)) {
-      return transpiled(url, ext, context);
+      return transpiled(url, ext, context, nextLoad);
     }
     // Project-source plain JS (`.js`/`.mjs`/`.cjs`): transpile ONLY when it carries
     // transformable syntax. A no-op plain-JS file returns null here and falls through

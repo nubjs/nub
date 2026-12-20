@@ -113,7 +113,7 @@ function __getBuiltin(id) {
 // `let` (not `const`) because on the floor they are filled on first hook use rather
 // than at module eval — see the lazy-vs-eager note above.
 let createRequire, __require, module, readFileSync, writeFileSync, mkdirSync, statSync, realpathSync;
-let fileURLToPath, pathToFileURL, join, dirname, isAbsolute, pathRelative, pathSep;
+let fileURLToPath, pathToFileURL, join, dirname, isAbsolute, pathRelative, pathResolve, pathSep;
 // Node's option grammar (runtime/node-options.cjs), shared with the CommonJS preloads.
 // Required with the builtins, before any user hook exists, and never imported: this
 // module's static graph stays empty (see above). The symlink flags are read then too.
@@ -152,7 +152,7 @@ function __ensureBuiltins() {
   module = __getBuiltin("node:module");
   ({ readFileSync, writeFileSync, mkdirSync, statSync, realpathSync } = __getBuiltin("node:fs"));
   ({ fileURLToPath, pathToFileURL } = __getBuiltin("node:url"));
-  ({ join, dirname, isAbsolute, relative: pathRelative, sep: pathSep } = __getBuiltin("node:path"));
+  ({ join, dirname, isAbsolute, relative: pathRelative, resolve: pathResolve, sep: pathSep } = __getBuiltin("node:path"));
   nodeOptions = __require("./node-options.cjs");
   const startupArgs = nodeOptions.startupArgs();
   preserveSymlinksAll = nodeOptions.optionEnabled(startupArgs, "--preserve-symlinks",
@@ -1327,7 +1327,7 @@ export function moduleFormatFor(ext, pkgType, filePath, source) {
 // (`hasDecorators`) — instead of `moduleFormatFor` + `hasDecoratorSyntax` each
 // parsing the same source. On a short-circuit (`info` null) no parse happened, so
 // the decorator guard runs its own single parse: still ≤1 detect per file.
-function moduleFormatWithInfo(ext, pkgType, filePath, source) {
+function moduleFormatWithInfo(ext, pkgType, filePath, source, emitOn = commonJsEmit) {
   if (ext === ".mts" || ext === ".mjs") return { format: "module", info: null };
   if (ext === ".cts") {
     // `tsc` compiles a `.cts` file's `import`/`export` to the CommonJS its extension
@@ -1342,7 +1342,7 @@ function moduleFormatWithInfo(ext, pkgType, filePath, source) {
   }
   if (ext === ".cjs") return { format: "commonjs", info: null };
   if (pkgType === "module") return { format: "module", info: null };
-  if (tsconfigEmitsCommonJs(ext, pkgType, filePath)) {
+  if (tsconfigEmitsCommonJs(ext, pkgType, filePath, emitOn)) {
     // What CommonJS cannot express (top-level `await`, `import.meta`, import
     // phases) runs as an ES module, as it did before the CommonJS emit existed,
     // rather than failing to compile.
@@ -1363,8 +1363,8 @@ function moduleFormatWithInfo(ext, pkgType, filePath, source) {
 // `"type": "commonjs"`, where Node would refuse the `import` outright. `.mts` and
 // `.cts` keep their extension's format, and `node16`/`nodenext` keep Node's rules.
 // A `.cts` file's own `import`/`export` compile the same way on every tier.
-function tsconfigEmitsCommonJs(ext, pkgType, filePath) {
-  if (!commonJsEmit || (ext !== ".ts" && ext !== ".tsx") || pkgType === "module") return false;
+function tsconfigEmitsCommonJs(ext, pkgType, filePath, emitOn = commonJsEmit) {
+  if (!emitOn || (ext !== ".ts" && ext !== ".tsx") || pkgType === "module") return false;
   const module_ = getTsconfigForDir(dirname(filePath)).compilerOptions?.module;
   return typeof module_ === "string" && module_.toLowerCase() === "commonjs";
 }
@@ -1378,6 +1378,12 @@ let commonJsEmit = false;
 export function setCommonJsEmit(on) {
   commonJsEmit = on;
 }
+
+// Set on the context of a load the main thread's hooks ask Node's hook thread for,
+// as `{ commonJsEmit }`: Nub's hooks there compile the file for the main thread, so
+// with its emit setting rather than their own thread's, which is off. A symbol would
+// not survive the trip between threads.
+export const MAIN_THREAD_LOAD = "__nubMainThreadLoad";
 
 // The same question for a load hook holding only a URL: is this file's output the
 // CommonJS emit? Decided by the same `moduleFormatWithInfo` call loadTranspile makes.
@@ -1419,17 +1425,21 @@ export function emitsCommonJs(url) {
 // of it, inside that graph, would be a cycle Node refuses.
 export const COMMONJS_LOADER = "nub.loadCommonJs";
 export const MANIFEST_PREFIX = "//# nubCjsExports=";
-export function commonJsFacade(url, code) {
-  __ensureBuiltins();
+function readManifest(code) {
   const at = code.lastIndexOf(MANIFEST_PREFIX);
   if (at < 0) return null;
   const end = code.indexOf("\n", at);
-  let manifest;
   try {
-    manifest = JSON.parse(code.slice(at + MANIFEST_PREFIX.length, end < 0 ? code.length : end));
+    return JSON.parse(code.slice(at + MANIFEST_PREFIX.length, end < 0 ? code.length : end));
   } catch {
     return null;
   }
+}
+
+export function commonJsFacade(url, code) {
+  __ensureBuiltins();
+  const manifest = readManifest(code);
+  if (manifest === null) return null;
   const filePath = fileURLToPath(url);
   const loadFile = facadeLoad(filePath);
   const stars = manifest.assign ? [] : manifest.stars.map((source) => starTarget(source, filePath)).filter(Boolean);
@@ -1448,7 +1458,7 @@ export function commonJsFacade(url, code) {
   if (cts || manifest.assign) lines.push("export default m;");
   if (marker) lines.push('export { m as "module.exports" };');
   if (manifest.assign) return lines.join("\n");
-  const names = manifest.names.filter(
+  const names = [...new Set([...manifest.names, ...compiledStarNames(after, new Set([url]))])].filter(
     (name) => typeof name === "string" && !(cts && name === "default") && !(marker && name === "module.exports"),
   );
   // The emit's own `__esModule` marker, which Node finds in `tsc`'s output too.
@@ -1462,6 +1472,35 @@ export function commonJsFacade(url, code) {
   });
   for (const target of after) lines.push(`export * from ${JSON.stringify(target)};`);
   return lines.join("\n");
+}
+
+// The names CommonJS star sources Nub compiles forward, theirs and their own CommonJS
+// star sources', as Node's export scanner finds them in `tsc`'s output. The facade
+// exports each one itself, read from `module.exports`, where `__exportStar` kept the
+// first source's value: two `export *` of one name would leave it out as ambiguous.
+// Any other star source keeps its `export *`.
+function compiledStarNames(targets, seen) {
+  const names = [];
+  for (const target of targets) {
+    if (seen.has(target)) continue;
+    seen.add(target);
+    const ext = extname(target);
+    if (!isFileUrl(target) || isDependency(target) || !TRANSPILE_EXTS.has(ext)) continue;
+    let manifest = null;
+    try {
+      const result = loadTranspile(target, ext);
+      if (result.format === "commonjs" && typeof result.source === "string") manifest = readManifest(result.source);
+    } catch {}
+    if (manifest === null) continue;
+    for (const name of manifest.names) {
+      if (name !== "default" && name !== "__esModule" && name !== "module.exports") names.push(name);
+    }
+    if (manifest.assign) continue;
+    const file = fileURLToPath(target);
+    const stars = manifest.stars.map((source) => starTarget(source, file)).filter(Boolean);
+    names.push(...compiledStarNames(stars.filter((star) => !runsAsEsModule(star)), seen));
+  }
+  return names;
 }
 
 function facadeLoad(filePath) {
@@ -1603,10 +1642,9 @@ let cacheDir = null;
 let cacheDirResolved = false;
 // nub's cache ROOT (`<cache>/nub`), computed WITHOUT creating anything, so the
 // sweep-due probe and the compile-cache check can name a directory without a
-// mkdir side effect on every startup.
+// mkdir side effect on every startup. The launcher's rule, in cache-root.cjs.
 function cacheRoot() {
-  const base = process.env.XDG_CACHE_HOME || (process.env.HOME ? join(process.env.HOME, ".cache") : null);
-  return base ? join(base, "nub") : null;
+  return __require("./cache-root.cjs").nubCacheRoot();
 }
 function getCacheDir() {
   if (cacheDirResolved) return cacheDir;
@@ -1675,7 +1713,12 @@ export function maybeSweepCache() {
   const root = cacheRoot();
   const ownCompileCache = root ? join(root, "v8-compile-cache") : null;
   const inUse = process.env.NODE_COMPILE_CACHE || process.env.__NUB_AUGMENTED_NODE_COMPILE_CACHE;
-  const compileDir = ownCompileCache && inUse === ownCompileCache ? ownCompileCache : null;
+  // Compared resolved, and without case on Windows: the launcher's `PathBuf::join`
+  // keeps a separator the user wrote (`C:/cache\nub`) where `join` normalizes it.
+  const same = (a, b) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  const compileDir = ownCompileCache && inUse && same(pathResolve(inUse), pathResolve(ownCompileCache))
+    ? ownCompileCache
+    : null;
   import("./cache-evict.mjs")
     .then((m) => {
       // Below Node 22.3 the module cannot reach `process.getBuiltinModule`; hand it
@@ -1852,7 +1895,7 @@ function compilerMissingError(filePath) {
   return err;
 }
 
-export function loadTranspile(url, ext, source) {
+export function loadTranspile(url, ext, source, emitOn = commonJsEmit) {
   __ensureBuiltins();
   const filePath = fileURLToPath(url);
   source ??= readFileSync(filePath, "utf8");
@@ -1868,7 +1911,7 @@ export function loadTranspile(url, ext, source) {
   // ONE detectModuleInfo parse for both the format decision and the decorator
   // guard below: `moduleInfo` is the parsed ModuleInfo when the format needed a
   // parse (ambiguous ext, no explicit `type`), else null (a no-parse short-circuit).
-  const { format, info: moduleInfo, emit } = moduleFormatWithInfo(ext, pkgType, filePath, source);
+  const { format, info: moduleInfo, emit } = moduleFormatWithInfo(ext, pkgType, filePath, source, emitOn);
 
   const lang = langFor(ext);
   const cjs = emit

@@ -266,7 +266,7 @@ function makeAsyncHooks(core) {
       // native call (nub's addon), available on every supported Node — no parser
       // warm-up needed (the old `await ensureParser()` for the ESM-only oxc-parser
       // is gone with the package).
-      const result = loadTranspile(url, ext);
+      const result = loadTranspile(url, ext, undefined, context?.[core.MAIN_THREAD_LOAD]?.commonJsEmit);
       if (!classicRequire || result?.format !== "commonjs") return result;
       // A CommonJS file runs in Node's CommonJS loader, never from source in the ES
       // module loader, whose `require()` sends every load back through this worker with

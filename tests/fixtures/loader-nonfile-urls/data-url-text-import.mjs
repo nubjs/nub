@@ -3,8 +3,7 @@
 // On a Node without the feature, report SKIP and exit 0.
 let supported = false;
 try {
-  supported = process.allowedNodeEnvironmentFlags.has("--experimental-import-text") ||
-    process.versions.node.split(".").map(Number)[0] >= 25;
+  supported = process.allowedNodeEnvironmentFlags.has("--experimental-import-text");
 } catch {}
 if (!supported) {
   console.log("SKIP no import-text on this Node");

@@ -1,0 +1,181 @@
+//! A user's `module.register` hooks see the TypeScript Nub compiles, and what they return
+//! is what runs. From Node 24.12 and 25.2 Nub's in-thread hooks can ask them
+//! synchronously, and they did not: an import resolved and compiled before the user's
+//! hooks were asked, so a hook that rewrote, mocked or redirected a project file had no
+//! effect. Nub's own hooks now run beneath theirs, in the hook thread, as they do in the
+//! loader worker on older releases. A `require()` from compiled CommonJS still reaches no
+//! `module.register` hook, as with `tsc`'s output: plain Node sends a type-stripped
+//! CommonJS file's `require()` calls through them, and import-in-the-middle 1.x then hands
+//! a required package back as a namespace object.
+//!
+//! Each leg runs on the Node on `PATH` and on the pinned Node 26.5.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn write(root: &Path, name: &str, body: &str) {
+    std::fs::write(root.join(name), body).unwrap();
+}
+
+/// `program` with `node_dir` first on `PATH`, as a user's Node would be found.
+fn run(program: &Path, node_dir: Option<&Path>, root: &Path, args: &[&str]) -> Output {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(root)
+        .env("XDG_CACHE_HOME", root.join(".cache"))
+        .env_remove("NODE_COMPAT")
+        .env_remove("NODE_OPTIONS")
+        .env_remove("__NUB_RUNTIME_CONFIG");
+    if let Some(dir) = node_dir {
+        let mut path = vec![dir.to_path_buf()];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let path: OsString = std::env::join_paths(path).unwrap();
+        command.env("PATH", path);
+    }
+    command.output().unwrap()
+}
+
+/// The Node on `PATH`, then the pinned Node 26.5 when CI provides it.
+fn nodes() -> Vec<(String, Option<PathBuf>)> {
+    let mut nodes = vec![("PATH node".to_string(), None)];
+    match std::env::var_os("TEST_NODE_BIN_26_5_0") {
+        Some(dir) => nodes.push(("TEST_NODE_BIN_26_5_0".to_string(), Some(PathBuf::from(dir)))),
+        None => eprintln!("skipping the TEST_NODE_BIN_26_5_0 leg: it is not set"),
+    }
+    nodes
+}
+
+fn node_version(node: &Path) -> [u32; 2] {
+    let out = Command::new(node)
+        .args(["-p", "process.versions.node"])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut parts = text.trim().split('.').map(|p| p.parse::<u32>().unwrap());
+    [parts.next().unwrap(), parts.next().unwrap()]
+}
+
+/// `hook.mjs` sends `swap.ts` to a module of its own and rewrites every quoted `typed` in
+/// the project's sources to `edited`. `main.ts` imports an ES module, the file the hook
+/// swaps, a `.cts` file Nub compiles to CommonJS, an extensionless specifier only Nub
+/// resolves, and a `.ts` file under `"module": "commonjs"`, which must still compile to
+/// CommonJS when the hook thread compiles it. `main.cts` requires a `.cts` file.
+fn fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "package.json", r#"{"type":"module"}"#);
+    write(
+        root,
+        "hook.mjs",
+        r#"import { register } from "node:module";
+register("data:text/javascript," + encodeURIComponent(`
+export async function resolve(specifier, context, next) {
+  const result = await next(specifier, context);
+  return result.url.endsWith("/swap.ts") ? { url: "data:text/javascript,export const swap = 'swapped'", shortCircuit: true } : result;
+}
+export async function load(url, context, next) {
+  const result = await next(url, context);
+  if (!url.startsWith("file:") || result.source == null) return result;
+  const text = typeof result.source === "string" ? result.source : new TextDecoder().decode(result.source);
+  return { ...result, source: text.replace(/(["'])typed\\1/g, "$1edited$1") };
+}`));
+"#,
+    );
+    write(
+        root,
+        "main.ts",
+        "import { y } from './y.ts';\nimport { swap } from './swap.ts';\nimport { v } from './f.cts';\nimport { w } from './w';\nimport { c } from './cjs/c.ts';\nconst own: string = 'typed';\nconsole.log(own, y, swap, v, w, c);\n",
+    );
+    write(root, "y.ts", "export const y: string = 'typed';\n");
+    write(root, "swap.ts", "export const swap: string = 'real';\n");
+    write(root, "f.cts", "export const v: string = 'typed';\n");
+    write(root, "w.ts", "export const w: string = 'typed';\n");
+    std::fs::create_dir(root.join("cjs")).unwrap();
+    write(root, "cjs/package.json", "{}");
+    write(
+        root,
+        "cjs/tsconfig.json",
+        r#"{"compilerOptions":{"module":"commonjs"}}"#,
+    );
+    write(
+        root,
+        "cjs/c.ts",
+        "export const c: string = typeof __dirname + ' ' + 'typed';\n",
+    );
+    write(
+        root,
+        "main.cts",
+        "const own: string = 'typed';\nconsole.log(own, require('./dep.cts'));\n",
+    );
+    write(
+        root,
+        "dep.cts",
+        "const dep: string = 'typed';\nmodule.exports = dep;\n",
+    );
+    dir
+}
+
+#[test]
+fn a_users_register_hooks_see_the_typescript_nub_compiles() {
+    let dir = fixture();
+    let root = dir.path();
+    let nub = PathBuf::from(env!("CARGO_BIN_EXE_nub"));
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let runner = format!(
+        "--require={}",
+        runtime.join("loader-register.cjs").display()
+    );
+    for (name, node_dir) in nodes() {
+        let node = node_dir
+            .as_ref()
+            .map_or(PathBuf::from("node"), |dir| dir.join("node"));
+        let [major, minor] = node_version(&node);
+        if major < 24 || (major == 24 && minor < 12) || (major == 25 && minor < 2) {
+            eprintln!(
+                "skipping the {name} leg: Node {major}.{minor} puts Nub's hooks in a loader worker beside a user's --import"
+            );
+            continue;
+        }
+        for (entry, expected) in [
+            (
+                "main.ts",
+                "edited edited swapped edited edited string edited\n",
+            ),
+            ("main.cts", "edited typed\n"),
+        ] {
+            let legs = [
+                (
+                    "nub",
+                    run(
+                        &nub,
+                        node_dir.as_deref(),
+                        root,
+                        &["--import", "./hook.mjs", entry],
+                    ),
+                ),
+                (
+                    "the standalone runner",
+                    run(
+                        &node,
+                        None,
+                        root,
+                        &[&runner, "--import", "./hook.mjs", entry],
+                    ),
+                ),
+            ];
+            for (how, out) in legs {
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout),
+                    expected,
+                    "{name}, {how}, {entry}: stderr: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+}

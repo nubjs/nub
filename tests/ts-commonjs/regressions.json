@@ -2008,6 +2008,39 @@
         "main.cjs"
       ],
       "stdout": "require import\nrequire require"
+    },
+    {
+      "name": "an ES module imports two .cts files, one requiring the other, and a third reading require.cache",
+      "files": {
+        "package.json": "{}",
+        "c.cts": "const { y } = require(\"./d.cts\");\nexports.x = (y as number) + 1;\n",
+        "d.cts": "const y: number = 41;\nmodule.exports = { y };\n",
+        "rc.cts": "module.exports = typeof require.cache;\n",
+        "main.mts": "import c from \"./c.cts\";\nimport d from \"./d.cts\";\nimport rc from \"./rc.cts\";\nconsole.log(c.x, d.y, rc);\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "42 41 object",
+      "since": "22.15.0",
+      "nodes": [
+        "24.8.0"
+      ]
+    },
+    {
+      "name": "an ES module imports a name two compiled export * sources share and gets the first one's",
+      "files": {
+        "package.json": "{}",
+        "a.cts": "export const x: string = \"a\";\nexport const onlyA = 1;\n",
+        "b.cts": "export const x: string = \"b\";\nexport const onlyB = 2;\n",
+        "barrel.cts": "export * from \"./a.cts\";\nexport * from \"./b.cts\";\nexport const own: number = 1;\n",
+        "main.mjs": "import { x, onlyA, onlyB, own } from \"./barrel.cts\";\nconsole.log(x, onlyA, onlyB, own);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "a 1 2 1",
+      "since": "22.15.0"
     }
 ]
 }
