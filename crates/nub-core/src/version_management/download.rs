@@ -44,12 +44,12 @@ impl Auth {
 }
 
 /// Bounded retry for transient transport failures (connection reset mid-stream,
-/// 5xx, timeout). Refusals and integrity mismatches are NOT transient and fail on the
-/// first attempt. Three total attempts with brief linear backoff is enough to
-/// ride out a flaky proxy / a registry hiccup without turning a hard failure into
-/// a multi-minute hang.
+/// DNS, 5xx, timeout). Refusals and integrity mismatches are NOT transient and fail
+/// on the first attempt. Three attempts, 1s then 2s apart — the schedule install.sh
+/// and install.ps1 use — so a hard failure still surfaces in seconds. A 400ms base
+/// gave up after 1.2s, which a macOS CI runner's DNS miss for nodejs.org outlasted.
 const MAX_ATTEMPTS: u32 = 3;
-const RETRY_BACKOFF: Duration = Duration::from_millis(400);
+const RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
 /// How long a connection may send nothing before it counts as dead and the
 /// attempt fails. The limit is on silence, never on total time: a slow download
@@ -922,6 +922,27 @@ not-a-valid-hash  node-v22.13.0-win-x64.zip
         file.map_err(|e| e.error).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"complete");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_connection_outage_shorter_than_the_backoff_is_ridden_out() {
+        // A closed port fails the way an unresolvable host does, as a connect
+        // error, so it rides the same retries. It opens 1.5s in, after a 400ms
+        // base has spent all three attempts.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            let listener = std::net::TcpListener::bind(addr).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0u8; 4096]);
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+        });
+        let body = fetch_text(&format!("http://{addr}/file"));
+        assert_eq!(body.unwrap(), "ok");
     }
 
     /// Answer one connection with each of `responses`, then stop listening.
