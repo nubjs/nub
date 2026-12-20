@@ -52,6 +52,7 @@ const {
   SetPrototypeHas,
   SharedArrayBuffer,
   String,
+  StringPrototypeIncludes,
   StringPrototypeReplace,
   StringPrototypeReplaceAll,
   StringPrototypeSplit,
@@ -1253,6 +1254,9 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     loaderFlag ??= core.loaderFlagPresent();
     return loaderFlag || (hookThreadArmed ? __userAsyncLoaderRegistered : nubBeneath);
   }
+  // Nothing of Nub's runs beneath a `--loader` here: none in the hook thread, and the
+  // one `registerBeneathUserHooks` adds sits under a later `register()`, not the loader.
+  const loaderOverNothing = () => !hookThreadArmed && loaderFlag === true && !nubBeneath;
   installUserHookDetector(core);
   installUserAsyncLoaderDetector(hookThreadArmed || !asyncHooksReachable ? null : (register) => {
     registerBeneathUserHooks(register);
@@ -1310,6 +1314,18 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       // parent: Node's CommonJS resolver ignores a `parentURL` passed here.
       if (r && !fromRequire) {
         const hit = core.resolveRedirect(r.redirect, nextContext, nextResolve);
+        if (hit) return hit;
+      }
+      // A tsconfig `paths` or `baseUrl` alias of a bare specifier Node also resolves,
+      // to an installed package of that name, never reaches the fallback for a miss
+      // below. With no Nub hook beneath a `--loader` to apply it, the alias goes down
+      // the chain in the specifier's place, as tsx's hooks, registered after a loader,
+      // hand it on: the loader sees where it points and can still answer that.
+      if (beneathUserHooks && loaderOverNothing() && isBareSpecifier(specifier)) {
+        const own = core.resolveSpec(specifier, context.parentURL);
+        const hit = own === null ? null
+          : own.redirect ? core.resolveRedirect(own.redirect, nextContext, nextResolve)
+          : nextResolve(own.url, nextContext);
         if (hit) return hit;
       }
       if (!fromRequire) {
@@ -3623,6 +3639,13 @@ const URL_SPECIFIER = /^[a-zA-Z][a-zA-Z\d+.-]+:/;
 
 function errorCode(error) {
   return error !== null && typeof error === "object" ? error.code : undefined;
+}
+
+// A specifier Node looks up in `node_modules` or a package's `imports`: neither a
+// relative or absolute path nor a URL.
+function isBareSpecifier(specifier) {
+  const c = specifier[0];
+  return c !== "." && c !== "/" && c !== "\\" && !StringPrototypeIncludes(specifier, ":");
 }
 
 // What Node's resolver throws for a specifier Nub's own resolution can still answer.
