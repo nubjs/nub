@@ -503,7 +503,7 @@ pub fn resolve_dep_edge(name: &str, tail: &str, contains: impl Fn(&str) -> bool)
 /// Returns `None` for any specifier that doesn't look like a git URL,
 /// so the caller can fall through to other protocol parsers.
 pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<String>)> {
-    let (body, committish, subpath) = match spec.find('#') {
+    let (body, mut committish, subpath) = match spec.find('#') {
         Some(idx) => {
             let (c, s) = parse_git_fragment(&spec[idx + 1..]);
             (&spec[..idx], c, s)
@@ -523,13 +523,18 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
     } else if let Some(scp) = parse_scp_url(body) {
         scp
     } else if let Some(path) = body.strip_prefix("github:") {
-        format!("https://github.com/{path}.git")
+        format!("https://github.com/{}.git", strip_dot_git(path))
     } else if let Some(path) = body.strip_prefix("gitlab:") {
-        format!("https://gitlab.com/{path}.git")
+        format!("https://gitlab.com/{}.git", strip_dot_git(path))
     } else if let Some(path) = body.strip_prefix("bitbucket:") {
-        format!("https://bitbucket.org/{path}.git")
+        format!("https://bitbucket.org/{}.git", strip_dot_git(path))
     } else if is_bare_transport && body.ends_with(".git") {
         body.to_string()
+    } else if let Some((url, tree_ref)) = hosted_web_git_url(body) {
+        if committish.is_none() {
+            committish = tree_ref;
+        }
+        url
     } else if is_bare_transport
         && committish
             .as_deref()
@@ -544,7 +549,7 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
         // npm/pnpm bare GitHub shorthand: `user/repo` expands to
         // `github:user/repo`. Placed last so all explicit URL/scheme
         // forms above shadow it.
-        format!("https://github.com/{body}.git")
+        format!("https://github.com/{}.git", strip_dot_git(body))
     } else {
         return None;
     };
@@ -553,6 +558,62 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
         committish,
         subpath,
     ))
+}
+
+fn strip_dot_git(path: &str) -> &str {
+    path.strip_suffix(".git").unwrap_or(path)
+}
+
+/// pnpm reads an `http(s)://` URL on GitHub, GitLab or Bitbucket through
+/// hosted-git-info, so a repository's web address with no `.git` is a git
+/// dependency, not a tarball. Each host's `extract` rule is mirrored:
+/// GitHub takes `/<user>/<repo>[/tree/<ref>]` over https or http, GitLab
+/// `/<group>[/<subgroup>…]/<repo>` without `/-/` or `/archive.tar.gz`, and
+/// Bitbucket `/<user>/<repo>` without a `/get/` archive, both over https only.
+/// Anything else (`/tarball/…`, `/archive/…`, codeload) stays a tarball.
+/// Returns the clone URL and, for GitHub's `/tree/<ref>`, that ref.
+fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
+    let (rest, https) = match body.strip_prefix("https://") {
+        Some(rest) => (rest, true),
+        None => (body.strip_prefix("http://")?, false),
+    };
+    let (host, path) = rest.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let path = path.split_once('?').map_or(path, |(p, _)| p);
+    let (domain, owner, repo, tree_ref) = match host {
+        "github.com" => {
+            let mut segs = path.split('/');
+            let (owner, repo) = (segs.next()?, segs.next()?);
+            let tree_ref = match segs.next() {
+                None | Some("") => None,
+                Some("tree") => segs.next().filter(|r| !r.is_empty()).map(str::to_string),
+                Some(_) => return None,
+            };
+            ("github.com", owner.to_string(), repo, tree_ref)
+        }
+        "gitlab.com" if https => {
+            if path.contains("/-/") || path.contains("/archive.tar.gz") {
+                return None;
+            }
+            let (owner, repo) = path.rsplit_once('/')?;
+            ("gitlab.com", owner.to_string(), repo, None)
+        }
+        "bitbucket.org" if https => {
+            let mut segs = path.split('/');
+            let (owner, repo) = (segs.next()?, segs.next()?);
+            if segs.next() == Some("get") {
+                return None;
+            }
+            ("bitbucket.org", owner.to_string(), repo, None)
+        }
+        _ => return None,
+    };
+    let repo = strip_dot_git(repo);
+    if owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some((format!("https://{domain}/{owner}/{repo}.git"), tree_ref))
 }
 
 /// pnpm's `correctUrl`: in `ssh://git@host:owner/repo.git` the colon starts an
@@ -1191,6 +1252,52 @@ mod tests {
             git_remote_url("ssh://git@git.example.com:2222/group/repo.git"),
             "ssh://git@git.example.com:2222/group/repo.git"
         );
+    }
+
+    #[test]
+    fn hosted_web_urls_are_git_specs() {
+        let git = |spec: &str| {
+            let (url, committish, _) = parse_git_spec(spec).unwrap();
+            (url, committish)
+        };
+        let repo = "https://github.com/kevva/is-negative.git".to_string();
+        assert_eq!(
+            git("https://github.com/kevva/is-negative"),
+            (repo.clone(), None)
+        );
+        assert_eq!(
+            git("http://www.github.com/kevva/is-negative"),
+            (repo.clone(), None)
+        );
+        assert_eq!(
+            git("https://github.com/kevva/is-negative#2.1.0"),
+            (repo.clone(), Some("2.1.0".into()))
+        );
+        assert_eq!(
+            git("https://github.com/kevva/is-negative/tree/main"),
+            (repo.clone(), Some("main".into()))
+        );
+        assert_eq!(git("kevva/is-negative.git"), (repo.clone(), None));
+        assert_eq!(git("github:kevva/is-negative.git"), (repo, None));
+        assert_eq!(
+            git("https://gitlab.com/group/sub/repo").0,
+            "https://gitlab.com/group/sub/repo.git"
+        );
+        assert_eq!(
+            git("https://bitbucket.org/user/repo").0,
+            "https://bitbucket.org/user/repo.git"
+        );
+
+        for tarball in [
+            "https://github.com/user/repo/tarball/main",
+            "https://github.com/user/repo/archive/refs/tags/v1.0.0.tar.gz",
+            "https://gitlab.com/group/repo/-/archive/v1/repo-v1.tar.gz",
+            "https://bitbucket.org/user/repo/get/v1.tar.gz",
+            "http://gitlab.com/group/repo",
+            "https://github.com/user",
+        ] {
+            assert!(parse_git_spec(tarball).is_none(), "{tarball}");
+        }
     }
 
     #[test]
