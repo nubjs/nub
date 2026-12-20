@@ -1216,6 +1216,6 @@ pub fn write_classic(
         out.push('\n');
     }
 
-    crate::atomic_write_lockfile(path, out.as_bytes())?;
+    crate::atomic_write_lockfile(path, out.as_bytes(), crate::LockfileKind::Yarn)?;
     Ok(())
 }

@@ -82,6 +82,13 @@ pub fn atomic_write(final_path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_with_permissions(final_path, bytes, None)
 }
 
+/// [`atomic_write`], except that a destination the rename cannot replace is an
+/// error rather than written in place, as pnpm and Bun treat their lockfiles.
+/// Either the file holds all of `bytes` or it is untouched.
+pub fn atomic_write_or_fail(final_path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace(final_path, bytes, None, false)
+}
+
 /// [`atomic_write`], applying `permissions` to the temp file BEFORE the rename.
 ///
 /// The rename installs a NEW inode, so whatever the replaced file carried in
@@ -98,6 +105,15 @@ pub fn atomic_write_with_permissions(
     final_path: &Path,
     bytes: &[u8],
     permissions: Option<std::fs::Permissions>,
+) -> io::Result<()> {
+    replace(final_path, bytes, permissions, true)
+}
+
+fn replace(
+    final_path: &Path,
+    bytes: &[u8],
+    permissions: Option<std::fs::Permissions>,
+    in_place_when_refused: bool,
 ) -> io::Result<()> {
     if let Some(parent) = final_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -132,10 +148,13 @@ pub fn atomic_write_with_permissions(
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             // A file the rename cannot replace still takes the bytes in place, as
-            // npm writes every file: one bind-mounted into a container (EBUSY),
-            // or held open on Windows without delete sharing. Not atomic, but the
-            // alternative is to lose the write.
-            if final_path.is_file() && write_in_place(final_path, bytes, permissions).is_ok() {
+            // npm and Yarn write every file: one bind-mounted into a container
+            // (EBUSY), or held open on Windows without delete sharing. Not
+            // atomic, but the alternative is to lose the write.
+            if in_place_when_refused
+                && final_path.is_file()
+                && write_in_place(final_path, bytes, permissions).is_ok()
+            {
                 return Ok(());
             }
             Err(e)
@@ -143,14 +162,20 @@ pub fn atomic_write_with_permissions(
     }
 }
 
+/// Overwrite `path` and only then cut it to length, so a write that stops
+/// partway leaves the old bytes after the new ones rather than an empty or
+/// truncated file. Whoever holds the file open sees the rewrite.
 fn write_in_place(
     path: &Path,
     bytes: &[u8],
     permissions: Option<std::fs::Permissions>,
 ) -> io::Result<()> {
-    std::fs::write(path, bytes)?;
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
     if let Some(mode) = permissions {
-        let _ = std::fs::set_permissions(path, mode);
+        let _ = file.set_permissions(mode);
     }
     Ok(())
 }
@@ -310,10 +335,11 @@ mod tests {
     }
 
     /// Windows refuses a rename over a file another process holds open without
-    /// delete sharing, as editors and scanners do. Its bytes are still writable.
+    /// delete sharing, as editors and scanners do. Its bytes are still writable,
+    /// except by a caller that takes all of them or none.
     #[cfg(windows)]
     #[test]
-    fn a_file_held_open_without_delete_sharing_still_takes_the_write() -> io::Result<()> {
+    fn a_file_held_open_without_delete_sharing_takes_the_write_in_place_only() -> io::Result<()> {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_SHARE_READ: u32 = 1;
         const FILE_SHARE_WRITE: u32 = 2;
@@ -324,8 +350,22 @@ mod tests {
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(&path)?;
+        atomic_write_or_fail(&path, b"replaced").expect_err("the rename is refused");
+        assert_eq!(std::fs::read(&path)?, b"before");
         atomic_write(&path, b"after")?;
         assert_eq!(std::fs::read(&path)?, b"after");
+        Ok(())
+    }
+
+    #[test]
+    fn a_write_in_place_leaves_exactly_the_new_bytes() -> io::Result<()> {
+        let dir = tempdir()?;
+        let path = dir.join("yarn.lock");
+        std::fs::write(&path, b"a longer first version")?;
+        write_in_place(&path, b"short", None)?;
+        assert_eq!(std::fs::read(&path)?, b"short");
+        write_in_place(&path, b"longer than before", None)?;
+        assert_eq!(std::fs::read(&path)?, b"longer than before");
         Ok(())
     }
 

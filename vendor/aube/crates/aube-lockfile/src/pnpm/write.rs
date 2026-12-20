@@ -78,7 +78,7 @@ pub fn write(path: &Path, graph: &LockfileGraph, manifest: &PackageJson) -> Resu
     // truncated pnpm-lock.yaml on disk, next install failed to
     // parse and the user thought their lockfile was gone. See
     // atomic_write_lockfile for full rationale.
-    crate::atomic_write_lockfile(path, yaml.as_bytes())?;
+    crate::atomic_write_lockfile(path, yaml.as_bytes(), crate::LockfileKind::Pnpm)?;
     Ok(())
 }
 

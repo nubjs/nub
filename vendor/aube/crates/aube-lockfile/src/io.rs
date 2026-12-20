@@ -109,6 +109,22 @@ impl LockfileKind {
         }
     }
 
+    /// Whether the format's own tool writes the lockfile in place when a rename
+    /// cannot replace it: one bind-mounted into a container (EBUSY), or held
+    /// open on Windows without delete sharing. npm and Yarn write every file in
+    /// place; pnpm and Bun stop with the rename's error, leaving the lockfile
+    /// and `package.json` as they were. The lockfile named for the embedder is
+    /// pnpm's format and goes as pnpm's does.
+    pub fn written_in_place_when_rename_refused(self) -> bool {
+        match self {
+            LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry => true,
+            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun => false,
+        }
+    }
+
     /// Whether the format records the integrity of a package's tarball. Yarn
     /// 2+ records a checksum of the zip it repacks the tarball into, which
     /// says nothing about the tarball.
@@ -125,14 +141,24 @@ impl LockfileKind {
     }
 }
 
-/// Atomic lockfile write. Tempfile in the same dir, fsync, rename
-/// over the target. Every format writer goes through this so a
-/// crash or Ctrl+C mid-write cannot leave a truncated lockfile on
-/// disk. Rename is atomic on POSIX, on Windows MoveFileEx gives
-/// the same guarantee post Win10. Caller passes the serialized
-/// bytes already formatted, this just handles the IO layer.
-pub(crate) fn atomic_write_lockfile(path: &Path, body: &[u8]) -> Result<(), Error> {
-    aube_util::fs_atomic::atomic_write(path, body).map_err(|e| Error::Io(path.to_path_buf(), e))
+/// Atomic lockfile write. Tempfile in the same dir, rename over the
+/// target. Every format writer goes through this so a crash or Ctrl+C
+/// mid-write cannot leave a truncated lockfile on disk. Rename is
+/// atomic on POSIX, on Windows MoveFileEx gives the same guarantee
+/// post Win10. A lockfile the rename cannot replace is written in
+/// place or refused as `format`'s own tool does, see
+/// [`LockfileKind::written_in_place_when_rename_refused`].
+pub(crate) fn atomic_write_lockfile(
+    path: &Path,
+    body: &[u8],
+    format: LockfileKind,
+) -> Result<(), Error> {
+    let written = if format.written_in_place_when_rename_refused() {
+        aube_util::fs_atomic::atomic_write(path, body)
+    } else {
+        aube_util::fs_atomic::atomic_write_or_fail(path, body)
+    };
+    written.map_err(|e| Error::Io(path.to_path_buf(), e))
 }
 
 /// Write a lockfile to the given project directory using aube's default
@@ -1099,6 +1125,36 @@ mod tests {
         ) {
             let dep_path = source.dep_path(&name);
             prop_assert!(!dep_path_has_registry_version(&dep_path, &name));
+        }
+    }
+
+    /// Windows refuses a rename over a lockfile another process holds open
+    /// without delete sharing. npm writes `package-lock.json` in place then;
+    /// pnpm stops with the error and leaves `pnpm-lock.yaml` as it was.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_lockfile_is_written_in_place_only_by_a_format_whose_tool_does() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = aube_manifest::PackageJson::default();
+        let graph = crate::LockfileGraph::default();
+        for (kind, in_place) in [
+            (crate::LockfileKind::Npm, true),
+            (crate::LockfileKind::Pnpm, false),
+        ] {
+            let path = dir.path().join(kind.filename());
+            std::fs::write(&path, "before").unwrap();
+            let _held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&path)
+                .unwrap();
+            let written = super::rewrite_lockfile_as(dir.path(), &graph, &manifest, kind);
+            let after = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(written.is_ok(), in_place, "{kind:?}: {written:?}");
+            assert_eq!(after != "before", in_place, "{kind:?}: {after}");
         }
     }
 }
