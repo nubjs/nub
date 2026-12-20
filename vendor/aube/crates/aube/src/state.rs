@@ -210,6 +210,11 @@ pub struct InstallState {
     /// only directories, so it cannot tell a rebuilt archive apart.
     #[serde(default)]
     pub local_archives_hashed: bool,
+    /// Whether the install handed its git dependencies' nested installs an
+    /// explicit `--ignore-scripts=false`, or `None` with no git dependency.
+    /// See [`git_prepare_flag`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_prepare_forced: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -266,6 +271,8 @@ struct FreshnessState {
     local_drift_accepted: bool,
     #[serde(default)]
     local_archives_hashed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_prepare_forced: Option<bool>,
 }
 
 /// `(size, mtime)` snapshot used by `R1` mtime fast path. mtime is
@@ -413,6 +420,7 @@ impl From<&InstallState> for FreshnessState {
             workspace_selection_recorded: state.workspace_selection_recorded,
             local_drift_accepted: state.local_drift_accepted,
             local_archives_hashed: state.local_archives_hashed,
+            git_prepare_forced: state.git_prepare_forced,
         }
     }
 }
@@ -835,6 +843,15 @@ fn check_needs_install_compute(
         }
     }
 
+    if state.git_prepare_forced == Some(false)
+        && git_prepare_flag(project_dir, cli_flags.unwrap_or_default()) == Some(false)
+    {
+        return Some(
+            "--ignore-scripts=false reaches git dependency builds the last install left to their own config"
+                .into(),
+        );
+    }
+
     let _diag_layout =
         aube_util::diag::Span::new(aube_util::diag::Category::Frozen, "verify_install_layout");
     if let Some(reason) = verify_install_layout(project_dir, state.layout.as_ref()) {
@@ -1074,6 +1091,19 @@ fn member_lockfiles_stale(project_dir: &Path, state: &FreshnessState) -> Option<
 /// would leave exactly the trees it was written to rescue sealed
 /// forever. The cost is one full install per project on upgrade, and
 /// that install writes the field, so it never repeats.
+/// The `--ignore-scripts` a git dependency's nested install is handed. Without
+/// an explicit `false`, a checkout whose own config turns scripts off skips its
+/// `prepare`; only the nested install knows which did, so an install given the
+/// flag after one that was not rebuilds every git dependency.
+fn git_prepare_flag(project_dir: &Path, cli: &[(String, String)]) -> Option<bool> {
+    crate::commands::with_settings_ctx_and_cli(
+        project_dir,
+        cli,
+        crate::commands::LifecycleScripts::resolve,
+    )
+    .nested_flag()
+}
+
 fn deferred_dep_builds_stale(state: &FreshnessState) -> Option<String> {
     match state.deferred_dep_builds.as_deref() {
         Some([]) => None,
@@ -1264,6 +1294,12 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         snapshot_active_lockfile(project_dir, &state_path)?;
     let settings_hash = hash_settings(project_dir, cli_flags);
     let release_policy_hash = hash_release_policy(project_dir, cli_flags);
+    let git_prepare_forced = layout
+        .graph
+        .packages
+        .values()
+        .any(|pkg| matches!(pkg.local_source, Some(aube_lockfile::LocalSource::Git(_))))
+        .then(|| git_prepare_flag(project_dir, cli_flags) == Some(false));
     let install_layout = InstallLayoutState::from_graph(project_dir, &layout)?;
 
     let package_json_shape_digests: BTreeMap<String, String> = package_jsons
@@ -1314,6 +1350,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         workspace_selection_recorded: true,
         local_drift_accepted,
         local_archives_hashed: true,
+        git_prepare_forced,
     };
 
     let fresh_state = FreshnessState::from(&state);
@@ -3137,6 +3174,7 @@ mod tests {
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
 
         assert_eq!(
@@ -3697,6 +3735,7 @@ mod tests {
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
         std::fs::write(install_state_file(&state_path), json).expect("state should write");
@@ -3754,6 +3793,7 @@ mod tests {
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
         std::fs::write(install_state_file(&state_path), json).expect("state should write");
@@ -3806,6 +3846,7 @@ mod tests {
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
         std::fs::write(install_state_file(&state_path), json).expect("state should write");
@@ -4096,6 +4137,7 @@ mod tests {
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
         let reformatted = r#"{
   "name": "x",
@@ -4164,6 +4206,7 @@ mod tests {
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
 
         // Every recorded member matches what is on disk → fresh.
@@ -4247,6 +4290,7 @@ mod tests {
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
 
         // Every current member was recorded → fresh.
@@ -4309,6 +4353,7 @@ mod tests {
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
 
         // Root + apps/server both recorded → fresh (no churn on the root).
@@ -4628,6 +4673,7 @@ mod tests {
                 workspace_selection_recorded: true,
                 local_drift_accepted: false,
                 local_archives_hashed: true,
+                git_prepare_forced: None,
             }
         }
 

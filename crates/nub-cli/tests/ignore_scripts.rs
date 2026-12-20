@@ -170,47 +170,59 @@ fn every_verb_that_runs_install_time_scripts_obeys_the_setting() {
     }
 }
 
+/// `app/package.json` gains the approved git dependency `prep`, from a repo
+/// holding `files` beside its manifest, whose `prepare` logs itself and writes
+/// the `index.js` it would generate.
+fn add_git_dependency(app: &Project, files: &[(&str, &str)]) {
+    let repo = app.0.join("repo");
+    let prepare = "node -e \"require('fs').appendFileSync(process.env.RAN_LOG,'prepare ');require('fs').writeFileSync('index.js','')\"";
+    let dep = serde_json::json!({
+        "name": "prep", "version": "1.0.0", "scripts": { "prepare": prepare },
+    });
+    app.write("repo/package.json", &dep.to_string());
+    for (path, text) in files {
+        app.write(&format!("repo/{path}"), text);
+    }
+    for args in [
+        &["init", "-q", "--template="][..],
+        &["add", "-A"],
+        &["-c", "user.name=t", "-c", "user.email=t@example.com"],
+    ] {
+        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
+        let status = Command::new("git")
+            .args(args)
+            .args(if args[0] == "-c" { &commit[..] } else { &[] })
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", app.0.join("gitconfig"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    let url = format!(
+        "git+file:///{}",
+        repo.to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    );
+    let path = app.0.join("app/package.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    manifest["dependencies"]["prep"] = url.clone().into();
+    manifest["allowScripts"][format!("prep@{url}")] = true.into();
+    std::fs::write(&path, manifest.to_string()).unwrap();
+}
+
+const GIT: (&str, &str) = ("GIT_CONFIG_NOSYSTEM", "1");
+
 /// A git dependency's `prepare` runs in a nested install of its checkout,
 /// which resolves the setting again, so the command line has to reach it.
 #[test]
 fn the_flag_reaches_a_git_dependency_prepare() {
     let ran = |env: &[(&str, &str)], args: &[&str]| {
         let app = Project::new("git", None, &[]);
-        let repo = app.0.join("repo");
-        let prepare = "node -e \"require('fs').appendFileSync(process.env.RAN_LOG,'prepare ')\"";
-        let dep = serde_json::json!({
-            "name": "prep", "version": "1.0.0", "scripts": { "prepare": prepare },
-        });
-        app.write("repo/package.json", &dep.to_string());
-        for args in [
-            &["init", "-q", "--template="][..],
-            &["add", "-A"],
-            &["-c", "user.name=t", "-c", "user.email=t@example.com"],
-        ] {
-            let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
-            let status = Command::new("git")
-                .args(args)
-                .args(if args[0] == "-c" { &commit[..] } else { &[] })
-                .current_dir(&repo)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", app.0.join("gitconfig"))
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        }
-        let url = format!(
-            "git+file:///{}",
-            repo.to_string_lossy()
-                .replace('\\', "/")
-                .trim_start_matches('/')
-        );
-        let path = app.0.join("app/package.json");
-        let mut manifest: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        manifest["dependencies"]["prep"] = url.clone().into();
-        manifest["allowScripts"][format!("prep@{url}")] = true.into();
-        std::fs::write(&path, manifest.to_string()).unwrap();
-        let env = [env, &[("GIT_CONFIG_NOSYSTEM", "1")]].concat();
+        add_git_dependency(&app, &[]);
+        let env = [env, &[GIT]].concat();
         let ran = app.run(&[&["install"], args].concat(), &env).0;
         ran.contains(&"prepare".to_string())
     };
@@ -219,6 +231,32 @@ fn the_flag_reaches_a_git_dependency_prepare() {
     assert!(ran(&[], &[]), "nothing configured");
     assert!(!ran(&env, &[]), "npm_config_ environment");
     assert!(ran(&env, &["--ignore-scripts=false"]), "the flag wins");
+}
+
+/// A checkout whose own `.npmrc` turns scripts off skips its `prepare`, which
+/// leaves a project that is up to date for the next plain install and not for
+/// one whose `--ignore-scripts=false` would run it.
+#[test]
+fn an_up_to_date_project_prepares_a_git_dependency_the_flag_turns_on() {
+    let app = Project::new("git-warm", None, &[]);
+    add_git_dependency(&app, &[(".npmrc", OFF)]);
+    let prepared = || app.0.join("app/node_modules/prep/index.js").exists();
+
+    assert!(
+        !app.run(&["install"], &[GIT])
+            .0
+            .contains(&"prepare".to_string())
+    );
+    assert!(!prepared());
+    let (ran, text) = app.run(&["install"], &[GIT]);
+    assert!(
+        ran.is_empty() && text.contains("Already up to date"),
+        "{text}"
+    );
+
+    let (ran, text) = app.run(&["install", "--ignore-scripts=false"], &[GIT]);
+    assert!(ran.contains(&"prepare".to_string()), "{text}");
+    assert!(prepared(), "{text}");
 }
 
 #[test]
