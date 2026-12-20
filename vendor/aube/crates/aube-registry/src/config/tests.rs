@@ -1578,6 +1578,26 @@ fn test_registry_uri_key() {
 }
 
 #[test]
+fn registry_auth_matches_a_registry_url_whose_scheme_or_host_has_capitals() {
+    let mut cfg = NpmConfig::default();
+    cfg.apply(vec![
+        ("registry".into(), "HTTPS://Registry.Example.com/".into()),
+        ("//registry.example.com/:_authToken".into(), "tok".into()),
+    ]);
+    let registry = cfg.registry.clone();
+    assert_eq!(cfg.auth_token_for(&registry), Some("tok"));
+    assert_eq!(
+        cfg.auth_token_for("https://Registry.Example.com/foo/-/foo-1.0.0.tgz"),
+        Some("tok")
+    );
+    // The path is case-sensitive, so it is kept as written.
+    assert_eq!(
+        registry_uri_key("https://user:Pass@Host.Example:443/Repo/npm/"),
+        "//user:Pass@host.example/Repo/npm/"
+    );
+}
+
+#[test]
 fn test_registry_uri_key_strips_default_port() {
     // https default port collapses
     assert_eq!(

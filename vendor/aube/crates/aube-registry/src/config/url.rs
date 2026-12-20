@@ -17,15 +17,33 @@ pub(super) fn package_scope(name: &str) -> Option<&str> {
 /// `https://host/x/`, matching npm's nerf-dart behavior. The unusual
 /// case of `https://host:80/` (https on the http default port) is
 /// deliberately *not* collapsed — that's a different server.
+///
+/// The scheme and host are case-insensitive, as npm's and pnpm's nerf-dart
+/// reads them through `new URL()`: `https://Registry.Example.com/` keys as
+/// `//registry.example.com/`. A key written in `.npmrc` keeps its case, as it
+/// does there.
 pub(super) fn registry_uri_key(url: &str) -> String {
-    let (rest, default_port) = if let Some(rest) = url.strip_prefix("https:") {
+    let (rest, default_port) = if let Some(rest) = strip_prefix_ignore_ascii_case(url, "https:") {
         (rest, ":443")
-    } else if let Some(rest) = url.strip_prefix("http:") {
+    } else if let Some(rest) = strip_prefix_ignore_ascii_case(url, "http:") {
         (rest, ":80")
     } else {
         return url.to_string();
     };
-    strip_authority_port_suffix(rest, default_port)
+    strip_authority_port_suffix(&lowercase_host(rest), default_port)
+}
+
+/// Lowercase the host of an `//[userinfo@]host[:port]/path...` key, leaving
+/// the userinfo and the path as written.
+fn lowercase_host(key: &str) -> String {
+    let Some(after) = key.strip_prefix("//") else {
+        return key.to_string();
+    };
+    let authority_end = after.find('/').unwrap_or(after.len());
+    let (authority, path) = after.split_at(authority_end);
+    let host_start = authority.rfind('@').map_or(0, |at| at + 1);
+    let (userinfo, host) = authority.split_at(host_start);
+    format!("//{userinfo}{}{path}", host.to_ascii_lowercase())
 }
 
 /// Normalize an `//host[:port]/path...` key from `.npmrc` so it matches
