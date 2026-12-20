@@ -500,7 +500,10 @@ fn parse_npmrc_auth(
 /// derives (`YARN_NPM_AUTH_TOKEN` for `https://host:443/npm/` is keyed
 /// `//host/npm/`). A non-default port stays.
 fn nerf_dart(url: &str) -> String {
-    nerf_dart_key(strip_scheme(url), default_port(url))
+    match split_scheme(url) {
+        Some((rest, default_port)) => nerf_dart_key(rest, default_port),
+        None => nerf_dart_key(url, ""),
+    }
 }
 
 /// The same form for an `.npmrc` credential key (`//host[:port]/path`), which
@@ -519,6 +522,12 @@ fn nerf_dart_key(key: &str, default_port: &str) -> String {
         Some(host) if !default_port.is_empty() => host,
         _ => authority,
     };
+    // A host names the same server in any case, so it is lowercased on both
+    // sides (`new URL()` does it to the registry URL for npm); the userinfo and
+    // path are case-sensitive and stay as written.
+    let host_start = authority.rfind('@').map_or(0, |at| at + 1);
+    let (userinfo, host) = authority.split_at(host_start);
+    let authority = format!("{userinfo}{}", host.to_ascii_lowercase());
     if path.is_empty() {
         format!("//{authority}")
     } else {
@@ -528,13 +537,18 @@ fn nerf_dart_key(key: &str, default_port: &str) -> String {
 
 /// The default port of a URL's scheme, as the `:port` suffix it would carry.
 fn default_port(url: &str) -> &'static str {
-    if url.starts_with("https:") {
-        ":443"
-    } else if url.starts_with("http:") {
-        ":80"
-    } else {
-        ""
-    }
+    split_scheme(url).map_or("", |(_, port)| port)
+}
+
+/// Split an `https:` / `http:` URL into its `//host/path` rest and the scheme's
+/// default port. The scheme matches in any case, as `new URL()` reads it.
+fn split_scheme(url: &str) -> Option<(&str, &'static str)> {
+    [("https:", ":443"), ("http:", ":80")]
+        .into_iter()
+        .find_map(|(scheme, port)| {
+            let (head, rest) = url.split_at_checked(scheme.len())?;
+            head.eq_ignore_ascii_case(scheme).then_some((rest, port))
+        })
 }
 
 /// npm stores `:_password` base64-encoded; decode it back to plaintext before
@@ -546,14 +560,6 @@ fn decode_npmrc_password(b64: &str) -> String {
         Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|_| b64.to_string()),
         Err(_) => b64.to_string(),
     }
-}
-
-/// Strip the `https:` / `http:` scheme, leaving the `//host/path` nerfDart form
-/// npm keys auth lines by. A value with no scheme is returned unchanged.
-fn strip_scheme(url: &str) -> &str {
-    url.strip_prefix("https:")
-        .or_else(|| url.strip_prefix("http:"))
-        .unwrap_or(url)
 }
 
 /// Rewrite a packument's `dist.tarball` so it is fetched from the SAME registry
@@ -2023,6 +2029,37 @@ mod tests {
         );
         assert_eq!(nerf_dart("http://h:80/x/"), "//h/x");
         assert_eq!(nerf_dart("http://h:443/x/"), "//h:443/x");
+    }
+
+    /// The scheme and host match in any case on either side, as they name the
+    /// same server; the path is case-sensitive.
+    #[test]
+    fn credential_key_matches_the_registry_host_in_any_case() {
+        let none = |_: &str| None;
+        for (key, base) in [
+            (
+                "//mirror.example.test/npm/",
+                "HTTPS://Mirror.Example.Test:443/npm/",
+            ),
+            (
+                "//Mirror.Example.Test/npm/",
+                "https://mirror.example.test/npm",
+            ),
+        ] {
+            assert_eq!(
+                parse_npmrc_auth(&[(&format!("{key}:_authToken=tok\n"), true)], base, none),
+                Some(Auth::Bearer("tok".to_string())),
+                "{key} for {base}"
+            );
+        }
+        assert_eq!(
+            parse_npmrc_auth(
+                &[("//mirror.example.test/NPM/:_authToken=tok\n", true)],
+                "https://mirror.example.test/npm/",
+                none
+            ),
+            None
+        );
     }
 
     /// Only an entry carrying a credential competes for the longest-prefix

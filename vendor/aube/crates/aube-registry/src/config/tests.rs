@@ -1578,23 +1578,77 @@ fn test_registry_uri_key() {
 }
 
 #[test]
-fn registry_auth_matches_a_registry_url_whose_scheme_or_host_has_capitals() {
-    let mut cfg = NpmConfig::default();
-    cfg.apply(vec![
-        ("registry".into(), "HTTPS://Registry.Example.com/".into()),
-        ("//registry.example.com/:_authToken".into(), "tok".into()),
-    ]);
-    let registry = cfg.registry.clone();
-    assert_eq!(cfg.auth_token_for(&registry), Some("tok"));
-    assert_eq!(
-        cfg.auth_token_for("https://Registry.Example.com/foo/-/foo-1.0.0.tgz"),
-        Some("tok")
-    );
-    // The path is case-sensitive, so it is kept as written.
+fn registry_auth_matches_the_host_in_any_case_on_either_side() {
+    for (registry, key) in [
+        ("HTTPS://Registry.Example.com/", "//registry.example.com/"),
+        ("https://Registry.Example.com/", "//Registry.Example.com/"),
+        (
+            "https://registry.example.com/",
+            "//Registry.Example.com:443/",
+        ),
+    ] {
+        let mut cfg = NpmConfig::default();
+        cfg.apply(vec![
+            ("registry".into(), registry.into()),
+            (format!("{key}:_authToken"), "tok".into()),
+        ]);
+        let registry = cfg.registry.clone();
+        assert_eq!(
+            cfg.auth_token_for(&registry),
+            Some("tok"),
+            "{key} for {registry}"
+        );
+        assert_eq!(
+            cfg.auth_token_for("https://REGISTRY.example.com/foo/-/foo-1.0.0.tgz"),
+            Some("tok"),
+            "{key} for a tarball"
+        );
+        assert_eq!(cfg.auth_token_for("https://registry.example.org/"), None);
+    }
+
+    // The userinfo and path are case-sensitive, so they stay as written.
     assert_eq!(
         registry_uri_key("https://user:Pass@Host.Example:443/Repo/npm/"),
         "//user:Pass@host.example/Repo/npm/"
     );
+    let mut cfg = NpmConfig::default();
+    cfg.apply(vec![(
+        "//registry.example.com/Repo/:_authToken".into(),
+        "tok".into(),
+    )]);
+    assert_eq!(
+        cfg.auth_token_for("https://registry.example.com/repo/"),
+        None
+    );
+}
+
+#[test]
+fn login_and_logout_find_a_token_key_in_every_spelling_the_reader_accepts() {
+    let registry_key = registry_uri_key("https://registry.example.com/");
+    for key in [
+        "//registry.example.com/:_authToken",
+        "//Registry.Example.com/:_authToken",
+        "//registry.example.com:443/:_authToken",
+        "//registry.example.com:_authToken",
+    ] {
+        assert_eq!(
+            npmrc_token_key_scope(key, &registry_key),
+            Some(None),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        npmrc_token_key_scope("//Registry.Example.com/:@Acme:_authToken", &registry_key),
+        Some(Some("@Acme"))
+    );
+    for key in [
+        "//registry.example.com/:_auth",
+        "//registry.example.com/npm/:_authToken",
+        "//registry.example.org/:_authToken",
+        "@acme:registry",
+    ] {
+        assert_eq!(npmrc_token_key_scope(key, &registry_key), None, "{key}");
+    }
 }
 
 #[test]

@@ -20,8 +20,11 @@ pub(super) fn package_scope(name: &str) -> Option<&str> {
 ///
 /// The scheme and host are case-insensitive, as npm's and pnpm's nerf-dart
 /// reads them through `new URL()`: `https://Registry.Example.com/` keys as
-/// `//registry.example.com/`. A key written in `.npmrc` keeps its case, as it
-/// does there.
+/// `//registry.example.com/`. [`normalize_npmrc_uri_key`] lowercases the host of
+/// an `.npmrc` key too. npm and pnpm compare that key as written, so
+/// `//Registry.Example.com/:_authToken` authenticates nothing there; a host
+/// names the same server in any case, so matching it sends the token nowhere
+/// new.
 pub(super) fn registry_uri_key(url: &str) -> String {
     let (rest, default_port) = if let Some(rest) = strip_prefix_ignore_ascii_case(url, "https:") {
         (rest, ":443")
@@ -56,11 +59,43 @@ fn lowercase_host(key: &str) -> String {
 /// strips the matching default, so an `//host:80/x/` key will still
 /// not authenticate an `https://host:80/x/` request, and vice versa.
 pub(super) fn normalize_npmrc_uri_key(key: &str) -> String {
-    let stripped = strip_authority_port_suffix(key, ":443");
+    let key = lowercase_host(key);
+    let stripped = strip_authority_port_suffix(&key, ":443");
     if stripped != key {
         return stripped;
     }
-    strip_authority_port_suffix(key, ":80")
+    strip_authority_port_suffix(&key, ":80")
+}
+
+/// Split an `.npmrc` per-registry key (`//host/:_authToken`,
+/// `//host/:@scope:_authToken`) into the registry key it files under, as
+/// [`normalize_npmrc_uri_key`] spells it, its scope and its field.
+pub(super) fn npmrc_uri_key_parts(key: &str) -> Option<(String, Option<&str>, &str)> {
+    if !key.starts_with("//") {
+        return None;
+    }
+    let (uri, field) = key.rsplit_once(':')?;
+    let (uri, scope) = match uri.rsplit_once(':') {
+        Some((base, scope))
+            if scope.len() > 1 && scope.starts_with('@') && !scope.contains('/') =>
+        {
+            (base, Some(scope))
+        }
+        _ => (uri, None),
+    };
+    Some((normalize_npmrc_uri_key(uri), scope, field))
+}
+
+/// The scope of `key` when it is an `_authToken` entry the config reader files
+/// under `registry_key` (a [`registry_uri_key_pub`] result), however the key
+/// is spelled (`//Host:443/`, no trailing slash): `Some(None)` for the
+/// unscoped token, `Some(Some(scope))` for a scoped one. `login` replaces and
+/// `logout` removes entries by this, so neither leaves behind a token the
+/// reader would still send.
+pub fn npmrc_token_key_scope<'k>(key: &'k str, registry_key: &str) -> Option<Option<&'k str>> {
+    let (uri, scope, field) = npmrc_uri_key_parts(key)?;
+    (field == "_authToken" && uri.trim_end_matches('/') == registry_key.trim_end_matches('/'))
+        .then_some(scope)
 }
 
 /// Strip a trailing `:N` from the authority of an `//host[:N]/path...`
