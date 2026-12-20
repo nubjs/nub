@@ -1414,10 +1414,12 @@ export function emitsCommonJs(url) {
 // what Node's import of `tsc`'s output finds in it: the names cjs-module-lexer, Node's
 // own scanner, finds in the compiled code and in the CommonJS each re-export of it
 // reaches (`scannedNames`), with the emit's `//# nubCjsExports=` comment for the names
-// its ES module source declares. Each is read from `module.exports`, where
-// `__exportStar` kept the first source's value of a name two sources share. The
-// bindings are a snapshot taken when the file finishes running, as Node's own import of
-// CommonJS takes them. `export =` replaces `module.exports`, which is then the default.
+// its ES module source declares and the sources of its `export *`, which the scanner
+// misses where the emit renames `__exportStar` around a binding of the file's own.
+// Each is read from `module.exports`, where `__exportStar` kept the first source's
+// value of a name two sources share. The bindings are a snapshot taken when the file
+// finishes running, as Node's own import of CommonJS takes them. `export =` replaces
+// `module.exports`, which is then the default.
 //
 // An ES module or builtin star source is `export * from` instead, ahead of the load:
 // the file's `require()` of an ES module, inside that graph, would be a cycle Node
@@ -1439,7 +1441,8 @@ function readManifest(code) {
 function commonJsFacade(url, code, manifest) {
   __ensureBuiltins();
   const filePath = fileURLToPath(url);
-  const ahead = manifest === null || manifest.assign ? [] : manifest.stars
+  const stars = manifest === null || manifest.assign ? [] : manifest.stars;
+  const ahead = stars
     .map((source) => starTarget(source, filePath))
     .filter((target) => target !== null && (!isFileUrl(target) || runsAsEsModule(target)));
   const lines = ahead.map((target) => `export * from ${JSON.stringify(target)};`);
@@ -1452,7 +1455,7 @@ function commonJsFacade(url, code, manifest) {
   const marker = whole && nodeMajor >= 23;
   if (whole) lines.push("export default m;");
   if (marker) lines.push('export { m as "module.exports" };');
-  const names = [...new Set([...(manifest?.names ?? []), ...scannedNames(code, filePath, new Set([url]))])].filter(
+  const names = [...new Set([...(manifest?.names ?? []), ...scannedNames(code, filePath, new Set([url]), stars)])].filter(
     (name) => typeof name === "string" &&
       !(whole && name === "default") && !(marker && name === "module.exports") && (whole || name !== "__esModule"),
   );
@@ -1470,18 +1473,16 @@ function commonJsFacade(url, code, manifest) {
 // and the names of the CommonJS each re-export it finds reaches (`module.exports =
 // require(…)`, `__exportStar`, a spread `require()`), followed as Node follows them. A
 // file Nub compiles is scanned as compiled, where Node's import of `tsc`'s output scans
-// the `.js` file `tsc` wrote.
+// the `.js` file `tsc` wrote. `stars` adds re-exports the compiler knows of.
 let cjsLexer = null;
-function scannedNames(code, filePath, seen) {
+function scannedNames(code, filePath, seen, stars = []) {
   cjsLexer ??= __require("./cjs-lexer.cjs");
-  let scanned;
+  let scanned = { exports: [], reexports: [] };
   try {
     scanned = cjsLexer.parse(code);
-  } catch {
-    return [];
-  }
+  } catch {}
   const names = [...scanned.exports];
-  for (const specifier of scanned.reexports) {
+  for (const specifier of [...scanned.reexports, ...stars]) {
     const target = starTarget(specifier, filePath);
     if (target === null || seen.has(target)) continue;
     seen.add(target);
@@ -1491,11 +1492,14 @@ function scannedNames(code, filePath, seen) {
   return names;
 }
 
-// What a re-exported file runs as CommonJS, or null where it is none: an ES module,
-// JSON, an addon or a builtin, whose names Node does not scan.
+// What a re-exported file runs as CommonJS, or null where Node scans nothing: JSON,
+// an addon, a builtin or an ES module. Node scans any other file a `require()`
+// reaches, one with no extension or an unfamiliar one included, both of which its
+// `findLongestRegisteredExtension` reads as `.js`.
 function commonJsSource(url) {
   if (!isFileUrl(url)) return null;
   const ext = extname(url);
+  if (ext === ".json" || ext === ".node" || ext === ".mjs") return null;
   try {
     if (TRANSPILE_EXTS.has(ext)) {
       if (isDependency(url)) return null;
@@ -1503,9 +1507,8 @@ function commonJsSource(url) {
       return result.format === "commonjs" && typeof result.source === "string" ? result.source : null;
     }
     const filePath = fileURLToPath(url);
-    if (ext === ".cjs" || (ext === ".js" && getPackageType(dirname(filePath)) !== "module")) {
-      return readFileSync(filePath, "utf8");
-    }
+    if (ext === ".js" && getPackageType(dirname(filePath)) === "module") return null;
+    return readFileSync(filePath, "utf8");
   } catch {}
   return null;
 }
