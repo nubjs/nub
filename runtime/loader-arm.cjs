@@ -120,8 +120,10 @@ function entryPath() {
 // tier, the module.register loader worker on the compat tier); `cjs` = the
 // CommonJS require() surface (Module._resolveFilename + the classic transpile
 // shim where the tier needs it). Idempotent per surface, so `--import <pkg>` plus
-// `--require <pkg>/cjs` in one invocation arms each exactly once.
-function arm(core, { esm = true, cjs = true } = {}) {
+// `--require <pkg>/cjs` in one invocation arms each exactly once. `hookThread` = the
+// entry is a `--require` preload, which Node runs again in the hook thread a user's
+// `register()` starts (`armHookThread`).
+function arm(core, { esm = true, cjs = true, hookThread = false } = {}) {
   // Electron: the sync load hook deadlocks Electron's main-process module
   // bootstrap, and its app JS is pre-bundled (the bundler owns TS) — same bail,
   // same reason as the CLI preload (issue #246).
@@ -173,7 +175,7 @@ function arm(core, { esm = true, cjs = true } = {}) {
       // Earlier --require preloads may have registered hooks before our detectors
       // were installed. Decline the cache repair for them too, without assuming
       // their hooks are async when choosing the composition tier above.
-      const { resolve, load } = common.makeHooks(core, watchReporting, foreignAsyncLoaderPresent(true));
+      const { resolve, load } = common.makeHooks(core, watchReporting, foreignAsyncLoaderPresent(true), hookThread);
       module_.registerHooks({ resolve, load });
       armed.esmMode = "sync";
     } else {

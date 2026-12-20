@@ -6,9 +6,12 @@
 // the V8 compile cache there and the runtime keeps the transpile cache beside it and
 // sweeps both, so the two must name the same directory: reading `HOME` alone found
 // nothing on Windows, which sets no `HOME`. crates/nub-core/src/node/cache_root_vectors.json
-// holds the cases both are checked against.
+// holds the cases both are checked against. A process the launcher spawned takes the
+// launcher's answer from its runtime config (`cacheRoot`), since on Windows it can come
+// from the known-folder API, which JavaScript cannot call; the rule serves the
+// standalone runner.
 
-const { StringPrototypeStartsWith, StringPrototypeToLowerCase } = require("./primordials.cjs");
+const { JSONParse, StringPrototypeStartsWith, StringPrototypeToLowerCase } = require("./primordials.cjs");
 const { posix, win32 } = require("node:path");
 const { homedir: osHomedir } = require("node:os");
 
@@ -26,7 +29,18 @@ function isWindowsSystemHome(home, systemRoot) {
   return lower === root || StringPrototypeStartsWith(lower, `${root}\\`) || StringPrototypeStartsWith(lower, `${root}/`);
 }
 
+function launcherRoot(env) {
+  try {
+    const root = JSONParse(env.__NUB_RUNTIME_CONFIG || "{}").cacheRoot;
+    return typeof root === "string" && root !== "" ? root : null;
+  } catch {
+    return null;
+  }
+}
+
 function nubCacheRoot({ env = process.env, platform = process.platform, homedir = homedirOrNull } = {}) {
+  const launched = launcherRoot(env);
+  if (launched !== null) return launched;
   const { join } = platform === "win32" ? win32 : posix;
   if (env.XDG_CACHE_HOME) return join(env.XDG_CACHE_HOME, "nub");
   const home = homedir();

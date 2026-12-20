@@ -8,7 +8,10 @@
 //! CommonJS file's `require()` calls through them, and import-in-the-middle 1.x then hands
 //! a required package back as a namespace object.
 //!
-//! Each leg runs on the Node on `PATH` and on the pinned Node 26.5.
+//! Each case runs under `nub` and the standalone runner's `--require` and `--import`
+//! entries, on the Node on `PATH` and on the pinned Node 26.5. The `--import` entry runs
+//! only in the main thread, so Nub registers its hook-thread hooks beneath the user's
+//! first `register()` there.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -63,8 +66,9 @@ fn node_version(node: &Path) -> [u32; 2] {
 /// `hook.mjs` sends `swap.ts` to a module of its own and rewrites every quoted `typed` in
 /// the project's sources to `edited`. `main.ts` imports an ES module, the file the hook
 /// swaps, a `.cts` file Nub compiles to CommonJS, an extensionless specifier only Nub
-/// resolves, and a `.ts` file under `"module": "commonjs"`, which must still compile to
-/// CommonJS when the hook thread compiles it. `main.cts` requires a `.cts` file.
+/// resolves, a `.ts` file under `"module": "commonjs"`, which must still compile to
+/// CommonJS when the hook thread compiles it, and a `.tsx` file, which Node's own loader
+/// can't read. `main.cts` requires a `.cts` file.
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -89,12 +93,13 @@ export async function load(url, context, next) {
     write(
         root,
         "main.ts",
-        "import { y } from './y.ts';\nimport { swap } from './swap.ts';\nimport { v } from './f.cts';\nimport { w } from './w';\nimport { c } from './cjs/c.ts';\nconst own: string = 'typed';\nconsole.log(own, y, swap, v, w, c);\n",
+        "import { y } from './y.ts';\nimport { swap } from './swap.ts';\nimport { v } from './f.cts';\nimport { w } from './w';\nimport { c } from './cjs/c.ts';\nimport { t } from './t.tsx';\nconst own: string = 'typed';\nconsole.log(own, y, swap, v, w, c, t);\n",
     );
     write(root, "y.ts", "export const y: string = 'typed';\n");
     write(root, "swap.ts", "export const swap: string = 'real';\n");
     write(root, "f.cts", "export const v: string = 'typed';\n");
     write(root, "w.ts", "export const w: string = 'typed';\n");
+    write(root, "t.tsx", "export const t: string = 'typed';\n");
     std::fs::create_dir(root.join("cjs")).unwrap();
     write(root, "cjs/package.json", "{}");
     write(
@@ -125,10 +130,18 @@ fn a_users_register_hooks_see_the_typescript_nub_compiles() {
     let dir = fixture();
     let root = dir.path();
     let nub = PathBuf::from(env!("CARGO_BIN_EXE_nub"));
-    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .join("runtime");
     let runner = format!(
         "--require={}",
         runtime.join("loader-register.cjs").display()
+    );
+    let runner_import = format!(
+        "--import={}",
+        url::Url::from_file_path(runtime.join("loader-register.mjs")).unwrap()
     );
     for (name, node_dir) in nodes() {
         let node = node_dir
@@ -144,7 +157,7 @@ fn a_users_register_hooks_see_the_typescript_nub_compiles() {
         for (entry, expected) in [
             (
                 "main.ts",
-                "edited edited swapped edited edited string edited\n",
+                "edited edited swapped edited edited string edited edited\n",
             ),
             ("main.cts", "edited typed\n"),
         ] {
@@ -159,12 +172,21 @@ fn a_users_register_hooks_see_the_typescript_nub_compiles() {
                     ),
                 ),
                 (
-                    "the standalone runner",
+                    "the standalone runner's --require entry",
                     run(
                         &node,
                         None,
                         root,
                         &[&runner, "--import", "./hook.mjs", entry],
+                    ),
+                ),
+                (
+                    "the standalone runner's --import entry",
+                    run(
+                        &node,
+                        None,
+                        root,
+                        &[&runner_import, "--import", "./hook.mjs", entry],
                     ),
                 ),
             ];

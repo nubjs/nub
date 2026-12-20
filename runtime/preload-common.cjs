@@ -431,7 +431,9 @@ function watchUserAsyncHooks() {
 // runtime registrations; the static CLI-flag forms (`--experimental-loader`/`--loader`
 // /`--import`) are read separately from `process.execArgv` (see userAsyncLoaderActive).
 let __userAsyncLoaderRegistered = false;
-function installUserAsyncLoaderDetector() {
+// `beforeFirst(register)` runs once, ahead of the user's first registration, with the
+// unwrapped `register` (`registerBeneathUserHooks`).
+function installUserAsyncLoaderDetector(beforeFirst = null) {
   if (typeof module_.register !== "function") return;
   const orig = module_.register;
   if (orig.__nubAsyncWrapped) return;
@@ -440,6 +442,11 @@ function installUserAsyncLoaderDetector() {
     // user's. (registerLoaderWorker — nub's only register caller — is the compat /
     // require(esm)-off path, which does not run the fast-tier sync load hook that
     // performs the commonjs-sync relabel, so a false positive there is harmless.)
+    if (beforeFirst !== null && !insideNubRegister) {
+      const first = beforeFirst;
+      beforeFirst = null;
+      first(orig);
+    }
     const result = ReflectApply(orig, this, args);
     __userAsyncLoaderRegistered = true;
     return result;
@@ -864,6 +871,23 @@ function registerFirstInHookThread(core, data) {
   withoutRegisterDeprecation(() => ReflectApply(module_.register, module_, [HOOK_THREAD_MODULE]));
 }
 
+// The standalone runner's `--import` entries run only in the main thread, so no Nub
+// hooks wait in the hook thread a user's `register()` starts. Registering Nub's there
+// first, from the main thread, puts them beneath the user's, as the `--require` entry's
+// `registerFirstInHookThread` does. Inside the user's call, the deprecation Nub's own
+// registration used up is the user's to see now.
+function registerBeneathUserHooks(register) {
+  withoutRegisterDeprecation(() => ReflectApply(register, module_, [
+    "./preload-async-hooks.mjs",
+    pathToFileURL(__filename).href,
+    { data: { standaloneLoader: true, userAsyncHooks: new Int32Array([1]) } },
+  ]));
+  if (owedRegisterDeprecation === null) return;
+  const owed = owedRegisterDeprecation;
+  owedRegisterDeprecation = null;
+  process.emitWarning(owed, "DeprecationWarning", "DEP0205");
+}
+
 function withoutRegisterDeprecation(fn) {
   const realEmitWarning = process.emitWarning;
   let restored = false;
@@ -1211,22 +1235,30 @@ function filePathOf(parentURL) {
   return typeof parentURL === "string" && parentURL.startsWith("file:") ? fileURLToPath(parentURL) : "";
 }
 
-function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsyncLoaderFlagPresent()) {
-  installUserHookDetector(core);
-  installUserAsyncLoaderDetector();
-  const { resolveUtilRateFacade } = require("./util/rate.cjs");
-
+// `hookThreadArmed`: this preload runs again in the hook thread a user's `register()`
+// starts and puts Nub's hooks first there (`registerFirstInHookThread`), as `--require`
+// preloads do. The standalone runner's `--import` entries do not.
+function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsyncLoaderFlagPresent(), hookThreadArmed = true) {
   // A user's `module.register` hooks run beneath these hooks from Node 24.12 and 25.2,
   // whose default step asks them synchronously; before then that step is a stub that
   // throws (`isAsyncLoaderSyncStub`). A `--loader` registers without the wrapped
-  // `module.register`, so its flag counts too.
+  // `module.register`, so its flag counts too, where Nub's hooks in the hook thread sit
+  // beneath it. Without those, Nub's hooks go in beneath the user's first `register()`.
   const asyncHooksReachable = !nodeHookComposeBroken();
   let loaderFlag;
+  let nubBeneath = false;
   function asyncHooksBelow() {
     if (!asyncHooksReachable) return false;
+    if (!hookThreadArmed) return nubBeneath;
     loaderFlag ??= core.loaderFlagPresent();
     return __userAsyncLoaderRegistered || loaderFlag;
   }
+  installUserHookDetector(core);
+  installUserAsyncLoaderDetector(hookThreadArmed || !asyncHooksReachable ? null : (register) => {
+    registerBeneathUserHooks(register);
+    nubBeneath = true;
+  });
+  const { resolveUtilRateFacade } = require("./util/rate.cjs");
   const textOf = (source) => (typeof source === "string" ? source : new TextDecoder().decode(source));
 
   function resolve(specifier, context, nextResolve) {

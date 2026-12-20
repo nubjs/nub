@@ -17,3 +17,10 @@ void test("the runtime finds the cache root the launcher creates", () => {
     assert.equal(nubCacheRoot({ env, platform, homedir: () => home }), root, JSON.stringify({ platform, env, home }));
   }
 });
+
+void test("a process the launcher spawned takes the launcher's cache root", () => {
+  const env = { __NUB_RUNTIME_CONFIG: JSON.stringify({ cacheRoot: "C:\\Windows\\system32\\config\\systemprofile\\AppData\\Local\\nub" }) };
+  const home = () => "C:\\Windows\\system32\\config\\systemprofile";
+  assert.equal(nubCacheRoot({ env, platform: "win32", homedir: home }), "C:\\Windows\\system32\\config\\systemprofile\\AppData\\Local\\nub");
+  assert.equal(nubCacheRoot({ env: { __NUB_RUNTIME_CONFIG: "{}" }, platform: "win32", homedir: home }), null);
+});
