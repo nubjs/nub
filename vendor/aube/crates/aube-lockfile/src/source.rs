@@ -825,6 +825,25 @@ pub(crate) fn normalize_git_fragment(fragment: &str) -> Option<String> {
     parse_git_fragment(fragment).0
 }
 
+/// `%XX`-decode `s`, or `None` when an escape is malformed or the result
+/// is not UTF-8.
+pub(crate) fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 /// Parse a git URL fragment into `(committish, subpath)`. Handles the
 /// pnpm/hosted-git-info form `<ref>&path:/sub/dir` (the `path:` key
 /// uses a colon, not `=`, by historical convention) as well as the
@@ -833,6 +852,12 @@ pub(crate) fn normalize_git_fragment(fragment: &str) -> Option<String> {
 /// can join it with a clone dir without tripping the absolute-path
 /// branch of `Path::join`.
 pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<String>) {
+    // pnpm decodes the fragment before reading it, so `#semver:%3E%3D1.0.0`
+    // is `#semver:>=1.0.0`. Decoding precedes the `&` split and the `path:`
+    // checks, so an encoded `&` or `..` is judged as what it decodes to. A
+    // fragment that is not valid percent-encoding is read as written.
+    let decoded = percent_decode(fragment);
+    let fragment = decoded.as_deref().unwrap_or(fragment);
     if fragment.is_empty() {
         return (None, None);
     }
@@ -1149,6 +1174,18 @@ mod tests {
             assert_eq!(committish, Some(format!("semver:{range}")));
             assert_eq!(subpath.as_deref(), Some("pkg"));
         }
+    }
+
+    #[test]
+    fn fragment_is_percent_decoded_before_it_is_read() {
+        let (_, committish, _) =
+            parse_git_spec("github:npm/ini#semver:%3E%3D4.0.0%20%3C5.0.0").unwrap();
+        assert_eq!(committish.as_deref(), Some("semver:>=4.0.0 <5.0.0"));
+        // An encoded `..` is still a traversal.
+        let (_, committish, subpath) =
+            parse_git_spec("github:org/dep#v1.0.0&path:/a%2F..%2F..%2Fetc").unwrap();
+        assert_eq!(committish.as_deref(), Some("v1.0.0"));
+        assert_eq!(subpath, None);
     }
 
     #[test]
