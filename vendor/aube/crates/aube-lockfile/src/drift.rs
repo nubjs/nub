@@ -761,12 +761,6 @@ impl LockfileGraph {
         workspace_link_names: &std::collections::HashSet<&str>,
         kind: Option<LockfileKind>,
     ) -> DriftStatus {
-        // A Yarn 1 lockfile records a name declared in several sections once.
-        let manifest = match kind {
-            Some(LockfileKind::Yarn) => crate::yarn::classic_sections(manifest),
-            _ => std::borrow::Cow::Borrowed(manifest),
-        };
-        let manifest = &*manifest;
         let specifies_every_declaration = kind_specifies_every_declaration(kind);
         let label = if importer_path == "." {
             String::new()
@@ -891,14 +885,20 @@ impl LockfileGraph {
         // formats that leave it out record no row for it.
         let precedence = kind.map(SectionPrecedence::of).unwrap_or_default();
         let root = importer_path == ".";
-        let resolved: BTreeMap<&str, DepType> =
+        let resolved: BTreeMap<&str, (DepType, &str)> =
             crate::declared_dependencies(manifest, ignored, precedence, |name| {
                 root && workspace_link_names.contains(name)
             })
-            .map(|(name, _, section)| (name.as_str(), section))
+            .map(|(name, range, section)| (name.as_str(), (section, range.as_str())))
             .collect();
         let omits_replaced = kind_omits_replaced_declarations(kind);
         for (name, spec, is_optional, section) in manifest_deps {
+            // The range the name installs under, which Yarn 1 may take from
+            // another section.
+            let spec = match resolved.get(name.as_str()) {
+                Some((installed, range)) if *installed == section => *range,
+                _ => spec.as_str(),
+            };
             // A name declared in several sections has a row per section; match
             // this declaration against ITS row before falling back.
             match lockfile_specs_by_section.get(&(name.as_str(), section)) {
@@ -907,7 +907,7 @@ impl LockfileGraph {
                     && (manifest.dependencies.contains_key(name)
                         || manifest.dev_dependencies.contains_key(name)
                         || manifest.optional_dependencies.contains_key(name))
-                    && resolved.get(name.as_str()) != Some(&section) =>
+                    && resolved.get(name.as_str()).map(|(s, _)| s) != Some(&section) =>
                 {
                     continue;
                 }
@@ -1053,7 +1053,7 @@ impl LockfileGraph {
             let installed_from = resolved
                 .get(dep.name.as_str())
                 .filter(|_| omits_replaced)
-                .map(std::slice::from_ref);
+                .map(|(section, _)| std::slice::from_ref(section));
             let expected = installed_from.unwrap_or(expected.as_slice());
             if !expected.contains(&dep.dep_type) {
                 let declared = expected
@@ -1314,8 +1314,8 @@ fn kind_records_resolution_metadata(kind: LockfileKind) -> bool {
 }
 
 /// pnpm and aube record a name declared in several sections only under the one
-/// it is installed from, and so does npm's reader, one row per name; bun records
-/// every declaration.
+/// it is installed from, and so do the npm and Yarn 1 readers, one row per name;
+/// bun records every declaration.
 fn kind_omits_replaced_declarations(kind: Option<LockfileKind>) -> bool {
     matches!(
         kind,
@@ -1324,6 +1324,7 @@ fn kind_omits_replaced_declarations(kind: Option<LockfileKind>) -> bool {
                 | LockfileKind::Pnpm
                 | LockfileKind::Npm
                 | LockfileKind::NpmShrinkwrap
+                | LockfileKind::Yarn
         )
     )
 }

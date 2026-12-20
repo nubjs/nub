@@ -1903,6 +1903,12 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
     let root_manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json")).ok()?;
     let graph = aube_lockfile::yarn::parse(&dir.join("yarn.lock"), &root_manifest).ok()?;
     let berry = aube_lockfile::yarn::is_berry_path(&dir.join("yarn.lock"));
+    let precedence = aube_lockfile::SectionPrecedence::of(if berry {
+        aube_lockfile::LockfileKind::YarnBerry
+    } else {
+        aube_lockfile::LockfileKind::Yarn
+    });
+    let no_ignored = std::collections::BTreeSet::new();
 
     for (importer, locked_deps) in &graph.importers {
         let manifest = if importer == "." {
@@ -1924,11 +1930,6 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
             let importer_dir = aube_util::path::normalize_lexical(&dir.join(importer_path));
             aube_manifest::PackageJson::from_path(&importer_dir.join("package.json")).ok()?
         };
-        let manifest = if berry {
-            manifest
-        } else {
-            aube_lockfile::yarn::classic_sections(&manifest).into_owned()
-        };
         let is_satisfied = |name: &str, dep_type: aube_lockfile::DepType| {
             locked_deps
                 .iter()
@@ -1943,28 +1944,16 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
             }
         };
 
-        if let Some((name, spec)) = manifest
-            .dependencies
-            .iter()
-            .find(|(name, _)| !is_satisfied(name, aube_lockfile::DepType::Production))
-        {
-            return Some(format_reason(name, spec));
-        }
-
-        if let Some((name, spec)) = manifest.dev_dependencies.iter().find(|(name, _)| {
-            !manifest.dependencies.contains_key(name.as_str())
-                && !is_satisfied(name, aube_lockfile::DepType::Dev)
-        }) {
-            return Some(format_reason(name, spec));
-        }
-
+        // Each name once, from the section yarn installs it from.
         let skipped = graph.skipped_optional_dependencies.get(importer);
-        if let Some((name, spec)) = manifest.optional_dependencies.iter().find(|(name, _)| {
-            !manifest.dependencies.contains_key(name.as_str())
-                && !manifest.dev_dependencies.contains_key(name.as_str())
-                && !is_satisfied(name, aube_lockfile::DepType::Optional)
-                && !skipped.is_some_and(|deps| deps.contains_key(name.as_str()))
-        }) {
+        if let Some((name, spec, _)) =
+            aube_lockfile::declared_dependencies(&manifest, &no_ignored, precedence, |_| false)
+                .find(|(name, _, dep_type)| {
+                    !is_satisfied(name, *dep_type)
+                        && !(*dep_type == aube_lockfile::DepType::Optional
+                            && skipped.is_some_and(|deps| deps.contains_key(name.as_str())))
+                })
+        {
             return Some(format_reason(name, spec));
         }
     }
@@ -2316,7 +2305,7 @@ mod tests {
         let root = tmp.path();
         std::fs::write(
             root.join("package.json"),
-            r#"{"name":"root","private":true,"packageManager":"yarn@4.17.0","dependencies":{"foo":"2.0.0"},"devDependencies":{"foo":"1.0.0"}}"#,
+            r#"{"name":"root","private":true,"packageManager":"yarn@4.17.0","dependencies":{"foo":"1.0.0"},"devDependencies":{"foo":"2.0.0"}}"#,
         )
         .unwrap();
         std::fs::write(
@@ -2345,7 +2334,17 @@ mod tests {
         assert_eq!(
             yarn_drift_reason(root).as_deref(),
             Some("foo@2.0.0 is not satisfied by yarn.lock"),
-            "a satisfied lower-priority dev edge must not mask production drift"
+            "yarn berry installs the dev range, so a satisfied production edge must not mask it"
+        );
+        std::fs::write(
+            root.join("yarn.lock"),
+            "foo@1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            yarn_drift_reason(root),
+            None,
+            "yarn 1 installs the production range"
         );
     }
 

@@ -2271,6 +2271,36 @@ fn a_yarn_1_dependency_repeated_as_a_dev_dependency_installs_as_yarn_1_reads_it(
     assert_eq!(member.load("b"), "b 1.0.0");
 }
 
+/// Yarn 2 and later install a name declared in two sections under its
+/// `devDependencies` range, still as a production dependency, and lock only
+/// that range; the other is not drift.
+#[test]
+fn a_yarn_berry_dependency_repeated_as_a_dev_dependency_installs_under_the_dev_range() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child 1.0.0'",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@2.0.0",
+            source: "module.exports = 'child 2.0.0'",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": { "child": "2.0.0" }, "devDependencies": { "child": "1.0.0" },
+    });
+    project.write("package.json", &manifest.to_string());
+    let lockfile = registry.lockfile(LockfileKind::YarnBerry, &["child@1.0.0"], &["child@1.0.0"]);
+    project.write("yarn.lock", &lockfile);
+    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("child"), "child 1.0.0");
+}
+
 /// Yarn 1 records a dependency that `resolutions` sends to a local folder
 /// under the dependency's own pattern, with no tarball. The install links the
 /// folder instead of fetching version 0.0.0 from the registry.

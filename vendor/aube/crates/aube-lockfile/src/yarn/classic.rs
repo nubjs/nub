@@ -13,8 +13,6 @@ pub(super) fn parse_classic_str(
     manifest: &aube_manifest::PackageJson,
 ) -> Result<LockfileGraph, Error> {
     let blocks = tokenize_blocks(content).map_err(|e| Error::parse(path, e))?;
-    let manifest = super::classic_sections(manifest);
-    let manifest = &*manifest;
 
     // spec_to_dep_path maps each specifier (e.g. "is-odd@^3.0.0") to its
     // resolved dep_path ("is-odd@3.0.1"). Used for resolving direct deps
@@ -361,31 +359,16 @@ pub(super) fn parse_classic_str(
         }
         Ok(())
     };
-    for (name, range) in &manifest.dependencies {
+    // A yarn.lock records a name declared in several sections once.
+    let no_ignored = std::collections::BTreeSet::new();
+    let yarn1 = crate::SectionPrecedence::Yarn1;
+    for (name, range, dep_type) in
+        crate::declared_dependencies(manifest, &no_ignored, yarn1, |_| false)
+    {
         push_dep(
             name,
             range,
-            DepType::Production,
-            ".",
-            &mut direct,
-            &mut skipped_optional,
-        )?;
-    }
-    for (name, range) in &manifest.dev_dependencies {
-        push_dep(
-            name,
-            range,
-            DepType::Dev,
-            ".",
-            &mut direct,
-            &mut skipped_optional,
-        )?;
-    }
-    for (name, range) in &manifest.optional_dependencies {
-        push_dep(
-            name,
-            range,
-            DepType::Optional,
+            dep_type,
             ".",
             &mut direct,
             &mut skipped_optional,
@@ -407,33 +390,14 @@ pub(super) fn parse_classic_str(
     // flat resolution list — and against the workspace siblings — the
     // same way the root importer is built.
     for (member_dir, member_pj) in &member_manifests {
-        let member_pj = super::classic_sections(member_pj);
         let mut member_direct: Vec<DirectDep> = Vec::new();
-        for (name, range) in &member_pj.dependencies {
+        for (name, range, dep_type) in
+            crate::declared_dependencies(member_pj, &no_ignored, yarn1, |_| false)
+        {
             push_dep(
                 name,
                 range,
-                DepType::Production,
-                member_dir,
-                &mut member_direct,
-                &mut skipped_optional,
-            )?;
-        }
-        for (name, range) in &member_pj.dev_dependencies {
-            push_dep(
-                name,
-                range,
-                DepType::Dev,
-                member_dir,
-                &mut member_direct,
-                &mut skipped_optional,
-            )?;
-        }
-        for (name, range) in &member_pj.optional_dependencies {
-            push_dep(
-                name,
-                range,
-                DepType::Optional,
+                dep_type,
                 member_dir,
                 &mut member_direct,
                 &mut skipped_optional,
@@ -446,9 +410,8 @@ pub(super) fn parse_classic_str(
     let peers: Vec<(String, Vec<DirectDep>)> = std::iter::once((".".to_string(), manifest))
         .chain(member_manifests.iter().map(|(dir, pj)| (dir.clone(), pj)))
         .map(|(dir, pj)| {
-            let pj = super::classic_sections(pj);
             let peers = super::importer_peers(
-                &pj,
+                pj,
                 &importers["."],
                 &packages,
                 &reached,

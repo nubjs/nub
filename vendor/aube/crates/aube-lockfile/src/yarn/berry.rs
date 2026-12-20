@@ -682,8 +682,9 @@ pub(super) fn parse_berry_str(
         Ok(())
     };
 
-    // Build the direct deps for one manifest (root or member) in dependency-
-    // type order, so a member importer carries its own dev/prod/optional split.
+    // The direct deps of one manifest (root or member), each declared name
+    // once, from the section and under the range Yarn installs it from.
+    let no_ignored = std::collections::BTreeSet::new();
     let build_importer = |importer: &str,
                           pj: &aube_manifest::PackageJson,
                           skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
@@ -694,14 +695,14 @@ pub(super) fn parse_berry_str(
             importer,
             pj.name.as_deref().map(|n| (n, reference.as_str())),
         );
-        for (name, range) in &pj.dependencies {
-            push_direct(name, range, DepType::Production, owner, &mut out, skipped)?;
-        }
-        for (name, range) in &pj.dev_dependencies {
-            push_direct(name, range, DepType::Dev, owner, &mut out, skipped)?;
-        }
-        for (name, range) in &pj.optional_dependencies {
-            push_direct(name, range, DepType::Optional, owner, &mut out, skipped)?;
+        let declared = crate::declared_dependencies(
+            pj,
+            &no_ignored,
+            crate::SectionPrecedence::YarnBerry,
+            |_| false,
+        );
+        for (name, range, dep_type) in declared {
+            push_direct(name, range, dep_type, owner, &mut out, skipped)?;
         }
         Ok(out)
     };

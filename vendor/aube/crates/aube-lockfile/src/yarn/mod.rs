@@ -175,50 +175,6 @@ pub(super) fn workspace_link_package(name: &str, dir: &Path) -> crate::LockedPac
     }
 }
 
-/// A manifest's dependency sections as Yarn 1 reads them (`cleanDependencies`
-/// in its manifest normalization): a name declared in several sections stays
-/// only in the first of `optionalDependencies`, `dependencies` and
-/// `devDependencies`, under the first range given that is neither empty nor
-/// `*`. A Yarn 1 lockfile records that one.
-pub fn classic_sections(
-    manifest: &aube_manifest::PackageJson,
-) -> std::borrow::Cow<'_, aube_manifest::PackageJson> {
-    let sections = [
-        &manifest.optional_dependencies,
-        &manifest.dependencies,
-        &manifest.dev_dependencies,
-    ];
-    let mut seen = std::collections::HashSet::new();
-    if sections
-        .iter()
-        .flat_map(|s| s.keys())
-        .all(|n| seen.insert(n))
-    {
-        return std::borrow::Cow::Borrowed(manifest);
-    }
-    let mut range = std::collections::BTreeMap::new();
-    for (name, r) in sections.iter().flat_map(|s| s.iter()) {
-        if !r.is_empty() && r != "*" {
-            range.entry(name.clone()).or_insert_with(|| r.clone());
-        }
-    }
-    let mut out = manifest.clone();
-    let mut kept = std::collections::HashSet::new();
-    for section in [
-        &mut out.optional_dependencies,
-        &mut out.dependencies,
-        &mut out.dev_dependencies,
-    ] {
-        section.retain(|name, r| {
-            if let Some(first) = range.get(name) {
-                r.clone_from(first);
-            }
-            kept.insert(name.clone())
-        });
-    }
-    std::borrow::Cow::Owned(out)
-}
-
 /// A project's own required peers that none of its sections declares, linked
 /// to what the install already holds: a workspace in range, the root's own
 /// copy, or else the newest version in range among the packages `reached`.
