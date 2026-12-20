@@ -1403,6 +1403,7 @@ pub struct InstallFlags {
     pub frozen_lockfile: bool,
     pub no_frozen_lockfile: bool,
     pub prefer_frozen_lockfile: bool,
+    pub no_prefer_frozen_lockfile: bool,
     pub fix_lockfile: bool,
     pub prod: bool,
     pub dev: bool,
@@ -1561,6 +1562,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
         flags.frozen_lockfile || (config.frozen && !flags.no_frozen_lockfile);
     args.lockfile.no_frozen_lockfile = flags.no_frozen_lockfile;
     args.lockfile.prefer_frozen_lockfile = flags.prefer_frozen_lockfile;
+    args.lockfile.no_prefer_frozen_lockfile = flags.no_prefer_frozen_lockfile;
     // pnpm accepts `--fix-lockfile` beside the frozen flags and the fix wins
     // (measured on pnpm 10.34 and 11.28), so it clears whichever is set, a
     // config-requested frozen included.
@@ -1569,6 +1571,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
         args.lockfile.frozen_lockfile = false;
         args.lockfile.no_frozen_lockfile = false;
         args.lockfile.prefer_frozen_lockfile = false;
+        args.lockfile.no_prefer_frozen_lockfile = false;
     }
 
     args.network.install_overrides();

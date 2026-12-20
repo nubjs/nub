@@ -916,8 +916,8 @@ pub enum Command {
         fail_if_no_match: bool,
 
         /// Skip `pre<x>` / `post<x>` lifecycle hooks for every script run.
-        #[usage(long)]
-        ignore_scripts: bool,
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        ignore_scripts: Option<bool>,
 
         /// Override the shell used to invoke the script command.
         #[usage(long, value_name = "PATH")]
@@ -1478,8 +1478,21 @@ pub enum Command {
         no_frozen_lockfile: bool,
 
         /// Use the lockfile when fresh, re-resolve when stale (default outside CI).
-        #[usage(long, conflicts("--frozen-lockfile", "--no-frozen-lockfile"))]
+        #[usage(
+            long,
+            conflicts("--frozen-lockfile", "--no-frozen-lockfile"),
+            overrides = "--no-prefer-frozen-lockfile"
+        )]
         prefer_frozen_lockfile: bool,
+
+        /// pnpm's `--prefer-frozen-lockfile=false`: re-resolve even when fresh.
+        #[usage(
+            long,
+            hide,
+            conflicts = "--frozen-lockfile",
+            overrides = "--prefer-frozen-lockfile"
+        )]
+        no_prefer_frozen_lockfile: bool,
 
         /// Rewrite the lockfile, keeping its pinned versions and re-resolving
         /// only what drifted.
@@ -2924,6 +2937,10 @@ Commands:\n\
     crate::pm_engine::dispatch_verb(spec, "global config", &args, &pm)
 }
 
+/// The subcommands whose first positional ends nub's flags: every word after it
+/// belongs to the script, binary or file being run.
+const FORWARDING_SUBCOMMANDS: &[&str] = &["run", "exec", "watch", "nubx"];
+
 /// Parse a forwarding subcommand (`run`/`exec`/`watch`) by splitting off the
 /// verbatim position-3 suffix first, parsing only the prefix, then
 /// appending the suffix to the parsed `args`. `upgrade`/`help` have no
@@ -2981,6 +2998,18 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
         return crate::pm_engine::run_node_gyp_bootstrap(&rest[1..]);
     }
 
+    // pnpm's value grammar for every switch (`--prod=false`, `-D false`,
+    // `--no-x`), read against the same tables the parser uses below. Before the
+    // `install` → `add` routing and the forwarding split, both of which scan argv
+    // by hand and would otherwise read a detached `false` as a package or a script.
+    let rest = match crate::switches::normalize(Cli::command(), &rest, FORWARDING_SUBCOMMANDS) {
+        Ok(rest) => rest,
+        Err(message) => {
+            eprintln!("{}", crate::switches::usage_error(&message));
+            return Ok(2);
+        }
+    };
+
     // Compatibility alias: npm and pnpm treat `install <pkg>` / `i <pkg>` (and
     // the global form `install -g <pkg>`) as a package add. Route that shape
     // through the engine's `add` implementation, translating pnpm's save
@@ -3013,7 +3042,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
         return crate::pm_engine::dispatch_verb(spec, &subcommand, &rest[1..], &pm);
     }
 
-    let forwards = matches!(subcommand.as_str(), "run" | "exec" | "watch" | "nubx");
+    let forwards = FORWARDING_SUBCOMMANDS.contains(&subcommand.as_str());
 
     let (prefix, suffix) = if forwards {
         split_subcommand_argv(rest)
@@ -3150,7 +3179,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 // ORs in `parallel`/concurrency separately.
                 stream,
                 if_present,
-                ignore_scripts,
+                ignore_scripts: ignore_scripts == Some(true),
                 script_shell,
                 aggregate_output,
                 resume_from,
@@ -3463,6 +3492,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             frozen_lockfile,
             no_frozen_lockfile,
             prefer_frozen_lockfile,
+            no_prefer_frozen_lockfile,
             fix_lockfile,
             prod,
             dev,
@@ -3493,6 +3523,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 frozen_lockfile,
                 no_frozen_lockfile,
                 prefer_frozen_lockfile,
+                no_prefer_frozen_lockfile,
                 fix_lockfile,
                 prod,
                 dev,

@@ -11,9 +11,7 @@ use build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, parse_allow_build_value,
     parse_deny_build_value, reject_conflicting_build_flags,
 };
-use manifest::{
-    AddManifestOptions, update_manifest_for_add, workspace_protocol_override_from_flags,
-};
+use manifest::{AddManifestOptions, flag_pair, update_manifest_for_add};
 use miette::{Context, IntoDiagnostic, miette};
 
 /// Options for embedders that need npm-style `install(dir, { add })`
@@ -165,7 +163,7 @@ pub(crate) async fn add_to_project_with_overrides(
                     packages,
                     AddManifestOptions {
                         save_dev: options.save_dev,
-                        save_exact: options.save_exact,
+                        save_exact: options.save_exact.then_some(true),
                         save_optional: options.save_optional,
                         save_peer: options.save_peer,
                         save_types: Some(false),
@@ -199,7 +197,7 @@ pub(crate) async fn add_to_project_with_overrides(
             install_options.osv_transitive_check = options.osv_transitive_check && !options.offline;
             apply_dangerously_allow_all_builds(
                 &mut install_options,
-                options.dangerously_allow_all_builds,
+                options.dangerously_allow_all_builds.then_some(true),
             );
             install_options.control = options.control;
             install_options.embedder_runtime = options.runtime;
@@ -235,7 +233,7 @@ pub struct AddArgs {
     #[usage(short = 'D', long)]
     pub save_dev: bool,
     /// Pin the exact resolved version (no `^` prefix).
-    #[usage(short = 'E', long)]
+    #[usage(short = 'E', long, overrides = "--no-save-exact")]
     pub save_exact: bool,
     /// Install the package globally.
     ///
@@ -299,7 +297,7 @@ pub struct AddArgs {
     ///
     /// Bypasses the `allowBuilds` allowlist for this invocation. Do not
     /// use in CI. Mirrors pnpm's `--dangerously-allow-all-builds`.
-    #[usage(long)]
+    #[usage(long, overrides = "--no-dangerously-allow-all-builds")]
     pub dangerously_allow_all_builds: bool,
     /// Mark a dependency's lifecycle scripts as reviewed and denied.
     ///
@@ -349,11 +347,15 @@ pub struct AddArgs {
     /// updated to match; only the on-disk `node_modules` link pass is
     /// skipped. Mirrors `pnpm add --lockfile-only` — handy for tooling
     /// (Dependabot and friends) that only needs the lockfile refreshed.
-    // Declared here (between `--ignore-scripts` and `--no-save`) to keep
+    // Declared here (between `--ignore-scripts` and the `--no-*` flags) to keep
     // the default-heading long-only flags alphabetically ordered, which
     // `cli_ordering_tests::test_cli_ordering` enforces.
     #[usage(long, conflicts = "--no-save")]
     pub lockfile_only: bool,
+    /// pnpm's `--dangerously-allow-all-builds=false`: keep the allowlist
+    /// whatever `dangerouslyAllowAllBuilds` is set to.
+    #[usage(long, hide, overrides = "--dangerously-allow-all-builds")]
+    pub no_dangerously_allow_all_builds: bool,
     /// Install without persisting the dependency to `package.json`.
     ///
     /// Snapshots `package.json` and the lockfile, links the named
@@ -367,6 +369,10 @@ pub struct AddArgs {
     /// manifest.
     #[usage(long, conflicts = "--global")]
     pub no_save: bool,
+    /// pnpm's `--save-exact=false`: apply the save prefix whatever
+    /// `save-exact` is set to.
+    #[usage(long, hide, overrides = "--save-exact")]
+    pub no_save_exact: bool,
     /// Inverse of `--save-types`, for a project with `saveTypes` turned on.
     #[usage(long, overrides = "--save-types")]
     pub no_save_types: bool,
@@ -487,6 +493,7 @@ pub async fn run(
         save_dev,
         save_optional,
         save_exact,
+        no_save_exact,
         save_peer,
         save_types,
         no_save_types,
@@ -507,11 +514,17 @@ pub async fn run(
         allow_new_name,
         allow_low_downloads,
         dangerously_allow_all_builds,
+        no_dangerously_allow_all_builds,
         deny_build,
         lockfile,
         network,
         virtual_store,
     } = args;
+    let save_exact = flag_pair(save_exact, no_save_exact);
+    let dangerously_allow_all_builds = flag_pair(
+        dangerously_allow_all_builds,
+        no_dangerously_allow_all_builds,
+    );
     for value in &allow_build {
         parse_allow_build_value(value).map_err(|error| miette!("{error}"))?;
     }
@@ -700,10 +713,10 @@ pub async fn run(
                 save_exact,
                 save_optional,
                 save_peer,
-                save_types: manifest::types_flag(save_types, no_save_types),
+                save_types: flag_pair(save_types, no_save_types),
                 network_mode: aube_registry::NetworkMode::Online,
                 save_catalog: save_catalog_target,
-                workspace_protocol_override: workspace_protocol_override_from_flags(
+                workspace_protocol_override: flag_pair(
                     save_workspace_protocol,
                     no_save_workspace_protocol,
                 ),
@@ -774,15 +787,15 @@ pub async fn run(
     pipeline_result
 }
 
+/// `None` leaves `dangerouslyAllowAllBuilds` to its setting.
 pub(super) fn apply_dangerously_allow_all_builds(
     install_opts: &mut install::InstallOptions,
-    enabled: bool,
+    flag: Option<bool>,
 ) {
-    if enabled {
-        install_opts.dangerously_allow_all_builds = true;
-        install_opts.cli_flags.push((
-            "dangerously-allow-all-builds".to_string(),
-            "true".to_string(),
-        ));
-    }
+    let Some(enabled) = flag else { return };
+    install_opts.dangerously_allow_all_builds = enabled;
+    install_opts.cli_flags.push((
+        "dangerously-allow-all-builds".to_string(),
+        enabled.to_string(),
+    ));
 }

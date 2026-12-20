@@ -250,13 +250,14 @@ pub struct NpmEngineInstall {
     pub no_optional: bool,
 }
 
-/// npm's boolean spellings: a bare flag is `true`, `=true`/`=1` and
-/// `=false`/`=0` are explicit; anything else is not a boolean npm accepts
-/// here, and the caller falls through.
+/// npm's boolean spellings: a bare flag is `true`, and `=true` and `=false` are
+/// explicit. npm reads any other value as the flag plus a package to install
+/// (`--ignore-scripts=1` installs `1`, measured on npm 11.19), so the caller
+/// hands that command line to npm itself.
 fn npm_bool(value: Option<&str>) -> Option<bool> {
     match value {
-        None | Some("true") | Some("1") => Some(true),
-        Some("false") | Some("0") => Some(false),
+        None | Some("true") => Some(true),
+        Some("false") => Some(false),
         _ => None,
     }
 }
@@ -2162,6 +2163,7 @@ mod tests {
             vec!["ci", "--include=peer"],
             vec!["ci", "--production=maybe"],
             vec!["ci", "--ignore-scripts=yes"],
+            vec!["install", "--ignore-scripts=1"],
             vec!["ci", "--only=dev"],
             vec!["ci", "--loglevel"],
             vec!["install", "-g", "npm"],

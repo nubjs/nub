@@ -972,6 +972,38 @@ fn a_plain_pnpm_npmrc_list_value_is_one_pattern() {
     }
 }
 
+/// pnpm reads `--x=false` as false, so it overrides a setting that is true and
+/// takes back a switch like `--prod`, rather than meaning the switch.
+#[test]
+fn a_switch_set_to_false_is_false() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "child@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "tool@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}save-exact=true\n"));
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "packageManager": "pnpm@10.34.9",
+        "devDependencies": ranges(&["tool@1.0.0"]),
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["add", "child", "--save-exact=false"]);
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(project.dir.join("package.json")).unwrap()).unwrap();
+    assert_eq!(written["dependencies"]["child"], "^1.0.0");
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    project.nub(&["install", "--prod=false"]);
+    assert!(project.dir.join("node_modules/tool").exists());
+}
+
 /// Yarn 2+ records no tarball integrity, and pnpm refuses an entry without one.
 #[test]
 fn a_converted_berry_lockfile_records_every_integrity() {

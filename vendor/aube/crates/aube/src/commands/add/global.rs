@@ -7,7 +7,7 @@ pub(super) struct GlobalAddOptions {
     pub(super) allow_similar_name: bool,
     pub(super) allow_new_name: bool,
     pub(super) allow_low_downloads: bool,
-    pub(super) dangerously_allow_all_builds: bool,
+    pub(super) dangerously_allow_all_builds: Option<bool>,
     pub(super) deny_build: Vec<String>,
     /// An explicitly named pnpmfile survives the hop into the throwaway
     /// global install dir. Only the cwd-DEFAULT discovery is meaningless
@@ -195,6 +195,7 @@ async fn run_global_inner(
         packages: packages.to_vec(),
         save_dev: false,
         save_exact: true,
+        no_save_exact: false,
         global: false,
         save_optional: false,
         ignore_scripts,
@@ -236,7 +237,8 @@ async fn run_global_inner(
         // install" even when the user explicitly approved the dep
         // (see Discussion #617).
         allow_build,
-        dangerously_allow_all_builds,
+        dangerously_allow_all_builds: dangerously_allow_all_builds == Some(true),
+        no_dangerously_allow_all_builds: dangerously_allow_all_builds == Some(false),
         // Same contract as `allow_build`, but force-denies matching
         // packages so global installs can satisfy `strictDepBuilds=true`
         // while keeping selected lifecycle scripts skipped.
