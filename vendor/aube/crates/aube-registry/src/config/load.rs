@@ -1037,7 +1037,7 @@ pub fn user_npmrc_path() -> Option<PathBuf> {
 /// for an embedder that reads `.npmrc` files itself and must layer the
 /// environment on top the way the engine does.
 pub fn env_config_entries() -> Vec<(String, String)> {
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    let env = aube_util::env::utf8_vars();
     let mut entries = Vec::new();
     if aube_util::engine_context().read_yarn_config {
         entries.extend(yarnrc::yarn_env_entries_from(&env));

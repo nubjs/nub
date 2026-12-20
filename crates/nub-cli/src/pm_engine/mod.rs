@@ -3400,7 +3400,7 @@ fn nub_data_dir_from(
 /// first read in the process, which can predate variables this command set
 /// itself (`npm_config_child_concurrency` in [`build_runtime`]).
 pub(crate) fn env_snapshot() -> Vec<(String, String)> {
-    std::env::vars().collect()
+    aube_util::env::utf8_vars()
 }
 
 /// Multi-thread runtime mirroring aube's own `cli_main` shape

@@ -188,20 +188,20 @@ pub fn embedder_defaults() -> &'static [(String, String)] {
 
 /// Process-wide env snapshot. Captured once on first read so every
 /// `ResolveCtx` walks the same list without repeating the
-/// `std::env::vars()` syscall storm. Subprocesses can't mutate the
+/// whole-environment walk. Subprocesses can't mutate the
 /// parent env, so a single capture is correct for the lifetime of the
 /// CLI process.
 static PROCESS_ENV: std::sync::LazyLock<Vec<(String, String)>> =
-    std::sync::LazyLock::new(|| std::env::vars().collect());
+    std::sync::LazyLock::new(aube_util::env::utf8_vars);
 
 /// Snapshot the process environment into a `(name, value)` list the
 /// resolver can walk. Filtering happens at lookup time against the
 /// setting's declared `env_vars` aliases, so this captures everything
 /// upfront and lets the metadata decide what's relevant.
 ///
-/// First caller in the process triggers the underlying `std::env::vars()`
-/// walk; subsequent callers get a cheap `Vec` clone of the cached
-/// snapshot. The clone keeps the existing `Vec<(String, String)>` API
+/// First caller in the process triggers the underlying
+/// [`aube_util::env::utf8_vars`] walk; subsequent callers get a cheap `Vec`
+/// clone of the cached snapshot. The clone keeps the existing `Vec<(String, String)>` API
 /// surface; callers that want zero-alloc access can read [`process_env`]
 /// directly.
 pub fn capture_env() -> Vec<(String, String)> {

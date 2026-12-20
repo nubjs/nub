@@ -1,0 +1,3 @@
+disallowed-methods = [
+  { path = "std::env::vars", reason = "panics on a name or value that is not UTF-8; use aube_util::env::utf8_vars, or std::env::vars_os" },
+]
