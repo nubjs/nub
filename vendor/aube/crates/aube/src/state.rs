@@ -794,33 +794,6 @@ fn check_needs_install_compute(
         return Some("no lockfile found".into());
     }
 
-    // Archives are hashed, not stat'd: a rebuild can keep the size, mtime and
-    // mode. Which packages are archives is only known from the lockfile, so
-    // older state, which records none, is checked once. Install path only, as
-    // above.
-    match &state.local_archive_integrity {
-        Some(archives) => {
-            for (rel, integrity) in archives {
-                let path = project_dir.join(rel);
-                match aube_store::local_archive_matches(&path, integrity) {
-                    Ok(true) => {}
-                    Ok(false) => return Some(format!("local dependency {rel} has changed")),
-                    Err(err) => {
-                        tracing::debug!(
-                            path = %path.display(),
-                            error = %err,
-                            "local archive read failed"
-                        );
-                        return Some(format!("local dependency {rel} is unreadable"));
-                    }
-                }
-            }
-        }
-        None if cli_flags.is_some() => {
-            return Some("local archive checksums not recorded".to_string());
-        }
-        None => {}
-    }
     let Some(local_directory_hashes) = state.local_directory_hashes.as_mut() else {
         return Some("local dependency fingerprints not recorded".to_string());
     };
@@ -854,6 +827,33 @@ fn check_needs_install_compute(
                 return Some(format!("local dependency {rel} is unreadable"));
             }
         }
+    }
+    // Archives are hashed, not stat'd: a rebuild can keep the size, mtime and
+    // mode. Last, so the hash runs only when it decides the answer. Which
+    // packages are archives is only known from the lockfile, so older state,
+    // which records none, is checked once on the install path.
+    match &state.local_archive_integrity {
+        Some(archives) => {
+            for (rel, integrity) in archives {
+                let path = project_dir.join(rel);
+                match aube_store::local_archive_matches(&path, integrity) {
+                    Ok(true) => {}
+                    Ok(false) => return Some(format!("local dependency {rel} has changed")),
+                    Err(err) => {
+                        tracing::debug!(
+                            path = %path.display(),
+                            error = %err,
+                            "local archive read failed"
+                        );
+                        return Some(format!("local dependency {rel} is unreadable"));
+                    }
+                }
+            }
+        }
+        None if cli_flags.is_some() => {
+            return Some("local archive checksums not recorded".to_string());
+        }
+        None => {}
     }
     if (refreshed_metadata || refreshed_lockfile_meta)
         && let Err(err) = write_fresh_state(&state_path, &state)

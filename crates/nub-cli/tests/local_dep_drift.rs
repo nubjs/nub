@@ -278,42 +278,55 @@ fn a_tarball_rebuilt_in_place_is_installed_again() {
     }
 }
 
-/// The two verdicts a frozen install draws on a `file:` tarball, whether to
-/// refuse the lockfile and whether a plain install would still update it,
-/// come from one hash of the archive.
+/// Each install reads one hash of a `file:` tarball: a frozen install's two
+/// verdicts on it, whether to refuse the lockfile and whether a plain install
+/// would still update it, share one, and the warm path hashes it last, so an
+/// install that something else sends on does not hash it twice.
 #[test]
-fn a_frozen_install_hashes_each_local_archive_once() {
+fn an_install_hashes_each_local_archive_once() {
     let fixture = Fixture::new();
     fixture.write(
         "app/package.json",
-        &local_package("app", r#""dep":"file:./dep.tgz""#),
+        &local_package("app", r#""dep":"file:./dep.tgz","util":"file:./util""#),
     );
+    fixture.write("app/util/package.json", &local_package("util", ""));
     fixture.write("dep/package.json", &local_package("dep", ""));
     let archive = fixture.pack("module.exports = 'dep'\n");
     std::fs::write(fixture.root.join("app/dep.tgz"), archive).unwrap();
     fixture.succeeds("app", &["install"]);
+    let diag = fixture.root.join("diag.jsonl");
+    let hashes = |args: &[&str]| {
+        let _ = std::fs::remove_file(&diag);
+        let out = fixture
+            .command("app", args)
+            .env("NUB_DIAG_FILE", &diag)
+            .output()
+            .expect("spawn nub");
+        assert!(
+            out.status.success(),
+            "nub {args:?} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(&diag)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(r#""name":"local_archive_hash""#))
+            .count()
+    };
+
+    // The changed directory sends the warm path on before it reaches the archive.
+    fixture.write("app/util/index.js", "module.exports = 'util'\n");
+    let after_directory_change = hashes(&["install"]);
+    assert_eq!(
+        after_directory_change, 1,
+        "an install after a file: directory changed hashed dep.tgz {after_directory_change} times"
+    );
     // Without a tree the warm path stops before it hashes anything.
     std::fs::remove_dir_all(fixture.root.join("app/node_modules")).unwrap();
-
-    let diag = fixture.root.join("diag.jsonl");
-    let out = fixture
-        .command("app", &["install", "--frozen-lockfile"])
-        .env("NUB_DIAG_FILE", &diag)
-        .output()
-        .expect("spawn nub");
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let hashes = std::fs::read_to_string(&diag)
-        .unwrap()
-        .lines()
-        .filter(|line| line.contains(r#""name":"local_archive_hash""#))
-        .count();
+    let frozen = hashes(&["install", "--frozen-lockfile"]);
     assert_eq!(
-        hashes, 1,
-        "the frozen install hashed dep.tgz {hashes} times"
+        frozen, 1,
+        "the frozen install hashed dep.tgz {frozen} times"
     );
 }
 
