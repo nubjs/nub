@@ -1470,6 +1470,25 @@ async fn lifecycle_package_dir(
     }
 }
 
+/// Where a tarball's expected integrity came from, which is what a warning
+/// about a missing one has to name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IntegritySource {
+    /// The registry's metadata, for a package a resolve picked.
+    Registry,
+    /// The lockfile, for a package the install takes from it.
+    Lockfile,
+}
+
+impl IntegritySource {
+    fn missing(self) -> &'static str {
+        match self {
+            IntegritySource::Registry => "registry response has no `dist.integrity`",
+            IntegritySource::Lockfile => "the lockfile records no integrity",
+        }
+    }
+}
+
 /// Verify + import + validate + save-index for a freshly fetched
 /// tarball. Shared between the lockfile-driven fetch path and the
 /// no-lockfile streaming fetch path so both honor the same integrity
@@ -1483,6 +1502,7 @@ pub(super) fn import_verified_tarball(
     registry_name: &str,
     version: &str,
     integrity: Option<&str>,
+    integrity_source: IntegritySource,
     verify_integrity: bool,
     strict_integrity: bool,
     strict_pkg_content_check: bool,
@@ -1502,13 +1522,15 @@ pub(super) fn import_verified_tarball(
             // dist.integrity will no longer slip past silently when
             // strict is on.
             return Err(miette!(
-                "{display_name}@{version}: registry response has no `dist.integrity` and `strict-store-integrity` is on. Refusing to import unverified bytes.{}",
+                "{display_name}@{version}: {} and `strict-store-integrity` is on. Refusing to import unverified bytes.{}",
+                integrity_source.missing(),
                 crate::dep_chain::format_chain_for(registry_name, version)
             ));
         } else {
             tracing::warn!(
                 code = aube_codes::warnings::WARN_AUBE_MISSING_INTEGRITY,
-                "{display_name}@{version}: registry response has no `dist.integrity`, importing without content verification. Set `strict-store-integrity=true` to refuse instead."
+                "{display_name}@{version}: {}, importing without content verification. Set `strict-store-integrity=true` to refuse instead.",
+                integrity_source.missing()
             );
         }
     }
@@ -1565,6 +1587,7 @@ pub(super) async fn run_import_on_blocking(
     registry_name: String,
     version: String,
     integrity: Option<String>,
+    integrity_source: IntegritySource,
     verify_integrity: bool,
     strict_integrity: bool,
     strict_pkg_content_check: bool,
@@ -1580,6 +1603,7 @@ pub(super) async fn run_import_on_blocking(
             &registry_name,
             &version,
             integrity.as_deref(),
+            integrity_source,
             verify_integrity,
             strict_integrity,
             strict_pkg_content_check,
@@ -1605,6 +1629,7 @@ pub(super) fn import_verified_tarball_streamed(
     registry_name: &str,
     version: &str,
     integrity: Option<&str>,
+    integrity_source: IntegritySource,
     verify_integrity: bool,
     strict_integrity: bool,
     strict_pkg_content_check: bool,
@@ -1627,6 +1652,7 @@ pub(super) fn import_verified_tarball_streamed(
         registry_name,
         version,
         integrity,
+        integrity_source,
         verify_integrity && !already_verified,
         strict_integrity,
         strict_pkg_content_check,
@@ -1677,6 +1703,7 @@ pub(super) async fn fetch_and_import_tarball_streaming(
     registry_name: &str,
     version: &str,
     integrity: Option<&str>,
+    integrity_source: IntegritySource,
     verify_integrity: bool,
     strict_integrity: bool,
     strict_pkg_content_check: bool,
@@ -1835,13 +1862,15 @@ pub(super) async fn fetch_and_import_tarball_streaming(
             }
         } else if strict_integrity {
             return Err(local(miette!(
-                "{display_name}@{version}: registry response has no `dist.integrity` and `strict-store-integrity` is on. Refusing to import unverified bytes.{}",
+                "{display_name}@{version}: {} and `strict-store-integrity` is on. Refusing to import unverified bytes.{}",
+                integrity_source.missing(),
                 crate::dep_chain::format_chain_for(registry_name, version)
             )));
         } else {
             tracing::warn!(
                 code = aube_codes::warnings::WARN_AUBE_MISSING_INTEGRITY,
-                "{display_name}@{version}: registry response has no `dist.integrity`, importing without content verification. Set `strict-store-integrity=true` to refuse instead."
+                "{display_name}@{version}: {}, importing without content verification. Set `strict-store-integrity=true` to refuse instead.",
+                integrity_source.missing()
             );
         }
     }

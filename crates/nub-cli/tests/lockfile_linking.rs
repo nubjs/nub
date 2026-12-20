@@ -1845,6 +1845,57 @@ fn a_dependency_a_linked_directory_adds_while_it_builds_is_installed_next() {
     assert!(two.exists(), "the next install installs it");
 }
 
+/// A yarn.lock written before Yarn 1.10 records no `integrity`, and Yarn 1
+/// checks such a tarball against the SHA-1 after `#` in `resolved`. With
+/// neither, the tarball goes in unchecked, and the warning names the lockfile.
+#[test]
+fn a_yarn_1_entry_without_integrity_is_checked_against_its_resolved_sha1() {
+    let registry = Registry::start(&[Package {
+        spec: "dep@1.0.0",
+        ..Default::default()
+    }]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"1.0.0"}}"#,
+    );
+    let lock = |fragment: &str| {
+        let url = format!("{}dep/-/dep-1.0.0.tgz{fragment}", registry.url);
+        let entry = format!("dep@1.0.0:\n  version \"1.0.0\"\n  resolved \"{url}\"\n");
+        project.write("yarn.lock", &format!("# yarn lockfile v1\n\n\n{entry}"));
+    };
+    let installed = || project.dir.join("node_modules/dep/package.json").exists();
+
+    lock("");
+    let out = project.run(&["install", "--frozen-lockfile"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the lockfile records no integrity") && !stderr.contains("dist.integrity"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+
+    lock(&format!("#{}", "0".repeat(40)));
+    let refused = project.nub_fails(&["install", "--frozen-lockfile"]);
+    assert!(!installed(), "{refused}");
+    let actual: String = refused
+        .split("got sha1-")
+        .nth(1)
+        .unwrap_or_else(|| panic!("names the tarball's SHA-1:\n{refused}"))
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        .collect();
+    let digest = base64::engine::general_purpose::STANDARD
+        .decode(actual)
+        .unwrap();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+
+    lock(&format!("#{hex}"));
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert!(installed());
+}
+
 /// Yarn 1 installs from a yarn.lock that has no entry for a package's
 /// dependency: it resolves that one from the registry and leaves the lockfile
 /// as it was, under `--frozen-lockfile` too. A conversion writes the entry out.

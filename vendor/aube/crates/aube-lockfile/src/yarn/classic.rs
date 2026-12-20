@@ -173,7 +173,12 @@ pub(super) fn parse_classic_str(
                     LockedPackage {
                         name: name.clone(),
                         version: version.clone(),
-                        integrity: block.fields.get("integrity").cloned(),
+                        integrity: block.fields.get("integrity").cloned().or_else(|| {
+                            local_source
+                                .is_none()
+                                .then(|| resolved.and_then(resolved_sha1_integrity))
+                                .flatten()
+                        }),
                         tarball_url,
                         // Store raw "name@range" pairs for now; resolve below.
                         dependencies: block
@@ -586,6 +591,26 @@ fn unquote_yarn_scalar(value: &str) -> &str {
     } else {
         value
     }
+}
+
+/// The `sha1-` SRI of a `resolved "<url>#<sha1>"` fragment: what Yarn 1
+/// verifies the tarball against when the entry has no `integrity`, as every
+/// lockfile written before Yarn 1.10 does.
+fn resolved_sha1_integrity(resolved: &str) -> Option<String> {
+    use base64::Engine;
+    let (_, hex) = resolved.rsplit_once('#')?;
+    if hex.len() != 40 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let digest: Vec<u8> = (0..40)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    Some(format!(
+        "sha1-{}",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    ))
 }
 
 fn yarn_resolved_tarball_url(resolved: &str) -> Option<String> {

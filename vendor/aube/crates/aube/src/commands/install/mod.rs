@@ -2117,6 +2117,13 @@ async fn run_inner(
             let fetch_verify_integrity = verify_store_integrity_setting;
             let fetch_strict_integrity = strict_store_integrity_setting;
             let fetch_strict_pkg_content_check = strict_store_pkg_content_check_setting;
+            let fetch_locked_without_integrity: std::collections::HashSet<String> =
+                existing_for_resolver
+                    .into_iter()
+                    .flat_map(|graph| graph.packages.values())
+                    .filter(|pkg| pkg.integrity.is_none())
+                    .map(|pkg| format!("{}@{}", pkg.registry_name(), pkg.version))
+                    .collect();
             let fetch_git_shallow_hosts = resolve_git_shallow_hosts(&settings_ctx);
             // Host-side platform filter for the streaming fetch. The
             // resolver widens its graph filter for aube-lock.yaml so
@@ -2407,6 +2414,15 @@ async fn run_inner(
                         .map(|p| p.start_fetch(&pkg.name, &pkg.version));
                     let bytes_progress = fetch_progress.clone();
 
+                    // A package the resolve kept from the lockfile has the
+                    // lockfile's integrity, or none when the lockfile has none.
+                    let integrity_source = if fetch_locked_without_integrity
+                        .contains(&format!("{pkg_registry_name}@{}", pkg.version))
+                    {
+                        lifecycle::IntegritySource::Lockfile
+                    } else {
+                        lifecycle::IntegritySource::Registry
+                    };
                     handles.spawn(crate::dep_chain::scope_current(async move {
                         let _row = row;
                         let _diag_tar = aube_util::diag::Span::new(aube_util::diag::Category::Fetch, "tarball")
@@ -2454,6 +2470,7 @@ async fn run_inner(
                                 &pkg_registry_name,
                                 &pkg_version,
                                 integrity.as_deref(),
+                                integrity_source,
                                 fetch_verify_integrity,
                                 fetch_strict_integrity,
                                 fetch_strict_pkg_content_check,
@@ -2560,6 +2577,7 @@ async fn run_inner(
                             pkg_registry_name.clone(),
                             pkg_version.clone(),
                             integrity.clone(),
+                            integrity_source,
                             fetch_verify_integrity,
                             fetch_strict_integrity,
                             fetch_strict_pkg_content_check,

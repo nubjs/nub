@@ -85,6 +85,36 @@ bar@^2.0.0:
     assert_eq!(root[0].dep_path, "foo@1.2.3");
 }
 
+/// Lockfiles written before Yarn 1.10 have no `integrity`; Yarn 1 verifies such
+/// a tarball against the SHA-1 after `#` in `resolved`.
+#[test]
+fn a_classic_entry_without_integrity_is_verified_by_its_resolved_sha1() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"# yarn lockfile v1
+
+foo@^1.0.0:
+  version "1.0.0"
+  resolved "https://example.com/foo-1.0.0.tgz#0123456789abcdef0123456789abcdef01234567"
+
+bar@^1.0.0:
+  version "1.0.0"
+  resolved "https://example.com/bar-1.0.0.tgz#0123456789abcdef0123456789abcdef01234567"
+  integrity sha512-bar
+"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let manifest = make_manifest(&[("foo", "^1.0.0"), ("bar", "^1.0.0")], &[]);
+    let graph = parse(tmp.path(), &manifest).unwrap();
+
+    assert_eq!(
+        graph.packages["foo@1.0.0"].integrity.as_deref(),
+        Some("sha1-ASNFZ4mrze8BI0VniavN7wEjRWc=")
+    );
+    assert_eq!(
+        graph.packages["bar@1.0.0"].integrity.as_deref(),
+        Some("sha512-bar")
+    );
+}
+
 #[test]
 fn classic_import_preserves_custom_registry_tarball_url() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
