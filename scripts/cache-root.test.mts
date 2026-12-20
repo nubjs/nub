@@ -5,7 +5,7 @@ import test from "node:test";
 
 const require = createRequire(import.meta.url);
 const { nubCacheRoot } = require("../runtime/cache-root.cjs") as {
-  nubCacheRoot(input: { env: Record<string, string>; platform: string; homedir: () => string | null }): string | null;
+  nubCacheRoot: (input: { env: Record<string, string>; platform: string; homedir: () => string | null }) => string | null;
 };
 type Case = { platform: string; env: Record<string, string>; home: string | null; root: string | null };
 const vectors = JSON.parse(
