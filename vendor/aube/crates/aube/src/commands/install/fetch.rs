@@ -176,10 +176,7 @@ pub(super) async fn import_local_source(
             let resolved = g.resolved.clone();
             let spec = local.specifier();
             let hosted = aube_lockfile::parse_hosted_git(&url);
-            let runtime_url = hosted
-                .as_ref()
-                .map(|h| h.https_url())
-                .unwrap_or_else(|| url.clone());
+            let runtime_url = aube_lockfile::git_remote_url(&url);
             let codeload_url = hosted.as_ref().and_then(|h| h.tarball_url(&resolved));
 
             // Cache hit fast path: skip the HTTPS round-trip when the

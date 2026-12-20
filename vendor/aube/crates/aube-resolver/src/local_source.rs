@@ -1,5 +1,5 @@
 use crate::{Error, ResolveTask};
-use aube_lockfile::{GitSource, LocalSource, LockedPackage, git_commits_match, parse_hosted_git};
+use aube_lockfile::{GitSource, LocalSource, LockedPackage, git_commits_match, git_remote_url};
 use aube_registry::client::RegistryClient;
 use aube_util::path::normalize_lexical;
 use std::collections::BTreeMap;
@@ -378,12 +378,6 @@ pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> 
             _ => None,
         }
     }
-    fn repository(url: &str) -> String {
-        parse_hosted_git(url).map_or_else(
-            || url.strip_prefix("git+").unwrap_or(url).to_string(),
-            |hosted| hosted.https_url(),
-        )
-    }
     let Some(declared) = LocalSource::parse(declared, Path::new("")) else {
         return false;
     };
@@ -392,7 +386,7 @@ pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> 
             let names_a_commit = |git_ref: &&str| {
                 git_ref.len() >= 7 && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
             };
-            repository(&held.url) == repository(&declared.url)
+            git_remote_url(&held.url) == git_remote_url(&declared.url)
                 && held.subpath == declared.subpath
                 && declared
                     .committish
@@ -558,14 +552,7 @@ pub(crate) async fn resolve_git_source(
     let committish = git.committish.clone();
     let subpath = git.subpath.clone();
     let hosted = aube_lockfile::parse_hosted_git(&original_url);
-    // Use the HTTPS form when talking to git for hosted hosts — the
-    // lockfile-canonical `git+ssh://git@…` URL would dial SSH and
-    // fail for users with no `~/.ssh/`. Non-hosted URLs go through
-    // unchanged so SSH-only setups keep working.
-    let runtime_url = hosted
-        .as_ref()
-        .map(|h| h.https_url())
-        .unwrap_or_else(|| original_url.clone());
+    let runtime_url = aube_lockfile::git_remote_url(&original_url);
 
     // Resolve the committish to a 40-char SHA. `git_resolve_ref`
     // short-circuits on a SHA and shells `git ls-remote` for branch /
@@ -903,15 +890,18 @@ mod source_match_tests {
             })
         };
         let cloned = git("git+ssh://git@github.com/acme/child.git", None);
+        // Yarn Berry's lockfile keeps an SCP-style path after `ssh://` verbatim.
+        let berry = git("git+ssh://git@github.com:acme/child.git", None);
         let archived = LocalSource::parse(
             &format!("https://codeload.github.com/acme/child/tar.gz/{sha}"),
             Path::new(""),
         )
         .unwrap();
-        for held in [&cloned, &archived] {
+        for held in [&cloned, &berry, &archived] {
             for declared in [
                 format!("github:acme/child#{sha}"),
                 format!("acme/child#{sha}"),
+                format!("git+ssh://git@github.com:acme/child.git#{sha}"),
                 format!("git+ssh://git@github.com/acme/child.git#{sha}"),
                 format!("git+https://github.com/acme/child.git#{}", &sha[..7]),
                 format!("https://codeload.github.com/acme/child/tar.gz/{sha}"),
@@ -948,6 +938,10 @@ mod source_match_tests {
         assert!(!source_matches_declaration(
             &git("https://git.example.com/a.git", Some("packages/a")),
             "git+https://git.example.com/a.git"
+        ));
+        assert!(source_matches_declaration(
+            &git("git+ssh://git@git.example.com:group/a.git", None),
+            "git+ssh://git@git.example.com:group/a.git#main"
         ));
     }
 }

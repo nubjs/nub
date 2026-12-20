@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// Non-registry source for a locked package.
@@ -547,30 +548,60 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
     } else {
         return None;
     };
-    Some((correct_scp_like_ssh_url(url), committish, subpath))
+    Some((
+        correct_scp_like_ssh_url(&url).into_owned(),
+        committish,
+        subpath,
+    ))
 }
 
 /// pnpm's `correctUrl`: in `ssh://git@host:owner/repo.git` the colon starts an
 /// SCP-style path, but git reads it as a port and dials host `git@host:owner`.
 /// npm's own docs use this form (`git+ssh://git@github.com:npm/cli.git`). A
 /// colon followed only by digits is a real port and is kept.
-fn correct_scp_like_ssh_url(url: String) -> String {
-    let Some(rest) = url.strip_prefix("ssh://") else {
-        return url;
+///
+/// Applied where a URL is parsed ([`parse_git_spec`]) and again where one is
+/// used ([`parse_hosted_git`], [`git_remote_url`]): Yarn Berry's lockfile
+/// records this spelling verbatim, and its reader builds a [`GitSource`]
+/// without going through [`parse_git_spec`].
+fn correct_scp_like_ssh_url(url: &str) -> Cow<'_, str> {
+    let (git_plus, rest) = url
+        .strip_prefix("git+")
+        .map_or(("", url), |rest| ("git+", rest));
+    let Some(rest) = rest.strip_prefix("ssh://") else {
+        return Cow::Borrowed(url);
     };
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    // An IPv6 literal's own colons sit inside its brackets.
-    let host = host.rsplit_once(']').map_or(host, |(_, after)| after);
-    match host.rsplit_once(':') {
-        Some((_, port)) if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) => {
-            let colon = authority.rfind(':').expect("host holds a colon");
-            format!("ssh://{}/{}", &authority[..colon], &rest[colon + 1..])
-        }
-        _ => url,
+    let authority = rest
+        .split_once('/')
+        .map_or(rest, |(authority, _)| authority);
+    let Some(colon) = authority.rfind(':') else {
+        return Cow::Borrowed(url);
+    };
+    let port = &authority[colon + 1..];
+    // A colon in the userinfo (`user:pass@host`) or inside an IPv6 literal
+    // (`[::1]`) is not the host's.
+    let is_port = !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    if is_port || port.contains(['@', ']']) {
+        return Cow::Borrowed(url);
     }
+    Cow::Owned(format!(
+        "{git_plus}ssh://{}/{}",
+        &authority[..colon],
+        &rest[colon + 1..]
+    ))
+}
+
+/// The URL to hand `git` for a stored clone URL. A hosted repo is fetched
+/// over HTTPS, so a host with no SSH key can install it; npm and pnpm do the
+/// same. Anything else keeps its transport, with the `git+` tag dropped (git
+/// knows `git+ssh://` but no `git+https://` or `git+file://`) and an
+/// SCP-style path after `ssh://` corrected.
+pub fn git_remote_url(url: &str) -> String {
+    if let Some(hosted) = parse_hosted_git(url) {
+        return hosted.https_url();
+    }
+    let url = correct_scp_like_ssh_url(url);
+    url.strip_prefix("git+").unwrap_or(&url).to_string()
 }
 
 /// `user/repo` — a single `/`, both segments non-empty, ASCII
@@ -698,10 +729,13 @@ impl HostedGitHost {
 /// - `git://github.com/owner/repo[.git]`
 /// - `ssh://git@github.com/owner/repo[.git]`
 /// - `git+ssh://git@github.com/owner/repo[.git]` (npm canonical lockfile form)
+/// - `git+ssh://git@github.com:owner/repo[.git]` (an SCP-style path after
+///   `ssh://`, which Yarn Berry's lockfile keeps verbatim)
 /// - `git@github.com:owner/repo[.git]` (scp shorthand, in case a caller
 ///   parses raw lockfile fields without going through `parse_git_spec`)
 pub fn parse_hosted_git(url: &str) -> Option<HostedGit> {
-    let body = url.strip_prefix("git+").unwrap_or(url);
+    let url = correct_scp_like_ssh_url(url);
+    let body = url.strip_prefix("git+").unwrap_or(&url);
     let after_scheme = if let Some(rest) = body.strip_prefix("https://") {
         rest
     } else if let Some(rest) = body.strip_prefix("http://") {
@@ -1126,6 +1160,37 @@ mod tests {
         assert_eq!(url, "ssh://git@git.example.com:2222/group/repo.git");
         let (url, _, _) = parse_git_spec("git+ssh://git@[::1]/group/repo.git").unwrap();
         assert_eq!(url, "ssh://git@[::1]/group/repo.git");
+        let (url, _, _) = parse_git_spec("git+ssh://git@[::1]:group/repo.git").unwrap();
+        assert_eq!(url, "ssh://git@[::1]/group/repo.git");
+        let (url, _, _) = parse_git_spec("git+ssh://me:secret@git.example.com/repo.git").unwrap();
+        assert_eq!(url, "ssh://me:secret@git.example.com/repo.git");
+    }
+
+    #[test]
+    fn git_remote_url_is_a_url_git_can_dial() {
+        for stored in [
+            "git+ssh://git@github.com/npm/cli.git",
+            "git+ssh://git@github.com:npm/cli.git",
+            "ssh://git@github.com:npm/cli",
+        ] {
+            assert_eq!(
+                git_remote_url(stored),
+                "https://github.com/npm/cli.git",
+                "{stored}"
+            );
+        }
+        assert_eq!(
+            git_remote_url("git+ssh://git@git.example.com:group/repo.git"),
+            "ssh://git@git.example.com/group/repo.git"
+        );
+        assert_eq!(
+            git_remote_url("git+https://git.example.com/group/repo.git"),
+            "https://git.example.com/group/repo.git"
+        );
+        assert_eq!(
+            git_remote_url("ssh://git@git.example.com:2222/group/repo.git"),
+            "ssh://git@git.example.com:2222/group/repo.git"
+        );
     }
 
     #[test]
