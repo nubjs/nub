@@ -354,6 +354,12 @@ fn a_global_install_ignores_the_project_it_runs_from() {
     ] {
         assert_ok(&nub(&pnp, &home, args), &args.join(" "));
     }
+    // A named global unlink reads no project at all.
+    assert_ok(&nub(&pnp, &home, &["link"]), "link");
+    assert_ok(
+        &nub(&root, &home, &["unlink", "-g", "pnp-app"]),
+        "unlink -g pnp-app",
+    );
     let marks = files_named(&home, &["pnp-mark.txt"]);
     assert!(!marks.is_empty(), "the approved postinstall should run");
     for mark in marks {
