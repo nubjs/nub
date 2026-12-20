@@ -63,8 +63,12 @@ fn run(cmd: &mut Command) -> (Option<i32>, String) {
     (status.code(), String::from_utf8_lossy(&stderr).into_owned())
 }
 
-/// A project whose only dependency is a tarball URL on a host that cannot
-/// resolve, with retries off so a fetch that is let through fails at once.
+/// stderr with every whitespace run collapsed to one space: the engine's errors
+/// are wrapped to the terminal width, so a phrase can straddle a line break.
+fn flat(stderr: &str) -> String {
+    stderr.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// A project whose one dependency is a remote tarball, which `install` has to
 /// download to resolve. (`add` would stop earlier, at its package-age check.)
 fn tarball_project(tag: &str) -> PathBuf {
@@ -75,6 +79,32 @@ fn tarball_project(tag: &str) -> PathBuf {
     )
     .unwrap();
     std::fs::write(dir.join(".npmrc"), "fetch-retries=0\n").unwrap();
+    dir
+}
+
+/// A project whose one dependency is a `file:` directory with an approved
+/// `postinstall`, so nothing is downloaded and only the script rule applies.
+/// The script writes into its own directory, because the build jail scrubs the
+/// environment.
+fn dep_script_project(tag: &str) -> PathBuf {
+    let dir = temp_root(tag);
+    let dep = dir.join("plainbuild");
+    std::fs::create_dir_all(&dep).unwrap();
+    std::fs::write(
+        dep.join("package.json"),
+        r#"{"name":"plainbuild","version":"1.0.0","scripts":{"postinstall":"node -e \"require('fs').writeFileSync('built-ok','ok')\""}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"plainbuild":"file:./plainbuild"},"allowScripts":{"plainbuild@file:./plainbuild":true}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".npmrc"),
+        "registry=http://127.0.0.1:1/\nfetch-retries=0\n",
+    )
+    .unwrap();
     dir
 }
 
@@ -145,7 +175,7 @@ fn a_package_download_is_refused_unless_the_host_is_disposable() {
     let (code, stderr) = run(nub(&dir, &dir.join("home"), &dir).arg("install"));
     assert_ne!(code, Some(0), "stderr: {stderr}");
     assert!(
-        stderr.contains("refusing to download a package tarball"),
+        flat(&stderr).contains("refusing to download a package tarball"),
         "stderr: {stderr}"
     );
 
@@ -154,8 +184,45 @@ fn a_package_download_is_refused_unless_the_host_is_disposable() {
         .arg("install"));
     assert_ne!(code, Some(0), "the host does not resolve; stderr: {stderr}");
     assert_eq!(
-        stderr.contains("refusing to download"),
+        flat(&stderr).contains("refusing to download"),
         cfg!(target_os = "macos"),
         "stderr: {stderr}"
     );
+}
+
+/// A dependency already on disk needs no download, so the download rule alone
+/// would let its install script run. Off disposable hosts the script is refused
+/// before an interpreter starts; the builder's marker lifts that everywhere but
+/// macOS. Two projects, so the second install cannot skip a build the first left
+/// half done.
+#[test]
+fn a_dependency_install_script_runs_only_on_a_disposable_host() {
+    let dir = dep_script_project("dep-script");
+    let (code, stderr) = run(nub(&dir, &dir.join("home"), &dir).arg("install"));
+    assert_ne!(code, Some(0), "stderr: {stderr}");
+    assert!(
+        flat(&stderr).contains("refusing to run the postinstall script of plainbuild@1.0.0"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("node_modules/plainbuild/built-ok").exists(),
+        "the refused script ran"
+    );
+
+    let dir = dep_script_project("dep-script-disposable");
+    let (code, stderr) = run(nub(&dir, &dir.join("home"), &dir)
+        .env("__NUB_DISPOSABLE_HOST", "1")
+        .arg("install"));
+    if cfg!(target_os = "macos") {
+        assert!(
+            flat(&stderr).contains("refusing to run"),
+            "stderr: {stderr}"
+        );
+    } else {
+        assert_eq!(code, Some(0), "stderr: {stderr}");
+        assert!(
+            dir.join("node_modules/plainbuild/built-ok").exists(),
+            "the approved script did not run on a disposable host; stderr: {stderr}"
+        );
+    }
 }

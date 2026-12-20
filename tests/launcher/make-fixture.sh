@@ -35,6 +35,12 @@
 # Usage: make-fixture.sh [dest] [symlink|pnpm|pnpm11|scan|decl|declrel]
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# The fixture is a launcher wired to a fake native on PATH: generated wrappers and
+# executables that the heal rewrites. Ad hoc launcher repros built on it go to the
+# builder or CI, like every harness that stages executables on PATH.
+# shellcheck source=../lib/host-guard.sh
+. "$SCRIPT_DIR/../lib/host-guard.sh"
+require_disposable_host "the launcher fixture stages generated wrappers and a fake native binary on PATH"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 NUBPKG="$REPO_DIR/npm/nub"
 

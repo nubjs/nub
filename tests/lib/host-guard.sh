@@ -15,7 +15,10 @@
 #     subdirectories of <root>, which must be an absolute path inside the temp
 #     dir, so shell profiles, global bins, user config and credentials written
 #     by anything under test land in the sandbox. Exports __NUB_HOST_GUARD=1, so
-#     even a release nub refuses a persistent write outside the temp dir.
+#     even a release nub refuses a persistent write outside the temp dir. Off a
+#     disposable host it also drops nub's shim dirs from PATH: `node` or `npm`
+#     looked up by name there is the installed nub, which downloads a runtime into
+#     the empty HOME, so a temp HOME alone is not network isolation.
 
 nub_host_is_disposable() {
   [ "${GITHUB_ACTIONS:-}" = "true" ] && return 0
@@ -29,7 +32,7 @@ disposable_host_or_explain() {
   nub_host_is_disposable && return 0
   {
     printf 'host-guard: refusing to run: %s\n' "${1:-this harness fetches or runs third-party code}"
-    printf 'host-guard: it fetches or runs third-party code, which never runs on a developer machine.\n'
+    printf 'host-guard: this harness runs only on CI or the disposable builder, never on a developer machine.\n'
     printf 'host-guard: run it on the disposable builder:\n'
     printf '  nub scripts/remote-build.ts --job adhoc --script <file> --detach\n'
     printf 'host-guard: or in a branch-scoped CI probe (the ci-adhoc-test skill).\n'
@@ -99,4 +102,14 @@ sandbox_user_env() {
     npm_config_global_dir NPM_CONFIG_GLOBAL_DIR \
     NPM_CONFIG_USERCONFIG
   export __NUB_HOST_GUARD=1
+  if ! nub_host_is_disposable; then
+    local entry kept="" old_ifs="$IFS"
+    IFS=:
+    for entry in $PATH; do
+      case "${entry%/}" in */nub/shims | */nub/node-shim | */.nub/shims) continue ;; esac
+      kept="${kept:+$kept:}$entry"
+    done
+    IFS="$old_ifs"
+    export PATH="$kept"
+  fi
 }

@@ -17,7 +17,7 @@ export function requireDisposableHost(what = "this harness fetches or runs third
   if (isDisposableHost()) return;
   process.stderr.write(
     `host-guard: refusing to run: ${what}\n` +
-      "host-guard: it fetches or runs third-party code, which never runs on a developer machine.\n" +
+      "host-guard: this harness runs only on CI or the disposable builder, never on a developer machine.\n" +
       "host-guard: run it on the disposable builder:\n" +
       "  nub scripts/remote-build.ts --job adhoc --script <file> --detach\n" +
       "host-guard: or in a branch-scoped CI probe (the ci-adhoc-test skill).\n",
@@ -94,5 +94,14 @@ export function sandboxUserEnv(root, base = process.env) {
   }
   env.npm_config_userconfig = path.join(home, ".npmrc");
   env.__NUB_HOST_GUARD = "1";
+  // Off a disposable host, nub's shim dirs leave PATH: `node` or `npm` looked up by
+  // name there is the installed nub, which downloads a runtime into the empty HOME.
+  if (!isDisposableHost(base)) {
+    const shimDir = /[\\/](nub[\\/](shims|node-shim)|\.nub[\\/]shims)[\\/]?$/i;
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() !== "PATH") continue;
+      env[key] = env[key].split(path.delimiter).filter((entry) => !shimDir.test(entry)).join(path.delimiter);
+    }
+  }
   return env;
 }

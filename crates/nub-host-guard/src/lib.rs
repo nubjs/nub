@@ -9,7 +9,7 @@
 //! any build run with `__NUB_HOST_GUARD=1` (how a harness driving a release
 //! binary opts in). Nothing turns it off.
 //!
-//! Two rules:
+//! Three rules:
 //!
 //! - **Persistent user locations** (a shell profile, a directory nub puts on
 //!   PATH, the global package and bin directories, user-scope config and
@@ -24,6 +24,11 @@
 //!   disposable hosts are CI runners, so it cannot switch the rule off on a
 //!   developer's Mac. Metadata (packuments, version indexes) carries no code and
 //!   is not refused.
+//! - **Dependency code** (a package's lifecycle scripts, the implicit
+//!   `node-gyp rebuild`) runs only on disposable infrastructure too, refused
+//!   before any interpreter starts. The download rule alone does not cover it:
+//!   a package already on disk, in a store or a `file:` directory, needed no
+//!   download to get there.
 //!
 //! The rules guard the developer and the builder, not users: a release build
 //! without the variable never consults them.
@@ -97,14 +102,24 @@ pub fn check_persistent_write(path: &Path, what: &str) -> Result<(), Refusal> {
 /// Refuse to download `what` (third-party code) from `source` on a host that is
 /// not disposable. Call it before the request is sent.
 pub fn check_code_fetch(what: &str, source: &str) -> Result<(), Refusal> {
+    refuse_off_disposable_host(|| format!("download {what} from {}", redact_userinfo(source)))
+}
+
+/// Refuse to run `what` (a dependency's lifecycle script or native build) on a
+/// host that is not disposable. Call it before the interpreter is spawned.
+pub fn check_dependency_code(what: &str) -> Result<(), Refusal> {
+    refuse_off_disposable_host(|| format!("run {what}"))
+}
+
+fn refuse_off_disposable_host(action: impl FnOnce() -> String) -> Result<(), Refusal> {
     if !active() || disposable_host() {
         return Ok(());
     }
     Err(Refusal(format!(
-        "refusing to download {what} from {}: this is a test or development build of nub, and \
-         this host is not disposable infrastructure. Run it in CI, or on a disposable builder \
+        "refusing to {}: this is a test or development build of nub, and this host is not \
+         disposable infrastructure. Run it in CI, or on a disposable builder \
          (`nub scripts/remote-build.ts --job adhoc --script <file>`).",
-        redact_userinfo(source),
+        action(),
     )))
 }
 
@@ -292,6 +307,23 @@ mod tests {
             assert!(message.contains("nub-host-guard-probe"), "{message}");
         }
         assert!(check_persistent_write(&scratch("write").join(".zshrc"), "shell profile").is_ok());
+    }
+
+    #[test]
+    fn dependency_code_runs_only_where_downloads_may() {
+        let result = check_dependency_code("the postinstall script of probe@1.0.0");
+        assert_eq!(
+            result.is_err(),
+            active() && !disposable_host(),
+            "refused exactly when a download would be"
+        );
+        if let Err(refusal) = result {
+            let message = refusal.to_string();
+            assert!(
+                message.starts_with("refusing to run the postinstall script of probe@1.0.0:"),
+                "{message}"
+            );
+        }
     }
 
     #[test]

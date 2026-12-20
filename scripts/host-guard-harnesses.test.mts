@@ -69,7 +69,6 @@ const PS1_GATE = "host-guard:require-disposable-host";
 const UNGATED: Record<string, string> = {
   "tests/daily-driver/make-fixture.sh": "writes fixture files only; the install commands are an echoed hint, and its caller daily-driver/run.sh is gated",
   "tests/installer/stalls.test.mjs": "serves fake releases from a local stall server; the markers are assertion text and a test name",
-  "tests/launcher/run-launcher-matrix.sh": "nubx runs a verb against a fake native binary; nothing is fetched",
   "tests/registry-stall/run-stall-matrix.sh": "nub install talks only to the harness's own blackhole registry",
   "tests/verb-dispatch/probe.mjs": "the only marker is a trailing comment naming `nubx --help`",
 };
