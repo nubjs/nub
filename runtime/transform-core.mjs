@@ -1411,18 +1411,17 @@ export function emitsCommonJs(url) {
 //
 // The facade loads the file through the main thread's `Module._load` (preload-common
 // `installCommonJsLoader`, as the entry when it is the program's main), then exports
-// what the file's ES module source exports, read off the emit's
-// `//# nubCjsExports=` comment: each name, `default` only where the file has one,
-// and `export * from` for each star source, resolved the way the emit's `require()`
-// resolves it so both reach one copy. The bindings are a snapshot taken when the
-// file finishes running, as Node's own import of CommonJS takes them. `export =`
-// replaces `module.exports`, which is then the default and nothing else.
+// what Node's import of `tsc`'s output finds in it: the names cjs-module-lexer, Node's
+// own scanner, finds in the compiled code and in the CommonJS each re-export of it
+// reaches (`scannedNames`), with the emit's `//# nubCjsExports=` comment for the names
+// its ES module source declares. Each is read from `module.exports`, where
+// `__exportStar` kept the first source's value of a name two sources share. The
+// bindings are a snapshot taken when the file finishes running, as Node's own import of
+// CommonJS takes them. `export =` replaces `module.exports`, which is then the default.
 //
-// An ES module runs what it imports before its own body, so a star source would run
-// before the file and its other imports. Where one is not an ES module, the load
-// sits in a `data:` module imported ahead of it, and the file's `require()` runs it
-// in place. An ES module star source stays ahead of the load: the file's `require()`
-// of it, inside that graph, would be a cycle Node refuses.
+// An ES module or builtin star source is `export * from` instead, ahead of the load:
+// the file's `require()` of an ES module, inside that graph, would be a cycle Node
+// refuses, and the scanner finds no names in one.
 export const COMMONJS_LOADER = "nub.loadCommonJs";
 export const MANIFEST_PREFIX = "//# nubCjsExports=";
 function readManifest(code) {
@@ -1436,33 +1435,27 @@ function readManifest(code) {
   }
 }
 
-export function commonJsFacade(url, code) {
+// `manifest` is null for a file written in CommonJS, which has no ES module source.
+function commonJsFacade(url, code, manifest) {
   __ensureBuiltins();
-  const manifest = readManifest(code);
-  if (manifest === null) return null;
   const filePath = fileURLToPath(url);
-  const loadFile = facadeLoad(filePath);
-  const stars = manifest.assign ? [] : manifest.stars.map((source) => starTarget(source, filePath)).filter(Boolean);
-  const first = stars.filter(runsAsEsModule);
-  const after = stars.filter((target) => !first.includes(target));
-  const lines = first.map((target) => `export * from ${JSON.stringify(target)};`);
-  lines.push(after.length === 0
-    ? `const m = ${loadFile};`
-    : `import m from ${JSON.stringify(`data:text/javascript,${encodeURIComponent(`export default ${loadFile};`)}`)};`);
-  // A `.cts` file is CommonJS by its extension, and an `export =` file by its
-  // syntax, so the importer gets what Node gives the importer of `tsc`'s output:
-  // `module.exports` as the default and, from Node 23, as the `"module.exports"`
-  // export, which shadows one a CommonJS star source would forward.
-  const cts = extname(url) === ".cts";
-  const marker = (cts || manifest.assign) && nodeMajor >= 23;
-  if (cts || manifest.assign) lines.push("export default m;");
+  const ahead = manifest === null || manifest.assign ? [] : manifest.stars
+    .map((source) => starTarget(source, filePath))
+    .filter((target) => target !== null && (!isFileUrl(target) || runsAsEsModule(target)));
+  const lines = ahead.map((target) => `export * from ${JSON.stringify(target)};`);
+  lines.push(`const m = ${facadeLoad(filePath)};`);
+  // A `.cts` file is CommonJS by its extension, and a file written in CommonJS or an
+  // `export =` file by its syntax, so the importer gets what Node gives the importer of
+  // `tsc`'s output: `module.exports` as the default and, from Node 23, as the
+  // `"module.exports"` export. A `.ts` file's own `export default` stays its default.
+  const whole = manifest === null || manifest.assign || extname(url) === ".cts";
+  const marker = whole && nodeMajor >= 23;
+  if (whole) lines.push("export default m;");
   if (marker) lines.push('export { m as "module.exports" };');
-  if (manifest.assign) return lines.join("\n");
-  const names = [...new Set([...manifest.names, ...compiledStarNames(after, new Set([url]))])].filter(
-    (name) => typeof name === "string" && !(cts && name === "default") && !(marker && name === "module.exports"),
+  const names = [...new Set([...(manifest?.names ?? []), ...scannedNames(code, filePath, new Set([url]))])].filter(
+    (name) => typeof name === "string" &&
+      !(whole && name === "default") && !(marker && name === "module.exports") && (whole || name !== "__esModule"),
   );
-  // The emit's own `__esModule` marker, which Node finds in `tsc`'s output too.
-  if (cts && !names.includes("__esModule")) names.push("__esModule");
   // Read as Node reads them: once, own properties only, and a getter that throws
   // leaves its name undefined rather than failing the import.
   if (names.length > 0) lines.push("const read = (k) => { try { return Object.hasOwn(m, k) ? m[k] : undefined; } catch {} };");
@@ -1470,59 +1463,87 @@ export function commonJsFacade(url, code) {
     lines.push(`const e${i} = read(${JSON.stringify(name)});`);
     lines.push(`export { e${i} as ${JSON.stringify(name)} };`);
   });
-  for (const target of after) lines.push(`export * from ${JSON.stringify(target)};`);
   return lines.join("\n");
 }
 
-// The names CommonJS star sources Nub compiles forward, theirs and their own CommonJS
-// star sources', as Node's export scanner finds them in `tsc`'s output. The facade
-// exports each one itself, read from `module.exports`, where `__exportStar` kept the
-// first source's value: two `export *` of one name would leave it out as ambiguous.
-// Any other star source keeps its `export *`.
-function compiledStarNames(targets, seen) {
-  const names = [];
-  for (const target of targets) {
-    if (seen.has(target)) continue;
+// The names Node's import of CommonJS finds in `code`: what cjs-module-lexer finds,
+// and the names of the CommonJS each re-export it finds reaches (`module.exports =
+// require(…)`, `__exportStar`, a spread `require()`), followed as Node follows them. A
+// file Nub compiles is scanned as compiled, where Node's import of `tsc`'s output scans
+// the `.js` file `tsc` wrote.
+let cjsLexer = null;
+function scannedNames(code, filePath, seen) {
+  cjsLexer ??= __require("./cjs-lexer.cjs");
+  let scanned;
+  try {
+    scanned = cjsLexer.parse(code);
+  } catch {
+    return [];
+  }
+  const names = [...scanned.exports];
+  for (const specifier of scanned.reexports) {
+    const target = starTarget(specifier, filePath);
+    if (target === null || seen.has(target)) continue;
     seen.add(target);
-    const ext = extname(target);
-    if (!isFileUrl(target) || isDependency(target) || !TRANSPILE_EXTS.has(ext)) continue;
-    let manifest = null;
-    try {
-      const result = loadTranspile(target, ext);
-      if (result.format === "commonjs" && typeof result.source === "string") manifest = readManifest(result.source);
-    } catch {}
-    if (manifest === null) continue;
-    for (const name of manifest.names) {
-      if (name !== "default" && name !== "__esModule" && name !== "module.exports") names.push(name);
-    }
-    if (manifest.assign) continue;
-    const file = fileURLToPath(target);
-    const stars = manifest.stars.map((source) => starTarget(source, file)).filter(Boolean);
-    names.push(...compiledStarNames(stars.filter((star) => !runsAsEsModule(star)), seen));
+    const source = commonJsSource(target);
+    if (source !== null) names.push(...scannedNames(source, fileURLToPath(target), seen));
   }
   return names;
+}
+
+// What a re-exported file runs as CommonJS, or null where it is none: an ES module,
+// JSON, an addon or a builtin, whose names Node does not scan.
+function commonJsSource(url) {
+  if (!isFileUrl(url)) return null;
+  const ext = extname(url);
+  try {
+    if (TRANSPILE_EXTS.has(ext)) {
+      if (isDependency(url)) return null;
+      const result = loadTranspile(url, ext);
+      return result.format === "commonjs" && typeof result.source === "string" ? result.source : null;
+    }
+    const filePath = fileURLToPath(url);
+    if (ext === ".cjs" || (ext === ".js" && getPackageType(dirname(filePath)) !== "module")) {
+      return readFileSync(filePath, "utf8");
+    }
+  } catch {}
+  return null;
 }
 
 function facadeLoad(filePath) {
   return `globalThis[Symbol.for(${JSON.stringify(COMMONJS_LOADER)})](${JSON.stringify(filePath)})`;
 }
 
-// Whether a load result is the facade made for this URL. Beside a CommonJS star
-// source the load sits in a `data:` module, percent-encoded.
+// Whether a load result is the facade made for this URL.
 export function isFacade(url, result) {
   if (!isFileUrl(url) || result?.format !== "module" || typeof result.source !== "string") return false;
-  const load = facadeLoad(fileURLToPath(url));
-  return result.source.includes(load) || result.source.includes(encodeURIComponent(load));
+  return result.source.includes(facadeLoad(fileURLToPath(url)));
+}
+
+// Set where every compiled CommonJS import takes the facade (`setCommonJsFacade`).
+let facadeEveryCommonJs = false;
+// On by the loader worker of Node 18.19–22.14, beside the main thread's classic
+// `require()`: anything else hands CommonJS source to the ES module loader, which runs
+// it in its wrapper for imported CommonJS. There `require()` sends each load back
+// through the worker, `require.cache` is missing, and a file another import already
+// loaded can come back empty, as a CommonJS `require()` never does. Where Node has
+// `commonjs-sync` (22.15 and later), a file written in CommonJS takes that instead, and
+// Node scans it itself.
+export function setCommonJsFacade(on) {
+  facadeEveryCommonJs = on;
 }
 
 // The load result an `import` of a transpiled file gets: the facade in place of the
 // CommonJS emit, anything else as it stands. The facade needs the main thread's
-// loader, which only a process with the emit turned on has; a `.cts` file's emit
-// elsewhere goes to the ES module loader as CommonJS, as it did before.
+// loader, which only a process with the emit turned on has (or the loader worker that
+// `setCommonJsFacade` turns it on in); elsewhere a `.cts` file's emit goes to the ES
+// module loader as CommonJS, as it did before.
 export function forImport(url, result) {
-  if (!commonJsEmit || !result || result.format !== "commonjs" || typeof result.source !== "string") return result;
-  const facade = commonJsFacade(url, result.source);
-  return facade === null ? result : { format: "module", source: facade, responseURL: url, shortCircuit: true };
+  if (!result || result.format !== "commonjs" || typeof result.source !== "string") return result;
+  if (!commonJsEmit && !facadeEveryCommonJs) return result;
+  const manifest = readManifest(result.source);
+  if (manifest === null && !facadeEveryCommonJs) return result;
+  return { format: "module", source: commonJsFacade(url, result.source, manifest), responseURL: url, shortCircuit: true };
 }
 
 // Whether a star source's URL loads as an ES module rather than through Node's

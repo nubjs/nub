@@ -44,6 +44,7 @@ const RUNTIME_FILES = [
   "primordials.cjs",
   "node-options.cjs",
   "cache-root.cjs",
+  "cjs-lexer.cjs",
   "floor-builtin.mjs",
   "cache-evict.mjs",
   // Reachable only through preload-common.cjs's lazy require, which the

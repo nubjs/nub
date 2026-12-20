@@ -1328,10 +1328,11 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       }
       // A hook thread that runs no Nub hooks of its own found nothing Nub would add:
       // no file, a directory (`./lib` for `lib/index.ts`), or a `#` alias that only
-      // tsconfig `paths` names.
+      // tsconfig `paths` names, a package's exports included.
       if (beneathUserHooks && isResolveMiss(errorCode(err))) {
         const own = core.resolveSpec(specifier, context.parentURL);
-        if (own && !own.redirect) return own;
+        const hit = own?.redirect ? core.resolveRedirect(own.redirect, nextContext, nextResolve) : own;
+        if (hit) return hit;
       }
       // An unbuilt workspace package's source, answered only by the outermost layer
       // (see `outDirPending`). A `require()` recorded it in the `_resolveFilename`
@@ -3803,6 +3804,7 @@ module.exports = {
   // cannot reuse shouldAutoAsyncTierAtPreload directly.
   nodeHookComposeBroken,
   installCjsRequireHooks,
+  installCommonJsLoader,
   preloadPolyfillPackages,
   installTemporalGlobal,
   installTemporalLazyGlobal,

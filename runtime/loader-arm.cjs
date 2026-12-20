@@ -168,6 +168,11 @@ function arm(core, { esm = true, cjs = true, hookThread = false } = {}) {
   // with the CommonJS compile and the worker hands it every compiled CommonJS import,
   // as preload.cjs does beside a foreign loader. The compile needs require(esm).
   const classicRequire = hasSyncHooks && forceAsync && wantEsm && wantCjs && requireEsm;
+  // Where Node has no sync hooks, `require()` compiles TypeScript classically unless
+  // Node strips types itself and can require(esm), and beside it the worker hands an
+  // import of a file compiled to CommonJS the facade that `require()` runs it through.
+  const classicTranspile = !process.features?.typescript || !requireEsm;
+  const commonJsFacade = !hasSyncHooks && wantEsm && wantCjs && classicTranspile;
 
   if (wantEsm) {
     if (hasSyncHooks && !forceAsync) {
@@ -186,7 +191,7 @@ function arm(core, { esm = true, cjs = true, hookThread = false } = {}) {
       // transform-core instance — the clear() above only reaches this realm's.
       common.installAsyncTierCjsSource(classicRequire ? core : null);
       common.registerLoaderWorker("./preload-async-hooks.mjs", pathToFileURL(__filename).href, {
-        data: { standaloneLoader: true, classicRequire },
+        data: { standaloneLoader: true, classicRequire, commonJsFacade },
       });
       armed.esmMode = "worker";
     }
@@ -202,8 +207,8 @@ function arm(core, { esm = true, cjs = true, hookThread = false } = {}) {
     if (classicRequire) {
       common.installCjsRequireHooks(core, true, true, true);
     } else {
-      const classic = armed.esmMode === "sync" ? false : !process.features?.typescript || !requireEsm;
-      common.installCjsRequireHooks(core, classic);
+      common.installCjsRequireHooks(core, armed.esmMode === "sync" ? false : classicTranspile);
+      if (commonJsFacade) common.installCommonJsLoader(core);
     }
     armed.cjs = true;
   }

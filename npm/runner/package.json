@@ -57,6 +57,7 @@
     "primordials.cjs",
     "node-options.cjs",
     "cache-root.cjs",
+    "cjs-lexer.cjs",
     "floor-builtin.mjs",
     "cache-evict.mjs",
     "fetch-serve.cjs",

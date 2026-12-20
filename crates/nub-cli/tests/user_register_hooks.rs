@@ -69,8 +69,8 @@ fn node_version(node: &Path) -> [u32; 2] {
 /// resolves, a `.ts` file under `"module": "commonjs"`, which must still compile to
 /// CommonJS when the hook thread compiles it, and a `.tsx` file, which Node's own loader
 /// can't read. `main.cts` requires a `.cts` file. `loader.mjs`, a `--loader`, answers
-/// `l.tsx` itself and passes `m.tsx` and a directory only Nub resolves on, which
-/// `loaded.ts` imports.
+/// `l.tsx` itself and passes on `m.tsx`, a directory and a tsconfig `paths` alias of a
+/// package, which only Nub resolves, all of which `loaded.ts` imports.
 fn fixture() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -114,12 +114,28 @@ export async function load(url, context, next) {
     write(
         root,
         "loaded.ts",
-        "import { l } from './l.tsx';\nimport { m } from './m.tsx';\nimport { lib } from './lib';\nconsole.log(l, m, lib);\n",
+        "import { l } from './l.tsx';\nimport { m } from './m.tsx';\nimport { lib } from './lib';\nimport { pkg } from '#pkg';\nconsole.log(l, m, lib, pkg);\n",
     );
     write(root, "l.tsx", "export const l: string = 'typed';\n");
     write(root, "m.tsx", "export const m: string = 'typed';\n");
     std::fs::create_dir(root.join("lib")).unwrap();
     write(root, "lib/index.ts", "export const lib: string = 'lib';\n");
+    write(
+        root,
+        "tsconfig.json",
+        r##"{"compilerOptions":{"paths":{"#pkg":["./node_modules/example"]}}}"##,
+    );
+    std::fs::create_dir_all(root.join("node_modules/example")).unwrap();
+    write(
+        root,
+        "node_modules/example/package.json",
+        r#"{"name":"example","type":"module","exports":"./main.js"}"#,
+    );
+    write(
+        root,
+        "node_modules/example/main.js",
+        "export const pkg = 'pkg';\n",
+    );
     std::fs::create_dir(root.join("cjs")).unwrap();
     write(root, "cjs/package.json", "{}");
     write(
@@ -184,7 +200,7 @@ fn a_users_register_hooks_see_the_typescript_nub_compiles() {
             (
                 ["--loader", "./loader.mjs"],
                 "loaded.ts",
-                "loader typed lib\n",
+                "loader typed lib pkg\n",
             ),
         ] {
             let [flag, hook] = hooks;

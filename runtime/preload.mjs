@@ -104,11 +104,15 @@ if (__isFastTier) {
   // On the compat tier proper (18.19–22.14, and 23.0–23.4) registerHooks doesn't
   // exist, so the loader-worker is the only hook surface; the user has no action
   // to take.
-  common.registerLoaderWorker(
-    "./preload-async-hooks.mjs",
-    import.meta.url,
-    common.loaderWorkerOptions(),
-  );
+  const classicTranspile = !__hasNativeTs || process.features?.require_module !== true;
+  const workerOptions = common.loaderWorkerOptions();
+  // Beside the classic `require()` below, an import of a file compiled to CommonJS
+  // gets the facade that hands it to that `require()` (transform-core
+  // `setCommonJsFacade`).
+  common.registerLoaderWorker("./preload-async-hooks.mjs", import.meta.url, {
+    ...workerOptions,
+    data: { ...workerOptions?.data, commonJsFacade: classicTranspile },
+  });
   // (The main-thread require() shim's module-format + decorator detection is a
   // synchronous native addon call now — no parser warm-up; the old
   // `await core.ensureParser()` for the ESM-only oxc-parser is gone.)
@@ -123,7 +127,8 @@ if (__isFastTier) {
   // of ESM `.ts` both work (they ride the ESM loader); only require()-of-ESM-`.ts`
   // is affected — an uncommon pattern. Below 22.12 the error is fully correct
   // (no require(esm) at all). Fast tier (22.15+) has none of this — see preload.cjs.
-  common.installCjsRequireHooks(core, !__hasNativeTs || process.features?.require_module !== true);
+  common.installCjsRequireHooks(core, classicTranspile);
+  if (classicTranspile) common.installCommonJsLoader(core);
 } else {
   process.stderr.write(
     `Nub requires Node 18.19+ on the 18.x line, or 20.6 or newer, for runtime augmentation; got ${process.versions.node}. Preload is inactive.\n`,
