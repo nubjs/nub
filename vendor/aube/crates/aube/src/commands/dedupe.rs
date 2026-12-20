@@ -49,32 +49,11 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     let workspace_packages = aube_workspace::find_workspace_packages(&cwd)
         .into_diagnostic()
         .wrap_err("failed to discover workspace packages")?;
-    let is_workspace = !workspace_packages.is_empty();
 
     let mut manifests: Vec<(String, aube_manifest::PackageJson)> =
         vec![(".".to_string(), manifest.clone())];
-    let mut ws_package_versions: HashMap<String, String> = HashMap::new();
-
-    if is_workspace {
-        for pkg_dir in &workspace_packages {
-            let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
-                .map_err(miette::Report::new)
-                .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
-
-            let rel_path = pkg_dir
-                .strip_prefix(&cwd)
-                .unwrap_or(pkg_dir)
-                .to_string_lossy()
-                .to_string();
-
-            if let Some(name) = &pkg_manifest.name {
-                let version = pkg_manifest.version.as_deref().unwrap_or("0.0.0");
-                ws_package_versions.insert(name.clone(), version.to_string());
-            }
-
-            manifests.push((rel_path, pkg_manifest));
-        }
-    }
+    let (members, ws_package_versions) = member_manifests(&cwd, &workspace_packages)?;
+    manifests.extend(members);
 
     let workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
     let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs, None)?;
@@ -139,6 +118,33 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     .await?;
 
     Ok(())
+}
+
+type MemberManifests = (
+    Vec<(String, aube_manifest::PackageJson)>,
+    HashMap<String, String>,
+);
+
+/// Each workspace member's manifest under its importer key, the `/`-separated
+/// form the lockfile records on every platform, and each member's version.
+fn member_manifests(
+    cwd: &std::path::Path,
+    workspace_packages: &[std::path::PathBuf],
+) -> miette::Result<MemberManifests> {
+    let mut manifests = Vec::new();
+    let mut versions = HashMap::new();
+    for pkg_dir in workspace_packages {
+        let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
+            .map_err(miette::Report::new)
+            .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
+        if let Some(name) = &pkg_manifest.name {
+            let version = pkg_manifest.version.as_deref().unwrap_or("0.0.0");
+            versions.insert(name.clone(), version.to_string());
+        }
+        let importer = super::workspace_importer_path(cwd, pkg_dir)?;
+        manifests.push((importer, pkg_manifest));
+    }
+    Ok((manifests, versions))
 }
 
 /// Diff two lockfile graphs by dep_path. Returns `(removed, added)` — packages
@@ -239,6 +245,25 @@ fn moved_bindings(
 mod tests {
     use super::*;
     use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph, LockfileKind};
+
+    /// A member's importer key is the lockfile's `/`-separated form on every
+    /// platform; a native Windows key (`packages\\m`) matched no importer, so a
+    /// member's move dropped out of the report. A backslash is an ordinary file name
+    /// character on Unix, which lets this stand in for the Windows path.
+    #[test]
+    fn a_member_is_keyed_as_the_lockfile_keys_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("packages\\m");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"m","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let (manifests, versions) = member_manifests(dir.path(), &[member]).unwrap();
+        assert_eq!(manifests[0].0, "packages/m");
+        assert_eq!(versions["m"], "1.0.0");
+    }
 
     fn pkg(dep_path: &str, name: &str, version: &str, alias_of: Option<&str>) -> LockedPackage {
         LockedPackage {
