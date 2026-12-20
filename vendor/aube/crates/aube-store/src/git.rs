@@ -14,16 +14,24 @@ pub(crate) fn git_command() -> Command {
     command.env("GIT_TERMINAL_PROMPT", "0");
     // Unit tests run git with no user, system or inherited command-scoped
     // config, so a global hook, signing rule, `insteadOf` or
-    // `protocol.*.allow` cannot decide a fixture. HOME points at a directory
-    // that does not exist, and a missing config file reads as empty.
+    // `protocol.*.allow` cannot decide a fixture. HOME is a fresh, randomly
+    // named directory per test process that stays empty: its missing config
+    // file reads as empty, and nothing can be planted in it beforehand.
     #[cfg(test)]
     {
-        let home = std::env::temp_dir().join("git-tests-no-global-config");
+        static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let home = HOME.get_or_init(|| {
+            tempfile::Builder::new()
+                .prefix("git-test-home-")
+                .tempdir()
+                .expect("create a HOME for the tests' git")
+                .keep()
+        });
         command
             .env("GIT_CONFIG_GLOBAL", home.join("config"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &home)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home)
             .env_remove("GIT_CONFIG_PARAMETERS")
             .env_remove("GIT_CONFIG_COUNT");
     }
