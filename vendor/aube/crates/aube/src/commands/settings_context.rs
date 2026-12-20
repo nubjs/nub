@@ -181,13 +181,16 @@ impl FileSources {
     }
 
     /// [`FileSources::load`] without the project's own files: the user,
-    /// managed and global tiers alone.
+    /// managed and global tiers alone, read without opening a project file.
     pub(crate) fn load_user(cwd: &Path) -> Self {
         Self {
+            managed_aube_config: config::load_managed_aube_config_entries(),
+            user_npmrc: aube_registry::config::load_user_npmrc_settings(cwd),
             project_npmrc: Vec::new(),
             project_config_settings: Vec::new(),
+            user_aube_config: config::load_user_aube_config_entries(),
             project_aube_config: Vec::new(),
-            ..Self::load(cwd)
+            global_config_yaml: load_global_config_yaml(),
         }
     }
 

@@ -262,6 +262,11 @@ fn a_global_install_ignores_the_project_it_runs_from() {
     let registry = Registry::start();
     let root = tmpdir();
     let home = user_home(&root, &registry);
+    // Relative global directories in the user's config are the user's: they
+    // resolve against home, wherever a command runs.
+    let mut npmrc = std::fs::read_to_string(home.join(".npmrc")).unwrap();
+    npmrc.push_str("globalDir=global-root\nglobalBinDir=global-bin\n");
+    std::fs::write(home.join(".npmrc"), npmrc).unwrap();
 
     // The project pins the tool's dependency below its latest, and its `.npmrc`
     // names other global directories. Both are the project's, not the global
@@ -300,14 +305,16 @@ fn a_global_install_ignores_the_project_it_runs_from() {
         !elsewhere.exists(),
         "a project's .npmrc must not move the global directories"
     );
-    for verb in ["root", "bin"] {
-        let out = nub(&pinned, &home, &[verb, "-g"]);
-        assert_ok(&out, verb);
-        let path = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            Path::new(path.trim()).starts_with(&home),
-            "{verb} -g should report the directory add -g used: {path}"
-        );
+    for (verb, leaf) in [("root", "global-root"), ("bin", "global-bin")] {
+        for cwd in [&pinned, &root] {
+            let out = nub(cwd, &home, &[verb, "-g"]);
+            assert_ok(&out, verb);
+            let path = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                Path::new(path.trim()).starts_with(home.join(leaf)),
+                "{verb} -g should report the directory add -g used: {path}"
+            );
+        }
     }
     let outdated = nub(&pinned, &home, &["outdated", "-g"]);
     assert_ok(&outdated, "outdated -g");

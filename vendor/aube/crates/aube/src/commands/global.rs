@@ -64,7 +64,7 @@ impl GlobalLayout {
         // after another package manager and on nobody's PATH.
         let setting_bin = super::with_user_settings_ctx(&cwd, |ctx| {
             aube_settings::resolved::global_bin_dir(ctx)
-                .and_then(|raw| super::expand_setting_path(&raw, &cwd))
+                .and_then(|raw| super::expand_setting_path(&raw, &global_setting_base()))
         });
         let bin_dir = setting_bin.map_or_else(default_bin_dir, Ok)?;
         Ok(Self { bin_dir, pkg_dir })
@@ -80,14 +80,21 @@ fn resolve_pkg_dir() -> miette::Result<PathBuf> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let setting_pkg = super::with_user_settings_ctx(&cwd, |ctx| {
         aube_settings::resolved::global_dir(ctx)
-            .and_then(|raw| super::expand_setting_path(&raw, &cwd))
+            .and_then(|raw| super::expand_setting_path(&raw, &global_setting_base()))
     });
     setting_pkg.map_or_else(|| default_pkg_dir("global"), |p| Ok(p.join("global")))
 }
 
-/// [`GlobalLayout::pkg_dir`] as this process first resolved it. A global
-/// `add` or `update` resolves the layout before changing into an install
-/// dir, after which a relative `globalDir` would resolve against that dir.
+/// What a relative `globalDir`/`globalBinDir` resolves against: the home
+/// directory, whose user config they come from, so a global command finds the
+/// same directory from wherever it runs.
+fn global_setting_base() -> PathBuf {
+    aube_util::env::home_dir().unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
+/// [`GlobalLayout::pkg_dir`] as this process first resolved it, so the check
+/// below reads no config again for each install dir a global `add` or
+/// `update` enters.
 static FIRST_RESOLVED_PKG_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Whether `dir` lies inside the global package dir, where every global
