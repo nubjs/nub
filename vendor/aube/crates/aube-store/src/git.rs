@@ -76,6 +76,29 @@ pub(crate) fn validate_git_positional(value: &str, kind: &str) -> Result<(), Err
     Ok(())
 }
 
+/// Every ref `url` advertises, as `git ls-remote` prints them: one
+/// `<sha>\t<ref>` line each, annotated tags followed by their peeled
+/// `<tag>^{}` line.
+pub fn git_ls_remote(url: &str) -> Result<String, Error> {
+    validate_git_positional(url, "git url")?;
+    // `--` terminates git's own option parsing so an attacker-supplied
+    // url that slips a leading `-` past `validate_git_positional` (we
+    // don't expect this, but defense in depth) can't land as an option.
+    let out = git_command()
+        .args(["ls-remote", "--", url])
+        .output()
+        .map_err(|e| Error::Git(format!("spawn git ls-remote {}: {e}", redact_url(url))))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(Error::Git(format!(
+            "git ls-remote {} failed: {}",
+            redact_url(url),
+            redact_url(stderr.trim())
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Resolve a git ref (branch name, tag, or partial commit) to a full
 /// 40-char commit SHA by shelling out to `git ls-remote`. `committish`
 /// of `None` means resolve `HEAD`. An input that already looks like a
@@ -99,22 +122,7 @@ pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Er
     // fixtures) leave HEAD dangling. Listing everything also lets us
     // fall back to `main` / `master` without a second network call.
     //
-    // `--` terminates git's own option parsing so an attacker-supplied
-    // url that slips a leading `-` past `validate_git_positional` (we
-    // don't expect this, but defense in depth) can't land as an option.
-    let out = git_command()
-        .args(["ls-remote", "--", url])
-        .output()
-        .map_err(|e| Error::Git(format!("spawn git ls-remote {}: {e}", redact_url(url))))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(Error::Git(format!(
-            "git ls-remote {} failed: {}",
-            redact_url(url),
-            redact_url(stderr.trim())
-        )));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stdout = git_ls_remote(url)?;
     let mut head: Option<String> = None;
     let mut main_branch: Option<String> = None;
     let mut master_branch: Option<String> = None;

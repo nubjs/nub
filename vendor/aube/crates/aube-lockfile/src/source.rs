@@ -846,9 +846,9 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         }
         // Try `key=value` first; fall back to `key:value` only for
         // the small set of selectors we actually handle below. A tag
-        // name with a colon (e.g. `release:2026-01`) is left alone —
-        // and `semver:^1.0.0` stays as a literal ref so `ls-remote`
-        // surfaces an explicit error rather than silently HEAD-ing.
+        // name with a colon (e.g. `release:2026-01`) is left alone,
+        // and `semver:^1.0.0` stays whole for the resolver, which picks
+        // the highest tag in the range (`pick_semver_tag`).
         let split = part.split_once('=').or_else(|| {
             part.split_once(':')
                 .filter(|(k, _)| matches!(*k, "commit" | "tag" | "head" | "branch" | "path"))

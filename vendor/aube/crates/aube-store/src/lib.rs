@@ -12,7 +12,7 @@ mod tarball;
 
 pub use git::{
     codeload_cache_integrity, codeload_cache_lookup, extract_codeload_tarball, git_host_in_list,
-    git_resolve_ref, git_shallow_clone, git_url_host,
+    git_ls_remote, git_resolve_ref, git_shallow_clone, git_url_host,
 };
 
 #[cfg(test)]
