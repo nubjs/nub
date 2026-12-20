@@ -1318,15 +1318,22 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
       }
       // A tsconfig `paths` or `baseUrl` alias of a bare specifier Node also resolves,
       // to an installed package of that name, never reaches the fallback for a miss
-      // below. With no Nub hook beneath a `--loader` to apply it, the alias goes down
-      // the chain in the specifier's place, as tsx's hooks, registered after a loader,
-      // hand it on: the loader sees where it points and can still answer that.
+      // below, and no Nub hook sits beneath a `--loader` here to apply it. The loader
+      // is asked first, as it is where Nub's hooks do sit beneath it: an answer it
+      // gives stands, and the package Node's own lookup finds means it passed the
+      // specifier on, so the alias goes down the chain in its place. A `#` import's
+      // answer lies in the importer's own package either way, so its alias goes first.
       if (beneathUserHooks && loaderOverNothing() && isBareSpecifier(specifier)) {
         const own = core.resolveSpec(specifier, context.parentURL);
-        const hit = own === null ? null
-          : own.redirect ? core.resolveRedirect(own.redirect, nextContext, nextResolve)
-          : nextResolve(own.url, nextContext);
-        if (hit) return hit;
+        if (own !== null) {
+          if (specifier[0] !== "#") {
+            const asked = restoreSchemeOnlyBuiltinURL(core.nextResolveRequireSide(specifier, nextContext, nextResolve));
+            if (!isPackageAnswer(asked.url, specifier, context.parentURL)) return asked;
+          }
+          const hit = own.redirect ? core.resolveRedirect(own.redirect, nextContext, nextResolve)
+            : nextResolve(own.url, nextContext);
+          if (hit) return hit;
+        }
       }
       if (!fromRequire) {
         return restoreSchemeOnlyBuiltinURL(core.nextResolveRequireSide(specifier, nextContext, nextResolve));
@@ -3646,6 +3653,25 @@ function errorCode(error) {
 function isBareSpecifier(specifier) {
   const c = specifier[0];
   return c !== "." && c !== "/" && c !== "\\" && !StringPrototypeIncludes(specifier, ":");
+}
+
+// Whether `url`, the hook chain's answer for a bare specifier, is a file of the package
+// Node's own lookup of that name finds. `findPackageJSON` walks `node_modules` for it
+// without running any hook, and ignores the package's `exports`.
+function isPackageAnswer(url, specifier, parentURL) {
+  if (typeof module_.findPackageJSON !== "function" || typeof url !== "string" ||
+      !StringPrototypeStartsWith(url, "file:")) {
+    return false;
+  }
+  try {
+    const manifest = module_.findPackageJSON(specifier, parentURL);
+    if (typeof manifest !== "string") return false;
+    const { realpathSync } = getBuiltin("node:fs");
+    const root = realpathSync(dirname(manifest)) + getBuiltin("node:path").sep;
+    return StringPrototypeStartsWith(realpathSync(fileURLToPath(url)), root);
+  } catch {
+    return false;
+  }
 }
 
 // What Node's resolver throws for a specifier Nub's own resolution can still answer.
