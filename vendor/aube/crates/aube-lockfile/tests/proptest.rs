@@ -361,6 +361,40 @@ proptest! {
                 spec
             );
         }
+        // A lockfile stores the URL its writer cloned from, verbatim (pnpm
+        // writes a repo it reached over SSH in SCP form). Each stored spelling's
+        // edge must reach its package, and the spellings of one transport are
+        // one package.
+        let key_of = |url: &str| {
+            let source = LocalSource::Git(GitSource {
+                url: url.to_string(),
+                committish: None,
+                resolved: sha.clone(),
+                integrity: None,
+                subpath: None,
+            });
+            (source.dep_path("dep"), shared_local_dep_path("dep", &source.specifier()))
+        };
+        for group in [
+            vec![
+                clone_url.clone(),
+                format!("https://github.com/{owner}/{repo}"),
+                format!("http://github.com/{owner}/{repo}"),
+                format!("git+https://github.com/{owner}/{repo}.git"),
+            ],
+            vec![
+                format!("git@github.com:{owner}/{repo}.git"),
+                format!("git+ssh://git@github.com/{owner}/{repo}.git"),
+                format!("ssh://git@github.com/{owner}/{repo}.git"),
+            ],
+        ] {
+            let (first, _) = key_of(&group[0]);
+            for stored in &group {
+                let (key, edge) = key_of(stored);
+                prop_assert_eq!(edge.as_ref(), Some(&key), "{}", stored);
+                prop_assert_eq!(&key, &first, "{}", stored);
+            }
+        }
     }
 
     #[test]

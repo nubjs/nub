@@ -291,7 +291,17 @@ impl LocalSource {
         let mut hasher = Sha256::new();
         match self {
             LocalSource::Git(g) => {
-                hasher.update(g.url.as_bytes());
+                // Hash the clone URL as `parse_git_spec` spells it. A lockfile
+                // edge names the package by a URL that `shared_local_dep_path`
+                // re-parses, and a stored URL can be a spelling the parser
+                // rewrites (pnpm's SSH `git@github.com:org/repo.git` under an
+                // edge `git+ssh://git@github.com/org/repo.git`, a `git+`
+                // prefix, a hosted repo's web address), so hashing it
+                // verbatim leaves the edge pointing at no package.
+                match parse_git_spec(&g.url) {
+                    Some((url, _, _)) => hasher.update(url.as_bytes()),
+                    None => hasher.update(g.url.as_bytes()),
+                }
                 hasher.update(b"#");
                 hasher.update(g.resolved.as_bytes());
                 if let Some(sub) = &g.subpath {
@@ -1171,13 +1181,19 @@ mod tests {
         // Whatever URL a git package is stored under, a lockfile edge names
         // it by `specifier()`, and that must hash back to the package's own
         // key or the edge dangles. A hosted repo cloned over HTTPS (private,
-        // or with a subpath) keeps a URL without `.git`.
+        // or with a subpath) keeps a URL without `.git`; pnpm stores a repo
+        // it reached over SSH in SCP form.
         for url in [
             "https://github.com/org/private",
             "http://github.com/org/private",
             "https://github.com/org/private.git",
             "ssh://git@github.com/org/private.git",
+            "git@github.com:org/private.git",
+            "git+ssh://git@github.com/org/private.git",
+            "git+https://github.com/org/private.git",
             "https://gitlab.com/group/sub/repo.git",
+            "git+ssh://git@example.com/org/repo.git",
+            "git+https://example.com/org/repo",
         ] {
             for subpath in [None, Some("packages/a".to_string())] {
                 let source = LocalSource::Git(GitSource {
