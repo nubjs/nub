@@ -571,6 +571,11 @@ fn strip_dot_git(path: &str) -> &str {
 /// `/<group>[/<subgroup>…]/<repo>` without `/-/` or `/archive.tar.gz`, and
 /// Bitbucket `/<user>/<repo>` without a `/get/` archive, both over https only.
 /// Anything else (`/tarball/…`, `/archive/…`, codeload) stays a tarball.
+/// One deliberate divergence: GitLab's `/api/…` routes (the documented
+/// `/api/v4/projects/<id>/repository/archive?sha=<ref>` download) stay a
+/// tarball. hosted-git-info lets them through, so pnpm runs `git ls-remote`
+/// on `…/archive.git` and fails; `api` is a reserved GitLab group name, so
+/// no repository lives there.
 /// Returns the clone URL and, for GitHub's `/tree/<ref>`, that ref.
 fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
     let (rest, https) = match body.strip_prefix("https://") {
@@ -593,7 +598,8 @@ fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
             ("github.com", owner.to_string(), repo, tree_ref)
         }
         "gitlab.com" if https => {
-            if path.contains("/-/") || path.contains("/archive.tar.gz") {
+            if path.starts_with("api/") || path.contains("/-/") || path.contains("/archive.tar.gz")
+            {
                 return None;
             }
             let (owner, repo) = path.rsplit_once('/')?;
@@ -1292,6 +1298,7 @@ mod tests {
             "https://github.com/user/repo/tarball/main",
             "https://github.com/user/repo/archive/refs/tags/v1.0.0.tar.gz",
             "https://gitlab.com/group/repo/-/archive/v1/repo-v1.tar.gz",
+            "https://gitlab.com/api/v4/projects/123/repository/archive?sha=v1",
             "https://bitbucket.org/user/repo/get/v1.tar.gz",
             "http://gitlab.com/group/repo",
             "https://github.com/user",
