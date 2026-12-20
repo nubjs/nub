@@ -567,7 +567,12 @@ fn a_yarnrc_yml_beside_the_manifest_makes_the_first_install_yarns() {
     std::fs::create_dir_all(dir.join("node_modules")).unwrap();
     std::fs::write(dir.join("node_modules/kept"), "").unwrap();
     let (_, stderr, code) = run(&member, &["ci"]);
-    assert!(code != 0 && stderr.contains("no yarn.lock yet"), "{stderr}");
+    assert!(
+        code != 0
+            && stderr.contains("no yarn.lock yet")
+            && stderr.contains("commit the yarn.lock it writes"),
+        "{stderr}"
+    );
     assert!(
         dir.join("node_modules/kept").is_file(),
         "ci cleaned before refusing"

@@ -1772,7 +1772,12 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
     }
 
     // Before the clean: a Yarn project's missing yarn.lock gets the Yarn remedy.
-    refuse_fresh_yarn("ci", &session, "yarn install")?;
+    // Berry's install is immutable under CI, so the lockfile is made elsewhere.
+    refuse_fresh_yarn(
+        "ci",
+        &session,
+        "yarn install\n  Then commit the yarn.lock it writes: `nub ci` installs only from a committed lockfile.",
+    )?;
     // Clean first, like `aube ci` / `npm ci`, at the root where the lockfile
     // lives. With no lockfile the strict install below refuses, so leave the
     // tree alone: npm and pnpm both refuse a lockfile-less frozen install
