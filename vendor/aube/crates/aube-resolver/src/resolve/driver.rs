@@ -2363,6 +2363,17 @@ impl<'a> ResolveDriver<'a> {
         // targeting a git dep (e.g. a connector the package require()s at
         // runtime) is dropped and never linked as a sibling under the
         // global virtual store.
+        // A bundled name keeps its declared range, as on the registry path:
+        // npm's entry lists it, though only the tarball's copy meets it.
+        let bundled_declared: Vec<(String, String, bool)> = bundled_dependencies
+            .iter()
+            .filter_map(|name| {
+                let optional = target_optional_deps.get(name).map(|range| (range, true));
+                let (range, optional) =
+                    optional.or_else(|| target_deps.get(name).map(|range| (range, false)))?;
+                Some((name.clone(), range.clone(), optional))
+            })
+            .collect();
         apply_local_manifest_rules(
             &task.name,
             &real_version,
@@ -2375,12 +2386,19 @@ impl<'a> ResolveDriver<'a> {
         let bundled: FxHashSet<String> = bundled_dependencies.iter().cloned().collect();
         // The ranges the manifest declared, which the npm / bun / yarn
         // writers emit on a child entry instead of the resolved pin.
-        let declared_optional: BTreeSet<String> = target_optional_deps.keys().cloned().collect();
-        let declared: BTreeMap<String, String> = target_deps
+        let mut declared_optional: BTreeSet<String> =
+            target_optional_deps.keys().cloned().collect();
+        let mut declared: BTreeMap<String, String> = target_deps
             .iter()
             .chain(target_optional_deps.iter())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        for (name, range, optional) in bundled_declared {
+            if optional {
+                declared_optional.insert(name.clone());
+            }
+            declared.insert(name, range);
+        }
         // Meta-only peers resolve like `"*"`, matching the registry path.
         let mut peer_deps = peer_dependencies;
         let mut meta_only_peers = BTreeSet::new();

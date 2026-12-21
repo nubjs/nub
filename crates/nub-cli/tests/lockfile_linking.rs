@@ -34,8 +34,9 @@ struct Package {
     files: &'static [(&'static str, &'static str)],
     /// Packages the tarball ships in its `node_modules`, as `path@version`
     /// below it (`inner@1.0.0`, `inner/node_modules/deep@2.0.0`). Those at
-    /// the top are its `bundleDependencies`; each depends on those directly
-    /// below it and exports what the first of them exports, or its name.
+    /// the top are its `bundleDependencies` unless `manifest` names them;
+    /// each depends on those directly below it and exports what the first of
+    /// them exports, or its name.
     bundled: &'static [&'static str],
 }
 
@@ -126,7 +127,7 @@ impl Registry {
                 .map(|spec| split(spec).0)
                 .filter(|path| !path.contains('/'))
                 .collect();
-            if !bundle_dependencies.is_empty() {
+            if !bundle_dependencies.is_empty() && manifest.get("bundleDependencies").is_none() {
                 manifest["bundleDependencies"] = bundle_dependencies.into();
             }
             std::fs::write(src.join("package.json"), manifest.to_string()).unwrap();
@@ -1991,6 +1992,59 @@ fn a_fresh_lockfile_leaves_out_the_compatibility_repairs() {
                 }
             }
         }
+    }
+}
+
+/// `bundleDependencies: true` bundles every dependency. npm's lockfile names
+/// them in the order the manifest declares them and lists their ranges, as it
+/// does for a registry package, and pnpm's keeps `true`. An install from the
+/// lockfile takes the bundled copies.
+#[test]
+fn a_lockfile_records_a_bundle_of_every_dependency_as_declared() {
+    let registry = Registry::start(&[Package {
+        spec: "every@1.0.0",
+        dependencies: &["zeta@1.0.0", "alpha@1.0.0"],
+        bundled: &["zeta@1.0.0", "alpha@1.0.0"],
+        manifest: r#"{"bundleDependencies": true}"#,
+        source: "module.exports = require('zeta') + '+' + require('alpha');",
+        ..Default::default()
+    }]);
+    let tarball = std::fs::read(registry.root.join("src/every@1.0.0/package.tgz")).unwrap();
+    for (manager, lockfile) in [
+        ("npm@11.6.2", "package-lock.json"),
+        ("pnpm@10.0.0", "pnpm-lock.yaml"),
+    ] {
+        let project = registry.project();
+        std::fs::write(project.dir.join("every-1.0.0.tgz"), &tarball).unwrap();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "every": "file:every-1.0.0.tgz" },
+                "packageManager": manager,
+            })
+            .to_string(),
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+        if lockfile == "package-lock.json" {
+            let entry =
+                &serde_json::from_str::<Value>(&locked).unwrap()["packages"]["node_modules/every"];
+            assert_eq!(
+                entry["bundleDependencies"],
+                json!(["zeta", "alpha"]),
+                "{locked}"
+            );
+            assert_eq!(
+                entry["dependencies"],
+                json!({ "alpha": "1.0.0", "zeta": "1.0.0" }),
+                "{locked}"
+            );
+        } else {
+            assert!(locked.contains("bundledDependencies: true"), "{locked}");
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("every"), "zeta+alpha", "{lockfile}");
     }
 }
 

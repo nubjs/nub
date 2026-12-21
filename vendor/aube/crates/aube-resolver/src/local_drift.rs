@@ -221,6 +221,7 @@ fn package_drift(
         }
     }
 
+    // npm's lockfile ties a bundled name to the copy the tarball ships.
     pkg.dependencies
         .keys()
         .chain(pkg.optional_dependencies.keys())
@@ -230,6 +231,7 @@ fn package_drift(
                 && !peers.contains(name)
                 && !overridden.contains(*name)
                 && !context.ignored_optional.contains(*name)
+                && !bundled_dependencies.contains(*name)
         })
         .map(|name| format!("manifest removes {name}"))
 }
