@@ -171,6 +171,7 @@ fn selfowned_upgrade_swaps_the_running_exe_via_the_rename_dance() {
 fn selfowned_upgrade_waits_out_a_transient_lock_on_the_running_exe() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::process::Stdio;
+    use std::time::{Duration, Instant};
     const FILE_SHARE_READ: u32 = 0x1;
 
     let root = tmp("lock");
@@ -186,7 +187,7 @@ fn selfowned_upgrade_waits_out_a_transient_lock_on_the_running_exe() {
         .share_mode(FILE_SHARE_READ)
         .open(bin.join("nub.exe"))
         .unwrap();
-    let child = Command::new(bin.join("nub.exe"))
+    let mut child = Command::new(bin.join("nub.exe"))
         .args(["upgrade", "--version", FAKE_VERSION])
         .env("NUB_RELEASE_BASE_URL", file_url(&release_root))
         .current_dir(&root)
@@ -194,7 +195,16 @@ fn selfowned_upgrade_waits_out_a_transient_lock_on_the_running_exe() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(3));
+
+    // `nub.exe.new` lands just before the live exe moves aside, so from then on
+    // the upgrade can only be waiting on this handle.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !bin.join("nub.exe.new").exists() && child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the upgrade never reached the swap");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let blocked = child.try_wait().unwrap().is_none();
     drop(scanner);
     let out = child.wait_with_output().unwrap();
     assert!(
@@ -202,6 +212,10 @@ fn selfowned_upgrade_waits_out_a_transient_lock_on_the_running_exe() {
         "upgrade failed while another process briefly held nub.exe\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        blocked,
+        "the upgrade finished while nub.exe was still held, so the swap never met the lock"
     );
     assert_eq!(std::fs::read(bin.join("nub.exe")).unwrap(), NEW_BYTES);
 }
