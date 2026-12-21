@@ -1,11 +1,13 @@
 pub mod declared;
 pub mod dev_engines;
 pub mod workspace;
+mod yaml_value;
 
 pub use declared::{Engines, Funding, License, NpmOnly, Platform};
 
 pub use dev_engines::{DevEngineDependency, DevEngines, OnFail, dev_engines_tolerant};
 pub use workspace::{JailBuildPermission, WorkspaceConfig};
+pub use yaml_value::to_yaml_value;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

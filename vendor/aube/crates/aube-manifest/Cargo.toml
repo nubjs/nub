@@ -31,4 +31,7 @@ default = ["workspace-yaml-preserve"]
 workspace-yaml-preserve = ["dep:yamlpatch", "dep:yamlpath"]
 
 [dev-dependencies]
+# A release build unifies `arbitrary_precision` in (through `nub compile`), so
+# the tests run with it.
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tempfile = "3"

@@ -180,7 +180,8 @@ pub fn render_package_manager_env(
 ) -> Result<String, Error> {
     let path = Path::new("pnpm-lock.yaml");
     let built = super::write::build(path, closure, manifest)?.lockfile;
-    let value = yaml_serde::to_value(&built).map_err(|e| Error::parse(path, e.to_string()))?;
+    let value =
+        aube_manifest::to_yaml_value(&built).map_err(|e| Error::parse(path, e.to_string()))?;
     let section = |key: &str| -> BTreeMap<String, yaml_serde::Value> {
         value
             .get(key)
