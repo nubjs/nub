@@ -91,65 +91,44 @@ fn serialize_in_npm_order<S: serde::Serializer, K: AsRef<str> + Serialize, V: Se
     NpmOrder(map).serialize(serializer)
 }
 
-// The fields a `packages` entry can carry. The *declaration* order here
-// is irrelevant: npm does NOT serialize these in any fixed sequence —
-// its writer (`@npmcli/arborist` → `json-stringify-nice`) emits every
-// object's keys with one comparator (`compare` in
-// `json-stringify-nice/index.js`, with the `swKeyOrder` preferred list):
-//
-//   1. all NON-object keys, then all OBJECT (`{…}`) keys — JSON arrays
-//      count as non-objects, so `os`/`cpu`/`libc` sort with the scalars;
-//   2. within each of those two groups, the `swKeyOrder` preferred keys
-//      (`name`, `version`, `resolved`, `integrity`, … `dependencies`)
-//      come first in list order, and every remaining key falls back to
-//      `localeCompare('en')` — i.e. plain alphabetical.
-//
-// A struct's serde field order can't express that two-pass type-then-
-// alpha rule, so `Serialize` is hand-written below in npm's exact order
-// instead of derived. Reproducing it (not a hand-curated sequence) is
-// what keeps a write → `npm install` rewrite byte-identical: e.g. npm
-// emits `…, cpu, license, optional, os, engines` for a platform-gated
-// optional dep, with `engines` LAST because it's the only object key.
+// The fields a `packages` entry can carry. Their order here is irrelevant:
+// npm's writer (`@npmcli/arborist` → `json-stringify-nice`) emits every
+// object's keys with one comparator — the keys holding a non-object (a JSON
+// array counts as one) before those holding an object, each group in
+// [`npm_key_order`] — so `os` and `engines` land by their value's type, and
+// the serializer sorts this entry's keys the same way.
 #[derive(Debug, Default)]
 struct WriteNpmPackage<'a> {
     name: Option<&'a str>,
     version: Option<&'a str>,
     resolved: Option<String>,
     integrity: Option<&'a str>,
-    license: Option<&'a str>,
+    /// As npm records it ([`aube_manifest::License`]): a list of licenses
+    /// stays a list.
+    license: Option<Cow<'a, serde_json::Value>>,
     dependencies: BTreeMap<&'a str, &'a str>,
     dev_dependencies: BTreeMap<&'a str, &'a str>,
     optional_dependencies: BTreeMap<&'a str, &'a str>,
     peer_dependencies: BTreeMap<&'a str, &'a str>,
     /// Paired with `peer_dependencies` above. Required for round-trip
-    /// parity: the `optional: true` bit gates
-    /// `hoist_auto_installed_peers` and `detect_unmet_peers` — dropping
-    /// it on write-back would silently re-flag every optional peer as
-    /// required on the next install. Only the `optional` key is
-    /// meaningful; other fields npm may add elsewhere aren't modeled.
+    /// parity: the `optional` bit gates `hoist_auto_installed_peers` and
+    /// `detect_unmet_peers` — dropping it on write-back would silently
+    /// re-flag every optional peer as required on the next install.
     peer_dependencies_meta: BTreeMap<&'a str, WriteNpmPeerDepMeta>,
     bin: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
-    /// Copied as declared, so its bucket below follows its JSON type, as
-    /// `workspaces`'s does: a legacy array sorts with the scalars.
     engines: Option<&'a serde_json::Value>,
-    /// `os`, `cpu` and `libc`: a directory's as its `package.json`
-    /// declares them (npm keeps `"os": "linux"` a string), a registry
-    /// package's as the list the graph holds.
+    /// `os`, `cpu` and `libc` as the package declares them: npm keeps
+    /// `"os": "linux"` a string.
     os: Option<serde_json::Value>,
     cpu: Option<serde_json::Value>,
     libc: Option<serde_json::Value>,
-    /// Root importer only. npm mirrors the manifest's `workspaces` into
-    /// `packages[""]` and copies it VERBATIM rather than normalizing it,
-    /// so this borrows the parsed value instead of flattening to
-    /// `patterns()`: an array stays an array and bun's object form stays
-    /// an object, which is what npm writes back (measured, npm 11.19.0).
-    /// The third form aube parses, a bare `"workspaces": "packages/*"`,
-    /// has no npm spelling to match — npm rejects that manifest outright
-    /// (`npm install` exits 1), so nothing it produces can diverge.
-    workspaces: Option<&'a aube_manifest::Workspaces>,
-    /// As npm records it ([`aube_manifest::Funding`]); an array sorts with
-    /// the scalars.
+    /// As npm records it ([`aube_manifest::Funding`]).
     funding: Option<Cow<'a, serde_json::Value>>,
+    /// `workspaces` and `acceptDependencies` as declared. npm copies a
+    /// root's `workspaces` VERBATIM (an array stays an array and bun's
+    /// object form an object, measured npm 11.19.0), and a registry
+    /// package's too (`eslint@10`, `npm`).
+    npm_only: Cow<'a, aube_manifest::NpmOnly>,
     link: bool,
     dev: bool,
     optional: bool,
@@ -159,9 +138,8 @@ struct WriteNpmPackage<'a> {
     /// `optional`, over the peer edges the reader records by placement
     /// and the peer pass merges into `dependencies`.
     peer: bool,
-    /// npm `bundleDependencies: ["name", …]` — a JSON array, so it
-    /// sorts with the non-object scalars (at `b`, before `cpu`).
-    /// Round-trip fidelity for packages declaring bundled deps.
+    /// npm `bundleDependencies: ["name", …]`. Round-trip fidelity for
+    /// packages declaring bundled deps.
     bundle_dependencies: Vec<&'a str>,
     /// npm `deprecated: "<message>"` — the registry deprecation message.
     deprecated: Option<&'a str>,
@@ -181,232 +159,378 @@ struct WriteNpmPackage<'a> {
     /// would make `--omit=dev` (or `--omit=optional`) drop a package the
     /// other path still needs.
     dev_optional: bool,
+    /// A bundled package's entry ([`crate::BundledPackage`]), its flags
+    /// added; written as it stands in place of every field above.
+    bundled: Option<serde_json::Value>,
+}
+
+/// One key's value in a [`WriteNpmPackage`], as npm writes it.
+enum EntryValue<'e> {
+    Text(&'e str),
+    True,
+    Json(&'e serde_json::Value),
+    Names(&'e [&'e str]),
+    Ranges(&'e BTreeMap<&'e str, &'e str>),
+    Bins(&'e BTreeMap<Cow<'e, str>, Cow<'e, str>>),
+    PeerMeta(&'e BTreeMap<&'e str, WriteNpmPeerDepMeta>),
+}
+
+impl EntryValue<'_> {
+    /// `json-stringify-nice` writes keys holding an object last.
+    fn is_object(&self) -> bool {
+        match self {
+            Self::Text(_) | Self::True | Self::Names(_) => false,
+            Self::Json(value) => value.is_object(),
+            Self::Ranges(_) | Self::Bins(_) | Self::PeerMeta(_) => true,
+        }
+    }
+}
+
+impl Serialize for EntryValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Text(text) => text.serialize(serializer),
+            Self::True => true.serialize(serializer),
+            Self::Json(value) => NpmJson(value).serialize(serializer),
+            Self::Names(names) => names.serialize(serializer),
+            Self::Ranges(ranges) => NpmOrder(*ranges).serialize(serializer),
+            Self::Bins(bins) => NpmOrder(*bins).serialize(serializer),
+            Self::PeerMeta(meta) => NpmOrder(*meta).serialize(serializer),
+        }
+    }
 }
 
 impl Serialize for WriteNpmPackage<'_> {
-    // Emit keys in npm's order: NON-object keys first (preferred list,
-    // then alphabetical), then OBJECT keys (preferred list, then
-    // alphabetical). The two `match`-free sequences below are that
-    // order spelled out for this struct's exact field set; each arm
-    // applies the same emptiness skip the derived `skip_serializing_if`
-    // used to. Keep the comments naming the bucket so the order stays
-    // auditable against `json-stringify-nice`.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(None)?;
+        // Exhaustive, so a field added to the entry cannot go unwritten.
+        let Self {
+            name,
+            version,
+            resolved,
+            integrity,
+            license,
+            dependencies,
+            dev_dependencies,
+            optional_dependencies,
+            peer_dependencies,
+            peer_dependencies_meta,
+            bin,
+            engines,
+            os,
+            cpu,
+            libc,
+            funding,
+            npm_only,
+            link,
+            dev,
+            optional,
+            peer,
+            bundle_dependencies,
+            deprecated,
+            has_install_script,
+            has_shrinkwrap,
+            in_bundle,
+            dev_optional,
+            bundled,
+        } = self;
+        if let Some(entry) = bundled {
+            return NpmJson(entry).serialize(serializer);
+        }
+        use EntryValue::{Bins, Json, Names, PeerMeta, Ranges, Text, True};
+        let texts = [
+            ("name", *name),
+            ("version", *version),
+            ("resolved", resolved.as_deref()),
+            ("integrity", *integrity),
+            ("deprecated", *deprecated),
+        ];
+        let flags = [
+            ("link", *link),
+            ("dev", *dev),
+            ("optional", *optional),
+            ("devOptional", *dev_optional),
+            ("peer", *peer),
+            ("hasInstallScript", *has_install_script),
+            ("hasShrinkwrap", *has_shrinkwrap),
+            ("inBundle", *in_bundle),
+        ];
+        let declared = [
+            ("license", license.as_deref()),
+            ("engines", *engines),
+            ("os", os.as_ref()),
+            ("cpu", cpu.as_ref()),
+            ("libc", libc.as_ref()),
+            ("funding", funding.as_deref()),
+        ];
+        let ranges = [
+            ("dependencies", dependencies),
+            ("devDependencies", dev_dependencies),
+            ("optionalDependencies", optional_dependencies),
+            ("peerDependencies", peer_dependencies),
+        ];
+        let mut entry: Vec<(&str, EntryValue<'_>)> = Vec::with_capacity(16);
+        entry.extend(
+            texts
+                .into_iter()
+                .filter_map(|(key, text)| Some((key, Text(text?)))),
+        );
+        entry.extend(
+            flags
+                .into_iter()
+                .filter(|(_, set)| *set)
+                .map(|(key, _)| (key, True)),
+        );
+        entry.extend(
+            declared
+                .into_iter()
+                .chain(npm_only.iter().map(|(key, value)| (key, Some(value))))
+                .filter_map(|(key, value)| Some((key, Json(value?)))),
+        );
+        entry.extend(
+            ranges
+                .into_iter()
+                .filter(|(_, ranges)| !ranges.is_empty())
+                .map(|(key, ranges)| (key, Ranges(ranges))),
+        );
+        if !bundle_dependencies.is_empty() {
+            entry.push(("bundleDependencies", Names(bundle_dependencies)));
+        }
+        if !bin.is_empty() {
+            entry.push(("bin", Bins(bin)));
+        }
+        if !peer_dependencies_meta.is_empty() {
+            entry.push(("peerDependenciesMeta", PeerMeta(peer_dependencies_meta)));
+        }
+        entry.sort_by(|(a, a_value), (b, b_value)| {
+            a_value
+                .is_object()
+                .cmp(&b_value.is_object())
+                .then_with(|| npm_key_order(a, b))
+        });
+        serializer.collect_map(entry)
+    }
+}
 
-        // --- non-object keys ---
-        // preferred (swKeyOrder): name, version, resolved, integrity
-        if let Some(v) = self.name {
-            map.serialize_entry("name", v)?;
-        }
-        if let Some(v) = self.version {
-            map.serialize_entry("version", v)?;
-        }
-        if let Some(v) = &self.resolved {
-            map.serialize_entry("resolved", v)?;
-        }
-        if let Some(v) = self.integrity {
-            map.serialize_entry("integrity", v)?;
-        }
-        // remaining non-object keys, alphabetical:
-        // bundleDependencies, cpu, deprecated, dev, devOptional,
-        // engines and funding (when not objects), hasInstallScript,
-        // hasShrinkwrap, inBundle, libc, license, link, optional, os
-        //
-        // `bundleDependencies` is a JSON array, so `json-stringify-nice`
-        // treats it as a non-object and sorts it with the scalars (at
-        // `b`, ahead of `cpu`).
-        if !self.bundle_dependencies.is_empty() {
-            map.serialize_entry("bundleDependencies", &self.bundle_dependencies)?;
-        }
-        if let Some(v) = &self.cpu {
-            map.serialize_entry("cpu", v)?;
-        }
-        if let Some(v) = self.deprecated {
-            map.serialize_entry("deprecated", v)?;
-        }
-        if self.dev {
-            map.serialize_entry("dev", &true)?;
-        }
-        if self.dev_optional {
-            map.serialize_entry("devOptional", &true)?;
-        }
-        if let Some(v) = self.engines.filter(|v| !v.is_object()) {
-            map.serialize_entry("engines", &NpmJson(v))?;
-        }
-        if let Some(v) = self.funding.as_deref().filter(|v| !v.is_object()) {
-            map.serialize_entry("funding", &NpmJson(v))?;
-        }
-        if self.has_install_script {
-            map.serialize_entry("hasInstallScript", &true)?;
-        }
-        if self.has_shrinkwrap {
-            map.serialize_entry("hasShrinkwrap", &true)?;
-        }
-        if self.in_bundle {
-            map.serialize_entry("inBundle", &true)?;
-        }
-        if let Some(v) = &self.libc {
-            map.serialize_entry("libc", v)?;
-        }
-        if let Some(v) = self.license {
-            map.serialize_entry("license", v)?;
-        }
-        if self.link {
-            map.serialize_entry("link", &true)?;
-        }
-        if self.optional {
-            map.serialize_entry("optional", &true)?;
-        }
-        if let Some(v) = &self.os {
-            map.serialize_entry("os", v)?;
-        }
-        if self.peer {
-            map.serialize_entry("peer", &true)?;
-        }
-        // `workspaces` is the one key whose BUCKET depends on its value,
-        // because `json-stringify-nice` sorts on the runtime type and npm
-        // copies this field through verbatim. The usual array form is a
-        // non-object, so it sorts here, last among the scalars after `os`
-        // — npm writes `name, version, license, workspaces, dependencies`.
-        // Bun's object form sorts with the object keys instead, last
-        // again: npm writes `… dependencies, engines, workspaces`. Both
-        // measured, npm 11.19.0. A bare string has no npm spelling to
-        // match (npm rejects that manifest), and is a non-object, so it
-        // rides with the array.
-        if let Some(
-            v @ (aube_manifest::Workspaces::Array(_) | aube_manifest::Workspaces::String(_)),
-        ) = self.workspaces
-        {
-            map.serialize_entry("workspaces", v)?;
-        }
+/// Arborist's `pkgMetaKeys` (`shrinkwrap.js`), the fields npm copies from
+/// a package's manifest into its entry — `version`, `dependencies`,
+/// `peerDependencies`, `peerDependenciesMeta`, `optionalDependencies`,
+/// `bundleDependencies`, `acceptDependencies`, `funding`, `engines`, `os`,
+/// `cpu`, `libc`, `_integrity`, `license`, `hasInstallScript`, `bin`,
+/// `deprecated` and `workspaces` — less those an entry takes from its place
+/// in the graph: `version`, `_integrity` and the dependency sections. Each
+/// source of an entry names every field ([`PkgMeta::registry`],
+/// [`PkgMeta::manifest`]) and the entry takes every one, so a key cannot
+/// reach one kind of entry and miss another.
+struct PkgMeta<'a> {
+    peer_dependencies: BTreeMap<&'a str, &'a str>,
+    peer_dependencies_meta: BTreeMap<&'a str, WriteNpmPeerDepMeta>,
+    npm_only: Cow<'a, aube_manifest::NpmOnly>,
+    funding: Option<Cow<'a, serde_json::Value>>,
+    engines: Option<&'a serde_json::Value>,
+    os: Option<serde_json::Value>,
+    cpu: Option<serde_json::Value>,
+    libc: Option<serde_json::Value>,
+    license: Option<Cow<'a, serde_json::Value>>,
+    has_install_script: bool,
+    bin: BTreeMap<Cow<'a, str>, Cow<'a, str>>,
+    deprecated: Option<&'a str>,
+}
 
-        // --- object keys ---
-        // preferred (swKeyOrder): dependencies
-        if !self.dependencies.is_empty() {
-            map.serialize_entry("dependencies", &NpmOrder(&self.dependencies))?;
+impl<'a> PkgMeta<'a> {
+    /// A registry package's, as the resolver or a lockfile recorded them.
+    fn registry(pkg: &'a LockedPackage) -> Self {
+        PkgMeta {
+            // As declared: the `*` the resolver lists for a peer named only
+            // in `peerDependenciesMeta` (`debug`'s `supports-color`) is
+            // pnpm's, not npm's.
+            peer_dependencies: pkg
+                .peer_dependencies
+                .iter()
+                .filter(|(peer, _)| !pkg.meta_only_peers.contains(*peer))
+                .map(|(peer, range)| (peer.as_str(), range.as_str()))
+                .collect(),
+            peer_dependencies_meta: pkg
+                .peer_dependencies_meta
+                .iter()
+                .map(|(peer, meta)| {
+                    (
+                        peer.as_str(),
+                        WriteNpmPeerDepMeta {
+                            optional: Some(meta.optional),
+                        },
+                    )
+                })
+                .collect(),
+            npm_only: Cow::Borrowed(&pkg.npm_only),
+            funding: pkg.funding.declared().map(Cow::Borrowed),
+            engines: pkg.engines.declared(),
+            os: pkg.os.declared().map(Cow::into_owned),
+            cpu: pkg.cpu.declared().map(Cow::into_owned),
+            libc: pkg.libc.declared().map(Cow::into_owned),
+            license: pkg.license.declared().map(Cow::Borrowed),
+            has_install_script: pkg.has_install_script,
+            bin: npm_bin(pkg.bin.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
+            deprecated: pkg.deprecated.as_deref(),
         }
-        // remaining object keys, alphabetical: bin, devDependencies,
-        // engines, funding, optionalDependencies, peerDependencies,
-        // peerDependenciesMeta
-        if !self.bin.is_empty() {
-            map.serialize_entry("bin", &NpmOrder(&self.bin))?;
-        }
-        if !self.dev_dependencies.is_empty() {
-            map.serialize_entry("devDependencies", &NpmOrder(&self.dev_dependencies))?;
-        }
-        if let Some(v) = self.engines.filter(|v| v.is_object()) {
-            map.serialize_entry("engines", &NpmJson(v))?;
-        }
-        if let Some(v) = self.funding.as_deref().filter(|v| v.is_object()) {
-            map.serialize_entry("funding", &NpmJson(v))?;
-        }
-        if !self.optional_dependencies.is_empty() {
-            map.serialize_entry(
-                "optionalDependencies",
-                &NpmOrder(&self.optional_dependencies),
-            )?;
-        }
-        if !self.peer_dependencies.is_empty() {
-            map.serialize_entry("peerDependencies", &NpmOrder(&self.peer_dependencies))?;
-        }
-        if !self.peer_dependencies_meta.is_empty() {
-            map.serialize_entry(
-                "peerDependenciesMeta",
-                &NpmOrder(&self.peer_dependencies_meta),
-            )?;
-        }
-        // The object half of the split described above — `workspaces`
-        // sorts alphabetically among the object keys, i.e. last.
-        if let Some(v @ aube_manifest::Workspaces::Object { .. }) = self.workspaces {
-            map.serialize_entry("workspaces", v)?;
-        }
+    }
 
-        map.end()
+    /// A package npm reads from disk (the root, a workspace member, a
+    /// `file:` directory, a package inside a tarball), as its
+    /// `package.json` declares them (measured, npm 11.20.0).
+    fn manifest(manifest: &'a aube_manifest::PackageJson) -> Self {
+        use serde_json::Value;
+        let extra = |key: &str| manifest.extra.get(key);
+        let bin = match extra("bin") {
+            Some(Value::Object(entries)) => npm_bin(
+                entries
+                    .iter()
+                    .filter_map(|(name, path)| Some((name.as_str(), path.as_str()?))),
+            ),
+            Some(Value::String(path)) => {
+                npm_bin(manifest.name.as_deref().map(|name| (name, path.as_str())))
+            }
+            _ => BTreeMap::new(),
+        };
+        let platform = |key: &str| {
+            extra(key)
+                .cloned()
+                .and_then(aube_manifest::declared::recorded)
+        };
+        // Arborist's `Node.hasInstallScript`.
+        let has_install_script = extra("hasInstallScript").is_some_and(|v| v == &Value::Bool(true))
+            || ["install", "preinstall", "postinstall"]
+                .iter()
+                .any(|script| manifest.scripts.get(*script).is_some_and(|s| !s.is_empty()));
+        let peer_dependencies_meta = extra("peerDependenciesMeta")
+            .and_then(Value::as_object)
+            .map(|meta| {
+                meta.iter()
+                    .map(|(peer, meta)| {
+                        let optional = meta.get("optional").and_then(Value::as_bool);
+                        (peer.as_str(), WriteNpmPeerDepMeta { optional })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // `workspaces` is the one key the manifest parses into a field.
+        let workspaces = manifest
+            .workspaces
+            .as_ref()
+            .and_then(|workspaces| serde_json::to_value(workspaces).ok());
+        let npm_only = aube_manifest::NpmOnly::from_manifest(|key| match key {
+            "workspaces" => workspaces.as_ref(),
+            key => extra(key),
+        });
+        PkgMeta {
+            peer_dependencies: borrow_map(&manifest.peer_dependencies),
+            peer_dependencies_meta,
+            npm_only: Cow::Owned(npm_only),
+            funding: aube_manifest::Funding::from_declared(extra("funding"))
+                .declared()
+                .cloned()
+                .map(Cow::Owned),
+            engines: manifest.engines.declared(),
+            os: platform("os"),
+            cpu: platform("cpu"),
+            libc: platform("libc"),
+            license: aube_manifest::License::from_declared(extra("license"))
+                .declared()
+                .cloned()
+                .map(Cow::Owned),
+            has_install_script,
+            bin,
+            deprecated: extra("deprecated")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+        }
+    }
+}
+
+impl<'a> From<PkgMeta<'a>> for WriteNpmPackage<'a> {
+    fn from(meta: PkgMeta<'a>) -> Self {
+        let PkgMeta {
+            peer_dependencies,
+            peer_dependencies_meta,
+            npm_only,
+            funding,
+            engines,
+            os,
+            cpu,
+            libc,
+            license,
+            has_install_script,
+            bin,
+            deprecated,
+        } = meta;
+        WriteNpmPackage {
+            peer_dependencies,
+            peer_dependencies_meta,
+            npm_only,
+            funding,
+            engines,
+            os,
+            cpu,
+            libc,
+            license,
+            has_install_script,
+            bin,
+            deprecated,
+            ..Default::default()
+        }
     }
 }
 
 /// What npm copies into the entry of a package it reads from a directory
 /// (the root, a workspace member, a `file:` directory) from that
-/// `package.json`, all three alike: Arborist's `pkgMetaKeys` apart from the
-/// dependency sections, which each caller fills from the graph (measured,
-/// npm 11.20.0). `bundleDependencies` and `acceptDependencies` are left out.
+/// `package.json`, all three alike ([`PkgMeta::manifest`]); each caller
+/// fills the dependency sections from the graph. Root and member
+/// `bundleDependencies` are not written yet.
 fn manifest_metadata(manifest: &aube_manifest::PackageJson) -> WriteNpmPackage<'_> {
-    use serde_json::Value;
-    let extra = |key: &str| manifest.extra.get(key);
-    let license = extra("license").and_then(|v| match v {
-        Value::String(s) => Some(s.as_str()),
-        Value::Object(o) => o.get("type").and_then(|t| t.as_str()),
-        _ => None,
-    });
-    let bin = match extra("bin") {
-        Some(Value::Object(entries)) => npm_bin(
-            entries
-                .iter()
-                .filter_map(|(name, path)| Some((name.as_str(), path.as_str()?))),
-        ),
-        Some(Value::String(path)) => {
-            npm_bin(manifest.name.as_deref().map(|name| (name, path.as_str())))
-        }
-        _ => BTreeMap::new(),
-    };
-    let platform = |key: &str| {
-        extra(key)
-            .cloned()
-            .and_then(aube_manifest::declared::recorded)
-    };
-    // Arborist's `Node.hasInstallScript`.
-    let has_install_script = extra("hasInstallScript").is_some_and(|v| v == &Value::Bool(true))
-        || ["install", "preinstall", "postinstall"]
+    PkgMeta::manifest(manifest).into()
+}
+
+/// npm's entry for a package it finds inside a bundling package's tarball,
+/// whose `package.json` sits in the directory `folder` names: what it copies
+/// from any `package.json` it reads from disk ([`manifest_metadata`]), the
+/// dependency sections as declared, and the package's name where it differs
+/// from the folder's (Arborist `Shrinkwrap.metaFromNode`). The `_resolved`
+/// and `_integrity` an older npm stamped into the file are dropped with
+/// every other `_` field when npm reads it, so the entry has neither.
+pub(super) fn bundled_entry(
+    folder: &str,
+    manifest: &aube_manifest::PackageJson,
+) -> serde_json::Map<String, serde_json::Value> {
+    let entry = WriteNpmPackage {
+        name: manifest.name.as_deref().filter(|name| *name != folder),
+        version: manifest.version.as_deref(),
+        dependencies: manifest
+            .dependencies
             .iter()
-            .any(|script| manifest.scripts.get(*script).is_some_and(|s| !s.is_empty()));
-    let peer_dependencies_meta = extra("peerDependenciesMeta")
-        .and_then(Value::as_object)
-        .map(|meta| {
-            meta.iter()
-                .map(|(peer, meta)| {
-                    let optional = meta
-                        .get("optional")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    (peer.as_str(), WriteNpmPeerDepMeta { optional })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    WriteNpmPackage {
-        license,
-        bin,
-        engines: manifest.engines.declared(),
-        funding: aube_manifest::Funding::from_declared(extra("funding"))
-            .declared()
-            .cloned()
-            .map(Cow::Owned),
-        os: platform("os"),
-        cpu: platform("cpu"),
-        libc: platform("libc"),
-        deprecated: extra("deprecated")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty()),
-        has_install_script,
-        peer_dependencies: borrow_map(&manifest.peer_dependencies),
-        peer_dependencies_meta,
-        ..Default::default()
+            .filter(|(name, _)| !manifest.optional_dependencies.contains_key(*name))
+            .map(|(name, range)| (name.as_str(), range.as_str()))
+            .collect(),
+        optional_dependencies: borrow_map(&manifest.optional_dependencies),
+        bundle_dependencies: manifest
+            .bundled_dependencies
+            .as_ref()
+            .map(|bundled| bundled.names(&manifest.dependencies))
+            .unwrap_or_default(),
+        ..manifest_metadata(manifest)
+    };
+    match serde_json::to_value(&entry) {
+        Ok(serde_json::Value::Object(entry)) => entry,
+        _ => serde_json::Map::new(),
     }
 }
 
-fn platform_list(items: &[String]) -> Option<serde_json::Value> {
-    (!items.is_empty()).then(|| items.into())
-}
-
-/// Serialized form of a `peerDependenciesMeta` entry. Mirrors the
-/// reader's `RawNpmPeerDepMeta` so writer → reader → writer round
-/// trips byte-identically for every meta variant we model today.
+/// A `peerDependenciesMeta` entry. npm copies the declared object, so a
+/// registry package's `{"optional": false}` keeps its `optional`; the
+/// typed model cannot tell that from `{}`, which no published package
+/// declares, so a registry entry always writes it.
 #[derive(Debug, Serialize, Default)]
 struct WriteNpmPeerDepMeta {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    optional: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    optional: Option<bool>,
 }
 
 /// Serialize a [`LockfileGraph`] as a `package-lock.json` v3 file.
@@ -674,7 +798,6 @@ pub fn write(
             dependencies: npm_dependencies(manifest),
             dev_dependencies: borrow_map(&manifest.dev_dependencies),
             optional_dependencies: borrow_map(&manifest.optional_dependencies),
-            workspaces: manifest.workspaces.as_ref(),
             ..manifest_metadata(manifest)
         },
     );
@@ -942,6 +1065,7 @@ pub fn write(
         hoist_into_host(&mut placed, &links, graph, &canonical, importer, host, tops);
     }
 
+    let mut bundles: Vec<(String, serde_json::Value)> = Vec::new();
     for (install_path, canonical_key) in &placed {
         let Some(pkg) = canonical.get(canonical_key).copied() else {
             continue;
@@ -990,7 +1114,7 @@ pub fn write(
                 (n.as_str(), rendered)
             })
             .collect();
-        let deps: BTreeMap<&str, &str> = pkg
+        let mut deps: BTreeMap<&str, &str> = pkg
             .dependencies
             .iter()
             .filter(|(n, value)| {
@@ -1007,6 +1131,15 @@ pub fn write(
                 (n.as_str(), rendered)
             })
             .collect();
+        // A bundled dependency is met by the copy the tarball ships, which
+        // no edge reaches; npm lists it as declared all the same.
+        for name in &pkg.bundled_dependencies {
+            if let Some(range) = pkg.declared_dependencies.get(name)
+                && !optional_deps.contains_key(name.as_str())
+            {
+                deps.entry(name.as_str()).or_insert(range.as_str());
+            }
+        }
 
         // npm v3 flag semantics, from arborist's calc-dep-flags and
         // shrinkwrap writer:
@@ -1041,34 +1174,6 @@ pub fn write(
         let alias_name = pkg.alias_of.as_deref();
         let resolved = super::source::npm_resolved_field(pkg);
 
-        // Round-trip `peerDependencies` so a subsequent read of the
-        // rewritten lockfile still feeds the peer-context pass. Values
-        // are the declared peer ranges; they never carry the peer
-        // suffix the snapshot side uses, so no re-encoding is needed.
-        let peer_deps: BTreeMap<&str, &str> = pkg
-            .peer_dependencies
-            .iter()
-            .map(|(n, v)| (n.as_str(), v.as_str()))
-            .collect();
-        // Paired `peerDependenciesMeta` round-trip. The `optional: true`
-        // bit is what `hoist_auto_installed_peers` and
-        // `detect_unmet_peers` key off to distinguish "user opted
-        // out" from "peer missing and required" — dropping this
-        // on write-back silently re-flags every optional peer as
-        // required on the next install.
-        let peer_deps_meta: BTreeMap<&str, WriteNpmPeerDepMeta> = pkg
-            .peer_dependencies_meta
-            .iter()
-            .map(|(n, m)| {
-                (
-                    n.as_str(),
-                    WriteNpmPeerDepMeta {
-                        optional: m.optional,
-                    },
-                )
-            })
-            .collect();
-
         packages.insert(
             install_path.clone(),
             WriteNpmPackage {
@@ -1076,17 +1181,8 @@ pub fn write(
                 version: Some(pkg.version.as_str()),
                 resolved,
                 integrity: pkg.integrity.as_deref(),
-                license: pkg.license.as_deref(),
                 dependencies: deps,
                 optional_dependencies: optional_deps,
-                peer_dependencies: peer_deps,
-                peer_dependencies_meta: peer_deps_meta,
-                bin: npm_bin(pkg.bin.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
-                engines: pkg.engines.declared(),
-                os: platform_list(&pkg.os),
-                cpu: platform_list(&pkg.cpu),
-                libc: platform_list(&pkg.libc),
-                funding: pkg.funding.declared().map(Cow::Borrowed),
                 dev,
                 optional,
                 peer,
@@ -1096,10 +1192,46 @@ pub fn write(
                     .iter()
                     .map(String::as_str)
                     .collect(),
-                deprecated: pkg.deprecated.as_deref(),
-                has_install_script: pkg.has_install_script,
                 has_shrinkwrap: pkg.has_shrinkwrap,
                 in_bundle: pkg.in_bundle,
+                ..PkgMeta::registry(pkg).into()
+            },
+        );
+
+        // The bundle sits below its bundler with its bundler's flags, and
+        // `optional` too where only optional edges inside the bundle reach
+        // it.
+        let optional_within = super::bundle::optional_within(pkg);
+        for (bundled, optional_within) in pkg.bundled_packages.iter().zip(optional_within) {
+            let optional = optional || is_reachable && optional_within;
+            let production = prod_reach.contains(canonical_key) && !optional_within;
+            let mut entry = bundled.entry.clone();
+            for (flag, set) in [
+                ("dev", dev),
+                (
+                    "devOptional",
+                    is_reachable && !production && !dev && !optional,
+                ),
+                ("inBundle", true),
+                ("optional", optional),
+                ("peer", peer),
+            ] {
+                if set {
+                    entry.insert(flag.to_string(), serde_json::Value::Bool(true));
+                }
+            }
+            bundles.push((
+                format!("{install_path}/node_modules/{}", bundled.path),
+                serde_json::Value::Object(entry),
+            ));
+        }
+    }
+    // After every placement, which a shipped copy overrides.
+    for (install_path, entry) in bundles {
+        packages.insert(
+            install_path,
+            WriteNpmPackage {
+                bundled: Some(entry),
                 ..Default::default()
             },
         );
@@ -1803,6 +1935,10 @@ fn reachable_without(
             if excluded.contains(&DepType::Optional)
                 && pkg.optional_dependencies.contains_key(child_name)
             {
+                continue;
+            }
+            // Its tarball ships this one ([`LockedPackage::bundled_packages`]).
+            if pkg.bundled_dependencies.contains(child_name) {
                 continue;
             }
             if !cross_peer_edges

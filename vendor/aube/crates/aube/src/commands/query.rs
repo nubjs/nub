@@ -306,7 +306,7 @@ impl Pseudo {
             Self::Bin => !entry.pkg.bin.is_empty(),
             Self::Deprecated => entry.pkg.extra_meta.contains_key("deprecated"),
             Self::Type(kind) => source_kind(entry.pkg) == kind.as_str(),
-            Self::License(license) => entry.pkg.license.as_deref() == Some(license.as_str()),
+            Self::License(license) => entry.pkg.license.summary() == Some(license.as_str()),
         }
     }
 }
@@ -495,7 +495,7 @@ fn attr_matches(entry: &QueryEntry<'_>, key: &str, value: Option<&str>) -> bool 
         "license" => entry
             .pkg
             .license
-            .as_deref()
+            .summary()
             .is_some_and(|l| value.is_none_or(|v| l == v)),
         "source" | "type" => value.is_none_or(|v| source_kind(entry.pkg) == v),
         "bin" => !entry.pkg.bin.is_empty() && value.is_none(),
@@ -597,7 +597,7 @@ fn print_json(matches: &[&QueryEntry<'_>]) -> miette::Result<()> {
             dep_path: &entry.dep_path,
             source: source_kind(entry.pkg),
             flags: flags(entry),
-            license: entry.pkg.license.as_deref(),
+            license: entry.pkg.license.summary(),
         })
         .collect();
     println!(

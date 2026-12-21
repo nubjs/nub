@@ -19,25 +19,19 @@ pub struct LocalManifest {
     pub peer_dependencies_meta: BTreeMap<String, aube_lockfile::PeerDepMeta>,
     pub bundled_dependencies: Vec<String>,
     pub bundled_dependencies_declared: aube_lockfile::BundledDeclaration,
-    pub os: Vec<String>,
-    pub cpu: Vec<String>,
-    pub libc: Vec<String>,
+    pub os: aube_manifest::Platform,
+    pub cpu: aube_manifest::Platform,
+    pub libc: aube_manifest::Platform,
 }
 
 impl LocalManifest {
     pub fn from_package_json(pj: aube_manifest::PackageJson) -> Self {
-        // npm accepts `"os": "linux"` as well as an array, and napi-rs
-        // writes `"libc": [null]`; keep the string entries only, the
-        // same normalization `aube_util::string_or_seq` gives packuments.
-        let platform = |key: &str| -> Vec<String> {
-            match pj.extra.get(key) {
-                Some(serde_json::Value::String(s)) => vec![s.clone()],
-                Some(serde_json::Value::Array(a)) => a
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect(),
-                _ => Vec::new(),
-            }
+        // As declared, for the npm lockfile; checks read the string entries.
+        let platform = |key: &str| -> aube_manifest::Platform {
+            pj.extra
+                .get(key)
+                .and_then(|value| serde_json::from_value(value.clone()).ok())
+                .unwrap_or_default()
         };
         let (os, cpu, libc) = (platform("os"), platform("cpu"), platform("libc"));
         let peer_dependencies_meta = pj

@@ -1741,9 +1741,9 @@ impl<'a> ResolveDriver<'a> {
                     tarball_url: tarball_url.clone(),
                     alias_of: task.real_name.clone(),
                     local_source: None,
-                    os: version_meta.os.iter().cloned().collect(),
-                    cpu: version_meta.cpu.iter().cloned().collect(),
-                    libc: version_meta.libc.iter().cloned().collect(),
+                    os: version_meta.os.clone(),
+                    cpu: version_meta.cpu.clone(),
+                    libc: version_meta.libc.clone(),
                     deprecated: deprecated_msg.clone(),
                     unpacked_size: version_meta.dist.as_ref().and_then(|d| d.unpacked_size),
                     pending,
@@ -1818,9 +1818,9 @@ impl<'a> ResolveDriver<'a> {
                 meta_only_peers,
                 dep_path: dep_path.clone(),
                 local_source: None,
-                os: version_meta.os.iter().cloned().collect(),
-                cpu: version_meta.cpu.iter().cloned().collect(),
-                libc: version_meta.libc.iter().cloned().collect(),
+                os: version_meta.os.clone(),
+                cpu: version_meta.cpu.clone(),
+                libc: version_meta.libc.clone(),
                 bundled_dependencies: {
                     let mut v: Vec<String> = bundled_names.iter().cloned().collect();
                     v.sort();
@@ -1883,6 +1883,7 @@ impl<'a> ResolveDriver<'a> {
                 declared_dependencies_known: true,
                 license: version_meta.license.clone(),
                 funding: version_meta.funding.clone(),
+                npm_only: version_meta.npm_only.clone(),
                 optional: false,
                 transitive_peer_dependencies: Vec::new(),
                 // Record the registry's deprecation reason so the
@@ -1915,6 +1916,8 @@ impl<'a> ResolveDriver<'a> {
                 has_install_script: version_meta.has_install_script,
                 has_shrinkwrap: false,
                 in_bundle: false,
+                // Read from the tarball once it is fetched.
+                bundled_packages: Vec::new(),
                 deprecated: version_meta.deprecated.clone(),
             },
         );
@@ -2440,9 +2443,6 @@ impl<'a> ResolveDriver<'a> {
 
         if self.visited.insert(std::sync::Arc::from(dep_path.as_str())) {
             let peer_meta = peer_dependencies_meta.clone();
-            let os: aube_lockfile::PlatformList = os.into_iter().collect();
-            let cpu: aube_lockfile::PlatformList = cpu.into_iter().collect();
-            let libc: aube_lockfile::PlatformList = libc.into_iter().collect();
             self.resolved.insert(
                 dep_path.clone(),
                 LockedPackage {
@@ -3349,10 +3349,12 @@ impl<'a> ResolveDriver<'a> {
                     declared_dependencies_known: locked_pkg.declared_dependencies_known,
                     license: locked_pkg.license.clone(),
                     funding: locked_pkg.funding.clone(),
+                    npm_only: locked_pkg.npm_only.clone(),
                     extra_meta: locked_pkg.extra_meta.clone(),
                     has_install_script: locked_pkg.has_install_script,
                     has_shrinkwrap: locked_pkg.has_shrinkwrap,
                     in_bundle: locked_pkg.in_bundle,
+                    bundled_packages: locked_pkg.bundled_packages.clone(),
                     deprecated: locked_pkg.deprecated.clone(),
                 },
             );

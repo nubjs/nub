@@ -162,7 +162,7 @@ pub mod supply_chain;
 // shape, so the registry crate borrows the type from `aube-manifest`
 // rather than defining its own copy. Re-exported for resolver callers
 // that already import this crate.
-pub use aube_manifest::{BundledDependencies, Engines, Funding};
+pub use aube_manifest::{BundledDependencies, Engines, Funding, License, NpmOnly, Platform};
 
 /// Drop from `dependencies` every name `optional_dependencies` also declares.
 ///
@@ -453,12 +453,14 @@ pub struct VersionMetadata {
     /// are present (handled in `VersionMetadataRaw`).
     pub bundled_dependencies: Option<BundledDependencies>,
     pub dist: Option<Dist>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    pub os: Vec<String>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    pub cpu: Vec<String>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    pub libc: Vec<String>,
+    /// `os`, `cpu` and `libc` as declared: platform checks read the string
+    /// entries, and npm's lockfile copies `"os": "darwin"` as a string.
+    #[serde(default, skip_serializing_if = "Platform::is_unset")]
+    pub os: Platform,
+    #[serde(default, skip_serializing_if = "Platform::is_unset")]
+    pub cpu: Platform,
+    #[serde(default, skip_serializing_if = "Platform::is_unset")]
+    pub libc: Platform,
     /// `engines:` from the package manifest, as declared: npm's lockfile
     /// copies it verbatim, the legacy pre-npm-2.x array
     /// (`"engines": ["node >= 0.8.0"]`, `madge@0.0.1`) included, and
@@ -466,18 +468,20 @@ pub struct VersionMetadata {
     /// ancient version cannot fail the whole packument.
     #[serde(default, skip_serializing_if = "Engines::is_unset")]
     pub engines: Engines,
-    /// `license:` field from the package manifest. npm's lockfile
-    /// keeps this per-package; other formats don't. Stored as
-    /// `Option<String>` because packuments can emit a bare string
-    /// (`"MIT"`), an SPDX object, or nothing at all — we only keep
-    /// the simple case for lockfile round-trip. Non-string shapes
-    /// degrade to `None` rather than failing to parse the packument.
-    #[serde(default, deserialize_with = "license_string")]
-    pub license: Option<String>,
+    /// `license:` as npm's lockfile records it: an old `{type, url}`
+    /// object becomes its `type`, and a list of licenses is kept whole.
+    /// Any shape parses, so one odd version cannot fail the packument.
+    #[serde(default, skip_serializing_if = "License::is_unset")]
+    pub license: License,
     /// `funding:` as npm's lockfile records it: a URL string becomes
     /// `{url: …}`, and an object or an array of sponsors is kept whole.
     #[serde(default, skip_serializing_if = "Funding::is_unset")]
     pub funding: Funding,
+    /// `workspaces` and `acceptDependencies`, which only npm's lockfile
+    /// records. Written beside the other fields, as the registry serves
+    /// them.
+    #[serde(flatten)]
+    pub npm_only: NpmOnly,
     /// `bin:` map from the packument, normalized to `name → path`.
     ///
     /// npm records `bin` in two shapes on a manifest: a string
@@ -548,18 +552,24 @@ struct VersionMetadataRaw {
     #[serde(default, rename = "bundleDependencies")]
     bundle_dependencies_alias: Option<BundledDependencies>,
     dist: Option<Dist>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    os: Vec<String>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    cpu: Vec<String>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    libc: Vec<String>,
+    #[serde(default)]
+    os: Platform,
+    #[serde(default)]
+    cpu: Platform,
+    #[serde(default)]
+    libc: Platform,
     #[serde(default, skip_serializing_if = "Engines::is_unset")]
     engines: Engines,
-    #[serde(default, deserialize_with = "license_string")]
-    license: Option<String>,
+    #[serde(default, skip_serializing_if = "License::is_unset")]
+    license: License,
     #[serde(default, skip_serializing_if = "Funding::is_unset")]
     funding: Funding,
+    /// The [`NpmOnly`] keys, read one field each: a flattened map would
+    /// buffer every version object of a large packument.
+    #[serde(default)]
+    accept_dependencies: Option<serde_json::Value>,
+    #[serde(default)]
+    workspaces: Option<serde_json::Value>,
     #[serde(default, rename = "bin", deserialize_with = "bin_map")]
     bin: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "tolerant_bool")]
@@ -601,6 +611,11 @@ impl From<VersionMetadataRaw> for VersionMetadata {
             engines: raw.engines,
             license: raw.license,
             funding: raw.funding,
+            npm_only: NpmOnly::from_manifest(|key| match key {
+                "acceptDependencies" => raw.accept_dependencies.as_ref(),
+                "workspaces" => raw.workspaces.as_ref(),
+                _ => None,
+            }),
             bin: raw.bin,
             has_install_script: raw.has_install_script || raw.declares_install_script,
             deprecated: raw.deprecated,
@@ -855,50 +870,6 @@ where
 {
     let MaybeString(maybe) = MaybeString::deserialize(de)?;
     Ok(maybe.filter(|s| !s.is_empty()))
-}
-
-/// Accept the packument's `license:` field in any of its documented
-/// shapes (string, `{type, url}` object, or missing) and collapse to
-/// the simple string form npm emits in its lockfile. Non-string
-/// shapes degrade to `None`; we don't try to normalize SPDX
-/// expressions or license-file references here.
-fn license_string<'de, D>(de: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct V;
-    impl<'de> Visitor<'de> for V {
-        type Value = Option<String>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a license string, a {type, url} object, or null")
-        }
-
-        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
-            Ok((!s.is_empty()).then(|| s.to_owned()))
-        }
-
-        fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Self::Value, E> {
-            Ok((!s.is_empty()).then_some(s))
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-            let mut found: Option<String> = None;
-            while let Some(key) = access.next_key::<String>()? {
-                if key == "type" && found.is_none() {
-                    let MaybeString(maybe) = access.next_value()?;
-                    found = maybe.filter(|s| !s.is_empty());
-                } else {
-                    let _: IgnoredAny = access.next_value()?;
-                }
-            }
-            Ok(found)
-        }
-
-        visit_primitives_to!('de, None);
-        visit_seq_to!('de, None);
-    }
-    de.deserialize_any(V)
 }
 
 /// Whether a `scripts` map holds a non-empty `preinstall`, `install` or
@@ -1383,20 +1354,55 @@ mod tests {
     #[test]
     fn libc_accepts_string() {
         let v = parse(r#"{"name":"x","version":"1.0.0","libc":"glibc"}"#);
-        assert_eq!(v.libc, vec!["glibc"]);
+        assert_eq!(v.libc.as_slice(), ["glibc"]);
     }
 
     #[test]
     fn libc_accepts_array() {
         let v = parse(r#"{"name":"x","version":"1.0.0","libc":["glibc","musl"]}"#);
-        assert_eq!(v.libc, vec!["glibc", "musl"]);
+        assert_eq!(v.libc.as_slice(), ["glibc", "musl"]);
     }
 
+    /// A bare string is a list of one to a platform check, and stays a
+    /// string through the packument cache for npm's lockfile.
     #[test]
-    fn os_and_cpu_accept_string() {
+    fn os_and_cpu_accept_string_and_keep_it() {
         let v = parse(r#"{"name":"x","version":"1.0.0","os":"linux","cpu":"x64"}"#);
-        assert_eq!(v.os, vec!["linux"]);
-        assert_eq!(v.cpu, vec!["x64"]);
+        assert_eq!(v.os.as_slice(), ["linux"]);
+        assert_eq!(v.cpu.as_slice(), ["x64"]);
+        let cached: VersionMetadata =
+            serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(
+            cached.os.declared().as_deref(),
+            Some(&serde_json::json!("linux")),
+            "the declared string must survive parse and the cache"
+        );
+    }
+
+    /// The cache stores the parse; the license list and the `NpmOnly` keys
+    /// come back from it as the registry served them.
+    #[test]
+    fn license_and_npm_only_keys_survive_the_cache() {
+        let v = parse(
+            r#"{"name":"x","version":"1.0.0","license":[{"type":"BSD"},"MIT"],
+                "workspaces":["packages/*"],"acceptDependencies":{"a":"^2"}}"#,
+        );
+        let cached: VersionMetadata =
+            serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        for meta in [&v, &cached] {
+            assert_eq!(
+                meta.license.declared(),
+                Some(&serde_json::json!([{"type": "BSD"}, "MIT"]))
+            );
+            assert_eq!(
+                meta.npm_only.get("workspaces"),
+                Some(&serde_json::json!(["packages/*"]))
+            );
+            assert_eq!(
+                meta.npm_only.get("acceptDependencies"),
+                Some(&serde_json::json!({"a": "^2"}))
+            );
+        }
     }
 
     #[test]
@@ -1427,9 +1433,9 @@ mod tests {
                 "libc":["glibc",{"x":1}]
             }"#,
         );
-        assert_eq!(v.os, vec!["linux"]);
-        assert_eq!(v.cpu, vec!["x64"]);
-        assert_eq!(v.libc, vec!["glibc"]);
+        assert_eq!(v.os.as_slice(), ["linux"]);
+        assert_eq!(v.cpu.as_slice(), ["x64"]);
+        assert_eq!(v.libc.as_slice(), ["glibc"]);
     }
 
     #[test]
@@ -1488,12 +1494,13 @@ mod tests {
             optional_dependencies: BTreeMap::new(),
             bundled_dependencies: None,
             dist: None,
-            os: Vec::new(),
-            cpu: Vec::new(),
-            libc: Vec::new(),
+            os: Default::default(),
+            cpu: Default::default(),
+            libc: Default::default(),
             engines: Default::default(),
-            license: None,
+            license: Default::default(),
             funding: Default::default(),
+            npm_only: Default::default(),
             bin,
             has_install_script: false,
             deprecated: None,

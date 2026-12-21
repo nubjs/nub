@@ -221,14 +221,16 @@ function trimVersion(v = {}) {
             a: hasProvenance(v.dist.attestations),
           }
         : undefined,
-    os: stringArray(v.os),
-    cpu: stringArray(v.cpu),
-    libc: stringArray(v.libc),
-    // Both as served: npm's lockfile copies the declared shape, and the
-    // resolver parses it the way the registry client does.
+    // `os`, `cpu`, `libc`, `engines`, `license` and `funding` as served:
+    // npm's lockfile copies the declared shape, and the resolver parses each
+    // the way the registry client does.
+    os: declaredJson(v.os),
+    cpu: declaredJson(v.cpu),
+    libc: declaredJson(v.libc),
     e: declaredJson(v.engines),
-    l: typeof v.license === 'string' ? v.license : typeof v.license?.type === 'string' ? v.license.type : undefined,
+    l: declaredJson(v.license),
     f: declaredJson(v.funding),
+    n: npmOnlyJson(v),
     bin: binMap(v.name, v.bin),
     // The full document has `scripts`, not the registry's computed flag.
     h: v.hasInstallScript === true || declaresInstallScript(v.scripts) || undefined,
@@ -241,12 +243,6 @@ function declaresInstallScript(scripts) {
   return ['preinstall', 'install', 'postinstall'].some(
     (key) => typeof scripts?.[key] === 'string' && scripts[key] !== '',
   )
-}
-
-function stringArray(value) {
-  if (typeof value === 'string') return [value]
-  if (Array.isArray(value)) return value.filter((v) => typeof v === 'string')
-  return undefined
 }
 
 function stringMap(value) {
@@ -289,6 +285,14 @@ function deterministicTarball(name, version) {
 
 function declaredJson(value) {
   return value == null ? undefined : JSON.stringify(value)
+}
+
+function npmOnlyJson(v) {
+  // `NpmOnly::KEYS` in crates/aube-manifest/src/declared.rs; a resolver
+  // test holds the two lists equal.
+  const keys = ['acceptDependencies', 'workspaces']
+  const declared = Object.fromEntries(keys.filter((key) => v[key] != null).map((key) => [key, v[key]]))
+  return Object.keys(declared).length ? JSON.stringify(declared) : undefined
 }
 
 function hasTrustedPublisher(user) {

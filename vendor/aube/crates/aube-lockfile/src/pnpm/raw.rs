@@ -316,12 +316,13 @@ pub(super) struct RawPackageInfo {
     pub(super) engines: aube_manifest::Engines,
     pub(super) peer_dependencies: Option<BTreeMap<String, String>>,
     pub(super) peer_dependencies_meta: Option<BTreeMap<String, RawPeerDepMeta>>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    pub(super) os: Vec<String>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    pub(super) cpu: Vec<String>,
-    #[serde(default, deserialize_with = "aube_util::string_or_seq")]
-    pub(super) libc: Vec<String>,
+    /// As pnpm copies them from the package: `os: darwin` stays a string.
+    #[serde(default)]
+    pub(super) os: aube_manifest::Platform,
+    #[serde(default)]
+    pub(super) cpu: aube_manifest::Platform,
+    #[serde(default)]
+    pub(super) libc: aube_manifest::Platform,
     #[serde(default)]
     pub(super) has_bin: bool,
     /// Registry deprecation message pnpm records on a `packages:` entry

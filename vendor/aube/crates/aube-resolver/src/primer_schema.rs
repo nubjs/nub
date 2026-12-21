@@ -53,21 +53,28 @@ pub(super) struct PrimerVersionMetadata {
     pub(super) bundled_dependencies: Option<PrimerBundledDependencies>,
     #[serde(default, rename = "dt")]
     pub(super) dist: Option<PrimerDist>,
+    /// `os`, `cpu` and `libc` as the registry serves them, as JSON text:
+    /// npm's lockfile copies `"os": "darwin"` as a string.
     #[serde(default)]
-    pub(super) os: Vec<String>,
+    pub(super) os: Option<String>,
     #[serde(default)]
-    pub(super) cpu: Vec<String>,
+    pub(super) cpu: Option<String>,
     #[serde(default)]
-    pub(super) libc: Vec<String>,
+    pub(super) libc: Option<String>,
     /// `engines` as the registry serves it, as JSON text: npm's lockfile
     /// copies the declared shape, a legacy array included.
     #[serde(default, rename = "e")]
     pub(super) engines: Option<String>,
+    /// `license` as the registry serves it, as JSON text: npm's lockfile
+    /// keeps a list of licenses.
     #[serde(default, rename = "l")]
     pub(super) license: Option<String>,
     /// `funding` as the registry serves it, as JSON text.
     #[serde(default, rename = "f")]
     pub(super) funding: Option<String>,
+    /// The `NpmOnly` keys the version declares, as a JSON object's text.
+    #[serde(default, rename = "n")]
+    pub(super) npm_only: Option<String>,
     #[serde(default)]
     pub(super) bin: std::collections::BTreeMap<String, String>,
     #[serde(default, rename = "h")]

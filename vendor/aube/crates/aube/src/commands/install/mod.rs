@@ -7,6 +7,7 @@ use std::io::Write;
 mod advisory;
 mod args;
 mod bin_linking;
+mod bundles;
 pub(crate) mod control;
 mod critical_path;
 mod default_trust;
@@ -2898,6 +2899,9 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 }
                 let write_kind = source_kind_before
                     .unwrap_or_else(|| super::default_lockfile_kind(&settings_ctx));
+                if write_kind == aube_lockfile::LockfileKind::Npm {
+                    bundles::record_bundled_packages(&mut graph, &indices);
+                }
                 // Record/refresh the devEngines runtime pin before the
                 // graph hits disk (pnpm 10.14+ parity).
                 crate::runtime::refresh_lockfile_pin(

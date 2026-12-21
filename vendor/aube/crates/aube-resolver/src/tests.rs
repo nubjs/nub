@@ -892,12 +892,13 @@ pub(crate) fn make_version(name: &str, version: &str) -> VersionMetadata {
             unpacked_size: None,
             attestations: None,
         }),
-        os: vec![],
-        cpu: vec![],
-        libc: vec![],
+        os: Default::default(),
+        cpu: Default::default(),
+        libc: Default::default(),
         engines: Default::default(),
-        license: None,
+        license: Default::default(),
         funding: Default::default(),
+        npm_only: Default::default(),
         bin: BTreeMap::new(),
         has_install_script: false,
         deprecated: None,
@@ -2695,7 +2696,7 @@ async fn minimum_release_age_compacts_exact_optional_platform_history() {
     } else {
         "darwin"
     };
-    exact.os = vec![unsupported_os.to_string()];
+    exact.os = vec![unsupported_os.to_string()].into();
     packument.versions.insert("1.0.0".to_string(), exact);
     let full_body = serde_json::to_vec(&packument).unwrap();
 
@@ -3200,12 +3201,12 @@ async fn trust_policy_disables_minimum_release_age_short_circuit() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// npm's lockfile records `license`, which only the full packument
-/// carries. A resolve with no use for `time:` reads the abbreviated
-/// document unless [`Resolver::with_full_metadata`] asks for the full
-/// one, as npm does. The full document has the lifecycle scripts rather
-/// than the abbreviated one's `hasInstallScript` (`esbuild@0.25.12`), and
-/// the flag survives either way.
+/// npm's lockfile records `license` and the `NpmOnly` keys, which only the
+/// full packument carries. A resolve with no use for `time:` reads the
+/// abbreviated document unless [`Resolver::with_full_metadata`] asks for
+/// the full one, as npm does. The full document has the lifecycle scripts
+/// rather than the abbreviated one's `hasInstallScript` (`esbuild@0.25.12`),
+/// and the flag survives either way.
 #[tokio::test]
 async fn full_metadata_reads_the_full_packument_when_no_time_is_needed() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3216,7 +3217,11 @@ async fn full_metadata_reads_the_full_packument_when_no_time_is_needed() {
     let mut full = serde_json::to_value(make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
     let version = full["versions"]["1.0.0"].as_object_mut().unwrap();
     version.remove("hasInstallScript");
-    version.insert("license".into(), serde_json::json!("MIT"));
+    let license = serde_json::json!([{"type": "BSD", "url": "https://example.com/BSD"}, "MIT"]);
+    version.insert("license".into(), license.clone());
+    for key in aube_registry::NpmOnly::KEYS {
+        version.insert(key.into(), serde_json::json!([key]));
+    }
     version.insert(
         "scripts".into(),
         serde_json::json!({"postinstall": "node install.js"}),
@@ -3280,14 +3285,29 @@ async fn full_metadata_reads_the_full_packument_when_no_time_is_needed() {
             .expect("clean resolve");
         let foo = graph.packages.values().find(|pkg| pkg.name == "foo");
         let foo = foo.expect("foo resolved");
-        metadata.push((foo.license.clone(), foo.has_install_script));
+        let npm_only: Vec<_> = aube_registry::NpmOnly::KEYS
+            .iter()
+            .map(|key| foo.npm_only.get(key).cloned())
+            .collect();
+        metadata.push((
+            foo.license.declared().cloned(),
+            npm_only,
+            foo.has_install_script,
+        ));
         let _ = std::fs::remove_dir_all(base);
     }
     server.abort();
+    let declared = aube_registry::NpmOnly::KEYS
+        .iter()
+        .map(|key| Some(serde_json::json!([key])))
+        .collect();
     assert_eq!(
         metadata,
-        [(None, true), (Some("MIT".to_string()), true)],
-        "(license, hasInstallScript) from the abbreviated, then the full packument"
+        [
+            (None, vec![None; aube_registry::NpmOnly::KEYS.len()], true),
+            (Some(license), declared, true)
+        ],
+        "(license, NpmOnly keys, hasInstallScript) from the abbreviated, then the full packument"
     );
 }
 
@@ -3383,7 +3403,10 @@ async fn resolve_foo_license(
         .dependencies
         .insert("foo".to_string(), "1.0.0".to_string());
     match resolver.resolve(&manifest, None).await {
-        Ok(graph) => Ok(graph.packages["foo@1.0.0"].license.clone()),
+        Ok(graph) => Ok(graph.packages["foo@1.0.0"]
+            .license
+            .summary()
+            .map(str::to_string)),
         Err(err) => Err(err.to_string()),
     }
 }
@@ -7729,7 +7752,7 @@ async fn skipped_optional_override_keeps_raw_manifest_specifier() {
     } else {
         "darwin"
     };
-    optional.versions.get_mut("7.0.0").unwrap().os = vec![unsupported_os.to_string()];
+    optional.versions.get_mut("7.0.0").unwrap().os = vec![unsupported_os.to_string()].into();
 
     let client = Arc::new(aube_registry::client::RegistryClient::new(
         "http://127.0.0.1:0",

@@ -81,12 +81,13 @@ impl PrimerVersionMetadata {
                 .as_ref()
                 .map(PrimerBundledDependencies::to_bundled_dependencies),
             dist: self.dist.as_ref().map(|d| d.to_dist(name, version)),
-            os: self.os.clone(),
-            cpu: self.cpu.clone(),
-            libc: self.libc.clone(),
+            os: declared(self.os.as_deref()),
+            cpu: declared(self.cpu.as_deref()),
+            libc: declared(self.libc.as_deref()),
             engines: declared(self.engines.as_deref()),
-            license: self.license.clone(),
+            license: declared(self.license.as_deref()),
             funding: declared(self.funding.as_deref()),
+            npm_only: declared(self.npm_only.as_deref()),
             bin: self.bin.clone(),
             has_install_script: self.has_install_script,
             deprecated: self.deprecated.clone(),
@@ -422,17 +423,44 @@ mod tests {
         assert!(within_ttl(ttl, Some(built), built - day));
     }
 
-    /// The generator stores `engines` and `funding` as the registry serves
-    /// them, and they reach the resolver as the registry client would parse
-    /// them: a legacy array `engines` and a list of sponsors intact.
+    /// The generator stores `engines`, `funding`, `os`, `cpu`, `libc`,
+    /// `license` and the `NpmOnly` keys as the registry serves them, and they
+    /// reach the resolver as the registry client would parse them: a legacy
+    /// array `engines`, a list of sponsors, a bare-string `os`, a list of
+    /// licenses and `workspaces` intact.
     #[test]
-    fn primer_keeps_engines_and_funding_as_declared() {
+    fn primer_keeps_engines_funding_and_platform_as_declared() {
         let stored: PrimerVersionMetadata = serde_json::from_value(serde_json::json!({
             "e": r#"["node >= 0.8.0"]"#,
             "f": r#"[{"type":"github","url":"https://example.com/a"},"https://example.com/b"]"#,
+            "os": r#""darwin""#,
+            "cpu": r#"["x64","arm64"]"#,
+            "libc": "[null]",
+            "l": r#"[{"type":"BSD","url":"https://example.com/BSD"}]"#,
+            "n": r#"{"workspaces":["packages/*"]}"#,
         }))
         .unwrap();
         let meta = stored.to_version_metadata("pkg", "1.0.0");
+        assert_eq!(
+            meta.license.declared(),
+            Some(&serde_json::json!([{"type": "BSD", "url": "https://example.com/BSD"}]))
+        );
+        assert_eq!(meta.license.summary(), Some("BSD"));
+        assert_eq!(
+            meta.npm_only.get("workspaces"),
+            Some(&serde_json::json!(["packages/*"]))
+        );
+        assert_eq!(meta.os.as_slice(), ["darwin"]);
+        assert_eq!(
+            meta.os.declared().as_deref(),
+            Some(&serde_json::json!("darwin"))
+        );
+        assert_eq!(meta.cpu.as_slice(), ["x64", "arm64"]);
+        assert!(meta.libc.is_empty());
+        assert_eq!(
+            meta.libc.declared().as_deref(),
+            Some(&serde_json::json!([null]))
+        );
         assert_eq!(
             meta.engines.declared(),
             Some(&serde_json::json!(["node >= 0.8.0"]))
@@ -454,6 +482,25 @@ mod tests {
                 .declared(),
             Some(&serde_json::json!({"url": "https://example.com/c"}))
         );
+    }
+
+    /// The generator writes the `NpmOnly` keys it lists, so that list is
+    /// `NpmOnly::KEYS`.
+    #[test]
+    fn generator_stores_every_npm_only_key() {
+        let script = include_str!("../../../scripts/generate-primer.mjs");
+        let listed = script
+            .split_once("function npmOnlyJson(")
+            .and_then(|(_, body)| body.split_once("const keys = ["))
+            .and_then(|(_, list)| list.split_once(']'))
+            .map(|(list, _)| {
+                list.split(',')
+                    .map(|key| key.trim().trim_matches('\''))
+                    .filter(|key| !key.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .expect("generate-primer.mjs lists its NpmOnly keys in npmOnlyJson");
+        assert_eq!(listed, aube_registry::NpmOnly::KEYS);
     }
 
     /// The bundled primer carries what the generator fetched: popular

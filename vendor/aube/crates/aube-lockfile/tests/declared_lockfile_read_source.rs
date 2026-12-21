@@ -78,7 +78,7 @@ fn declared_npm_reads_package_lock_over_a_higher_precedence_bun_lockfile() {
         "read the npm lockfile's pin; bun.lock pins 4.17.21"
     );
     assert_eq!(
-        lodash.license.as_deref(),
+        lodash.license.summary(),
         Some("MIT"),
         "npm-only metadata that bun's format cannot carry must survive the read"
     );

@@ -35,14 +35,11 @@ pub use source::{
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
-use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Most npm packages declare zero or one entry in `os`, `cpu`,
-/// `libc`. Two inline `SmallVec` slots cover empty on construction
-/// (zero heap alloc) and one-entry push (still zero heap) for ~99%
-/// of lockfile entries.
-pub type PlatformList = SmallVec<[String; 2]>;
+/// A package's `os`, `cpu` or `libc`: the string entries a platform check
+/// reads, and the declared value npm's lockfile copies.
+pub type PlatformList = aube_manifest::Platform;
 
 /// Represents a resolved dependency graph from any lockfile format.
 #[derive(Debug, Clone, Default)]
@@ -630,10 +627,9 @@ pub struct LockedPackage {
     /// resolved from an npm registry, where `integrity` is the full
     /// record of where the bits came from.
     pub local_source: Option<LocalSource>,
-    /// `os` / `cpu` / `libc` arrays from the package's manifest. Used
-    /// by the resolver to filter optional deps that can't run on the
-    /// current (or user-overridden) platform. Empty arrays mean no
-    /// constraint.
+    /// `os` / `cpu` / `libc` from the package's manifest. Used by the
+    /// resolver to filter optional deps that can't run on the current
+    /// (or user-overridden) platform. Empty lists mean no constraint.
     pub os: PlatformList,
     pub cpu: PlatformList,
     pub libc: PlatformList,
@@ -740,15 +736,18 @@ pub struct LockedPackage {
     /// that drop a peer-only edge need it to tell a package that declares
     /// no dependencies from one whose declarations were never recorded.
     pub declared_dependencies_known: bool,
-    /// Package's `license` field, collapsed to the simple string
-    /// form. Round-tripped so npm's lockfile keeps its per-entry
-    /// `"license": "MIT"` line; pnpm / yarn / bun don't record
-    /// licenses and leave this `None` on parse.
-    pub license: Option<String>,
+    /// Package's `license` as npm's lockfile records it (an old
+    /// `{type, url}` object becomes its `type`; a list of licenses is kept
+    /// whole), with [`aube_manifest::License::summary`] for reports. pnpm /
+    /// yarn / bun don't record licenses and leave it unset on parse.
+    pub license: aube_manifest::License,
     /// Package's `funding:` as npm's lockfile records it (a URL string
     /// becomes `{url: …}`; an object or an array of sponsors is kept
     /// whole). Only npm's lockfile carries it.
     pub funding: aube_manifest::Funding,
+    /// What only npm's lockfile records of the package's manifest
+    /// (`workspaces`, `acceptDependencies`), as declared.
+    pub npm_only: aube_manifest::NpmOnly,
     /// pnpm `snapshots:` `optional: true` flag, marking a package
     /// reachable only through optional edges (typically platform-
     /// specific binaries like `@reflink/reflink-darwin-arm64`). pnpm
@@ -786,10 +785,49 @@ pub struct LockedPackage {
     /// npm `inBundle: true` — set when the package ships inside another
     /// package's tarball. Verbatim round-trip; `false` elsewhere.
     pub in_bundle: bool,
+    /// What this package's tarball ships under `node_modules/` for its
+    /// `bundled_dependencies`, as npm's lockfile records it. The resolver
+    /// never reaches these packages; the installer reads them from the
+    /// tarball and the npm reader from the lockfile, and only npm's writer
+    /// emits them, beneath wherever this package lands. Empty for a package
+    /// that bundles nothing or whose tarball hasn't been read.
+    pub bundled_packages: Vec<BundledPackage>,
     /// npm `deprecated: "<message>"` — the registry's deprecation
     /// message, copied onto the lock so a later install can warn
     /// offline. Verbatim round-trip; `None` elsewhere.
     pub deprecated: Option<String>,
+}
+
+/// A package shipped inside another package's tarball, as npm's lockfile
+/// records it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BundledPackage {
+    /// Where it sits below the bundling package's `node_modules/`:
+    /// `form-data`, or `form-data/node_modules/async` for one nested in
+    /// another.
+    pub path: String,
+    /// npm's entry for it, read from the `package.json` it ships with,
+    /// minus the flags npm derives from the tree (`dev`, `optional`,
+    /// `devOptional`, `peer`, `inBundle`): the writer adds those from where
+    /// the bundling package lands.
+    pub entry: serde_json::Map<String, serde_json::Value>,
+}
+
+impl BundledPackage {
+    /// `name@version`, as [`LockedPackage::spec_key`] spells it.
+    pub fn spec_key(&self) -> Option<String> {
+        let folder = self
+            .path
+            .rsplit_once("/node_modules/")
+            .map_or(self.path.as_str(), |(_, folder)| folder);
+        let name = self
+            .entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(folder);
+        let version = self.entry.get("version")?.as_str()?;
+        Some(format!("{name}@{version}"))
+    }
 }
 
 impl LockedPackage {
@@ -917,7 +955,8 @@ mod locked_package_tests {
             bin: BTreeMap::new(),
             declared_dependencies: BTreeMap::new(),
             declared_dependencies_known: false,
-            license: None,
+            license: Default::default(),
+            npm_only: Default::default(),
             funding: Default::default(),
             optional: false,
             transitive_peer_dependencies: Vec::new(),
@@ -925,6 +964,7 @@ mod locked_package_tests {
             has_install_script: false,
             has_shrinkwrap: false,
             in_bundle: false,
+            bundled_packages: Vec::new(),
             deprecated: None,
         }
     }
@@ -1645,9 +1685,9 @@ impl LockfileGraph {
     /// Overlay per-package metadata fields from `prior` onto `self`
     /// for every `(name, version)` that survives in both graphs.
     /// Carries forward fields a fresh resolve may not have — `license`,
-    /// which the abbreviated packument (npm corgi) doesn't ship,
-    /// `funding`, and the bun-format `configVersion` — so a re-resolve
-    /// against the same spec set doesn't lose them.
+    /// `funding` and the `NpmOnly` fields, which the abbreviated packument
+    /// (npm corgi) doesn't ship, and the bun-format `configVersion` — so a
+    /// re-resolve against the same spec set doesn't lose them.
     ///
     /// Keyed by canonical `name@version`, so a peer-context rewrite
     /// between the old and new graph still lines up. `self`'s own
@@ -1660,16 +1700,28 @@ impl LockfileGraph {
         // repeated peer-context variants in `self.packages` all hit
         // the same prior entry.
         let prior_index = build_canonical_map(prior);
+        // The prior graph's node for a package some tarball ships is that
+        // shipped copy, flagged `in_bundle`, when the tree held no copy of
+        // its own; a fresh resolve that places the package is not that copy.
+        let shipped: BTreeSet<String> = prior
+            .packages
+            .values()
+            .flat_map(|pkg| &pkg.bundled_packages)
+            .filter_map(BundledPackage::spec_key)
+            .collect();
         for pkg in self.packages.values_mut() {
             let key = pkg.spec_key();
             let Some(prior_pkg) = prior_index.get(&key) else {
                 continue;
             };
-            if pkg.license.is_none() && prior_pkg.license.is_some() {
+            if pkg.license.is_unset() && !prior_pkg.license.is_unset() {
                 pkg.license = prior_pkg.license.clone();
             }
             if pkg.funding.is_unset() && !prior_pkg.funding.is_unset() {
                 pkg.funding = prior_pkg.funding.clone();
+            }
+            if pkg.npm_only.is_unset() && !prior_pkg.npm_only.is_unset() {
+                pkg.npm_only = prior_pkg.npm_only.clone();
             }
             // Per-entry extras (`deprecated`, `optionalPeers`,
             // format-specific fields bun/npm/yarn wrote into the
@@ -1690,7 +1742,7 @@ impl LockfileGraph {
             if !pkg.has_shrinkwrap && prior_pkg.has_shrinkwrap {
                 pkg.has_shrinkwrap = true;
             }
-            if !pkg.in_bundle && prior_pkg.in_bundle {
+            if !pkg.in_bundle && prior_pkg.in_bundle && !shipped.contains(&key) {
                 pkg.in_bundle = true;
             }
             if pkg.deprecated.is_none() && prior_pkg.deprecated.is_some() {
@@ -1701,6 +1753,11 @@ impl LockfileGraph {
             {
                 pkg.bundled_dependencies = prior_pkg.bundled_dependencies.clone();
                 pkg.bundled_dependencies_declared = prior_pkg.bundled_dependencies_declared;
+            }
+            // A bundle is the tarball's content, so it carries over only to
+            // the same tarball.
+            if pkg.bundled_packages.is_empty() && pkg.integrity == prior_pkg.integrity {
+                pkg.bundled_packages = prior_pkg.bundled_packages.clone();
             }
         }
         if self.bun_config_version.is_none() {

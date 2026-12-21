@@ -623,9 +623,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             // survives `filter_graph` on this host; peers decide what the
             // linker places beside it.
             if let Some(pkg_info) = pkg_info {
-                local_pkg.os = pkg_info.os.iter().cloned().collect();
-                local_pkg.cpu = pkg_info.cpu.iter().cloned().collect();
-                local_pkg.libc = pkg_info.libc.iter().cloned().collect();
+                local_pkg.os = pkg_info.os.clone();
+                local_pkg.cpu = pkg_info.cpu.clone();
+                local_pkg.libc = pkg_info.libc.clone();
                 local_pkg.engines = pkg_info.engines.clone();
                 local_pkg.peer_dependencies =
                     pkg_info.peer_dependencies.clone().unwrap_or_default();
@@ -924,9 +924,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 meta_only_peers: BTreeSet::new(),
                 dep_path,
                 local_source,
-                os: os.into(),
-                cpu: cpu.into(),
-                libc: libc.into(),
+                os,
+                cpu,
+                libc,
                 bundled_dependencies,
                 bundled_dependencies_declared,
                 optional,
@@ -954,8 +954,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 // degrades to empty rather than re-fetching each
                 // packument. npm writers skip these fields when
                 // `None`.
-                license: None,
+                license: Default::default(),
                 funding: Default::default(),
+                npm_only: Default::default(),
                 extra_meta,
                 // npm-specific verbatim flags — a pnpm lockfile doesn't
                 // record them on the package entry (pnpm keeps
@@ -964,6 +965,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 has_install_script: false,
                 has_shrinkwrap: false,
                 in_bundle: false,
+                bundled_packages: Vec::new(),
                 deprecated: None,
             },
         );

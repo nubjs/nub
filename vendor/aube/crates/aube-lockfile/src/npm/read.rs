@@ -113,7 +113,16 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
     // whose dep_path isn't just `name@version`.
     let mut install_path_info: BTreeMap<String, InstallPathInfo> = BTreeMap::new();
 
-    for (install_path, entry) in &raw.packages {
+    // A copy shipped inside a tarball is one placement of a package the
+    // tree may also hold as itself; the package is that one, with its own
+    // `resolved` and edges, so bundled copies come last to the
+    // first-occurrence-wins passes below.
+    let in_tree_first = || {
+        let (bundled, in_tree): (Vec<_>, Vec<_>) =
+            raw.packages.iter().partition(|(_, entry)| entry.in_bundle);
+        in_tree.into_iter().chain(bundled)
+    };
+    for (install_path, entry) in in_tree_first() {
         if install_path.is_empty() {
             continue; // root project, handled separately
         }
@@ -288,17 +297,22 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
                 peer_dependencies_meta,
                 dep_path,
                 local_source,
-                os: package_entry.os.iter().cloned().collect(),
-                cpu: package_entry.cpu.iter().cloned().collect(),
-                libc: package_entry.libc.iter().cloned().collect(),
+                os: package_entry.os.clone(),
+                cpu: package_entry.cpu.clone(),
+                libc: package_entry.libc.clone(),
                 alias_of,
                 tarball_url,
                 declared_dependencies: declared,
                 declared_dependencies_known: true,
                 engines: package_entry.engines.clone(),
                 bin: package_entry.bin.clone(),
-                license: package_entry.license.as_ref().and_then(|l| l.value.clone()),
+                license: package_entry.license.clone(),
                 funding: package_entry.funding.clone(),
+                npm_only: aube_manifest::NpmOnly::from_manifest(|key| match key {
+                    "acceptDependencies" => package_entry.accept_dependencies.as_ref(),
+                    "workspaces" => package_entry.workspaces.as_ref(),
+                    _ => None,
+                }),
                 has_install_script: package_entry.has_install_script,
                 has_shrinkwrap: package_entry.has_shrinkwrap,
                 in_bundle: package_entry.in_bundle,
@@ -342,7 +356,7 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
 
     let mut resolved_by_dep_path: BTreeMap<String, (ResolvedDepMap, ResolvedDepMap)> =
         BTreeMap::new();
-    for (install_path, entry) in &raw.packages {
+    for (install_path, entry) in in_tree_first() {
         if install_path.is_empty() {
             continue;
         }
@@ -461,6 +475,7 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
             pkg.optional_dependencies = optional_deps;
         }
     }
+    attach_bundles(path, &raw, &install_path_info, &mut graph)?;
 
     // Root importer: resolve direct deps from the "" entry. For root, the
     // only possible install path for `bar` is `node_modules/bar`.
@@ -483,10 +498,15 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
     // Recording both rows made the section check read the optional row as
     // `manifest section is devDependencies, lockfile section is
     // optionalDependencies` and refuse every frozen install.
-    let member_patterns: Vec<String> = raw
+    let root_workspaces = raw
         .packages
         .get("")
         .and_then(|root| root.workspaces.as_ref())
+        .and_then(|declared| {
+            <aube_manifest::Workspaces as serde::Deserialize>::deserialize(declared).ok()
+        });
+    let member_patterns: Vec<String> = root_workspaces
+        .as_ref()
         .or(manifest.workspaces.as_ref())
         .map(|w| w.patterns().to_vec())
         .unwrap_or_default();
@@ -942,6 +962,38 @@ fn looks_outside_project_prefix(path: &str) -> bool {
         || path.starts_with('/')
         || path.starts_with("\\\\")
         || path.as_bytes().get(1) == Some(&b':')
+}
+
+/// Hang each package's bundle, as the lockfile records it, on the package
+/// ([`LockedPackage::bundled_packages`]). The entries are kept whole, so only
+/// a lockfile that has some is read a second time, as plain JSON.
+fn attach_bundles(
+    path: &Path,
+    raw: &RawNpmLockfile,
+    install_path_info: &BTreeMap<String, InstallPathInfo>,
+    graph: &mut LockfileGraph,
+) -> Result<(), Error> {
+    if !raw.packages.values().any(|entry| entry.in_bundle) || raw.lockfile_version.unwrap_or(1) < 2
+    {
+        return Ok(());
+    }
+    let doc: serde_json::Value = crate::parse_json(path, crate::read_lockfile(path)?)?;
+    let Some(packages) = doc.get("packages").and_then(serde_json::Value::as_object) else {
+        return Ok(());
+    };
+    let packages: serde_json::Map<String, serde_json::Value> = packages
+        .iter()
+        .map(|(key, entry)| (canonical_install_path(key).to_string(), entry.clone()))
+        .collect();
+    for (bundler, records) in super::bundle::from_lockfile(&packages) {
+        if let Some(info) = install_path_info.get(&bundler)
+            && let Some(pkg) = graph.packages.get_mut(&info.dep_path)
+            && pkg.bundled_packages.is_empty()
+        {
+            pkg.bundled_packages = records;
+        }
+    }
+    Ok(())
 }
 
 /// Rewrite every `packages` key and every `link.resolved` target to its

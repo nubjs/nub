@@ -373,6 +373,15 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     if matches!(lo_write_kind, LockfileKind::Pnpm) {
         graph.patched_dependencies = crate::patches::read_patched_dependencies(cwd)?;
     }
+    if matches!(lo_write_kind, LockfileKind::Npm) && write_lockfile {
+        super::bundles::fetch_and_record_bundled_packages(
+            &mut graph,
+            cwd,
+            settings_ctx,
+            client.clone(),
+        )
+        .await;
+    }
     // Same runtime-pin recording as the main install path.
     crate::runtime::refresh_lockfile_pin(
         &mut graph,
@@ -950,9 +959,9 @@ pub(super) fn fill_package_metadata_from_disk(
             let Some(manifest) = manifest else {
                 return pkg.local_source.is_none().then(|| key.clone());
             };
-            pkg.os = manifest.os.into_iter().collect();
-            pkg.cpu = manifest.cpu.into_iter().collect();
-            pkg.libc = manifest.libc.into_iter().collect();
+            pkg.os = manifest.os;
+            pkg.cpu = manifest.cpu;
+            pkg.libc = manifest.libc;
             pkg.peer_dependencies = manifest.peer_dependencies;
             pkg.peer_dependencies_meta = manifest.peer_dependencies_meta;
             None
@@ -975,9 +984,9 @@ async fn fill_package_metadata_from_registry(
         if !describes_locked_artifact(meta, pkg) {
             return;
         }
-        pkg.os = meta.os.iter().cloned().collect();
-        pkg.cpu = meta.cpu.iter().cloned().collect();
-        pkg.libc = meta.libc.iter().cloned().collect();
+        pkg.os = meta.os.clone();
+        pkg.cpu = meta.cpu.clone();
+        pkg.libc = meta.libc.clone();
         pkg.peer_dependencies = meta.peer_dependencies.clone();
         pkg.peer_dependencies_meta = meta
             .peer_dependencies_meta

@@ -1346,8 +1346,8 @@ fn collect_package_license_state(
                 layout.placements,
             ),
         };
-        if let Some(license) =
-            crate::commands::licenses::read_license(&package_dir).or_else(|| pkg.license.clone())
+        if let Some(license) = crate::commands::licenses::read_license(&package_dir)
+            .or_else(|| pkg.license.summary().map(str::to_owned))
         {
             licenses.insert(dep_path.clone(), license);
         }

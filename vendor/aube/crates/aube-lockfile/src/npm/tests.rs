@@ -1894,8 +1894,12 @@ fn test_parse_npm_preserves_platform_optional_metadata() {
 /// `"libc": "glibc"`). Verbatim-roundtripped into package-lock.json,
 /// the field stays scalar — accept both shapes the same way the
 /// pnpm + bun parsers already do.
+/// npm copies `os`, `cpu` and `libc` from a package's `package.json` as
+/// declared, so a package that publishes `"os": "linux"` keeps a string in
+/// the lockfile, which a rewrite must keep, while platform checks read it as
+/// the one-entry list it means.
 #[test]
-fn parse_npm_package_platform_fields_accept_scalar_strings() {
+fn npm_package_platform_fields_keep_scalar_strings_through_a_rewrite() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let content = r#"{
             "name": "scalar-platform-root",
@@ -1913,7 +1917,7 @@ fn parse_npm_package_platform_fields_accept_scalar_strings() {
                     "integrity": "sha512-native",
                     "cpu": "arm",
                     "os": "linux",
-                    "libc": "glibc"
+                    "libc": [null]
                 }
             }
         }"#;
@@ -1921,18 +1925,30 @@ fn parse_npm_package_platform_fields_accept_scalar_strings() {
 
     let graph = parse(tmp.path()).unwrap();
     let pkg = &graph.packages["sass-embedded-linux-arm@1.99.0"];
-    assert_eq!(
-        pkg.os.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["linux"]
+    assert_eq!(pkg.os.as_slice(), ["linux"]);
+    assert_eq!(pkg.cpu.as_slice(), ["arm"]);
+    assert!(
+        pkg.libc.is_empty(),
+        "a null entry names no libc: {:?}",
+        pkg.libc
     );
-    assert_eq!(
-        pkg.cpu.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["arm"]
-    );
-    assert_eq!(
-        pkg.libc.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["glibc"]
-    );
+
+    let manifest = aube_manifest::PackageJson {
+        name: Some("scalar-platform-root".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: [("sass-embedded-linux-arm".to_string(), "1.99.0".to_string())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.path()).unwrap()).unwrap();
+    let entry = &json["packages"]["node_modules/sass-embedded-linux-arm"];
+    assert_eq!(entry["cpu"], "arm", "entry: {entry}");
+    assert_eq!(entry["os"], "linux", "entry: {entry}");
+    assert_eq!(entry["libc"], serde_json::json!([null]), "entry: {entry}");
 }
 
 #[test]
@@ -3549,27 +3565,32 @@ fn test_parse_license_all_shapes() {
 
     let graph = parse(tmp.path()).unwrap();
     assert_eq!(
-        graph.packages["string-license@1.0.0"].license.as_deref(),
+        graph.packages["string-license@1.0.0"].license.summary(),
         Some("MIT"),
     );
     assert_eq!(
-        graph.packages["object-license@1.0.0"].license.as_deref(),
+        graph.packages["object-license@1.0.0"].license.summary(),
         Some("ISC"),
     );
-    // Array form: aube collapses to the first license type.
+    // A list names its first license and is kept whole, as npm copies it.
+    let array = &graph.packages["array-license@1.0.0"].license;
+    assert_eq!(array.summary(), Some("Public Domain"));
     assert_eq!(
-        graph.packages["array-license@1.0.0"].license.as_deref(),
-        Some("Public Domain"),
+        array
+            .declared()
+            .and_then(|list| list.as_array())
+            .map(Vec::len),
+        Some(2)
     );
     // Mixed array (bare string + object): first element is a
     // string, so its value is the license.
     assert_eq!(
         graph.packages["mixed-array-license@1.0.0"]
             .license
-            .as_deref(),
+            .summary(),
         Some("MIT"),
     );
-    assert!(graph.packages["no-license@1.0.0"].license.is_none());
+    assert!(graph.packages["no-license@1.0.0"].license.is_unset());
 }
 
 /// A multi-member `workspaces` monorepo resolved fresh from package.json
@@ -3806,6 +3827,273 @@ fn test_roundtrip_preserves_npm_verbatim_meta_fields() {
     );
     assert_eq!(addon2.bundled_dependencies, vec!["inner".to_string()]);
     assert!(reparsed.packages["inner@2.0.0"].in_bundle);
+}
+
+/// npm writes each package a dependency's tarball bundles as an entry of
+/// its own, at the path the tarball ships it below wherever the bundler
+/// sits, flagged `inBundle` and holding what npm reads from that package's
+/// own `package.json`; the bundler lists the bundled dependencies as it
+/// declares them. Expected entries from npm 11's lockfile for
+/// `request@2.12.0`, which bundles `form-data` and `mime`.
+#[test]
+fn npm_writes_a_bundle_below_its_bundler_as_the_tarball_ships_it() {
+    let manifest = |json: &str| aube_manifest::PackageJson::from_slice(json.as_bytes()).unwrap();
+    let dirs: BTreeMap<String, aube_manifest::PackageJson> = [
+        (
+            "form-data",
+            r#"{"name":"form-data","version":"0.0.3","description":"multipart","_id":"form-data@0.0.3",
+                "dependencies":{"async":"~0.1.9","combined-stream":"0.0.3","mime":"~1.2.2"},
+                "devDependencies":{"far":"0.0.1"},"engines":{"node":"*"}}"#,
+        ),
+        (
+            "form-data/node_modules/async",
+            r#"{"name":"async","version":"0.1.9","engines":{"node":"*"}}"#,
+        ),
+        (
+            "form-data/node_modules/combined-stream",
+            r#"{"name":"combined-stream","version":"0.0.3","dependencies":{"delayed-stream":"0.0.5"},"engines":{"node":"*"}}"#,
+        ),
+        (
+            "form-data/node_modules/combined-stream/node_modules/delayed-stream",
+            r#"{"name":"delayed-stream","version":"0.0.5","engines":{"node":">=0.4.0"}}"#,
+        ),
+        (
+            "mime",
+            r#"{"name":"mime","version":"1.2.7","engines":{"node":"*"}}"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(path, json)| (path.to_string(), manifest(json)))
+    .collect();
+
+    let mut request = LockedPackage {
+        name: "request".to_string(),
+        version: "2.12.0".to_string(),
+        integrity: Some("sha512-request".to_string()),
+        dep_path: "request@2.12.0".to_string(),
+        bundled_dependencies: vec!["form-data".to_string(), "mime".to_string()],
+        declared_dependencies: [
+            ("form-data".to_string(), "~0.0.3".to_string()),
+            ("mime".to_string(), "~1.2.7".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    request.bundled_packages = read_bundle(&request, &dirs);
+    let mut graph = LockfileGraph::default();
+    graph.packages.insert("request@2.12.0".to_string(), request);
+    graph.packages.insert(
+        "version@0.1.2".to_string(),
+        LockedPackage {
+            name: "version".to_string(),
+            version: "0.1.2".to_string(),
+            integrity: Some("sha512-version".to_string()),
+            dep_path: "version@0.1.2".to_string(),
+            dependencies: [("request".to_string(), "2.12.0".to_string())]
+                .into_iter()
+                .collect(),
+            declared_dependencies: [("request".to_string(), "2.12.0".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    );
+    graph.importers.insert(
+        ".".to_string(),
+        vec![DirectDep {
+            name: "version".to_string(),
+            dep_path: "version@0.1.2".to_string(),
+            dep_type: DepType::Production,
+            specifier: Some("0.1.2".to_string()),
+        }],
+    );
+    let root = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: [("version".to_string(), "0.1.2".to_string())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &root).unwrap();
+    let body = std::fs::read_to_string(out.path()).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+    let request = &json["packages"]["node_modules/request"];
+    assert_eq!(
+        request["bundleDependencies"],
+        serde_json::json!(["form-data", "mime"]),
+        "{request}"
+    );
+    assert_eq!(
+        request["dependencies"],
+        serde_json::json!({ "form-data": "~0.0.3", "mime": "~1.2.7" }),
+        "the bundler lists its bundled dependencies: {request}"
+    );
+    let bundle: serde_json::Map<String, serde_json::Value> = json["packages"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path.starts_with("node_modules/request/"))
+        .map(|(path, entry)| (path.clone(), entry.clone()))
+        .collect();
+    let expected = serde_json::json!({
+        "node_modules/request/node_modules/form-data": {
+            "version": "0.0.3",
+            "inBundle": true,
+            "dependencies": { "async": "~0.1.9", "combined-stream": "0.0.3", "mime": "~1.2.2" },
+            "engines": { "node": "*" }
+        },
+        "node_modules/request/node_modules/form-data/node_modules/async": {
+            "version": "0.1.9",
+            "inBundle": true,
+            "engines": { "node": "*" }
+        },
+        "node_modules/request/node_modules/form-data/node_modules/combined-stream": {
+            "version": "0.0.3",
+            "inBundle": true,
+            "dependencies": { "delayed-stream": "0.0.5" },
+            "engines": { "node": "*" }
+        },
+        "node_modules/request/node_modules/form-data/node_modules/combined-stream/node_modules/delayed-stream": {
+            "version": "0.0.5",
+            "inBundle": true,
+            "engines": { "node": ">=0.4.0" }
+        },
+        "node_modules/request/node_modules/mime": {
+            "version": "1.2.7",
+            "inBundle": true,
+            "engines": { "node": "*" }
+        }
+    });
+    assert_eq!(
+        serde_json::Value::Object(bundle),
+        expected,
+        "bundle entries in:\n{body}"
+    );
+    assert!(
+        body.contains(
+            "\"node_modules/request/node_modules/mime\": {\n      \"version\": \"1.2.7\",\n      \"inBundle\": true,\n      \"engines\": {"
+        ),
+        "npm's key order for a bundled entry:\n{body}"
+    );
+    assert!(
+        !json["packages"]
+            .as_object()
+            .unwrap()
+            .contains_key("node_modules/mime"),
+        "a bundled package is not placed in the tree as well:\n{body}"
+    );
+}
+
+/// When the tree holds a package as itself and a dependency's tarball also
+/// ships it, the package is the tree's copy, with its own `resolved` and
+/// `integrity`, whichever path sorts first (`big/node_modules/ms` sorts
+/// ahead of `ms`).
+#[test]
+fn the_trees_own_copy_is_the_package_not_the_one_a_tarball_ships() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "big": "1.0.0", "ms": "2.1.3" } },
+            "node_modules/big": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/big/-/big-1.0.0.tgz",
+                "integrity": "sha512-big",
+                "bundleDependencies": ["ms"],
+                "dependencies": { "ms": "2.1.3" }
+            },
+            "node_modules/big/node_modules/ms": { "version": "2.1.3", "inBundle": true },
+            "node_modules/ms": {
+                "version": "2.1.3",
+                "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+                "integrity": "sha512-ms"
+            }
+        }
+    }"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let graph = parse(tmp.path()).unwrap();
+    let ms = &graph.packages["ms@2.1.3"];
+    assert_eq!(ms.integrity.as_deref(), Some("sha512-ms"), "{ms:?}");
+    assert!(!ms.in_bundle, "{ms:?}");
+}
+
+/// A re-resolve that adds a package some dependency's tarball also ships
+/// places that package in the tree as itself; npm flags only the shipped
+/// copy `inBundle`.
+#[test]
+fn a_package_added_beside_a_shipped_copy_is_not_in_the_bundle() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "big": "1.0.0" } },
+            "node_modules/big": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/big/-/big-1.0.0.tgz",
+                "integrity": "sha512-big",
+                "bundleDependencies": ["ms"],
+                "dependencies": { "ms": "2.1.3" }
+            },
+            "node_modules/big/node_modules/ms": { "version": "2.1.3", "inBundle": true }
+        }
+    }"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let prior = parse(tmp.path()).unwrap();
+
+    let mut graph = prior.clone();
+    graph.packages.insert(
+        "ms@2.1.3".to_string(),
+        LockedPackage {
+            name: "ms".to_string(),
+            version: "2.1.3".to_string(),
+            integrity: Some("sha512-ms".to_string()),
+            dep_path: "ms@2.1.3".to_string(),
+            ..Default::default()
+        },
+    );
+    graph.importers.get_mut(".").unwrap().push(DirectDep {
+        name: "ms".to_string(),
+        dep_path: "ms@2.1.3".to_string(),
+        dep_type: DepType::Production,
+        specifier: Some("2.1.3".to_string()),
+    });
+    graph.overlay_metadata_from(&prior);
+    assert!(!graph.packages["ms@2.1.3"].in_bundle);
+
+    let manifest = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: [
+            ("big".to_string(), "1.0.0".to_string()),
+            ("ms".to_string(), "2.1.3".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let body = std::fs::read_to_string(out.path()).unwrap();
+    let packages = &serde_json::from_str::<serde_json::Value>(&body).unwrap()["packages"];
+    assert!(
+        packages["node_modules/ms"].get("inBundle").is_none(),
+        "{body}"
+    );
+    assert_eq!(
+        packages["node_modules/big/node_modules/ms"],
+        serde_json::json!({ "version": "2.1.3", "inBundle": true }),
+        "{body}"
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -5743,6 +6031,30 @@ fn test_write_keeps_funding_and_engines_as_declared() {
     assert_writes_native_npm(&path, &manifest);
 }
 
+/// `npm-native-bundle-collide.json` and `npm-native-bundle-dev.json`, written
+/// by npm 11.19.0: `request@2.12.0` ships `form-data` (with its own nested
+/// bundle) and `mime` in its tarball, and npm records each where it ships,
+/// below `request`. In the first the project also depends on `mime@1.2.7`,
+/// which the tree holds as itself beside the shipped copy; in the second
+/// `request` is a dev dependency, so its bundle is too, and `awf` declares
+/// `"os": "darwin"`, which npm keeps a string.
+#[test]
+fn test_write_keeps_bundles_below_their_bundlers_as_npm_does() {
+    for (fixture, manifest) in [
+        (
+            "npm-native-bundle-collide.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"version":"0.1.2","mime":"1.2.7"}}"#,
+        ),
+        (
+            "npm-native-bundle-dev.json",
+            r#"{"name":"app","version":"1.0.0","devDependencies":{"version":"0.1.2"},"optionalDependencies":{"awf":"0.2.4"}}"#,
+        ),
+    ] {
+        let (_tmp, path, manifest) = file_link_project(fixture, &[(".", manifest)]);
+        assert_writes_native_npm(&path, &manifest);
+    }
+}
+
 /// `npm-native-manifest-metadata.json`, written by npm 11.20.0: the root, a
 /// workspace member and a `file:` directory each get the same fields copied
 /// from their `package.json`, `funding` and `engines` in every shape.
@@ -5766,6 +6078,193 @@ fn test_write_copies_a_directory_package_s_metadata_as_npm_does() {
         ],
     );
     assert_writes_native_npm(&path, &manifest);
+}
+
+/// A re-resolve whose packuments lacked them keeps the license list and the
+/// `NpmOnly` fields the prior lockfile recorded for the same package.
+#[test]
+fn overlay_keeps_what_only_npm_records() {
+    let license: aube_manifest::License =
+        serde_json::from_value(serde_json::json!(["MIT", "BSD"])).unwrap();
+    let npm_only: aube_manifest::NpmOnly =
+        serde_json::from_value(serde_json::json!({"workspaces": ["packages/*"]})).unwrap();
+    let mut prior = LockfileGraph::default();
+    prior.packages.insert(
+        "full@1.0.0".to_string(),
+        LockedPackage {
+            name: "full".to_string(),
+            version: "1.0.0".to_string(),
+            dep_path: "full@1.0.0".to_string(),
+            license: license.clone(),
+            npm_only: npm_only.clone(),
+            ..Default::default()
+        },
+    );
+    let mut graph = prior.clone();
+    let fresh = graph.packages.get_mut("full@1.0.0").unwrap();
+    fresh.license = Default::default();
+    fresh.npm_only = Default::default();
+    graph.overlay_metadata_from(&prior);
+    assert_eq!(graph.packages["full@1.0.0"].license, license);
+    assert_eq!(graph.packages["full@1.0.0"].npm_only, npm_only);
+}
+
+/// Arborist's `pkgMetaKeys` (`shrinkwrap.js`), `_integrity` written as
+/// `integrity`: what npm copies from a package's manifest into its entry.
+const NPM_PKG_META_KEYS: [&str; 18] = [
+    "version",
+    "dependencies",
+    "peerDependencies",
+    "peerDependenciesMeta",
+    "optionalDependencies",
+    "bundleDependencies",
+    "acceptDependencies",
+    "funding",
+    "engines",
+    "os",
+    "cpu",
+    "libc",
+    "integrity",
+    "license",
+    "hasInstallScript",
+    "bin",
+    "deprecated",
+    "workspaces",
+];
+
+/// A registry package declaring every field npm copies keeps each one, as
+/// declared, through a rewrite of npm's lockfile and a write from nothing,
+/// and the root gets every one its `package.json` declares (bar
+/// `integrity`, which a directory has none of, and `bundleDependencies`,
+/// not written for the root yet).
+#[test]
+fn test_write_copies_every_field_npm_copies_from_a_manifest() {
+    let mut declared = serde_json::json!({
+        "funding": [{"url": "https://example.com/a"}, "https://example.com/b"],
+        "engines": {"node": ">=18"},
+        "os": "linux",
+        "cpu": ["x64"],
+        "libc": ["glibc"],
+        "license": [{"type": "BSD", "url": "https://example.com/BSD"}, "MIT"],
+        "deprecated": "use other",
+        "peerDependencies": {"peer": "*"},
+        "peerDependenciesMeta": {"peer": {"optional": false}, "meta-only": {"optional": true}}
+    });
+    for key in aube_manifest::NpmOnly::KEYS {
+        declared[key] = serde_json::json!([format!("{key}/*")]);
+    }
+    let mut full = declared.as_object().unwrap().clone();
+    for (key, value) in [
+        ("version", serde_json::json!("1.0.0")),
+        (
+            "resolved",
+            serde_json::json!("https://registry.npmjs.org/full/-/full-1.0.0.tgz"),
+        ),
+        ("integrity", serde_json::json!("sha512-full")),
+        (
+            "dependencies",
+            serde_json::json!({"bundled": "^1.0.0", "dep": "^1.0.0"}),
+        ),
+        ("optionalDependencies", serde_json::json!({"opt": "^1.0.0"})),
+        ("bundleDependencies", serde_json::json!(["bundled"])),
+        ("hasInstallScript", serde_json::json!(true)),
+        ("bin", serde_json::json!({"full": "cli.js"})),
+    ] {
+        full.insert(key.to_string(), value);
+    }
+    let registry = |name: &str| {
+        serde_json::json!({
+            "version": "1.0.0",
+            "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+            "integrity": format!("sha512-{name}")
+        })
+    };
+    let mut opt = registry("opt");
+    opt["optional"] = serde_json::json!(true);
+    let mut peer = registry("peer");
+    peer["peer"] = serde_json::json!(true);
+    let lockfile = serde_json::json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {"name": "app", "version": "1.0.0", "dependencies": {"full": "1.0.0"}},
+            "node_modules/full": full,
+            "node_modules/full/node_modules/bundled": {"version": "1.0.0", "inBundle": true},
+            "node_modules/dep": registry("dep"),
+            "node_modules/opt": opt,
+            "node_modules/peer": peer
+        }
+    });
+    let mut root = declared.as_object().unwrap().clone();
+    root.insert("name".into(), "app".into());
+    root.insert("version".into(), "1.0.0".into());
+    root.insert("dependencies".into(), serde_json::json!({"full": "1.0.0"}));
+    root.insert(
+        "optionalDependencies".into(),
+        serde_json::json!({"opt": "1.0.0"}),
+    );
+    root.insert("bin".into(), serde_json::json!({"app": "cli.js"}));
+    root.insert(
+        "scripts".into(),
+        serde_json::json!({"postinstall": "node setup.js"}),
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    std::fs::write(
+        tmp.path().join("package.json"),
+        serde_json::to_string(&root).unwrap(),
+    )
+    .unwrap();
+    let manifest = aube_manifest::PackageJson::from_path(&tmp.path().join("package.json")).unwrap();
+    std::fs::write(&path, serde_json::to_string(&lockfile).unwrap()).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+
+    for fresh in [false, true] {
+        let graph = if fresh {
+            // A resolve lists a peer named only in `peerDependenciesMeta`
+            // with a `*` range, as pnpm records it.
+            let mut graph = as_resolved(&graph);
+            let full = graph.packages.get_mut("full@1.0.0").unwrap();
+            full.peer_dependencies
+                .insert("meta-only".to_string(), "*".to_string());
+            full.meta_only_peers.insert("meta-only".to_string());
+            graph
+        } else {
+            graph.clone()
+        };
+        write(&path, &graph, &manifest).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = &written["packages"]["node_modules/full"];
+        for key in NPM_PKG_META_KEYS {
+            assert!(
+                entry.get(key).is_some(),
+                "registry entry lost `{key}` (fresh write: {fresh}): {entry}"
+            );
+        }
+        assert_eq!(
+            entry, &lockfile["packages"]["node_modules/full"],
+            "fresh write: {fresh}"
+        );
+        let root_entry = &written["packages"][""];
+        for key in NPM_PKG_META_KEYS {
+            if key != "integrity" && key != "bundleDependencies" {
+                assert!(
+                    root_entry.get(key).is_some(),
+                    "root entry lost `{key}` (fresh write: {fresh}): {root_entry}"
+                );
+            }
+        }
+        for (key, value) in declared.as_object().unwrap() {
+            assert_eq!(
+                &root_entry[key], value,
+                "root `{key}` (fresh write: {fresh})"
+            );
+        }
+    }
 }
 
 fn assert_writes_native_npm(path: &Path, manifest: &aube_manifest::PackageJson) {

@@ -1,15 +1,20 @@
-//! `engines` and `funding` as a package declares them.
+//! Manifest fields as a package declares them: `engines`, `funding`, `os`,
+//! `cpu`, `libc`, `license`, and the ones only npm reads ([`NpmOnly`]).
 //!
-//! npm copies both into every `package-lock.json` entry verbatim
+//! npm copies each into every `package-lock.json` entry verbatim
 //! (`@npmcli/arborist` `metaFieldFromPkg`), so the legacy array
-//! `"engines": ["node >= 0.8.0"]` and a `funding` array of several
-//! sponsors are lockfile content, not noise to normalize away. One parse
-//! keeps the declared value for the npm lockfile and offers the narrower
-//! view everything else reads: an engine check or the pnpm writer wants
-//! only the string entries of the object form.
+//! `"engines": ["node >= 0.8.0"]`, a `funding` array of several sponsors,
+//! `"os": "darwin"` and a list of licenses are lockfile content, not noise
+//! to normalize away. One parse keeps the declared value for the npm
+//! lockfile and offers the narrower view everything else reads: an engine
+//! check or the pnpm writer wants only the string entries of the object
+//! form, a platform check only the string entries of a list, a license
+//! report one license.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
+use smallvec::SmallVec;
+use std::borrow::Cow;
 
 /// `engines` as declared. The string entries of the object form are the
 /// engine ranges ([`Engines::get`], [`Engines::iter`]); any other shape is
@@ -112,6 +117,259 @@ impl Serialize for Funding {
     }
 }
 
+/// `os`, `cpu` or `libc` as declared. A platform check reads the string
+/// entries (a bare string is a list of one, and anything that is not a
+/// string constrains nothing); the npm lockfile copies the declared value.
+///
+/// Most packages declare zero or one entry, so two inline slots keep the
+/// list off the heap, and the declared value is stored only where it is
+/// not simply that list as an array.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Platform {
+    entries: SmallVec<[String; 2]>,
+    /// A bare string, or an array holding something besides strings.
+    other: Option<Box<Value>>,
+}
+
+impl Platform {
+    /// The value npm writes, `None` where it writes nothing.
+    pub fn declared(&self) -> Option<Cow<'_, Value>> {
+        match &self.other {
+            Some(value) => Some(Cow::Borrowed(value)),
+            None if self.entries.is_empty() => None,
+            None => Some(Cow::Owned(self.entries.to_vec().into())),
+        }
+    }
+
+    pub fn is_unset(&self) -> bool {
+        self.other.is_none() && self.entries.is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[String] {
+        &self.entries
+    }
+
+    /// Append an entry; the value is a list from then on.
+    pub fn push(&mut self, entry: String) {
+        self.other = None;
+        self.entries.push(entry);
+    }
+
+    fn from_declared(value: Value) -> Self {
+        let Some(value) = recorded(value) else {
+            return Self::default();
+        };
+        match value {
+            Value::Array(items) if items.iter().all(Value::is_string) => items
+                .into_iter()
+                .filter_map(|item| match item {
+                    Value::String(entry) => Some(entry),
+                    _ => None,
+                })
+                .collect(),
+            other => Self {
+                entries: match &other {
+                    Value::String(entry) => [entry.clone()].into_iter().collect(),
+                    Value::Array(items) => items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect(),
+                    _ => SmallVec::new(),
+                },
+                other: Some(Box::new(other)),
+            },
+        }
+    }
+}
+
+/// The entries, as a platform warning names them.
+impl std::fmt::Debug for Platform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(&self.entries).finish()
+    }
+}
+
+impl std::ops::Deref for Platform {
+    type Target = [String];
+
+    fn deref(&self) -> &[String] {
+        &self.entries
+    }
+}
+
+impl<'a> IntoIterator for &'a Platform {
+    type Item = &'a String;
+    type IntoIter = std::slice::Iter<'a, String>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+impl FromIterator<String> for Platform {
+    fn from_iter<I: IntoIterator<Item = String>>(entries: I) -> Self {
+        Self {
+            entries: entries.into_iter().collect(),
+            other: None,
+        }
+    }
+}
+
+impl From<Vec<String>> for Platform {
+    fn from(entries: Vec<String>) -> Self {
+        entries.into_iter().collect()
+    }
+}
+
+impl<'de> Deserialize<'de> for Platform {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        Ok(Option::<Value>::deserialize(de)?
+            .map(Self::from_declared)
+            .unwrap_or_default())
+    }
+}
+
+impl Serialize for Platform {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.declared().serialize(serializer)
+    }
+}
+
+/// `license` as npm records it: the `type` of a `{"type": …, "url": …}`
+/// object, anything else as declared, so a list of licenses stays a list.
+/// [`License::summary`] is the one license a report names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct License(Option<Value>);
+
+impl License {
+    /// npm's record of a manifest's `license` field.
+    pub fn from_declared(value: Option<&Value>) -> Self {
+        Self(value.cloned().and_then(license_record))
+    }
+
+    /// The value npm writes, `None` where it writes nothing.
+    pub fn declared(&self) -> Option<&Value> {
+        self.0.as_ref()
+    }
+
+    pub fn is_unset(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The license a report names: the record when it is a string, else
+    /// the first entry of a list that is a string or a `{"type": …}`
+    /// object.
+    pub fn summary(&self) -> Option<&str> {
+        fn named(value: &Value) -> Option<&str> {
+            match value {
+                Value::String(name) => Some(name.as_str()),
+                Value::Object(map) => map.get("type")?.as_str(),
+                _ => None,
+            }
+            .filter(|name| !name.is_empty())
+        }
+        match self.0.as_ref()? {
+            Value::Array(items) => items.iter().find_map(named),
+            other => named(other),
+        }
+    }
+}
+
+impl From<&str> for License {
+    fn from(name: &str) -> Self {
+        Self::from_declared(Some(&Value::String(name.to_string())))
+    }
+}
+
+impl From<String> for License {
+    fn from(name: String) -> Self {
+        Self(recorded(Value::String(name)))
+    }
+}
+
+impl<'de> Deserialize<'de> for License {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        Ok(Self(
+            Option::<Value>::deserialize(de)?.and_then(license_record),
+        ))
+    }
+}
+
+impl Serialize for License {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+fn license_record(value: Value) -> Option<Value> {
+    if let Value::Object(map) = &value
+        && let Some(kind) = map.get("type").cloned().and_then(recorded)
+    {
+        return Some(kind);
+    }
+    recorded(value)
+}
+
+/// What npm's lockfile copies from a manifest that nothing else here reads
+/// (`workspaces`, `acceptDependencies`), as declared. A key added to
+/// [`NpmOnly::KEYS`] reaches every lockfile entry npm writes it in; the
+/// parsers that fill it test that they read every key.
+///
+/// Almost no published package declares one, so they sit behind one
+/// pointer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NpmOnly(Option<Box<[Option<Value>; NPM_ONLY_KEYS.len()]>>);
+
+const NPM_ONLY_KEYS: [&str; 2] = ["acceptDependencies", "workspaces"];
+
+impl NpmOnly {
+    /// The keys, as npm names them, in the order of Arborist's
+    /// `pkgMetaKeys`.
+    pub const KEYS: [&'static str; NPM_ONLY_KEYS.len()] = NPM_ONLY_KEYS;
+
+    /// npm's record of a manifest whose fields `field` reads.
+    pub fn from_manifest<'v>(field: impl Fn(&str) -> Option<&'v Value>) -> Self {
+        let values = Self::KEYS.map(|key| field(key).cloned().and_then(recorded));
+        Self(values.iter().any(Option::is_some).then(|| Box::new(values)))
+    }
+
+    /// The value npm writes for `key`, `None` where it writes nothing.
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        let index = Self::KEYS.iter().position(|known| *known == key)?;
+        self.0.as_ref()?[index].as_ref()
+    }
+
+    /// The keys npm writes, each with its value.
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, &Value)> {
+        self.0.iter().flat_map(|values| {
+            Self::KEYS
+                .iter()
+                .zip(values.iter())
+                .filter_map(|(key, value)| Some((*key, value.as_ref()?)))
+        })
+    }
+
+    pub fn is_unset(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+/// A map of the keys npm writes, so `#[serde(flatten)]` puts them beside a
+/// manifest's other fields.
+impl Serialize for NpmOnly {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.iter())
+    }
+}
+
+/// Reads [`NpmOnly::KEYS`] from a map and ignores every other key.
+impl<'de> Deserialize<'de> for NpmOnly {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let map = Option::<serde_json::Map<String, Value>>::deserialize(de)?.unwrap_or_default();
+        Ok(Self::from_manifest(|key| map.get(key)))
+    }
+}
+
 fn funding_record(value: Value) -> Option<Value> {
     recorded(match value {
         Value::String(url) if !url.is_empty() => Value::Object(
@@ -193,6 +451,89 @@ mod tests {
         assert_eq!(funding(declared.clone()).declared(), Some(&declared));
         let object = json!({"type": "github", "url": "https://example.com/c"});
         assert_eq!(funding(object.clone()).declared(), Some(&object));
+    }
+
+    #[test]
+    fn platform_keeps_the_declared_shape_and_checks_read_string_entries() {
+        let platform = |value: Value| -> Platform { serde_json::from_value(value).unwrap() };
+        for (declared, entries) in [
+            (json!("darwin"), vec!["darwin"]),
+            (json!(["linux", "darwin"]), vec!["linux", "darwin"]),
+            (json!([null]), vec![]),
+            (json!(["glibc", null]), vec!["glibc"]),
+        ] {
+            let parsed = platform(declared.clone());
+            assert_eq!(parsed.as_slice(), entries, "entries of {declared}");
+            assert_eq!(
+                parsed.declared().as_deref(),
+                Some(&declared),
+                "record of {declared}"
+            );
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), declared);
+        }
+        for empty in [json!(null), json!([]), json!("")] {
+            assert!(platform(empty.clone()).is_unset(), "{empty}");
+        }
+        let mut pushed = platform(json!("darwin"));
+        pushed.push("linux".to_string());
+        assert_eq!(
+            pushed.declared().as_deref(),
+            Some(&json!(["darwin", "linux"]))
+        );
+    }
+
+    #[test]
+    fn license_keeps_a_list_and_reads_a_type() {
+        let license = |value: Value| -> License { serde_json::from_value(value).unwrap() };
+        let list = json!([
+            {"type": "BSD", "url": "https://example.com/BSD"},
+            {"type": "MIT"}
+        ]);
+        for (declared, record, summary) in [
+            (json!("MIT"), Some(json!("MIT")), Some("MIT")),
+            (
+                json!({"type": "ISC", "url": "https://example.com/ISC"}),
+                Some(json!("ISC")),
+                Some("ISC"),
+            ),
+            (list.clone(), Some(list), Some("BSD")),
+            (
+                json!([null, "Apache-2.0"]),
+                Some(json!([null, "Apache-2.0"])),
+                Some("Apache-2.0"),
+            ),
+            (
+                json!({"url": "https://example.com/L"}),
+                Some(json!({"url": "https://example.com/L"})),
+                None,
+            ),
+            (json!({"type": ""}), Some(json!({"type": ""})), None),
+            (json!(""), None, None),
+            (json!(null), None, None),
+        ] {
+            let parsed = license(declared.clone());
+            assert_eq!(parsed.declared(), record.as_ref(), "record of {declared}");
+            assert_eq!(parsed.summary(), summary, "summary of {declared}");
+        }
+    }
+
+    #[test]
+    fn npm_only_keeps_what_npm_records_of_its_keys() {
+        let declared = json!({
+            "workspaces": ["packages/*"],
+            "acceptDependencies": {"a": "^2"},
+            "license": "MIT",
+            "dependencies": {"a": "^1"}
+        });
+        let parsed: NpmOnly = serde_json::from_value(declared).unwrap();
+        assert_eq!(parsed.get("workspaces"), Some(&json!(["packages/*"])));
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            json!({"acceptDependencies": {"a": "^2"}, "workspaces": ["packages/*"]})
+        );
+        let empty: NpmOnly = serde_json::from_value(json!({"workspaces": []})).unwrap();
+        assert!(empty.is_unset());
+        assert_eq!(serde_json::to_value(&empty).unwrap(), json!({}));
     }
 
     #[test]

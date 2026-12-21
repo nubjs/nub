@@ -46,8 +46,21 @@ fn ref_deprecated_string(v: &Value) -> Option<String> {
     }
 }
 
-fn ref_license_string(v: &Value) -> Option<String> {
-    match v {
+/// npm's `metaFieldFromPkg` for `license`: an object with a truthy `type`
+/// records that `type`; anything else is recorded like any field.
+fn ref_license_record(v: &Value) -> Option<Value> {
+    if let Some(kind) = v.get("type").filter(|_| v.is_object())
+        && let Some(kind) = ref_npm_record(kind, "type")
+    {
+        return Some(kind);
+    }
+    ref_npm_record(v, "license")
+}
+
+/// The one license a report names: a string record, or a list's first
+/// string or `{type}` entry.
+fn ref_license_summary(v: &Value) -> Option<String> {
+    let named = |v: &Value| match v {
         Value::String(s) if !s.is_empty() => Some(s.clone()),
         Value::Object(m) => m
             .get("type")
@@ -55,6 +68,10 @@ fn ref_license_string(v: &Value) -> Option<String> {
             .filter(|s| !s.is_empty())
             .map(String::from),
         _ => None,
+    };
+    match ref_license_record(v)? {
+        Value::Array(items) => items.iter().find_map(named),
+        other => named(&other),
     }
 }
 
@@ -254,9 +271,36 @@ proptest! {
     }
 
     #[test]
-    fn license_matches_reference(v in arb_json()) {
+    fn license_is_recorded_as_npm_records_it(v in arb_json()) {
         let parsed = parse_version_with("license", &v);
-        prop_assert_eq!(parsed.license, ref_license_string(&v));
+        prop_assert_eq!(parsed.license.declared().cloned(), ref_license_record(&v));
+        prop_assert_eq!(parsed.license.summary().map(String::from), ref_license_summary(&v));
+    }
+
+    #[test]
+    fn platform_is_recorded_as_npm_records_it(v in arb_json()) {
+        for key in ["os", "cpu", "libc"] {
+            let parsed = parse_version_with(key, &v);
+            let platform = match key {
+                "os" => &parsed.os,
+                "cpu" => &parsed.cpu,
+                _ => &parsed.libc,
+            };
+            prop_assert_eq!(
+                platform.declared().map(std::borrow::Cow::into_owned),
+                ref_npm_record(&v, key)
+            );
+        }
+    }
+
+    /// Every key only npm's lockfile reads is parsed, each as npm records
+    /// it.
+    #[test]
+    fn npm_only_keys_are_recorded_as_npm_records_them(v in arb_json()) {
+        for key in aube_registry::NpmOnly::KEYS {
+            let parsed = parse_version_with(key, &v);
+            prop_assert_eq!(parsed.npm_only.get(key).cloned(), ref_npm_record(&v, key));
+        }
     }
 
     #[test]

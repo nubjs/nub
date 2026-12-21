@@ -396,8 +396,12 @@ snapshots:
     );
 }
 
+/// pnpm copies `os`, `cpu` and `libc` from a package as declared, so
+/// `os: linux` stays a string and napi-rs's `libc: [null]` is kept; a
+/// rewrite writes them back that way, while platform checks read the string
+/// entries.
 #[test]
-fn parse_package_platform_fields_accept_scalar_strings() {
+fn package_platform_fields_keep_their_declared_shape_through_a_rewrite() {
     let dir = tempfile::tempdir().unwrap();
     let lockfile_path = dir.path().join("pnpm-lock.yaml");
     std::fs::write(
@@ -408,11 +412,20 @@ lockfileVersion: '9.0'
 importers:
   .:
     dependencies:
+      binding-win32:
+        specifier: 1.0.0
+        version: 1.0.0
       sass-embedded-linux-arm64:
         specifier: 1.99.0
         version: 1.99.0
 
 packages:
+  binding-win32@1.0.0:
+    resolution: {integrity: sha512-binding}
+    cpu: [x64]
+    os: [win32]
+    libc: [null]
+
   sass-embedded-linux-arm64@1.99.0:
     resolution: {integrity: sha512-native}
     engines: {node: '>=14.0.0'}
@@ -421,19 +434,46 @@ packages:
     libc: glibc
 
 snapshots:
+  binding-win32@1.0.0: {}
   sass-embedded-linux-arm64@1.99.0: {}
 "#,
     )
     .unwrap();
 
     let graph = parse(&lockfile_path).unwrap();
-    let pkg = graph
-        .packages
-        .get("sass-embedded-linux-arm64@1.99.0")
-        .unwrap();
-    assert_eq!(pkg.os.as_slice(), &["linux".to_string()]);
-    assert_eq!(pkg.cpu.as_slice(), &["arm64".to_string()]);
-    assert_eq!(pkg.libc.as_slice(), &["glibc".to_string()]);
+    let sass = &graph.packages["sass-embedded-linux-arm64@1.99.0"];
+    assert_eq!(sass.os.as_slice(), ["linux"]);
+    assert_eq!(sass.cpu.as_slice(), ["arm64"]);
+    assert_eq!(sass.libc.as_slice(), ["glibc"]);
+    let binding = &graph.packages["binding-win32@1.0.0"];
+    assert!(binding.libc.is_empty(), "{:?}", binding.libc);
+
+    let manifest = PackageJson {
+        name: Some("root".to_string()),
+        version: Some("0.0.0".to_string()),
+        dependencies: [
+            ("binding-win32".to_string(), "1.0.0".to_string()),
+            (
+                "sass-embedded-linux-arm64".to_string(),
+                "1.99.0".to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        ..PackageJson::default()
+    };
+    let out_path = dir.path().join("round-trip.yaml");
+    write(&out_path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&out_path).unwrap();
+    for expected in [
+        "    cpu: arm64\n    os: linux\n    libc: glibc\n",
+        "    cpu: [x64]\n    os: [win32]\n    libc: [null]\n",
+    ] {
+        assert!(
+            written.contains(expected),
+            "missing {expected:?} in:\n{written}"
+        );
+    }
 }
 
 #[test]

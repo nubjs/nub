@@ -32,6 +32,11 @@ struct Package {
     /// More files in the tarball, by path under `package/`. A file whose
     /// text starts with `#!` is executable.
     files: &'static [(&'static str, &'static str)],
+    /// Packages the tarball ships in its `node_modules`, as `path@version`
+    /// below it (`inner@1.0.0`, `inner/node_modules/deep@2.0.0`). Those at
+    /// the top are its `bundleDependencies`; each depends on those directly
+    /// below it and exports what the first of them exports, or its name.
+    bundled: &'static [&'static str],
 }
 
 fn split(spec: &str) -> (&str, &str) {
@@ -91,6 +96,38 @@ impl Registry {
             if !pkg.manifest.is_empty() {
                 let extra: Map<String, Value> = serde_json::from_str(pkg.manifest).unwrap();
                 manifest.as_object_mut().unwrap().extend(extra);
+            }
+            for spec in pkg.bundled {
+                let (path, version) = split(spec);
+                let nested = format!("{path}/node_modules/");
+                let below: Map<String, Value> = pkg
+                    .bundled
+                    .iter()
+                    .filter_map(|spec| {
+                        let (at, version) = split(spec);
+                        let name = at.strip_prefix(&nested)?;
+                        (!name.contains('/')).then(|| (name.to_string(), version.into()))
+                    })
+                    .collect();
+                let name = path.rsplit('/').next().unwrap();
+                let dir = src.join("node_modules").join(path);
+                std::fs::create_dir_all(&dir).unwrap();
+                let exports = match below.keys().next() {
+                    Some(dep) => format!("module.exports = require('{dep}');"),
+                    None => format!("module.exports = '{name}';"),
+                };
+                let bundled = json!({ "name": name, "version": version, "dependencies": below });
+                std::fs::write(dir.join("package.json"), bundled.to_string()).unwrap();
+                std::fs::write(dir.join("index.js"), exports).unwrap();
+            }
+            let bundle_dependencies: Vec<&str> = pkg
+                .bundled
+                .iter()
+                .map(|spec| split(spec).0)
+                .filter(|path| !path.contains('/'))
+                .collect();
+            if !bundle_dependencies.is_empty() {
+                manifest["bundleDependencies"] = bundle_dependencies.into();
             }
             std::fs::write(src.join("package.json"), manifest.to_string()).unwrap();
             std::fs::write(src.join("index.js"), pkg.source).unwrap();
@@ -1789,5 +1826,127 @@ fn a_binding_in_both_dependency_maps_with_no_matching_version_is_skipped() {
             locked,
             "{lockfile} must not change on a second resolve"
         );
+    }
+}
+
+/// npm lists what a dependency's tarball bundles as entries of their own, at
+/// the paths the tarball ships them below the bundler, which only the tarball
+/// can tell. A fresh install and a `--lockfile-only` resolve, which fetches
+/// nothing else, both write them, and the bundle is what gets installed.
+/// A fresh `package-lock.json` copies what npm copies from a registry
+/// package's manifest, each as declared: a list of licenses, `workspaces`,
+/// `acceptDependencies`, a peer's `{"optional": false}`, a legacy
+/// `engines` array, and `peerDependencies` without a peer named only in
+/// `peerDependenciesMeta`.
+#[test]
+fn a_fresh_package_lock_copies_what_npm_copies_from_a_registry_manifest() {
+    const DECLARED: &str = r#"{
+        "license": [{"type": "BSD", "url": "https://example.com/BSD"}, "MIT"],
+        "workspaces": ["packages/*"],
+        "acceptDependencies": {"peerpkg": "^2.0.0"},
+        "peerDependenciesMeta": {
+            "peerpkg": {"optional": false},
+            "supports-color": {"optional": true}
+        },
+        "engines": ["node >= 0.8.0"],
+        "funding": [{"url": "https://example.com/a"}, "https://example.com/b"],
+        "deprecated": "use another"
+    }"#;
+    let registry = Registry::start(&[
+        Package {
+            spec: "full@1.0.0",
+            peers: &["peerpkg@1.0.0"],
+            source: "module.exports = 'full';",
+            manifest: DECLARED,
+            ..Default::default()
+        },
+        Package {
+            spec: "peerpkg@1.0.0",
+            source: "module.exports = 'peerpkg';",
+            ..Default::default()
+        },
+    ]);
+    let declared: Map<String, Value> = serde_json::from_str(DECLARED).unwrap();
+    for args in [&["install"][..], &["install", "--lockfile-only"]] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "full": "1.0.0" },
+                "packageManager": "npm@11.6.2",
+            })
+            .to_string(),
+        );
+        project.nub(args);
+        let locked = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        let entry =
+            serde_json::from_str::<Value>(&locked).unwrap()["packages"]["node_modules/full"]
+                .clone();
+        for (key, value) in &declared {
+            assert_eq!(&entry[key], value, "nub {args:?} wrote `{key}`:\n{locked}");
+        }
+        assert_eq!(
+            entry["peerDependencies"],
+            json!({ "peerpkg": "1.0.0" }),
+            "nub {args:?} wrote:\n{locked}"
+        );
+    }
+}
+
+#[test]
+fn a_fresh_package_lock_lists_what_a_dependency_bundles() {
+    let registry = Registry::start(&[Package {
+        spec: "bundler@1.0.0",
+        dependencies: &["inner@1.0.0"],
+        bundled: &["inner@1.0.0", "inner/node_modules/deep@2.0.0"],
+        source: "module.exports = require('inner');",
+        ..Default::default()
+    }]);
+    let expected = json!({
+        "node_modules/bundler/node_modules/inner": {
+            "version": "1.0.0",
+            "inBundle": true,
+            "dependencies": { "deep": "2.0.0" },
+        },
+        "node_modules/bundler/node_modules/inner/node_modules/deep": {
+            "version": "2.0.0",
+            "inBundle": true,
+        },
+    });
+    for args in [&["install"][..], &["install", "--lockfile-only"]] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "bundler": "1.0.0" },
+                "packageManager": "npm@11.6.2",
+            })
+            .to_string(),
+        );
+        project.nub(args);
+        let locked = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        let packages = serde_json::from_str::<Value>(&locked).unwrap()["packages"].clone();
+        let bundle: Map<String, Value> = packages
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.starts_with("node_modules/bundler/"))
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect();
+        assert_eq!(
+            Value::Object(bundle),
+            expected,
+            "nub {args:?} wrote:\n{locked}"
+        );
+        assert_eq!(
+            packages["node_modules/bundler"]["bundleDependencies"],
+            json!(["inner"]),
+            "{locked}"
+        );
+        if args == ["install"] {
+            assert_eq!(project.load("bundler"), "deep");
+        }
     }
 }

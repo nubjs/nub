@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 /// trusted while the registry can be asked, and is refetched without
 /// validators: a 304 carries no body, so revalidating would keep the old
 /// parse for as long as the registry's copy is unchanged. `--offline` still
-/// serves it, after anything current. 2: `funding` and `engines` as
-/// declared.
+/// serves it, after anything current. 2: `funding`, `engines`, `license`
+/// and `os`/`cpu`/`libc` as declared, and npm's `workspaces` and
+/// `acceptDependencies`.
 pub(super) const PACKUMENT_CACHE_FORMAT: u32 = 2;
 
 /// Disk-cached packument with revalidation metadata.

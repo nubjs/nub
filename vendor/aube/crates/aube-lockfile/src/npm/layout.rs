@@ -200,6 +200,11 @@ pub(crate) fn build_hoist_tree_reserving(
         };
         let mut child_entries: Vec<(String, String)> = Vec::new();
         for (child_name, child_value) in &pkg.dependencies {
+            // The copy its tarball ships meets a bundled dependency, so
+            // nothing is placed for it here.
+            if pkg.bundled_dependencies.contains(child_name) {
+                continue;
+            }
             let child_key = child_canonical_key(child_name, child_value);
             if !canonical.contains_key(&child_key) {
                 continue;
@@ -267,6 +272,9 @@ fn reachable_canonical_keys(
             continue;
         };
         for (child_name, child_value) in &pkg.dependencies {
+            if pkg.bundled_dependencies.contains(child_name) {
+                continue;
+            }
             let child_key = child_canonical_key(child_name, child_value);
             if canonical.contains_key(&child_key) && reachable.insert(child_key.clone()) {
                 queue.push_back(child_key);

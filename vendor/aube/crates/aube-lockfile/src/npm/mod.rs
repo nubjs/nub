@@ -14,12 +14,14 @@
 //!
 //! v1 lockfiles (npm 5-6, uses nested `dependencies` tree) are rejected.
 
+mod bundle;
 mod layout;
 mod raw;
 mod read;
 mod source;
 mod write;
 
+pub use bundle::read_bundle;
 pub(crate) use layout::{
     build_hoist_tree, build_hoist_tree_reserving, canonical_key_from_dep_path, child_canonical_key,
     dep_path_tail, dep_value_as_version, segments_to_install_path,
