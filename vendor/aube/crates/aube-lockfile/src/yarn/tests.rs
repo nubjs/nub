@@ -2244,6 +2244,41 @@ fn test_parse_berry_applies_root_resolution_to_direct_dep() {
     assert_eq!(dep.dep_path, "@types/node@18.19.130");
 }
 
+/// An npm/pnpm `overrides` key is not yarn's to read, so the yarn
+/// `resolutions` matcher declines it and the reader falls back to the
+/// shared override rules to find the block keyed by the override's value.
+#[test]
+fn berry_finds_a_dependency_under_the_range_an_override_rewrote() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"semver@npm:7.6.0":
+  version: 7.6.0
+  resolution: "semver@npm:7.6.0"
+  checksum: 10c0/abcdef
+  languageName: node
+  linkType: hard
+"#;
+    std::fs::write(tmp.path(), content).unwrap();
+
+    let mut manifest = make_manifest(&[("semver", "^7.0.0")], &[]);
+    manifest.extra.insert(
+        "overrides".to_string(),
+        serde_json::json!({ "semver@^7": "7.6.0" }),
+    );
+
+    let graph = parse(tmp.path(), &manifest).unwrap();
+
+    let root = graph.importers.get(".").unwrap();
+    let dep = root
+        .iter()
+        .find(|d| d.name == "semver")
+        .expect("semver must resolve through the override's range");
+    assert_eq!(dep.dep_path, "semver@7.6.0");
+}
+
 /// A root `resolutions` pin rewrites a TRANSITIVE descriptor's block key
 /// too, not just a direct dep's: `resolutions: {"picomatch@^2.3.1":
 /// "2.3.2"}` makes yarn key the block `picomatch@npm:2.3.2`, while
