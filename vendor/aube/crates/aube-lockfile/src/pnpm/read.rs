@@ -1592,7 +1592,8 @@ fn bundled_dependencies(
         Some(declared) => {
             let names = match declared {
                 aube_manifest::BundledDependencies::List(names) => names.clone(),
-                aube_manifest::BundledDependencies::All(_) => Vec::new(),
+                aube_manifest::BundledDependencies::All(_)
+                | aube_manifest::BundledDependencies::Every(_) => Vec::new(),
             };
             (names, BundledDeclaration::of(Some(declared)))
         }

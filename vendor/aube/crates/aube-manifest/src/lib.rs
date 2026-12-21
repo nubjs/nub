@@ -64,6 +64,24 @@ where
     })
 }
 
+/// [`deps_tolerant`] in the order the map declares its entries.
+fn deps_tolerant_ordered<'de, D>(de: D) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value: Option<serde_json::Value> = Option::deserialize(de)?;
+    Ok(match value {
+        Some(serde_json::Value::Object(m)) => m
+            .into_iter()
+            .filter_map(|(k, v)| match v {
+                serde_json::Value::String(s) => Some((k, s)),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateConfig {
@@ -193,11 +211,12 @@ pub struct PackageJson {
 /// doesn't trip serde's duplicate field check the way `#[serde(alias)]`
 /// does. The canonical spelling wins on merge.
 ///
-/// **Maintenance invariant:** every non-`bundled_dependencies` field
-/// here must mirror its counterpart on [`PackageJson`] *byte-for-byte*
-/// in serde attributes (`rename`, `deserialize_with`, `default`,
-/// `flatten`, etc.). The `From` impl below catches missing fields at
-/// compile time, but **attribute drift is silent** — e.g. forgetting
+/// **Maintenance invariant:** every field but `bundled_dependencies` and
+/// `dependencies` (read in declared order) here must mirror its
+/// counterpart on [`PackageJson`] *byte-for-byte* in serde attributes
+/// (`rename`, `deserialize_with`, `default`, `flatten`, etc.). The `From`
+/// impl below catches missing fields at compile time, but **attribute
+/// drift is silent** — e.g. forgetting
 /// `deserialize_with = "deps_tolerant"` here would make the deserialize
 /// path strict on dep-map shapes the public type silently tolerates.
 /// When adding or modifying a field on `PackageJson`, update this
@@ -207,8 +226,9 @@ pub struct PackageJson {
 struct PackageJsonRaw {
     name: Option<String>,
     version: Option<String>,
-    #[serde(default, deserialize_with = "deps_tolerant")]
-    dependencies: BTreeMap<String, String>,
+    /// In declared order, for [`BundledDependencies::Every`].
+    #[serde(default, deserialize_with = "deps_tolerant_ordered")]
+    dependencies: Vec<(String, String)>,
     #[serde(default, deserialize_with = "deps_tolerant")]
     dev_dependencies: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "deps_tolerant")]
@@ -235,15 +255,25 @@ struct PackageJsonRaw {
 
 impl From<PackageJsonRaw> for PackageJson {
     fn from(raw: PackageJsonRaw) -> Self {
+        let bundled_dependencies = match raw.bundled_dependencies.or(raw.bundle_dependencies_alias)
+        {
+            Some(BundledDependencies::All(true)) => Some(BundledDependencies::Every(
+                raw.dependencies
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            )),
+            other => other,
+        };
         Self {
             name: raw.name,
             version: raw.version,
-            dependencies: raw.dependencies,
+            dependencies: raw.dependencies.into_iter().collect(),
             dev_dependencies: raw.dev_dependencies,
             peer_dependencies: raw.peer_dependencies,
             optional_dependencies: raw.optional_dependencies,
             update_config: raw.update_config,
-            bundled_dependencies: raw.bundled_dependencies.or(raw.bundle_dependencies_alias),
+            bundled_dependencies,
             scripts: raw.scripts,
             engines: raw.engines,
             dev_engines: raw.dev_engines,
@@ -262,6 +292,15 @@ impl From<PackageJsonRaw> for PackageJson {
 pub enum BundledDependencies {
     List(Vec<String>),
     All(bool),
+    /// `true` read from a [`PackageJson`], with the names its `dependencies`
+    /// declare in their declared order: npm's lockfile lists them so. Written
+    /// back as `true`.
+    #[serde(skip_deserializing, serialize_with = "serialize_true")]
+    Every(Vec<String>),
+}
+
+fn serialize_true<S: serde::Serializer>(_: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(true)
 }
 
 impl BundledDependencies {
@@ -273,6 +312,20 @@ impl BundledDependencies {
             BundledDependencies::List(v) => v.iter().map(String::as_str).collect(),
             BundledDependencies::All(true) => dependencies.keys().map(String::as_str).collect(),
             BundledDependencies::All(false) => Vec::new(),
+            BundledDependencies::Every(order) => {
+                let mut names: Vec<&str> = order
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| dependencies.contains_key(*name))
+                    .collect();
+                names.extend(
+                    dependencies
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|name| !order.iter().any(|declared| declared == name)),
+                );
+                names
+            }
         }
     }
 }
@@ -2339,16 +2392,21 @@ mod tests {
         assert_eq!(names, vec!["canonical"]);
     }
 
+    /// In the order `dependencies` declares them, which npm's lockfile lists.
     #[test]
     fn bundle_true_means_all_production_deps() {
         let p =
-            parse(r#"{"name":"x","dependencies":{"a":"1","b":"2"},"bundledDependencies":true}"#);
+            parse(r#"{"name":"x","dependencies":{"b":"2","a":"1"},"bundledDependencies":true}"#);
         let names = p
             .bundled_dependencies
             .as_ref()
             .unwrap()
             .names(&p.dependencies);
-        assert_eq!(names, vec!["a", "b"]);
+        assert_eq!(names, vec!["b", "a"]);
+        assert_eq!(
+            serde_json::to_value(&p).unwrap()["bundledDependencies"],
+            serde_json::json!(true)
+        );
     }
 
     #[test]

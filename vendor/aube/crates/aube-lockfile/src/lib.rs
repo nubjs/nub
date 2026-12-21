@@ -624,7 +624,10 @@ pub enum BundledDeclaration {
 impl BundledDeclaration {
     pub fn of(declared: Option<&aube_manifest::BundledDependencies>) -> Self {
         match declared {
-            Some(aube_manifest::BundledDependencies::All(true)) => Self::All,
+            Some(
+                aube_manifest::BundledDependencies::All(true)
+                | aube_manifest::BundledDependencies::Every(_),
+            ) => Self::All,
             Some(aube_manifest::BundledDependencies::List(names)) if names.is_empty() => {
                 Self::Empty
             }
