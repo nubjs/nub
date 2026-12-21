@@ -301,14 +301,7 @@ impl Pnpmfiles {
         if !hooked {
             return None;
         }
-        aube_lockfile::pnpm::pnpmfile_checksum(&self.local)
-            .map_err(|e| {
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
-                    "failed to read a pnpmfile for checksum: {e}"
-                )
-            })
-            .ok()
+        hash_off_worker(self.local.clone()).await
     }
 
     /// The order pnpm runs them in: global first, so a project's hooks land
@@ -1331,6 +1324,29 @@ loadPnpmfile(process.env.AUBE_PNPMFILE)
   });
 "#;
 
+/// `pnpmfile_checksum` on a blocking thread, since it reads with std I/O.
+async fn hash_off_worker(files: Vec<PathBuf>) -> Option<String> {
+    let hashed =
+        tokio::task::spawn_blocking(move || aube_lockfile::pnpm::pnpmfile_checksum(&files)).await;
+    match hashed {
+        Ok(Ok(sum)) => Some(sum),
+        Ok(Err(e)) => {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
+                "failed to read a pnpmfile for checksum: {e}"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
+                "pnpmfile checksum task failed: {e}"
+            );
+            None
+        }
+    }
+}
+
 /// Whether the pnpmfile, loaded the way pnpm loads it, exports a
 /// `hooks` object.
 ///
@@ -1396,6 +1412,47 @@ pub(crate) fn default_gate_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The checksum reads leave the async worker free. Opening a FIFO blocks
+    /// until a writer arrives, and on a one-thread runtime the writer is a
+    /// task on that same thread, so the hash completes only when the read
+    /// runs elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn checksum_reads_run_off_the_async_worker() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("hook.cjs");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path for the call's duration.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (reader, writer) = (fifo.clone(), fifo.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let sum = rt.block_on(async move {
+                let write = tokio::spawn(async move { tokio::fs::write(writer, "x").await });
+                let sum = hash_off_worker(vec![reader]).await;
+                write.await.unwrap().unwrap();
+                sum
+            });
+            let _ = tx.send(sum);
+        });
+        let sum = rx.recv_timeout(std::time::Duration::from_secs(20));
+        if sum.is_err() {
+            // Release the reader blocked on the worker before failing.
+            let _ = std::fs::write(&fifo, "x");
+        }
+        let plain = dir.path().join("plain.cjs");
+        std::fs::write(&plain, "x").unwrap();
+        assert_eq!(
+            sum.expect("the checksum read blocked the async worker"),
+            aube_lockfile::pnpm::pnpmfile_checksum(&[plain]).ok()
+        );
+    }
 
     struct DefaultGateGuard {
         old: bool,
