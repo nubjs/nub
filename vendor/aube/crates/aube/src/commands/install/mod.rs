@@ -1206,6 +1206,17 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     .clone(),
                 package_extensions: &dependency_policy.package_extensions,
                 member_lockfiles,
+                install_selection: &|graph| {
+                    let scope = LinkScope {
+                        root_only: has_workspace && !link_all_workspace_importers,
+                        relinked_importers: workspace::relinked_importers(
+                            &cwd,
+                            link::resolve_node_linker(&settings_ctx)?,
+                            &manifests,
+                        ),
+                    };
+                    selected_for_install(&cwd, &workspace_packages, graph, &opts, &scope)
+                },
             })?
             .lockfile
             {
@@ -1456,6 +1467,9 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         effective_package_extensions_checksum,
         package_extensions: &dependency_policy.package_extensions,
         member_lockfiles,
+        install_selection: &|graph| {
+            selected_for_install(&cwd, &workspace_packages, graph, &opts, &link_scope)
+        },
     })?;
 
     // Deprecation messages from freshly-resolved packages. Only the
@@ -3644,6 +3658,20 @@ struct LinkScope {
     root_only: bool,
     /// See [`workspace::relinked_importers`].
     relinked_importers: std::collections::BTreeSet<String>,
+}
+
+/// The part of `graph` this install links, or `None` when it links all of it.
+fn selected_for_install(
+    cwd: &std::path::Path,
+    workspace_packages: &[std::path::PathBuf],
+    graph: &aube_lockfile::LockfileGraph,
+    opts: &InstallOptions,
+    scope: &LinkScope,
+) -> miette::Result<Option<aube_lockfile::LockfileGraph>> {
+    if !opts.dep_selection.is_filtered() && opts.workspace_filter.is_empty() && !scope.root_only {
+        return Ok(None);
+    }
+    filter_graph_for_install(cwd, workspace_packages, graph, opts, scope, false).map(Some)
 }
 
 fn filter_graph_for_install(

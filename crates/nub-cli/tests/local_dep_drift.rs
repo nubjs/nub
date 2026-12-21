@@ -55,12 +55,31 @@ impl Fixture {
 
     /// Pack `dep` with `index.js` holding `contents`, and return the archive.
     fn pack(&self, contents: &str) -> Vec<u8> {
-        self.write("dep/index.js", contents);
-        self.succeeds("dep", &["pack"]);
-        let archive = self.root.join("dep/dep-1.0.0.tgz");
+        self.pack_in("dep", contents)
+    }
+
+    /// Pack the package `name` in the directory of that name.
+    fn pack_in(&self, name: &str, contents: &str) -> Vec<u8> {
+        self.write(&format!("{name}/index.js"), contents);
+        self.succeeds(name, &["pack"]);
+        let archive = self.root.join(format!("{name}/{name}-1.0.0.tgz"));
         let bytes = std::fs::read(&archive).unwrap();
         std::fs::remove_file(archive).unwrap();
         bytes
+    }
+
+    /// Rewrite the archive at `path` in place and put its mtime back; the
+    /// write keeps its mode, and the caller keeps its size.
+    fn rebuild(&self, path: &str, bytes: &[u8]) {
+        let archive = self.root.join(path);
+        let mtime = std::fs::metadata(&archive).unwrap().modified().unwrap();
+        std::fs::write(&archive, bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&archive)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
     }
 
     #[track_caller]
@@ -75,11 +94,17 @@ impl Fixture {
 
     #[track_caller]
     fn frozen_refuses(&self) {
-        let out = self.nub("app", &["install", "--frozen-lockfile"]);
+        self.frozen_refuses_in("app", &[]);
+    }
+
+    #[track_caller]
+    fn frozen_refuses_in(&self, dir: &str, args: &[&str]) {
+        let args = [&["install", "--frozen-lockfile"], args].concat();
+        let out = self.nub(dir, &args);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success() && stderr.contains("ERR_NUB_OUTDATED_LOCKFILE"),
-            "frozen install should refuse the lockfile:\n{stderr}"
+            "nub {args:?} should refuse the lockfile:\n{stderr}"
         );
     }
 }
@@ -89,6 +114,15 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
+
+/// The formats that record a `file:` tarball's checksum, with the
+/// `packageManager` pin that selects each.
+const CHECKSUM_LOCKFILES: [(Option<&str>, &str); 4] = [
+    (None, "nub.lock"),
+    (Some("pnpm@11.28.7"), "pnpm-lock.yaml"),
+    (Some("bun@1.2.0"), "bun.lock"),
+    (Some("npm@11.0.0"), "package-lock.json"),
+];
 
 fn local_package(name: &str, dependencies: &str) -> String {
     format!(r#"{{"name":"{name}","version":"1.0.0","dependencies":{{{dependencies}}}}}"#)
@@ -216,12 +250,7 @@ fn a_rebuilt_tarball_is_installed_again() {
 /// too, as a checksum failure.
 #[test]
 fn a_tarball_rebuilt_in_place_is_installed_again() {
-    for (manager, lockfile) in [
-        (None, "nub.lock"),
-        (Some("pnpm@11.28.7"), "pnpm-lock.yaml"),
-        (Some("bun@1.2.0"), "bun.lock"),
-        (Some("npm@11.0.0"), "package-lock.json"),
-    ] {
+    for (manager, lockfile) in CHECKSUM_LOCKFILES {
         let fixture = Fixture::new();
         let pin = manager.map_or(String::new(), |pin| format!(r#""packageManager":"{pin}","#));
         fixture.write(
@@ -236,21 +265,10 @@ fn a_tarball_rebuilt_in_place_is_installed_again() {
         let second = fixture.pack("module.exports = 'ZQ'\n");
         assert_eq!(first.len(), second.len(), "the rebuild must keep the size");
 
-        let archive = fixture.root.join("app/dep.tgz");
         let lockfile_path = format!("app/{lockfile}");
-        // An in-place write keeps the mode; the mtime is put back by hand.
-        let rebuild = |bytes: &[u8]| {
-            let mtime = std::fs::metadata(&archive).unwrap().modified().unwrap();
-            std::fs::write(&archive, bytes).unwrap();
-            std::fs::File::options()
-                .write(true)
-                .open(&archive)
-                .unwrap()
-                .set_modified(mtime)
-                .unwrap();
-        };
+        let rebuild = |bytes: &[u8]| fixture.rebuild("app/dep.tgz", bytes);
         let installed = || fixture.read("app/node_modules/dep/index.js");
-        std::fs::write(&archive, &first).unwrap();
+        std::fs::write(fixture.root.join("app/dep.tgz"), &first).unwrap();
         fixture.succeeds("app", &["install"]);
         let locked = fixture.read(&lockfile_path);
 
@@ -276,6 +294,74 @@ fn a_tarball_rebuilt_in_place_is_installed_again() {
         );
         assert_ne!(fixture.read(&lockfile_path), relocked);
     }
+}
+
+/// A frozen install answers for the archives it links. A rebuilt tarball that
+/// `--prod` or `-D` leaves out passes, as it passes `npm ci --omit=dev` and
+/// pnpm's and bun's frozen production installs; one the install links is
+/// still refused.
+#[test]
+fn a_frozen_install_checks_only_the_archives_it_links() {
+    for (manager, lockfile) in CHECKSUM_LOCKFILES {
+        let fixture = Fixture::new();
+        let pin = manager.map_or(String::new(), |pin| format!(r#""packageManager":"{pin}","#));
+        fixture.write(
+            "app/package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0",{pin}"dependencies":{{"p":"file:./p.tgz"}},"devDependencies":{{"d":"file:./d.tgz"}}}}"#
+            ),
+        );
+        let pack = |name: &str| {
+            fixture.write(&format!("{name}/package.json"), &local_package(name, ""));
+            let first = fixture.pack_in(name, "module.exports = 'QZ'\n");
+            std::fs::write(fixture.root.join(format!("app/{name}.tgz")), &first).unwrap();
+            (first, fixture.pack_in(name, "module.exports = 'ZQ'\n"))
+        };
+        let (p, p_rebuilt) = pack("p");
+        let (d, d_rebuilt) = pack("d");
+        assert_eq!(p.len(), p_rebuilt.len(), "the rebuild must keep the size");
+        fixture.succeeds("app", &["install"]);
+        let modules = fixture.root.join("app/node_modules");
+
+        fixture.rebuild("app/d.tgz", &d_rebuilt);
+        std::fs::remove_dir_all(&modules).unwrap();
+        fixture.succeeds("app", &["install", "--frozen-lockfile", "--prod"]);
+        assert!(
+            modules.join("p/index.js").is_file() && !modules.join("d").exists(),
+            "{lockfile}: the production install linked the wrong packages"
+        );
+        fixture.frozen_refuses();
+
+        fixture.rebuild("app/d.tgz", &d);
+        fixture.rebuild("app/p.tgz", &p_rebuilt);
+        fixture.succeeds("app", &["install", "--frozen-lockfile", "-D"]);
+        fixture.frozen_refuses_in("app", &["--prod"]);
+    }
+}
+
+/// `--filter` narrows the check the same way: a rebuilt tarball in a member the
+/// install leaves out passes, one in a member it links is refused.
+#[test]
+fn a_filtered_frozen_install_checks_only_its_members_archives() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    fixture.write(
+        "app/packages/a/package.json",
+        &local_package("a", r#""dep":"file:./dep.tgz""#),
+    );
+    fixture.write("app/packages/b/package.json", &local_package("b", ""));
+    fixture.write("dep/package.json", &local_package("dep", ""));
+    let first = fixture.pack("module.exports = 'QZ'\n");
+    let rebuilt = fixture.pack("module.exports = 'ZQ'\n");
+    std::fs::write(fixture.root.join("app/packages/a/dep.tgz"), &first).unwrap();
+    fixture.succeeds("app", &["install"]);
+
+    fixture.rebuild("app/packages/a/dep.tgz", &rebuilt);
+    fixture.succeeds("app", &["install", "--frozen-lockfile", "--filter", "b"]);
+    fixture.frozen_refuses_in("app", &["--filter", "a"]);
 }
 
 /// Each install reads one hash of a `file:` tarball: a frozen install's two

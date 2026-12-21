@@ -506,7 +506,14 @@ pub(super) struct SelectLockfileInput<'a> {
     /// Fold each workspace member's own lockfile into the parsed graph
     /// (`sharedWorkspaceLockfile=false`).
     pub member_lockfiles: bool,
+    /// The part of a graph this install links (`--prod`, `--dev`, `--filter`,
+    /// a root-only workspace install), or `None` when it links all of it.
+    pub install_selection: &'a InstallSelection<'a>,
 }
+
+/// See [`SelectLockfileInput::install_selection`].
+pub(super) type InstallSelection<'a> =
+    dyn Fn(&LockfileGraph) -> miette::Result<Option<LockfileGraph>> + 'a;
 
 /// packageExtensions drift, gated on the embedder posture. Returns `Fresh`
 /// when the embedder doesn't enforce the checksum (standalone aube), so the
@@ -610,13 +617,27 @@ fn local_package_drift(
 /// the lockfile is behind them, and otherwise whether a plain install would
 /// still update it (the incumbent accepts the drift, or an archive has no
 /// checksum yet), so the next install does not warm-skip. Both read the
-/// archives once.
+/// archives once, and only the archives the install links: `npm ci
+/// --omit=dev` and pnpm's and bun's frozen production installs never read one
+/// outside the selection. A plain install's lockfile comparison still reads
+/// them all.
 fn frozen_local_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
     project: &LocalDriftProject<'_>,
+    install_selection: &InstallSelection<'_>,
 ) -> miette::Result<bool> {
-    let archives = aube_resolver::LocalArchives::read(graph, project.cwd);
+    let has_archives = graph
+        .packages
+        .values()
+        .any(|pkg| matches!(pkg.local_source, Some(LocalSource::Tarball(_))));
+    let selected = if has_archives {
+        install_selection(graph)?
+    } else {
+        None
+    };
+    let archives =
+        aube_resolver::LocalArchives::read(selected.as_ref().unwrap_or(graph), project.cwd);
     if let DriftStatus::Stale { reason } =
         local_package_drift(graph, kind, project, &archives, true)
     {
@@ -713,6 +734,7 @@ fn select_lockfile(
         effective_package_extensions_checksum,
         package_extensions,
         member_lockfiles,
+        install_selection,
     } = input;
     let local_project = LocalDriftProject {
         cwd,
@@ -790,7 +812,8 @@ fn select_lockfile(
                          help: run without --frozen-lockfile to repair it"
                     ));
                 }
-                *local_drift_accepted = frozen_local_drift(graph, kind, &local_project)?;
+                *local_drift_accepted =
+                    frozen_local_drift(graph, kind, &local_project, install_selection)?;
                 // Same hard-fail for patch-config drift — pnpm rejects
                 // this as ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
                 let (effective_patch_paths, effective_patch_hashes) =
