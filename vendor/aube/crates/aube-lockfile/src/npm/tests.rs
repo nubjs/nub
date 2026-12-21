@@ -6586,6 +6586,49 @@ fn test_write_links_a_package_below_a_copy_of_itself() {
     assert_eq!(misresolved(&graph, &written), Vec::<String>::new());
 }
 
+/// The copy a bundler's tarball ships holds its slot below the bundler, as
+/// the bundled node does in Arborist's tree: `c@1`, nested below `b`, needs
+/// `x@2`, which goes below `c` rather than into the slot `b`'s bundled
+/// `x@1` sits in.
+#[test]
+fn test_write_keeps_a_bundled_copy_s_slot_from_placement() {
+    let root = [("b", "1.0.0"), ("c", "2.0.0"), ("x", "3.0.0")];
+    let mut graph = registry_graph(
+        &[
+            ("b", "1.0.0", &[("c", "1.0.0"), ("x", "1.0.0")]),
+            ("c", "1.0.0", &[("x", "2.0.0")]),
+            ("c", "2.0.0", &[]),
+            ("x", "1.0.0", &[]),
+            ("x", "2.0.0", &[]),
+            ("x", "3.0.0", &[]),
+        ],
+        &root,
+    );
+    let bundler = graph.packages.get_mut("b@1.0.0").unwrap();
+    bundler.bundled_dependencies = vec!["x".to_string()];
+    bundler.bundled_packages = vec![crate::BundledPackage {
+        path: "x".to_string(),
+        entry: serde_json::json!({"version": "1.0.0"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    }];
+    graph.packages.get_mut("x@1.0.0").unwrap().in_bundle = true;
+    let (written, entries) = fresh_npm_write(&graph, &root);
+    assert_eq!(
+        entries,
+        [
+            "node_modules/b 1.0.0",
+            "node_modules/b/node_modules/c 1.0.0",
+            "node_modules/b/node_modules/c/node_modules/x 2.0.0",
+            "node_modules/b/node_modules/x 1.0.0",
+            "node_modules/c 2.0.0",
+            "node_modules/x 3.0.0",
+        ]
+    );
+    assert_eq!(misresolved(&graph, &written), Vec::<String>::new());
+}
+
 /// npm records each directory's dependency sections as its `package.json`
 /// declares them, one name in all three included, but for the
 /// `dependencies` entry an `optionalDependencies` one replaces: a member's
