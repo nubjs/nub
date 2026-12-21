@@ -30,8 +30,9 @@ A GitHub Actions *run* rolls up its jobs into one conclusion, and that rollup is
 | A job failed | `failure` | one `failure` | ✅ red — you see it |
 | **A job failed inside a run that also got cancelled** | **`cancelled`** | **one `failure`** | ❌ **nothing — filtered out** |
 | Superseded by `cancel-in-progress` | `cancelled` | all `cancelled` | ❌ nothing (correctly) |
+| **A job ran past its `timeout-minutes`** | **`cancelled`** | **one `cancelled`** | ❌ **nothing — reads as superseded** |
 
-The middle row is real and it is what the UI paints red on the commit. It happens whenever a workflow has an aggregation/gate job that runs after its matrix legs: `concurrency: cancel-in-progress` cancels the legs, the gate still runs, sees `cancelled`, and **fails**. The run rolls up `cancelled`; the gate job is `failure`.
+The second row is real and it is what the UI paints red on the commit. It happens whenever a workflow has an aggregation/gate job that runs after its matrix legs: `concurrency: cancel-in-progress` cancels the legs, the gate still runs, sees `cancelled`, and **fails**. The run rolls up `cancelled`; the gate job is `failure`.
 
 ## The one command that is always correct
 
@@ -89,7 +90,8 @@ A red check on a commit is not automatically a broken commit. Decide with this:
      --jq '.[] | select(.headSha=="'"$SHA"'") | "id=\(.databaseId) | \(.conclusion // .status) | \(.event) | \(.createdAt)"'
    ```
 2. **If a later run of the same workflow on the same SHA is fully green, the code is fine** — the red one was superseded. The commit still *shows* red, which is a workflow defect worth fixing, not a code defect.
-3. **Check the concurrency group.** `group: ${{ github.workflow }}-${{ github.ref }}` means a `schedule` run and a `push` run on `main` share a group and will cancel each other, because both carry `refs/heads/main`. That is a common and surprising source of self-inflicted red.
+3. **A `cancelled` job with no newer run behind it may have timed out.** Only a timeout leaves the annotation `The job has exceeded the maximum execution time of …`; a superseded job carries `Canceling since a higher priority waiting request … exists` instead. `gh api repos/nubjs/nub/check-runs/<job-id>/annotations --jq '.[].message'` settles it (the job id is the last number in the job's URL). A timeout is a real red, and `trunk-red.yml` reports it.
+4. **Check the concurrency group.** `group: ${{ github.workflow }}-${{ github.ref }}` means a `schedule` run and a `push` run on `main` share a group and will cancel each other, because both carry `refs/heads/main`. That is a common and surprising source of self-inflicted red.
 
 ## The gate-job anti-pattern, and its fix
 

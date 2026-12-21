@@ -52,6 +52,12 @@
 #                   TLS, npm-standard scalars). Aube-only or
 #                   pnpm-only settings leave this `false` and route
 #                   to aube's own config.
+#   readBy        = who reads each declared source, for a setting whose value
+#                   is not read through the generated `resolved::<name>`
+#                   accessor. One entry per source listed above:
+#                   `{ file, code }` names code that must exist, and
+#                   `{ nothing = "why" }` admits the source is inert.
+#                   `tests/accessor_audit.rs` fails on a missing or stale one.
 #   layout        = bool. Marks a setting that shapes how node_modules is
 #                   physically ARRANGED (the linker strategy, hoisting, the
 #                   modules/virtual-store directories) rather than which
@@ -83,6 +89,8 @@ sources.cli = []
 sources.env = []
 sources.npmrc = ["overrides"]
 sources.workspaceYaml = ["overrides"]
+readBy.npmrc = { file = "aube/src/commands/install/settings.rs", code = 'merge_string_map_setting(settings_ctx, "overrides"' }
+readBy.workspaceYaml = { file = "aube/src/commands/install/settings.rs", code = 'merge_string_map_setting(settings_ctx, "overrides"' }
 examples = []
 
 [packageExtensions]
@@ -98,6 +106,8 @@ sources.cli = []
 sources.env = []
 sources.npmrc = ["packageExtensions"]
 sources.workspaceYaml = ["packageExtensions"]
+readBy.npmrc = { file = "aube/src/commands/install/settings.rs", code = 'merge_json_object_setting(ctx, "packageExtensions"' }
+readBy.workspaceYaml = { file = "aube/src/commands/install/settings.rs", code = 'merge_json_object_setting(ctx, "packageExtensions"' }
 examples = []
 
 [allowedDeprecatedVersions]
@@ -113,6 +123,8 @@ sources.cli = []
 sources.env = []
 sources.npmrc = ["allowedDeprecatedVersions"]
 sources.workspaceYaml = ["allowedDeprecatedVersions"]
+readBy.npmrc = { file = "aube/src/commands/install/settings.rs", code = 'merge_string_map_setting(ctx, "allowedDeprecatedVersions"' }
+readBy.workspaceYaml = { file = "aube/src/commands/install/settings.rs", code = 'merge_string_map_setting(ctx, "allowedDeprecatedVersions"' }
 examples = []
 
 [deprecationWarnings]
@@ -231,12 +243,9 @@ sources.cli = []
 sources.env = []
 sources.npmrc = ["supportedArchitectures"]
 sources.workspaceYaml = ["supportedArchitectures"]
+readBy.npmrc = { file = "aube/src/commands/install/settings.rs", code = 'merge_json_object_setting(ctx, "supportedArchitectures"' }
+readBy.workspaceYaml = { file = "aube/src/commands/install/settings.rs", code = 'merge_json_object_setting(ctx, "supportedArchitectures"' }
 examples = []
-# Read directly off the typed `WorkspaceConfig.supported_architectures`
-# field and unioned with `{pnpm,aube}.supportedArchitectures` from
-# `package.json` via `aube_manifest::effective_supported_architectures`.
-# The typed accessor would only surface the `.npmrc` spelling.
-typedAccessorUnused = true
 
 [ignoredOptionalDependencies]
 description = "Skip optional dependencies by name."
@@ -250,62 +259,66 @@ sources.cli = []
 sources.env = ["npm_config_ignored_optional_dependencies", "NPM_CONFIG_IGNORED_OPTIONAL_DEPENDENCIES", "AUBE_IGNORED_OPTIONAL_DEPENDENCIES"]
 sources.npmrc = ["ignoredOptionalDependencies"]
 sources.workspaceYaml = ["ignoredOptionalDependencies"]
+readBy.env = { nothing = "only package.json and the workspace file are consulted" }
+readBy.npmrc = { nothing = "only package.json and the workspace file are consulted" }
+readBy.workspaceYaml = { file = "aube-manifest/src/lib.rs", code = 'workspace.ignored_optional_dependencies' }
 examples = []
-# Read as a list out of the `package.json` pnpm/aube block and the
-# typed `WorkspaceConfig.ignored_optional_dependencies` field;
-# `aube_manifest::effective_ignored_optional_dependencies` unions
-# them. The typed accessor would only surface the `.npmrc` spelling.
-typedAccessorUnused = true
 
-[pnpmfilePath]
-description = "Location of the pnpmfile hook file."
-type = "string"
+[pnpmfile]
+description = "The project's pnpmfiles, run in place of the default one."
+type = "list<string>"
 default = "undefined"
 docs = """
-Override for the pnpmfile discovery path. Defaults to
-`<project>/.pnpmfile.mjs` when present, otherwise `<project>/.pnpmfile.cjs`.
-Relative paths resolve against the project root; absolute paths are used
-as-is. A path that points at a missing file is a hard miss — aube emits a
-warning and runs with no pnpmfile rather than silently falling back to the
-default.
+Names the project's pnpmfile, or several, run in order in place of
+`<project>/.pnpmfile.mjs` / `<project>/.pnpmfile.cjs`. Relative paths resolve
+against the project root and `~/` against the home directory. A named file
+that is missing fails the command, as it does in pnpm.
 
-`--pnpmfile <path>` mirrors pnpm's CLI flag and takes precedence over the
-workspace yaml entry.
+`--pnpmfile <path>` takes precedence over the setting.
 """
 sources.cli = ["--pnpmfile"]
-sources.env = ["AUBE_PNPMFILE_PATH"]
-sources.npmrc = []
-sources.workspaceYaml = ["pnpmfilePath"]
+sources.env = []
+sources.npmrc = ["pnpmfile"]
+sources.workspaceYaml = ["pnpmfile"]
 examples = [
     "aube install --pnpmfile config/hooks.cjs",
 ]
-# CLI flag is read directly off `InstallOptions.pnpmfile` in
-# `pnpmfile::detect`; workspace yaml is read off
-# `WorkspaceConfig.pnpmfile_path` in the same call. Inherently
-# project-scoped, so no npmrc source.
-typedAccessorUnused = true
 
 [globalPnpmfile]
 description = "Path to a second pnpmfile that runs before the project's pnpmfile."
 type = "string"
 default = "undefined"
 docs = """
-Mirrors pnpm's `--global-pnpmfile <path>`. The global hook runs first and
-the local pnpmfile (if any) runs second, so per-project hooks can override
-org-wide rules. Relative paths resolve against the project root; absolute
-paths are used as-is. A typo (target missing) is a hard miss with a warning
-rather than a silent skip.
+Mirrors pnpm's `globalPnpmfile`. The global hook runs first and the
+project's pnpmfiles run after it, so per-project hooks can override
+org-wide rules. Relative paths resolve against the project root and `~/`
+against the home directory. A missing file fails the command, as it does
+in pnpm.
 """
 sources.cli = ["--global-pnpmfile"]
-sources.env = ["AUBE_GLOBAL_PNPMFILE"]
-sources.npmrc = []
-sources.workspaceYaml = []
+sources.env = []
+sources.npmrc = ["global-pnpmfile"]
+sources.workspaceYaml = ["globalPnpmfile"]
 examples = [
     "aube install --global-pnpmfile ~/.config/aube/hooks.cjs",
 ]
-# Read directly off `InstallOptions.global_pnpmfile` in
-# `pnpmfile::detect_global`.
-typedAccessorUnused = true
+
+[ignorePnpmfile]
+description = "Run no pnpmfile at all, the global one included."
+type = "bool"
+default = "false"
+docs = """
+Mirrors pnpm's `ignorePnpmfile`: neither the project's pnpmfiles nor
+`globalPnpmfile` run. `--ignore-pnpmfile` and `--ignore-pnpmfile=false`
+override it for one command.
+"""
+sources.cli = ["--ignore-pnpmfile"]
+sources.env = []
+sources.npmrc = ["ignore-pnpmfile"]
+sources.workspaceYaml = ["ignorePnpmfile"]
+examples = [
+    "aube install --ignore-pnpmfile",
+]
 
 [minimumReleaseAge]
 description = "Delay installation of newly published versions (minutes)."
@@ -758,6 +771,7 @@ from trusted user-level config, not from URL-scoped environment variables.
 sources.cli = []
 sources.env = []
 sources.npmrc = ["registry", "@scope:registry", "//host/:_authToken", "//host/:_auth"]
+readBy.npmrc = { file = "aube-registry/src/config/apply.rs", code = 'if key == "registry"' }
 examples = [
   "registry=https://registry.npmmirror.com/",
   "@mycorp:registry=https://npm.mycorp.internal/",
@@ -1510,11 +1524,9 @@ dropped at load time with a warning.
 sources.cli = []
 sources.env = ["npm_config_local_address", "NPM_CONFIG_LOCAL_ADDRESS", "AUBE_LOCAL_ADDRESS"]
 sources.npmrc = ["local-address", "localAddress"]
+readBy.env = { file = "aube-registry/src/config/env.rs", code = '"local_address" => "local-address"' }
+readBy.npmrc = { file = "aube-registry/src/config/apply.rs", code = '"local-address" | "localAddress"' }
 examples = []
-# Consumed inside `aube_registry::config::NpmConfig::apply` via a
-# string-keyed match on the raw `.npmrc` entries — same reason as
-# `noProxy` above.
-typedAccessorUnused = true
 npmShared = true
 
 [maxsockets]
@@ -1530,11 +1542,9 @@ steady state bounded.
 sources.cli = []
 sources.env = ["npm_config_maxsockets", "NPM_CONFIG_MAXSOCKETS", "AUBE_MAXSOCKETS"]
 sources.npmrc = ["maxsockets"]
+readBy.env = { file = "aube-registry/src/config/env.rs", code = '"maxsockets" => "maxsockets"' }
+readBy.npmrc = { file = "aube-registry/src/config/apply.rs", code = 'key == "maxsockets"' }
 examples = []
-# Consumed inside `aube_registry::config::NpmConfig::apply` via a
-# string-keyed match on the raw `.npmrc` entries — same reason as
-# `noProxy` above.
-typedAccessorUnused = true
 npmShared = true
 
 [strictSsl]
@@ -1550,11 +1560,9 @@ proper per-registry `cafile` setting.
 sources.cli = []
 sources.env = ["npm_config_strict_ssl", "NPM_CONFIG_STRICT_SSL", "AUBE_STRICT_SSL"]
 sources.npmrc = ["strict-ssl", "strictSsl"]
+readBy.env = { file = "aube-registry/src/config/env.rs", code = '"strict_ssl" => "strict-ssl"' }
+readBy.npmrc = { file = "aube-registry/src/config/apply.rs", code = '"strict-ssl" | "strictSsl"' }
 examples = []
-# Consumed inside `aube_registry::config::NpmConfig::apply` via a
-# string-keyed match on the raw `.npmrc` entries — same reason as
-# `noProxy` above.
-typedAccessorUnused = true
 npmShared = true
 
 # ========================================= Lockfile =========================================
@@ -2179,6 +2187,8 @@ sources.cli = []
 sources.env = []
 sources.npmrc = ["peerDependencyRules.allowedVersions"]
 sources.workspaceYaml = ["peerDependencyRules.allowedVersions"]
+readBy.npmrc = { file = "aube/src/commands/install/settings.rs", code = '"peerDependencyRules.allowedVersions"' }
+readBy.workspaceYaml = { file = "aube/src/commands/install/settings.rs", code = '"peerDependencyRules.allowedVersions"' }
 examples = []
 
 ["peerDependencyRules.allowAny"]
@@ -2211,13 +2221,10 @@ docs = "`--color` / `--no-color`, `color=always|never|auto` in `.npmrc`, and `NP
 sources.cli = ["color", "no-color"]
 sources.env = ["npm_config_color", "NPM_CONFIG_COLOR", "AUBE_COLOR"]
 sources.npmrc = ["color"]
+readBy.cli = { file = "aube/src/startup.rs", code = 'cli.no_color' }
+readBy.env = { file = "aube/src/startup.rs", code = 'string_from_env("color"' }
+readBy.npmrc = { file = "aube/src/startup.rs", code = 'string_from_npmrc("color"' }
 examples = []
-# Resolved in `aube/src/main.rs` via `string_from_env` +
-# `string_from_npmrc` before argv parsing completes and before a
-# `ResolveCtx` exists — the color choice drives miette/tracing init
-# and has to happen first. Uses the same underlying helpers as
-# `resolved::color` would, just without the ctx wrapper.
-typedAccessorUnused = true
 npmShared = true
 
 [loglevel]
@@ -2228,13 +2235,10 @@ docs = "Controls aube's tracing filter. `-v` / `--verbose` is a shortcut for `de
 sources.cli = ["loglevel", "verbose", "v", "silent"]
 sources.env = ["npm_config_loglevel", "NPM_CONFIG_LOGLEVEL", "AUBE_LOGLEVEL"]
 sources.npmrc = ["loglevel"]
+readBy.cli = { file = "aube/src/lib.rs", code = 'resolve_loglevel(&cli' }
+readBy.env = { file = "aube/src/startup.rs", code = 'string_from_env("loglevel"' }
+readBy.npmrc = { file = "aube/src/startup.rs", code = 'string_from_npmrc("loglevel"' }
 examples = []
-# Resolved in `aube/src/main.rs` via `string_from_env` +
-# `string_from_npmrc` at the very top of `main` so the tracing
-# subscriber can be configured before any command runs — the typed
-# `resolved::loglevel` accessor would need a `ResolveCtx` that
-# doesn't exist yet at that point.
-typedAccessorUnused = true
 npmShared = true
 
 [useBetaCli]
@@ -2245,10 +2249,9 @@ docs = "Accepted from env and `.npmrc` for pnpm parity. aube currently has no be
 sources.cli = []
 sources.env = ["npm_config_use_beta_cli", "NPM_CONFIG_USE_BETA_CLI", "AUBE_USE_BETA_CLI"]
 sources.npmrc = ["useBetaCli"]
+readBy.env = { nothing = "accepted for pnpm parity; there are no beta-gated commands" }
+readBy.npmrc = { nothing = "accepted for pnpm parity; there are no beta-gated commands" }
 examples = []
-# Parity no-op: accepted but changes no behavior because aube has no
-# beta-gated commands. Remove this flag once a caller starts gating on it.
-typedAccessorUnused = true
 
 [recursiveInstall]
 description = "Install on all workspace packages by default."
@@ -2341,10 +2344,10 @@ description = "Skip all lifecycle scripts in `package.json`."
 type = "bool"
 default = "false"
 docs = """
-aube already skips dependency install scripts by default (security-first).
-The `--ignore-scripts` flag additionally skips root lifecycle hooks
-(`preinstall`, `install`, `postinstall`, `prepare`) and flows through
-install, ci, and add.
+Skips the project's own lifecycle hooks and the build scripts of every
+dependency, approved or not, for every command that would run them.
+`--ignore-scripts` and `--ignore-scripts=false` override it for one command.
+`rebuild` runs the scripts it is asked for either way, as in pnpm.
 """
 sources.cli = ["ignore-scripts"]
 sources.env = ["npm_config_ignore_scripts", "NPM_CONFIG_IGNORE_SCRIPTS", "AUBE_IGNORE_SCRIPTS"]
@@ -2354,12 +2357,6 @@ examples = [
   "aube install --ignore-scripts",
   "aube ci --ignore-scripts",
 ]
-# Plumbed as a typed bool via `InstallArgs::ignore_scripts` and the
-# matching field on `add` / `remove` / `ci`, plus the typed
-# `WorkspaceConfig.ignore_scripts` serde field. The script runner
-# reads both paths directly, so the typed accessor would be a third,
-# redundant surface.
-typedAccessorUnused = true
 npmShared = true
 
 [childConcurrency]
@@ -2492,8 +2489,8 @@ sources.cli = []
 sources.env = []
 sources.npmrc = []
 sources.workspaceYaml = ["jailBuildPermissions"]
+readBy.workspaceYaml = { file = "aube/src/commands/install/lifecycle.rs", code = '.jail_build_permissions' }
 examples = ['jailBuildPermissions: { sharp: { env: ["SHARP_DIST_BASE_URL"], write: ["~/.cache/sharp"] } }']
-typedAccessorUnused = true
 
 [unsafePerm]
 description = "Value of npm's `unsafe-perm` exported to scripts; aube does not switch users itself."
@@ -2581,6 +2578,7 @@ sources.cli = []
 sources.env = []
 sources.npmrc = []
 sources.workspaceYaml = ["allowBuilds"]
+readBy.workspaceYaml = { file = "aube/src/commands/install/lifecycle.rs", code = 'workspace.allow_builds_raw()' }
 examples = ['pnpm.allowBuilds: { esbuild: true, "@some/pkg": false }']
 
 [dangerouslyAllowAllBuilds]
@@ -2671,6 +2669,8 @@ sources.cli = []
 sources.env = []
 sources.npmrc = ["nodeDownloadMirrors"]
 sources.workspaceYaml = ["nodeDownloadMirrors"]
+readBy.npmrc = { nothing = "a nested map has no flat .npmrc spelling" }
+readBy.workspaceYaml = { file = "aube/src/runtime.rs", code = 'ctx.workspace_yaml.get("nodeDownloadMirrors")' }
 examples = []
 
 [runtimeInstaller]
@@ -2897,14 +2897,11 @@ automatically wherever aube resolves registry credentials.
 sources.cli = []
 sources.env = ["npm_config_npmrc_auth_file", "NPM_CONFIG_NPMRC_AUTH_FILE", "AUBE_NPMRC_AUTH_FILE"]
 sources.npmrc = ["npmrc-auth-file", "npmrcAuthFile"]
+readBy.env = { nothing = "the lookup walks .npmrc entries only" }
+readBy.npmrc = { file = "aube-registry/src/config/load.rs", code = '"npmrcAuthFile" | "npmrc-auth-file"' }
 examples = [
     "echo 'npmrc-auth-file=/run/secrets/npm' >> .npmrc && aube install",
 ]
-# Read by `aube_registry::config::load_npmrc_entries` via a string-keyed
-# lookup (see `resolve_npmrc_auth_file_setting` in that module), not via
-# the typed `resolved::npmrc_auth_file` accessor, because the load runs
-# before a full `ResolveCtx` is available.
-typedAccessorUnused = true
 
 [stateDir]
 description = "Directory for aube install-state files."
@@ -3284,12 +3281,9 @@ install mode to `--frozen-lockfile`.
 sources.cli = []
 sources.env = ["npm_config_ci", "NPM_CONFIG_CI", "AUBE_CI", "CI"]
 sources.npmrc = ["ci"]
+readBy.env = { file = "aube-util/src/env.rs", code = 'var_os("CI")' }
+readBy.npmrc = { nothing = "CI is detected from the environment variable alone" }
 examples = ["CI=1 aube install"]
-# Read via a direct `std::env::var("CI")` check in `aube-linker` and
-# `install::FrozenMode::default_for_env` — the typed accessor would
-# still boil down to the same env read, but routing it through a
-# `ResolveCtx` for a one-liner isn't worth the plumbing.
-typedAccessorUnused = true
 
 [catalogPrune]
 description = "Remove unused catalog entries during install."

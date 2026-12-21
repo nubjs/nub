@@ -13,6 +13,8 @@ Two backends, because no single tool covers both guest families on Apple Silicon
 
 ## Linux — the proven loop (`tart-vm.sh`)
 
+A VM on a developer machine is not a disposable host, so `up`, `exec`, `run` and `demo` exit 2 there (`tests/lib/host-guard.sh`); `ip`, `down` and `rm` still work, to remove an existing VM. Probes that fetch or run third-party code go to the disposable builder (`nub scripts/remote-build.ts --job adhoc --script <file> --detach`) or a branch-scoped CI probe instead.
+
 Requires Tart (`brew install cirruslabs/cli/tart`) — already installed on this host. `sshpass` (optional, `brew install sshpass`) enables `run` to scp a script in; without it, `run` pipes the script body through `tart exec` stdin.
 
 ```bash

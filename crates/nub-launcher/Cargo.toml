@@ -48,6 +48,9 @@ sha2 = "0.10"
 # Short cache-directory keys; the warm path does not hash extracted runtimes.
 blake3 = "1"
 
+[dev-dependencies]
+nub-core = { path = "../nub-core", features = ["test-support"] }
+
 # Own workspace root: excluded from the nub root workspace so this profile
 # (size-first) governs the shipped launcher independently.
 [workspace]

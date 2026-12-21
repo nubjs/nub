@@ -505,7 +505,7 @@ Dependencies can declare `preinstall`, `install`, and `postinstall` scripts. Nub
 nub approve-builds                # approve packages, then build them
 nub add --allow-build=<pkg> <pkg> # pre-approve as you add it
 nub rebuild                       # re-run already-approved scripts
-nub install --ignore-scripts      # skip dependency build scripts
+nub install --ignore-scripts      # skip project and dependency scripts
 ```
 
 Approving builds runs the approved packages' scripts in the same invocation, as pnpm does. No follow-up install is needed.
@@ -571,7 +571,13 @@ Members run in dependency order, each after the members it depends on. The root'
 | `nub add <pkg>` in a workspace | `preinstall`, `install`, `postinstall`, in the root and the project you add to |
 | `nub add <pkg>` in a single project, `nub update <pkg>`, `nub rebuild` | none |
 
-`--ignore-scripts` skips all of them.
+Pass `--ignore-scripts` to skip them for one command, or disable project hooks and dependency builds in `.npmrc`:
+
+```ini title=".npmrc"
+ignore-scripts=true
+```
+
+Override it for one run with `--ignore-scripts=false`.
 
 ### Build failures
 

@@ -68,9 +68,17 @@ pub(super) async fn fetch_and_record_bundled_packages(
     let fetched = match crate::commands::open_store_with_ctx(cwd, settings_ctx) {
         Ok(store) => {
             let store = Arc::new(store);
-            super::fetch::fetch_packages(&bundlers, &store, client, None, true, 0, Vec::new())
-                .await
-                .map(|(indices, _, _)| indices)
+            super::fetch::fetch_packages(
+                &bundlers,
+                &store,
+                client,
+                None,
+                crate::commands::LifecycleScripts::OFF,
+                0,
+                Vec::new(),
+            )
+            .await
+            .map(|(indices, _, _)| indices)
         }
         Err(err) => Err(err),
     };

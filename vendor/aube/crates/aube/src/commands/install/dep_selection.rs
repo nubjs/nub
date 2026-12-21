@@ -1,7 +1,6 @@
 /// Which dependency sections to include in the materialized
 /// `node_modules` tree. Collapses the `--prod` / `--dev` /
-/// `--no-optional` CLI flags (clap enforces `--prod` and `--dev`
-/// mutually exclusive) into a single, total enum — no invalid combos.
+/// `--no-optional` CLI flags into a single, total enum — no invalid combos.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DepSelection {
@@ -22,15 +21,15 @@ pub enum DepSelection {
 }
 
 impl DepSelection {
+    /// `prod` wins over `dev`, as pnpm 10 and 11 let `production` win
+    /// (`--prod --dev` installs production dependencies only), and as
+    /// [`crate::commands::dep_filter::DepFilter`] already reads the pair.
     pub fn from_flags(prod: bool, dev: bool, no_optional: bool) -> Self {
-        // clap enforces `prod` and `dev` are mutually exclusive on the
-        // install surface; treat the double-true case as `dev` for the
-        // benefit of any direct `InstallOptions` construction (tests).
         match (prod, dev, no_optional) {
-            (_, true, false) => Self::Dev,
-            (_, true, true) => Self::DevNoOptional,
-            (true, false, false) => Self::Prod,
-            (true, false, true) => Self::ProdNoOptional,
+            (true, _, false) => Self::Prod,
+            (true, _, true) => Self::ProdNoOptional,
+            (false, true, false) => Self::Dev,
+            (false, true, true) => Self::DevNoOptional,
             (false, false, false) => Self::All,
             (false, false, true) => Self::NoOptional,
         }
@@ -86,5 +85,22 @@ impl DepSelection {
             Self::Dev => "--dev",
             Self::DevNoOptional => "--dev --no-optional",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DepSelection;
+
+    #[test]
+    fn prod_wins_over_dev_as_in_pnpm() {
+        assert_eq!(
+            DepSelection::from_flags(true, true, false),
+            DepSelection::Prod
+        );
+        assert_eq!(
+            DepSelection::from_flags(true, true, true),
+            DepSelection::ProdNoOptional
+        );
     }
 }

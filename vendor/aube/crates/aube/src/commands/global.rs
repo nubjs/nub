@@ -69,6 +69,23 @@ impl GlobalLayout {
         let bin_dir = setting_bin.map_or_else(default_bin_dir, Ok)?;
         Ok(Self { bin_dir, pkg_dir })
     }
+
+    /// [`Self::resolve`] for a command that changes the global layout (`add`,
+    /// `remove`, `update`, `approve-builds` with `-g`). Both directories are
+    /// persistent user locations, the bin dir on PATH, so the host guard
+    /// refuses them outside temp in a test or development build. Read-only
+    /// commands (`list -g`, `bin -g`, `root -g`) keep [`Self::resolve`].
+    pub fn resolve_for_write() -> miette::Result<Self> {
+        let layout = Self::resolve()?;
+        for (dir, what) in [
+            (&layout.pkg_dir, "global package directory"),
+            (&layout.bin_dir, "global bin directory"),
+        ] {
+            aube_util::host_guard::check_persistent_write(dir, what)
+                .map_err(|refusal| miette!("{refusal}"))?;
+        }
+        Ok(layout)
+    }
 }
 
 /// [`GlobalLayout::pkg_dir`]: a `global` leaf under the resolved root,

@@ -17,3 +17,13 @@ min-publish-age = true
 
 [registry]
 global-min-publish-age = "7 days"
+
+# Line tables only in dev and test builds. Full debuginfo made the Windows test
+# target ~5.9 GB against ~3.4 GB, and the repo's CI caches together exceeded
+# GitHub's 10 GB cache limit, so main's caches were evicted and test legs
+# rebuilt cold. Backtraces keep file and line; only local-variable inspection
+# in a debugger is lost. Applies to every workspace under this directory,
+# vendor/aube and crates/nub-native included, since cargo merges the config
+# files found above the working directory.
+[profile.dev]
+debug = "line-tables-only"

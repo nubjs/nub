@@ -15,13 +15,13 @@ if (typeof require("node:module").registerHooks === "function" && common.inNodeH
   armHookThread();
 } else {
   try {
-    require("./loader-entry.mjs").arm({ esm: true, cjs: true });
+    require("./loader-entry.mjs").arm({ esm: true, cjs: true, hookThread: true });
   } catch (err) {
     if (!err || err.code !== "ERR_REQUIRE_ESM") throw err;
     if (process.versions.electron) return;
     // Sets the addon path loader-entry.mjs would have, before the core probes for it.
     require("./loader-platform.cjs").ensureAddonEnv(require);
-    require("./loader-arm.cjs").arm(loadCore(), { esm: true, cjs: true });
+    require("./loader-arm.cjs").arm(loadCore(), { esm: true, cjs: true, hookThread: true });
   }
 }
 

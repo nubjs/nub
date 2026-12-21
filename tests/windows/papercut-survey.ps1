@@ -37,6 +37,15 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+# host-guard:require-disposable-host (the PowerShell form of tests/lib/host-guard.sh).
+# The survey installs registry packages, runs cowsay through nubx and downloads a
+# Node release, so it runs only on GitHub Actions or a disposable VM that sets
+# __NUB_DISPOSABLE_HOST=1, never on a developer machine.
+if (-not ($env:GITHUB_ACTIONS -eq 'true' -or ($env:__NUB_DISPOSABLE_HOST -eq '1' -and -not ((Test-Path variable:IsMacOS) -and $IsMacOS)))) {
+    [Console]::Error.WriteLine('host-guard: refusing to run: the papercut survey fetches and runs third-party code, which never runs on a developer machine. Run it on a disposable VM with __NUB_DISPOSABLE_HOST=1, or in a branch-scoped CI probe (the ci-adhoc-test skill).')
+    exit 2
+}
+
 # ── helpers ───────────────────────────────────────────────────────────────────
 
 if ($WorkDir -eq "") {
@@ -48,6 +57,34 @@ if ($OutputJson -eq "") {
 }
 
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+
+# Per-user dirs live under the work dir, so the Node that `nub node install`
+# provisions, and anything else written per user, stays out of the real profile
+# (the PowerShell form of sandbox_user_env in tests/lib/host-guard.sh).
+# host-guard:sandbox-user-env
+$sandboxHome = Join-Path $WorkDir "home"
+$sandboxDirs = [ordered]@{
+    APPDATA         = "AppData\Roaming"
+    LOCALAPPDATA    = "AppData\Local"
+    XDG_CONFIG_HOME = ".config"
+    XDG_DATA_HOME   = ".local\share"
+    XDG_CACHE_HOME  = ".cache"
+    XDG_STATE_HOME  = ".local\state"
+    XDG_BIN_HOME    = ".local\bin"
+}
+New-Item -ItemType Directory -Force -Path $sandboxHome | Out-Null
+$env:HOME = $sandboxHome
+$env:USERPROFILE = $sandboxHome
+foreach ($name in $sandboxDirs.Keys) {
+    $dir = Join-Path $sandboxHome $sandboxDirs[$name]
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    Set-Item -Path "Env:$name" -Value $dir
+}
+$env:npm_config_userconfig = Join-Path $sandboxHome ".npmrc"
+foreach ($name in "PNPM_HOME", "NUB_INSTALL_DIR", "npm_config_prefix", "npm_config_global_bin_dir", "npm_config_globalconfig", "npm_config_global_dir") {
+    Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
+}
+$env:__NUB_HOST_GUARD = "1"
 
 $results  = [System.Collections.Generic.List[hashtable]]::new()
 $checkNum = 0

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "node darjeeling/sync.mjs . --check && tsc --noEmit && vite build && npx darjeeling-check-links build/client --ignore /blog --ignore /schema --ignore /install.sh --ignore /install.ps1 --ignore /start.md --ignore /skill.md --ignore /og --ignore /llms --ignore /stars.svg && npx darjeeling-check-routes build/client --lock routes.lock --vercel vercel.json",
+    "build": "node darjeeling/sync.mjs . --check && tsc --noEmit && vite build && darjeeling-check-links build/client --ignore /blog --ignore /schema --ignore /install.sh --ignore /install.ps1 --ignore /start.md --ignore /skill.md --ignore /og --ignore /llms --ignore /stars.svg && darjeeling-check-routes build/client --lock routes.lock --vercel vercel.json",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit"
   },

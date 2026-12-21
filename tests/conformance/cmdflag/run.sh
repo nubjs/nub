@@ -32,11 +32,14 @@
 set -uo pipefail   # NOT -e: a failing cell is data, not a harness abort.
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../../lib/host-guard.sh
+. "$HERE/../../lib/host-guard.sh" || exit 2
 
 if [ $# -lt 2 ]; then
   echo "usage: run.sh <path-to-nub> <fixture-dir> [id ...]" >&2
   exit 2
 fi
+require_disposable_host "the command x flag sweep installs a real project's registry dependencies and runs its scripts"
 NUB="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 { [ -x "$NUB" ] || ! [ -x "$NUB.exe" ]; } || NUB="$NUB.exe"
 [ -x "$NUB" ] || { echo "error: nub binary not executable: $NUB" >&2; exit 2; }
@@ -56,13 +59,8 @@ if [ -z "${SANDBOX_ROOT:-}" ]; then
   SANDBOX_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/nub-cmdconf.XXXXXX")"
   CREATED_SANDBOX=1
 fi
-mkdir -p "$SANDBOX_ROOT/home" "$SANDBOX_ROOT/runs" "$SANDBOX_ROOT/logs"
-export HOME="$SANDBOX_ROOT/home"
-export XDG_DATA_HOME="$HOME/.local/share"
-export XDG_CACHE_HOME="$HOME/.cache"
-export XDG_CONFIG_HOME="$HOME/.config"
-export XDG_STATE_HOME="$HOME/.local/state"
-mkdir -p "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
+mkdir -p "$SANDBOX_ROOT/runs" "$SANDBOX_ROOT/logs"
+sandbox_user_env "$SANDBOX_ROOT"
 
 # Seed the user ~/.npmrc — the real-world config that broke `nub audit`. The
 # point of the harness is to cover REAL machine state, not a pristine void.

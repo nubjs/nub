@@ -25,11 +25,13 @@ pub struct LinkedDirectories {
 /// The `file:` directories `importers` link, followed through each linked directory inside the
 /// project. A directory with no readable `package.json` is left out, so its dependency fails the
 /// way it always has. The root's declaration of a member's name in `workspace_members` is its
-/// link to that member, whatever the declaration says, so it is not followed.
+/// link to that member, whatever the declaration says, so it is not followed. Each manifest is
+/// read with `read`, which lets an install record what the resolve read.
 pub fn npm_linked_directories(
     project_root: &Path,
     importers: &[(String, PackageJson)],
     workspace_members: &BTreeMap<String, String>,
+    read: &(dyn Fn(&Path) -> Option<PackageJson> + Sync),
 ) -> LinkedDirectories {
     let known: BTreeSet<&str> = importers.iter().map(|(path, _)| path.as_str()).collect();
     // npm has no ignored optional dependencies.
@@ -62,8 +64,7 @@ pub fn npm_linked_directories(
             let Some(path) = linked_directory_path(&local, &importer_root, project_root) else {
                 continue;
             };
-            let Ok(target) = PackageJson::from_path(&project_root.join(&path).join("package.json"))
-            else {
+            let Some(target) = read(&project_root.join(&path).join("package.json")) else {
                 continue;
             };
             if !found.links.insert(path.clone()) {
@@ -105,6 +106,10 @@ mod tests {
         serde_json::from_str(json).unwrap()
     }
 
+    fn from_disk(path: &Path) -> Option<PackageJson> {
+        PackageJson::from_path(path).ok()
+    }
+
     #[test]
     fn follows_file_directories_inside_the_project_only() {
         let root = tempfile::tempdir().unwrap();
@@ -129,8 +134,12 @@ mod tests {
             r#"{"dependencies":{"dep":"file:./dep","gone":"file:./missing","tar":"file:./pkg.tgz"}}"#,
         );
 
-        let found =
-            npm_linked_directories(&app, &[(".".to_string(), root_manifest)], &BTreeMap::new());
+        let found = npm_linked_directories(
+            &app,
+            &[(".".to_string(), root_manifest)],
+            &BTreeMap::new(),
+            &from_disk,
+        );
 
         assert_eq!(
             found.links.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -167,6 +176,7 @@ mod tests {
             root.path(),
             &[(".".to_string(), root_manifest)],
             &BTreeMap::new(),
+            &from_disk,
         );
 
         assert_eq!(
@@ -196,6 +206,7 @@ mod tests {
                 ("packages/a".to_string(), manifest(r#"{"name":"a"}"#)),
             ],
             &BTreeMap::from([("a".to_string(), "packages/a".to_string())]),
+            &from_disk,
         );
 
         assert!(found.links.is_empty(), "{:?}", found.links);
@@ -215,6 +226,7 @@ mod tests {
             root.path(),
             &[(".".to_string(), root_manifest)],
             &BTreeMap::new(),
+            &from_disk,
         );
 
         assert_eq!(

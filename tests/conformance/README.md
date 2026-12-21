@@ -83,6 +83,8 @@ These exercise the bug-prone pnpm lockfile fields. Each is scoped to pnpm via `s
 
 ## How to run
 
+On CI or the disposable builder only (for example from a `nub scripts/remote-build.ts --job adhoc --script <file> --detach` script), never a developer machine: these are real installs, so both scripts exit 2 anywhere else (`tests/lib/host-guard.sh`).
+
 ```sh
 tests/conformance/run.sh                          # uses target/release/nub, runs all fixtures
 tests/conformance/run.sh target/debug/nub         # explicit binary
@@ -100,7 +102,7 @@ KEEP=1 tests/conformance/run-pnpm11.sh                  # keep sandbox
 
 Requirements: network access to the npm registry (these are real installs), `node` on PATH, and each PM you want to exercise on PATH. Missing PMs print a `NOTE:` line and their legs are skipped — the suite does not fail on a missing tool.
 
-`run-pnpm11.sh` requires `npm`/`npx` on PATH (for `npx pnpm@latest-11`). If npx is absent, set `PNPM11_BIN=<path>` to an explicit pnpm 11 binary. Docker mode (`PNPM11_USE_DOCKER=1`) is also supported as a last resort but requires Docker Desktop running.
+`run-pnpm11.sh` requires `npm`/`npx` on PATH (for `npx pnpm@latest-11`). If npx is absent, set `PNPM11_BIN=<path>` to an explicit pnpm 11 binary. Docker mode (`PNPM11_USE_DOCKER=1`) is also supported as a last resort where Docker is available.
 
 The sandbox redirects `HOME` and all `XDG_*` dirs to a fresh temp root so no dev-box `.npmrc`, caches, or PM stores leak in and nothing leaks out. On failure the sandbox is kept and the per-leg log (`logs/<fixture>--<dir>--<pm>.log`) and staged project (`runs/<fixture>--<dir>--<pm>/`) are available for forensics.
 

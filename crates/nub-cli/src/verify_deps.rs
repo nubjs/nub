@@ -473,7 +473,34 @@ fn needs_install_reason(project: &Project) -> Option<String> {
     if nub_core::pnp::detect(&project.root).is_some() {
         return None;
     }
+    if install_was_cut_short(&install_root(project)) {
+        return Some("the last `nub install` did not finish".to_string());
+    }
     installed_tree_reason(project)
+}
+
+/// Whether a `nub install` was killed or failed while it changed this tree. The
+/// walk below can't tell: every package it looks at may be there, built for a
+/// different manifest or not built at all. `nub install` reads the same mark.
+fn install_was_cut_short(root: &Path) -> bool {
+    let Some(since) = aube::unfinished_change_since(root, &crate::pm_engine::project_store_dir())
+    else {
+        return false;
+    };
+    let modules = root.join("node_modules");
+    // Another package manager that installed since leaves the mark alone, and
+    // the tree is its own now. Each writes one of these when it is done.
+    const INSTALL_RECORDS: [&str; 4] = [
+        ".package-lock.json",
+        ".pnpm/lock.yaml",
+        ".yarn-integrity",
+        ".yarn-state.yml",
+    ];
+    !INSTALL_RECORDS.iter().any(|record| {
+        std::fs::metadata(modules.join(record))
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|written| written > since)
+    })
 }
 
 /// One installed package's freshness-relevant fields.

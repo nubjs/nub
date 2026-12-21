@@ -56,7 +56,6 @@ fn run_nub(dir: &Path, args: &[&str]) -> (String, String, i32) {
 #[cfg(unix)]
 #[test]
 fn exec_recursive_shell_bin_runs_in_each_members_directory() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tmp_dir("exec-sh-cwd");
     write(
         &root.join("package.json"),
@@ -70,8 +69,8 @@ fn exec_recursive_shell_bin_runs_in_each_members_directory() {
     }
     // Hoisted to the root `.bin`, so both members resolve the same file.
     let bin = root.join("node_modules/.bin/where");
-    write(&bin, "#!/bin/sh\necho \"cwd:$(pwd -P)\"\n");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    nub_core::test_support::write_executable(&bin, "#!/bin/sh\necho \"cwd:$(pwd -P)\"\n");
 
     let (stdout, stderr, code) = run_nub(&root, &["exec", "-r", "where"]);
     let _ = std::fs::remove_dir_all(&root);

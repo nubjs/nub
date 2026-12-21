@@ -65,14 +65,19 @@ HERMETIC_LOG="$BENCH_HERMETIC_CACHE/verdaccio.log"
 HERMETIC_CONFIG_WARM="$HERMETIC_DIR/registry/config.warm.yaml"
 HERMETIC_CONFIG_COLD="$HERMETIC_DIR/registry/config.yaml"
 
-# Install verdaccio globally if it isn't on PATH. Pinned to v6 to match
-# test/registry/start.bash — both are meant to track the same upstream.
+# Vendored into nub: the host guard and the pinned Verdaccio live in nub's
+# tests/, three levels above this directory.
+HERMETIC_NUB_ROOT="$(cd "$(cd "$HERMETIC_DIR" && pwd -P)/../../.." && pwd)"
+HERMETIC_VERDACCIO_BIN="$HERMETIC_NUB_ROOT/tests/registry/node_modules/.bin/verdaccio"
+# shellcheck source=../../../tests/lib/host-guard.sh
+. "$HERMETIC_NUB_ROOT/tests/lib/host-guard.sh"
+
+# The repo-local Verdaccio that tests/registry/package.json pins (v6, matching
+# test/registry/start.bash), never a global install.
 _hermetic_ensure_verdaccio() {
-	if command -v verdaccio >/dev/null 2>&1; then
-		return 0
-	fi
-	echo "Installing verdaccio..." >&2
-	npm install --global verdaccio@6 2>&1 | tail -1 >&2
+	[ -x "$HERMETIC_VERDACCIO_BIN" ] && return 0
+	echo "ERROR: $HERMETIC_VERDACCIO_BIN is missing. CI installs it with \`npm ci\` in tests/registry (see .github/workflows/ci.yml)." >&2
+	return 1
 }
 
 # Wait for Verdaccio to answer HTTP on $port. Returns 1 after ~30s.
@@ -103,7 +108,7 @@ _hermetic_start_verdaccio() {
 	# dir at startup.
 	cp "$config" "$BENCH_HERMETIC_CACHE/config.yaml"
 
-	verdaccio \
+	"$HERMETIC_VERDACCIO_BIN" \
 		--config "$BENCH_HERMETIC_CACHE/config.yaml" \
 		--listen "127.0.0.1:$BENCH_VERDACCIO_PORT" \
 		>"$HERMETIC_LOG" 2>&1 &
@@ -159,7 +164,7 @@ _hermetic_warm() {
 	echo "Warming hermetic registry cache at $HERMETIC_STORAGE ..." >&2
 	echo "  (one-time network fetch; subsequent runs are offline)" >&2
 
-	_hermetic_ensure_verdaccio
+	_hermetic_ensure_verdaccio || return 1
 	if ! _hermetic_start_verdaccio "$HERMETIC_CONFIG_WARM"; then
 		return 1
 	fi
@@ -281,8 +286,11 @@ _hermetic_stop_proxy() {
 }
 
 hermetic_start() {
+	# Verdaccio serves real third-party packages, and the warm pass installs
+	# them with every package manager: GitHub Actions or the cloud builder only.
+	disposable_host_or_explain "start the hermetic benchmark registry, which fetches and serves real third-party packages" || return 1
 	mkdir -p "$BENCH_HERMETIC_CACHE"
-	_hermetic_ensure_verdaccio
+	_hermetic_ensure_verdaccio || return 1
 	if ! _hermetic_warm; then
 		return 1
 	fi

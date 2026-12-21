@@ -2,7 +2,7 @@
   "mcpServers": {
     "lat": {
       "command": "npx",
-      "args": ["--yes", "lat.md@0.12.2", "mcp"]
+      "args": ["--yes", "--ignore-scripts", "lat.md@0.12.2", "mcp"]
     },
     "chrome-devtools": {
       "command": "node",

@@ -263,8 +263,8 @@ EOF
 	assert_output --partial 'boom from pnpmfile'
 }
 
-@test "pnpmfile: pnpm-workspace.yaml pnpmfilePath override loads hook from a custom location" {
-	# pnpm v10 lets `pnpmfilePath` in pnpm-workspace.yaml point at a
+@test "pnpmfile: pnpm-workspace.yaml pnpmfile setting loads hook from a custom location" {
+	# pnpm 10 and 11 let `pnpmfile` in pnpm-workspace.yaml point at a
 	# non-default hook file. Put the hook somewhere the default
 	# resolver wouldn't find it, and prove the install still loaded
 	# it via the workspace override.
@@ -280,7 +280,7 @@ EOF2
 
 	cat >pnpm-workspace.yaml <<'EOF2'
 packages: []
-pnpmfilePath: hooks/custom-pnpmfile.cjs
+pnpmfile: hooks/custom-pnpmfile.cjs
 EOF2
 
 	mkdir -p hooks

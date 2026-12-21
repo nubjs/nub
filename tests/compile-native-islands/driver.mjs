@@ -11,6 +11,9 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import process from "node:process";
+import { requireDisposableHost } from "../lib/host-guard.mjs";
+
+requireDisposableHost("the native-islands corpus installs sharp and its prebuilt native packages from the registry");
 
 const here = dirname(fileURLToPath(import.meta.url));
 const defaults = {

@@ -10,12 +10,14 @@ The fix host-filters the prewarm graph to match the link phase (`run_gvs_prewarm
 
 ## Running the harness
 
+On CI or the disposable builder only (for example from a `nub scripts/remote-build.ts --job adhoc --script <file> --detach` script), never a developer machine: it installs and builds real Parcel releases, so `run.sh` exits 2 anywhere else (`tests/lib/host-guard.sh`).
+
 ```sh
 tests/parcel-gvs/run.sh target/fast/nub                      # default version matrix
 tests/parcel-gvs/run.sh target/fast/nub 2.12.0 2.16.4        # specific versions
 ```
 
-For each Parcel version, `run.sh` builds a minimal worker-farm fixture (`make-fixture.sh`), installs it into a **fresh, isolated** global store with the GVS forced on, and asserts exactly one `@parcel/core` store directory plus a `parcel build` that exits 0. Store isolation (`XDG_CACHE_HOME`/`XDG_DATA_HOME` per version) is load-bearing: a polluted machine-global store accumulates directories across installs and masks the over-split.
+For each Parcel version, `run.sh` builds a minimal worker-farm fixture (`make-fixture.sh`), installs it into a **fresh, isolated** global store with the GVS forced on, and asserts exactly one `@parcel/core` store directory plus a `parcel build` that exits 0. Store isolation (a sandboxed `HOME` and XDG dirs per version) is load-bearing: a polluted machine-global store accumulates directories across installs and masks the over-split.
 
 Verified against 2.9.3, 2.10.3, 2.11.0, 2.12.0, 2.13.3, and 2.16.4.
 

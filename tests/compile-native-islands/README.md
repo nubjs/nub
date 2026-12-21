@@ -12,6 +12,8 @@ Nub preserves that package unbundled inside the executable; it does not need `--
 
 ## Invocation
 
+It installs `sharp` and its prebuilt native packages from the registry, so the driver runs only on CI or the disposable builder and exits 2 on a developer machine (`tests/lib/host-guard.mjs`).
+
 Unix:
 
 ```sh

@@ -80,6 +80,14 @@ impl AubeConfigEdit {
     }
 
     pub(super) fn save(&self, path: &Path) -> miette::Result<()> {
+        if user_aube_config_path()
+            .ok()
+            .flatten()
+            .is_some_and(|user| user == path)
+        {
+            aube_util::host_guard::check_persistent_write(path, "user config file")
+                .map_err(|refusal| miette!("{refusal}"))?;
+        }
         let out = self.document.to_string();
         // Follow symlinks so a user-managed `~/.config/aube/config.toml`
         // pointing at e.g. a dotfiles repo keeps its symlink intact;
@@ -346,10 +354,8 @@ fn raw_to_yaml_value(meta: &settings_meta::SettingMeta, raw: &str) -> miette::Re
 /// workspace yaml / `package.json#aube.<name>` rather than a single
 /// scalar TOML value.
 ///
-/// The `typed_accessor_unused` flag is an audit hint for the workspace
-/// accessor self-test, not a user-facing classification — settings like
-/// `dangerouslyAllowAllBuilds` are still pure aube/pnpm-only knobs that
-/// belong in `config.toml` rather than `.npmrc`.
+/// `read_by` is an audit hint for the settings self-test, not a user-facing
+/// classification, so it plays no part here.
 fn is_aube_config_setting(meta: &settings_meta::SettingMeta) -> bool {
     matches!(
         meta.type_,

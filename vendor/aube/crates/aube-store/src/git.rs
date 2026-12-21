@@ -281,6 +281,12 @@ pub fn git_shallow_clone(
 ) -> Result<(PathBuf, String), Error> {
     validate_git_positional(url, "git url")?;
     validate_git_positional(commit, "git commit")?;
+    // A clone is third-party code arriving; a local repository (a test's bare
+    // fixture) is not, so only a remote URL meets the host guard.
+    if !url.starts_with("file://") && !Path::new(url).is_absolute() {
+        aube_util::host_guard::check_code_fetch("a git dependency", url)
+            .map_err(|refusal| Error::Git(refusal.to_string()))?;
+    }
     // Deterministic path keyed by url+commit so two callers in the
     // same process (resolver → installer) reuse the same checkout
     // instead of re-cloning. Two different repos that happen to

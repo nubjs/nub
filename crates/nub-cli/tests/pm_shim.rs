@@ -64,10 +64,8 @@ fn shim_link(dir: &Path, name: &str) -> PathBuf {
 /// A fake system PM: prints `FAKE:<its own path>:<args>` so a test asserts the
 /// exact (program, argv) the shim exec'd.
 fn fake_pm(dir: &Path, name: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    std::fs::write(&path, "#!/bin/sh\necho \"FAKE:$0:$@\"\n").unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    nub_core::test_support::write_executable(&path, "#!/bin/sh\necho \"FAKE:$0:$@\"\n");
     path
 }
 

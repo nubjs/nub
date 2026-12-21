@@ -18,7 +18,7 @@
 # `scripts/set-version.mjs` does not stamp it, same as nub-cache-key.)
 [package]
 name = "nub-core"
-version = "0.11.4"
+version = "0.11.5"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -34,6 +34,9 @@ repository = "https://github.com/nubjs/nub"
 # `ruzstd` (pure-Rust decode at runtime) ships in the binary; `zstd`/`tar`/`sha2`
 # (encode + key-hash at build time) are build-deps that never reach the binary.
 embed-runtime = ["dep:ruzstd", "dep:zstd", "dep:tar", "dep:sha2", "dep:blake3"]
+# Exposes `test_support` to dependents' tests; enabled only from their
+# `[dev-dependencies]`, so no shipped build compiles it.
+test-support = []
 
 [dependencies]
 anyhow = "1"
@@ -75,6 +78,13 @@ semver = "1"
 # launches and the version pnpm-lock.yaml records agree. A dependency-free leaf
 # (regex only), unlike the rest of the engine.
 aube-semver = { path = "../../vendor/aube/crates/aube-semver" }
+# `.npmrc` lines and `${VAR}` placeholders read as the vendored engine reads
+# them, so the launcher's registry and auth lookups agree with the install. A
+# dependency-free leaf, like aube-semver.
+aube-npmrc = { path = "../../vendor/aube/crates/aube-npmrc" }
+# The host guard: refuses persistent-environment writes outside temp and
+# third-party downloads off disposable hosts in test and development builds.
+nub-host-guard = { path = "../nub-host-guard" }
 serde = { version = "1", features = ["derive"] }
 # `preserve_order` makes serde_json::Map keep INSERTION order (IndexMap-backed).
 # Load-bearing for the pin writers in `pm::resolve`: a `package.json` round-trip

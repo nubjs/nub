@@ -2,6 +2,8 @@
 
 End-to-end checks for the standalone runner package (`npm/runner`): the packed tarballs are installed into a throwaway project and each fixture runs three ways — under `node --import <pkg>`, under `--require <pkg>`, and through the package's own `nubr` command — with stdout compared to `fixtures/expected.txt`. Install-from-tarball is the point — the addon discovery, the `@oxc-project/runtime` dependency, the flat package layout, and the `node_modules/.bin` shim are only exercised through a real install, never from the dev tree (where a sibling `runtime/addons/` masks addon-resolution bugs; one shipped that way in the first cut).
 
+The install pulls `@js-temporal/polyfill` (and tsx) from the registry, so `run-matrix.sh` runs only on CI or the disposable builder and exits 2 on a developer machine (`tests/lib/host-guard.sh`).
+
 ```sh
 make addon-fast                                         # or any built runtime/addons/nub-native.node
 tests/runner/run-matrix.sh                              # host node

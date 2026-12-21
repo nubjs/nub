@@ -65,6 +65,8 @@ Diffs two extracted graphs for equality (exit 0 = equal, 1 = divergence with a h
 
 ## Running
 
+On CI or the disposable builder only, never a developer machine: these are real installs, so the script exits 2 anywhere else (`tests/lib/host-guard.sh`).
+
 ```sh
 cargo build -p nub-cli                      # or use target/release/nub
 tests/mutation/run-mutations.sh target/release/nub

@@ -6,10 +6,19 @@
 //! flowed or blocked, by the rules pnpm's own output follows, so no field
 //! needs its own formatting rule. Key order is the serializer's.
 //!
-//! One case departs from the fork: a scalar nested in a flow collection stays
-//! on one line, double-quoted if it holds a line feed, as pnpm's later writers
-//! keep it. The fork writes a multi-line one there as a block scalar, which no
-//! YAML reader accepts inside `{}` or `[]`, pnpm's included.
+//! Where pnpm's output would not read back as written, this departs from it:
+//!
+//! - A scalar nested in a flow collection stays on one line, double-quoted if
+//!   it holds a line feed, as pnpm's later writers keep it. The fork writes a
+//!   multi-line one there as a block scalar, which no YAML reader accepts
+//!   inside `{}` or `[]`, pnpm's included.
+//! - Three shapes pnpm leaves bare are quoted, so Nub reads its own file back
+//!   unchanged, and pnpm reads the quoted form the same: a signed float with a
+//!   leading dot (`+.5`), plain to the fork and js-yaml 4 and a number to Nub's
+//!   reader; a `:` followed by one of `,[]{}?` inside `{}` or `[]`, which Nub's
+//!   reader or pnpm's refuses; and a multi-line string ending in a blank line,
+//!   whose `|+` block takes in the blank line pnpm writes after an entry and
+//!   reads back longer under pnpm's reader too.
 
 use aube_util::PnpmYamlWriter;
 use yaml_serde::{Mapping, Number, Value};
@@ -251,12 +260,20 @@ impl Dumper {
             } else if !is_printable(c) {
                 return Style::Double;
             }
-            plain = plain && is_plain_safe(c, prev, in_block);
+            // A departure from pnpm; see the module doc.
+            let after_colon_in_flow =
+                !in_block && prev == Some(':') && matches!(c, ',' | '[' | ']' | '{' | '}' | '?');
+            plain = plain && is_plain_safe(c, prev, in_block) && !after_colon_in_flow;
             prev = Some(c);
         }
         if has_line_break {
-            Style::Literal
-        } else if plain && !resolves_as_non_string(text, self.0) {
+            // A departure from pnpm's `|+`; see the module doc.
+            if text == "\n" || text.ends_with("\n\n") {
+                Style::Double
+            } else {
+                Style::Literal
+            }
+        } else if plain && !resolves_as_non_string(text, self.0) && !nub_reads_as_float(text) {
             Style::Plain
         } else {
             Style::Single
@@ -344,6 +361,14 @@ fn resolves_as_non_string(text: &str, writer: PnpmYamlWriter) -> bool {
     ) || is_yaml_int(text, writer)
         || is_yaml_float(text, writer)
         || is_yaml_timestamp(text)
+}
+
+/// Whether Nub's reader takes the plain scalar `text` for a float: Rust's
+/// float syntax after one optional `+`, as `yaml_serde` reads it. That takes in
+/// `+.5`, which the fork and js-yaml 4 read as text; see the module doc.
+fn nub_reads_as_float(text: &str) -> bool {
+    let unsigned = text.strip_prefix('+').unwrap_or(text);
+    !unsigned.starts_with(['+', '-']) && unsigned.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
 /// Whether `writer` reads `_` separators in a number.
@@ -554,22 +579,15 @@ fn walk_timestamp(bytes: &[u8]) -> bool {
     c.done()
 }
 
-/// js-yaml's `blockHeader` for an indent of 2.
+/// js-yaml's `blockHeader` for an indent of 2. No string that would take `+`
+/// chomping gets here.
 fn block_header(text: &str) -> String {
     let indicator = if text.trim_start_matches('\n').starts_with(' ') {
         "2"
     } else {
         ""
     };
-    let clip = text.ends_with('\n');
-    let keep = clip && (text.ends_with("\n\n") || text == "\n");
-    let chomp = if keep {
-        "+"
-    } else if clip {
-        ""
-    } else {
-        "-"
-    };
+    let chomp = if text.ends_with('\n') { "" } else { "-" };
     format!("{indicator}{chomp}\n")
 }
 
@@ -674,6 +692,7 @@ fn js_number(number: &Number) -> String {
 mod tests {
     use super::to_pnpm_yaml;
     use aube_util::PnpmYamlWriter::{self, JsYaml4, JsYamlFork, Pnpm11, Pnpm12};
+    use yaml_serde::{Mapping, Value};
 
     const WRITERS: [PnpmYamlWriter; 4] = [JsYamlFork, JsYaml4, Pnpm11, Pnpm12];
 
@@ -840,7 +859,8 @@ snapshots:
 
     /// The writers part on which strings read back as numbers: the fork and
     /// pnpm 12 read `_` separators, js-yaml 4 no number past a double's
-    /// range, and pnpm 11 and 12 a signed leading-dot float.
+    /// range, and pnpm 11 and 12 a signed leading-dot float, which every
+    /// writer quotes here.
     #[test]
     fn each_writer_quotes_the_numbers_it_reads() {
         let digits = "9".repeat(400);
@@ -851,8 +871,9 @@ snapshots:
             ("1_000", [true, false, false, true]),
             ("0x1_F", [true, false, false, true]),
             ("1_0.5", [true, false, false, true]),
-            ("+.5", [false, false, true, true]),
-            ("+.5e3", [false, false, true, true]),
+            // Quoted by every writer, since Nub's reader takes them for numbers.
+            ("+.5", [true, true, true, true]),
+            ("+.5e3", [true, true, true, true]),
             (".5", [true, true, true, true]),
             ("1.", [true, true, true, true]),
             ("1e400", [true, false, true, true]),
@@ -873,6 +894,147 @@ snapshots:
                     format!("k: {expected}\n"),
                     "{writer:?} on {text:?}"
                 );
+            }
+        }
+    }
+
+    fn map(entries: impl IntoIterator<Item = (String, Value)>) -> Value {
+        let entries = entries.into_iter().map(|(k, v)| (Value::String(k), v));
+        Value::Mapping(Mapping::from_iter(entries))
+    }
+
+    /// The YAML half of this fixture is what pnpm's own writer produced for
+    /// the JSON half. It holds each shape the layout depends on: flow keys at
+    /// any depth, blank lines between entries, nested lists, long keys, and
+    /// text that looks like YAML.
+    #[test]
+    fn lays_out_a_document_as_pnpm_does() {
+        let document: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/pnpm-writer.json")).unwrap();
+        let expected = include_str!("../../tests/fixtures/pnpm-writer.yaml").replace("\r\n", "\n");
+        for writer in WRITERS {
+            let written = to_pnpm_yaml(&document, writer).unwrap();
+            assert!(
+                written == expected,
+                "{writer:?} expected:\n{expected}\nwrote:\n{written}"
+            );
+            assert_eq!(yaml_serde::from_str::<Value>(&written).unwrap(), document);
+        }
+    }
+
+    /// Each row is a string, then what pnpm's own writer makes of it as a
+    /// value in a block map, inside `{…}`, and as a key. `1_000` is a number to
+    /// the writers that read `_` separators, the fork and pnpm 12's.
+    #[test]
+    fn quotes_what_pnpm_quotes() {
+        #[rustfmt::skip]
+        let rows = [
+            ("^10.0.0,>=14.0.0", "^10.0.0,>=14.0.0", "'^10.0.0,>=14.0.0'", "^10.0.0,>=14.0.0"),
+            ("a[b]{c}", "a[b]{c}", "'a[b]{c}'", "a[b]{c}"),
+            ("[a]", "'[a]'", "'[a]'", "'[a]'"),
+            (">=8", "'>=8'", "'>=8'", "'>=8'"),
+            ("1.0.0", "1.0.0", "1.0.0", "1.0.0"),
+            ("1.10", "'1.10'", "'1.10'", "'1.10'"),
+            ("1_000", "'1_000'", "'1_000'", "'1_000'"),
+            ("0x1F", "'0x1F'", "'0x1F'", "'0x1F'"),
+            ("0o17", "'0o17'", "'0o17'", "'0o17'"),
+            ("-1e+3", "'-1e+3'", "'-1e+3'", "'-1e+3'"),
+            (".5", "'.5'", "'.5'", "'.5'"),
+            (".e0", ".e0", ".e0", ".e0"),
+            ("+.INF", "'+.INF'", "'+.INF'", "'+.INF'"),
+            ("null", "'null'", "'null'", "'null'"),
+            ("true", "'true'", "'true'", "'true'"),
+            ("yes", "yes", "yes", "yes"),
+            ("<<", "'<<'", "'<<'", "'<<'"),
+            ("2020-01-01", "'2020-01-01'", "'2020-01-01'", "'2020-01-01'"),
+            ("2020-1-1", "2020-1-1", "2020-1-1", "2020-1-1"),
+            ("2020-1-1 1:00:00 +1", "'2020-1-1 1:00:00 +1'", "'2020-1-1 1:00:00 +1'", "'2020-1-1 1:00:00 +1'"),
+            ("@a/b", "'@a/b'", "'@a/b'", "'@a/b'"),
+            ("a#b", "a#b", "a#b", "a#b"),
+            ("a #b", "'a #b'", "'a #b'", "'a #b'"),
+            ("a:b", "a:b", "a:b", "a:b"),
+            ("a: b", "'a: b'", "'a: b'", "'a: b'"),
+            ("a:", "'a:'", "'a:'", "'a:'"),
+            ("a ", "'a '", "'a '", "'a '"),
+            ("'a'", "'''a'''", "'''a'''", "'''a'''"),
+            ("a'b", "a'b", "a'b", "a'b"),
+            ("é", "é", "é", "é"),
+            ("\t\u{A0}", r#""\t\_""#, r#""\t\_""#, r#""\t\_""#),
+            ("\u{FEFF}", r#""\uFEFF""#, r#""\uFEFF""#, r#""\uFEFF""#),
+            ("a\nb", "|-\n  a\n  b", r#""a\nb""#, r#""a\nb""#),
+            ("a\n\nb\n", "|\n  a\n\n  b", r#""a\n\nb\n""#, r#""a\n\nb\n""#),
+            ("\n b", "|2-\n\n   b", r#""\n b""#, r#""\n b""#),
+            ("", "''", "''", "''"),
+        ];
+        for writer in [JsYamlFork, Pnpm12] {
+            for (text, block, flow, key) in rows {
+                let value = map([("v".to_string(), Value::String(text.to_string()))]);
+                assert_eq!(
+                    to_pnpm_yaml(&value, writer).unwrap(),
+                    format!("v: {block}\n"),
+                    "{writer:?}"
+                );
+                assert_eq!(
+                    to_pnpm_yaml(&map([("engines".to_string(), value)]), writer).unwrap(),
+                    format!("engines: {{v: {flow}}}\n"),
+                    "{writer:?}"
+                );
+                assert_eq!(
+                    to_pnpm_yaml(&map([(text.to_string(), Value::Bool(true))]), writer).unwrap(),
+                    format!("{key}: true\n"),
+                    "{writer:?}"
+                );
+            }
+        }
+    }
+
+    /// Every string of up to three characters that YAML could misread, in
+    /// every place a lockfile holds free text.
+    #[test]
+    fn every_short_string_reads_back_as_itself() {
+        const PIECES: &[&str] = &[
+            ",", " ", "}", "]", "{", "[", ":", "#", "'", "\"", "x", "1", "\n", "-", "?", "&", "*",
+            "!", "|", ">", "%", "@", "`", "=", "~", ".", "+", "\\", "\t", "é",
+        ];
+        let mut texts = vec![String::new()];
+        let mut start = 0;
+        for _ in 0..3 {
+            let end = texts.len();
+            for index in start..end {
+                for piece in PIECES {
+                    texts.push(format!("{}{piece}", texts[index]));
+                }
+            }
+            start = end;
+        }
+        for texts in texts.chunks(512) {
+            let strings = || texts.iter().cloned().map(Value::String);
+            let list = || Value::Sequence(strings().collect());
+            let values = || {
+                map(strings()
+                    .enumerate()
+                    .map(|(i, text)| (format!("k{i}"), text)))
+            };
+            let keys = || map(texts.iter().map(|text| (text.clone(), Value::Bool(true))));
+            // `packages` puts a blank line after each value.
+            let document = map([
+                ("values".to_string(), values()),
+                ("keys".to_string(), keys()),
+                ("list".to_string(), list()),
+                ("packages".to_string(), values()),
+                ("engines".to_string(), values()),
+                ("resolution".to_string(), keys()),
+                ("os".to_string(), list()),
+            ]);
+            for writer in WRITERS {
+                let written = to_pnpm_yaml(&document, writer).unwrap();
+                match yaml_serde::from_str::<Value>(&written) {
+                    Ok(read) => assert!(
+                        read == document,
+                        "{writer:?} read back differently:\n{written}"
+                    ),
+                    Err(err) => panic!("{writer:?}: {err} in:\n{written}"),
+                }
             }
         }
     }

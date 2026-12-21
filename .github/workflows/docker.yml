@@ -147,7 +147,9 @@ jobs:
             NUB_VERSION=${{ steps.ver.outputs.value }}
             NUB_REVISION=${{ github.sha }}
           cache-from: type=gha,scope=docker-${{ matrix.variant }}
-          cache-to: type=gha,mode=max,scope=docker-${{ matrix.variant }}
+          # Written from main only: a PR's cache is visible to that PR alone but counts
+          # against the repo's 10 GB cache limit.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=docker-${{ matrix.variant }}' || '' }}
 
       - name: Smoke test ${{ matrix.variant }} image
         run: docker run --rm nub-local:${{ matrix.variant }} /usr/local/bin/smoke.sh

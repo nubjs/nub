@@ -10,7 +10,6 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -66,8 +65,7 @@ fn write_shim(root: &Path, name: &str, target: Option<&Path>) -> PathBuf {
         log = log.display(),
     );
     let shim = dir.join("node");
-    std::fs::write(&shim, script).unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    nub_core::test_support::write_executable(&shim, &script);
     dir
 }
 
@@ -221,32 +219,28 @@ fn a_shim_serving_a_different_node_per_project_is_asked_again_in_each() {
     };
     let root = tmp("per-project");
     let old = root.join("old-node");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &old,
         "#!/bin/sh\n\
          case \"$1\" in\n\
            --version) echo v16.20.2 ;;\n\
            -e) printf 'v16.20.2\\n%s' \"$0\" ;;\n\
          esac\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     // Like mise reading the directory's `mise.toml`: a marker file picks the Node.
     let shim_dir = root.join("shims");
     std::fs::create_dir_all(&shim_dir).unwrap();
     let shim = shim_dir.join("node");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &shim,
-        format!(
+        &format!(
             "#!/bin/sh\n\
              if [ -f use-old-node ]; then exec '{}' \"$@\"; fi\n\
              exec '{}' \"$@\"\n",
             old.display(),
             node.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let run_in = |project: &str| {
         let dir = root.join(project);

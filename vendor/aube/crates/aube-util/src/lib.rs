@@ -10,6 +10,9 @@ pub mod diag;
 pub mod diag_kernel;
 pub mod engine_context;
 pub mod env;
+/// The host guard every persistent-environment write and third-party download
+/// in the engine passes through; shared with nub-core so both enforce one rule.
+pub use nub_host_guard as host_guard;
 
 // Convenience re-exports of the diagnostics public API so binaries can
 // reference `aube_util::DiagConfig` instead of `aube_util::diag::DiagConfig`.
@@ -45,6 +48,7 @@ pub mod path;
 pub mod pkg;
 pub mod snapshot;
 pub mod terminal;
+pub mod tree_lock;
 pub mod url;
 
 use serde::{Deserialize, Deserializer};

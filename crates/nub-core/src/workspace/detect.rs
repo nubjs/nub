@@ -126,7 +126,14 @@ fn detect_project_walk(cwd: &Path) -> Option<(Project, Vec<PathBuf>)> {
             if project_root.is_none() {
                 project_root = Some((dir.clone(), manifest.clone()));
             }
-            if manifest.get("workspaces").is_some() {
+            // A `workspaces` object without `packages` (a Yarn 1 member
+            // setting only `nohoist`) names no workspace: Yarn 1 walks on.
+            let names_workspaces = match manifest.get("workspaces") {
+                Some(serde_json::Value::Object(ws)) => ws.contains_key("packages"),
+                Some(serde_json::Value::Null) | None => false,
+                Some(_) => true,
+            };
+            if names_workspaces {
                 workspace_root = Some(dir.clone());
                 break;
             }
@@ -364,6 +371,30 @@ mod tests {
     // a dir as a workspace root via `pnpm-workspace.yaml` ONLY when pnpm is the
     // incumbent PM (a committed `pnpm-lock.yaml`). A root package.json with no
     // `workspaces` field isolates the pnpm-workspace.yaml signal.
+
+    /// A Yarn 1 member setting only `nohoist` in `workspaces` is no workspace
+    /// root; the walk goes on to the one that lists packages.
+    #[test]
+    fn a_nohoist_only_member_is_not_the_workspace_root() {
+        let dir = fixture("nohoist");
+        std::fs::remove_file(dir.join("pnpm-workspace.yaml")).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":{"packages":["pkgs/*"]}}"#,
+        )
+        .unwrap();
+        let member = dir.join("pkgs/m");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"m","workspaces":{"nohoist":["x"]}}"#,
+        )
+        .unwrap();
+        let proj = detect_project(&member).expect("member package.json detected");
+        assert_eq!(proj.root, member);
+        assert_eq!(proj.workspace_root.as_deref(), Some(dir.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn pnpm_workspace_yaml_does_not_set_root_when_pnpm_not_incumbent() {

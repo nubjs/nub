@@ -55,9 +55,9 @@ fn write(root: &Path, path: &str, contents: &str) {
 /// inside a script — the re-entrancy channel the marker exists to close.
 fn install_stub_wrapper(path: &Path, tally: &Path) {
     std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         path,
-        format!(
+        &format!(
             r#"#!/usr/bin/env node
 const {{ appendFileSync }} = require("node:fs");
 const {{ spawnSync }} = require("node:child_process");
@@ -82,10 +82,7 @@ process.exit(res.status ?? 1);
 "#,
             tally = tally.to_string_lossy()
         ),
-    )
-    .expect("write stub");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
 }
 
 fn install_local_wrapper(root: &Path, tally: &Path) {
@@ -315,13 +312,10 @@ fn nubx_does_not_take_the_prefix() {
     let tally = dir.path().join("tally");
     install_local_wrapper(dir.path(), &tally);
     let bin = dir.path().join("node_modules/.bin/probe-bin");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &bin,
         "#!/usr/bin/env node\nconsole.log(JSON.stringify({ FROM_WRAPPER: process.env.FROM_WRAPPER ?? null }));\n",
-    )
-    .expect("write bin");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
 
     let run = run(dir.path(), &["exec", "probe-bin"]);
     assert!(run.status.success(), "stderr: {}", run.stderr);

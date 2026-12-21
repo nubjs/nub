@@ -3,7 +3,8 @@ name: address-issue
 description: >-
   End-to-end playbook for working a GitHub issue (or bug-fix PR) on nubjs/nub:
   triage → acknowledge an external report with an "Investigating" comment →
-  reproduce it yourself → SIZE it → fix it at that size (most issues are a small
+  reproduce it yourself (on the builder VM — an issue repro is third-party code
+  and never runs on the dev Mac) → SIZE it → fix it at that size (most issues are a small
   fix you just write — no investigation spike, no sub-agent fleet, no top-tier
   model) → open a PR that references the issue with `Closes #N` → on merge,
   comment the resolution → on release, comment the version + release link. Invoke
@@ -39,8 +40,9 @@ gh issue view <n> --repo nubjs/nub --comments
 - **Read the COMMENTS and the resolution history, not just the body.** The body says what someone wanted; the thread says what's true. A "feature request" can be a deliberate prior rejection; a "bug" can already be fixed on `main`.
 - **Understand the intent and question the design.** Don't stop at the literal symptom or a proposed workaround. Ask what the reporter or PR author is actually trying to achieve, take that intent through to its logical endpoint, and consider whether an assumption in Nub's system design should be reconsidered. Look for what in the code let the bug exist — duplicated rules, an unconstrained type, divergent sibling paths, a missing invariant, or a deeper structural flaw.
 - **Classify it.** Genuine bug, usage question, feature request, duplicate, or already-fixed? Mechanical fix (land it) or a maintainer-owned surface (propose, get sign-off)?
-- **Reproduce empirically before reading source or deciding.** Build a minimal differential fixture — the behavior under nub vs the reference tool it claims parity with — in a throwaway `/tmp` dir. A divergence IS the finding.
-- **Do the reproduction YOURSELF.** It is a fixture and a couple of commands; a second-hand repro is a lead you then have to re-verify anyway.
+- **Reproduce empirically before reading source or deciding.** Build a minimal differential fixture — the behavior under nub vs the reference tool it claims parity with — as a builder adhoc script (`nub scripts/remote-build.ts --job adhoc --script <file> --detach`, the `ad-hoc-test` skill), with HOME and every XDG dir sandboxed by `sandbox_user_env` from `tests/lib/host-guard.sh`. A divergence IS the finding.
+- **Never reproduce on the dev Mac when the repro runs third-party code** — the reporter's project or packages, lifecycle scripts, the reference PM, `nubx`/dlx, a global install, a Node download — or touches PATH, a shell profile or global bin. An issue repro is untrusted input by definition. A real macOS-only behavior goes to `ci-adhoc-test`; a local container or VM does not count. Nor does an issue repro of CLI or launcher behavior run locally, even an offline, first-party one: fixture-tree scripts, generated wrappers, shims or fake binaries, a temporary PATH, or a stress loop of many processes all go to the builder. Only running the built nub on a few hand-written, dependency-free source files may happen locally.
+- **Do the reproduction YOURSELF.** It is a fixture and a couple of commands; a second-hand repro is a lead you then have to re-verify anyway. Doing it yourself does not mean doing it on this machine.
 
 ## Step 1b — Size it, and let the size pick the machinery
 
@@ -90,7 +92,7 @@ cd /tmp/nub-fix-<n>
 scripts/rust-build.sh build -p nub-cli --profile fast
 ```
 
-Before pushing, run the pre-push verification loop: incremental build → the exact CI gates (clippy and the scoped `cargo test` on a VM through the `remote-build` skill, `cargo fmt --check` here) → an e2e tmp-fixture run of the specific behavior → Docker for anything touching the global cache/config → promote a regression test for this bug into the suite. Get it green and push ONCE.
+Before pushing, run the pre-push verification loop: incremental build → the exact CI gates (clippy and the scoped `cargo test` on a VM through the `remote-build` skill, `cargo fmt --check` here) → an e2e fixture run of the specific behavior on the builder → anything touching the global cache/config, global installs, PATH or shell profiles under a sandboxed HOME and every XDG dir, off-host → promote a regression test for this bug into the suite. Get it green and push ONCE.
 
 ## Step 3b — Update docs if the fix changes user-facing behavior
 
@@ -157,7 +159,7 @@ In practice the `release` skill's Step 5 executes this in bulk across the whole 
 
 | Step | Action |
 | --- | --- |
-| Triage | `gh issue view <n> --comments` · read the thread · reproduce it yourself with a differential fixture |
+| Triage | `gh issue view <n> --comments` · read the thread · reproduce it yourself with a differential fixture on the builder (never third-party code on the dev Mac) |
 | Size | Answer it · Small fix (default — just fix it, no sub-agents) · Real change (≤1 agent + ≤1 reviewer) · Big (full orchestrator shape) |
 | Acknowledge | `gh issue comment <n> --body "Investigating."` — exactly that, nothing more (external only) |
 | Fix | in a worktree off `origin/main`; machinery scaled to the size; pre-push loop green; add a regression test |

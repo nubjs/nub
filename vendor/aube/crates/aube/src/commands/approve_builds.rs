@@ -321,7 +321,7 @@ struct GlobalIgnored {
 }
 
 fn collect_global_ignored() -> miette::Result<Vec<GlobalIgnored>> {
-    let layout = super::global::GlobalLayout::resolve()?;
+    let layout = super::global::GlobalLayout::resolve_for_write()?;
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for info in super::global::scan_packages(&layout.pkg_dir) {

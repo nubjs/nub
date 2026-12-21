@@ -41,6 +41,7 @@ use nub_core::node::{
     discovery, flags, spawn,
     version::{NodeVersion, VersionPin},
 };
+use nub_core::version_management::download::{WGET_STALL_ARGS, run_curl};
 use nub_core::version_management::{extract_verified_node_archive, parse_target_spec};
 use ui::FirstRun;
 
@@ -2342,17 +2343,22 @@ fn download_via_commands(
     curl: Option<&Path>,
     wget: Option<&Path>,
 ) -> Result<()> {
+    // Guard the download, not the downloader: a refused curl would otherwise
+    // fall through to wget. `file://` is the tests' local release seam.
+    if url.starts_with("https://") || url.starts_with("http://") {
+        nub_core::host_guard::check_code_fetch("a Node release", url)?;
+    }
     let muted = notice.owns_terminal() || !std::io::stderr().is_terminal();
     let mut failures = Vec::new();
 
     if let Some(curl) = curl {
         let mut cmd = Command::new(curl);
         hidden::apply(&mut cmd);
-        cmd.args(["-fSL", "--retry", "2"]);
+        cmd.arg("-fSL");
         if muted {
             cmd.arg("-s");
         }
-        match cmd.arg("-o").arg(dest).arg(url).status() {
+        match run_curl(cmd.arg("-o").arg(dest).arg(url)) {
             Ok(status) if status.success() => return Ok(()),
             Ok(status) => failures.push(format!("curl failed to download {url} ({status})")),
             Err(error) => failures.push(format!("running curl: {error}")),
@@ -2361,6 +2367,7 @@ fn download_via_commands(
     if let Some(wget) = wget {
         let mut cmd = Command::new(wget);
         hidden::apply(&mut cmd);
+        cmd.args(WGET_STALL_ARGS);
         if muted {
             cmd.arg("-q");
         }
@@ -3809,11 +3816,8 @@ mod tests {
 
     #[cfg(unix)]
     fn downloader_script(dir: &Path, name: &str, exit_code: u8) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\nexit {exit_code}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        nub_core::test_support::write_executable(&path, &format!("#!/bin/sh\nexit {exit_code}\n"));
         path
     }
 
@@ -3824,7 +3828,7 @@ mod tests {
         let curl = downloader_script(&dir, "curl", 19);
         let wget = downloader_script(&dir, "wget", 0);
         let result = download_via_commands(
-            "https://example.invalid/node.tar.xz",
+            "file:///nub-launcher-test/node.tar.xz",
             &dir.join("node.tar.xz"),
             &FirstRun::new(None),
             Some(&curl),
@@ -3842,7 +3846,7 @@ mod tests {
         let curl = downloader_script(&dir, "curl", 19);
         let wget = downloader_script(&dir, "wget", 23);
         let error = download_via_commands(
-            "https://example.invalid/node.tar.xz",
+            "file:///nub-launcher-test/node.tar.xz",
             &dir.join("node.tar.xz"),
             &FirstRun::new(None),
             Some(&curl),
@@ -5307,8 +5311,7 @@ mod tests {
     fn fake_version_manager_node(root: &Path, claimed: &str, script: &str) -> PathBuf {
         let node = node_in_version_dir(&root.join(claimed));
         fs::create_dir_all(node.parent().unwrap()).unwrap();
-        fs::write(&node, script).unwrap();
-        set_executable(&node).unwrap();
+        nub_core::test_support::write_executable(&node, script);
         node
     }
 
@@ -5325,12 +5328,10 @@ mod tests {
             "#!/bin/sh\nprintf 'v24.14.0\\n%s' \"$0\"\n",
         );
         let shim = base.join("shim-node");
-        fs::write(
+        nub_core::test_support::write_executable(
             &shim,
-            format!("#!/bin/sh\nexec '{}' \"$@\"\n", node.display()),
-        )
-        .unwrap();
-        set_executable(&shim).unwrap();
+            &format!("#!/bin/sh\nexec '{}' \"$@\"\n", node.display()),
+        );
 
         let version = NodeVersion::new(24, 14, 0);
         assert_eq!(

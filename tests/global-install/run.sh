@@ -55,21 +55,30 @@
 # Usage: tests/global-install/run.sh <path-to-nub>
 set -uo pipefail
 
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh" || exit 2
+require_disposable_host "the global-install harness installs cowsay and semver from the registry"
+
 NUB="${1:?usage: run.sh <path-to-nub>}"
 NUB=$(cd "$(dirname "$NUB")" && pwd)/$(basename "$NUB")
 [ -x "$NUB" ] || { echo "not executable: $NUB"; exit 2; }
 
 ROOT=$(mktemp -d)
-HOME_DIR="$ROOT/home"
 WORK="$ROOT/work"
-mkdir -p "$HOME_DIR" "$WORK"
+mkdir -p "$WORK"
 trap 'rm -rf "$ROOT"' EXIT
+# HOME, every XDG dir, ZDOTDIR and npm's config all point into the sandbox;
+# PNPM_HOME and npm_config_* overrides, which a developer shell commonly exports
+# and which used to win over HOME, are cleared.
+sandbox_user_env "$ROOT"
+HOME_DIR="$HOME"
 cd "$WORK" || exit 1
 
-# PNPM_HOME is commonly exported on a developer machine and used to win over
-# HOME when resolving the global root, so a run that does not clear it escapes
-# the sandbox and writes into the real home.
-run() { env -u PNPM_HOME -u XDG_DATA_HOME -u XDG_BIN_HOME HOME="$HOME_DIR" "$NUB" "$@"; }
+# XDG_DATA_HOME and XDG_BIN_HOME are dropped on purpose: the cases check the
+# DEFAULT placement, derived from the sandboxed HOME. Each case names its shell,
+# because the shell picks which profile the PATH wiring edits.
+run() { env -u XDG_DATA_HOME -u XDG_BIN_HOME SHELL="$CASE_SHELL" "$NUB" "$@"; }
+CASE_SHELL=/bin/bash   # cases 1-4; case 5 switches to zsh
 
 fail=0
 check() { if [ "$2" = "0" ]; then echo "  PASS  $1"; else echo "  FAIL  $1"; fail=1; fi; }
@@ -129,11 +138,12 @@ echo "== 5. an install wires the bin dir onto PATH, exactly once =="
 # shell only ever reports the winning PATH entry.
 run remove -g cowsay >/dev/null 2>&1
 rm -f "$HOME_DIR/.zshrc"
-SHELL=/bin/zsh run install -g cowsay > "$ROOT/i5.log" 2>&1
+CASE_SHELL=/bin/zsh
+run install -g cowsay > "$ROOT/i5.log" 2>&1
 grep -q "PATH: added" "$ROOT/i5.log"; check "install reports wiring the bin dir onto PATH" $?
 grep -q '^# nub global bin$' "$HOME_DIR/.zshrc" 2>/dev/null; check "the marked block landed in the profile" $?
 
-SHELL=/bin/zsh run install -g cowsay > "$ROOT/i5b.log" 2>&1
+run install -g cowsay > "$ROOT/i5b.log" 2>&1
 blocks=$(grep -c '^# nub global bin$' "$HOME_DIR/.zshrc" 2>/dev/null || echo 0)
 [ "$blocks" = "1" ]; check "a second install leaves exactly one block (got $blocks)" $?
 grep -q "already configured" "$ROOT/i5b.log"; check "the second install says it is already configured" $?

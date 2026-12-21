@@ -109,6 +109,7 @@ mkdir -p runtime/addons && cp target/debug/libnub_native.so runtime/addons/nub-n
 PATH="$HOME/.nvm/versions/node/v24.11.0/bin:$PATH" tests/node-matrix/run.sh target/debug/nub
 PATH="$HOME/.nvm/versions/node/v26.2.0/bin:$PATH"  tests/node-matrix/run.sh target/debug/nub --collision-must-pass
 
-# Heavy real-app builds:
+# Heavy real-app builds. CI or the disposable builder only: they install real apps,
+# so real-apps.sh exits 2 anywhere else (tests/lib/host-guard.sh).
 PATH="$HOME/.nvm/versions/node/v24.11.0/bin:$PATH" tests/node-matrix/real-apps.sh target/debug/nub
 ```

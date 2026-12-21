@@ -424,3 +424,45 @@ fn update_fires_the_hook_once_not_once_per_stage() {
          install it chains must not each fire it\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
+
+/// `update --global-pnpmfile` stamps the lockfile it writes with the checksum
+/// the chained install expects. pnpm records the hash of no files when only
+/// the global pnpmfile has hooks; an update that dropped the global path wrote
+/// none, and its own chained install then called that lockfile stale.
+#[test]
+fn update_with_only_a_global_pnpmfile_writes_the_checksum_its_install_expects() {
+    let dir = fixture("update-global");
+    std::fs::remove_file(dir.join(".pnpmfile.cjs")).unwrap();
+    std::fs::write(
+        dir.join("g.cjs"),
+        "module.exports = { hooks: { readPackage(pkg) { return pkg; } } };\n",
+    )
+    .unwrap();
+    let (stdout, stderr, code) = run(&dir, &["install", "--global-pnpmfile", "g.cjs"]);
+    assert_eq!(code, 0, "seed install\nstdout: {stdout}\nstderr: {stderr}");
+    let out = Command::new(nub_binary())
+        .args(["update", "--global-pnpmfile", "g.cjs"])
+        .current_dir(&dir)
+        .env("NUB_SELF_SHIM", "0")
+        .env("XDG_DATA_HOME", dir.join("xdg-data"))
+        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
+        .env("RUST_LOG", "debug")
+        .output()
+        .expect("failed to spawn nub");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{stderr}{}",
+        project_state(&dir)
+    );
+    assert!(
+        !stderr.contains("the pnpmfile changed since the lockfile was written"),
+        "the chained install found the update's own lockfile stale:\n{stderr}"
+    );
+    let lockfile = std::fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap();
+    assert!(
+        lockfile.contains("pnpmfileChecksum: sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="),
+        "{lockfile}"
+    );
+}

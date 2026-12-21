@@ -23,8 +23,21 @@ pub struct LockfileArgs {
     #[usage(long, conflicts("--frozen-lockfile", "--prefer-frozen-lockfile"))]
     pub no_frozen_lockfile: bool,
 
+    /// pnpm's `--prefer-frozen-lockfile=false`: re-resolve even when fresh.
+    #[usage(
+        long,
+        hide,
+        conflicts = "--frozen-lockfile",
+        overrides = "--prefer-frozen-lockfile"
+    )]
+    pub no_prefer_frozen_lockfile: bool,
+
     /// Use the lockfile when fresh, re-resolve when stale.
-    #[usage(long, conflicts("--frozen-lockfile", "--no-frozen-lockfile"))]
+    #[usage(
+        long,
+        conflicts("--frozen-lockfile", "--no-frozen-lockfile"),
+        overrides = "--no-prefer-frozen-lockfile"
+    )]
     pub prefer_frozen_lockfile: bool,
 }
 
@@ -32,7 +45,7 @@ impl LockfileArgs {
     pub fn frozen_override(&self) -> Option<commands::install::FrozenOverride> {
         if self.frozen_lockfile {
             Some(commands::install::FrozenOverride::Frozen)
-        } else if self.no_frozen_lockfile {
+        } else if self.no_frozen_lockfile || self.no_prefer_frozen_lockfile {
             Some(commands::install::FrozenOverride::No)
         } else if self.prefer_frozen_lockfile {
             Some(commands::install::FrozenOverride::Prefer)

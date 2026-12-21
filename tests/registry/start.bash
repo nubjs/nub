@@ -26,6 +26,13 @@ REGISTRY_PROBE_PKG="is-positive"
 # THIS run self-skips the suite instead of inheriting a dead-registry URL.
 unset NUB_TEST_REGISTRY
 
+# Verdaccio serves real third-party packages, so this runs only on GitHub
+# Actions or the disposable cloud builder.
+# shellcheck source=../lib/host-guard.sh
+. "$REGISTRY_DIR/../lib/host-guard.sh"
+disposable_host_or_explain "start the Verdaccio test registry, which serves real third-party packages" ||
+	return 1 2>/dev/null || exit 1
+
 # Whether whatever is listening on $1 is OUR registry, rather than merely
 # something that answers HTTP. An unrelated dev server on the port makes the
 # health probe green while every fixture lookup 404s, so probe a package the
@@ -72,22 +79,18 @@ if curl -s --max-time 2 "http://localhost:${VERDACCIO_PORT}/" >/dev/null 2>&1; t
 	echo "port $occupied is taken by a non-nub server; using $VERDACCIO_PORT instead" >&2
 fi
 
-# Install verdaccio if not already available (pinned to v6, which config.yaml's
-# schema targets). tests/registry/package.json also pins verdaccio@6 for the CI
-# path; this covers contributors who source this script without `npm ci` here.
-if ! command -v verdaccio >/dev/null 2>&1; then
-	echo "Installing verdaccio@6..." >&2
-	npm install --global verdaccio@6 >&2 2>&1 | tail -1 >&2
-	if ! command -v verdaccio >/dev/null 2>&1; then
-		echo 'ERROR: verdaccio is not on PATH and `npm install --global verdaccio@6` failed' >&2
-		return 1 2>/dev/null || exit 1
-	fi
+# The repo-local Verdaccio that tests/registry/package.json pins (v6, which
+# config.yaml's schema targets), never a global install.
+VERDACCIO_BIN="$REGISTRY_DIR/node_modules/.bin/verdaccio"
+if [ ! -x "$VERDACCIO_BIN" ]; then
+	echo "ERROR: $VERDACCIO_BIN is missing. CI installs it with \`npm ci\` in tests/registry (see .github/workflows/ci.yml)." >&2
+	return 1 2>/dev/null || exit 1
 fi
 
 # Absolute config path: verdaccio resolves a relative one against its own cwd,
 # so a caller that starts the registry from anywhere but this directory would
 # otherwise die with "cannot open config file".
-verdaccio --config "$CONFIG_FILE" --listen "127.0.0.1:${VERDACCIO_PORT}" \
+"$VERDACCIO_BIN" --config "$CONFIG_FILE" --listen "127.0.0.1:${VERDACCIO_PORT}" \
 	> /tmp/nub-verdaccio.log 2>&1 &
 VERDACCIO_PID=$!
 
