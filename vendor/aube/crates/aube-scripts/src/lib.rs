@@ -1303,16 +1303,32 @@ pub fn apply_npm_manifest_env(
     script_dir: &Path,
     lifecycle_script: &str,
 ) {
-    for (key, _) in std::env::vars_os() {
-        if key.to_str().is_some_and(|k| k.starts_with("npm_package_")) {
-            cmd.env_remove(&key);
-        }
+    for key in inherited_package_env(std::env::vars_os().map(|(key, _)| key)) {
+        cmd.env_remove(key);
     }
     cmd.env("npm_lifecycle_script", lifecycle_script);
     cmd.env("npm_package_json", script_dir.join("package.json"));
     for (key, value) in manifest.npm_package_env() {
         cmd.env(key, value);
     }
+}
+
+/// The inherited `npm_package_*` names to scrub, spelled as the stamps that
+/// follow spell them. Windows names are case-insensitive, and a script that
+/// busybox ran hands its children the capitalized spelling of each one, so
+/// there the prefix matches in any case and the name is removed lowercase.
+fn inherited_package_env(
+    inherited: impl IntoIterator<Item = std::ffi::OsString>,
+) -> impl Iterator<Item = String> {
+    inherited.into_iter().filter_map(|key| {
+        let key = key.to_str()?;
+        let key = if cfg!(windows) {
+            key.to_ascii_lowercase()
+        } else {
+            key.to_string()
+        };
+        key.starts_with("npm_package_").then_some(key)
+    })
 }
 
 fn safe_jail_env_key(key: &str) -> bool {
@@ -3229,6 +3245,26 @@ mod shell_resolution_tests {
                 "acme",
                 "the name arrived as {arrived}"
             );
+        }
+    }
+
+    /// An inherited `npm_package_*` name is scrubbed before the running package's
+    /// are stamped. On Windows a capitalized one, as a busybox script hands on, is
+    /// the same variable; elsewhere it is another one.
+    #[test]
+    fn the_package_env_scrub_matches_names_as_the_platform_does() {
+        let inherited = [
+            "npm_package_name",
+            "NPM_PACKAGE_CONFIG_HOST",
+            "npm_config_registry",
+            "PATH",
+        ];
+        let scrubbed: Vec<String> =
+            inherited_package_env(inherited.map(std::ffi::OsString::from)).collect();
+        if cfg!(windows) {
+            assert_eq!(scrubbed, ["npm_package_name", "npm_package_config_host"]);
+        } else {
+            assert_eq!(scrubbed, ["npm_package_name"]);
         }
     }
 
