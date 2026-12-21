@@ -29,6 +29,9 @@ struct Package {
     builds: bool,
     /// More manifest fields, as a JSON object.
     manifest: &'static str,
+    /// More files in the tarball, by path under `package/`. A file whose
+    /// text starts with `#!` is executable.
+    files: &'static [(&'static str, &'static str)],
 }
 
 fn split(spec: &str) -> (&str, &str) {
@@ -91,6 +94,17 @@ impl Registry {
             }
             std::fs::write(src.join("package.json"), manifest.to_string()).unwrap();
             std::fs::write(src.join("index.js"), pkg.source).unwrap();
+            for (path, text) in pkg.files {
+                let file = src.join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, text).unwrap();
+                #[cfg(unix)]
+                if text.starts_with("#!") {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
             let status = Command::new("tar")
                 .args(["-czf", "package.tgz", "package"])
                 .current_dir(src.parent().unwrap())
@@ -1002,6 +1016,84 @@ fn a_string_is_quoted_as_the_declared_pnpm_reads_numbers() {
         ],
         "(declared pnpm, the `engines` pnpm-lock.yaml records)"
     );
+}
+
+/// pnpm and npm link a bundled dependency's bin only into its bundler's own
+/// `node_modules/.bin`, the first `.bin` on the bundler's script `PATH`, and
+/// never into the project's. Under every lockfile and linker, fresh and read
+/// back, including a bundle declared `true`, which `pnpm-lock.yaml` records
+/// without names.
+#[test]
+fn a_bundled_dependency_bin_is_linked_for_its_bundler_and_not_the_project() {
+    const CLI: &str = "#!/usr/bin/env node\nrequire('fs').writeFileSync('bundled-bin-ran', '')\n";
+    let registry = Registry::start(&[
+        Package {
+            spec: "bundles-list@1.0.0",
+            manifest: r#"{"bin": {"bundles-list": "index.js"}, "dependencies": {"inner-list": "1.0.0"}, "bundleDependencies": ["inner-list"], "scripts": {"postinstall": "inner-list"}}"#,
+            files: &[
+                (
+                    "node_modules/inner-list/package.json",
+                    r#"{"name": "inner-list", "version": "1.0.0", "bin": {"inner-list": "cli.js"}}"#,
+                ),
+                ("node_modules/inner-list/cli.js", CLI),
+            ],
+            ..Default::default()
+        },
+        Package {
+            spec: "bundles-all@1.0.0",
+            manifest: r#"{"bin": {"bundles-all": "index.js"}, "dependencies": {"inner-all": "1.0.0"}, "bundleDependencies": true, "scripts": {"postinstall": "inner-all"}}"#,
+            files: &[
+                (
+                    "node_modules/inner-all/package.json",
+                    r#"{"name": "inner-all", "version": "1.0.0", "bin": {"inner-all": "cli.js"}}"#,
+                ),
+                ("node_modules/inner-all/cli.js", CLI),
+            ],
+            ..Default::default()
+        },
+    ]);
+    let mut seen = Vec::new();
+    for package_manager in ["", "pnpm@10.34.10", "npm@11.6.2"] {
+        for linker in ["isolated", "hoisted"] {
+            let project = registry.project();
+            let mut manifest = json!({
+                "name": "app", "version": "1.0.0", "private": true,
+                "dependencies": ranges(&["bundles-list@1.0.0", "bundles-all@1.0.0"]),
+                "allowScripts": { "bundles-list": true, "bundles-all": true },
+            });
+            if !package_manager.is_empty() {
+                manifest["packageManager"] = package_manager.into();
+            }
+            project.write("package.json", &manifest.to_string());
+            for install in [&["install"][..], &["install", "--frozen-lockfile"]] {
+                std::fs::remove_dir_all(project.dir.join("node_modules")).ok();
+                project.nub(&[install, &["--node-linker", linker]].concat());
+                let bin = |name: &str| project.dir.join("node_modules/.bin").join(name).exists();
+                let ran = |name: &str| {
+                    project
+                        .dir
+                        .join("node_modules")
+                        .join(name)
+                        .join("bundled-bin-ran")
+                        .exists()
+                };
+                seen.push((
+                    format!("{package_manager} {linker} {}", install.join(" ")),
+                    [bin("bundles-list"), bin("bundles-all")],
+                    [bin("inner-list"), bin("inner-all")],
+                    [ran("bundles-list"), ran("bundles-all")],
+                ));
+            }
+        }
+    }
+    for (run, own, bundled, ran) in &seen {
+        assert_eq!(
+            (own, bundled, ran),
+            (&[true; 2], &[false; 2], &[true; 2]),
+            "{run}: (the bundlers' own bins in .bin, the bundled bins in .bin, \
+             the bundlers' scripts ran the bundled bins)"
+        );
+    }
 }
 
 /// Nub recorded age-gate exclusions in `.npmrc` as one comma list, pnpm

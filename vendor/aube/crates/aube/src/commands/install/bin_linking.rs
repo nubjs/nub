@@ -227,7 +227,8 @@ fn read_materialized_pkg_json_cached(
 /// The order, strongest first:
 ///
 /// 1. A package's own bins beat those of a package bundled inside another.
-///    pnpm does not link bundled bins at all, so they yield to everything.
+///    A bundled bin lands only in its bundler's own `node_modules/.bin`, which
+///    the hoisted layout shares with the packages placed under the bundler.
 /// 2. `pkg_owns_bin`, as pnpm's `compareCommandsInConflict`.
 /// 3. A dependency installed under its own package name beats one that is not
 ///    (`"ts5": "npm:typescript@5"`). **This tier is nub's, not pnpm's.** pnpm goes
@@ -351,7 +352,6 @@ fn claim_bins_for_dep(
     claims: &mut BinClaims,
     cache: &mut PkgJsonCache,
     aube_dir: &std::path::Path,
-    graph: &aube_lockfile::LockfileGraph,
     dep_path: &str,
     name: &str,
     virtual_store_dir_max_length: usize,
@@ -372,11 +372,11 @@ fn claim_bins_for_dep(
         virtual_store_dir_max_length,
         placements,
     )?;
-    claim_bins_of_pkg_dir(claims, &pkg_dir, name, pkg_json.as_ref(), graph, dep_path)
+    claim_bins_of_pkg_dir(claims, &pkg_dir, name, pkg_json.as_ref())
 }
 
-/// Offer one package's own bins (plus its bundled deps'), resolving every
-/// target against the caller's `pkg_dir`.
+/// Offer one package's own bins, resolving every target against the
+/// caller's `pkg_dir`.
 ///
 /// Split out of [`claim_bins_for_dep`] so the hoisted pass can hand in a
 /// *concrete* placement directory. A package whose name conflicts with a
@@ -388,13 +388,11 @@ fn claim_bins_of_pkg_dir(
     pkg_dir: &std::path::Path,
     name: &str,
     pkg_json: Option<&serde_json::Value>,
-    graph: &aube_lockfile::LockfileGraph,
-    dep_path: &str,
 ) -> miette::Result<()> {
     if let Some(pkg_json) = pkg_json {
         claims.offer_pkg(pkg_dir, name, pkg_json, false)?;
     }
-    claim_bundled_bins(claims, pkg_dir, pkg_json, graph, dep_path)
+    Ok(())
 }
 
 /// Hoisted layout: shim every placed package's bins into the `.bin` of
@@ -448,9 +446,14 @@ fn link_hoisted_placement_bins(
             pkg_dir,
             &pkg.name,
             pkg_json.as_ref(),
-            graph,
-            dep_path,
         )?;
+        if let Some(pkg_json) = &pkg_json {
+            claim_bundled_bins(
+                claims_by_dir.entry(bundled_bin_dir(pkg_dir)).or_default(),
+                pkg_dir,
+                pkg_json,
+            )?;
+        }
     }
     for (bin_dir, claims) in claims_by_dir {
         claims.link(&bin_dir, shim_opts, managed, preserved)?;
@@ -522,7 +525,6 @@ fn link_importer_dep_bins(
                 &mut claims,
                 cache,
                 aube_dir,
-                graph,
                 &dep.dep_path,
                 &dep.name,
                 virtual_store_dir_max_length,
@@ -649,7 +651,8 @@ pub(crate) fn maybe_link_dep_bins(
 
 /// Write per-dep `.bin/` directories holding shims for each package's
 /// *own* declared dependencies. Mirrors pnpm's post-link pass that
-/// populates `node_modules/.pnpm/<dep_path>/node_modules/.bin/`.
+/// populates `node_modules/.pnpm/<dep_path>/node_modules/.bin/`. The bins of
+/// the dependencies a package bundles go to [`bundled_bin_dir`].
 ///
 /// Without this, a dep's lifecycle script (e.g. `unrs-resolver`'s
 /// postinstall that calls `prebuild-install`) can't find transitive
@@ -681,9 +684,6 @@ pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> miette::Result<()> {
         return Ok(());
     }
     for (dep_path, pkg) in &graph.packages {
-        if pkg.dependencies.is_empty() {
-            continue;
-        }
         let pkg_dir = materialized_pkg_dir(
             aube_dir,
             dep_path,
@@ -695,6 +695,21 @@ pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> miette::Result<()> {
             // Filtered by optional / platform guards, or a staging
             // hiccup. Skipping avoids blowing up the whole install on
             // a dep that was never materialized.
+            continue;
+        }
+        if let Some(pkg_json) = read_materialized_pkg_json_cached(
+            cache,
+            aube_dir,
+            dep_path,
+            &pkg.name,
+            virtual_store_dir_max_length,
+            placements,
+        )? {
+            let mut claims = BinClaims::default();
+            claim_bundled_bins(&mut claims, &pkg_dir, &pkg_json)?;
+            claims.link(&bundled_bin_dir(&pkg_dir), shim_opts, managed, preserved)?;
+        }
+        if pkg.dependencies.is_empty() {
             continue;
         }
         let dep_modules_dir = dep_modules_dir_for(&pkg_dir, &pkg.name);
@@ -731,7 +746,6 @@ pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> miette::Result<()> {
                 &mut claims,
                 cache,
                 aube_dir,
-                graph,
                 &child_dep_path,
                 child_name,
                 virtual_store_dir_max_length,
@@ -1024,42 +1038,44 @@ fn bin_link_paths(bin_dir: &Path, name: &str) -> Vec<PathBuf> {
     vec![link]
 }
 
-/// Hoist bins declared by a package's `bundledDependencies` into
-/// `bin_dir`. The bundled children live under
-/// `<pkg_dir>/node_modules/<bundled>/` straight from the tarball — the
-/// resolver never walks them, so they don't show up in the regular
-/// packument-driven bin-linking pass and need this companion hoist.
-/// Matches pnpm's post-bin-linking pass for `hasBundledDependencies`.
-/// Used by both the root importer (`link_bins`) and the per-workspace
-/// loop so a workspace package depending on a parent with bundled deps
-/// sees the children's bins in its own `node_modules/.bin`.
+/// The `.bin` beside a package's bundled dependencies, which sit in its own
+/// `node_modules/` straight from the tarball. pnpm and npm both link a bundled
+/// bin there and nowhere else: it is the first `.bin` on the bundler's script
+/// `PATH`, and the project's `.bin` never sees it.
+fn bundled_bin_dir(pkg_dir: &std::path::Path) -> PathBuf {
+    pkg_dir.join("node_modules").join(".bin")
+}
+
+/// Offer the bins of the dependencies a package bundles. The names come from
+/// the package's own manifest, which every lockfile kind shares:
+/// `pnpm-lock.yaml` records `true` without names and `yarn.lock` records
+/// nothing.
 fn claim_bundled_bins(
     claims: &mut BinClaims,
     pkg_dir: &std::path::Path,
-    pkg_json: Option<&serde_json::Value>,
-    graph: &aube_lockfile::LockfileGraph,
-    dep_path: &str,
+    pkg_json: &serde_json::Value,
 ) -> miette::Result<()> {
-    let Some(locked) = graph.get_package(dep_path) else {
+    let Some(declared) = pkg_json
+        .get("bundledDependencies")
+        .or_else(|| pkg_json.get("bundleDependencies"))
+        .and_then(|value| {
+            serde_json::from_value::<aube_manifest::BundledDependencies>(value.clone()).ok()
+        })
+    else {
         return Ok(());
     };
-    // `pnpm-lock.yaml` records `bundledDependencies: true` without names, so
-    // a package read from one names its bundle in its own `dependencies`.
-    let every_dependency: Vec<String> = if locked.bundled_dependencies.is_empty()
-        && locked.bundled_dependencies_declared == aube_lockfile::BundledDeclaration::All
-    {
-        pkg_json
-            .and_then(|json| json.get("dependencies"))
-            .and_then(|deps| deps.as_object())
-            .map(|deps| deps.keys().cloned().collect())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    for bundled in locked.bundled_dependencies.iter().chain(&every_dependency) {
+    let dependencies: BTreeMap<String, String> = pkg_json
+        .get("dependencies")
+        .and_then(|deps| deps.as_object())
+        .map(|deps| {
+            deps.keys()
+                .map(|name| (name.clone(), String::new()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for bundled in declared.names(&dependencies) {
         let bundled_dir = pkg_dir.join("node_modules").join(bundled);
-        let bundled_pkg_json_path = bundled_dir.join("package.json");
-        let Ok(content) = std::fs::read_to_string(&bundled_pkg_json_path) else {
+        let Ok(content) = std::fs::read_to_string(bundled_dir.join("package.json")) else {
             continue;
         };
         let Ok(bundled_pkg_json) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -1453,46 +1469,6 @@ mod tests {
             .join(".bin")
             .join("node-gyp-build-optional-packages");
         (graph, expected_shim)
-    }
-
-    /// `pnpm-lock.yaml` records `bundledDependencies: true` without the
-    /// names, so a package read from one still offers the bins of every
-    /// dependency its manifest bundles.
-    #[test]
-    fn a_bundle_recorded_as_true_offers_the_bins_its_manifest_bundles() {
-        let dir = tempfile::tempdir().unwrap();
-        let pkg_dir = dir.path().join("parent");
-        let inner = pkg_dir.join("node_modules/inner");
-        std::fs::create_dir_all(&inner).unwrap();
-        let manifest = serde_json::json!({
-            "name": "parent", "version": "1.0.0",
-            "dependencies": { "inner": "1.0.0" },
-            "bundleDependencies": true,
-        });
-        std::fs::write(
-            inner.join("package.json"),
-            r#"{"name":"inner","version":"1.0.0","bin":{"inner":"cli.js"}}"#,
-        )
-        .unwrap();
-        std::fs::write(inner.join("cli.js"), "#!/usr/bin/env node\n").unwrap();
-        let mut parent = locked("parent", "1.0.0", BTreeMap::new());
-        parent.bundled_dependencies_declared = aube_lockfile::BundledDeclaration::All;
-        let graph = LockfileGraph {
-            packages: BTreeMap::from([("parent@1.0.0".to_string(), parent)]),
-            ..Default::default()
-        };
-        let mut claims = BinClaims::default();
-        claim_bins_of_pkg_dir(
-            &mut claims,
-            &pkg_dir,
-            "parent",
-            Some(&manifest),
-            &graph,
-            "parent@1.0.0",
-        )
-        .unwrap();
-        let claimed: Vec<_> = claims.0.keys().cloned().collect();
-        assert_eq!(claimed, ["inner"], "bins offered for the bundled `inner`");
     }
 
     /// THE LINK-SITE TRANSITIVE-BIN REGRESSION. `maybe_link_dep_bins` is
