@@ -877,17 +877,21 @@ impl Range {
 }
 
 impl Comparator {
-    /// npm's `Comparator#intersects` with `includePrerelease: false`.
+    /// npm's `Comparator#intersects` with `includePrerelease: false`, its
+    /// branches in npm's order. That order is not symmetric: this side is
+    /// read first, so `1.2.3-beta` is tested against `*` as a range and
+    /// fails the prerelease rule, while `*` meets `1.2.3-beta` outright.
     fn intersects(&self, other: &Comparator) -> bool {
-        let (Some((a_op, a)), Some((b_op, b))) = (&self.0, &other.0) else {
-            return true;
+        let (a_op, a) = match &self.0 {
+            None => return true,
+            Some((Op::Eq, a)) => return other.test_alone(a),
+            Some((op, a)) => (op, a),
         };
-        if *a_op == Op::Eq {
-            return Comparator(Some((*b_op, b.clone()))).test_alone(a);
-        }
-        if *b_op == Op::Eq {
-            return Comparator(Some((*a_op, a.clone()))).test_alone(b);
-        }
+        let (b_op, b) = match &other.0 {
+            None => return true,
+            Some((Op::Eq, b)) => return self.test_alone(b),
+            Some((op, b)) => (op, b),
+        };
         // `value.startsWith('<0.0.0')`: below every release.
         let below_zero =
             |op: Op, v: &Version| op == Op::Lt && (v.major, v.minor, v.patch) == (0, 0, 0);
