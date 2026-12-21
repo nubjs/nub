@@ -108,6 +108,12 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
         .filter_map(|entry| entry.link.then(|| entry.resolved.clone()).flatten())
         .collect();
     let mut pointer_links: Vec<(String, String)> = Vec::new();
+    graph.link_slots = raw
+        .packages
+        .iter()
+        .filter(|(_, entry)| entry.link && pointer_link_target(entry).is_none())
+        .filter_map(|(install_path, entry)| Some((install_path.clone(), entry.resolved.clone()?)))
+        .collect();
 
     // Map each install_path to the locked dep_path it resolves to. We need
     // this for the nested-resolution walk, including local/workspace links

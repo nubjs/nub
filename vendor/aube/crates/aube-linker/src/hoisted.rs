@@ -615,6 +615,14 @@ fn preplace_root_winners<'a>(
 ) {
     let root_idx = plan.root_idx;
     for (name, dep_path) in preferred_root_versions(root_direct, other_direct, graph) {
+        // A link npm's tree puts at the root holds the slot already.
+        if plan.nodes[root_idx]
+            .children
+            .get(&name)
+            .is_some_and(|&held| plan.nodes[held].dep_path.as_deref() != Some(dep_path.as_str()))
+        {
+            continue;
+        }
         let node_idx = plan.preplace_root_child(&name, &dep_path);
         let Some(pkg) = graph.packages.get(&dep_path) else {
             continue;
@@ -711,14 +719,43 @@ pub(crate) fn plan_workspace(
             .is_some_and(|importer_dir| importer_dir.starts_with(workspace_root))
     };
 
-    // (importer node index, its direct deps, root-reachable) — root plus
-    // every member.
-    let mut seeds: Vec<(usize, &[DirectDep], bool)> = Vec::with_capacity(importers.len());
-    seeds.push((plan.root_idx, root_deps.as_slice(), true));
+    // (importer node index, its node_modules, its direct deps,
+    // root-reachable) — root plus every member.
+    let mut seeds: Vec<(usize, &Path, &[DirectDep], bool)> = Vec::with_capacity(importers.len());
+    seeds.push((plan.root_idx, root_nm.as_path(), root_deps.as_slice(), true));
     for (nm_dir, deps) in &importers[1..] {
         let reachable = root_reachable(nm_dir);
         let idx = plan.add_importer_node(nm_dir.clone(), reachable.then_some(plan.root_idx));
-        seeds.push((idx, deps.as_slice(), reachable));
+        seeds.push((idx, nm_dir.as_path(), deps.as_slice(), reachable));
+    }
+
+    // A link stays in its importer's own `node_modules` (below), unless
+    // npm's tree serves it from the root: npm hoists a link like any other
+    // package. The graph records that tree when npm's lockfile is installed
+    // from or written (`LockfileGraph::link_slots`). Such a link takes its
+    // root slot before anything is placed, as it holds it in npm's tree.
+    let link_at_root = |nm_dir: &Path, dep: &DirectDep, pkg: &LockedPackage| {
+        let Some(LocalSource::Link(rel)) = pkg.local_source.as_ref() else {
+            return false;
+        };
+        nm_dir.parent().is_some_and(|importer_dir| {
+            npm_link_slot_at_root(
+                graph,
+                workspace_root,
+                importer_dir,
+                &dep.name,
+                &workspace_root.join(rel),
+            ) == Some(true)
+        })
+    };
+    for (_, nm_dir, deps, reachable) in seeds.iter().skip(1) {
+        for dep in deps.iter().filter(|_| *reachable) {
+            if let Some(pkg) = graph.packages.get(&dep.dep_path)
+                && link_at_root(nm_dir, dep, pkg)
+            {
+                plan.preplace_root_child(&dep.name, &dep.dep_path);
+            }
+        }
     }
 
     // Deterministic root winner. The root importer's OWN direct deps own
@@ -729,11 +766,11 @@ pub(crate) fn plan_workspace(
     let member_direct = seeds
         .iter()
         .skip(1)
-        .filter(|(_, _, reachable)| *reachable)
-        .flat_map(|(_, deps, _)| deps.iter());
+        .filter(|(_, _, _, reachable)| *reachable)
+        .flat_map(|(_, _, deps, _)| deps.iter());
     preplace_root_winners(&mut plan, &mut queue, root_deps, member_direct, graph);
 
-    for (importer_idx, deps, reachable) in &seeds {
+    for (importer_idx, nm_dir, deps, reachable) in &seeds {
         for dep in *deps {
             let Some(pkg) = graph.packages.get(&dep.dep_path) else {
                 continue;
@@ -741,14 +778,16 @@ pub(crate) fn plan_workspace(
             // A `link:` workspace sibling stays in the requiring member's
             // own `node_modules` (its target owns its deps; Node resolves
             // through the live symlink), matching pnpm's hoistWorkspacePackages
-            // layout — do NOT hoist it to the shared root. A registry dep gets
-            // `floor = root` so it hoists workspace-wide.
-            let floor =
-                if !*reachable || matches!(pkg.local_source.as_ref(), Some(LocalSource::Link(_))) {
-                    *importer_idx
-                } else {
-                    plan.root_idx
-                };
+            // layout — do NOT hoist it to the shared root, unless npm's tree
+            // puts it there (above). A registry dep gets `floor = root` so it
+            // hoists workspace-wide.
+            let member_local = matches!(pkg.local_source.as_ref(), Some(LocalSource::Link(_)))
+                && !link_at_root(nm_dir, dep, pkg);
+            let floor = if !*reachable || member_local {
+                *importer_idx
+            } else {
+                plan.root_idx
+            };
             queue.push_back((*importer_idx, floor, dep.name.clone(), dep.dep_path.clone()));
         }
     }
@@ -769,6 +808,44 @@ pub(crate) fn plan_workspace(
     }
 
     Ok(plan)
+}
+
+/// Whether npm's tree, as `graph` records it, serves the link `name` to
+/// `target` that the importer at `importer_dir` declares from the root
+/// `node_modules` (`Some(true)`) or from the importer's own (`Some(false)`).
+/// `None` for the root itself, for a graph that records no such tree (a
+/// format other than npm's), and for a tree that serves the edge from
+/// anywhere else.
+pub(crate) fn npm_link_slot_at_root(
+    graph: &LockfileGraph,
+    root_dir: &Path,
+    importer_dir: &Path,
+    name: &str,
+    target: &Path,
+) -> Option<bool> {
+    if graph.link_slots.is_empty() {
+        return None;
+    }
+    let importer = importer_dir
+        .strip_prefix(root_dir)
+        .ok()?
+        .components()
+        .map(|part| part.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()?
+        .join("/");
+    if importer.is_empty() {
+        return None;
+    }
+    let (slot_target, at_root) = match graph
+        .link_slots
+        .get(&format!("{importer}/node_modules/{name}"))
+    {
+        Some(slot_target) => (slot_target, false),
+        None => (graph.link_slots.get(&format!("node_modules/{name}"))?, true),
+    };
+    (aube_util::path::normalize_lexical(&root_dir.join(slot_target))
+        == aube_util::path::normalize_lexical(target))
+    .then_some(at_root)
 }
 
 /// Physical importers as `(node_modules_dir, direct_deps)` in the
@@ -1459,6 +1536,92 @@ mod tests {
             !plan.nodes.iter().any(|n| n.parent == Some(plan.root_idx)
                 && n.dep_path.as_deref() == Some("@scope/core@0.0.0")),
             "the link: sibling must not be hoisted to the workspace root"
+        );
+    }
+
+    #[test]
+    fn workspace_link_goes_where_npm_s_tree_puts_it() {
+        // npm hoists a member's link like any package: member a's `alias` of
+        // member b sits at the root, unless the root's own `alias` holds the
+        // slot, and then under a. The graph read from npm's lockfile, or a
+        // fresh resolve's writer placement, records where; the planner
+        // follows it rather than the pnpm rule above.
+        let root_nm = PathBuf::from("/ws/node_modules");
+        let a_nm = PathBuf::from("/ws/packages/a/node_modules");
+        let c_nm = PathBuf::from("/ws/packages/c/node_modules");
+        let link = |dep_path: &str, target: &str| {
+            let mut link = pkg("alias", "1.0.0", &[]);
+            link.dep_path = dep_path.into();
+            link.local_source = Some(LocalSource::Link(PathBuf::from(target)));
+            link
+        };
+        let mut graph = LockfileGraph::default();
+        for (dep_path, target) in [("alias@link:b", "packages/b"), ("alias@link:o", "other")] {
+            graph
+                .packages
+                .insert(dep_path.into(), link(dep_path, target));
+        }
+        let slots = |slots: &[(&str, &str)]| {
+            slots
+                .iter()
+                .map(|(slot, target)| ((*slot).to_string(), (*target).to_string()))
+                .collect()
+        };
+
+        graph.link_slots = slots(&[("node_modules/alias", "packages/b")]);
+        let seeds = vec![
+            (root_nm.clone(), vec![]),
+            (a_nm.clone(), vec![dep("alias", "alias@link:b")]),
+        ];
+        let plan = plan_workspace(&seeds, &graph).unwrap();
+        assert_eq!(package_dir(&plan, "alias@link:b"), root_nm.join("alias"));
+        assert_eq!(
+            plan.nodes.iter().filter(|n| n.dep_path.is_some()).count(),
+            1
+        );
+
+        graph.link_slots = slots(&[
+            ("node_modules/alias", "other"),
+            ("packages/a/node_modules/alias", "packages/b"),
+        ]);
+        let seeds = vec![
+            (root_nm.clone(), vec![dep("alias", "alias@link:o")]),
+            (a_nm.clone(), vec![dep("alias", "alias@link:b")]),
+        ];
+        let plan = plan_workspace(&seeds, &graph).unwrap();
+        assert_eq!(package_dir(&plan, "alias@link:o"), root_nm.join("alias"));
+        assert_eq!(package_dir(&plan, "alias@link:b"), a_nm.join("alias"));
+
+        // A registry `alias` two members use loses the root slot to the link
+        // npm put there, and seats nothing below the link: that directory is
+        // b's own `node_modules`.
+        graph.packages.insert(
+            "alias@2.0.0".into(),
+            pkg("alias", "2.0.0", &[("leaf", "1.0.0")]),
+        );
+        for version in ["1.0.0", "2.0.0"] {
+            graph
+                .packages
+                .insert(format!("leaf@{version}"), pkg("leaf", version, &[]));
+        }
+        graph.link_slots = slots(&[("node_modules/alias", "packages/b")]);
+        let registry = vec![dep("alias", "alias@2.0.0")];
+        let seeds = vec![
+            (root_nm.clone(), vec![dep("leaf", "leaf@2.0.0")]),
+            (a_nm.clone(), vec![dep("alias", "alias@link:b")]),
+            (c_nm.clone(), registry.clone()),
+            (PathBuf::from("/ws/packages/d/node_modules"), registry),
+        ];
+        let plan = plan_workspace(&seeds, &graph).unwrap();
+        assert_eq!(package_dir(&plan, "alias@link:b"), root_nm.join("alias"));
+        assert_eq!(package_dir(&plan, "alias@2.0.0"), c_nm.join("alias"));
+        assert!(
+            !plan
+                .nodes
+                .iter()
+                .filter_map(|n| n.pkg_dir.as_deref())
+                .any(|dir| dir.starts_with(root_nm.join("alias/node_modules"))),
+            "nothing is placed inside the link"
         );
     }
 

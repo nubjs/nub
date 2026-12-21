@@ -191,6 +191,7 @@ impl Resolver {
             times: resolved_times,
             skipped_optional_dependencies,
             recorded_declarations: BTreeMap::new(),
+            link_slots: BTreeMap::new(),
             catalogs: resolved_catalogs,
             // Resolver output is format-agnostic; the bun writer layer
             // defaults `configVersion` to 1 when emitting a fresh

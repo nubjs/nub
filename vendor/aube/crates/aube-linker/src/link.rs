@@ -696,6 +696,19 @@ impl Linker {
                     if graph.packages.contains_key(&dep.dep_path) {
                         continue;
                     }
+                    // npm's tree serves a member's link to a sibling from the
+                    // root's own link to it, which the root's row makes.
+                    if graph.root_deps().iter().any(|root| root.name == dep.name)
+                        && hoisted::npm_link_slot_at_root(
+                            graph,
+                            root_dir,
+                            &importer_dir(importer_path),
+                            &dep.name,
+                            ws_dir,
+                        ) == Some(true)
+                    {
+                        continue;
+                    }
                     let link_path = nm.join(&dep.name);
                     if let Some(parent) = link_path.parent() {
                         mkdirp(parent)?;

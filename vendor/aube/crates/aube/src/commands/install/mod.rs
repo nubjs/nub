@@ -2936,6 +2936,21 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 // snapshot metadata (`optional: true`, `transitivePeerDependencies`)
                 // before the write and before the host-only `filter_graph` below.
                 crate::commands::prepare_resolved_graph_for_lockfile_write(&mut graph);
+                // The hoisted linker places links where npm's tree does,
+                // which a graph read from the lockfile records and a fresh
+                // resolve learns from the writer's placement. Read before the
+                // write below replaces the file whose tree it keeps.
+                if write_kind == aube_lockfile::LockfileKind::Npm
+                    && matches!(resolved_node_linker, aube_linker::NodeLinker::Hoisted)
+                    && lockfile_importer_key == "."
+                    && (shared_workspace_lockfile || !has_workspace)
+                {
+                    graph.link_slots = aube_lockfile::npm::link_slots(
+                        &lockfile_dir.join(write_kind.filename()),
+                        &graph,
+                        &manifest,
+                    );
+                }
                 // Strip `time:` on the writer's view (a clone) WITHOUT
                 // mutating the shared `graph` — the `defaultTrust` floor
                 // clones `graph` further down and still needs

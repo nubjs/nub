@@ -569,63 +569,117 @@ fn npm_s_lockfile_records_the_declarations_npm_reads() {
 /// npm installs member `a`'s dev link to member `b` under another name with
 /// `a`'s dev dependencies, so `npm ci --omit=dev` leaves it out of the root it
 /// hoists it to. A production install leaves it out from npm's lockfile
-/// (npm 11.19.0), from a first resolve, and from Nub's own lockfile.
+/// (npm 11.19.0), from a first resolve, and from Nub's own lockfile. A full
+/// install links it where `npm ci` does under the hoisted linker, at the
+/// root, and with its declarer under the isolated one.
 #[test]
 fn a_member_s_dev_link_to_another_member_is_left_out_of_a_production_install() {
+    for (linker, full_install_at) in [
+        ("isolated", "packages/a/node_modules/alias"),
+        ("hoisted", "node_modules/alias"),
+    ] {
+        let fx = Fixture::new();
+        fx.write(
+            "app/.npmrc",
+            &format!("default-lockfile-format=npm\nnode-linker={linker}\n"),
+        );
+        fx.write(
+            "app/package.json",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+        );
+        fx.write(
+            "app/packages/a/package.json",
+            r#"{"name":"a","version":"1.0.0","devDependencies":{"alias":"file:../b"}}"#,
+        );
+        fx.write("app/packages/b/package.json", &local_package("b", ""));
+        let linked = |path: &str| fx.root.join("app").join(path).join("package.json").exists();
+        let clean = || {
+            for dir in [
+                "node_modules",
+                "packages/a/node_modules",
+                "packages/b/node_modules",
+            ] {
+                let _ = std::fs::remove_dir_all(fx.root.join("app").join(dir));
+            }
+        };
+        let check = |install: &str, full: bool| {
+            for (path, expected) in [
+                ("node_modules/a", true),
+                ("node_modules/b", true),
+                (
+                    "node_modules/alias",
+                    full && full_install_at == "node_modules/alias",
+                ),
+                (
+                    "packages/a/node_modules/alias",
+                    full && full_install_at == "packages/a/node_modules/alias",
+                ),
+            ] {
+                assert_eq!(linked(path), expected, "{linker}, {install}: {path}");
+            }
+        };
+        let from_lockfile = |lockfile: &str| {
+            fx.succeeds("app", &["install", "--frozen-lockfile", "--prod"]);
+            check(&format!("{lockfile}, --prod"), false);
+            fx.succeeds("app", &["install", "--frozen-lockfile"]);
+            check(lockfile, true);
+            fx.succeeds("app", &["install", "--frozen-lockfile", "--prod"]);
+            check(&format!("{lockfile}, --prod after a full install"), false);
+        };
+
+        fx.write(
+            "app/package-lock.json",
+            &npm_fixture("npm-native-member-alias-of-member.json"),
+        );
+        from_lockfile("npm's lockfile");
+        for (args, full) in [
+            (&["install", "--prod"][..], false),
+            (&["install"][..], true),
+        ] {
+            clean();
+            std::fs::remove_file(fx.root.join("app/package-lock.json")).unwrap();
+            fx.succeeds("app", args);
+            check(&format!("a first resolve, {args:?}"), full);
+            clean();
+            from_lockfile("Nub's lockfile");
+        }
+    }
+}
+
+/// npm's tree serves member `a`'s dependency on member `b`, named by range,
+/// from the root's link to `b` (npm 11.19.0), so the hoisted linker links
+/// nothing under `a`, on a first resolve as from the lockfile it writes.
+#[test]
+fn a_member_s_dependency_on_a_sibling_is_served_from_the_root_under_hoisted() {
     let fx = Fixture::new();
-    fx.write("app/.npmrc", "default-lockfile-format=npm\n");
+    fx.write(
+        "app/.npmrc",
+        "default-lockfile-format=npm\nnode-linker=hoisted\n",
+    );
     fx.write(
         "app/package.json",
         r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
     );
     fx.write(
         "app/packages/a/package.json",
-        r#"{"name":"a","version":"1.0.0","devDependencies":{"alias":"file:../b"}}"#,
+        &local_package("a", r#""b":"^1.0.0""#),
     );
     fx.write("app/packages/b/package.json", &local_package("b", ""));
-    let linked = |path: &str| fx.root.join("app").join(path).join("package.json").exists();
-    let clean = || {
-        for dir in [
-            "node_modules",
-            "packages/a/node_modules",
-            "packages/b/node_modules",
-        ] {
-            let _ = std::fs::remove_dir_all(fx.root.join("app").join(dir));
+    let app = fx.root.join("app");
+    for install in [&["install"][..], &["install", "--frozen-lockfile"]] {
+        for dir in ["node_modules", "packages/a/node_modules"] {
+            let _ = std::fs::remove_dir_all(app.join(dir));
         }
-    };
-    let production = |install: &str| {
-        for (path, expected) in [
-            ("node_modules/a", true),
-            ("node_modules/b", true),
-            ("node_modules/alias", false),
-            ("packages/a/node_modules/alias", false),
-        ] {
-            assert_eq!(linked(path), expected, "{install}: {path}");
-        }
-    };
-
-    fx.write(
-        "app/package-lock.json",
-        &npm_fixture("npm-native-member-alias-of-member.json"),
-    );
-    fx.succeeds("app", &["install", "--frozen-lockfile", "--prod"]);
-    production("npm's lockfile");
-
-    clean();
-    std::fs::remove_file(fx.root.join("app/package-lock.json")).unwrap();
-    fx.succeeds("app", &["install", "--prod"]);
-    production("a first resolve");
-
-    clean();
-    fx.succeeds("app", &["install", "--frozen-lockfile", "--prod"]);
-    production("Nub's lockfile");
-
-    clean();
-    fx.succeeds("app", &["install", "--frozen-lockfile"]);
-    assert!(
-        linked("packages/a/node_modules/alias"),
-        "a full install links it"
-    );
+        fx.succeeds("app", install);
+        assert!(
+            app.join("node_modules/b/package.json").exists(),
+            "{install:?}: the root links b"
+        );
+        assert!(
+            std::fs::symlink_metadata(app.join("packages/a/node_modules/b")).is_err(),
+            "{install:?}: nothing links b under a"
+        );
+    }
 }
 
 /// npm's lockfile (npm 11.19.0) records a member's name declared in two

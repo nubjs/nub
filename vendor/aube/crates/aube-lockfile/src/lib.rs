@@ -113,6 +113,15 @@ pub struct LockfileGraph {
     /// so a change to a declaration another section replaces shows only
     /// here. Only the npm reader fills it.
     pub recorded_declarations: BTreeMap<String, BTreeMap<(DepType, String), String>>,
+    /// Where npm's tree puts each link, by install path
+    /// (`node_modules/alias`, `packages/a/node_modules/alias`), to the
+    /// directory it points at, project-relative (`""` for the root). npm
+    /// hoists a link like any other package, so an edge an importer declares
+    /// can be served from the root `node_modules` without the root depending
+    /// on it, which `importers` cannot say. The npm reader fills it from the
+    /// lockfile, and an install that writes one from a fresh resolve fills it
+    /// from the writer's placement; the hoisted linker places links by it.
+    pub link_slots: BTreeMap<String, String>,
     /// Resolved catalog entries, mirroring pnpm v9's top-level
     /// `catalogs:` block. Outer key is the catalog name (`default` for
     /// the unnamed `catalog:` field in `pnpm-workspace.yaml`); inner key
@@ -1576,6 +1585,7 @@ impl LockfileGraph {
             times: self.times.clone(),
             skipped_optional_dependencies: self.skipped_optional_dependencies.clone(),
             recorded_declarations: self.recorded_declarations.clone(),
+            link_slots: self.link_slots.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
             patched_dependencies: self.patched_dependencies.clone(),
@@ -1648,6 +1658,9 @@ impl LockfileGraph {
             // The deployed project's manifest is rewritten, and its rows are
             // filtered, so the source importer's declarations describe neither.
             recorded_declarations: BTreeMap::new(),
+            // The deployed project is linked on its own, so the workspace's
+            // tree does not describe it.
+            link_slots: BTreeMap::new(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
             patched_dependencies: self.patched_dependencies.clone(),
