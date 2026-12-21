@@ -20,9 +20,6 @@ use std::path::Path;
 /// filtered out because bun tracks them separately in `workspaces`.
 ///
 /// Lossy areas (same family as the npm writer):
-///   - `resolved` is written as an empty string — we don't persist
-///     origin URLs in [`LockedPackage`]. bun reparse is unaffected
-///     because its parser explicitly ignores field 1.
 ///   - Peer-contextualized variants collapse to a single
 ///     `name@version` entry.
 pub fn write(
@@ -484,16 +481,20 @@ pub fn write(
         } else {
             let ident = format!("{}@{}", ident_name, pkg.version);
             let integrity = pkg.integrity.clone().unwrap_or_default();
-            // Slot 1 is bun's registry/tarball URL. A non-default
-            // registry preserves the full URL here; the default registry
-            // is the empty string (bun's "use default" marker). Re-emit
-            // whatever the parse carried on `tarball_url` so a
-            // scoped/private-registry bun.lock round-trips without
-            // re-routing to the default npm registry.
-            let registry = pkg.tarball_url.clone().unwrap_or_default();
+            // Slot 1 is the tarball URL, or `""` for one under npm's
+            // registry, which a reader fetches from the registry it is
+            // configured with. bun decides by the URL alone, whatever
+            // registry wrote the lockfile, so a package from a custom
+            // registry keeps its URL even where that registry is the
+            // default.
+            let registry = pkg
+                .tarball_url
+                .as_deref()
+                .filter(|url| !under_npm_registry(url))
+                .unwrap_or_default();
             Value::Array(vec![
                 Value::String(ident),
-                Value::String(registry),
+                Value::String(registry.to_string()),
                 Value::Object(meta),
                 Value::String(integrity),
             ])
@@ -948,4 +949,11 @@ fn is_peer_only_edge(pkg: &LockedPackage, dep_name: &str) -> bool {
     pkg.declared_dependencies_known
         && pkg.peer_dependencies.contains_key(dep_name)
         && !pkg.declared_dependencies.contains_key(dep_name)
+}
+
+/// bun's `url_is_under_registry(url, Npm::Registry::DEFAULT_URL)`: the URL
+/// starts with npm's registry and goes on at a path boundary.
+fn under_npm_registry(url: &str) -> bool {
+    url.strip_prefix("https://registry.npmjs.org")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }

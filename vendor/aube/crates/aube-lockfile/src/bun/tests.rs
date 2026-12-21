@@ -2631,3 +2631,60 @@ fn test_write_records_a_package_as_its_manifest_declares_it() {
         "{written}"
     );
 }
+
+/// bun leaves the tarball slot empty for a package under npm's registry, so a
+/// reader fetches it from the registry it is configured with, and keeps the URL
+/// of any other, a host that only begins with npm's name included.
+#[test]
+fn test_write_empties_the_tarball_slot_under_npms_registry() {
+    let urls = [
+        ("npm", "https://registry.npmjs.org/npm/-/npm-1.0.0.tgz", ""),
+        (
+            "custom",
+            "http://127.0.0.1:4873/custom/-/custom-1.0.0.tgz",
+            "http://127.0.0.1:4873/custom/-/custom-1.0.0.tgz",
+        ),
+        (
+            "lookalike",
+            "https://registry.npmjs.org.example.com/lookalike/-/lookalike-1.0.0.tgz",
+            "https://registry.npmjs.org.example.com/lookalike/-/lookalike-1.0.0.tgz",
+        ),
+    ];
+    let mut graph = LockfileGraph::default();
+    let mut direct = Vec::new();
+    for (name, url, _) in urls {
+        let pkg = LockedPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            integrity: Some(fake_sri('a')),
+            dep_path: format!("{name}@1.0.0"),
+            tarball_url: Some(url.to_string()),
+            ..Default::default()
+        };
+        direct.push(DirectDep {
+            name: name.to_string(),
+            dep_path: pkg.dep_path.clone(),
+            dep_type: DepType::Production,
+            specifier: Some("1.0.0".to_string()),
+        });
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    graph.importers.insert(".".to_string(), direct);
+    let manifest = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        dependencies: urls
+            .iter()
+            .map(|(name, _, _)| (name.to_string(), "1.0.0".to_string()))
+            .collect(),
+        ..Default::default()
+    };
+
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    let packages =
+        &serde_json::from_str::<serde_json::Value>(&strip_jsonc(&written)).unwrap()["packages"];
+    for (name, _, slot) in urls {
+        assert_eq!(packages[name][1], slot, "{written}");
+    }
+}
