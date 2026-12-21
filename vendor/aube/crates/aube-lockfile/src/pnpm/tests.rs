@@ -2492,8 +2492,8 @@ fn test_write_prunes_time_to_direct_importer_deps() {
     write(&lockfile_path, &graph, &PackageJson::default()).unwrap();
     let written = std::fs::read_to_string(&lockfile_path).unwrap();
 
-    assert!(written.contains("\n  foo@1.0.0: 2026-01-01T00:00:00.000Z\n"));
-    assert!(!written.contains("\n  bar@2.0.0: 2026-01-02T00:00:00.000Z\n"));
+    assert!(written.contains("\n  foo@1.0.0: '2026-01-01T00:00:00.000Z'\n"));
+    assert!(!written.contains("\n  bar@2.0.0: '2026-01-02T00:00:00.000Z'\n"));
 }
 
 #[test]
@@ -2538,8 +2538,8 @@ fn test_write_preserves_real_name_time_for_aube_aliases() {
     write(&lockfile_path, &graph, &PackageJson::default()).unwrap();
     let written = std::fs::read_to_string(&lockfile_path).unwrap();
 
-    assert!(written.contains("\n  alias-pkg@1.0.0: 2026-01-01T00:00:00.000Z\n"));
-    assert!(!written.contains("\n  real-pkg@1.0.0: 2026-01-01T00:00:00.000Z\n"));
+    assert!(written.contains("\n  alias-pkg@1.0.0: '2026-01-01T00:00:00.000Z'\n"));
+    assert!(!written.contains("\n  real-pkg@1.0.0: '2026-01-01T00:00:00.000Z'\n"));
 }
 
 #[test]

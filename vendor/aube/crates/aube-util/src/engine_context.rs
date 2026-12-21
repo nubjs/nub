@@ -67,6 +67,27 @@ pub enum WorkspaceNpmrc {
     RootOnly,
 }
 
+/// The YAML writer a pnpm release writes `pnpm-lock.yaml` with. They lay a
+/// lockfile out alike and part only on which strings read back as numbers,
+/// and so get quoted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PnpmYamlWriter {
+    /// The `@zkochan/js-yaml` fork of pnpm 9, 10 before 10.34.10 and 11
+    /// before 11.29.0, which pnpm 12 ported before 12.23.0: a number may
+    /// carry `_` separators (`1_000`).
+    JsYamlFork,
+    /// js-yaml 4.3.2, from pnpm 10.34.10: no separators, and a number too
+    /// large for a double (`1e400`) is a string.
+    JsYaml4,
+    /// pnpm 11's own writer, from 11.29.0: no separators, and a sign before a
+    /// leading-dot float (`+.5`).
+    Pnpm11,
+    /// pnpm 12's, from 12.23.0: the fork's separators and pnpm 11's signed
+    /// leading-dot float.
+    #[default]
+    Pnpm12,
+}
+
 /// Per-invocation values an embedder computes and hands to aube.
 ///
 /// Every field defaults to aube's upstream behavior, so an unset context is
@@ -228,6 +249,10 @@ pub struct EngineContext {
     /// `bundledDependencies: []`, as pnpm before 11.19.0 does. Later pnpm
     /// records only names or `true`, which is the default.
     pub pnpm_records_empty_bundled_dependencies: bool,
+
+    /// The writer the declared pnpm writes `pnpm-lock.yaml` with. The newest,
+    /// pnpm 12's, is the default.
+    pub pnpm_yaml_writer: PnpmYamlWriter,
 
     /// Whether a list setting's plain `key=value` line in a `.npmrc` file is
     /// one element, as npm's `ini` reads it and pnpm keeps it:
@@ -535,6 +560,7 @@ impl Default for EngineContext {
             frozen_accepts_local_drift: false,
             pnpm_engines_verbatim: false,
             pnpm_records_empty_bundled_dependencies: false,
+            pnpm_yaml_writer: PnpmYamlWriter::Pnpm12,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
             invocation_dir: None,

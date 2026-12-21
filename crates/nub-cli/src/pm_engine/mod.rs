@@ -1705,6 +1705,24 @@ fn predates_pnpm(version: &str, release: (u64, u64, u64)) -> bool {
     )
 }
 
+/// The YAML writer the declared pnpm writes `pnpm-lock.yaml` with: pnpm
+/// 10.34.10 left the js-yaml fork for js-yaml 4, 11.29.0 for a writer of its
+/// own, and 12.23.0 changed pnpm 12's port of the fork. A version that is not
+/// exact gets its line's current writer, and no pin the newest.
+fn pnpm_yaml_writer(major: Option<u64>, version: Option<&str>) -> aube_util::PnpmYamlWriter {
+    use aube_util::PnpmYamlWriter::{JsYaml4, JsYamlFork, Pnpm11, Pnpm12};
+    let before = |release| version.is_some_and(|version| predates_pnpm(version, release));
+    match major {
+        Some(major) if major <= 9 => JsYamlFork,
+        Some(10) if before((10, 34, 10)) => JsYamlFork,
+        Some(10) => JsYaml4,
+        Some(11) if before((11, 29, 0)) => JsYamlFork,
+        Some(11) => Pnpm11,
+        Some(12) if before((12, 23, 0)) => JsYamlFork,
+        _ => Pnpm12,
+    }
+}
+
 /// The declared incumbent pnpm major, or `None` when the project does not
 /// declare pnpm as its package manager (a non-pnpm/unknown/absent
 /// `packageManager`/`devEngines` name, or an undeclared/unparseable version).
@@ -2525,6 +2543,10 @@ fn apply_engine_config_policy() -> ConfigSurface {
         c.pnpm_engines_verbatim =
             read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 11);
         c.pnpm_records_empty_bundled_dependencies = records_empty_bundled_dependencies;
+        c.pnpm_yaml_writer = pnpm_yaml_writer(
+            read_branded_pnpm_config.then(declared_pnpm_major).flatten(),
+            declared_pnpm_version.as_deref(),
+        );
         c.npmrc_lists_verbatim = read_branded_pnpm_config;
         c.workspace_npmrc = workspace_npmrc;
         c.invocation_dir = cwd.clone();

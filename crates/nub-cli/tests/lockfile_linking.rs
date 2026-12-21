@@ -950,6 +950,60 @@ fn legacy_manifest_fields_are_recorded_as_the_declared_pnpm_records_them() {
     );
 }
 
+/// pnpm quotes a string that would read back as a number, and its YAML
+/// writers read different numbers: the js-yaml fork (before 10.34.10, 11.29.0
+/// and 12.23.0) and pnpm 12 read `_` separators, js-yaml 4 in 10.34.10 no
+/// number past a double's range, and pnpm 11 and 12 a signed leading-dot
+/// float. An unpinned project gets pnpm 12's lockfile.
+#[test]
+fn a_string_is_quoted_as_the_declared_pnpm_reads_numbers() {
+    let registry = Registry::start(&[Package {
+        spec: "numbers@1.0.0",
+        manifest: r#"{"engines": {"a": "1_000", "b": "+.5", "c": "1e400"}}"#,
+        ..Default::default()
+    }]);
+    let mut written = Vec::new();
+    for pnpm in [
+        "9.15.9", "10.34.9", "10.34.10", "11.28.13", "11.29.1", "12.22.0", "12.30.1", "",
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(&["numbers@1.0.0"]),
+        });
+        if !pnpm.is_empty() {
+            manifest["packageManager"] = format!("pnpm@{pnpm}").into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        let engines = lockfile
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("engines: "))
+            .map(str::to_string);
+        written.push((pnpm, engines));
+    }
+    let fork = Some("{a: '1_000', b: +.5, c: '1e400'}".to_string());
+    let js_yaml_4 = Some("{a: 1_000, b: +.5, c: 1e400}".to_string());
+    let pnpm_11 = Some("{a: 1_000, b: '+.5', c: '1e400'}".to_string());
+    let pnpm_12 = Some("{a: '1_000', b: '+.5', c: '1e400'}".to_string());
+    assert_eq!(
+        written,
+        [
+            ("9.15.9", fork.clone()),
+            ("10.34.9", fork.clone()),
+            ("10.34.10", js_yaml_4),
+            ("11.28.13", fork.clone()),
+            ("11.29.1", pnpm_11),
+            ("12.22.0", fork),
+            ("12.30.1", pnpm_12.clone()),
+            ("", pnpm_12),
+        ],
+        "(declared pnpm, the `engines` pnpm-lock.yaml records)"
+    );
+}
+
 /// Nub recorded age-gate exclusions in `.npmrc` as one comma list, pnpm
 /// projects included, so that list still splits under a pnpm pin. The test
 /// registry dates every version 2020, well inside a 100-year window.
