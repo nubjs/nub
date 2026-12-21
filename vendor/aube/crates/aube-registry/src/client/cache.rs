@@ -205,7 +205,8 @@ fn to_cache_bytes<T: Serialize>(entry: &T) -> std::io::Result<Vec<u8>> {
 }
 
 pub(super) fn write_cached_packument(path: &Path, cached: &CachedPackument) -> std::io::Result<()> {
-    // [`Packument`] reaches `serde_json::Value` through
+    // [`Packument`] reaches `serde_json::Value` through the fields it keeps as
+    // declared (`engines`, `funding`, `license`, `os`, ...) and through
     // `dist.attestations.provenance`, `_npmUser.trustedPublisher` and
     // `approver`. Those three are trust-policy evidence, so a corrupted one
     // degrades a security decision silently rather than failing a parse.
@@ -248,7 +249,8 @@ pub(super) fn write_cached_trust_history(
     path: &Path,
     cached: &CachedTrustHistory,
 ) -> std::io::Result<()> {
-    let json = sonic_rs::to_vec(cached).map_err(std::io::Error::other)?;
+    // The same trust evidence as the packument cache's, so the same writer.
+    let json = to_cache_bytes(cached)?;
     aube_util::fs_atomic::atomic_write(path, &json)
 }
 
@@ -356,19 +358,71 @@ mod tests {
         packument: &'a RawValue,
     }
 
+    /// A JSON number in a cache entry is written as a number. This crate's
+    /// tests build serde_json with `arbitrary_precision`, as release builds do,
+    /// where a serializer other than serde_json's writes it as a map.
+    #[test]
+    fn every_cache_writer_writes_a_json_number_as_a_number() {
+        let raw = yaml_serde::to_value(serde_json::Number::from(7u8)).unwrap();
+        assert!(
+            raw.is_mapping(),
+            "this test build must have serde_json's arbitrary_precision on, or it \
+             checks nothing; a number serialized as {raw:?}"
+        );
+        let version = serde_json::json!({
+            "name": "pkg", "version": "1.0.0", "engines": {"node": 18},
+            "_npmUser": {"trustedPublisher": {"id": "github", "n": 7}}
+        });
+        let packument = serde_json::json!({"name": "pkg", "versions": {"1.0.0": version.clone()}});
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        write_cached_packument(
+            &at("abbreviated"),
+            &CachedPackument {
+                format: PACKUMENT_CACHE_FORMAT,
+                etag: None,
+                last_modified: None,
+                fetched_at: 0,
+                max_age_secs: None,
+                packument: serde_json::from_value(packument.clone()).unwrap(),
+            },
+        )
+        .unwrap();
+        write_cached_full_packument(&at("full"), None, None, 0, None, &packument).unwrap();
+        write_cached_trust_history(
+            &at("trust"),
+            &CachedTrustHistory {
+                etag: None,
+                last_modified: None,
+                fetched_at: 0,
+                max_age_secs: None,
+                history: serde_json::from_value(serde_json::json!({
+                    "versions": {"1.0.0": version}
+                }))
+                .unwrap(),
+            },
+        )
+        .unwrap();
+        for (name, number) in [
+            ("abbreviated", r#""node":18"#),
+            ("abbreviated", r#""n":7"#),
+            ("full", r#""node":18"#),
+            ("trust", r#""n":7"#),
+        ] {
+            let written = std::fs::read_to_string(at(name)).unwrap();
+            assert!(
+                written.contains(number),
+                "the {name} cache must hold {number} as JSON: {written}"
+            );
+        }
+    }
+
     /// The cache writer must be a serializer that honors serde_json's private
     /// tokens, because the entries it writes reach `serde_json::Value`.
     ///
-    /// Exercised through `RawValue` rather than through the number token that
-    /// actually broke: serde_json emits the number token only under
-    /// `arbitrary_precision`, and intercepts it under the same `cfg`, so in a
-    /// default-feature build neither half exists and no assertion can tell the
-    /// serializers apart. `raw_value` is on by default, which makes it the
-    /// testable instance of the same invariant — a serializer that mishandles
-    /// one mishandles the other. The number-token failure itself is only
-    /// reproducible in a build that unifies `arbitrary_precision` in, and
-    /// enabling that here would change the code under test relative to the code
-    /// that ships.
+    /// Exercised through `RawValue`, whose token every build has;
+    /// `every_cache_writer_writes_a_json_number_as_a_number` covers the number
+    /// token.
     #[test]
     fn cache_writer_honors_serde_json_private_tokens() {
         let raw = RawValue::from_string(r#"{"unpackedSize":27353961}"#.to_string())
