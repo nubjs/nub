@@ -851,9 +851,10 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
 /// leading slash so the caller can join it with a clone dir without
 /// tripping the absolute-path branch of `Path::join`.
 pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<String>) {
-    // Each field is decoded as the tool that defines it decodes it. One of
-    // Yarn's selectors is a query field, decoded after the split at `&`, so
-    // `tag=a%26b` names the tag `a&b`; in a `semver=` range `+` is a space
+    // Each field is decoded as the tool that defines it decodes it. A
+    // `key=` selector (Yarn's, or `path=`) is a query field, decoded after
+    // the split at `&`, so `tag=a%26b` names the tag `a&b` and `path=a%26b`
+    // the directory `a&b`; in a `semver=` range `+` is a space
     // (`semver=%3E%3D1.2.0+%3C2`) while `%2B` stays a plus. Any other field
     // is pnpm's, which decodes before splitting, so `#semver:%3E%3D1.0.0` is
     // `#semver:>=1.0.0` and an encoded `&` still separates fields. Either way
@@ -861,13 +862,15 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
     // as what it decodes to. Text that is not valid percent-encoding is read
     // as written.
     let decode = |s: &str| percent_decode(s).unwrap_or_else(|| s.to_string());
-    let mut parts: Vec<String> = Vec::new();
+    let mut parts = Vec::new();
     for field in fragment.split('&') {
         match field.split_once('=') {
             Some(("semver", range)) => {
                 parts.push(format!("semver={}", decode(&range.replace('+', " "))));
             }
-            Some(("commit" | "head" | "tag" | "workspace", _)) => parts.push(decode(field)),
+            Some(("commit" | "head" | "tag" | "workspace" | "path", _)) => {
+                parts.push(decode(field));
+            }
             _ => parts.extend(decode(field).split('&').map(str::to_string)),
         }
     }
@@ -1252,8 +1255,11 @@ mod tests {
         let (_, committish, subpath) = parse_git_spec("github:org/dep#v1.0.0%26path:/pkg").unwrap();
         assert_eq!(committish.as_deref(), Some("v1.0.0"));
         assert_eq!(subpath.as_deref(), Some("pkg"));
-        let (_, committish, _) = parse_git_spec("github:org/dep#tag=release%26qa").unwrap();
+        let (_, committish, subpath) =
+            parse_git_spec("github:org/dep#tag=release%26qa&path=packages%2Fui%26examples")
+                .unwrap();
         assert_eq!(committish.as_deref(), Some("refs/tags/release&qa"));
+        assert_eq!(subpath.as_deref(), Some("packages/ui&examples"));
         // The rule is per field, so the first field does not decide for the
         // rest: a ref holding `=` is pnpm's, and `semver=` after `path:` is
         // still Yarn's.
