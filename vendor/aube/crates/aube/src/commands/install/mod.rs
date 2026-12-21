@@ -1692,6 +1692,7 @@ async fn run_inner(
                     opts.git_prepare_depth,
                     inherited_build_policy_for_git_prepare.clone(),
                     resolve_git_shallow_hosts(&settings_ctx),
+                    aube_settings::resolved::deploy_all_files(&settings_ctx),
                 )
                 .await?;
                 prefetched += fetched;
@@ -1929,6 +1930,7 @@ async fn run_inner(
                 opts.git_prepare_depth,
                 inherited_build_policy_for_git_prepare.clone(),
                 resolve_git_shallow_hosts(&settings_ctx),
+                aube_settings::resolved::deploy_all_files(&settings_ctx),
             )
             .await;
             // Don't abort the materializer on fetch err: the failing
@@ -2125,6 +2127,7 @@ async fn run_inner(
                     .map(|pkg| format!("{}@{}", pkg.registry_name(), pkg.version))
                     .collect();
             let fetch_git_shallow_hosts = resolve_git_shallow_hosts(&settings_ctx);
+            let fetch_deploy_all_files = aube_settings::resolved::deploy_all_files(&settings_ctx);
             // Host-side platform filter for the streaming fetch. The
             // resolver widens its graph filter for aube-lock.yaml so
             // the committed lockfile carries native optionals for every
@@ -2317,6 +2320,7 @@ async fn run_inner(
                             fetch_git_prepare_depth,
                             fetch_inherited_build_policy.clone(),
                             &fetch_git_shallow_hosts,
+                            fetch_deploy_all_files,
                             &pkg.name,
                             &pkg.version,
                         )
@@ -3236,6 +3240,7 @@ async fn run_inner(
                         opts.git_prepare_depth,
                         inherited_build_policy_for_git_prepare.clone(),
                         resolve_git_shallow_hosts(&settings_ctx),
+                        aube_settings::resolved::deploy_all_files(&settings_ctx),
                     )
                     .await?;
                 if !catchup_integrities.is_empty() {

@@ -39,28 +39,30 @@ pub(crate) fn fetch_failure(e: &aube_registry::Error, message: String) -> miette
 
 /// Import a `file:` directory or an unbuilt git checkout as pnpm installs both: the files
 /// `pack` would publish (`files`, `.npmignore` / `.gitignore`, the always-included names),
-/// or every file when `deployAllFiles` is set. A built git checkout already goes through
-/// `pack::build_archive`, so all three paths install the same selection.
-fn import_package_directory(
-    store: &aube_store::Store,
-    project_root: &std::path::Path,
+/// or every file when `all` (`deployAllFiles`, or a portal) is set. A built git checkout
+/// already goes through `pack::build_archive`, so all three paths install the same selection.
+async fn import_package_directory(
+    store: &std::sync::Arc<aube_store::Store>,
     dir: &std::path::Path,
+    all: bool,
 ) -> Result<aube_store::PackageIndex, String> {
-    let files = crate::commands::FileSources::load(project_root);
-    let raw_workspace = aube_manifest::workspace::load_raw(project_root).unwrap_or_default();
-    let ctx = files.ctx(&raw_workspace, aube_settings::values::process_env(), &[]);
-    if aube_settings::resolved::deploy_all_files(&ctx) {
-        return store.import_directory(dir).map_err(|e| e.to_string());
-    }
-    let manifest_path = dir.join("package.json");
-    let manifest = if manifest_path.is_file() {
-        aube_manifest::PackageJson::from_path(&manifest_path).map_err(|e| e.to_string())?
-    } else {
-        aube_manifest::PackageJson::default()
-    };
-    let packed =
-        crate::commands::pack::collect_package_files(dir, &manifest).map_err(|e| e.to_string())?;
-    store.import_files(&packed).map_err(|e| e.to_string())
+    let (store, dir) = (store.clone(), dir.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        if all {
+            return store.import_directory(&dir).map_err(|e| e.to_string());
+        }
+        let manifest_path = dir.join("package.json");
+        let manifest = if manifest_path.is_file() {
+            aube_manifest::PackageJson::from_path(&manifest_path).map_err(|e| e.to_string())?
+        } else {
+            aube_manifest::PackageJson::default()
+        };
+        let packed = crate::commands::pack::collect_package_files(&dir, &manifest)
+            .map_err(|e| e.to_string())?;
+        store.import_files(&packed).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("import task panicked: {e}"))?
 }
 
 /// Materialize a local-source package into the store.
@@ -81,6 +83,7 @@ pub(super) async fn import_local_source(
     git_prepare_depth: u32,
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
     git_shallow_hosts: &[String],
+    deploy_all_files: bool,
     pkg_name: &str,
     pkg_version: &str,
 ) -> miette::Result<Option<aube_store::PackageIndex>> {
@@ -103,12 +106,10 @@ pub(super) async fn import_local_source(
                 ));
             }
             // A portal is a link that also carries its dependencies, so it keeps every file.
-            let index = if matches!(local, LocalSource::Portal(_)) {
-                store.import_directory(&abs).map_err(|e| e.to_string())
-            } else {
-                import_package_directory(store, project_root, &abs)
-            }
-            .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
+            let all = deploy_all_files || matches!(local, LocalSource::Portal(_));
+            let index = import_package_directory(store, &abs, all)
+                .await
+                .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
             Ok(Some(index))
         }
         LocalSource::Exec(_) => {
@@ -349,7 +350,8 @@ pub(super) async fn import_local_source(
                 return Ok(Some(index));
             }
 
-            let index = import_package_directory(store, project_root, &pkg_root)
+            let index = import_package_directory(store, &pkg_root, deploy_all_files)
+                .await
                 .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
             Ok(Some(index))
         }
@@ -414,7 +416,8 @@ pub(super) async fn import_local_source(
             )
             .await?;
             if !build {
-                let index = import_package_directory(store, project_root, checkout.path())
+                let index = import_package_directory(store, checkout.path(), deploy_all_files)
+                    .await
                     .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
                 return Ok(Some(index));
             }
@@ -666,6 +669,7 @@ pub(in crate::commands) async fn fetch_packages(
     let strict_pkg_content_check = resolve_strict_store_pkg_content_check(&ctx);
     let virtual_store_dir_max_length = resolve_virtual_store_dir_max_length(&ctx);
     let aube_dir = resolve_virtual_store_dir(&ctx, &cwd);
+    let deploy_all_files = aube_settings::resolved::deploy_all_files(&ctx);
     let (indices, cached, fetched, _) = fetch_packages_with_root(
         packages,
         store,
@@ -686,6 +690,7 @@ pub(in crate::commands) async fn fetch_packages(
         git_prepare_depth,
         None,
         git_shallow_hosts,
+        deploy_all_files,
     )
     .await?;
     Ok((indices, cached, fetched))
@@ -748,6 +753,7 @@ pub(super) async fn fetch_packages_with_root<F>(
     git_prepare_depth: u32,
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
     git_shallow_hosts: Vec<String>,
+    deploy_all_files: bool,
 ) -> miette::Result<(
     BTreeMap<String, aube_store::PackageIndex>,
     usize,
@@ -971,6 +977,7 @@ where
             git_prepare_depth,
             inherited_build_policy.clone(),
             &git_shallow_hosts,
+            deploy_all_files,
             &pkg.name,
             &pkg.version,
         )
@@ -1665,6 +1672,7 @@ mod tests {
                 0,
                 None,
                 &[],
+                false,
                 "dep",
                 "1.0.0",
             )
@@ -1683,7 +1691,6 @@ mod tests {
     #[tokio::test]
     async fn a_file_directory_installs_the_files_pack_would_publish() {
         let dir = tempfile::tempdir().unwrap();
-        // Two project roots, as the npmrc reader caches one per directory.
         for (rel, body) in [
             (
                 "pkg/package.json",
@@ -1700,26 +1707,24 @@ mod tests {
             ("other/secret.txt", ""),
             ("other/.npmignore", "secret.txt\n"),
         ] {
-            for root in ["plain", "all"] {
-                let path = dir.path().join(root).join(rel);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(path, body).unwrap();
-            }
+            let path = dir.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
         }
-        std::fs::write(dir.path().join("all/.npmrc"), "deploy-all-files=true\n").unwrap();
         let store = std::sync::Arc::new(aube_store::Store::at(dir.path().join("store")));
         store.prepare_for_write().unwrap();
-        let installed = async |root: &str, rel: &str| {
+        let installed = async |rel: &str, deploy_all_files: bool| {
             let local = aube_lockfile::LocalSource::Directory(std::path::PathBuf::from(rel));
             let index = super::import_local_source(
                 &store,
-                &dir.path().join(root),
+                dir.path(),
                 &local,
                 None,
                 crate::commands::LifecycleScripts::OFF,
                 0,
                 None,
                 &[],
+                deploy_all_files,
                 rel,
                 "1.0.0",
             )
@@ -1732,12 +1737,12 @@ mod tests {
         };
 
         assert_eq!(
-            installed("plain", "pkg").await,
+            installed("pkg", false).await,
             "README.md dist/index.js package.json"
         );
-        assert_eq!(installed("plain", "other").await, "index.js package.json");
+        assert_eq!(installed("other", false).await, "index.js package.json");
         assert_eq!(
-            installed("all", "pkg").await,
+            installed("pkg", true).await,
             "README.md dist/index.js package.json src/index.js"
         );
     }
