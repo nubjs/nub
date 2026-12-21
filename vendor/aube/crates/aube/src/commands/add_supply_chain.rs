@@ -1828,9 +1828,22 @@ mod tests {
 
     #[test]
     fn bundled_corpus_detects_common_package_typo() {
-        let suggestion =
-            find_similar_package_name("lodahs", aube_resolver::popular_package_names())
-                .expect("lodash should be present in the popularity corpus");
+        // The corpus is live download data, and a squat that ranks into it is a
+        // package by design (`lodahs` did, at #95917). Take a misspelling the
+        // corpus doesn't hold, so this checks the embedded data rather than
+        // which squats are popular this week.
+        let corpus = aube_resolver::popular_package_names();
+        let held = |name: &str| corpus.lines().any(|n| n == name);
+        assert!(
+            held("lodash"),
+            "lodash should be present in the popularity corpus"
+        );
+        let typo = ["lodahs", "oldash", "lodasj", "lodashh"]
+            .into_iter()
+            .find(|typo| !held(typo))
+            .expect("one misspelling of lodash should be absent from the corpus");
+        let suggestion = find_similar_package_name(typo, corpus)
+            .unwrap_or_else(|| panic!("{typo} should be caught as a misspelling of lodash"));
         assert_eq!(suggestion.name, "lodash");
         assert_eq!(suggestion.distance, 1);
     }
