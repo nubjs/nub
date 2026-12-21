@@ -43,12 +43,23 @@ pub fn entries(content: &str) -> Vec<(String, String)> {
 }
 
 /// The physical lines of `content`, broken where `ini` breaks them: at `\n`,
-/// `\r\n` and a lone `\r`. An editor that keeps or replaces lines walks
-/// these, so it sees the settings [`entries`] reads; `str::lines` reads a file
-/// of lone `\r` breaks as one line holding every setting.
+/// `\r\n` and a lone `\r`, each one break, with no empty line after the last.
+/// An editor that keeps or replaces lines walks these, so it sees the
+/// settings [`entries`] reads; `str::lines` reads a file of lone `\r` breaks
+/// as one line holding every setting.
 pub fn lines(content: &str) -> impl Iterator<Item = &str> {
-    let content = content.strip_suffix('\r').unwrap_or(content);
-    content.lines().flat_map(|line| line.split('\r'))
+    let mut rest = content;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let (line, tail) = rest.split_at(rest.find(['\r', '\n']).unwrap_or(rest.len()));
+        rest = tail
+            .strip_prefix("\r\n")
+            .or_else(|| tail.get(1..))
+            .unwrap_or("");
+        Some(line)
+    })
 }
 
 /// Whether `line` opens a `[section]` (`ini`'s `^\[([^\]]*)\]\s*$`: no
@@ -303,6 +314,8 @@ mod tests {
             ["a=1", "b=2", "c=3", "", "d=4"]
         );
         assert_eq!(split("a=1\r\r\nb=2\n"), ["a=1", "", "b=2"]);
+        assert_eq!(split("a=1\n\r"), ["a=1", ""]);
+        assert_eq!(split("a=1"), ["a=1"]);
         assert_eq!(split(""), [] as [&str; 0]);
     }
 
