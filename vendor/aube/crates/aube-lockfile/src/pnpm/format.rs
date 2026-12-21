@@ -756,16 +756,9 @@ snapshots:
     }
 
     /// A number in a `serde_json` value, such as `engines: {node: 18}`, is
-    /// written as a number under serde_json's `arbitrary_precision`, which
-    /// release builds have and so do this crate's tests.
+    /// written as a number, under the `arbitrary_precision` every build has.
     #[test]
     fn a_json_number_is_written_as_the_number_it_spells() {
-        let raw = yaml_serde::to_value(serde_json::Number::from(18u8)).unwrap();
-        assert!(
-            raw.is_mapping(),
-            "this test build must have serde_json's arbitrary_precision on, or it \
-             checks nothing; a number serialized as {raw:?}"
-        );
         let engines: serde_json::Value =
             serde_json::from_str(r#"{"engines": {"node": 18, "npm": 1.5, "yarn": 1e3}}"#).unwrap();
         for writer in WRITERS {

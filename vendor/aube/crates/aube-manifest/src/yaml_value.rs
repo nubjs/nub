@@ -6,13 +6,11 @@ const JSON_NUMBER_TOKEN: &str = "$serde_json::private::Number";
 
 /// `value` as a YAML tree, with every `serde_json::Number` in it a YAML number.
 ///
-/// Hand a `serde_json::Value` to `yaml_serde` only through this. With
-/// `serde_json/arbitrary_precision` in the build, `Number` serializes as a
-/// one-entry map holding its text, which only serde_json's own serializers
-/// read back as a number: `yaml_serde` would write `{node: 18}` as
-/// `{node: {$serde_json::private::Number: '18'}}`. Cargo unifies the feature
-/// into every crate of a build that asks for it, and `nub compile`'s bundler
-/// asks, so release builds have it and default debug builds do not.
+/// Hand a `serde_json::Value` to `yaml_serde` only through this. Every build
+/// has `serde_json/arbitrary_precision` (the workspace dependency turns it on),
+/// under which `Number` serializes as a one-entry map holding its text that
+/// only serde_json's own serializers read back as a number: `yaml_serde` would
+/// write `{node: 18}` as `{node: {$serde_json::private::Number: '18'}}`.
 pub fn to_yaml_value<T: Serialize + ?Sized>(value: &T) -> Result<Value, yaml_serde::Error> {
     let mut value = yaml_serde::to_value(value)?;
     restore_json_numbers(&mut value);
@@ -59,17 +57,17 @@ fn json_number(text: &str) -> Option<Number> {
 mod tests {
     use super::*;
 
-    /// This crate's tests build serde_json with `arbitrary_precision`, as a
-    /// release build does (see the dev-dependency), so a JSON number reaches
-    /// `yaml_serde` as the map this function exists to undo.
+    /// A JSON number reaches `yaml_serde` as the map this function exists to
+    /// undo. The first assertion is the check that every build has the feature.
     #[test]
     fn a_json_number_reaches_yaml_as_the_number_it_spells() {
         let raw = yaml_serde::to_value(serde_json::Number::from(18u8)).unwrap();
         assert!(
             raw.as_mapping()
                 .is_some_and(|map| map.contains_key(JSON_NUMBER_TOKEN)),
-            "this test build must have serde_json's arbitrary_precision on and the \
-             token named {JSON_NUMBER_TOKEN}, or it checks nothing; got {raw:?}"
+            "every build must have serde_json's arbitrary_precision on (the workspace \
+             dependency in vendor/aube/Cargo.toml) and the token named {JSON_NUMBER_TOKEN}; \
+             got {raw:?}"
         );
 
         let json: serde_json::Value = serde_json::from_str(

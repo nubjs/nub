@@ -48,10 +48,8 @@ rustls = ["reqwest/rustls", "aube-util/rustls"]
 [dev-dependencies]
 tempfile = "3"
 # `raw_value` is already on workspace-wide; naming it here keeps the cache
-# writer's token test from depending on that unification holding. A release
-# build unifies `arbitrary_precision` in (through `nub compile`), so the tests
-# run with it.
-serde_json = { workspace = true, features = ["arbitrary_precision", "raw_value"] }
+# writer's token test from depending on that unification holding.
+serde_json = { workspace = true, features = ["raw_value"] }
 flate2 = { workspace = true }
 yaml_serde = { workspace = true }
 tar = { workspace = true }

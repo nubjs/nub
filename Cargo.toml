@@ -149,7 +149,12 @@ toml = "1.1"
 console = "0.16"
 yaml-rust2 = "0.9"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `arbitrary_precision` in every build: the release build has it (the bundler's
+# `rolldown_common` requires the feature, and Cargo unifies it across the binary),
+# and a debug or test build without it reads and writes numbers differently from
+# the binary that ships. Members that nub-launcher, nub-native or nub-phantom also
+# build declare serde_json themselves, so those binaries stay as they are.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.11"
 # blake3 content hash for the transpile-cache key + integrity prefix (SIMD,
 # replaced SHA-256 on the warm path; schema v4).

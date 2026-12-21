@@ -59,7 +59,11 @@ napi-build = "2"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+# `arbitrary_precision` in every build: Nub's release build has it (its bundler's
+# `rolldown_common` requires the feature, and Cargo unifies it across the binary),
+# and a debug or test build without it reads and writes numbers differently from
+# the binary that ships.
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
 spdx = "0.13"
 yaml_serde = "0.10"
 # Comment- and format-preserving YAML edits. Used by aube-manifest /

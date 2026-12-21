@@ -189,13 +189,10 @@ pub(super) fn read_cached_packument(path: &Path) -> Option<CachedPackument> {
 /// `{"$serde_json::private::Number":"27353961"}` on disk, and the next read
 /// fails the typed parse with `invalid type: map, expected u64`.
 ///
-/// This is neither hypothetical nor opt-in. Cargo unifies features per build,
-/// so one dependency anywhere in the binary turns it on for the whole graph
-/// (`nub compile` pulls `rolldown_common`, which requires it). The packument
-/// cache is shared by every build on the machine, so such a build poisons it
-/// for the released binary — and the damage is self-perpetuating, because a
-/// poisoned entry reads back as a plain map and ETag revalidation rewrites it
-/// verbatim, so it never heals.
+/// Every build has the feature: the workspace dependency turns it on, as the
+/// release build's bundler (`rolldown_common`) requires. The damage is
+/// self-perpetuating, because a poisoned entry reads back as a plain map and
+/// ETag revalidation rewrites it verbatim, so it never heals.
 ///
 /// Only the WRITE side is affected: deserializing into a `Value` has no
 /// equivalent hazard, so the read path stays on sonic-rs, which is where the
@@ -358,17 +355,11 @@ mod tests {
         packument: &'a RawValue,
     }
 
-    /// A JSON number in a cache entry is written as a number. This crate's
-    /// tests build serde_json with `arbitrary_precision`, as release builds do,
-    /// where a serializer other than serde_json's writes it as a map.
+    /// A JSON number in a cache entry is written as a number, under the
+    /// `arbitrary_precision` every build has, where a serializer other than
+    /// serde_json's writes it as a map.
     #[test]
     fn every_cache_writer_writes_a_json_number_as_a_number() {
-        let raw = yaml_serde::to_value(serde_json::Number::from(7u8)).unwrap();
-        assert!(
-            raw.is_mapping(),
-            "this test build must have serde_json's arbitrary_precision on, or it \
-             checks nothing; a number serialized as {raw:?}"
-        );
         let version = serde_json::json!({
             "name": "pkg", "version": "1.0.0", "engines": {"node": 18},
             "_npmUser": {"trustedPublisher": {"id": "github", "n": 7}}

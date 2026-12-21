@@ -1671,9 +1671,8 @@ mod tests {
         assert!(regenerate_workspace_yaml(dir.path()).unwrap().is_empty());
     }
 
-    /// A setting already in the yaml is rewritten as it was. A number stays a
-    /// number in a build with serde_json's `arbitrary_precision`, which release
-    /// builds have (`--features compile`).
+    /// A setting already in the yaml is rewritten as it was, a number as a
+    /// number under the serde_json `arbitrary_precision` every build has.
     #[test]
     fn regenerate_keeps_a_numeric_setting_a_number() {
         let dir = tempfile::tempdir().unwrap();
