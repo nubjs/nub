@@ -9344,8 +9344,16 @@ fn perform_selfowned_upgrade(install_dir: &Path, version_spec: &str) -> Result<(
 /// replaces an existing destination only when it isn't locked, and a stale
 /// `.old` still held by a long-lived pre-upgrade process would otherwise block
 /// the dance (the error message says to close old nub processes and retry).
+///
+/// Every rename goes through `rename_with_retry`. Another process reading a
+/// file without delete sharing (an antivirus or indexer scanning the binary the
+/// installer just wrote, or the archive just extracted) fails any rename of it
+/// with a sharing violation until it lets go; a single attempt turned that
+/// moment into a failed upgrade, and failed the Windows CI leg (#1248).
 #[cfg(windows)]
 fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
+    use aube_util::fs_atomic::rename_with_retry;
+
     let bin_dir = install_dir.join("bin");
     std::fs::create_dir_all(&bin_dir)
         .with_context(|| format!("could not create {}", display_path(&bin_dir)))?;
@@ -9361,7 +9369,7 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
     let _ = std::fs::remove_file(&busybox_old);
 
     if nub.exists() {
-        std::fs::rename(&nub, &nub_old).with_context(|| {
+        rename_with_retry(&nub, &nub_old).with_context(|| {
             format!(
                 "nub upgrade: could not move the running {} aside. If a stale \
                  nub.exe.old is held open by another running nub process, close \
@@ -9370,9 +9378,9 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
             )
         })?;
     }
-    if let Err(e) = std::fs::rename(staged_bin.join("nub.exe"), &nub) {
+    if let Err(e) = rename_with_retry(&staged_bin.join("nub.exe"), &nub) {
         // Roll the old binary back so the install keeps working.
-        let _ = std::fs::rename(&nub_old, &nub);
+        let _ = rename_with_retry(&nub_old, &nub);
         return Err(e)
             .with_context(|| format!("nub upgrade: could not install {}", display_path(&nub)));
     }
@@ -9387,11 +9395,11 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
     for alias in ["nubx", "nubr"] {
         let exe = bin_dir.join(format!("{alias}.exe"));
         if exe.exists() && std::fs::remove_file(&exe).is_err() {
-            let _ = std::fs::rename(&exe, bin_dir.join(format!("{alias}.exe.old")));
+            let _ = rename_with_retry(&exe, &bin_dir.join(format!("{alias}.exe.old")));
         }
         let staged = staged_bin.join(format!("{alias}.exe"));
         let installed = if staged.is_file() {
-            std::fs::rename(&staged, &exe)
+            rename_with_retry(&staged, &exe)
         } else {
             std::fs::copy(&nub, &exe).map(|_| ())
         };
@@ -9420,9 +9428,9 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
     let staged_busybox = staged_bin.join("busybox.exe");
     if staged_busybox.is_file() {
         if busybox.exists() && std::fs::remove_file(&busybox).is_err() {
-            let _ = std::fs::rename(&busybox, &busybox_old);
+            let _ = rename_with_retry(&busybox, &busybox_old);
         }
-        if let Err(e) = std::fs::rename(&staged_busybox, &busybox) {
+        if let Err(e) = rename_with_retry(&staged_busybox, &busybox) {
             eprintln!(
                 "nub upgrade: warning: could not install the bundled shell at {} ({e}); \
                  `nub` is upgraded and usable, but `nub run` may fail until you re-run \
@@ -9458,7 +9466,7 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
             let dest = bin_dir.join(&name);
             let tmp = bin_dir.join(format!("{}.new", name.to_string_lossy()));
             let staged =
-                std::fs::copy(entry.path(), &tmp).and_then(|_| std::fs::rename(&tmp, &dest));
+                std::fs::copy(entry.path(), &tmp).and_then(|_| rename_with_retry(&tmp, &dest));
             if let Err(e) = staged {
                 let _ = std::fs::remove_file(&tmp);
                 eprintln!(
@@ -9735,8 +9743,11 @@ fn provision_self(version: &str) -> Result<PathBuf> {
     verify_provisioned_version(&staged_bin, version)?;
 
     // Atomic place. A concurrent provisioner may have won the race — keep theirs.
+    // The probe above just ran the staged exe, and Windows can keep its image
+    // locked for a moment after it exits, as can a scanner reading the freshly
+    // extracted file; the retry waits out either.
     if !bin.is_file() {
-        if let Err(e) = std::fs::rename(&staged, &final_dir) {
+        if let Err(e) = aube_util::fs_atomic::rename_with_retry(&staged, &final_dir) {
             if !bin.is_file() {
                 return Err(e).with_context(|| {
                     format!(
