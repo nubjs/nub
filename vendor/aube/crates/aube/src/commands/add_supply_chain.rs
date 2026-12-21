@@ -1084,13 +1084,14 @@ async fn similar_name_gate(names: &[String], prompt: &LowDownloadPrompt) -> miet
 /// 10,000** (measured): `ws` for `ms`, `qs` for `ms`, `micromatch` for
 /// `picomatch`, `safer-buffer` for `safe-buffer` — all legitimate, and this gate
 /// hard-fails a non-interactive install. Clearing corpus members outright takes
-/// that to **0 of the top 10,000** while `lodahs`, `raect`, `axois`, `expresss`
-/// are all still caught, because a squat that nobody installs cannot rank.
+/// that to **0 of the top 10,000** while `raect`, `axois` and `expresss` are all
+/// still caught, because a squat that nobody installs cannot rank.
 ///
 /// What it gives up is a squat popular enough to be in the corpus itself
-/// (`expres`, #58196). That one has real download volume, which is the OSV
-/// advisory check's and the downloads floor's territory rather than a
-/// spelling heuristic's.
+/// (`expres`, and `lodahs` since the December 2026 ranking). Those have real
+/// download volume, which is the OSV advisory check's and the downloads floor's
+/// territory rather than a spelling heuristic's: OSV lists every version of
+/// `lodahs` as malicious, so adding it is still refused.
 fn find_similar_package_name(name: &str, corpus: &str) -> Option<PackageNameSuggestion> {
     let mut best: Option<PackageNameSuggestion> = None;
     for (index, candidate) in corpus.lines().enumerate() {
