@@ -4,6 +4,7 @@ pub mod workspace;
 pub use dev_engines::{DevEngineDependency, DevEngines, OnFail, dev_engines_tolerant};
 pub use workspace::{JailBuildPermission, WorkspaceConfig};
 
+use aube_util::overrides::OverrideMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -978,16 +979,15 @@ impl PackageJson {
     /// this layer just filters out malformed keys and non-string
     /// values. Workspace-level overrides from `pnpm-workspace.yaml`
     /// are merged on top of this map by the caller.
-    pub fn overrides_map(&self) -> BTreeMap<String, String> {
+    pub fn overrides_map(&self) -> OverrideMap {
         // Embedder seam: when a tool has computed a scoped override source
         // (e.g. only the active PM's native field), use it verbatim and skip
         // the per-source walk below. Default `None` ⇒ upstream behavior.
         if let Some(scoped) = aube_util::engine_context().embedder_overrides {
             return scoped;
         }
-        let mut out: BTreeMap<String, String> = BTreeMap::new();
-        let insert = |out: &mut BTreeMap<String, String>,
-                      obj: &serde_json::Map<String, serde_json::Value>| {
+        let mut out = OverrideMap::new();
+        let insert = |out: &mut OverrideMap, obj: &serde_json::Map<String, serde_json::Value>| {
             for (k, v) in obj {
                 match v {
                     // Short-hand form: `"selector": "spec"`. The key is a
@@ -1052,7 +1052,7 @@ impl PackageJson {
     /// removed from the map; their raw selector keys are returned so the
     /// caller can surface a diagnostic. Non-`$` values pass through
     /// unchanged.
-    pub fn resolve_override_refs(&self, overrides: &mut BTreeMap<String, String>) -> Vec<String> {
+    pub fn resolve_override_refs(&self, overrides: &mut OverrideMap) -> Vec<String> {
         let mut unresolved = Vec::new();
         overrides.retain(|key, value| {
             let Some(name) = value.strip_prefix('$') else {
@@ -1299,7 +1299,7 @@ fn is_valid_selector_key(k: &str) -> bool {
 fn flatten_nested_overrides(
     chain: &str,
     nested: &serde_json::Map<String, serde_json::Value>,
-    out: &mut BTreeMap<String, String>,
+    out: &mut OverrideMap,
 ) {
     if chain.is_empty() {
         return;
@@ -2174,18 +2174,20 @@ mod tests {
     }
 
     #[test]
-    fn overrides_map_merges_disjoint_keys() {
+    fn overrides_map_merges_disjoint_keys_in_declaration_order() {
         let p = parse(
             r#"{
-                "resolutions": {"a": "1"},
-                "pnpm": {"overrides": {"b": "2"}},
-                "overrides": {"c": "3"}
+                "resolutions": {"z": "1", "a": "1"},
+                "pnpm": {"overrides": {"y": "2"}},
+                "overrides": {"x": {"b": "3"}, "z": "3", "c": "3"}
             }"#,
         );
         let m = p.overrides_map();
-        assert_eq!(m.get("a").unwrap(), "1");
-        assert_eq!(m.get("b").unwrap(), "2");
-        assert_eq!(m.get("c").unwrap(), "3");
+        let entries: Vec<_> = m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            entries,
+            [("z", "3"), ("a", "1"), ("y", "2"), ("x>b", "3"), ("c", "3")]
+        );
     }
 
     #[test]

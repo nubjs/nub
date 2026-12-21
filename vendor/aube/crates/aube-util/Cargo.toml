@@ -16,6 +16,7 @@ node-semver = { workspace = true }
 nub-host-guard = { workspace = true }
 rustc-hash = { workspace = true }
 foldhash = { workspace = true }
+indexmap = { workspace = true }
 blake3 = { workspace = true }
 reflink-copy = { workspace = true }
 serde = { workspace = true }

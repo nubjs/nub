@@ -86,6 +86,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use aube_lockfile::LockfileKind;
+use aube_util::overrides::OverrideSelection;
 
 /// Serializes tests that touch the process-global engine state — the
 /// `aube_util` embedder profile (`set_embedder`, set-once) and the
@@ -1705,6 +1706,14 @@ fn predates_pnpm_11_28_7(version: &str) -> bool {
     )
 }
 
+/// How the exact pnpm pin `version` selects among overlapping overrides, or
+/// `None` for a range, which pins no one release.
+fn override_selections_of(version: &str) -> Option<&'static [OverrideSelection]> {
+    let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
+    let (major, minor) = (parts.next()??, parts.next()??);
+    Some(OverrideSelection::of_pnpm(major, minor))
+}
+
 /// The declared incumbent pnpm major, or `None` when the project does not
 /// declare pnpm as its package manager (a non-pnpm/unknown/absent
 /// `packageManager`/`devEngines` name, or an undeclared/unparseable version).
@@ -2526,12 +2535,19 @@ fn apply_engine_config_policy() -> ConfigSurface {
     let pnpm_10_or_older =
         read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 10);
     let hoist_meta_only_peers = !pnpm_10_or_older;
-    let frozen_accepts_local_drift = pnpm_10_or_older
-        || read_branded_pnpm_config
-            && std::env::current_dir()
-                .ok()
-                .and_then(|dir| nub_core::pm::resolve::declared_pm_version(&dir, "pnpm"))
-                .is_some_and(|version| predates_pnpm_11_28_7(&version));
+    let pnpm_version = read_branded_pnpm_config
+        .then(|| nub_core::pm::resolve::declared_pm_version(cwd.as_deref()?, "pnpm"))
+        .flatten();
+    let frozen_accepts_local_drift =
+        pnpm_10_or_older || pnpm_version.as_deref().is_some_and(predates_pnpm_11_28_7);
+    // Only a pnpm project's lockfile can hold an older pnpm's selection.
+    let any_pnpm: &'static [OverrideSelection] = &OverrideSelection::ALL;
+    let override_selections = if read_branded_pnpm_config {
+        let pinned = pnpm_version.as_deref().and_then(override_selections_of);
+        pinned.unwrap_or(any_pnpm)
+    } else {
+        &any_pnpm[..1]
+    };
     let workspace_npmrc = match workspace_npmrc_model(&surface, declared_pnpm_major()) {
         nub_core::workspace::npmrc::MemberNpmrc::Ignored => aube_util::WorkspaceNpmrc::RootOnly,
         nub_core::workspace::npmrc::MemberNpmrc::Layered => {
@@ -2575,6 +2591,7 @@ fn apply_engine_config_policy() -> ConfigSurface {
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
         // package's manifest moved on from the lockfile.
         c.frozen_accepts_local_drift = frozen_accepts_local_drift;
+        c.override_selections = override_selections;
         c.npmrc_lists_verbatim = read_branded_pnpm_config;
         c.workspace_npmrc = workspace_npmrc;
         c.invocation_dir = cwd.clone();

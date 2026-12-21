@@ -1,4 +1,5 @@
 use super::version_from_dep_path;
+use aube_util::overrides::OverrideMap;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::BTreeMap;
 
@@ -799,7 +800,7 @@ fn merge_json_object_setting(
 fn merge_string_map_setting(
     ctx: &aube_settings::ResolveCtx<'_>,
     setting: &str,
-    out: &mut BTreeMap<String, String>,
+    out: &mut impl Extend<(String, String)>,
 ) {
     if let Some(value) = object_setting_from_npmrc(setting, ctx.user_npmrc) {
         out.extend(json_string_map(value));
@@ -821,7 +822,7 @@ fn merge_string_map_setting(
     }
 }
 
-fn deprecated_dollar_override_refs(overrides: &BTreeMap<String, String>) -> Vec<(&str, &str)> {
+fn deprecated_dollar_override_refs(overrides: &OverrideMap) -> Vec<(&str, &str)> {
     overrides
         .iter()
         .filter_map(|(key, value)| {
@@ -836,7 +837,7 @@ fn deprecated_dollar_override_refs(overrides: &BTreeMap<String, String>) -> Vec<
 fn object_setting_from_npmrc(
     setting: &str,
     entries: &[(String, String)],
-) -> Option<BTreeMap<String, serde_json::Value>> {
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     let meta = aube_settings::find(setting)?;
     for (key, raw) in entries.iter().rev() {
         if meta.npmrc_keys.contains(&key.as_str()) {
@@ -849,7 +850,7 @@ fn object_setting_from_npmrc(
 fn object_setting_from_env(
     setting: &str,
     env: &[(String, String)],
-) -> Option<BTreeMap<String, serde_json::Value>> {
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     let meta = aube_settings::find(setting)?;
     for (key, raw) in env.iter().rev() {
         if meta.env_vars.contains(&key.as_str()) {
@@ -862,24 +863,24 @@ fn object_setting_from_env(
 fn object_setting_from_workspace_yaml(
     setting: &str,
     raw: &BTreeMap<String, yaml_serde::Value>,
-) -> Option<BTreeMap<String, serde_json::Value>> {
+) -> Option<serde_json::Map<String, serde_json::Value>> {
     let meta = aube_settings::find(setting)?;
     for key in meta.workspace_yaml_keys {
         let Some(value) = aube_settings::workspace_yaml_value(raw, key) else {
             continue;
         };
         if let Ok(serde_json::Value::Object(obj)) = serde_json::to_value(value) {
-            return Some(obj.into_iter().collect());
+            return Some(obj);
         }
     }
     None
 }
 
-fn parse_json_object(raw: &str) -> Option<BTreeMap<String, serde_json::Value>> {
+fn parse_json_object(raw: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
     let serde_json::Value::Object(obj) = serde_json::from_str(raw).ok()? else {
         return None;
     };
-    Some(obj.into_iter().collect())
+    Some(obj)
 }
 
 fn validate_package_extension_containers(
@@ -953,10 +954,11 @@ fn validate_package_extension_containers(
     Ok(())
 }
 
-fn json_string_map(map: BTreeMap<String, serde_json::Value>) -> BTreeMap<String, String> {
+fn json_string_map(
+    map: serde_json::Map<String, serde_json::Value>,
+) -> impl Iterator<Item = (String, String)> {
     map.into_iter()
         .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
-        .collect()
 }
 
 fn parse_package_extensions(
@@ -1684,7 +1686,7 @@ mod override_tests {
 
     #[test]
     fn deprecated_dollar_override_refs_reports_only_ref_values() {
-        let overrides = BTreeMap::from([
+        let overrides = OverrideMap::from([
             ("left-pad".to_string(), "$left-pad".to_string()),
             ("react".to_string(), "^19.0.0".to_string()),
             ("empty".to_string(), "$".to_string()),

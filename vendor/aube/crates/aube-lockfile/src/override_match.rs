@@ -83,11 +83,10 @@ fn lower_bound_version(range: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aube_util::overrides::compile;
-    use std::collections::BTreeMap;
+    use aube_util::overrides::{OverrideMap, compile};
 
     fn apply_one(pairs: &[(&str, &str)], name: &str, spec: &str) -> Option<String> {
-        let raw: BTreeMap<String, String> = pairs
+        let raw: OverrideMap = pairs
             .iter()
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect();
