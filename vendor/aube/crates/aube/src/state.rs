@@ -2665,6 +2665,13 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     hasher.update(b"package_import_method=");
     hasher.update(format!("{package_import_method:?}").as_bytes());
     hasher.update(b"\0");
+    // deployAllFiles picks which files of a `file:` directory or an unbuilt
+    // git checkout install. `.npmrc` bytes are hashed below, but the setting
+    // also comes from the environment. Hashed only when set, so turning it on
+    // or off makes a warm tree stale while every default project keeps its hash.
+    if aube_settings::resolved::deploy_all_files(&ctx) {
+        hasher.update(b"deploy_all_files=true\0");
+    }
     // enable_global_virtual_store is Option<bool>. Debug format keeps
     // None/Some(true)/Some(false) distinct which matters because Some(false)
     // is user opt out while None is "follow default".

@@ -1441,6 +1441,37 @@ fn git_dep_build_is_decided_under_pnpms_exact_key() {
     }
 }
 
+/// `deployAllFiles` decides which files of a `file:` directory install, so
+/// turning it on or off leaves a warm project out of date. `.npmrc` bytes are
+/// part of the freshness hash already; the environment is not, so this sets it
+/// there.
+#[test]
+fn turning_deploy_all_files_on_or_off_reinstalls_a_file_directory() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    sbx.write_file(
+        "dep/package.json",
+        r#"{ "name": "dep", "version": "1.0.0", "files": ["index.js"] }"#,
+    );
+    sbx.write_file("dep/index.js", "");
+    sbx.write_file("dep/extra.js", "");
+    sbx.write_manifest(
+        r#"{ "name": "consumer", "version": "0.0.0", "dependencies": { "dep": "file:dep" } }"#,
+    );
+    let extra = || sbx.project.join("node_modules/dep/extra.js").exists();
+
+    sbx.cmd().arg("install").assert().success();
+    assert!(!extra(), "pack's selection leaves extra.js out");
+    sbx.cmd()
+        .arg("install")
+        .env("npm_config_deploy_all_files", "true")
+        .assert()
+        .success();
+    assert!(extra(), "deployAllFiles installs every file");
+    sbx.cmd().arg("install").assert().success();
+    assert!(!extra(), "turning it off again drops extra.js");
+}
+
 /// A gzipped tarball shaped like a codeload archive: every entry under one
 /// `<owner>-<repo>-<sha>/` wrapper dir.
 fn codeload_tarball(wrapper: &str, files: &[(&str, &str)]) -> Vec<u8> {
