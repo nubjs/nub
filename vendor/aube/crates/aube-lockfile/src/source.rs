@@ -814,17 +814,6 @@ fn parse_scp_url(body: &str) -> Option<String> {
     Some(format!("ssh://{user}@{host}/{path}"))
 }
 
-/// Normalize git URL fragments used by npm-compatible lockfiles.
-///
-/// Plain git accepts `#<ref>`, while npm and Yarn Berry also write
-/// key/value fragments such as `#commit=<sha>` for pinned git deps.
-/// Downstream code passes this value directly to `git ls-remote` and
-/// `git checkout`, so strip the selector key here and keep only the
-/// actual ref name or SHA.
-pub(crate) fn normalize_git_fragment(fragment: &str) -> Option<String> {
-    parse_git_fragment(fragment).0
-}
-
 /// `%XX`-decode `s`, or `None` when an escape is malformed or the result
 /// is not UTF-8.
 pub(crate) fn percent_decode(s: &str) -> Option<String> {

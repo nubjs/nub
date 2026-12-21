@@ -221,14 +221,7 @@ pub(super) fn parse_berry_str(
             // after `#`. Rejoin `<protocol>:<body>` into the full URL
             // the linker will hand to `git clone`.
             p if p == "git" || p == "ssh" || p.starts_with("git+") || p.starts_with("ssh+") => {
-                let url = format!("{res_protocol}:{res_body}");
-                Some(LocalSource::Git(GitSource {
-                    url: strip_commit_hash(&url),
-                    committish: None,
-                    resolved: extract_commit_hash(&url).unwrap_or_default(),
-                    integrity: None,
-                    subpath: None,
-                }))
+                Some(git_source_from_url(&format!("{res_protocol}:{res_body}")))
             }
             _ => {
                 if strict {
@@ -1193,11 +1186,21 @@ pub(super) fn strip_hash_fragment(s: &str) -> &str {
     s.split_once('#').map(|(a, _)| a).unwrap_or(s)
 }
 
-/// If the URL has a `#<commit>` suffix, return `<commit>`. Used for
-/// git-over-http berry specs that pin the resolved commit after `#`.
-fn extract_commit_hash(url: &str) -> Option<String> {
-    url.split_once('#')
-        .and_then(|(_, b)| crate::normalize_git_fragment(b))
+/// A git resolution URL as a [`LocalSource::Git`]. The pinned commit and
+/// any subpath come from its `#` fragment through the shared git spec
+/// parser: Yarn writes `#commit=<sha>`, and a lockfile Nub wrote also
+/// carries the subpath its specifier records.
+fn git_source_from_url(url: &str) -> LocalSource {
+    let (resolved, subpath) = url.split_once('#').map_or((None, None), |(_, fragment)| {
+        crate::source::parse_git_fragment(fragment)
+    });
+    LocalSource::Git(GitSource {
+        url: strip_commit_hash(url),
+        committish: None,
+        resolved: resolved.unwrap_or_default(),
+        integrity: None,
+        subpath,
+    })
 }
 
 fn strip_commit_hash(url: &str) -> String {
@@ -1210,13 +1213,7 @@ fn strip_commit_hash(url: &str) -> String {
 /// field and round-trips through `yarn_checksum`.
 fn classify_remote(url: &str, _block: &yaml_serde::Mapping) -> Option<LocalSource> {
     if url.ends_with(".git") || url.contains(".git#") {
-        Some(LocalSource::Git(GitSource {
-            url: strip_commit_hash(url),
-            committish: None,
-            resolved: extract_commit_hash(url).unwrap_or_default(),
-            integrity: None,
-            subpath: None,
-        }))
+        Some(git_source_from_url(url))
     } else {
         Some(LocalSource::RemoteTarball(RemoteTarballSource {
             url: strip_commit_hash(url),
