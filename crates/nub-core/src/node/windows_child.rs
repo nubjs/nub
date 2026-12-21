@@ -19,14 +19,16 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HANDLE, STATUS_CONTROL_C_EXIT};
+use windows_sys::Win32::Foundation::{HANDLE, STATUS_CONTROL_C_EXIT, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 use super::spawn::Reach;
 
@@ -133,12 +135,51 @@ fn set_limits(job: &OwnedHandle, limits: JOB_OBJECT_LIMIT) -> bool {
     }
 }
 
+impl JobGuard {
+    /// Return once `child` has exited. A batch file is ended early when Ctrl+C has
+    /// arrived and `cmd` is all that is left: the program it ran is gone, and `cmd`
+    /// only waits for an answer to its own prompt.
+    pub(super) fn end_interrupted_batch(&self, child: &Child) {
+        if self.reach != Reach::Batch {
+            return;
+        }
+        // The timeout only paces the check. An exit returns at once.
+        // SAFETY: the handle is live.
+        while unsafe { WaitForSingleObject(child.as_raw_handle() as HANDLE, 200) } == WAIT_TIMEOUT {
+            if INTERRUPTED.load(Ordering::SeqCst) && self.live_processes() == Some(1) {
+                // SAFETY: the job handle is live.
+                unsafe {
+                    TerminateJobObject(
+                        self.job.as_raw_handle() as HANDLE,
+                        STATUS_CONTROL_C_EXIT as u32,
+                    )
+                };
+            }
+        }
+    }
+
+    fn live_processes(&self) -> Option<u32> {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: `info` is live and its exact size is passed with it.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.job.as_raw_handle() as HANDLE,
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of_val(&info) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(info.ActiveProcesses)
+    }
+}
+
 impl Drop for JobGuard {
     fn drop(&mut self) {
         // The child has exited and nub is still here, so anything left in the job
         // was put in the background on purpose. Release it, as plain node and sh
         // would; only nub's death ends it.
-        if self.reach == Reach::Tree {
+        if self.reach != Reach::Child {
             set_limits(&self.job, JOB_OBJECT_LIMIT_BREAKAWAY_OK);
         }
     }

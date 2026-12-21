@@ -53,6 +53,9 @@ const CMD_SHIM: &str = "@SETLOCAL\r\n\
     \x20 node \"%~dp0\\..\\..\\server.js\" %*\r\n\
     )\r\n";
 
+/// `STATUS_CONTROL_C_EXIT`, what Windows reports for a process Ctrl+C ended.
+const CTRL_C_EXIT: i32 = 0xC000013A_u32 as i32;
+
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -85,7 +88,8 @@ fn nub(exe: &Path, dir: &Path, args: &[&str]) -> Command {
         .env("NUB_SELF_SHIM", "0")
         .env("XDG_DATA_HOME", dir.join("xdg-data"))
         .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
-        .stdin(Stdio::null());
+        // Open and silent, as a terminal is, so a prompt nobody answers hangs.
+        .stdin(Stdio::piped());
     command
 }
 
@@ -236,10 +240,14 @@ fn an_interrupted_program_finishes_shutting_down() {
             dir.join(format!("{name}.closed")).exists(),
             "{how}: Node was ended partway through its shutdown (nub exited {code})"
         );
-        assert_eq!(
-            code, 7,
-            "{how}: nub must exit with the program's own status"
-        );
+        // Behind a `.cmd` the program's status can be lost to `cmd`'s "Terminate
+        // batch job (Y/N)?", which nub does not wait for.
+        let expected: &[i32] = if name == "bin" {
+            &[7, CTRL_C_EXIT]
+        } else {
+            &[7]
+        };
+        assert!(expected.contains(&code), "{how}: nub exited {code}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -278,7 +286,7 @@ fn an_interrupt_stops_a_recursive_run() {
         !dir.join("packages/b/ran").exists(),
         "nub went on to the next package after the interrupt (exit {code})"
     );
-    assert_ne!(code, 0, "an interrupted run must not report success");
+    assert_eq!(code, CTRL_C_EXIT, "an interrupted run must say so");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -289,8 +297,8 @@ fn a_program_left_in_the_background_outlives_nub() {
     let leader = nub(Path::new(env!("CARGO_BIN_EXE_nub")), &dir, &["run", "up"])
         .spawn()
         .unwrap();
-    assert_eq!(exit_code(leader, "nub run up"), 0);
     let daemon = Program::reported_in(dir.join("daemon.pid"));
+    assert_eq!(exit_code(leader, "nub run up"), 0);
     assert!(
         !daemon.exits_within(Duration::from_secs(2)),
         "nub's normal exit ended a program the script left running on purpose"

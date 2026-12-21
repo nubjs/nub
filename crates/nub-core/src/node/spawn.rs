@@ -364,19 +364,23 @@ pub enum Reach {
     /// The child and everything under it, for a shell or another launcher that
     /// would leave the program it started running.
     Tree,
+    /// `Tree` for a `.cmd` or `.bat`, whose interpreter also has to be stopped
+    /// from holding the terminal after Ctrl+C ([`wait_guarded`]).
+    Batch,
 }
 
 impl Reach {
-    /// `Tree` when `cmd` runs a script through a Windows interpreter.
+    /// The reach for a program nub runs as given, which on Windows may be a script
+    /// behind its interpreter.
     pub fn of(cmd: &Command) -> Self {
         let program = Path::new(cmd.get_program());
         let is = |part: Option<&OsStr>, names: &[&str]| {
             part.and_then(OsStr::to_str)
                 .is_some_and(|p| names.iter().any(|n| p.eq_ignore_ascii_case(n)))
         };
-        if is(program.file_stem(), &["cmd", "powershell", "pwsh"])
-            || is(program.extension(), &["cmd", "bat"])
-        {
+        if is(program.file_stem(), &["cmd"]) || is(program.extension(), &["cmd", "bat"]) {
+            Self::Batch
+        } else if is(program.file_stem(), &["powershell", "pwsh"]) {
             Self::Tree
         } else {
             Self::Child
@@ -400,6 +404,22 @@ pub fn guard_child(child: &std::process::Child, reach: Reach) -> Option<ChildGua
     }
     #[cfg(windows)]
     super::windows_child::guard(child, reach)
+}
+
+/// `child.wait()`, for a child under `guard`. On Windows a batch file that Ctrl+C
+/// interrupted is ended here instead of waited for: `cmd` would hold the terminal
+/// on "Terminate batch job (Y/N)?" with nothing left to terminate.
+fn wait_guarded(
+    child: &mut std::process::Child,
+    guard: Option<&ChildGuard>,
+) -> std::io::Result<ExitStatus> {
+    #[cfg(windows)]
+    if let Some(guard) = guard {
+        guard.end_interrupted_batch(child);
+    }
+    #[cfg(unix)]
+    let _ = guard;
+    child.wait()
 }
 
 #[cfg(unix)]
@@ -778,14 +798,14 @@ pub fn status_forwarding_signals(cmd: &mut Command, reach: Reach) -> std::io::Re
     let mut child = spawn_with_eagain_retry(cmd)?;
     let pid = child.id();
     track_child_group(pid);
-    let _guard = guard_child(&child, reach);
+    let guard = guard_child(&child, reach);
     // Interactive path (stdin is a TTY + inherited stdio): hand the terminal
     // foreground to the child so a full-screen TUI can read it / receive Ctrl-C
     // (issue #27); the guard restores nub's foreground group on drop. No-op off a
     // TTY — the `kill -INT` forward then stays the sole, correct SIGINT path.
     #[cfg(unix)]
     let _fg = foreground_child(child.id());
-    let status = child.wait();
+    let status = wait_guarded(&mut child, guard.as_ref());
     untrack_child(pid);
     status
 }
@@ -1705,12 +1725,11 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     track_child_group(child_pid);
 
     // A loader or prefix command in front of Node does not take Node with it.
-    let reach = if config.prefix.is_some() || config.env_owner.is_some() {
-        Reach::Tree
-    } else {
-        Reach::Child
+    let reach = match Reach::of(&cmd) {
+        Reach::Child if config.prefix.is_some() || config.env_owner.is_some() => Reach::Tree,
+        reach => reach,
     };
-    let _guard = guard_child(&child, reach);
+    let guard = guard_child(&child, reach);
 
     // Interactive path: hand the terminal foreground to the child (issue #27) so a
     // `nub <file>` that draws a full-screen TUI can read the terminal and receive
@@ -1719,7 +1738,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     #[cfg(unix)]
     let _fg = foreground_child(child.id());
 
-    let status = child.wait().with_context(|| "waiting for Node child")?;
+    let status = wait_guarded(&mut child, guard.as_ref()).context("waiting for Node child")?;
 
     // Stop forwarding to this (now-exited) group before returning.
     untrack_child(child_pid);
