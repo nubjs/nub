@@ -447,25 +447,7 @@ fn write_preserving_mode(path: &Path, text: &str) -> std::io::Result<()> {
     } else {
         text.as_bytes().to_vec()
     };
-    aube_util::fs_atomic::atomic_write_with_permissions(path, &bytes, prior)?;
-
-    // `Ok(())` from the atomic write is not proof the write landed: its rename
-    // reports success whenever the destination exists, which is right for the
-    // content-addressed store it was built for (a racing writer committed
-    // bit-identical bytes) and wrong here, where the destination always exists
-    // and the bytes are unique — so a file that cannot be renamed over leaves
-    // `nub config set` printing its success line over unchanged content. Reading
-    // back is the only check that separates the two; a length-and-mtime stat
-    // cannot see the common case of a key set to a same-width value. The
-    // comparison runs through the guarded reader against `text`, so it asserts
-    // what the success line actually claims — that the next read sees this edit.
-    if crate::jsonc::read_guarded(path).is_ok_and(|on_disk| on_disk == text) {
-        return Ok(());
-    }
-    Err(std::io::Error::other(format!(
-        "{} does not hold the update after writing it — the file may be read-only or immutable",
-        path.display()
-    )))
+    aube_util::fs_atomic::atomic_write_with_permissions(path, &bytes, prior)
 }
 
 /// Remove the key at `segments`, preserving the rest of the file. An absent
@@ -1052,15 +1034,9 @@ mod tests {
         });
     }
 
-    /// The atomic rename underneath reports success whenever the destination
-    /// already exists — correct for the content-addressed store it was built
-    /// for, and wrong here, where the destination always exists. Without the
-    /// read-back, a file that cannot be renamed over leaves `nub config set`
-    /// printing its success line while the user's policy is unchanged.
-    ///
-    /// A directory at the destination is the portable way to make that rename
-    /// fail: it needs neither an immutable flag nor root, and it fails on every
-    /// platform.
+    /// A file that cannot be written over must fail `nub config set` rather
+    /// than leave its success line printed over unchanged content. A directory
+    /// at the destination makes the write fail on every platform without root.
     #[test]
     fn a_write_that_cannot_land_is_an_error_not_a_silent_success() {
         let dir = tempfile::tempdir().unwrap();
@@ -1069,11 +1045,7 @@ mod tests {
 
         let err = write_preserving_mode(&occupied, "{ \"nodeCompat\": true }\n")
             .expect_err("a write that did not land must not report success");
-        assert!(
-            err.to_string().contains("does not hold the update"),
-            "says the update is not there: {err}"
-        );
-        assert!(occupied.is_dir(), "and the destination is untouched");
+        assert!(occupied.is_dir(), "and the destination is untouched: {err}");
     }
 
     /// A duplicated key makes the reader and the writer disagree about which

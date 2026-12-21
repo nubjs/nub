@@ -207,10 +207,28 @@ pub struct EngineContext {
     /// posture on or off.
     pub npmrc_settings_allowlist: bool,
 
+    /// Whether a trusted `.npmrc` expands `${VAR}` as pnpm 11 does: an unset
+    /// variable reads as empty, and `${VAR-default}` / `${VAR:-default}`
+    /// supply a value. `false` (default) is npm's and pnpm 10's reading, where
+    /// an unset `${VAR}` stays as written.
+    pub npmrc_lossy_env: bool,
+
     /// Whether a fresh resolve supplies an optional peer that a package names
     /// only in `peerDependenciesMeta` from elsewhere in the graph, as pnpm 11
     /// does. An embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
     pub hoist_meta_only_peers: bool,
+
+    /// Whether a run that skips the pnpmfile (`ignorePnpmfile`) leaves the
+    /// lockfile's recorded `pnpmfileChecksum` standing, as pnpm 11 does. pnpm
+    /// 10 compares it against no checksum, so a frozen install fails; an
+    /// embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
+    pub ignored_pnpmfile_keeps_checksum: bool,
+
+    /// Whether `pnpmfileChecksum` covers a project pnpmfile that is also the
+    /// global one, as pnpm 11 does. pnpm 10 loads such a file once, as the
+    /// global, and leaves it out; an embedder mirroring a pnpm 9 or 10
+    /// incumbent sets it `false`.
+    pub global_pnpmfile_duplicate_hashed: bool,
 
     /// Whether `--frozen-lockfile` installs a `pnpm-lock.yaml` that no longer
     /// matches a `file:` package's manifest, as pnpm does before 11.28.7.
@@ -285,10 +303,11 @@ pub struct EngineContext {
     /// mirroring another package manager.
     pub read_manifest_root_config: bool,
 
-    /// Whether the cwd-default `.pnpmfile` is detected. `true` (default) is
-    /// upstream. An embedder under a non-pnpm incumbent sets `false`: a stray
-    /// `.pnpmfile` is another tool's resolution-shaping config and is not
-    /// honored. Explicit `pnpmfilePath` overrides are unaffected.
+    /// Whether the cwd-default `.pnpmfile` is detected and the `pnpmfile` /
+    /// `globalPnpmfile` settings are read. `true` (default) is upstream. An
+    /// embedder under a non-pnpm incumbent sets `false`: a pnpmfile is
+    /// another tool's resolution-shaping config and is not honored. A path
+    /// named on the command line is unaffected.
     pub pnpmfile_default_enabled: bool,
 
     /// Additional user-scope `.npmrc`-shaped entries supplied by an embedder.
@@ -519,7 +538,10 @@ impl Default for EngineContext {
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,
             npmrc_settings_allowlist: false,
+            npmrc_lossy_env: false,
             hoist_meta_only_peers: true,
+            ignored_pnpmfile_keeps_checksum: true,
+            global_pnpmfile_duplicate_hashed: true,
             frozen_accepts_local_drift: false,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,

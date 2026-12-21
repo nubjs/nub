@@ -35,7 +35,8 @@ pub struct InstallOptions {
     pub frozen_mode: FrozenMode,
     /// Dependency sections to materialize.
     pub dep_selection: DepSelection,
-    /// Skip all root and dependency lifecycle scripts.
+    /// Skip all root and dependency lifecycle scripts. `false` leaves it to
+    /// the project's `ignoreScripts` setting.
     pub ignore_scripts: bool,
     /// Run the root package's lifecycle scripts when scripts are enabled.
     pub run_root_lifecycle: bool,
@@ -158,7 +159,7 @@ pub async fn install_with_overrides(
         crate::commands::install::InstallOptions::with_mode(options.frozen_mode);
     command_options.project_dir = Some(options.project_dir);
     command_options.dep_selection = options.dep_selection;
-    command_options.ignore_scripts = options.ignore_scripts;
+    command_options.set_ignore_scripts(options.ignore_scripts.then_some(true));
     command_options.skip_root_lifecycle = !options.run_root_lifecycle;
     command_options.run_dev_preinstall = options.run_root_lifecycle;
     command_options.dry_run = options.dry_run;

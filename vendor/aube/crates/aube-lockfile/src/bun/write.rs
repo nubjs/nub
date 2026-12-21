@@ -685,7 +685,7 @@ pub fn write(
         config_version,
         &top_level_extras,
     );
-    crate::atomic_write_lockfile(path, body.as_bytes())?;
+    crate::atomic_write_lockfile(path, body.as_bytes(), crate::LockfileKind::Bun)?;
     Ok(())
 }
 

@@ -1,39 +1,28 @@
-//! Diff a parsed-then-mutated workspace yaml mapping into a minimal
-//! set of edits and apply them to the original source. Comments and
-//! formatting on untouched keys survive every edit.
+//! Apply a change to a workspace yaml without reformatting the rest of it.
 //!
-//! The module is a thin wrapper around `yamlpatch` plus a manual
-//! block-mapping injector. yamlpatch handles `Remove` / `Replace` /
-//! scalar `Add` correctly. Its `Op::Add` for non-empty *mapping*
-//! values is broken upstream (it strips the nested indentation
-//! hierarchy and produces invalid YAML where a child key lands at the
-//! parent's column), so any new sub-mapping is rendered to a
-//! block-style YAML string here and inserted at the right byte
-//! offset instead.
+//! The change is the difference between two parsed mappings. Each edit finds
+//! its span in the parsed source and rewrites only that span, so comments,
+//! quoting and layout elsewhere survive.
+//!
+//! Editing YAML as text goes wrong in layouts nobody thought of, and this file
+//! belongs to the user. So the result is parsed again and must equal the
+//! intended mapping, or nothing is written.
 //!
 //! The only public entry is [`apply_diff`].
+
+use super::yaml_render::{
+    INDENT_STEP, is_nested, render_as_quoted, render_children, render_entry, render_flow,
+    render_inline,
+};
 use std::path::Path;
 use yaml_serde::{Mapping, Value};
-use yamlpatch::{Op, Patch, apply_yaml_patches};
-use yamlpath::{Component, Document, Route};
+use yamlpath::{Component, Document, Feature, Route};
 
-/// Indentation step new entries are rendered with. Two spaces
-/// matches pnpm's canonical workspace yaml layout. Reading the
-/// step from the source (so an existing four-space file stays
-/// four-space) is left for a later pass — every aube install
-/// plus existing pnpm workspaces use two.
-const INDENT_STEP: usize = 2;
-
-/// One unit of a structural diff. `Yp` operations go through
-/// yamlpatch; `Add` operations are injected directly because
-/// yamlpatch's `Op::Add` mishandles non-empty nested mappings.
-enum Edit {
-    Yp(Patch<'static>),
-    Add {
-        route_keys: Vec<String>,
-        key: String,
-        value: yaml_serde::Value,
-    },
+/// One change: the keys leading to an entry, and its new value. `None` removes
+/// the entry.
+struct Edit {
+    route: Vec<String>,
+    value: Option<Value>,
 }
 
 /// Compute the minimal edit list that turns `before` into `after`
@@ -50,57 +39,39 @@ pub(super) fn apply_diff(
     if edits.is_empty() {
         return Ok(source.as_bytes().to_vec());
     }
-
-    // Step 1: yamlpatch-handled ops (Remove + Replace + scalar
-    // Add). These are surgical and order-independent: yamlpatch
-    // applies them sequentially against the tree-sitter doc,
-    // re-querying after each step.
-    let yp_patches: Vec<Patch<'static>> = edits
-        .iter()
-        .filter_map(|e| match e {
-            Edit::Yp(p) => Some(p.clone()),
-            _ => None,
-        })
-        .collect();
-    let mut current = if yp_patches.is_empty() {
-        source.to_string()
-    } else {
-        let document =
-            Document::new(source.to_string()).map_err(|e| yp_err(path, e.to_string()))?;
-        apply_yaml_patches(&document, &yp_patches)
-            .map_err(|e| yp_err(path, e.to_string()))?
-            .source()
-            .to_string()
-    };
-
-    // Step 2: direct injections for new keys whose value is a
-    // mapping. Sort outer-most first so a parent that only just
-    // came into existence is queryable for its children. Within
-    // the same depth, preserve insertion order.
-    let mut adds: Vec<(Vec<String>, String, yaml_serde::Value)> = edits
-        .into_iter()
-        .filter_map(|e| match e {
-            Edit::Add {
-                route_keys,
-                key,
-                value,
-            } => Some((route_keys, key, value)),
-            _ => None,
-        })
-        .collect();
-    adds.sort_by_key(|(r, _, _)| r.len());
-    for (route_keys, key, value) in adds {
-        current = inject_entry(&current, &route_keys, &key, &value, path)?;
+    let crlf = source.contains("\r\n");
+    let mut text = source.replace("\r\n", "\n");
+    for edit in &edits {
+        text = apply_edit(&text, edit, before, after).map_err(|e| yp_err(path, e))?;
     }
-
-    Ok(current.into_bytes())
+    let intended = match yaml_serde::from_str::<Value>(&text) {
+        Ok(Value::Mapping(written)) => written == *after,
+        Ok(written) => written.is_null() && after.is_empty(),
+        Err(_) => false,
+    };
+    if !intended {
+        let changed = edits.iter().filter_map(|edit| edit.route.first());
+        let changed: std::collections::BTreeSet<_> = changed.map(String::as_str).collect();
+        return Err(yp_err(
+            path,
+            format!(
+                "changing `{}` would damage the rest of the file, so nothing was written; edit it by hand",
+                Vec::from_iter(changed).join("`, `")
+            ),
+        ));
+    }
+    Ok(if crlf {
+        text.replace('\n', "\r\n")
+    } else {
+        text
+    }
+    .into_bytes())
 }
 
-/// Walk `before` and `after` recursively, pushing `Edit`s for
-/// every structural difference. Mapping-valued additions become
-/// `Edit::Add` (handled outside yamlpatch); everything else maps
-/// to a yamlpatch `Patch`. Non-string keys cause a hard error
-/// rather than silent data loss.
+/// Walk `before` and `after` recursively, pushing an `Edit` for every
+/// structural difference. Non-string keys cause a hard error rather than
+/// silent data loss. Removals come last, so a map whose only entry is replaced
+/// never runs empty and loses its place.
 fn diff_into(
     before: &Mapping,
     after: &Mapping,
@@ -108,247 +79,229 @@ fn diff_into(
     path: &Path,
     out: &mut Vec<Edit>,
 ) -> Result<(), crate::Error> {
-    let route_obj: Route<'static> = Route::from(
-        route
-            .iter()
-            .cloned()
-            .map(Component::from)
-            .collect::<Vec<_>>(),
-    );
-    for (k, _) in before.iter() {
+    let at = |key: &str| [route, &[key.to_string()]].concat();
+    for (k, after_v) in after {
         let key = key_str(path, k)?;
-        if !after.contains_key(k) {
-            out.push(Edit::Yp(Patch {
-                route: route_obj.with_key(key.to_string()),
-                operation: Op::Remove,
-            }));
+        let before_v = before.get(k);
+        if before_v == Some(after_v) {
+            continue;
+        }
+        match (before_v.and_then(Value::as_mapping), after_v.as_mapping()) {
+            (Some(bm), Some(am)) if !bm.is_empty() && !am.is_empty() => {
+                diff_into(bm, am, &at(key), path, out)?;
+            }
+            _ => out.push(Edit {
+                route: at(key),
+                value: Some(after_v.clone()),
+            }),
         }
     }
-    for (k, after_v) in after.iter() {
+    for k in before.keys() {
         let key = key_str(path, k)?;
-        match before.get(k) {
-            None => out.push(Edit::Add {
-                route_keys: route.to_vec(),
-                key: key.to_string(),
-                value: after_v.clone(),
-            }),
-            Some(before_v) if before_v != after_v => {
-                if let (Some(bm), Some(am)) = (before_v.as_mapping(), after_v.as_mapping()) {
-                    let mut sub = route.to_vec();
-                    sub.push(key.to_string());
-                    diff_into(bm, am, &sub, path, out)?;
-                } else if needs_manual_injection(after_v) {
-                    // Change into a non-empty block mapping or sequence (e.g.
-                    // scalar -> nested mapping, or an appended list item).
-                    // yamlpatch's Op::Replace serializes such values via the
-                    // same path as Op::Add, which strips the block structure
-                    // (mapping children land at the parent's column; a sequence
-                    // renders inline and breaks the document). Split into
-                    // Remove + manual injection so step 2 re-emits the value
-                    // with its canonical block indentation.
-                    out.push(Edit::Yp(Patch {
-                        route: route_obj.with_key(key.to_string()),
-                        operation: Op::Remove,
-                    }));
-                    out.push(Edit::Add {
-                        route_keys: route.to_vec(),
-                        key: key.to_string(),
-                        value: after_v.clone(),
-                    });
-                } else {
-                    out.push(Edit::Yp(Patch {
-                        route: route_obj.with_key(key.to_string()),
-                        operation: Op::Replace(after_v.clone()),
-                    }));
-                }
-            }
-            _ => {}
+        if !after.contains_key(k) {
+            out.push(Edit {
+                route: at(key),
+                value: None,
+            });
         }
     }
     Ok(())
 }
 
-/// Whether `value` must be re-emitted through the manual block injector
-/// rather than a yamlpatch `Op::Add`/`Op::Replace`. True for a non-empty
-/// mapping or a non-empty sequence — both of which yamlpatch renders without
-/// the block indentation the source needs, producing invalid YAML. Empty
-/// containers and scalars round-trip fine through yamlpatch.
-fn needs_manual_injection(value: &Value) -> bool {
-    matches!(value.as_mapping(), Some(m) if !m.is_empty())
-        || matches!(value.as_sequence(), Some(s) if !s.is_empty())
-}
-
-/// Inject a fresh `<key>: <value>` block-style entry into
-/// `source` at the end of the route's mapping. Top-level routes
-/// (empty) append at end-of-file. Nested routes look up the
-/// parent feature via yamlpath, then insert just past its end
-/// span at the parent's child indent.
-fn inject_entry(
+fn apply_edit(
     source: &str,
-    route_keys: &[String],
-    key: &str,
-    value: &yaml_serde::Value,
-    path: &Path,
-) -> Result<String, crate::Error> {
-    if route_keys.is_empty() {
-        let entry = render_entry(key, value, 0);
-        let mut result = source.to_string();
-        if !result.is_empty() && !result.ends_with('\n') {
-            result.push('\n');
+    edit: &Edit,
+    before: &Mapping,
+    after: &Mapping,
+) -> Result<String, String> {
+    let doc = Document::new(source).map_err(|e| e.to_string())?;
+    let mut text = source.to_string();
+
+    // An entry inside `{…}` has no line of its own, so the outermost `{…}`
+    // around it is written again as a whole.
+    for depth in 0..edit.route.len() {
+        let route = &edit.route[..depth];
+        let Some(parent) = value_at(&doc, route)? else {
+            break;
+        };
+        if is_flow(&doc, &parent) {
+            let value = lookup(after, route).ok_or("no such entry")?;
+            let spaced = is_spaced(&doc, &parent);
+            text.replace_range(span(&parent), &render_flow(&value, spaced));
+            return Ok(text);
         }
-        result.push_str(&entry);
-        return Ok(result);
     }
 
-    let document = Document::new(source.to_string()).map_err(|e| yp_err(path, e.to_string()))?;
-    let route_obj: Route<'static> = Route::from(
-        route_keys
-            .iter()
+    let (key, parents) = edit.route.split_last().ok_or("empty route")?;
+    let Some(old) = lookup(before, &edit.route) else {
+        let value = edit.value.as_ref().ok_or("no such entry")?;
+        let (at, indent) = if parents.is_empty() {
+            (source.len(), 0)
+        } else {
+            let parent = value_at(&doc, parents)?.ok_or("no such entry")?;
+            let at = line_end(source, content_end(&doc, &parent));
+            (at, column(&parent))
+        };
+        insert_lines(&mut text, at, &render_entry(key, value, indent));
+        return Ok(text);
+    };
+
+    let key = doc
+        .query_key_only(&route(&edit.route))
+        .map_err(|e| e.to_string())?;
+    let key_end = key.location.byte_span.1;
+    let feature = value_at(&doc, &edit.route)?;
+    // An alias resolves to its anchor, which is some other entry's text.
+    if feature.as_ref().is_some_and(|f| span(f).start < key_end) {
+        return Err(format!("`{}` is a YAML alias", edit.route.join(".")));
+    }
+    let Some(value) = &edit.value else {
+        let end = feature.map_or(key_end, |feature| content_end(&doc, &feature));
+        let start = key.location.byte_span.0 - column(&key);
+        text.replace_range(start..next_line(source, end), "");
+        return Ok(text);
+    };
+
+    match feature {
+        Some(feature) if is_flow(&doc, &feature) && is_nested(value) => {
+            let spaced = is_spaced(&doc, &feature);
+            text.replace_range(span(&feature), &render_flow(value, spaced));
+        }
+        Some(feature) if is_nested(&old) && !is_flow(&doc, &feature) => {
+            let end = content_end(&doc, &feature);
+            let indent = column(&feature);
+            if let (Value::Sequence(old), Value::Sequence(new)) = (&old, value)
+                && new.len() > old.len()
+                && new.starts_with(old)
+            {
+                let added = Value::Sequence(new[old.len()..].to_vec());
+                let added = render_children(&added, indent);
+                insert_lines(&mut text, line_end(source, end), &added);
+                return Ok(text);
+            }
+            let start = span(&feature).start - indent;
+            if is_nested(value) {
+                text.replace_range(start..end, render_children(value, indent).trim_end());
+                return Ok(text);
+            }
+            // The old value's lines go, and the new one sits on the key's
+            // line, ahead of any comment there.
+            text.replace_range(start..next_line(source, end), "");
+            let line = &source[key_end..line_end(source, key_end)];
+            let line = line.find(" #").map_or(line, |at| &line[..at]);
+            let at = key_end + line.trim_end().len();
+            text.insert_str(at, &format!(" {}", render_inline(value)));
+        }
+        Some(feature) if !is_nested(value) => {
+            let old = span(&feature).start..content_end(&doc, &feature);
+            let value = render_as_quoted(value, &source[old.clone()]);
+            text.replace_range(old, &value);
+        }
+        None if !is_nested(value) => {
+            let colon = source[key_end..].find(':').ok_or("no value")?;
+            let value = format!(" {}", render_inline(value));
+            text.insert_str(key_end + colon + 1, &value);
+        }
+        // A scalar, or nothing, becomes a nested block under the key.
+        feature => {
+            let mut at = line_end(source, key_end);
+            if let Some(feature) = feature {
+                let end = content_end(&doc, &feature);
+                let start = source[..span(&feature).start].trim_end_matches(' ').len();
+                at = line_end(source, end) - (end - start);
+                text.replace_range(start..end, "");
+            }
+            let children = render_children(value, column(&key) + INDENT_STEP);
+            insert_lines(&mut text, at, &children);
+        }
+    }
+    Ok(text)
+}
+
+/// Whether a value is written as `{…}` or `[…]`.
+fn is_flow(doc: &Document, feature: &Feature<'_>) -> bool {
+    doc.extract(feature).starts_with(['{', '['])
+}
+
+/// Whether a `{…}` or `[…]` value has space inside its brackets. An empty one
+/// doesn't say, and pnpm fills it as `{ a: 1 }`.
+fn is_spaced(doc: &Document, feature: &Feature<'_>) -> bool {
+    doc.extract(feature)[1..].starts_with([' ', '\n', '}', ']'])
+}
+
+fn route(keys: &[String]) -> Route<'static> {
+    Route::from(
+        keys.iter()
             .cloned()
             .map(Component::from)
             .collect::<Vec<_>>(),
-    );
-    let feature = document
-        .query_exact(&route_obj)
-        .map_err(|e| yp_err(path, e.to_string()))?
-        .ok_or_else(|| {
-            yp_err(
-                path,
-                format!("parent route {route_keys:?} not found in source"),
-            )
-        })?;
-    // `extract_with_leading_whitespace` walks the byte span back
-    // over any pure-space prefix on the parent's first line, so
-    // the snapshot mirrors the original column the children sit
-    // at — `extract` alone would start mid-line and drop the
-    // indent the new entry needs to inherit.
-    let parent_content = document.extract_with_leading_whitespace(&feature);
-    let child_indent = detect_child_indent(parent_content, route_keys.len());
-    let entry = render_entry(key, value, child_indent);
-
-    let mut insert_at = feature.location.byte_span.1;
-    // Trim back over trailing whitespace so the new entry lands
-    // just after the parent block's last content line, before any
-    // trailing blank lines that belong to the document footer.
-    let bytes = source.as_bytes();
-    while insert_at > 0 && matches!(bytes[insert_at - 1], b'\n' | b' ') {
-        insert_at -= 1;
-    }
-    let mut result = source.to_string();
-    let mut prefix = String::new();
-    if insert_at == 0 || bytes[insert_at - 1] != b'\n' {
-        prefix.push('\n');
-    }
-    prefix.push_str(&entry);
-    result.insert_str(insert_at, &prefix);
-    Ok(result)
+    )
 }
 
-/// Render `<key>: <value>` as block-style YAML lines, each
-/// indented by `indent` spaces. Non-empty mapping values nest
-/// recursively; non-empty sequence values emit as block
-/// sequences with `- ` items at child indent; everything else
-/// is emitted as a scalar value after the colon.
-fn render_entry(key: &str, value: &yaml_serde::Value, indent: usize) -> String {
-    let pad = " ".repeat(indent);
-    match value {
-        yaml_serde::Value::Mapping(m) if !m.is_empty() => {
-            let mut out = format!("{pad}{}:\n", scalar_key_str(key));
-            for (k, v) in m {
-                let child_key = match k {
-                    yaml_serde::Value::String(s) => s.clone(),
-                    other => render_scalar(other),
-                };
-                out.push_str(&render_entry(&child_key, v, indent + INDENT_STEP));
-            }
-            out
+/// The value at `keys` in the source, or `None` when it is absent or empty.
+fn value_at<'a>(doc: &'a Document, keys: &[String]) -> Result<Option<Feature<'a>>, String> {
+    if keys.is_empty() {
+        return Ok(doc.top_feature().ok());
+    }
+    doc.query_exact(&route(keys)).map_err(|e| e.to_string())
+}
+
+fn lookup(map: &Mapping, keys: &[String]) -> Option<Value> {
+    keys.iter()
+        .try_fold(Value::Mapping(map.clone()), |at, key| {
+            at.as_mapping()?.get(key.as_str()).cloned()
+        })
+}
+
+fn span(feature: &Feature<'_>) -> std::ops::Range<usize> {
+    feature.location.byte_span.0..feature.location.byte_span.1
+}
+
+fn column(feature: &Feature<'_>) -> usize {
+    feature.location.point_span.0.1
+}
+
+fn line_end(text: &str, at: usize) -> usize {
+    text[at..].find('\n').map_or(text.len(), |len| at + len)
+}
+
+fn next_line(text: &str, at: usize) -> usize {
+    (line_end(text, at) + 1).min(text.len())
+}
+
+/// Where the last line of a value's own content ends. The parser counts the
+/// blank lines and comments after a block as part of it, but those describe
+/// what comes next.
+fn content_end(doc: &Document, feature: &Feature<'_>) -> usize {
+    let range = span(feature);
+    let mut end = range.end;
+    loop {
+        end = range.start + doc.source()[range.start..end].trim_end().len();
+        let line = doc.source()[range.start..end]
+            .rfind('\n')
+            .map(|at| range.start + at + 1);
+        let Some(line) = line else { return end };
+        let text = &doc.source()[line..end];
+        let comment = line + (text.len() - text.trim_start().len());
+        if !text.trim_start().starts_with('#') || !doc.offset_inside_comment(comment) {
+            return end;
         }
-        yaml_serde::Value::Sequence(seq) if !seq.is_empty() => {
-            // Block-sequence under a mapping key. Without an
-            // explicit arm the catch-all below would feed the
-            // sequence through `render_scalar`, which emits a
-            // multi-line `- a\n- b` chunk that lands inline on the
-            // `key:` line and produces structurally invalid YAML.
-            let mut out = format!("{pad}{}:\n", scalar_key_str(key));
-            let item_pad = " ".repeat(indent + INDENT_STEP);
-            for item in seq {
-                if matches!(
-                    item,
-                    yaml_serde::Value::Mapping(_) | yaml_serde::Value::Sequence(_)
-                ) {
-                    // Nested mapping/sequence as a list item: defer
-                    // to yaml_serde for inner shape, then attach
-                    // the dash to the first emitted line and pad
-                    // every continuation line so it stays inside
-                    // the same item.
-                    let raw = yaml_serde::to_string(item).unwrap_or_default();
-                    let mut first = true;
-                    for line in raw.lines() {
-                        if first {
-                            first = false;
-                            out.push_str(&item_pad);
-                            out.push_str("- ");
-                        } else {
-                            out.push_str(&item_pad);
-                            out.push_str("  ");
-                        }
-                        out.push_str(line);
-                        out.push('\n');
-                    }
-                } else {
-                    out.push_str(&item_pad);
-                    out.push_str("- ");
-                    out.push_str(&render_scalar(item));
-                    out.push('\n');
-                }
-            }
-            out
-        }
-        _ => format!("{pad}{}: {}\n", scalar_key_str(key), render_scalar(value)),
+        end = line;
     }
 }
 
-/// Re-serialize a single scalar through yaml_serde so YAML
-/// quoting (escapes, leading-special-char handling) matches what
-/// the rest of the file already uses. Trailing newlines from the
-/// emitter are stripped — the caller owns its own line break.
-fn render_scalar(value: &yaml_serde::Value) -> String {
-    let raw = yaml_serde::to_string(value).unwrap_or_default();
-    raw.trim_end().to_string()
-}
-
-/// Render a mapping key for emission, quoting only when the YAML
-/// 1.2 plain-scalar grammar requires it. Defers to yaml_serde's
-/// emitter so the rules stay in lockstep with the rest of the
-/// file: identifiers like `b@2.0.0` and `is-positive@3.1.0`
-/// round-trip unquoted (the `@` is reserved only at the *start*
-/// of a scalar), while keys that lead with a reserved indicator
-/// or contain flow/quote/comment characters get the canonical
-/// quoted form yaml_serde would have produced.
-fn scalar_key_str(key: &str) -> String {
-    let raw = yaml_serde::to_string(&yaml_serde::Value::String(key.to_string()))
-        .unwrap_or_else(|_| format!("{key}\n"));
-    raw.trim_end().to_string()
-}
-
-/// Inspect a parent block-mapping's source text to decide what
-/// indent its new children should land at. The slice handed in
-/// here comes from `extract_with_leading_whitespace`, so its
-/// first line is already a child of the parent route — return
-/// that first non-empty/non-comment line's leading whitespace.
-/// Falls back to `parent_depth * INDENT_STEP` (the parent's own
-/// column plus one more step) when the parent is empty: a depth-2
-/// parent with no children otherwise had its children land at
-/// column 2 alongside the parent itself rather than column 4.
-fn detect_child_indent(parent_content: &str, parent_depth: usize) -> usize {
-    for line in parent_content.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
+/// Insert whole `lines` after the line ending at `at`.
+fn insert_lines(text: &mut String, at: usize, lines: &str) {
+    let lines = lines.trim_end_matches('\n');
+    if at == text.len() && (text.is_empty() || text.ends_with('\n')) {
+        text.push_str(lines);
+        text.push('\n');
+    } else {
+        text.insert_str(at, &format!("\n{lines}"));
+        if !text.ends_with('\n') {
+            text.push('\n');
         }
-        return line.len() - trimmed.len();
     }
-    parent_depth * INDENT_STEP
 }
 
 /// Extract a string view of a mapping key, erroring out for any
@@ -367,32 +320,177 @@ fn key_str<'a>(path: &Path, value: &'a Value) -> Result<&'a str, crate::Error> {
 }
 
 fn yp_err(path: &Path, msg: String) -> crate::Error {
-    crate::Error::YamlParse(path.to_path_buf(), msg)
+    crate::Error::YamlEdit(path.to_path_buf(), msg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn detect_child_indent_reads_existing_child_indent() {
-        assert_eq!(detect_child_indent("    foo: 1\n", 2), 4);
-        assert_eq!(detect_child_indent("  foo: 1\n", 1), 2);
+    fn yaml(text: &str) -> Value {
+        yaml_serde::from_str(text).unwrap()
+    }
+
+    fn mapping(text: &str) -> Mapping {
+        yaml(text).as_mapping().cloned().unwrap_or_default()
+    }
+
+    /// Put `value` at the dotted `route`, or remove what is there.
+    fn set(map: &mut Mapping, route: &str, value: Option<&str>) {
+        match (route.split_once('.'), value) {
+            (Some((key, rest)), _) => {
+                let mut child = map.get(key).and_then(Value::as_mapping).cloned();
+                set(child.get_or_insert_default(), rest, value);
+                map.insert(key.into(), Value::Mapping(child.unwrap_or_default()));
+            }
+            (None, Some(value)) => {
+                map.insert(route.into(), yaml(value));
+            }
+            (None, None) => {
+                map.shift_remove(route);
+            }
+        }
+    }
+
+    /// Dotted routes and their new values.
+    type Changes<'a> = &'a [(&'a str, Option<&'a str>)];
+
+    fn edit(source: &str, changes: Changes) -> Result<String, crate::Error> {
+        let before = mapping(source);
+        let mut after = before.clone();
+        for (route, value) in changes {
+            set(&mut after, route, *value);
+        }
+        apply_diff(Path::new("w.yaml"), source, &before, &after)
+            .map(|bytes| String::from_utf8(bytes).unwrap())
     }
 
     #[test]
-    fn detect_child_indent_skips_blank_and_comment_lines() {
-        assert_eq!(detect_child_indent("\n    # note\n    foo: 1\n", 2), 4);
+    fn rewrites_only_the_entry_that_changed() {
+        #[rustfmt::skip]
+        let rows: &[(&str, Changes, &str)] = &[
+            // A one-line map stays on one line, with its own spacing.
+            ("catalog: {}\n", &[("catalog.a", Some("^1"))], "catalog: { a: ^1 }\n"),
+            ("catalog: {a: ^1} # pins\n", &[("catalog.b", Some("^2"))], "catalog: {a: ^1, b: ^2} # pins\n"),
+            ("catalog: { a: ^1, b: ^2 }\n", &[("catalog.a", None)], "catalog: { b: ^2 }\n"),
+            ("catalogs: {x: {a: ^1}}\n", &[("catalogs.x.b", Some("'^1,^2'"))], "catalogs: {x: {a: ^1, b: '^1,^2'}}\n"),
+            ("list: [a]\n", &[("list", Some("[a, b]"))], "list: [a, b]\n"),
+            // The last entry can make way for another, and leave none.
+            ("patched:\n  a: 1.patch\nx: 1\n", &[("patched.a", None), ("patched.b", Some("2.patch"))], "patched:\n  b: 2.patch\nx: 1\n"),
+            ("catalog: # pins\n  a: ^1\nx: 1\n", &[("catalog.a", None)], "catalog: {} # pins\nx: 1\n"),
+            ("catalog:\n\n# next\nx: 1\n", &[("catalog.a", Some("^1"))], "catalog:\n  a: ^1\n\n# next\nx: 1\n"),
+            // Comments after a value describe what follows it.
+            ("list:\n- a # one\n\n# next\nx: 1\n", &[("list", Some("[a, b]"))], "list:\n- a # one\n- b\n\n# next\nx: 1\n"),
+            ("list:\n  - a\n\n# next\nx: 1\n", &[("list", None)], "\n# next\nx: 1\n"),
+            ("catalog:\n    a: \"^1\" # why\n\n# end", &[("catalog.a", Some("^2"))], "catalog:\n    a: \"^2\" # why\n\n# end"),
+            ("a: 1\r\n# end\r\n", &[("b.c", Some("2"))], "a: 1\r\n# end\r\nb:\r\n  c: 2\r\n"),
+        ];
+        for (source, changes, expected) in rows {
+            assert_eq!(edit(source, changes).unwrap(), *expected, "from {source:?}");
+        }
+    }
+
+    /// Every way a file may lay out `catalog`, between every kind of
+    /// neighbour, under every kind of change. [`apply_diff`] checks that the
+    /// result parses to the intended mapping, so here it only has to succeed
+    /// and keep the comments that aren't part of `catalog`.
+    #[test]
+    fn every_layout_takes_every_edit() {
+        let before = &[
+            "",
+            "# keep top\n",
+            "---\n",
+            "packages:\n- a # keep a\n- b\n\n",
+            "packages:\n  - a # keep a\n  # keep b\n  - b\n",
+            "packages: [a, b] # keep ab\n",
+        ];
+        let catalogs = &[
+            "",
+            "catalog:\n",
+            "catalog: ~\n",
+            "catalog:\n  # react: ^18.0.0\n",
+            "catalog: {}\n",
+            "catalog: {react: ^18.0.0}\n",
+            "catalog: { react: ^18.0.0, vue: ^3.0.0 } # pins\n",
+            "catalog: {\n  react: ^18.0.0,\n  vue: ^3.0.0,\n}\n",
+            "catalog:\n  react: ^18.0.0\n",
+            "catalog:\n    react: ^18.0.0\n    vue: ^3.0.0\n",
+            "catalog:\n  # ui\n  react: ^18.0.0 # pinned\n\n  # more\n",
+            "catalog: &pins\n  react: ^18.0.0\n",
+            "catalog:\n  react: >-\n    ^18.0.0\n",
+            "'catalog' :\n  \"react\" : '^18.0.0'\n",
+            "catalogs:\n  evens:\n    react: ^18.0.0\ncatalog:\n  react: ^18.0.0\n",
+            "catalogs: {evens: {react: ^18.0.0}}\ncatalog:\n  react: ^18.0.0\n",
+        ];
+        let after = &[
+            "",
+            "\n\n",
+            "\n# keep end\n",
+            "# keep end\n",
+            "hoist: true\n",
+            "\n# keep next\nhoist: true\n",
+        ];
+        let edits: &[Changes] = &[
+            &[("catalog.lodash", Some("^4.0.0"))],
+            &[("catalog.@s/x", Some("'>=1, <2'"))],
+            &[("catalog.x", Some("^1,^2"))],
+            &[("catalog.react", Some("^19.0.0"))],
+            &[("catalog.react", Some("'^1,^2 || {a}'"))],
+            &[("catalog.react", None)],
+            &[("catalog.react", None), ("catalog.lodash", Some("^4.0.0"))],
+            &[("catalog", None)],
+            &[("catalogs.odds", Some("{vue: ^3.0.0}"))],
+            &[("catalogs.evens.vue", Some("^3.0.0"))],
+            &[("packages", Some("[a, b, 'c/*']"))],
+            &[("packages", Some("[b]"))],
+            &[("packages", Some("[]"))],
+            &[("allowBuilds", Some("{esbuild: true, '@swc/core': false}"))],
+            &[("nodeLinker", Some("hoisted"))],
+            &[(
+                "ext.a@1",
+                Some("{dependencies: {b: '1'}, files: [x, {y: [z]}]}"),
+            )],
+        ];
+        let files = before.iter().flat_map(|before| {
+            catalogs
+                .iter()
+                .flat_map(move |catalog| after.iter().map(move |after| (before, catalog, after)))
+        });
+        for (index, (before, catalog, next)) in files.enumerate() {
+            let source = format!("{before}{catalog}{next}");
+            // Each line ending meets every layout, every neighbour and every
+            // edit, though not every combination of the three.
+            let source = match (index + index / after.len()) % 3 {
+                0 => source,
+                1 => source.replace('\n', "\r\n"),
+                _ => source.trim_end().to_string(),
+            };
+            for changes in edits {
+                let written = edit(&source, changes)
+                    .unwrap_or_else(|e| panic!("{e:?}\n{changes:?} in:\n{source}"));
+                let kept = |text: &str| text.matches("# keep").count();
+                // A rewritten list loses the comments between its items.
+                let in_list = changes[0].0 == "packages" && before.starts_with("packages:\n");
+                let shortened = in_list && !changes[0].1.unwrap_or_default().contains('c');
+                assert!(
+                    kept(&written) + if shortened { kept(before) } else { 0 } >= kept(&source),
+                    "{changes:?} lost a comment in:\n{source}\nwrote:\n{written}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn detect_child_indent_falls_back_to_parent_depth() {
-        // Depth-2 parent (e.g. `catalogs.evens`) with no children:
-        // children should land at column 4, not column 2.
-        assert_eq!(detect_child_indent("", 2), 4);
-        // Depth-1 parent: children at column 2.
-        assert_eq!(detect_child_indent("", 1), 2);
-        // Depth-3 parent: children at column 6.
-        assert_eq!(detect_child_indent("", 3), 6);
+    fn refuses_an_edit_that_would_change_something_else() {
+        for source in [
+            // `b` is `a`'s text, and `a` must not change.
+            "catalogs:\n  a: &pins\n    react: ^18\n  b: *pins\n",
+            // Nothing may follow the end of a document.
+            "catalogs:\n  b:\n    react: ^18\n...\n# end\n",
+        ] {
+            let changes = [("catalogs.b.vue", Some("^3")), ("hoist", Some("true"))];
+            let refusal = edit(source, &changes).expect_err(source);
+            assert!(format!("{refusal:?}").contains("catalogs"), "{refusal:?}");
+        }
     }
 }

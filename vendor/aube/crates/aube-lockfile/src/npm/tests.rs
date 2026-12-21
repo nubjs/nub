@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 /// `super::read::parse` with an explicit manifest. A local item beats
 /// the `use super::*` glob import, so this requires no churn at the 30+
 /// existing call sites.
+fn from_disk(path: &Path) -> Option<aube_manifest::PackageJson> {
+    aube_manifest::PackageJson::from_path(path).ok()
+}
+
 fn parse(path: &Path) -> Result<LockfileGraph, Error> {
     super::read::parse(path, &aube_manifest::PackageJson::default())
 }
@@ -4795,7 +4799,13 @@ fn test_parse_npm_file_directories_inside_the_project_are_importers() {
         DriftStatus::Fresh
     );
     assert_eq!(
-        graph.check_file_link_drift(root, &manifest, &no_overrides, &Default::default()),
+        graph.check_file_link_drift(
+            root,
+            &manifest,
+            &no_overrides,
+            &Default::default(),
+            &from_disk
+        ),
         DriftStatus::Fresh
     );
     std::fs::write(
@@ -4805,7 +4815,13 @@ fn test_parse_npm_file_directories_inside_the_project_are_importers() {
     .unwrap();
     assert!(
         matches!(
-            graph.check_file_link_drift(root, &manifest, &no_overrides, &Default::default()),
+            graph.check_file_link_drift(
+                root,
+                &manifest,
+                &no_overrides,
+                &Default::default(),
+                &from_disk
+            ),
             DriftStatus::Stale { .. }
         ),
         "a devDependency dropped from `dep` is drift"
@@ -4861,7 +4877,8 @@ fn test_write_byte_identical_to_native_npm_with_file_directory_flags() {
             path.parent().unwrap(),
             &manifest,
             &BTreeMap::new(),
-            &Default::default()
+            &Default::default(),
+            &from_disk,
         ),
         DriftStatus::Fresh,
         "an optional peer npm records only under peerDependenciesMeta is no drift"

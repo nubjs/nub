@@ -3,15 +3,13 @@
 # nub-launcher's tree and its path dependencies, never vendor/aube/Cargo.toml,
 # so an inherited key fails with "failed to find a workspace root".
 [package]
-name = "aube-ini"
+name = "aube-npmrc"
 version = "2.2.9"
 edition = "2024"
 rust-version = "1.95"
-license = "MIT AND ISC"
+license = "MIT"
 repository = "https://github.com/aubepkg/aube"
 homepage = "https://github.com/aubepkg/aube"
-description = "The .npmrc grammar exactly as npm's ini package reads and writes it."
+description = "`.npmrc` text read exactly as npm's ini parser and env expansion read it."
 
 [dependencies]
-# `ini` reads and writes a quoted value as JSON.
-serde_json = "1"

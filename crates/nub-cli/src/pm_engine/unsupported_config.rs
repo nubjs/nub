@@ -453,7 +453,6 @@ pub(crate) fn npmrc_scalar_value(root: &Path, key: &str, include_global: bool) -
     npmrc_value_in(&npmrc_paths_inner(root, include_global), key)
 }
 
-/// npm reads an empty boolean (`key=`) as `true`, like a bare `key`.
 fn npmrc_bool_set_in(paths: &[PathBuf], key: &str) -> bool {
     npmrc_value_in(paths, key).is_some_and(|v| {
         let v = v.trim();
@@ -468,14 +467,14 @@ fn npmrc_project_bool_set(root: &Path, key: &str) -> bool {
     npmrc_bool_set_in(&npmrc_project_paths(root), key)
 }
 
-/// The LAST value `.npmrc` content gives `key`, decoded as npm reads it
-/// (`aube_ini`: an inline `# comment` dropped, a bare `key` line read as `true`).
-/// Key match is ASCII case-insensitive; the kebab and camel spellings of a key do
-/// not match each other.
+/// The LAST value `content` gives `key`, decoded as npm decodes a line
+/// ([`aube_npmrc::entries`]: inline comments, quotes, a bare key meaning
+/// `true`). Key match is ASCII case-insensitive; the kebab and camel spellings
+/// of a key do not match each other.
 fn npmrc_scalar(content: &str, key: &str) -> Option<String> {
-    aube_ini::entries(content)
-        .filter(|(k, _)| k.eq_ignore_ascii_case(key))
-        .last()
+    aube_npmrc::entries(content)
+        .into_iter()
+        .rfind(|(k, _)| k.eq_ignore_ascii_case(key))
         .map(|(_, value)| value)
 }
 
@@ -640,8 +639,7 @@ mod tests {
     #[test]
     fn npm_omit_dev_selects_prod() {
         let d = tmp();
-        // The inline comment is not part of the value, as in npm.
-        fs::write(d.path().join(".npmrc"), "omit=dev # optional too, later\n").unwrap();
+        fs::write(d.path().join(".npmrc"), "omit=dev\n").unwrap();
         let cfg = omit_include_with_empty_home(d.path());
         assert!(cfg.prod, "omit=dev must select prod-only");
         assert!(!cfg.no_optional);
@@ -798,15 +796,22 @@ mod tests {
 
     #[test]
     fn scan_fatal_on_legacy_peer_deps() {
-        let d = tmp();
-        fs::write(d.path().join(".npmrc"), "legacy-peer-deps=true\n").unwrap();
-        match scan_unsupported_config(Role::Npm, d.path()) {
-            ScanResult::Fatal(e) => {
-                let msg = e.to_string();
-                assert!(msg.contains("legacy-peer-deps"), "msg: {msg}");
-                assert!(msg.contains("ERR_NUB_UNSUPPORTED_CONFIG"));
+        // npm reads a trailing `# ...` as a comment, so the second line still
+        // turns the setting on.
+        for line in [
+            "legacy-peer-deps=true",
+            "legacy-peer-deps=true # peer conflicts",
+        ] {
+            let d = tmp();
+            fs::write(d.path().join(".npmrc"), format!("{line}\n")).unwrap();
+            match scan_unsupported_config(Role::Npm, d.path()) {
+                ScanResult::Fatal(e) => {
+                    let msg = e.to_string();
+                    assert!(msg.contains("legacy-peer-deps"), "msg: {msg}");
+                    assert!(msg.contains("ERR_NUB_UNSUPPORTED_CONFIG"));
+                }
+                ScanResult::Warn(_) => panic!("{line} must be FATAL"),
             }
-            ScanResult::Warn(_) => panic!("legacy-peer-deps must be FATAL"),
         }
     }
 

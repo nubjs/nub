@@ -46,7 +46,7 @@ Update dependencies
   Pair with `--latest` to refresh the lockfile to the newest version allowed by the unchanged manifest range. Without `--latest`, it still suppresses manifest range rewrites enabled by `updateRewritesSpecifier`. Mirrors `pnpm update --no-save`.
 - **`--pnpmfile <PATH>`** — Override the local pnpmfile location.
 
-  Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over `pnpmfilePath` from `pnpm-workspace.yaml`.
+  Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over the `pnpmfile` setting.
 - **`-h --help`** — Print help
 
 ## Lockfile

@@ -87,7 +87,9 @@ pub(crate) fn workspace_patterns(project_dir: &Path) -> Result<Vec<String>, Erro
     if aube_manifest::workspace::workspace_yaml_existing(project_dir).is_some() {
         let config = WorkspaceConfig::load(project_dir).map_err(|e| match e {
             aube_manifest::Error::Io(p, e) => Error::Io(p, e),
-            aube_manifest::Error::YamlParse(p, e) => Error::Parse(p, e),
+            aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
+                Error::Parse(p, e)
+            }
             aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
         })?;
         return Ok(config.packages);
@@ -108,7 +110,9 @@ pub fn find_workspace_packages_with_options(
 ) -> Result<Vec<PathBuf>, Error> {
     let config = WorkspaceConfig::load(project_dir).map_err(|e| match e {
         aube_manifest::Error::Io(p, e) => Error::Io(p, e),
-        aube_manifest::Error::YamlParse(p, e) => Error::Parse(p, e),
+        aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
+            Error::Parse(p, e)
+        }
         aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
     })?;
 
@@ -140,20 +144,9 @@ pub fn find_workspace_packages_with_options(
         for expanded in expand_braces(pattern) {
             validate_workspace_pattern(&definition_path, &expanded, options.boundary)?;
             if negated {
-                let mk = |p: &str| {
-                    glob::Pattern::new(p)
-                        .map_err(|e| Error::Parse(definition_path.clone(), e.to_string()))
-                };
-                // pnpm uses micromatch where `**` matches zero-or-more
-                // path components, so `!**/example/**` excludes the
-                // directory `example` itself. The `glob` crate requires
-                // `**` to consume at least one component, so emit a
-                // companion matcher with the trailing `/**` stripped to
-                // catch the directory itself in addition to its descendants.
-                neg_matchers.push(mk(&expanded)?);
-                if let Some(self_form) = expanded.strip_suffix("/**") {
-                    neg_matchers.push(mk(self_form)?);
-                }
+                let matcher = member_glob(&expanded)
+                    .map_err(|e| Error::Parse(definition_path.clone(), e.to_string()))?;
+                neg_matchers.push((matcher, expanded));
             } else {
                 positives.push(expanded);
             }
@@ -171,15 +164,12 @@ pub fn find_workspace_packages_with_options(
     let mut packages = Vec::new();
     for pattern in &positives {
         for pkg_dir in expand_workspace_pattern(project_dir, &definition_path, pattern)? {
-            // `pathdiff` produces the as-written-from-`project_dir`
-            // form (`../sibling` for parent-tree matches), which is
-            // what the negation matcher was compiled against. Falling
-            // back to the absolute path for unrelated trees is fine
-            // since the matchers are anchored against the relative
-            // form and won't match an absolute path.
-            let rel_owned = pathdiff::diff_paths(&pkg_dir, project_dir);
-            let rel = rel_owned.as_deref().unwrap_or(&pkg_dir);
-            if neg_matchers.iter().any(|m| m.matches_path(rel)) {
+            // Each negation matches in its own frame: `../sibling` as written
+            // from `project_dir` for a relative one, the absolute path for an
+            // absolute one.
+            if neg_matchers.iter().any(|(matcher, negation)| {
+                member_glob_matches(matcher, &member_key(&pkg_dir, project_dir, negation), true)
+            }) {
                 continue;
             }
             let package_path = if let Some(confined_root) = &confined_root {
@@ -245,19 +235,9 @@ fn validate_workspace_pattern(
 /// source of truth, so the reader matches against them here rather than
 /// guessing from the lockfile.
 ///
-/// Reproduces the discovery walk's semantics: braces expand first, a `!`
-/// prefix negates, and a match needs some positive pattern and no
-/// negative one. Getting that wrong in the EXCLUSIVE direction is the
-/// expensive one — a real member judged a non-member loses its importer
-/// entry and its install breaks — while an over-inclusive answer only
-/// reproduces the phantom-importer bug the caller is fixing.
-///
-/// Positives and negatives match with DIFFERENT options, and positives
-/// with two different sets again depending on the pattern, because the
-/// walk does. That asymmetry is the walk's, not an oversight here;
-/// copying it is what keeps the two answering alike, and every attempt
-/// to tidy it into one uniform rule has desynchronised them.
-/// [`pattern_matches_path`] carries the breakdown.
+/// Matches as the discovery walk does, through
+/// [`member_glob`]: braces expand first, a `!` prefix negates, and a match
+/// needs some positive pattern and no negative one.
 pub fn matches_member_patterns(path: &str, patterns: &[String]) -> bool {
     // Both discovery branches skip `node_modules` outright, so no path
     // under one is ever a member however well it matches.
@@ -270,29 +250,10 @@ pub fn matches_member_patterns(path: &str, patterns: &[String]) -> bool {
             .strip_prefix('!')
             .map_or((false, raw.as_str()), |p| (true, p));
         for expanded in expand_braces(pattern) {
-            if negated {
-                // Mirror the walk's negation matchers EXACTLY: the raw
-                // spelling, default match options, and the companion with a
-                // trailing `/**` stripped — the `glob` crate makes `**`
-                // consume at least one component, while the micromatch
-                // semantics pnpm uses let it match zero, so `!packages/**`
-                // has to exclude `packages` itself as well.
-                //
-                // Normalising the spelling here, as the positive half does,
-                // looks like the consistent choice and is a bug: it makes
-                // `!./packages/skipped` exclude a member the walk KEEPS,
-                // and over-exclusion is the direction that costs a real
-                // member its importer entry. Agreement with the walk is the
-                // whole contract, so a divergence that reads as an
-                // improvement is still a divergence.
-                let excluded = std::iter::once(expanded.as_str())
-                    .chain(expanded.strip_suffix("/**"))
-                    .any(|p| glob::Pattern::new(p).is_ok_and(|m| m.matches(path)));
-                if excluded {
-                    // A later exclusion wins outright, matching the walk.
-                    return false;
-                }
-            } else if pattern_matches_path(&expanded, path) {
+            let hit = member_glob(&expanded).is_ok_and(|g| member_glob_matches(&g, path, negated));
+            if hit && negated {
+                return false;
+            } else if hit {
                 matched = true;
             }
         }
@@ -300,61 +261,51 @@ pub fn matches_member_patterns(path: &str, patterns: &[String]) -> bool {
     matched
 }
 
-/// One expanded (brace-free, sign-free) POSITIVE pattern against one path.
-///
-/// **`expand_workspace_pattern` has TWO branches and they disagree, so
-/// this picks between them the same way it does — on whether the pattern
-/// contains `**`.** Treating positives as one uniform case is what made
-/// earlier versions of this wrong in both directions at once.
-///
-/// - No `**`: discovery joins the pattern onto a real directory and hands
-///   it to `glob::glob`, so a `*` cannot span a directory boundary, and
-///   the FILESYSTEM resolves the spelling — `./packages/*`, `packages/./*`
-///   and `packages/*/` all find `packages/app`. A lexical matcher gets no
-///   such help, so it normalises first.
-/// - With `**`: discovery walks `read_dir` and tests each path with
-///   `Pattern::matches_path`, whose default lets a `*` span freely, and it
-///   compiles the pattern VERBATIM. So `packages/*/leaf/**` really does
-///   reach `packages/a/b/leaf/x`, and normalising the spelling here would
-///   match paths discovery misses.
-///
-/// `case_sensitive` is spelled out rather than inherited from `Default`.
-/// `MatchOptions` DERIVES `Default`, which yields `case_sensitive: false`,
-/// while every discovery path uses `MatchOptions::new()`, which is `true`
-/// — the crate documents that mismatch on `new()` as a FIXME. Inheriting
-/// it made this matcher silently case-insensitive, so a differently-cased
-/// path stayed a phantom importer.
-///
-/// There is deliberately NO `/**`-stripped companion here, unlike the
-/// negation half. The walk builds one only for its negation matchers; its
-/// positive recursive branch has none, and `read_dir` never tests the walk
-/// root itself, so `packages/**` does not name `packages`. Adding one
-/// looked symmetric and over-matched.
-fn pattern_matches_path(pattern: &str, path: &str) -> bool {
-    let recursive = pattern.contains("**");
-    let options = glob::MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: !recursive,
-        require_literal_leading_dot: false,
-    };
-    let normalized;
-    let effective = if recursive {
-        pattern
+/// pnpm (micromatch over tinyglobby) and npm (glob) select a member by its manifest:
+/// `<dir>/package.json` must match `<pattern>/package.json`, the pattern normalised
+/// first. So a `**` matches no directory as well as many (`packages/**` names
+/// `packages` itself, `packages/**/__tests__/**` a `__tests__` directory), a `*` stays
+/// within one directory, and a wildcard skips dot directories, except in a negation,
+/// which pnpm matches with `dot: true`. The `glob` crate needs a `**` to consume a
+/// directory when it ends a pattern, which the appended manifest name sidesteps.
+fn member_glob(pattern: &str) -> Result<glob::Pattern, glob::PatternError> {
+    glob::Pattern::new(&manifest_path(&normalize_member_pattern(pattern)))
+}
+
+fn member_glob_matches(glob: &glob::Pattern, dir: &str, negated: bool) -> bool {
+    glob.matches_with(
+        &manifest_path(dir),
+        glob::MatchOptions {
+            case_sensitive: true,
+            require_literal_separator: true,
+            require_literal_leading_dot: !negated,
+        },
+    )
+}
+
+fn manifest_path(dir: &str) -> String {
+    if dir.is_empty() {
+        "package.json".to_string()
     } else {
-        normalized = normalize_member_pattern(pattern);
-        normalized.as_str()
-    };
-    glob::Pattern::new(effective).is_ok_and(|m| m.matches_with(path, options))
+        format!("{dir}/package.json")
+    }
+}
+
+/// `dir` as written from `project_dir`, `/`-separated: `packages/app`, or
+/// `../sibling` for a member a parent-relative pattern reaches.
+fn relative_key(dir: &Path, project_dir: &Path) -> String {
+    pathdiff::diff_paths(dir, project_dir)
+        .unwrap_or_else(|| dir.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 /// Render a workspace pattern in the same frame as a lockfile importer
 /// key: no `.` components, no empty ones, no trailing slash, and an
 /// in-root `normal/..` pair collapsed.
 ///
-/// This is what the filesystem does for the non-recursive discovery
-/// branch when it joins the pattern onto a real directory, which is why
-/// `./packages/*`, `packages/./*` and `packages/*/` all find
-/// `packages/app` there. A lexical matcher has to do it explicitly.
+/// pnpm runs `path.posix.normalize` over every pattern, negations included,
+/// so `./packages/**` and `!./packages/skipped` mean what they say.
 ///
 /// Splitting on `/` is safe for glob metacharacters: `.` and `..` are only
 /// ever acted on as a WHOLE component, never inside one.
@@ -366,7 +317,13 @@ fn pattern_matches_path(pattern: &str, path: &str) -> bool {
 /// deliberately reaches OUTSIDE the project, and the walk renders what it
 /// finds there as `../sibling`. Collapsing the first and preserving the
 /// second is what keeps both answers right.
+///
+/// A leading `/` survives too: pnpm and Yarn read an absolute pattern as
+/// the directories at that absolute path, wherever the workspace root is.
+/// (npm alone strips it and reads the rest from the root; the
+/// `package.json` patterns npm, Yarn and Bun share follow Yarn here.)
 fn normalize_member_pattern(pattern: &str) -> String {
+    let absolute = pattern.starts_with('/');
     let mut components: Vec<&str> = Vec::new();
     for component in pattern.split('/') {
         match component {
@@ -377,7 +334,22 @@ fn normalize_member_pattern(pattern: &str) -> String {
             other => components.push(other),
         }
     }
-    components.join("/")
+    let joined = components.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+/// `dir` in the frame `pattern` is written in: its absolute path for an
+/// absolute pattern, else as written from `project_dir`.
+fn member_key(dir: &Path, project_dir: &Path, pattern: &str) -> String {
+    if Path::new(pattern).is_absolute() {
+        normalize_member_pattern(&dir.to_string_lossy().replace('\\', "/"))
+    } else {
+        relative_key(dir, project_dir)
+    }
 }
 
 fn expand_braces(pattern: &str) -> Vec<String> {
@@ -434,15 +406,26 @@ fn expand_workspace_pattern(
     definition_path: &Path,
     pattern: &str,
 ) -> Result<Vec<PathBuf>, Error> {
-    let matcher = glob::Pattern::new(pattern)
+    let matcher = member_glob(pattern)
         .map_err(|e| Error::Parse(definition_path.to_path_buf(), e.to_string()))?;
+    let pattern = normalize_member_pattern(pattern);
     if !pattern.contains("**") {
-        return Ok(glob_workspace_pattern(project_dir, pattern));
+        return Ok(glob_workspace_pattern(project_dir, &pattern));
     }
 
-    let mut packages = Vec::new();
+    // The project root is never a member through a pattern.
+    let is_member = |dir: &Path| {
+        !relative_key(dir, project_dir).is_empty()
+            && member_glob_matches(&matcher, &member_key(dir, project_dir, &pattern), false)
+            && dir.join("package.json").is_file()
+    };
+    let root = workspace_pattern_root(project_dir, &pattern);
+    // A `**` matches no directory too, so the walk's own root can be a member.
+    let mut packages: Vec<PathBuf> = std::iter::once(root.clone())
+        .filter(|dir| is_member(dir))
+        .collect();
     let mut visited = std::collections::HashSet::new();
-    let mut stack = vec![workspace_pattern_root(project_dir, pattern)];
+    let mut stack = vec![root];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -471,18 +454,7 @@ fn expand_workspace_pattern(
                 continue;
             }
             stack.push(path.clone());
-            // Render the path "as written from `project_dir`": a
-            // sibling visited via `../**` reads as `../sibling`,
-            // which is the form the matcher (compiled against the
-            // raw pattern) needs to see. `pathdiff` is lexical, so
-            // both inputs must agree on whether they're absolute —
-            // which they do here because `project_dir` is the
-            // user-supplied (or resolver-supplied) workspace root
-            // and `path` came out of `read_dir` walking from it.
-            let Some(rel_path) = pathdiff::diff_paths(&path, project_dir) else {
-                continue;
-            };
-            if matcher.matches_path(&rel_path) && path.join("package.json").is_file() {
+            if is_member(&path) {
                 packages.push(path);
             }
         }
@@ -492,8 +464,13 @@ fn expand_workspace_pattern(
 
 fn glob_workspace_pattern(project_dir: &Path, pattern: &str) -> Vec<PathBuf> {
     let full_pattern = project_dir.join(pattern).join("package.json");
+    let options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+    };
     let mut packages = Vec::new();
-    if let Ok(entries) = glob::glob(full_pattern.to_str().unwrap_or_default()) {
+    if let Ok(entries) = glob::glob_with(full_pattern.to_str().unwrap_or_default(), options) {
         for entry in entries.flatten() {
             if entry.components().any(|c| c.as_os_str() == "node_modules") {
                 continue;
@@ -532,11 +509,8 @@ fn workspace_pattern_root(project_dir: &Path, pattern: &str) -> PathBuf {
             }
             Component::CurDir => {}
             Component::Normal(name) => anchor.push(name),
-            // Absolute / prefix components in a workspace pattern
-            // would be a user error (`pnpm-workspace.yaml#packages`
-            // is documented as project-relative); leave them as-is
-            // so the read_dir below fails cleanly rather than
-            // silently rerooting the walk.
+            // A root or prefix component replaces the anchor, so an
+            // absolute pattern walks from its own absolute base.
             other => anchor.push(other.as_os_str()),
         }
     }
@@ -556,7 +530,9 @@ fn package_json_workspace_patterns(project_dir: &Path) -> Result<Vec<String>, Er
     let pkg = aube_manifest::PackageJson::from_path(&path).map_err(|e| match e {
         aube_manifest::Error::Io(p, e) => Error::Io(p, e),
         aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
-        aube_manifest::Error::YamlParse(p, e) => Error::Parse(p, e),
+        aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
+            Error::Parse(p, e)
+        }
     })?;
     Ok(pkg
         .workspaces
@@ -607,22 +583,24 @@ mod tests {
     /// against the walk's answer rather than against a second hand-written
     /// list the two could drift away from together.
     ///
-    /// The tree carries the shapes that decide an npm lockfile importer: a
-    /// real member, a local directory dependency NESTED beneath it (npm
-    /// keys the two identically, which is the whole reason this function
-    /// exists), a second member for a negation to exclude, and a manifest
-    /// on `packages` itself, which is what makes the `**`-companion
-    /// matcher observable at all.
+    /// The tree and the first eight cases are the ones pnpm 11 and 12 and npm 11 were run
+    /// on, and each expected list is what pnpm put in its lockfile: a manifest on
+    /// `packages` itself and a `__tests__` member, which only a `**` matching no
+    /// directory reaches; a member two directories down, which a `*` must not reach; a
+    /// dot directory, which a wildcard skips; and a dependency's `node_modules`. npm
+    /// agreed on every case but the fifth, where it took no member at all.
     #[test]
     fn member_matching_agrees_with_workspace_discovery() {
         let dir = tempfile::tempdir().unwrap();
         let universe = [
             "packages",
             "packages/app",
-            "packages/app/vendor/local",
-            "packages/app/node_modules/dep",
-            "packages/skipped",
+            "packages/app/__tests__",
+            "packages/app/__tests__/fix",
             "packages/a/b/leaf/x",
+            "packages/.hidden",
+            "packages/skipped",
+            "packages/app/node_modules/dep",
         ];
         for sub in universe {
             write(
@@ -634,55 +612,51 @@ mod tests {
             );
         }
 
-        let cases: [(&[&str], &[&str]); 10] = [
-            // A single `*` must not span a directory boundary, or the
-            // nested local dep is retained as a phantom importer.
+        let all = &[
+            "packages",
+            "packages/a/b/leaf/x",
+            "packages/app",
+            "packages/app/__tests__",
+            "packages/app/__tests__/fix",
+            "packages/skipped",
+        ][..];
+        let cases: [(&[&str], &[&str]); 13] = [
+            (&["packages/**"], all),
+            (
+                &["packages/**/__tests__/**"],
+                &["packages/app/__tests__", "packages/app/__tests__/fix"],
+            ),
+            (&["packages/*/leaf/**"], &[]),
+            (&["./packages/**"], all),
+            (
+                &["packages/**", "!packages/*"],
+                &[
+                    "packages",
+                    "packages/a/b/leaf/x",
+                    "packages/app/__tests__",
+                    "packages/app/__tests__/fix",
+                ],
+            ),
             (&["packages/*"], &["packages/app", "packages/skipped"]),
-            // Three spellings npm accepts and preserves. The non-recursive
-            // discovery branch joins the pattern onto a real directory, so
-            // the filesystem resolves every one of them; a lexical matcher
-            // gets no such help and matched NOTHING before it normalised
-            // -- dropping real members, the expensive direction.
+            (
+                &["packages/**", "!./packages/skipped"],
+                &[
+                    "packages",
+                    "packages/a/b/leaf/x",
+                    "packages/app",
+                    "packages/app/__tests__",
+                    "packages/app/__tests__/fix",
+                ],
+            ),
+            (
+                &["packages/**", "!packages/app/**"],
+                &["packages", "packages/a/b/leaf/x", "packages/skipped"],
+            ),
             (&["./packages/*"], &["packages/app", "packages/skipped"]),
             (&["packages/*/"], &["packages/app", "packages/skipped"]),
             (&["packages/./*"], &["packages/app", "packages/skipped"]),
             (&["packages/*", "!packages/skipped"], &["packages/app"]),
-            // The walk does NOT normalise a negation's spelling, so this
-            // one excludes nothing. Normalising it here would drop a real
-            // member -- the expensive direction.
-            (
-                &["packages/*", "!./packages/skipped"],
-                &["packages/app", "packages/skipped"],
-            ),
-            // `!packages/**` excludes `packages` itself, not just its
-            // descendants: the `glob` crate needs `**` to consume a
-            // component, so the walk compiles a companion matcher with the
-            // trailing `/**` stripped, and so must this.
             (&["*", "!packages/**"], &[]),
-            // The RECURSIVE branch, which discovery selects on the pattern
-            // containing `**` and matches with `Pattern::matches_path` --
-            // whose default lets a `*` span separators. Forcing literal
-            // separators on EVERY positive dropped the nested member here.
-            (&["packages/*/leaf/**"], &["packages/a/b/leaf/x"]),
-            // That branch also compiles the pattern VERBATIM, so the `./`
-            // spelling finds nothing, even though the non-recursive branch
-            // above resolves it through the filesystem. Normalising both
-            // alike would match what discovery misses.
-            (&["./packages/**"], &[]),
-            // `packages` itself is NOT named by `packages/**`: discovery
-            // read_dirs FROM the pattern root, so it never tests the root,
-            // and `glob` needs `**` to consume a component. A positive
-            // `/**` companion mirroring the negation half over-matched it.
-            // `node_modules` is skipped outright by both branches.
-            (
-                &["packages/**"],
-                &[
-                    "packages/a/b/leaf/x",
-                    "packages/app",
-                    "packages/app/vendor/local",
-                    "packages/skipped",
-                ],
-            ),
         ];
 
         for (patterns, expected_walk) in cases {
@@ -1218,6 +1192,53 @@ mod tests {
         assert!(canonical.contains(&monorepo.join("package-1")));
         assert!(canonical.contains(&monorepo.join("package-2")));
         assert!(!canonical.contains(&monorepo.join("store/excluded")));
+    }
+
+    /// pnpm reads an absolute `pnpm-workspace.yaml` pattern as an absolute
+    /// path, negations included, and Yarn an absolute `package.json` one.
+    #[test]
+    fn a_leading_slash_is_an_absolute_path() {
+        // One root per case: `WorkspaceConfig::load` caches by project dir.
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("ext/shared");
+        for member in ["a", "b", "deep/c"] {
+            write(&shared.join(member).join("package.json"), "{}");
+        }
+        let base = shared.to_string_lossy().replace('\\', "/");
+        for (case, patterns, want) in [
+            ("star", format!("  - '{base}/*'\n"), ["a", "b"]),
+            (
+                "globstar",
+                format!("  - '{base}/**'\n  - '!{base}/b'\n"),
+                ["a", "c"],
+            ),
+        ] {
+            let root = dir.path().join(case);
+            write(&root.join("package.json"), "{}");
+            write(
+                &root.join("pnpm-workspace.yaml"),
+                &format!("packages:\n{patterns}"),
+            );
+            let found = find_workspace_packages(&root).unwrap();
+            assert_eq!(
+                names(found),
+                want.iter().map(|s| s.to_string()).collect(),
+                "{patterns}"
+            );
+        }
+
+        // Yarn reads a `package.json` pattern the same way.
+        let root = dir.path().join("yarn");
+        write(&root.join("packages/p/package.json"), "{}");
+        let base = root.to_string_lossy().replace('\\', "/");
+        write(
+            &root.join("package.json"),
+            &format!(r#"{{"workspaces":["{base}/packages/*"]}}"#),
+        );
+        assert_eq!(
+            names(find_workspace_packages(&root).unwrap()),
+            ["p".to_string()].into_iter().collect()
+        );
     }
 
     #[test]

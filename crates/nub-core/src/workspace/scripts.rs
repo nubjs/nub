@@ -369,22 +369,28 @@ pub fn find_bin(name: &str, cwd: &Path) -> Option<PathBuf> {
 /// Read a single `key = value` setting from `.npmrc` — the project-scope files
 /// ([`crate::workspace::npmrc::project_npmrc_paths`]: the workspace root's, and
 /// per incumbent the invoking member's on top), then the user `~/.npmrc` —
-/// returning the most specific file's value decoded as npm reads it (`aube_ini`).
-/// Within one file the last assignment of a repeated key wins, as in npm.
-/// `script-shell`, `ignore-scripts` and `node-mirror:release` read through it.
+/// returning the most specific file's value, decoded as npm decodes it
+/// ([`aube_npmrc::entries`]). Within one file the last assignment of a
+/// repeated key wins, as in npm. `script-shell`, `ignore-scripts` and
+/// `node-mirror:release` read through it.
 pub(crate) fn npmrc_value(project_root: &Path, key: &str) -> Option<String> {
     let mut candidates = crate::workspace::npmrc::project_npmrc_paths(project_root);
     candidates.reverse();
     candidates.extend(dirs_next::home_dir().map(|h| h.join(".npmrc")));
 
-    candidates.iter().find_map(|path| {
-        let content = fs::read_to_string(path).ok()?;
-        aube_ini::entries(&content)
-            .filter(|(k, _)| k == key)
-            .last()
-            .map(|(_, value)| value)
-            .filter(|value| !value.is_empty())
-    })
+    for path in &candidates {
+        if let Ok(content) = fs::read_to_string(path) {
+            let value = aube_npmrc::entries(&content)
+                .into_iter()
+                .rfind(|(k, _)| k == key)
+                .map(|(_, value)| value);
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                return Some(value);
+            }
+        }
+    }
+
+    None
 }
 
 /// Read `script-shell` from `.npmrc` (project-level, then user-level).
@@ -517,7 +523,7 @@ mod tests {
         )
         .unwrap();
         fs::write(member.join("package.json"), r#"{"name":"a"}"#).unwrap();
-        fs::write(root.join(".npmrc"), "ignore-scripts=true # CI\n").unwrap();
+        fs::write(root.join(".npmrc"), "ignore-scripts=true\n").unwrap();
 
         let value = npmrc_value(&member, "ignore-scripts");
         let _ = fs::remove_dir_all(&root);
@@ -530,7 +536,7 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         fs::write(
             tmp.join(".npmrc"),
-            "registry=https://first.test/\nregistry=https://example.test/\nscript-shell = \"/bin/dash\"\n",
+            "registry=https://first.test/\nregistry=https://example.test/ # mirror\nscript-shell = \"/bin/dash\"\n",
         )
         .unwrap();
 

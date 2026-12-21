@@ -16,55 +16,39 @@ pub(super) fn parse_npmrc_untrusted(path: &Path) -> Result<Vec<(String, String)>
     parse_npmrc_inner(path, false)
 }
 
-/// Parse a .npmrc file into key=value pairs, read as npm's `ini` reads it
-/// (`aube_ini`). `${VAR}` expansion runs after decoding, as in npm, so a
-/// commented-out reference is never expanded.
+/// Parse a .npmrc file into key=value pairs, decoded as npm decodes them
+/// ([`aube_npmrc::entries`]) and, for a trusted file, with `${VAR}` expanded.
 fn parse_npmrc_inner(
     path: &Path,
     expand_env: bool,
 ) -> Result<Vec<(String, String)>, std::io::Error> {
     let content = std::fs::read_to_string(path)?;
-    let entries = aube_ini::entries(&content)
+    let entries = aube_npmrc::entries(&content)
+        .into_iter()
         .map(|(key, value)| {
-            (
-                maybe_substitute_env(&key, expand_env),
-                maybe_substitute_env(&value, expand_env),
-            )
+            if expand_env {
+                (substitute_env(&key), substitute_env(&value))
+            } else {
+                (key, value)
+            }
         })
         .collect();
     Ok(aube_settings::values::fold_npmrc_lists(entries))
 }
 
-fn maybe_substitute_env(value: &str, expand_env: bool) -> String {
-    if expand_env {
-        substitute_env(value)
-    } else {
-        value.to_string()
-    }
+/// Substitute `${VAR}` references with environment variable values, as the
+/// incumbent package manager reads them ([`aube_npmrc::Env`]).
+pub(super) fn substitute_env(value: &str) -> String {
+    substitute_env_as(value, aube_util::engine_context().npmrc_lossy_env)
 }
 
-/// Substitute ${VAR} references with environment variable values.
-pub(super) fn substitute_env(value: &str) -> String {
-    let mut result = String::with_capacity(value.len());
-    let mut chars = value.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        if c == '$' && chars.peek() == Some(&'{') {
-            chars.next(); // consume '{'
-            let mut var_name = String::new();
-            for c in chars.by_ref() {
-                if c == '}' {
-                    break;
-                }
-                var_name.push(c);
-            }
-            if let Ok(val) = std::env::var(&var_name) {
-                result.push_str(&val);
-            }
-        } else {
-            result.push(c);
-        }
-    }
-
-    result
+/// [`substitute_env`] with the reading named, so tests need not flip the
+/// process-wide engine context.
+pub(super) fn substitute_env_as(value: &str, lossy: bool) -> String {
+    let env = if lossy {
+        aube_npmrc::Env::Pnpm11
+    } else {
+        aube_npmrc::Env::Npm
+    };
+    aube_npmrc::expand(value, env, |name| std::env::var(name).ok())
 }

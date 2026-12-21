@@ -32,7 +32,7 @@ use load::{
     test_local_app_data, test_pnpm_global_auth_ini_path, userconfig_override_from_env,
 };
 #[cfg(test)]
-use npmrc::{parse_npmrc, parse_npmrc_untrusted, substitute_env};
+use npmrc::{parse_npmrc, parse_npmrc_untrusted, substitute_env, substitute_env_as};
 #[cfg(test)]
 use token::sanitize_token_helper;
 #[cfg(test)]

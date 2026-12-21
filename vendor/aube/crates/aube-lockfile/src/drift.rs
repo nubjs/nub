@@ -81,13 +81,15 @@ impl LockfileGraph {
     /// `package.json` in its directory, the way a workspace member is
     /// compared against its own. No workspace lists these, so
     /// [`check_drift_workspace`](Self::check_drift_workspace) never reaches
-    /// them. Overrides are the root's, as for a member.
+    /// them. Overrides are the root's, as for a member. Each manifest is read
+    /// with `read`, which lets an install record what it compared.
     pub fn check_file_link_drift(
         &self,
         project_root: &std::path::Path,
         root_manifest: &aube_manifest::PackageJson,
         workspace_overrides: &BTreeMap<String, String>,
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
+        read: &(dyn Fn(&std::path::Path) -> Option<aube_manifest::PackageJson> + Sync),
     ) -> DriftStatus {
         let file_links = self.file_link_importers();
         if file_links.is_empty() {
@@ -100,9 +102,7 @@ impl LockfileGraph {
         root_manifest.resolve_override_refs(&mut effective);
         let no_members = std::collections::HashSet::new();
         for importer in file_links {
-            let Ok(manifest) = aube_manifest::PackageJson::from_path(
-                &project_root.join(importer).join("package.json"),
-            ) else {
+            let Some(manifest) = read(&project_root.join(importer).join("package.json")) else {
                 return DriftStatus::Stale {
                     reason: format!("{importer}/package.json can no longer be read"),
                 };
@@ -540,11 +540,12 @@ impl LockfileGraph {
     /// importers and specifiers. pnpm raises `ERR_PNPM_LOCKFILE_MISSING_DEPENDENCY`
     /// at the same point: a frozen install fails and any other re-resolves.
     ///
+    /// Every reader keeps an edge it cannot resolve, pointing at nothing, rather
+    /// than dropping it: this is the only place that sees one.
+    ///
     /// The walk starts at required direct dependencies and follows required edges,
     /// so a broken optional subtree cannot fail an install: a false positive here
-    /// rejects a valid frozen install, which costs more than a miss. Yarn lockfiles
-    /// are out of scope: their readers drop the edge, `yarn install --frozen-lockfile`
-    /// does not fail on this, and Nub does not rewrite a classic `yarn.lock`.
+    /// rejects a valid frozen install, which costs more than a miss.
     ///
     /// An npm lockfile or shrinkwrap is walked from the root package only. `npm ci`
     /// refuses a missing entry anywhere beneath the root but installs a workspace
@@ -552,9 +553,6 @@ impl LockfileGraph {
     /// too (measured on npm 10.8, 10.9 and 11.21). Real lockfiles carry such holes:
     /// usebruno/bruno's has no `csstype` for a member's `@types/react`.
     pub fn check_required_entries(&self, kind: LockfileKind) -> DriftStatus {
-        if matches!(kind, LockfileKind::Yarn | LockfileKind::YarnBerry) {
-            return DriftStatus::Fresh;
-        }
         let mut queue: Vec<&str> = self
             .importers
             .iter()
@@ -572,17 +570,11 @@ impl LockfileGraph {
             let Some(pkg) = self.packages.get(dep_path) else {
                 continue;
             };
-            // A link target's dependencies are installed in the target, not here:
-            // npm records them on the entry and locks none of them.
-            if pkg.in_bundle || matches!(pkg.local_source, Some(LocalSource::Link(_))) {
+            if !locks_its_dependencies(pkg) {
                 continue;
             }
             for (name, tail) in &pkg.dependencies {
-                if pkg.optional_dependencies.contains_key(name)
-                    || pkg.peer_dependencies.contains_key(name)
-                    || pkg.bundled_dependencies.contains(name)
-                    || is_local_source_spec(tail)
-                {
+                if pkg.optional_dependencies.contains_key(name) || !locks_edge(pkg, name, tail) {
                     continue;
                 }
                 let Some(child) =
@@ -603,6 +595,47 @@ impl LockfileGraph {
             }
         }
         DriftStatus::Fresh
+    }
+
+    /// Every dependency edge, required or optional, that names no package in the
+    /// lockfile, as `(declaring dep_path, name, the edge's text)`: what a reader
+    /// keeps when it cannot resolve an edge. Only packages some importer reaches
+    /// count, through any section: Yarn 1 requests every section of every
+    /// workspace, `--production` included, and never looks at an entry nothing
+    /// requests, so a leftover entry's broken edge cannot fail its install.
+    pub fn edges_without_entry(&self) -> Vec<(String, String, String)> {
+        let mut queue: Vec<&str> = self
+            .importers
+            .values()
+            .flatten()
+            .filter_map(|dep| self.packages.get_key_value(&dep.dep_path))
+            .map(|(key, _)| key.as_str())
+            .collect();
+        let mut seen: BTreeSet<&str> = queue.iter().copied().collect();
+        let mut out = Vec::new();
+        while let Some(dep_path) = queue.pop() {
+            let pkg = &self.packages[dep_path];
+            if !locks_its_dependencies(pkg) {
+                continue;
+            }
+            for (name, tail) in &pkg.dependencies {
+                if !locks_edge(pkg, name, tail) {
+                    continue;
+                }
+                match crate::resolve_dep_edge(name, tail, |k| self.packages.contains_key(k)) {
+                    None => out.push((dep_path.to_string(), name.clone(), tail.clone())),
+                    Some(child) => {
+                        if let Some((key, _)) = self.packages.get_key_value(&child)
+                            && seen.insert(key.as_str())
+                        {
+                            queue.push(key.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     /// Compare this lockfile's catalog snapshot against the current
@@ -695,6 +728,19 @@ impl LockfileGraph {
         } else {
             DriftStatus::Stale {
                 reason: "packageExtensions changed since the lockfile was written".to_string(),
+            }
+        }
+    }
+
+    /// Compare the lockfile's recorded `pnpmfileChecksum` against the one the
+    /// project's pnpmfiles give now (`None` when none exports hooks): pnpm's
+    /// `pnpmfileChecksum` lockfile setting. Only pnpm lockfiles record it.
+    pub fn check_pnpmfile_drift(&self, expected: Option<&str>) -> DriftStatus {
+        if self.pnpmfile_checksum.as_deref() == expected {
+            DriftStatus::Fresh
+        } else {
+            DriftStatus::Stale {
+                reason: "the pnpmfile changed since the lockfile was written".to_string(),
             }
         }
     }
@@ -831,33 +877,41 @@ impl LockfileGraph {
                     .filter(|(name, _)| !ignored.contains(name.as_str()))
                     .map(|(k, v)| (k, v, true, DepType::Optional)),
             )
+            // Yarn never installs an importer's own peers, so a yarn.lock has
+            // no row for one to be missing from.
             .chain(
-                self.settings
-                    .auto_install_peers
-                    .then_some(&manifest.peer_dependencies)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(name, _)| !manifest.peer_dependency_is_optional(name))
-                    .filter(|(name, _)| {
-                        !manifest.dependencies.contains_key(*name)
-                            && !manifest.dev_dependencies.contains_key(*name)
-                            && !manifest.optional_dependencies.contains_key(*name)
-                    })
-                    .map(|(k, v)| (k, v, false, DepType::Production)),
+                (self.settings.auto_install_peers
+                    && kind.is_none_or(LockfileKind::records_importer_peers))
+                .then_some(&manifest.peer_dependencies)
+                .into_iter()
+                .flatten()
+                .filter(|(name, _)| !manifest.peer_dependency_is_optional(name))
+                .filter(|(name, _)| {
+                    !manifest.dependencies.contains_key(*name)
+                        && !manifest.dev_dependencies.contains_key(*name)
+                        && !manifest.optional_dependencies.contains_key(*name)
+                })
+                .map(|(k, v)| (k, v, false, DepType::Production)),
             );
 
         // A declaration another section replaces resolves nothing, and the
         // formats that leave it out record no row for it.
         let precedence = kind.map(SectionPrecedence::of).unwrap_or_default();
         let root = importer_path == ".";
-        let resolved: BTreeMap<&str, DepType> =
+        let resolved: BTreeMap<&str, (DepType, &str)> =
             crate::declared_dependencies(manifest, ignored, precedence, |name| {
                 root && workspace_link_names.contains(name)
             })
-            .map(|(name, _, section)| (name.as_str(), section))
+            .map(|(name, range, section)| (name.as_str(), (section, range.as_str())))
             .collect();
         let omits_replaced = kind_omits_replaced_declarations(kind);
         for (name, spec, is_optional, section) in manifest_deps {
+            // The range the name installs under, which Yarn 1 may take from
+            // another section.
+            let spec = match resolved.get(name.as_str()) {
+                Some((installed, range)) if *installed == section => *range,
+                _ => spec.as_str(),
+            };
             // A name declared in several sections has a row per section; match
             // this declaration against ITS row before falling back.
             match lockfile_specs_by_section.get(&(name.as_str(), section)) {
@@ -866,7 +920,7 @@ impl LockfileGraph {
                     && (manifest.dependencies.contains_key(name)
                         || manifest.dev_dependencies.contains_key(name)
                         || manifest.optional_dependencies.contains_key(name))
-                    && resolved.get(name.as_str()) != Some(&section) =>
+                    && resolved.get(name.as_str()).map(|(s, _)| s) != Some(&section) =>
                 {
                     continue;
                 }
@@ -1012,7 +1066,7 @@ impl LockfileGraph {
             let installed_from = resolved
                 .get(dep.name.as_str())
                 .filter(|_| omits_replaced)
-                .map(std::slice::from_ref);
+                .map(|(section, _)| std::slice::from_ref(section));
             let expected = installed_from.unwrap_or(expected.as_slice());
             if !expected.contains(&dep.dep_type) {
                 let declared = expected
@@ -1273,8 +1327,8 @@ fn kind_records_resolution_metadata(kind: LockfileKind) -> bool {
 }
 
 /// pnpm and aube record a name declared in several sections only under the one
-/// it is installed from, and so does npm's reader, one row per name; bun records
-/// every declaration.
+/// it is installed from, and so do the npm and Yarn 1 readers, one row per name;
+/// bun records every declaration.
 fn kind_omits_replaced_declarations(kind: Option<LockfileKind>) -> bool {
     matches!(
         kind,
@@ -1283,6 +1337,7 @@ fn kind_omits_replaced_declarations(kind: Option<LockfileKind>) -> bool {
                 | LockfileKind::Pnpm
                 | LockfileKind::Npm
                 | LockfileKind::NpmShrinkwrap
+                | LockfileKind::Yarn
         )
     )
 }
@@ -1299,6 +1354,22 @@ fn kind_specifies_every_declaration(kind: Option<LockfileKind>) -> bool {
 /// drift check uses this to recognize pnpmfile-`readPackage`-rewritten
 /// importer deps, where the hook turns a plain range into a local link
 /// (e.g. `"*"` → `link:../pkg/dist`).
+/// A link target's dependencies are installed in the target, not here: npm
+/// records them on the entry and locks none of them. A bundled package ships its
+/// own.
+fn locks_its_dependencies(pkg: &crate::LockedPackage) -> bool {
+    !pkg.in_bundle && !matches!(pkg.local_source, Some(LocalSource::Link(_)))
+}
+
+/// Whether a lockfile has to hold an entry for this edge of `pkg`. A peer is
+/// provided from outside, a bundled dependency ships inside, and a local path
+/// names a folder.
+fn locks_edge(pkg: &crate::LockedPackage, name: &str, tail: &str) -> bool {
+    !pkg.peer_dependencies.contains_key(name)
+        && !pkg.bundled_dependencies.iter().any(|b| b == name)
+        && !is_local_source_spec(tail)
+}
+
 fn is_local_source_spec(spec: &str) -> bool {
     spec.starts_with("link:")
         || spec.starts_with("file:")
@@ -1532,6 +1603,31 @@ mod drift_tests {
             graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
+    }
+
+    /// Yarn installs no project's own peers, so a yarn.lock lists none and
+    /// their absence is not drift. Every other format lists them.
+    #[test]
+    fn only_formats_that_list_importer_peers_require_them() {
+        let mut manifest = make_manifest(&[("left-pad", "^1.0.0")]);
+        manifest
+            .peer_dependencies
+            .insert("zod".into(), "^3.22.0".into());
+        let graph = make_graph(&[("left-pad", "^1.0.0", "left-pad@1.3.0")]);
+        let check = |kind| {
+            graph.check_drift_for_kind(&manifest, &BTreeMap::new(), &[], &BTreeMap::new(), kind)
+        };
+        assert_eq!(check(LockfileKind::Yarn), DriftStatus::Fresh);
+        assert_eq!(check(LockfileKind::YarnBerry), DriftStatus::Fresh);
+        for kind in [LockfileKind::Pnpm, LockfileKind::Npm, LockfileKind::Bun] {
+            assert_eq!(
+                check(kind),
+                DriftStatus::Stale {
+                    reason: "manifest adds zod@^3.22.0".to_string()
+                },
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]
@@ -3571,6 +3667,28 @@ mod required_entries_tests {
         );
     }
 
+    /// Yarn 1 never requests an entry nothing reaches, so a leftover entry's
+    /// missing child is no hole; one in a dev-only subtree still is.
+    #[test]
+    fn only_a_reached_package_has_holes() {
+        let g = graph(
+            DepType::Dev,
+            vec![
+                package("root-dep", &[("mid", "1.0.0")]),
+                package("mid", &[("gone", "^2.0.0")]),
+                package("leftover", &[("absent", "^3.0.0")]),
+            ],
+        );
+        assert_eq!(
+            g.edges_without_entry(),
+            [(
+                "mid@1.0.0".to_string(),
+                "gone".to_string(),
+                "^2.0.0".to_string()
+            )]
+        );
+    }
+
     #[test]
     fn a_complete_graph_is_fresh() {
         let g = graph(
@@ -3642,13 +3760,13 @@ mod required_entries_tests {
     }
 
     #[test]
-    fn yarn_lockfiles_are_not_checked() {
+    fn yarn_lockfiles_are_checked_like_the_rest() {
         let g = graph(
             DepType::Production,
             vec![package("root-dep", &[("gone", "^2.0.0")])],
         );
-        assert!(!is_stale(&g, LockfileKind::Yarn));
-        assert!(!is_stale(&g, LockfileKind::YarnBerry));
+        assert!(is_stale(&g, LockfileKind::Yarn));
+        assert!(is_stale(&g, LockfileKind::YarnBerry));
     }
 
     /// Each reader has to keep the edge for the check to see it, and they build
