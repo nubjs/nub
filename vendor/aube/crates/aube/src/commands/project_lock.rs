@@ -56,10 +56,7 @@ impl Drop for ProjectLock {
 /// than attempting to acquire the same filesystem lock again. A nested process
 /// needs nothing: see [`aube_util::tree_lock`].
 pub(crate) fn take_project_lock(cwd: &std::path::Path) -> miette::Result<ProjectLock> {
-    let project_dir = cwd
-        .canonicalize()
-        .or_else(|_| std::path::absolute(cwd))
-        .unwrap_or_else(|_| cwd.to_path_buf());
+    let project_dir = canonical_dir(cwd);
     if aube_no_lock_enabled(cwd) {
         return Ok(ProjectLock {
             project_dir,
@@ -102,9 +99,21 @@ pub(crate) fn project_holder_notes(
     aube_util::tree_lock::HolderNotes::of_ancestor(&lock_path(&install_dir))
 }
 
+/// The lock of the project in `cwd`, however the caller spells it. A run takes
+/// the lock from its working directory, and the install it chains into asks
+/// with [`ProjectLock::project_dir`], so both must name one file. On Windows
+/// they differ (`C:\Users\RUNNER~1\...` and `\\?\C:\Users\runneradmin\...`):
+/// keyed by the spelling, a run inside the holder's script found no holder
+/// there and lost the notes it shares with the holder's other runs.
 fn lock_path(cwd: &std::path::Path) -> PathBuf {
-    let nm_path = super::project_modules_dir(cwd);
+    let nm_path = super::project_modules_dir(&canonical_dir(cwd));
     shared_lock_path(&std::env::temp_dir(), &xx::hash::hash_to_str(&nm_path))
+}
+
+fn canonical_dir(cwd: &std::path::Path) -> PathBuf {
+    cwd.canonicalize()
+        .or_else(|_| std::path::absolute(cwd))
+        .unwrap_or_else(|_| cwd.to_path_buf())
 }
 
 fn take_project_lock_enabled(
@@ -219,6 +228,26 @@ mod tests {
         drop(left);
         assert!(!finished.recv().unwrap());
         next.join().unwrap();
+    }
+
+    /// A project reached through a link, or on Windows by a spelling other than
+    /// its canonical `\\?\` one, has the lock of its canonical directory.
+    #[test]
+    fn every_spelling_of_a_project_names_one_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        #[cfg(unix)]
+        let spelled = {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let spelled = real.clone();
+        let canonical = real.canonicalize().unwrap();
+        assert_ne!(spelled, canonical, "the test needs two spellings");
+        assert_eq!(lock_path(&spelled), lock_path(&canonical));
     }
 
     #[test]
