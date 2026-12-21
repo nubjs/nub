@@ -7556,6 +7556,58 @@ async fn frozen_check_accepts_what_resolution_wrote_for_a_catalog_dependency() {
     );
 }
 
+// Whatever override resolution applies to a direct dependency, the lockfile it
+// writes reads fresh. The last two sets reach `7.7.0` and `6.3.2` only through
+// resolution's second pass over the value its first pick wrote.
+#[tokio::test]
+async fn frozen_check_accepts_what_resolution_wrote_for_a_range_override() {
+    for (overrides, recorded) in [
+        (&[("semver@>=7.5.0", "7.6.0")][..], "7.6.0"),
+        (
+            &[
+                ("semver@>=7.0.0 <7.7.0", "7.6.0"),
+                ("semver@>=7.5.0 <8", "7.7.0"),
+            ],
+            "7.7.0",
+        ),
+        (
+            &[("semver@>=7.5.0 <8", "6.3.1"), ("semver", "7.7.0")],
+            "7.7.0",
+        ),
+        (&[("semver@^7", "6.3.1"), ("semver@^6", "6.3.2")], "6.3.2"),
+    ] {
+        let overrides: BTreeMap<String, String> = overrides
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let client = Arc::new(aube_registry::client::RegistryClient::new(
+            "http://127.0.0.1:0",
+        ));
+        let mut resolver = Resolver::new(client).with_overrides(overrides.clone());
+        resolver.cache.insert(
+            "semver".to_string(),
+            make_packument(
+                "semver",
+                &["6.3.1", "6.3.2", "7.5.0", "7.6.0", "7.7.0"],
+                "7.7.0",
+            ),
+        );
+        let mut manifest = PackageJson::default();
+        manifest
+            .dependencies
+            .insert("semver".to_string(), "^7.0.0".to_string());
+
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+        let direct = &graph.importers["."][0];
+        assert_eq!(direct.specifier.as_deref(), Some(recorded), "{overrides:?}");
+        assert_eq!(
+            graph.check_drift(&manifest, &overrides, &[], &BTreeMap::new()),
+            aube_lockfile::DriftStatus::Fresh,
+            "{overrides:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn fresh_resolve_preserves_jsr_name_as_folder_name() {
     let jsr_collections = make_packument("@jsr/std__collections", &["1.1.6"], "1.1.6");

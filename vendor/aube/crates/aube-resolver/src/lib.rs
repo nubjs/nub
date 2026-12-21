@@ -12,7 +12,7 @@ mod npm_links;
 pub mod locked_index;
 #[cfg(not(feature = "bench"))]
 pub(crate) mod locked_index;
-pub mod override_rule;
+pub use aube_util::overrides as override_rule;
 mod package_ext;
 mod peer_context;
 pub mod platform;

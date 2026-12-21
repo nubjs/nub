@@ -471,10 +471,12 @@ name = "aube-util"
 version = "2.2.9"
 dependencies = [
  "aube-codes",
+ "aube-semver",
  "blake3",
  "bytes",
  "foldhash 0.2.0",
  "libc",
+ "node-semver",
  "nub-host-guard",
  "reflink-copy",
  "reqwest",

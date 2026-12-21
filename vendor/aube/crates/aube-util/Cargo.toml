@@ -11,6 +11,8 @@ description = "Shared helpers reused across aube crates (semantic hashing, async
 
 [dependencies]
 aube-codes = { workspace = true }
+aube-semver = { workspace = true, features = ["node-semver"] }
+node-semver = { workspace = true }
 nub-host-guard = { workspace = true }
 rustc-hash = { workspace = true }
 foldhash = { workspace = true }

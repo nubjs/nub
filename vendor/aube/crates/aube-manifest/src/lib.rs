@@ -974,7 +974,7 @@ impl PackageJson {
     /// round-trip as their raw selector strings: bare name (`foo`),
     /// parent-chain (`parent>foo`), version-suffixed (`foo@<2`,
     /// `parent@1>foo`), and yarn wildcards (`**/foo`, `parent/foo`).
-    /// Structural validation lives in `aube_resolver::override_rule`;
+    /// Structural validation lives in `aube_util::overrides`;
     /// this layer just filters out malformed keys and non-string
     /// values. Workspace-level overrides from `pnpm-workspace.yaml`
     /// are merged on top of this map by the caller.
