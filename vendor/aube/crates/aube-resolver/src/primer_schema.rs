@@ -75,8 +75,13 @@ pub(super) struct PrimerVersionMetadata {
     /// The `NpmOnly` keys the version declares, as a JSON object's text.
     #[serde(default, rename = "n")]
     pub(super) npm_only: Option<String>,
+    /// `bin` as the registry serves it, as JSON text: bun's lockfile copies
+    /// a bare path and the order of named commands.
     #[serde(default)]
-    pub(super) bin: std::collections::BTreeMap<String, String>,
+    pub(super) bin: Option<String>,
+    /// `directories.bin`, when it is a path.
+    #[serde(default, rename = "bd")]
+    pub(super) bin_dir: Option<String>,
     #[serde(default, rename = "h")]
     pub(super) has_install_script: bool,
     #[serde(default, rename = "x")]

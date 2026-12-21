@@ -1,5 +1,6 @@
 //! Manifest fields as a package declares them: `engines`, `funding`, `os`,
-//! `cpu`, `libc`, `license`, and the ones only npm reads ([`NpmOnly`]).
+//! `cpu`, `libc`, `license`, `bin`, and the ones only npm reads
+//! ([`NpmOnly`]).
 //!
 //! npm copies each into every `package-lock.json` entry verbatim
 //! (`@npmcli/arborist` `metaFieldFromPkg`), so the legacy array
@@ -15,6 +16,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 /// `engines` as declared. The string entries of the object form are the
 /// engine ranges ([`Engines::get`], [`Engines::iter`]); any other shape is
@@ -235,6 +237,89 @@ impl Serialize for Platform {
     }
 }
 
+/// `bin` as declared: one path, named after the package, or command names
+/// mapped to paths in the order the manifest lists them. bun's lockfile
+/// copies the declared value; npm's sorts the commands and everything else
+/// reads them by name ([`Bin::commands`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Bin {
+    #[default]
+    Unset,
+    Path(String),
+    Commands(Vec<(String, String)>),
+}
+
+impl Bin {
+    /// The value bun writes, `None` where it writes nothing.
+    pub fn declared(&self) -> Option<Value> {
+        match self {
+            Self::Unset => None,
+            Self::Path(path) => Some(Value::String(path.clone())),
+            Self::Commands(commands) => Some(Value::Object(
+                commands
+                    .iter()
+                    .map(|(name, path)| (name.clone(), Value::String(path.clone())))
+                    .collect(),
+            )),
+        }
+    }
+
+    pub fn is_unset(&self) -> bool {
+        matches!(self, Self::Unset)
+    }
+
+    /// Each command's path. A bare path is the command named after
+    /// `package` less its scope, as npm names it.
+    pub fn commands(&self, package: &str) -> BTreeMap<String, String> {
+        match self {
+            Self::Unset => BTreeMap::new(),
+            Self::Path(path) => {
+                let name = package.rsplit('/').next().unwrap_or(package);
+                BTreeMap::from([(name.to_string(), path.clone())])
+            }
+            Self::Commands(commands) => commands.iter().cloned().collect(),
+        }
+    }
+
+    /// A manifest's `bin` value. A command whose path is not a string is
+    /// dropped; nothing else is checked here, so a linker still validates
+    /// each name and path.
+    pub fn from_declared(value: Value) -> Self {
+        match value {
+            Value::String(path) if !path.is_empty() => Self::Path(path),
+            Value::Object(entries) => {
+                let commands: Vec<(String, String)> = entries
+                    .into_iter()
+                    .filter_map(|(name, path)| match path {
+                        Value::String(path) => Some((name, path)),
+                        _ => None,
+                    })
+                    .collect();
+                if commands.is_empty() {
+                    Self::Unset
+                } else {
+                    Self::Commands(commands)
+                }
+            }
+            _ => Self::Unset,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Bin {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        Ok(Option::<Value>::deserialize(de)?
+            .map(Self::from_declared)
+            .unwrap_or_default())
+    }
+}
+
+impl Serialize for Bin {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.declared().serialize(serializer)
+    }
+}
+
 /// `license` as npm records it: the `type` of a `{"type": …, "url": …}`
 /// object, anything else as declared, so a list of licenses stays a list.
 /// [`License::summary`] is the one license a report names.
@@ -399,6 +484,26 @@ pub fn recorded(value: Value) -> Option<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bin_keeps_the_declared_shape_and_order() {
+        let bin = |value: Value| serde_json::from_value::<Bin>(value).unwrap();
+        let path = bin(json!("./cli.js"));
+        assert_eq!(path.declared(), Some(json!("./cli.js")));
+        assert_eq!(
+            path.commands("@scope/tool"),
+            BTreeMap::from([("tool".to_string(), "./cli.js".to_string())])
+        );
+        let commands = bin(json!({"zz": "z.js", "aa": "a.js", "bad": 1}));
+        assert_eq!(
+            serde_json::to_string(&commands).unwrap(),
+            r#"{"zz":"z.js","aa":"a.js"}"#,
+            "declared order, string paths only"
+        );
+        for unset in [json!(""), json!({}), json!(null), json!(["cli.js"])] {
+            assert!(bin(unset.clone()).is_unset(), "{unset}");
+        }
+    }
 
     fn engines(value: Value) -> Engines {
         serde_json::from_value(value).unwrap()

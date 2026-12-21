@@ -96,23 +96,25 @@ fn ref_npm_record(v: &Value, field: &str) -> Option<Value> {
     truthy.then_some(v)
 }
 
-fn ref_bin_map(v: &Value) -> BTreeMap<String, String> {
+/// `bin` as the packument declares it: a non-empty string, or an
+/// object's string-valued commands in their order. A lone `""` command
+/// is how older cache entries stored a string.
+fn ref_bin(v: &Value) -> Option<Value> {
     match v {
-        Value::Null => BTreeMap::new(),
-        Value::String(s) if s.is_empty() => BTreeMap::new(),
-        Value::String(s) => {
-            let mut m = BTreeMap::new();
-            m.insert(String::new(), s.clone());
-            m
+        Value::String(s) if !s.is_empty() => Some(v.clone()),
+        Value::Object(m) => {
+            let commands: serde_json::Map<String, Value> = m
+                .iter()
+                .filter(|(_, path)| path.is_string())
+                .map(|(name, path)| (name.clone(), path.clone()))
+                .collect();
+            match commands.len() {
+                0 => None,
+                1 if commands.contains_key("") => commands.get("").cloned(),
+                _ => Some(Value::Object(commands)),
+            }
         }
-        Value::Object(m) => m
-            .iter()
-            .filter_map(|(k, v)| match v {
-                Value::String(s) => Some((k.clone(), s.clone())),
-                _ => None,
-            })
-            .collect(),
-        _ => BTreeMap::new(),
+        _ => None,
     }
 }
 
@@ -316,9 +318,9 @@ proptest! {
     }
 
     #[test]
-    fn bin_matches_reference(v in arb_json()) {
+    fn bin_is_recorded_as_declared(v in arb_json()) {
         let parsed = parse_version_with("bin", &v);
-        prop_assert_eq!(parsed.bin, ref_bin_map(&v));
+        prop_assert_eq!(parsed.bin.declared(), ref_bin(&v));
     }
 
     #[test]

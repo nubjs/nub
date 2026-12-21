@@ -221,9 +221,9 @@ function trimVersion(v = {}) {
             a: hasProvenance(v.dist.attestations),
           }
         : undefined,
-    // `os`, `cpu`, `libc`, `engines`, `license` and `funding` as served:
-    // npm's lockfile copies the declared shape, and the resolver parses each
-    // the way the registry client does.
+    // `os`, `cpu`, `libc`, `engines`, `license`, `funding` and `bin` as
+    // served: npm's and bun's lockfiles copy the declared shape, and the
+    // resolver parses each the way the registry client does.
     os: declaredJson(v.os),
     cpu: declaredJson(v.cpu),
     libc: declaredJson(v.libc),
@@ -231,7 +231,8 @@ function trimVersion(v = {}) {
     l: declaredJson(v.license),
     f: declaredJson(v.funding),
     n: npmOnlyJson(v),
-    bin: binMap(v.name, v.bin),
+    bin: declaredJson(v.bin),
+    bd: typeof v.directories?.bin === 'string' && v.directories.bin ? v.directories.bin : undefined,
     // The full document has `scripts`, not the registry's computed flag.
     h: v.hasInstallScript === true || declaresInstallScript(v.scripts) || undefined,
     x: typeof v.deprecated === 'string' && v.deprecated ? v.deprecated : undefined,
@@ -265,12 +266,6 @@ function peerDepMetaMap(value) {
 function bundledDependencies(value) {
   if (value === true) return true
   if (Array.isArray(value)) return value.filter((v) => typeof v === 'string')
-  return undefined
-}
-
-function binMap(name, bin) {
-  if (typeof bin === 'string') return { [unscopedName(name)]: bin }
-  if (typeof bin === 'object' && bin && !Array.isArray(bin)) return stringMap(bin)
   return undefined
 }
 

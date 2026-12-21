@@ -1838,31 +1838,11 @@ impl<'a> ResolveDriver<'a> {
                 alias_of: task.real_name.clone(),
                 yarn_checksum: None,
                 engines: version_meta.engines.clone(),
-                // Rehydrate a string-form bin (`"bin": "cli.js"`)
-                // into `{<package_name>: "cli.js"}` — registry
-                // packuments leave the name off, expecting
-                // consumers to default it to the package name.
-                // Doing it here keeps bun's per-entry meta
-                // byte-identical to bun's own output without
-                // pushing the fixup into every writer.
-                bin: {
-                    let mut m = version_meta.bin.clone();
-                    if let Some(path) = m.remove("") {
-                        // String-form `bin` in a packument
-                        // (`"bin": "cli.js"`) is implicitly
-                        // named after the real registry
-                        // package — not the alias. For an
-                        // aliased dep (`"h3-v2": "npm:h3@…"`)
-                        // the bun writer must emit the bin
-                        // under `h3`, not `h3-v2`, or the
-                        // map drifts against bun's own
-                        // output (and the shim install path
-                        // creates the wrong binary name).
-                        let bin_name = task.real_name.as_deref().unwrap_or(&task.name).to_string();
-                        m.insert(bin_name, path);
-                    }
-                    m
-                },
+                // A bare-path bin is named after the real registry
+                // package, not the alias: `"h3-v2": "npm:h3@…"` links `h3`.
+                bin: version_meta
+                    .bin
+                    .commands(task.real_name.as_deref().unwrap_or(&task.name)),
                 // Declared ranges straight from the packument's
                 // `dependencies` / `optionalDependencies`. Fed
                 // back out by npm / yarn / bun writers so
@@ -1890,16 +1870,24 @@ impl<'a> ResolveDriver<'a> {
                 // `deprecated_msg`: that one is gated by
                 // `allowedDeprecatedVersions`, which only silences the
                 // install warning — pnpm still records the field.
+                // `bin` as declared rides here too, or `directories.bin` as
+                // bun's `binDir` where there is no `bin`: the slots a bun.lock
+                // read fills, so the bun writer copies the manifest's shape.
                 extra_meta: version_meta
                     .deprecated
                     .as_deref()
-                    .map(|msg| {
-                        BTreeMap::from([(
-                            "deprecated".to_string(),
-                            serde_json::Value::String(msg.to_string()),
-                        )])
-                    })
-                    .unwrap_or_default(),
+                    .map(|msg| ("deprecated", serde_json::Value::String(msg.to_string())))
+                    .into_iter()
+                    .chain(version_meta.bin.declared().map(|bin| ("bin", bin)))
+                    .chain(
+                        version_meta
+                            .bin_dir
+                            .clone()
+                            .filter(|_| version_meta.bin.is_unset())
+                            .map(|dir| ("binDir", serde_json::Value::String(dir))),
+                    )
+                    .map(|(key, value)| (key.to_string(), value))
+                    .collect(),
                 // npm's typed per-entry verbatim flags. `has_install_script`
                 // and `deprecated` come straight off the packument so a
                 // fresh resolve (no prior lockfile) still emits npm's

@@ -162,7 +162,7 @@ pub mod supply_chain;
 // shape, so the registry crate borrows the type from `aube-manifest`
 // rather than defining its own copy. Re-exported for resolver callers
 // that already import this crate.
-pub use aube_manifest::{BundledDependencies, Engines, Funding, License, NpmOnly, Platform};
+pub use aube_manifest::{Bin, BundledDependencies, Engines, Funding, License, NpmOnly, Platform};
 
 /// Drop from `dependencies` every name `optional_dependencies` also declares.
 ///
@@ -482,20 +482,25 @@ pub struct VersionMetadata {
     /// them.
     #[serde(flatten)]
     pub npm_only: NpmOnly,
-    /// `bin:` map from the packument, normalized to `name → path`.
-    ///
-    /// npm records `bin` in two shapes on a manifest: a string
-    /// (`"bin": "cli.js"` — implicitly named after the package) or a
-    /// map (`"bin": {"foo": "cli.js"}` — explicitly named). We
-    /// normalize to the map form at parse time so downstream callers
-    /// don't have to branch: an empty map means "no bins".
-    ///
-    /// pnpm collapses this to `hasBin: true` on its package entries;
-    /// bun preserves the full map on its per-package meta. Keeping
-    /// the map lets us feed both writers without an extra
-    /// tarball-level re-parse.
-    #[serde(default, rename = "bin", deserialize_with = "bin_map")]
-    pub bin: BTreeMap<String, String>,
+    /// `bin` as declared, which bun's lockfile copies; [`Bin::commands`]
+    /// names each command for everything else.
+    #[serde(
+        default,
+        skip_serializing_if = "Bin::is_unset",
+        deserialize_with = "cached_bin"
+    )]
+    pub bin: Bin,
+    /// `directories.bin` as declared: a directory whose every file is a
+    /// command. bun's lockfile records it as `binDir` for a package with no
+    /// `bin`; the linker reads it off the installed manifest.
+    #[serde(
+        default,
+        rename = "directories",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "directories_bin_out",
+        deserialize_with = "directories_bin"
+    )]
+    pub bin_dir: Option<String>,
     #[serde(default, deserialize_with = "tolerant_bool")]
     pub has_install_script: bool,
     /// Deprecation message from the registry, if this version is deprecated.
@@ -570,8 +575,20 @@ struct VersionMetadataRaw {
     accept_dependencies: Option<serde_json::Value>,
     #[serde(default)]
     workspaces: Option<serde_json::Value>,
-    #[serde(default, rename = "bin", deserialize_with = "bin_map")]
-    bin: BTreeMap<String, String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Bin::is_unset",
+        deserialize_with = "cached_bin"
+    )]
+    bin: Bin,
+    #[serde(
+        default,
+        rename = "directories",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "directories_bin_out",
+        deserialize_with = "directories_bin"
+    )]
+    bin_dir: Option<String>,
     #[serde(default, deserialize_with = "tolerant_bool")]
     has_install_script: bool,
     /// The full packument carries `scripts` but not the registry's
@@ -617,6 +634,7 @@ impl From<VersionMetadataRaw> for VersionMetadata {
                 _ => None,
             }),
             bin: raw.bin,
+            bin_dir: raw.bin_dir,
             has_install_script: raw.has_install_script || raw.declares_install_script,
             deprecated: raw.deprecated,
             approver: raw.approver,
@@ -951,64 +969,36 @@ where
     de.deserialize_any(V)
 }
 
-/// Normalize `package.json` `bin` into a `name → path` map.
-///
-/// Two canonical shapes on the npm registry: a string
-/// (`"bin": "cli.js"` — implicitly keyed by the package name) and a
-/// map (`"bin": {"foo": "cli.js"}`). Older or odd packuments also
-/// surface `null` or an empty string; a missing `bin` field falls
-/// through to the default empty map.
-///
-/// The string-form needs the package name to emit a well-formed map
-/// — which we don't have here at deserialize time. We leave the key
-/// as an empty string; every call site that cares about bin names
-/// (`aube-linker`'s bin-symlink pass, the bun writer) already has
-/// the package name in scope and can patch it up.
-fn bin_map<'de, D>(de: D) -> Result<BTreeMap<String, String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct V;
-    impl<'de> Visitor<'de> for V {
-        type Value = BTreeMap<String, String>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a bin string, a bin map, or null")
+/// `bin` as served. A packument cache written before format 3 held a bare
+/// path under an empty command name, and `--offline` still reads one.
+fn cached_bin<'de, D: Deserializer<'de>>(de: D) -> Result<Bin, D::Error> {
+    Ok(match Bin::deserialize(de)? {
+        Bin::Commands(mut commands) if commands.len() == 1 && commands[0].0.is_empty() => {
+            Bin::Path(commands.remove(0).1)
         }
+        bin => bin,
+    })
+}
 
-        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
-            if s.is_empty() {
-                return Ok(BTreeMap::new());
+/// The `bin` of a `directories` object, when it is a path.
+fn directories_bin<'de, D: Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    Ok(
+        Option::<serde_json::Value>::deserialize(de)?.and_then(|directories| {
+            match directories.get("bin")? {
+                serde_json::Value::String(dir) if !dir.is_empty() => Some(dir.clone()),
+                _ => None,
             }
-            let mut m = BTreeMap::new();
-            m.insert(String::new(), s.to_owned());
-            Ok(m)
-        }
+        }),
+    )
+}
 
-        fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Self::Value, E> {
-            if s.is_empty() {
-                return Ok(BTreeMap::new());
-            }
-            let mut m = BTreeMap::new();
-            m.insert(String::new(), s);
-            Ok(m)
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-            let mut out = BTreeMap::new();
-            while let Some(key) = access.next_key::<String>()? {
-                let MaybeString(maybe) = access.next_value()?;
-                if let Some(s) = maybe {
-                    out.insert(key, s);
-                }
-            }
-            Ok(out)
-        }
-
-        visit_primitives_to!('de, BTreeMap::new());
-        visit_seq_to!('de, BTreeMap::new());
-    }
-    de.deserialize_any(V)
+fn directories_bin_out<S: serde::Serializer>(
+    dir: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    dir.as_ref()
+        .map(|dir| serde_json::json!({ "bin": dir }))
+        .serialize(serializer)
 }
 
 /// Map value adapter: returns `Some(String)` for any JSON string, `None`
@@ -1457,33 +1447,39 @@ mod tests {
     }
 
     #[test]
-    fn bin_normalizes_packument_shapes() {
+    fn bin_keeps_the_packument_shape() {
         let missing = parse(r#"{"name":"x","version":"1.0.0"}"#);
-        assert!(missing.bin.is_empty(), "missing bin → empty map");
-        let empty_string = parse(r#"{"name":"x","version":"1.0.0","bin":""}"#);
-        assert!(empty_string.bin.is_empty(), "empty string bin → empty map");
-        let null_bin = parse(r#"{"name":"x","version":"1.0.0","bin":null}"#);
-        assert!(null_bin.bin.is_empty(), "null bin → empty map");
-        let empty_map = parse(r#"{"name":"x","version":"1.0.0","bin":{}}"#);
-        assert!(empty_map.bin.is_empty(), "empty map bin → empty map");
-        // String bin leaves the name blank — callers patch it with the
-        // package name before materializing a symlink / writing to
-        // bun.lock.
+        assert!(missing.bin.is_unset(), "missing bin");
         let string_bin = parse(r#"{"name":"x","version":"1.0.0","bin":"cli.js"}"#);
-        assert_eq!(string_bin.bin.get(""), Some(&"cli.js".to_string()));
+        assert_eq!(string_bin.bin, Bin::Path("cli.js".to_string()));
         let map_bin = parse(r#"{"name":"x","version":"1.0.0","bin":{"foo":"cli.js"}}"#);
-        assert_eq!(map_bin.bin.get("foo"), Some(&"cli.js".to_string()));
+        assert_eq!(
+            map_bin.bin.commands("x").get("foo"),
+            Some(&"cli.js".to_string())
+        );
+        let cached = parse(r#"{"name":"x","version":"1.0.0","bin":{"":"cli.js"}}"#);
+        assert_eq!(
+            cached.bin,
+            Bin::Path("cli.js".to_string()),
+            "an older cache entry"
+        );
+        let dir = parse(r#"{"name":"x","version":"1.0.0","directories":{"lib":"l","bin":"./b"}}"#);
+        assert_eq!(dir.bin_dir.as_deref(), Some("./b"));
+        let back: VersionMetadata =
+            serde_json::from_str(&serde_json::to_string(&dir).unwrap()).unwrap();
+        assert_eq!(
+            back.bin_dir, dir.bin_dir,
+            "the cache keeps `directories.bin`"
+        );
     }
 
-    /// Round-trip the `bin` map through the on-disk cache format
-    /// (serialize → parse). Regression: the disk cache round-trips
-    /// the field under the name `bin`, so the deserializer *must*
-    /// accept a map back (and not interpret the already-normalized
-    /// map as an implicit-name string).
+    /// The packument cache keeps `bin` as declared, in order.
     #[test]
-    fn bin_map_roundtrips_through_cache_serialization() {
-        let mut bin = BTreeMap::new();
-        bin.insert("semver".to_string(), "bin/semver.js".to_string());
+    fn bin_roundtrips_through_cache_serialization() {
+        let bin = Bin::Commands(vec![
+            ("semver".to_string(), "bin/semver.js".to_string()),
+            ("a-semver".to_string(), "bin/a.js".to_string()),
+        ]);
         let v = VersionMetadata {
             name: "semver".to_string(),
             version: "7.7.4".to_string(),
@@ -1502,6 +1498,7 @@ mod tests {
             funding: Default::default(),
             npm_only: Default::default(),
             bin,
+            bin_dir: None,
             has_install_script: false,
             deprecated: None,
             approver: None,
@@ -1510,9 +1507,8 @@ mod tests {
         let json = serde_json::to_string(&v).unwrap();
         let back: VersionMetadata = serde_json::from_str(&json).unwrap();
         assert_eq!(
-            back.bin.get("semver"),
-            Some(&"bin/semver.js".to_string()),
-            "bin map must round-trip through cache serialization"
+            back.bin, v.bin,
+            "bin must round-trip through cache serialization"
         );
     }
 

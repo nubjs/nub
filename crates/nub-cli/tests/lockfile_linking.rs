@@ -2004,6 +2004,104 @@ fn a_fresh_lockfile_leaves_out_the_compatibility_repairs() {
     }
 }
 
+/// bun's lockfile copies a package's `bin` as declared: a bare path stays a
+/// string, named commands keep their order and paths, and `directories.bin`
+/// becomes `binDir`. npm's sorts the commands and drops a leading `./`, and
+/// pnpm's records only `hasBin`. The shims an install links are the same from
+/// every lockfile.
+#[test]
+fn a_lockfile_records_bin_as_its_package_manager_does() {
+    let package = |spec, manifest| Package {
+        spec,
+        manifest,
+        source: "module.exports = 1;",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("strbin@1.0.0", r#"{"bin": "./index.js"}"#),
+        package(
+            "ordered@1.0.0",
+            r#"{"bin": {"zz": "index.js", "aa": "./index.js"}}"#,
+        ),
+        Package {
+            files: &[("tools/one", "#!/usr/bin/env node\n")],
+            ..package("dirbin@1.0.0", r#"{"directories": {"bin": "./tools"}}"#)
+        },
+    ]);
+    for manager in ["bun@1.2.0", "npm@11.6.2", "pnpm@10.0.0"] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "strbin": "1.0.0", "ordered": "1.0.0", "dirbin": "1.0.0" },
+                "packageManager": manager,
+            })
+            .to_string(),
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = match manager.split('@').next().unwrap() {
+            "bun" => "bun.lock",
+            "npm" => "package-lock.json",
+            _ => "pnpm-lock.yaml",
+        };
+        let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+        let line = |name: &str| {
+            locked
+                .lines()
+                .find(|line| line.trim_start().starts_with(&format!("\"{name}\": [")))
+                .unwrap_or_else(|| panic!("no {name} in {lockfile}:\n{locked}"))
+                .to_string()
+        };
+        match lockfile {
+            "bun.lock" => {
+                assert!(
+                    line("strbin").contains(r#""bin": "./index.js" }"#),
+                    "a bare path stays a string:\n{locked}"
+                );
+                assert!(
+                    line("ordered").contains(r#""bin": { "zz": "index.js", "aa": "./index.js" }"#),
+                    "named commands keep their order and paths:\n{locked}"
+                );
+                assert!(
+                    line("dirbin").contains(r#"{ "binDir": "./tools" }"#),
+                    "directories.bin is recorded as binDir:\n{locked}"
+                );
+            }
+            "package-lock.json" => {
+                let packages = &serde_json::from_str::<Value>(&locked).unwrap()["packages"];
+                for (name, bin) in [
+                    ("strbin", r#"{"strbin":"index.js"}"#),
+                    ("ordered", r#"{"aa":"index.js","zz":"index.js"}"#),
+                ] {
+                    let written = packages[format!("node_modules/{name}")]["bin"].to_string();
+                    assert_eq!(
+                        written, bin,
+                        "npm sorts {name}'s bin and strips `./`:\n{locked}"
+                    );
+                }
+            }
+            _ => {
+                assert!(
+                    locked.matches("hasBin: true").count() >= 2,
+                    "pnpm marks each package with a bin:\n{locked}"
+                );
+                assert!(
+                    !locked.contains("index.js"),
+                    "pnpm records no bin paths:\n{locked}"
+                );
+            }
+        }
+        project.nub_shared_store(&["install", "--frozen-lockfile"]);
+        for shim in ["strbin", "zz", "aa", "one"] {
+            assert!(
+                project.dir.join("node_modules/.bin").join(shim).exists(),
+                "no {shim} shim from {lockfile}"
+            );
+        }
+    }
+}
+
 /// `bundleDependencies: true` bundles every dependency. npm's lockfile names
 /// them in the order the manifest declares them and lists their ranges, as it
 /// does for a registry package, and pnpm's keeps `true`. An install from the

@@ -899,7 +899,8 @@ pub(crate) fn make_version(name: &str, version: &str) -> VersionMetadata {
         license: Default::default(),
         funding: Default::default(),
         npm_only: Default::default(),
-        bin: BTreeMap::new(),
+        bin: Default::default(),
+        bin_dir: None,
         has_install_script: false,
         deprecated: None,
         approver: None,
@@ -3565,7 +3566,12 @@ async fn an_entry_an_older_parse_wrote_answers_only_offline_and_last() {
         assert_eq!(resolve(cache, Abbreviated, mode).await, Ok(None));
         assert_eq!(
             (requests.load(Ordering::SeqCst) - before, format(cache)),
-            (1, Some(serde_json::json!(2))),
+            (
+                1,
+                Some(serde_json::json!(
+                    aube_registry::client::PACKUMENT_CACHE_FORMAT
+                ))
+            ),
             "{mode:?}: (requests, rewritten entry's format)"
         );
     }

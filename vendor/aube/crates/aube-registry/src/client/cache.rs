@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 /// parse for as long as the registry's copy is unchanged. `--offline` still
 /// serves it, after anything current. 2: `funding`, `engines`, `license`
 /// and `os`/`cpu`/`libc` as declared, and npm's `workspaces` and
-/// `acceptDependencies`.
-pub(super) const PACKUMENT_CACHE_FORMAT: u32 = 2;
+/// `acceptDependencies`. 3: `bin` and `directories.bin` as declared.
+pub const PACKUMENT_CACHE_FORMAT: u32 = 3;
 
 /// Disk-cached packument with revalidation metadata.
 #[derive(Debug, Serialize, Deserialize)]
