@@ -6222,6 +6222,74 @@ async fn a_database_peer_lands_on_what_the_importer_chose() {
     }
 }
 
+// A repair's peers resolve like the package's own, as pnpm records them, and the
+// package keeps the peers its manifest declares for the lockfiles that copy it:
+// `debug@2.6.9` publishes none, and the compatibility database gives it
+// `supports-color`.
+#[tokio::test]
+async fn a_repaired_package_keeps_the_peers_its_manifest_declares() {
+    let optional = aube_registry::PeerDepMeta { optional: true };
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client).with_dependency_policy(crate::DependencyPolicy {
+        package_extensions: vec![crate::PackageExtension {
+            selector: "debug@<4.2.0".to_string(),
+            peer_dependencies_meta: [("supports-color".to_string(), optional.clone())].into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut debug = make_packument("debug", &["2.6.9", "4.3.7"], "4.3.7");
+    debug
+        .versions
+        .get_mut("4.3.7")
+        .unwrap()
+        .peer_dependencies_meta
+        .insert("supports-color".to_string(), optional);
+    resolver.cache.insert("debug".to_string(), debug);
+    let mut newer = make_packument("newer", &["1.0.0"], "1.0.0");
+    newer
+        .versions
+        .get_mut("1.0.0")
+        .unwrap()
+        .dependencies
+        .insert("debug".to_string(), "4.3.7".to_string());
+    resolver.cache.insert("newer".to_string(), newer);
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .extend([("debug", "2.6.9"), ("newer", "1.0.0")].map(|(n, v)| (n.into(), v.into())));
+
+    let graph = resolver.resolve(&manifest, None).await.expect("resolve");
+
+    let names = |peers: &BTreeMap<String, aube_lockfile::PeerDepMeta>| -> Vec<String> {
+        peers.keys().cloned().collect()
+    };
+    let old = &graph.packages["debug@2.6.9"];
+    assert_eq!(
+        names(&old.peer_dependencies_meta),
+        ["supports-color"],
+        "the repair applies"
+    );
+    assert!(
+        old.manifest_peer_dependencies_meta().is_empty()
+            && old.manifest_peer_dependencies().next().is_none(),
+        "debug@2.6.9's manifest declares no peers: {:?}",
+        old.manifest_peers
+    );
+    let new = &graph.packages["debug@4.3.7"];
+    assert_eq!(
+        names(new.manifest_peer_dependencies_meta()),
+        ["supports-color"]
+    );
+    assert!(
+        new.manifest_peer_dependencies().next().is_none(),
+        "a peer named only in peerDependenciesMeta is not declared: {:?}",
+        new.manifest_peers
+    );
+}
+
 // `workspace:*` and a registry package that happens to depend on the member's
 // exact version name one key. The importer and its peer consumer have to stay on
 // the member, and only the registry package's own dependency on the registry copy.

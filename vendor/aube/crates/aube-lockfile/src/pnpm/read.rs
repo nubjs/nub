@@ -922,6 +922,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 peer_dependencies,
                 peer_dependencies_meta,
                 meta_only_peers: BTreeSet::new(),
+                manifest_peers: None,
                 dep_path,
                 local_source,
                 os,

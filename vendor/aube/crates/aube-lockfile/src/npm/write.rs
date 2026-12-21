@@ -340,17 +340,15 @@ impl<'a> PkgMeta<'a> {
     /// A registry package's, as the resolver or a lockfile recorded them.
     fn registry(pkg: &'a LockedPackage) -> Self {
         PkgMeta {
-            // As declared: the `*` the resolver lists for a peer named only
-            // in `peerDependenciesMeta` (`debug`'s `supports-color`) is
-            // pnpm's, not npm's.
+            // As the manifest declares them, not as the resolver or a repair
+            // left them (`debug@2.6.9` takes `supports-color` from the
+            // compatibility database, as in pnpm's lockfile).
             peer_dependencies: pkg
-                .peer_dependencies
-                .iter()
-                .filter(|(peer, _)| !pkg.meta_only_peers.contains(*peer))
+                .manifest_peer_dependencies()
                 .map(|(peer, range)| (peer.as_str(), range.as_str()))
                 .collect(),
             peer_dependencies_meta: pkg
-                .peer_dependencies_meta
+                .manifest_peer_dependencies_meta()
                 .iter()
                 .map(|(peer, meta)| {
                     (
@@ -775,20 +773,21 @@ pub fn write(
         // treats that as a corrupt lockfile, and `npm install`
         // would refetch the dropped package. Matches the bun and
         // yarn writers, which filter the same way.
-        // A peer that reached `dependencies` as a graph edge — recorded by
-        // placement in the npm reader's second pass, or merged by the peer
-        // pass — is not a declared dependency: npm lists it under
-        // `peerDependencies` only, so it is emitted there and nowhere else,
-        // an optional one included. A name a package declares in both
-        // sections keeps both.
-        let placed_peer = |n: &str| -> bool {
-            pkg.peer_dependencies.contains_key(n) && !pkg.declared_dependencies.contains_key(n)
+        // npm copies these sections from the manifest, so an edge outside
+        // the declared ranges is not listed: a peer reached as a graph edge
+        // goes under `peerDependencies` alone, and an edge only the resolver
+        // has ([`super::npm_links`]) nowhere. A name declared in both
+        // sections keeps both. Without declared ranges only peers are told
+        // apart.
+        let listed = |n: &str| -> bool {
+            pkg.declared_dependencies.contains_key(n)
+                || !(pkg.declared_dependencies_known || pkg.peer_dependencies.contains_key(n))
         };
         let optional_deps: BTreeMap<&str, &str> = pkg
             .optional_dependencies
             .iter()
             .filter(|(n, value)| {
-                !placed_peer(n) && canonical.contains_key(&super::child_canonical_key(n, value))
+                listed(n) && canonical.contains_key(&super::child_canonical_key(n, value))
             })
             .map(|(n, value)| {
                 // Prefer the declared range from the package's own
@@ -809,7 +808,7 @@ pub fn write(
             .iter()
             .filter(|(n, value)| {
                 !pkg.optional_dependencies.contains_key(*n)
-                    && !placed_peer(n)
+                    && listed(n)
                     && canonical.contains_key(&super::child_canonical_key(n, value))
             })
             .map(|(n, value)| {
@@ -1526,6 +1525,9 @@ fn reachable_without(
             continue;
         };
         for (child_name, child_value) in &pkg.dependencies {
+            if !super::npm_links(pkg, child_name) {
+                continue;
+            }
             if excluded.contains(&DepType::Optional)
                 && pkg.optional_dependencies.contains_key(child_name)
             {

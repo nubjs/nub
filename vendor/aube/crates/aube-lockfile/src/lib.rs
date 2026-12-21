@@ -667,6 +667,13 @@ pub struct LockedPackage {
     /// hoist one of these to supply it. Empty for a package read back from a
     /// lockfile, which records both kinds alike.
     pub meta_only_peers: BTreeSet<String>,
+    /// The peer sections as the package's own manifest declares them, kept by
+    /// a resolve where its view above differs: a meta-only peer's `*`, or a
+    /// peer a repair added (`packageExtensions`, the compatibility database,
+    /// a `readPackage` hook). npm's lockfile copies the manifest; pnpm's
+    /// records the repaired package. Read through
+    /// [`Self::manifest_peer_dependencies`].
+    pub manifest_peers: Option<Box<ManifestPeers>>,
     /// The dep_path key used in the lockfile. For packages with resolved
     /// peer contexts this includes the suffix, e.g.
     /// `"styled-components@6.1.0(react@18.2.0)"`.
@@ -971,6 +978,58 @@ impl LockedPackage {
         }
         deps
     }
+
+    /// `peerDependencies` as the package's manifest declares them: the
+    /// record a resolve kept ([`Self::manifest_peers`]), else the section
+    /// less the `*` listed for each of [`Self::meta_only_peers`].
+    pub fn manifest_peer_dependencies(&self) -> impl Iterator<Item = (&String, &String)> {
+        let (peers, meta_only) = match self.manifest_peers.as_deref() {
+            Some(manifest) => (&manifest.peer_dependencies, None),
+            None => (&self.peer_dependencies, Some(&self.meta_only_peers)),
+        };
+        peers
+            .iter()
+            .filter(move |(peer, _)| meta_only.is_none_or(|names| !names.contains(*peer)))
+    }
+
+    /// Whether the package's manifest declares `name` a peer.
+    pub fn declares_peer(&self, name: &str) -> bool {
+        match self.manifest_peers.as_deref() {
+            Some(manifest) => manifest.peer_dependencies.contains_key(name),
+            None => {
+                self.peer_dependencies.contains_key(name) && !self.meta_only_peers.contains(name)
+            }
+        }
+    }
+
+    /// `peerDependenciesMeta` as the package's manifest declares it.
+    pub fn manifest_peer_dependencies_meta(&self) -> &BTreeMap<String, PeerDepMeta> {
+        self.manifest_peers
+            .as_deref()
+            .map_or(&self.peer_dependencies_meta, |manifest| {
+                &manifest.peer_dependencies_meta
+            })
+    }
+}
+
+/// [`LockedPackage::manifest_peers`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestPeers {
+    pub peer_dependencies: BTreeMap<String, String>,
+    pub peer_dependencies_meta: BTreeMap<String, PeerDepMeta>,
+}
+
+impl ManifestPeers {
+    /// The record to keep for a package whose resolved peer sections are
+    /// `peers` and `meta`: `None` when the manifest's are the same.
+    pub fn unless_same(
+        self,
+        peers: &BTreeMap<String, String>,
+        meta: &BTreeMap<String, PeerDepMeta>,
+    ) -> Option<Box<Self>> {
+        (self.peer_dependencies != *peers || self.peer_dependencies_meta != *meta)
+            .then(|| Box::new(self))
+    }
 }
 
 #[cfg(test)]
@@ -988,6 +1047,7 @@ mod locked_package_tests {
             peer_dependencies: BTreeMap::new(),
             peer_dependencies_meta: BTreeMap::new(),
             meta_only_peers: BTreeSet::new(),
+            manifest_peers: None,
             dep_path: "pkg@1.0.0".to_string(),
             local_source: None,
             os: PlatformList::default(),

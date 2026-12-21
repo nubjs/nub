@@ -1472,6 +1472,11 @@ impl<'a> ResolveDriver<'a> {
         // for the same reason.
         let mut picked_owned = picked_ref.clone();
         let picked_publish_time = packument.time.get(&picked_ref.version).cloned();
+        // The peers as published, before the repairs and the hook below.
+        let manifest_peers = aube_lockfile::ManifestPeers {
+            peer_dependencies: picked_ref.peer_dependencies.clone(),
+            peer_dependencies_meta: lockfile_peer_meta(&picked_ref.peer_dependencies_meta),
+        };
 
         // Gate-steered `latest` (#681). `pick_version` widens a `latest` the
         // cutoff blocks to `<=dist-tags.latest`, so a pick below the tag is
@@ -1771,18 +1776,8 @@ impl<'a> ResolveDriver<'a> {
                 meta_only_peers.insert(name.clone());
             }
         }
-        let peer_meta: BTreeMap<String, aube_lockfile::PeerDepMeta> = version_meta
-            .peer_dependencies_meta
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    aube_lockfile::PeerDepMeta {
-                        optional: v.optional,
-                    },
-                )
-            })
-            .collect();
+        let peer_meta = lockfile_peer_meta(&version_meta.peer_dependencies_meta);
+        let manifest_peers = manifest_peers.unless_same(&peer_deps, &peer_meta);
         // `bundledDependencies` names are shipped inside the
         // tarball itself and must not be resolved from the
         // registry. If we did enqueue them, we'd fetch a
@@ -1816,6 +1811,7 @@ impl<'a> ResolveDriver<'a> {
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_meta,
                 meta_only_peers,
+                manifest_peers,
                 dep_path: dep_path.clone(),
                 local_source: None,
                 os: version_meta.os.clone(),
@@ -3329,6 +3325,7 @@ impl<'a> ResolveDriver<'a> {
                     peer_dependencies: locked_pkg.peer_dependencies.clone(),
                     peer_dependencies_meta: locked_pkg.peer_dependencies_meta.clone(),
                     meta_only_peers,
+                    manifest_peers: locked_pkg.manifest_peers.clone(),
                     dep_path: dep_path.clone(),
                     local_source: locked_pkg.local_source.clone(),
                     os: locked_pkg.os.clone(),
@@ -3637,6 +3634,18 @@ fn attach_integrity_to_git_source(local: &mut LocalSource, integrity: Option<&st
     {
         git.integrity = integrity.map(str::to_string);
     }
+}
+
+/// A registry `peerDependenciesMeta` in the lockfile's type.
+fn lockfile_peer_meta(
+    meta: &BTreeMap<String, aube_registry::PeerDepMeta>,
+) -> BTreeMap<String, aube_lockfile::PeerDepMeta> {
+    meta.iter()
+        .map(|(name, meta)| {
+            let optional = meta.optional;
+            (name.clone(), aube_lockfile::PeerDepMeta { optional })
+        })
+        .collect()
 }
 
 /// `picked_owned` as the `readPackage` hook returns it, when one is set.

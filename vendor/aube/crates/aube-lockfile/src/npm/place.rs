@@ -257,7 +257,9 @@ impl<'g> Placement<'g> {
                 // the copies the tarball ships there.
                 pkg.dependencies
                     .iter()
-                    .filter(|(name, _)| !pkg.bundled_dependencies.contains(name))
+                    .filter(|(name, _)| {
+                        !pkg.bundled_dependencies.contains(name) && super::npm_links(pkg, name)
+                    })
                     .map(|(name, value)| (name.clone(), super::child_canonical_key(name, value)))
                     .filter(|(_, key)| self.canonical.contains_key(key))
                     .collect()
@@ -286,6 +288,7 @@ impl<'g> Placement<'g> {
             .bundled_dependencies
             .iter()
             .any(|bundled| bundled == name)
+            || !super::npm_links(pkg, name)
         {
             return None;
         }

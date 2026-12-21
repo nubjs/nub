@@ -6343,6 +6343,108 @@ fn test_write_copies_every_field_npm_copies_from_a_manifest() {
     }
 }
 
+/// What a resolve gives a package beyond its manifest reaches no part of npm's
+/// lockfile: not its sections, a flag or a placement. `repaired` declares
+/// nothing; the compatibility database gives it an optional peer and optional
+/// edges to `dev-only`, which only a devDependency reaches for npm, and to the
+/// `x@2` that `other` nests.
+#[test]
+fn test_write_records_a_package_as_its_manifest_declares_it() {
+    let node = |name: &str, version: &str| LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        integrity: Some(format!("sha512-{name}-{version}")),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        ..Default::default()
+    };
+    let mut repaired = node("repaired", "1.0.0");
+    for (name, version) in [("dev-only", "1.0.0"), ("x", "2.0.0")] {
+        repaired.dependencies.insert(name.into(), version.into());
+        repaired
+            .optional_dependencies
+            .insert(name.into(), version.into());
+    }
+    repaired
+        .peer_dependencies
+        .insert("supports-color".into(), "*".into());
+    repaired.peer_dependencies_meta.insert(
+        "supports-color".into(),
+        crate::PeerDepMeta { optional: true },
+    );
+    repaired.meta_only_peers.insert("supports-color".into());
+    repaired.manifest_peers = Some(Default::default());
+    let mut other = node("other", "1.0.0");
+    other.dependencies.insert("x".into(), "2.0.0".into());
+    other
+        .declared_dependencies
+        .insert("x".into(), "^2.0.0".into());
+
+    let mut graph = LockfileGraph::default();
+    for pkg in [
+        repaired,
+        other,
+        node("x", "1.0.0"),
+        node("x", "2.0.0"),
+        node("dev-only", "1.0.0"),
+    ] {
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    let direct = |name: &str, dep_type| DirectDep {
+        name: name.to_string(),
+        dep_path: format!("{name}@1.0.0"),
+        dep_type,
+        specifier: Some("^1.0.0".to_string()),
+    };
+    graph.importers.insert(
+        ".".to_string(),
+        vec![
+            direct("repaired", DepType::Production),
+            direct("other", DepType::Production),
+            direct("x", DepType::Production),
+            direct("dev-only", DepType::Dev),
+        ],
+    );
+    let manifest = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: ["repaired", "other", "x"]
+            .map(|n| (n.to_string(), "^1.0.0".to_string()))
+            .into_iter()
+            .collect(),
+        dev_dependencies: [("dev-only".to_string(), "^1.0.0".to_string())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    let packages = &serde_json::from_str::<serde_json::Value>(&written).unwrap()["packages"];
+
+    let entry = packages["node_modules/repaired"].as_object().unwrap();
+    for section in [
+        "dependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "peerDependenciesMeta",
+    ] {
+        assert!(
+            !entry.contains_key(section),
+            "`{section}` is the resolver's:\n{written}"
+        );
+    }
+    assert_eq!(packages["node_modules/dev-only"]["dev"], true, "{written}");
+    assert!(
+        packages
+            .get("node_modules/repaired/node_modules/x")
+            .is_none()
+            && packages["node_modules/other/node_modules/x"]["version"] == "2.0.0",
+        "only `other` needs x@2:\n{written}"
+    );
+}
+
 /// Lockfiles npm 11.19.0 built from nothing, which a fresh write matches
 /// placement for placement. In `npm-native-member-placement.json` the root's
 /// `semver@7` leaves `ui`'s `semver@6` resolving to it, so npm takes `ui`
