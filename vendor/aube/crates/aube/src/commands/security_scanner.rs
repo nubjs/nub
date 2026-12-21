@@ -235,7 +235,9 @@ fn write_bridge_dir() -> Result<tempfile::TempDir, String> {
 }
 
 /// Whether `node` accepts `--experimental-strip-types` (22.6 and later),
-/// probed once per binary.
+/// probed once per binary. `--version` answers after option parsing and
+/// before any `NODE_OPTIONS` preload runs, and the probe is bounded, so it
+/// cannot hold the install before the scanner's own timeout starts.
 async fn strips_types(node: &Path) -> bool {
     static PROBED: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
@@ -243,15 +245,16 @@ async fn strips_types(node: &Path) -> bool {
     if let Some(&known) = PROBED.lock().unwrap().get(node) {
         return known;
     }
-    let accepted = tokio::process::Command::new(node)
-        .args(["--experimental-strip-types", "-e", ""])
+    let probe = tokio::process::Command::new(node)
+        .args(["--experimental-strip-types", "--version"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .status()
+        .status();
+    let accepted = tokio::time::timeout(Duration::from_secs(10), probe)
         .await
-        .is_ok_and(|status| status.success());
+        .is_ok_and(|status| status.is_ok_and(|status| status.success()));
     PROBED.lock().unwrap().insert(node.to_path_buf(), accepted);
     accepted
 }
