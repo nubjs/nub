@@ -9,6 +9,8 @@ pub(super) struct WorkspaceInstallPlan {
     pub is_workspace_project: bool,
     pub link_all_workspace_importers: bool,
     pub manifests: Vec<(String, aube_manifest::PackageJson)>,
+    /// What each member's `package.json` held when read, by importer path.
+    pub manifest_reads: BTreeMap<String, crate::state::ManifestRead>,
     pub ws_package_versions: HashMap<String, String>,
     pub ws_dirs: BTreeMap<String, PathBuf>,
     pub lifecycle_manifests: Vec<(String, aube_manifest::PackageJson)>,
@@ -37,6 +39,7 @@ pub(super) fn discover_workspace_plan(
         has_workspace && (recursive_install || !workspace_filter.is_empty());
 
     let mut manifests = vec![(".".to_string(), root_manifest.clone())];
+    let mut manifest_reads = BTreeMap::new();
     let mut ws_package_versions = HashMap::new();
     let mut ws_dirs = BTreeMap::new();
 
@@ -57,9 +60,12 @@ pub(super) fn discover_workspace_plan(
             workspace_packages.len()
         );
         for pkg_dir in &workspace_packages {
-            let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
-                .map_err(miette::Report::new)
-                .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
+            let (pkg_manifest, read) =
+                crate::commands::read_manifest(&pkg_dir.join("package.json"))
+                    .map_err(miette::Report::new)
+                    .wrap_err_with(|| {
+                        format!("failed to read {}/package.json", pkg_dir.display())
+                    })?;
 
             // Importer key uses forward slash. pnpm lockfile convention
             // is always `/`. `pathdiff` lets workspace globs reach into
@@ -84,6 +90,7 @@ pub(super) fn discover_workspace_plan(
             // root itself; skip the empty relative path because `"."`
             // is already seeded above.
             if !rel_path.is_empty() {
+                manifest_reads.insert(rel_path.clone(), read);
                 manifests.push((rel_path, pkg_manifest));
             }
         }
@@ -107,6 +114,7 @@ pub(super) fn discover_workspace_plan(
         is_workspace_project,
         link_all_workspace_importers,
         manifests,
+        manifest_reads,
         ws_package_versions,
         ws_dirs,
         lifecycle_manifests,

@@ -186,6 +186,7 @@ dependencies = [
  "aube-linker",
  "aube-lockfile",
  "aube-manifest",
+ "aube-npmrc",
  "aube-registry",
  "aube-resolver",
  "aube-runtime",
@@ -312,9 +313,12 @@ dependencies = [
  "sonic-rs",
  "thiserror 2.0.18",
  "yaml_serde",
- "yamlpatch",
  "yamlpath",
 ]
+
+[[package]]
+name = "aube-npmrc"
+version = "2.2.9"
 
 [[package]]
 name = "aube-registry"
@@ -322,6 +326,7 @@ version = "2.2.9"
 dependencies = [
  "aube-codes",
  "aube-manifest",
+ "aube-npmrc",
  "aube-settings",
  "aube-store",
  "aube-util",
@@ -2713,6 +2718,7 @@ dependencies = [
  "aube-linker",
  "aube-lockfile",
  "aube-manifest",
+ "aube-npmrc",
  "aube-registry",
  "aube-resolver",
  "aube-scripts",
@@ -2782,6 +2788,7 @@ name = "nub-core"
 version = "0.11.5"
 dependencies = [
  "anyhow",
+ "aube-npmrc",
  "aube-semver",
  "blake3",
  "camino",
@@ -5399,17 +5406,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "subfeature"
-version = "1.25.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7a12b8bd1c18886edb6412ca26de28cf3e44be4ba5aeb41d14fb911ef2dab63"
-dependencies = [
- "memchr",
- "regex",
- "serde",
-]
-
-[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7031,22 +7027,6 @@ dependencies = [
  "libyaml-rs",
  "ryu",
  "serde",
-]
-
-[[package]]
-name = "yamlpatch"
-version = "1.25.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5c7aa995e374499b0decb17a2fa138430d6cd4683705e905e1e6619635d5fbd"
-dependencies = [
- "indexmap 2.14.0",
- "line-index",
- "serde",
- "serde_json",
- "subfeature",
- "thiserror 2.0.18",
- "yaml_serde",
- "yamlpath",
 ]
 
 [[package]]

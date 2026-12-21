@@ -1,8 +1,6 @@
 use tracing::trace;
 
-use crate::patches::{
-    applied_patches_sidecar_name, reconcile_patched_entries, write_applied_patches,
-};
+use crate::patches::{reconcile_patched_entries, record_applied_patches};
 use crate::pool::with_link_pool;
 use crate::sweep::{
     EntryState, classify_entry_state, classify_local_entry_state, is_physical_importer, mkdirp,
@@ -127,7 +125,7 @@ impl Linker {
 
         // Reclaim space from prior aborted installs. A crash or
         // Ctrl+C between materialize_into and the atomic rename
-        // leaves `.tmp-<pid>-*` dirs in the virtual store. Sweep
+        // leaves `.tmp-*` dirs in the virtual store. Sweep
         // them now so the current install starts clean.
         sweep_stale_tmp_dirs(&aube_dir);
 
@@ -236,17 +234,7 @@ impl Linker {
                 continue;
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
-            // `file:` directories, tarballs and portals are mutable while
-            // their dep_path is intentionally stable (it identifies the
-            // source path, not one generation of its contents). A full
-            // install has just re-imported them, so replace the existing
-            // materialization instead of treating the path-keyed entry as a
-            // cache hit. The install-state warm path prevents this work when
-            // the source fingerprint is unchanged.
-            if matches!(
-                local,
-                LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Portal(_)
-            ) {
+            if replaced_on_full_install(local) {
                 try_remove_entry(&aube_entry);
                 if aube_entry.exists() {
                     return Err(Error::Io(
@@ -261,7 +249,7 @@ impl Linker {
                 stats.packages_cached += 1;
                 crate::quarantine::strip_cached_entry(&aube_entry, &pkg.name, index);
             } else {
-                // Staged through `.tmp-<pid>-<id>` + atomic rename rather than
+                // Staged through `.tmp-*` + atomic rename rather than
                 // written straight into the final entry. A direct write that
                 // fails partway leaves a half-populated `<dep_path>/` behind —
                 // and the `exists()` gate above then reports that package as
@@ -458,13 +446,7 @@ impl Linker {
         // driver's responsibility to skip in this mode.
         if self.virtual_store_only {
             self.link_hidden_hoist(&aube_dir, graph)?;
-            if let Err(e) = write_applied_patches(&nm, &curr_applied) {
-                let sidecar = applied_patches_sidecar_name();
-                tracing::error!(
-                    code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                    "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-                );
-            }
+            record_applied_patches(&nm, &curr_applied);
             return Ok(stats);
         }
 
@@ -579,13 +561,7 @@ impl Linker {
         // root-level symlinks even on name clashes.
         self.link_hidden_hoist(&aube_dir, graph)?;
 
-        if let Err(e) = write_applied_patches(&nm, &curr_applied) {
-            let sidecar = applied_patches_sidecar_name();
-            tracing::error!(
-                code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-            );
-        }
+        record_applied_patches(&nm, &curr_applied);
         Ok(stats)
     }
 
@@ -762,7 +738,7 @@ impl Linker {
         mkdirp(&root_nm)?;
 
         // Mirrors `link_all`. A crash or Ctrl+C between materialize and the
-        // atomic rename strands a `.tmp-<pid>-*` dir, and nothing else
+        // atomic rename strands a `.tmp-*` dir, and nothing else
         // reclaims them — `link_workspace` was missing this sweep entirely, so
         // its staged materializations leaked one per aborted install.
         sweep_stale_tmp_dirs(&aube_dir);
@@ -825,10 +801,7 @@ impl Linker {
                 continue;
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
-            if matches!(
-                local,
-                LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Portal(_)
-            ) {
+            if replaced_on_full_install(local) {
                 try_remove_entry(&aube_entry);
                 if aube_entry.exists() {
                     return Err(Error::Io(
@@ -1028,13 +1001,7 @@ impl Linker {
                 }
             }
             self.link_hidden_hoist(&aube_dir, graph)?;
-            if let Err(e) = write_applied_patches(&root_nm, &curr_applied) {
-                let sidecar = applied_patches_sidecar_name();
-                tracing::error!(
-                    code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                    "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-                );
-            }
+            record_applied_patches(&root_nm, &curr_applied);
             return Ok(stats);
         }
 
@@ -1307,13 +1274,7 @@ impl Linker {
         // here is sufficient for the whole workspace.
         self.link_hidden_hoist(&aube_dir, graph)?;
 
-        if let Err(e) = write_applied_patches(&root_nm, &curr_applied) {
-            let sidecar = applied_patches_sidecar_name();
-            tracing::error!(
-                code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-            );
-        }
+        record_applied_patches(&root_nm, &curr_applied);
         Ok(stats)
     }
 
@@ -1947,6 +1908,21 @@ impl Linker {
 /// symlink, Windows normalizes to an absolute path before calling
 /// `junction::create`. A plain `read_link == expected` check that
 /// works on Unix would miss every warm run on Windows.
+/// Whether a project-local entry for `local` is materialized again on every
+/// full install rather than kept as a cache hit. `file:` directories,
+/// tarballs and portals are mutable while their dep_path is intentionally
+/// stable (it identifies the source path, not one generation of its
+/// contents), and a git-prepared package's dep_path names a commit that
+/// imports with or without the output of its `prepare`. A full install has
+/// just re-imported them. The install-state warm path prevents this work when
+/// the source fingerprint is unchanged.
+fn replaced_on_full_install(local: &LocalSource) -> bool {
+    matches!(
+        local,
+        LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Portal(_)
+    ) || local.is_git_prepared()
+}
+
 pub(crate) fn reconcile_top_level_link(
     link_path: &Path,
     expected_target: &Path,

@@ -1,64 +1,82 @@
 use crate::Error;
 use std::path::Path;
 
-/// Sweep orphan `.tmp-<pid>-*` directories in the virtual store.
+/// Marks a directory that is being built or deleted. Nothing looks packages up
+/// under this prefix, so a tree that carries it may be incomplete.
+pub(crate) const STAGING_PREFIX: &str = ".tmp-";
+
+/// Sweep orphan staging directories in a project's virtual store.
 ///
-/// Linker materializes each package into `.tmp-<pid>-<id>/`
-/// then atomic-renames into `.aube/<subdir>/`. Crash or Ctrl-C
-/// between materialize and rename leaves the tmp dir behind.
-/// Nothing else cleans these up so they accumulate on every aborted
-/// install. Small footprint per entry but a few hundred aborted
-/// CI runs pile up gigabytes.
+/// Linker materializes each package into a staging directory, then
+/// atomic-renames it into `.aube/<subdir>/`. Crash or Ctrl-C between
+/// materialize and rename leaves the staging directory behind.
 ///
 /// Called early in link_all so each fresh install reclaims space
-/// from prior crashes. Only matches the exact prefix we produce so
+/// from prior crashes. Only matches the names we produce so
 /// user files named `.tmp-*` in the virtual store are safe.
 pub fn sweep_stale_tmp_dirs(virtual_store: &Path) {
-    let Ok(entries) = std::fs::read_dir(virtual_store) else {
+    sweep_staging_dirs(virtual_store, |token| {
+        // `.tmp-<pid>-<n>` is what older versions wrote.
+        let Some((head, n)) = token.split_once('-') else {
+            return false;
+        };
+        let ours = head.bytes().all(|b| b.is_ascii_digit())
+            || (head.len() == 16 && head.bytes().all(|b| b.is_ascii_hexdigit()));
+        ours && n.bytes().all(|b| b.is_ascii_digit()) && !aube_util::fs_atomic::is_own_token(token)
+    });
+}
+
+/// Remove every staging directory in a directory only Nub writes to. The caller
+/// holds the lock that keeps installs out, so none of them is in use.
+pub fn sweep_all_staging_dirs(dir: &Path) {
+    sweep_staging_dirs(dir, |_| true);
+}
+
+fn sweep_staging_dirs(dir: &Path, is_orphan: impl Fn(&str) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        // Match our exact prefix. Format: `.tmp-<pid>-<id>`
-        // where pid is numeric.
-        if !name.starts_with(".tmp-") {
-            continue;
+        if name
+            .to_string_lossy()
+            .strip_prefix(STAGING_PREFIX)
+            .is_some_and(&is_orphan)
+        {
+            let _ = remove_dir_all_with_retry(&entry.path());
         }
-        let rest = &name[".tmp-".len()..];
-        let Some((pid_str, _rest)) = rest.split_once('-') else {
-            continue;
-        };
-        if pid_str.chars().any(|c| !c.is_ascii_digit()) {
-            continue;
-        }
-        // Do not touch the dir of our own still-running process.
-        // Materialize path creates and removes its tmp dir in the
-        // same call and crashes mid-way are the target here, the
-        // active pid will not leave ones around that matter.
-        if pid_str == std::process::id().to_string() {
-            continue;
-        }
-        let _ = remove_dir_all_with_retry(&entry.path());
     }
 }
 
-/// Whether a Windows filesystem error is the transient
-/// somebody-else-holds-a-handle kind that backing off will clear:
-/// `ERROR_SHARING_VIOLATION` (32) or `ERROR_ACCESS_DENIED` (5), raised
-/// whenever another process has the file open — Defender mid-scan, the
-/// search indexer, a dev server, a `--watch` task, an editor.
+/// Delete a published directory so that no moment shows part of it: the name
+/// goes first, in one rename, and a run killed after that leaves a staging
+/// directory for the next sweep.
 ///
-/// Test the RAW code, never `ErrorKind` alone. Rust maps
-/// `ERROR_ACCESS_DENIED` to `PermissionDenied` but has NO mapping for
-/// `ERROR_SHARING_VIOLATION` — it falls through `decode_error_kind` into
-/// `Uncategorized`, which no `matches!` arm can name. An `ErrorKind`-only
-/// predicate therefore silently never fires for the single most common
-/// transient on Windows, which is how the rename retry in
-/// `place_materialized_entry` came to be dead code for os 32 (#552).
+/// Deleting in place is not safe for a shared entry. Its readers treat the name
+/// as proof that the contents are complete, and nothing ever repairs it.
+pub fn remove_published_dir(path: &Path) -> std::io::Result<()> {
+    let aside = path.with_file_name(format!(
+        "{STAGING_PREFIX}{}",
+        aube_util::fs_atomic::unique_token()
+    ));
+    rename_dir(path, &aside)?;
+    remove_dir_all_with_retry(&aside)
+}
+
+/// Rename a directory to a name that nothing has.
+pub fn rename_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    with_transient_retry(|| std::fs::rename(from, to))
+}
+
+/// Whether a Windows filesystem error is the transient
+/// somebody-else-holds-a-handle kind that backing off will clear, raised
+/// whenever another process has the file open — Defender mid-scan, the
+/// search indexer, a dev server, a `--watch` task, an editor. One definition
+/// with `fs_atomic::rename_with_retry`; a copy here that tested `ErrorKind`
+/// left this linker's own rename retry blind to sharing violations (#552).
 #[cfg(windows)]
 pub(crate) fn is_transient_fs_error(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(5 | 32))
+    aube_util::fs_atomic::is_windows_file_lock(e)
 }
 
 /// Full ladder for an operation whose failure is FATAL to the install:
@@ -270,7 +288,13 @@ pub(crate) fn sweep_stale_top_level_entries(
             if let Ok(inner) = std::fs::read_dir(&scope_dir) {
                 for inner_entry in inner.flatten() {
                     let inner_name = inner_entry.file_name();
-                    let full = format!("{}/{}", name_str, inner_name.to_string_lossy());
+                    let inner_name = inner_name.to_string_lossy();
+                    // Not a package: what Nub keeps beside one, such as the
+                    // marker of its build.
+                    if inner_name.starts_with('.') {
+                        continue;
+                    }
+                    let full = format!("{name_str}/{inner_name}");
                     if !preserve.contains(full.as_str()) {
                         try_remove_entry(&inner_entry.path());
                     }
@@ -466,7 +490,40 @@ pub(crate) fn reconcile_dir_link(link_path: &Path, expected_target: &Path) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::is_physical_importer;
+    use super::*;
+
+    #[test]
+    fn a_scope_keeps_what_is_kept_beside_its_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = dir.path().join("@acme");
+        for name in ["kept", "stale", ".kept-marker"] {
+            std::fs::create_dir_all(scope.join(name)).unwrap();
+        }
+
+        sweep_stale_top_level_entries(dir.path(), &["@acme/kept"].into(), None);
+
+        assert!(scope.join("kept").exists());
+        assert!(scope.join(".kept-marker").exists());
+        assert!(!scope.join("stale").exists());
+    }
+
+    #[test]
+    fn project_sweep_keeps_this_run_and_names_it_did_not_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = format!("{STAGING_PREFIX}{}", aube_util::fs_atomic::unique_token());
+        let keep = [own.as_str(), ".tmp-notes", "ms@2.1.3"];
+        // A leftover may carry this very pid: a restarted container reuses it.
+        let pid = format!("{STAGING_PREFIX}{}-0", std::process::id());
+        let gone = [pid.as_str(), ".tmp-0123456789abcdef-7"];
+        for name in keep.iter().chain(&gone) {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+
+        sweep_stale_tmp_dirs(dir.path());
+
+        assert!(keep.iter().all(|name| dir.path().join(name).exists()));
+        assert!(!gone.iter().any(|name| dir.path().join(name).exists()));
+    }
 
     #[test]
     fn root_is_physical() {

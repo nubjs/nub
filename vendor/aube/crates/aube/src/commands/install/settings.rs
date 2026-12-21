@@ -681,17 +681,15 @@ pub(crate) fn effective_supported_architectures(
 /// `pnpmfileChecksum` stays pnpm-lock-only: the generic lockfile never
 /// carried it, and nub identity disables the default pnpmfile anyway.
 ///
-/// `local_pnpmfile` is the project-local pnpmfile that participates in
-/// the checksum — the caller resolves it via `crate::pnpmfile::detect`
-/// so this stays agnostic to `--ignore-pnpmfile` and the global-pnpmfile
-/// exclusion (pnpm hashes only the local file). Both checksums derive
-/// from the same inputs pnpm uses.
+/// `pnpmfiles` are the run's resolved pnpmfiles, so this stays agnostic to
+/// `--ignore-pnpmfile`; [`crate::pnpmfile::Pnpmfiles::checksum`] hashes only
+/// the project's own files, as pnpm does.
 pub(crate) async fn stamp_pnpm_config_checksums(
     graph: &mut aube_lockfile::LockfileGraph,
     write_kind: aube_lockfile::LockfileKind,
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
-    local_pnpmfile: Option<&std::path::Path>,
+    pnpmfiles: &crate::pnpmfile::Pnpmfiles,
 ) {
     let is_pnpm = matches!(write_kind, aube_lockfile::LockfileKind::Pnpm);
     let stamp_package_extensions = is_pnpm
@@ -718,32 +716,9 @@ pub(crate) async fn stamp_pnpm_config_checksums(
     // A pnpmfile that exists but exports no hooks — e.g. an empty
     // `.pnpmfile.cjs` — gets no checksum from pnpm; stamping one anyway
     // aborts pnpm's frozen install with ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
-    // So gate on the export, not on file existence.
-    graph.pnpmfile_checksum = match local_pnpmfile {
-        Some(path) => match crate::pnpmfile::exports_hooks(path).await {
-            Ok(true) => match aube_lockfile::pnpm::pnpmfile_checksum(&[path.to_path_buf()]) {
-                Ok(checksum) => checksum,
-                Err(e) => {
-                    tracing::warn!(
-                        code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
-                        "failed to read pnpmfile {} for checksum: {e}",
-                        path.display()
-                    );
-                    None
-                }
-            },
-            Ok(false) => None,
-            Err(e) => {
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
-                    "failed to inspect pnpmfile {} for hooks: {e}",
-                    path.display()
-                );
-                None
-            }
-        },
-        None => None,
-    };
+    // So gate on the export, not on file existence. The reuse gates compare
+    // against the same function's answer.
+    graph.pnpmfile_checksum = pnpmfiles.checksum().await;
 }
 
 /// Finalize a freshly resolved graph for the lockfile write paths that
@@ -762,10 +737,9 @@ pub(crate) async fn stamp_pnpm_config_checksums(
 /// every command that rewrites the lockfile; matching that keeps
 /// config-drift detection (ours and pnpm's) honest.
 ///
-/// `ignore_pnpmfile` / `cli_pnpmfile` mirror the install flags: when a
-/// caller honors `--ignore-pnpmfile` the local pnpmfile is excluded
-/// from the checksum (pnpm clears it in that mode); `cli_pnpmfile` is
-/// the `--pnpmfile` override (only `update` exposes one today).
+/// `pnpmfile_flags` are the command's `--ignore-pnpmfile`, `--pnpmfile` and
+/// `--global-pnpmfile`, so the stamp matches what the chained install
+/// expects (only `update` takes them today).
 ///
 /// Fails fast if `pnpm-workspace.yaml` is present but malformed: the
 /// stamped checksums are derived from that config, so falling back to an
@@ -778,22 +752,17 @@ pub(crate) async fn finalize_lockfile_graph(
     cwd: &std::path::Path,
     graph: &mut aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
-    ignore_pnpmfile: bool,
-    cli_pnpmfile: Option<&std::path::Path>,
+    pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
 ) -> miette::Result<()> {
     let files = crate::commands::FileSources::load(cwd);
-    let (ws_config, raw_workspace) = aube_manifest::workspace::load_both(cwd)
+    let (_, raw_workspace) = aube_manifest::workspace::load_both(cwd)
         .into_diagnostic()
         .wrap_err("failed to load workspace config for lockfile finalization")?;
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let write_kind = crate::commands::lockfile_kind_for_write_with_ctx(cwd, &ctx);
-    let local_pnpmfile = if ignore_pnpmfile {
-        None
-    } else {
-        crate::pnpmfile::detect(cwd, cli_pnpmfile, ws_config.pnpmfile_path.as_deref())
-    };
-    stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, local_pnpmfile.as_deref()).await;
+    let pnpmfiles = pnpmfile_flags.resolve(cwd)?;
+    stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, &pnpmfiles).await;
     crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
     Ok(())
 }
@@ -1230,7 +1199,6 @@ pub(crate) struct ResolverConfigInputs<'a> {
     /// window only matters when `needs_time` routes through the full
     /// cache.
     pub(crate) cache_full_packuments: bool,
-    pub(crate) ignore_scripts: bool,
 }
 
 pub(crate) fn configure_resolver(
@@ -1249,7 +1217,6 @@ pub(crate) fn configure_resolver(
         target_lockfile_kind,
         dependency_policy,
         cache_full_packuments,
-        ignore_scripts,
     } = inputs;
     let auto_install_peers = resolve_auto_install_peers(settings_ctx);
     let exclude_links_from_lockfile = resolve_exclude_links_from_lockfile(settings_ctx);
@@ -1265,9 +1232,9 @@ pub(crate) fn configure_resolver(
     // below consumes it — the portable kinds take `accept_all` instead.
     let (sup_os, sup_cpu, sup_libc) =
         effective_supported_architectures(manifest, workspace_config, settings_ctx);
-    // pnpm-lock.yaml, aube-lock.yaml, bun.lock, package-lock.json, and
-    // npm-shrinkwrap.json are committed, cross-platform artifacts that
-    // carry per-package os/cpu metadata.
+    // pnpm-lock.yaml, aube-lock.yaml, bun.lock, package-lock.json,
+    // npm-shrinkwrap.json and yarn.lock are committed, cross-platform
+    // artifacts: every one of those tools locks each platform's variants.
     // Record EVERY optional-dep variant a package declares (`accept_all`) in
     // portable lockfiles, even when the user configured
     // `supportedArchitectures`. pnpm applies that setting when deciding what
@@ -1278,8 +1245,10 @@ pub(crate) fn configure_resolver(
     // lockfile aube regenerates stays diff-clean against the native tool.
     // Install-time filtering (`filter_graph`) and the streaming-fetch gate
     // still use the configured architectures, so the wider lockfile costs
-    // only bytes, never extra installs. Yarn lockfiles don't carry the same
-    // per-package os/cpu metadata, so widening there would only bloat them.
+    // only bytes, never extra installs. Yarn 4 and Yarn 1 lock every variant
+    // too, on any host (Yarn 4 with its `os`/`cpu`/`libc` as the block's
+    // `conditions:`), so a yarn.lock gets the same widening; without it
+    // `dedupe --check` read every other platform's variant as a removal.
     let writes_cross_platform_lock = matches!(
         target_lockfile_kind,
         Some(
@@ -1288,6 +1257,8 @@ pub(crate) fn configure_resolver(
                 | aube_lockfile::LockfileKind::Bun
                 | aube_lockfile::LockfileKind::Npm
                 | aube_lockfile::LockfileKind::NpmShrinkwrap
+                | aube_lockfile::LockfileKind::Yarn
+                | aube_lockfile::LockfileKind::YarnBerry
         )
     );
     let supported_architectures = if writes_cross_platform_lock {
@@ -1374,10 +1345,14 @@ pub(crate) fn configure_resolver(
         .with_catalogs(workspace_catalogs.clone())
         .with_named_registries(named_registries.clone())
         .with_project_root(cwd.to_path_buf())
-        .with_ignore_scripts(ignore_scripts)
+        .with_ignore_scripts(crate::commands::LifecycleScripts::resolve(settings_ctx).ignored())
         .with_dependency_policy(dependency_policy)
         .with_git_shallow_hosts(git_shallow_hosts)
         .with_npm_links(links_file_directories(target_lockfile_kind))
+        .with_highest_locked_version(
+            target_lockfile_kind
+                .is_some_and(aube_lockfile::LockfileKind::reuses_highest_locked_version),
+        )
         .with_section_precedence(
             target_lockfile_kind
                 .map(aube_lockfile::SectionPrecedence::of)
@@ -1954,6 +1929,13 @@ mod finalize_lockfile_graph_tests {
         }
     }
 
+    fn ignore_flag() -> crate::pnpmfile::PnpmfileFlags {
+        crate::pnpmfile::PnpmfileFlags {
+            ignore: Some(true),
+            ..Default::default()
+        }
+    }
+
     /// Regression for `aube upgrade`/`dedupe`/`remove`/`audit` dropping
     /// `packageExtensionsChecksum`: every command that rewrites a
     /// pnpm-lock.yaml must stamp the checksum just like `aube install`.
@@ -1975,8 +1957,8 @@ mod finalize_lockfile_graph_tests {
 
         let mut graph = aube_lockfile::LockfileGraph::default();
         assert!(graph.package_extensions_checksum.is_none());
-        // ignore_pnpmfile=true keeps this assertion node-free.
-        finalize_lockfile_graph(cwd, &mut graph, &manifest(), true, None)
+        // ignore_pnpmfile=Some(true) keeps this assertion node-free.
+        finalize_lockfile_graph(cwd, &mut graph, &manifest(), &ignore_flag())
             .await
             .unwrap();
         assert!(
@@ -2010,7 +1992,7 @@ mod finalize_lockfile_graph_tests {
 
         // Default posture (standalone aube): no checksum on aube-lock.yaml.
         let mut graph = aube_lockfile::LockfileGraph::default();
-        finalize_lockfile_graph(cwd, &mut graph, &manifest(), false, None)
+        finalize_lockfile_graph(cwd, &mut graph, &manifest(), &Default::default())
             .await
             .unwrap();
         assert!(
@@ -2023,7 +2005,7 @@ mod finalize_lockfile_graph_tests {
         // but never the pnpmfile checksum.
         aube_util::update_engine_context(|c| c.enforce_package_extensions_checksum = true);
         let mut graph = aube_lockfile::LockfileGraph::default();
-        finalize_lockfile_graph(cwd, &mut graph, &manifest(), false, None)
+        finalize_lockfile_graph(cwd, &mut graph, &manifest(), &Default::default())
             .await
             .unwrap();
         aube_util::update_engine_context(|c| c.enforce_package_extensions_checksum = false);
@@ -2050,8 +2032,8 @@ mod finalize_lockfile_graph_tests {
             eprintln!("skipping: `node` not on PATH");
             return;
         }
-        // Resolving `local_pnpmfile` reaches the cwd-default arm of
-        // `pnpmfile::detect`, whose gate is a process-global shared with
+        // Resolving the local pnpmfiles reaches the cwd-default arm of
+        // `Pnpmfiles::resolve`, whose gate is a process-global shared with
         // pnpmfile's own tests across this one lib test binary.
         let _lock = crate::pnpmfile::default_gate_lock();
         let dir = tempfile::tempdir().unwrap();
@@ -2069,7 +2051,7 @@ mod finalize_lockfile_graph_tests {
         .unwrap();
 
         let mut graph = aube_lockfile::LockfileGraph::default();
-        finalize_lockfile_graph(cwd, &mut graph, &manifest(), false, None)
+        finalize_lockfile_graph(cwd, &mut graph, &manifest(), &Default::default())
             .await
             .unwrap();
         assert!(
@@ -2079,7 +2061,7 @@ mod finalize_lockfile_graph_tests {
 
         // --ignore-pnpmfile clears it, matching pnpm.
         let mut ignored = aube_lockfile::LockfileGraph::default();
-        finalize_lockfile_graph(cwd, &mut ignored, &manifest(), true, None)
+        finalize_lockfile_graph(cwd, &mut ignored, &manifest(), &ignore_flag())
             .await
             .unwrap();
         assert!(

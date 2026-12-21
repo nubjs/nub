@@ -614,7 +614,7 @@ fn run_add(typed: &str, args: &[String]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(AddCli, typed, args);
     // Before `engine_session`, for the reason `run_install` does it — and
     // this is also the path `nub install <pkg> --pnpmfile <p>` lands on.
-    if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile {
+    if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile.is_some() {
         super::note_explicit_pnpmfile_choice();
     }
     let session = super::engine_session(globals.dir.as_deref())?;
@@ -699,7 +699,7 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
         ));
     }
     // Same ordering requirement as `run_install` / `run_add`.
-    if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile {
+    if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile.is_some() {
         super::note_explicit_pnpmfile_choice();
     }
     let session = super::engine_session(globals.dir.as_deref())?;
@@ -1403,17 +1403,19 @@ pub struct InstallFlags {
     pub frozen_lockfile: bool,
     pub no_frozen_lockfile: bool,
     pub prefer_frozen_lockfile: bool,
+    pub no_prefer_frozen_lockfile: bool,
     pub fix_lockfile: bool,
     pub prod: bool,
     pub dev: bool,
-    pub ignore_scripts: bool,
+    /// `--ignore-scripts[=bool]`; `None` leaves it to the setting.
+    pub ignore_scripts: Option<bool>,
     /// `--pnpmfile` / `--global-pnpmfile` / `--ignore-pnpmfile`. An explicitly
     /// named path is the documented way to run hooks in a project whose
     /// incumbent is not pnpm — the scope warning in `pm_engine::mod` tells the
     /// user exactly that, so the flags have to exist for the advice to hold.
     pub pnpmfile: Option<std::path::PathBuf>,
     pub global_pnpmfile: Option<std::path::PathBuf>,
-    pub ignore_pnpmfile: bool,
+    pub ignore_pnpmfile: Option<bool>,
     pub no_optional: bool,
     pub offline: bool,
     pub prefer_offline: bool,
@@ -1446,7 +1448,8 @@ pub struct InstallFlags {
 pub struct CiFlags {
     pub prod: bool,
     pub dev: bool,
-    pub ignore_scripts: bool,
+    /// `--ignore-scripts[=bool]`; `None` leaves it to the setting.
+    pub ignore_scripts: Option<bool>,
     pub no_optional: bool,
     pub registry: Option<String>,
     pub dir: Option<std::path::PathBuf>,
@@ -1497,7 +1500,10 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     // Before `engine_session`, which drives the brand preflight that emits the
     // "pnpmfile ignored" scope warning: an invocation that named its own
     // pnpmfile has already answered the question that warning asks.
-    if flags.pnpmfile.is_some() || flags.global_pnpmfile.is_some() || flags.ignore_pnpmfile {
+    if flags.pnpmfile.is_some()
+        || flags.global_pnpmfile.is_some()
+        || flags.ignore_pnpmfile.is_some()
+    {
         super::note_explicit_pnpmfile_choice();
     }
     let session = super::engine_session(flags.dir.as_deref())?;
@@ -1559,6 +1565,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
         flags.frozen_lockfile || (config.frozen && !flags.no_frozen_lockfile);
     args.lockfile.no_frozen_lockfile = flags.no_frozen_lockfile;
     args.lockfile.prefer_frozen_lockfile = flags.prefer_frozen_lockfile;
+    args.lockfile.no_prefer_frozen_lockfile = flags.no_prefer_frozen_lockfile;
     // pnpm accepts `--fix-lockfile` beside the frozen flags and the fix wins
     // (measured on pnpm 10.34 and 11.28), so it clears whichever is set, a
     // config-requested frozen included.
@@ -1567,6 +1574,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
         args.lockfile.frozen_lockfile = false;
         args.lockfile.no_frozen_lockfile = false;
         args.lockfile.prefer_frozen_lockfile = false;
+        args.lockfile.no_prefer_frozen_lockfile = false;
     }
 
     args.network.install_overrides();
@@ -1829,7 +1837,6 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
             flags.dev,
             dep.no_optional || flags.no_optional,
         ),
-        ignore_scripts: flags.ignore_scripts,
         dangerously_allow_all_builds: flags.allow_all_builds,
         build_policy_override: config
             .scripts_disabled
@@ -1842,7 +1849,9 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
             aube_registry::NetworkMode::Online
         },
         strict_no_lockfile: true,
-        cli_flags: Vec::new(),
+        cli_flags: aube::commands::ignore_scripts_flag(flags.ignore_scripts)
+            .into_iter()
+            .collect(),
         env_snapshot: super::env_snapshot(),
         // `nub ci` is the argumentless-install shape: the projects' lifecycle
         // hooks run, `pnpm:devPreinstall` included, as `aube ci` sets them.
@@ -1890,13 +1899,22 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
 /// any dependency the lockfile cannot satisfy. Berry also records no direct
 /// dependency specifiers, so generic frozen drift reports those reconstructed
 /// importers fresh. This pre-flight compares each reconstructed importer back
-/// to its current manifest before the engine can under-install it.
+/// to its current manifest before the engine can under-install it. A berry
+/// lockfile's entry missing further down is reported here too, because the
+/// remedy is the same: yarn has to write it.
 ///
 /// Parse/read failures return None (no drift claim); the engine surfaces those
 /// errors itself with better diagnostics.
 fn yarn_drift_reason(dir: &Path) -> Option<String> {
     let root_manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json")).ok()?;
     let graph = aube_lockfile::yarn::parse(&dir.join("yarn.lock"), &root_manifest).ok()?;
+    let berry = aube_lockfile::yarn::is_berry_path(&dir.join("yarn.lock"));
+    let precedence = aube_lockfile::SectionPrecedence::of(if berry {
+        aube_lockfile::LockfileKind::YarnBerry
+    } else {
+        aube_lockfile::LockfileKind::Yarn
+    });
+    let no_ignored = std::collections::BTreeSet::new();
 
     for (importer, locked_deps) in &graph.importers {
         let manifest = if importer == "." {
@@ -1932,32 +1950,28 @@ fn yarn_drift_reason(dir: &Path) -> Option<String> {
             }
         };
 
-        if let Some((name, spec)) = manifest
-            .dependencies
-            .iter()
-            .find(|(name, _)| !is_satisfied(name, aube_lockfile::DepType::Production))
+        // Each name once, from the section yarn installs it from.
+        let skipped = graph.skipped_optional_dependencies.get(importer);
+        if let Some((name, spec, _)) =
+            aube_lockfile::declared_dependencies(&manifest, &no_ignored, precedence, |_| false)
+                .find(|(name, _, dep_type)| {
+                    !is_satisfied(name, *dep_type)
+                        && !(*dep_type == aube_lockfile::DepType::Optional
+                            && skipped.is_some_and(|deps| deps.contains_key(name.as_str())))
+                })
         {
             return Some(format_reason(name, spec));
         }
-
-        if let Some((name, spec)) = manifest.dev_dependencies.iter().find(|(name, _)| {
-            !manifest.dependencies.contains_key(name.as_str())
-                && !is_satisfied(name, aube_lockfile::DepType::Dev)
-        }) {
-            return Some(format_reason(name, spec));
-        }
-
-        let skipped = graph.skipped_optional_dependencies.get(importer);
-        if let Some((name, spec)) = manifest.optional_dependencies.iter().find(|(name, _)| {
-            !manifest.dependencies.contains_key(name.as_str())
-                && !manifest.dev_dependencies.contains_key(name.as_str())
-                && !is_satisfied(name, aube_lockfile::DepType::Optional)
-                && !skipped.is_some_and(|deps| deps.contains_key(name.as_str()))
-        }) {
-            return Some(format_reason(name, spec));
-        }
     }
-    None
+    // Yarn 1 fills a missing entry from the registry and the install does too;
+    // `yarn install --immutable` refuses one.
+    if !berry {
+        return None;
+    }
+    match graph.check_required_entries(LockfileKind::YarnBerry) {
+        aube_lockfile::DriftStatus::Stale { reason } => Some(reason),
+        aube_lockfile::DriftStatus::Fresh => None,
+    }
 }
 
 // ───────────────────────── pnpm lockfile-version gate ──────────────────────────
@@ -2297,7 +2311,7 @@ mod tests {
         let root = tmp.path();
         std::fs::write(
             root.join("package.json"),
-            r#"{"name":"root","private":true,"packageManager":"yarn@4.17.0","dependencies":{"foo":"2.0.0"},"devDependencies":{"foo":"1.0.0"}}"#,
+            r#"{"name":"root","private":true,"packageManager":"yarn@4.17.0","dependencies":{"foo":"1.0.0"},"devDependencies":{"foo":"2.0.0"}}"#,
         )
         .unwrap();
         std::fs::write(
@@ -2326,8 +2340,38 @@ mod tests {
         assert_eq!(
             yarn_drift_reason(root).as_deref(),
             Some("foo@2.0.0 is not satisfied by yarn.lock"),
-            "a satisfied lower-priority dev edge must not mask production drift"
+            "yarn berry installs the dev range, so a satisfied production edge must not mask it"
         );
+        std::fs::write(
+            root.join("yarn.lock"),
+            "foo@1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            yarn_drift_reason(root),
+            None,
+            "yarn 1 installs the production range"
+        );
+    }
+
+    #[test]
+    fn yarn_drift_preflight_refuses_a_berry_hole_and_leaves_a_classic_one_to_the_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"dependencies":{"parent":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let berry = "__metadata:\n  version: 6\n\n\"parent@npm:1.0.0\":\n  version: 1.0.0\n  resolution: \"parent@npm:1.0.0\"\n  dependencies:\n    gone: ^2.0.0\n";
+        std::fs::write(root.join("yarn.lock"), berry).unwrap();
+        assert_eq!(
+            yarn_drift_reason(root).as_deref(),
+            Some("parent@1.0.0 depends on gone@^2.0.0, which has no entry in the lockfile"),
+        );
+        let classic = "parent@1.0.0:\n  version \"1.0.0\"\n  dependencies:\n    gone \"^2.0.0\"\n";
+        std::fs::write(root.join("yarn.lock"), classic).unwrap();
+        assert_eq!(yarn_drift_reason(root), None);
     }
 
     #[test]
@@ -2373,6 +2417,32 @@ mod tests {
             Some("../sibling: is-odd@3.0.1 is not satisfied by yarn.lock"),
             "supported parent-relative workspace importers must not bypass drift validation"
         );
+    }
+
+    /// pnpm declares no conflict between `--ignore-pnpmfile` and the pnpmfile
+    /// path flags: `=false` runs the named files and `true` runs none.
+    #[test]
+    fn pnpmfile_paths_combine_with_ignore_pnpmfile_either_way() {
+        for ignore in ["--ignore-pnpmfile=false", "--ignore-pnpmfile"] {
+            let argv = [
+                ignore,
+                "--pnpmfile",
+                "h.cjs",
+                "--global-pnpmfile",
+                "g.cjs",
+                "react",
+            ];
+            let (_, add) = parse!(AddCli, "add", &argv);
+            assert!(
+                add.pnpmfile.is_some() && add.global_pnpmfile.is_some(),
+                "add {ignore}"
+            );
+            let (_, up) = parse!(UpdateCli, "up", &argv);
+            assert!(
+                up.pnpmfile.is_some() && up.global_pnpmfile.is_some(),
+                "update {ignore}"
+            );
+        }
     }
 
     /// The aube args types parse through nub's stamped verb roots with their

@@ -209,16 +209,10 @@ impl OsvMirror {
         url: &str,
         max_age: Duration,
     ) -> Result<(), MirrorError> {
-        let on_disk = self.load_or_default();
-        if !is_stale(&on_disk, max_age) {
-            // Cache the existing index for subsequent lookups in
-            // the same process. `set` is fallible only on a
-            // double-set race — debug-log and continue.
-            if self.index.get().is_none() {
-                let _ = self.index.set(on_disk);
-            }
+        if self.load_if_fresh(max_age) {
             return Ok(());
         }
+        let on_disk = self.load_or_default();
         // Clone the on-disk index before the fetch attempt so we
         // can seed the `OnceCell` with prior data on refresh
         // failure — otherwise the `?` below moves `on_disk` into
@@ -243,6 +237,19 @@ impl OsvMirror {
                 Err(e)
             }
         }
+    }
+
+    /// Load the on-disk index for lookups when its last sync is younger than
+    /// `max_age`, with no network. Returns whether it did: an offline install
+    /// answers from a fresh mirror, and from nothing older.
+    pub fn load_if_fresh(&self, max_age: Duration) -> bool {
+        let on_disk = self.load_or_default();
+        if is_stale(&on_disk, max_age) {
+            return false;
+        }
+        // `set` fails only when an earlier load in this process won.
+        let _ = self.index.set(on_disk);
+        true
     }
 
     /// Same as `refresh_if_stale` with [`DEFAULT_MAX_AGE`].

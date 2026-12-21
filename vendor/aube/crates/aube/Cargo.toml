@@ -44,6 +44,7 @@ aube-lockfile = { workspace = true }
 aube-runtime = { workspace = true }
 aube-manifest = { workspace = true }
 aube-registry = { workspace = true }
+aube-npmrc = { workspace = true }
 aube-semver = { workspace = true, features = ["node-semver"] }
 aube-util = { workspace = true }
 aube-resolver = { workspace = true }
@@ -134,7 +135,7 @@ publish = ["dep:sigstore-sign", "dep:sigstore-oidc", "dep:sigstore-types", "dep:
 # required. Embedders depend with `default-features = false, features = ["rustls"]`.
 rustls = ["reqwest/rustls", "aube-registry/rustls", "aube-util/rustls"]
 # Preserve comments and formatting when commands mutate existing workspace
-# YAML. Embedders can omit this to avoid yamlpatch's tree-sitter dependencies.
+# YAML. Embedders can omit this to avoid yamlpath's tree-sitter dependencies.
 workspace-yaml-preserve = ["aube-manifest/workspace-yaml-preserve"]
 
 [dev-dependencies]

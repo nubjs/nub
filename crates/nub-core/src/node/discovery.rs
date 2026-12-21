@@ -2404,7 +2404,7 @@ fn update_flag_entry_in(
     let staging = dir.join(format!(
         "{}.{}.tmp",
         flag_entry_name(node_path, version),
-        std::process::id()
+        crate::rand_suffix()
     ));
     if fs::write(&staging, body).is_ok() && fs::rename(&staging, &final_path).is_err() {
         let _ = fs::remove_file(&staging);

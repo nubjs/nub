@@ -1074,7 +1074,11 @@ fn test_substitute_env() {
 
 #[test]
 fn test_substitute_env_missing_var() {
-    assert_eq!(substitute_env("${AUBE_DEFINITELY_NOT_SET}"), "");
+    // npm and pnpm 10 keep an unset placeholder; pnpm 11 reads it as empty
+    // and takes a `:-` default.
+    let text = "${AUBE_DEFINITELY_NOT_SET}|${AUBE_DEFINITELY_NOT_SET:-d}";
+    assert_eq!(substitute_env_as(text, false), text);
+    assert_eq!(substitute_env_as(text, true), "|d");
 }
 
 #[test]

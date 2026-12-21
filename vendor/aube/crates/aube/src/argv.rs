@@ -297,6 +297,7 @@ pub(crate) fn lift_per_subcommand_flags(mut args: Vec<OsString>) -> Vec<OsString
         ("frozen-lockfile", false),
         ("no-frozen-lockfile", false),
         ("prefer-frozen-lockfile", false),
+        ("no-prefer-frozen-lockfile", false),
         ("registry", true),
         ("fetch-retries", true),
         ("fetch-retry-factor", true),

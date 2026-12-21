@@ -277,46 +277,9 @@ fn the_listing_never_offers_a_setting_nub_does_not_consume() {
     );
 }
 
-/// `config set` refuses a real setting that has no `.npmrc` home.
-///
-/// A distinct hole from the one above: these ARE consumed — just never from
-/// `.npmrc`, which has no key for them. The writer's alias plan falls back to
-/// the key verbatim, so the line landed, `config set` reported success, and
-/// every reader looked at the command line or the workspace yaml instead.
-#[test]
-fn config_set_refuses_a_setting_npmrc_cannot_hold() {
-    for (key, advice) in [
-        ("pnpmfilePath", "--pnpmfile"),
-        ("globalPnpmfile", "--global-pnpmfile"),
-    ] {
-        for scope in [&[][..], &["--global"][..]] {
-            let mut argv = vec!["set", key, "./hooks.cjs"];
-            argv.extend_from_slice(scope);
-            let (stdout, stderr, code, project) = config(&argv);
-            assert_ne!(
-                code, 0,
-                "`config set {key} {scope:?}` must fail: {stdout}{stderr}"
-            );
-            assert!(
-                stderr.contains(advice),
-                "the refusal for {key} must name a surface that is read ({advice}): {stderr}"
-            );
-            assert!(
-                !project.join(".npmrc").exists(),
-                "`config set {key} {scope:?}` wrote a project .npmrc it had refused"
-            );
-            let home = project.parent().unwrap().join("home").join(".npmrc");
-            assert!(
-                !home.exists(),
-                "`config set {key} {scope:?}` wrote a user .npmrc it had refused"
-            );
-        }
-    }
-}
-
-/// The positive control for the row above: the same harness, a real setting,
-/// and the write lands. Without it the refusal test would pass just as well
-/// against a `config set` that was broken for every key.
+/// `config set` writes a setting nub consumes under the `.npmrc` key it reads.
+/// The settings without such a key are refused instead, and none are left
+/// (`a_setting_with_no_npmrc_alias_is_refused_on_the_npmrc_route`).
 #[test]
 fn config_set_still_writes_a_setting_nub_does_consume() {
     let (stdout, stderr, code, project) = config(&["set", "auto-install-peers", "false"]);

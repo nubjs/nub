@@ -1214,7 +1214,7 @@ Adds a `packageManager` field to `package.json`.
 }
 cmd install help="Install all dependencies" effect=write {
     alias i
-    flag "-D --dev" help="Install only devDependencies." conflicts=--prod
+    flag "-D --dev" help="Install only devDependencies. `--prod` wins over it, as in pnpm."
     flag "-P --prod --production" help="Skip devDependencies; install only production deps."
     flag --dangerously-allow-all-builds help="Allow every dependency's lifecycle scripts to run." {
         long_help #"""
@@ -1239,7 +1239,7 @@ Force reinstall, ignoring lockfile/state freshness.
 Bypasses the `node_modules/.aube-state` freshness check and re-resolves the lockfile even when nothing has drifted. Mirrors pnpm's `install --force`.
 """#
     }
-    flag --global-pnpmfile help="Add a global pnpmfile that runs before the local one." conflicts=--ignore-pnpmfile {
+    flag --global-pnpmfile help="Add a global pnpmfile that runs before the local one." {
         long_help #"""
 Add a global pnpmfile that runs before the local one.
 
@@ -1311,11 +1311,11 @@ One of `auto` (default: detect the fastest strategy), `hardlink`, `copy`, `clone
 """#
         arg <METHOD>
     }
-    flag --pnpmfile help="Override the local pnpmfile location." conflicts=--ignore-pnpmfile {
+    flag --pnpmfile help="Override the local pnpmfile location." {
         long_help #"""
 Override the local pnpmfile location.
 
-Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over `pnpmfilePath` from `pnpm-workspace.yaml`. A typo (target missing) is a hard miss with a warning rather than a silent fallback to the default.
+Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over the `pnpmfile` setting. A missing file fails the command.
 """#
         arg <PATH>
     }
@@ -2238,7 +2238,7 @@ Parsed for pnpm compatibility but ignored: aube only ever refreshes direct deps 
 """#
         arg <DEPTH>
     }
-    flag --global-pnpmfile help="Add a global pnpmfile that runs before the local one." conflicts=--ignore-pnpmfile {
+    flag --global-pnpmfile help="Add a global pnpmfile that runs before the local one." {
         long_help #"""
 Add a global pnpmfile that runs before the local one.
 
@@ -2269,11 +2269,11 @@ Refresh the lockfile without rewriting `package.json` ranges.
 Pair with `--latest` to refresh the lockfile to the newest version allowed by the unchanged manifest range. Without `--latest`, it still suppresses manifest range rewrites enabled by `updateRewritesSpecifier`. Mirrors `pnpm update --no-save`.
 """#
     }
-    flag --pnpmfile help="Override the local pnpmfile location." conflicts=--ignore-pnpmfile {
+    flag --pnpmfile help="Override the local pnpmfile location." {
         long_help #"""
 Override the local pnpmfile location.
 
-Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over `pnpmfilePath` from `pnpm-workspace.yaml`.
+Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over the `pnpmfile` setting.
 """#
         arg <PATH>
     }

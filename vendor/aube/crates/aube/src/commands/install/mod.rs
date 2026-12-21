@@ -1,3 +1,4 @@
+use super::add_supply_chain::AdvisoryVerdict;
 use super::make_client;
 use crate::progress::InstallProgress;
 use miette::{Context, IntoDiagnostic, miette};
@@ -60,8 +61,8 @@ pub use frozen::{FrozenMode, FrozenOverride, GlobalVirtualStoreFlags};
 pub(crate) use gvs::detect_existing_global_virtual_store;
 use index_remap::{remap_indices_to_contextualized, strip_peer_context_suffix};
 pub(crate) use lifecycle::{
-    JailBuildPolicy, build_policy_from_manifest_sources, run_dep_lifecycle_scripts,
-    run_importer_lifecycle,
+    BuildCandidates, JailBuildPolicy, build_policy_from_manifest_sources,
+    run_dep_lifecycle_scripts, run_importer_lifecycle,
 };
 use lifecycle::{
     resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script,
@@ -323,7 +324,7 @@ mod reentrancy_tests {
     fn explicit_options(project_dir: &std::path::Path) -> InstallOptions {
         let mut options = InstallOptions::with_mode(FrozenMode::Prefer);
         options.project_dir = Some(project_dir.to_path_buf());
-        options.ignore_scripts = true;
+        options.set_ignore_scripts(Some(true));
         options.skip_root_lifecycle = true;
         options.network_mode = aube_registry::NetworkMode::Offline;
         options
@@ -596,8 +597,8 @@ fn prewarm_host_filter_inputs(
 
 pub async fn run(opts: InstallOptions) -> miette::Result<()> {
     let cwd = resolve_project_cwd(&opts)?;
-    let _lock = super::take_project_lock(&cwd)?;
-    run_scoped(opts, cwd).await
+    let lock = super::take_project_lock(&cwd)?;
+    run_scoped(opts, cwd, &lock).await
 }
 
 /// Run install while reusing a project lock owned by an outer command.
@@ -612,23 +613,35 @@ pub(crate) async fn run_with_project_lock(
 ) -> miette::Result<()> {
     let cwd = lock.project_dir().to_path_buf();
     opts.project_dir = Some(cwd.clone());
-    run_scoped(opts, cwd).await
+    run_scoped(opts, cwd, lock).await
 }
 
-async fn run_scoped(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Result<()> {
+async fn run_scoped(
+    opts: InstallOptions,
+    cwd: std::path::PathBuf,
+    lock: &super::project_lock::ProjectLock,
+) -> miette::Result<()> {
+    let nested = lock.is_nested();
     let control = opts.control.clone();
     // Box the large install state machine before stacking task-local scopes.
     // Keeping it inline overflowed a Tokio worker stack in the parallel-install
     // regression test once runtime and script-settings scopes were added.
-    let install = Box::pin(run_inner(opts, cwd));
+    let install = Box::pin(run_inner(opts, cwd, nested));
     control::scope(
         control,
-        crate::runtime::scope(aube_scripts::scope(crate::dep_chain::scope(install))),
+        crate::runtime::scope(aube_scripts::scope(
+            lock.token(),
+            crate::dep_chain::scope(install),
+        )),
     )
     .await
 }
 
-async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Result<()> {
+async fn run_inner(
+    opts: InstallOptions,
+    cwd: std::path::PathBuf,
+    nested: bool,
+) -> miette::Result<()> {
     opts.control.check_cancelled()?;
     aube_scripts::set_output_reporter(opts.control.script_output_reporter());
     let mode = opts.mode;
@@ -647,26 +660,21 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     if !opts.dry_run {
         apply_force_state_reset(&cwd, &opts)?;
     }
-    // The pnpmfiles this install will run, resolved once here because
-    // the `preResolution` gate below needs them before the settings
-    // context exists. Re-derived (not threaded) at the hook call site,
-    // which has the shared workspace config; both use the same
-    // `ordered_paths(global, local)` contract.
-    //
-    // The workspace load is not new I/O on the fast path: `hash_settings`
-    // — which `try_install_fast_path` calls a few lines down — already
-    // does `load_both` AND reads the pnpmfile's bytes to fold them into
-    // the settings hash. This reads the same warm files a second time.
-    let early_pnpmfile_paths = if opts.ignore_pnpmfile || opts.pre_resolution_hook_already_ran {
-        Vec::new()
-    } else {
-        let (ws, _) = aube_manifest::workspace::load_both(&cwd).unwrap_or_default();
-        crate::pnpmfile::ordered_paths(
-            crate::pnpmfile::detect_global(&cwd, opts.global_pnpmfile.as_deref()).as_deref(),
-            crate::pnpmfile::detect(&cwd, opts.pnpmfile.as_deref(), ws.pnpmfile_path.as_deref())
-                .as_deref(),
-        )
-    };
+    // The pnpmfiles this install will run, resolved here because the
+    // `preResolution` gate below needs them before the settings context
+    // exists, and because a named one that is missing fails the install
+    // before anything else, as in pnpm. Re-resolved at each hook call site.
+    let early_pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
+        &cwd,
+        if opts.pre_resolution_hook_already_ran {
+            Some(true)
+        } else {
+            opts.ignore_pnpmfile
+        },
+        opts.pnpmfile.as_deref(),
+        opts.global_pnpmfile.as_deref(),
+    )?
+    .ordered();
     // pnpm calls `preResolution` on every install, before it decides
     // whether the lockfile is up to date — the hook is how a pnpmfile
     // observes (and logs) the lockfile it is about to resolve against.
@@ -690,7 +698,8 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
 
     // An argumentless `update` that runs the projects' hooks is a full
     // install to pnpm, which runs them even when nothing changed.
-    let update_runs_project_hooks = opts.script_command == "update" && !opts.skip_root_lifecycle;
+    let update_runs_project_hooks =
+        opts.script_command == "update" && !opts.skip_root_lifecycle && !nested;
     let decline_fast_path =
         opts.dry_run || pre_resolution_hook_declared || update_runs_project_hooks;
     let fast_path_total = if decline_fast_path {
@@ -762,7 +771,15 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     // skips root lifecycle hooks, has no required-scripts to validate,
     // and threads through the rest of the pipeline as a manifest with
     // no direct deps would.
-    let manifest = super::load_manifest_or_default(&cwd)?;
+    let manifest_path = cwd.join("package.json");
+    let (manifest, root_read) = if manifest_path.is_file() {
+        let (manifest, read) = super::read_manifest(&manifest_path)
+            .map_err(miette::Report::new)
+            .wrap_err("failed to read package.json")?;
+        (manifest, Some(read))
+    } else {
+        (aube_manifest::PackageJson::default(), None)
+    };
     let project_name = manifest.name.as_deref().unwrap_or("(unnamed)");
 
     // Catalog discovery walks up for the workspace yaml and also pulls
@@ -808,7 +825,11 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         )
         .await?;
     }
-    if !opts.ignore_scripts {
+    // A run inside one of the project's own scripts leaves them to the run that
+    // started it. Starting them again here, as npm, pnpm, Yarn and Bun do, never
+    // ends for a `postinstall` that installs, unless the script itself stops it.
+    let scripts = super::LifecycleScripts::resolve(&settings_ctx).inside_project_script(nested);
+    if !scripts.ignored() {
         super::configure_script_settings(&cwd, &settings_ctx, Some(opts.script_command));
     }
 
@@ -899,6 +920,8 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     let is_workspace_project = workspace_plan.is_workspace_project;
     let link_all_workspace_importers = workspace_plan.link_all_workspace_importers;
     let manifests = workspace_plan.manifests;
+    let mut manifest_reads = workspace_plan.manifest_reads;
+    manifest_reads.extend(root_read.map(|read| (".".to_string(), read)));
     let ws_package_versions = workspace_plan.ws_package_versions;
     let ws_dirs = workspace_plan.ws_dirs;
     let lifecycle_manifests = workspace_plan.lifecycle_manifests;
@@ -941,14 +964,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         && !opts.dep_selection.prod_only()
         && opts.project_stages != ProjectStages::Npm
     {
-        run_dev_preinstall(
-            &cwd,
-            opts.ignore_scripts,
-            opts.dry_run,
-            lockfile_only_effective,
-            None,
-        )
-        .await?;
+        run_dev_preinstall(scripts, &cwd, opts.dry_run, lockfile_only_effective, None).await?;
     }
 
     // 1b. The root project's `preinstall`, before anything is resolved or
@@ -966,7 +982,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         .find(|(importer_path, _)| importer_path == ".")
         .filter(|_| {
             !opts.dry_run
-                && !opts.ignore_scripts
+                && scripts.project_hooks()
                 && !lockfile_only_effective
                 && !opts.skip_root_lifecycle
                 && !opts.root_preinstall_already_ran
@@ -976,6 +992,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     if let Some((_, root_manifest)) = early_root {
         let phase_start = std::time::Instant::now();
         run_importer_lifecycle(
+            scripts,
             &cwd,
             &cwd,
             ".",
@@ -1112,11 +1129,23 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     // packument is fetched. Scoped to real drift, so a steady-state install
     // keeps full reuse: a lockfile written WITH the extensions already carries
     // the extended deps, and reusing those is correct.
+    // The `pnpmfileChecksum` a reused pnpm lockfile must record: the same
+    // files and the same function the write path stamps with, so a lockfile
+    // this install writes reads back fresh.
+    let pnpmfile_checksum = crate::pnpmfile::Pnpmfiles::resolve(
+        &cwd,
+        opts.ignore_pnpmfile,
+        opts.pnpmfile.as_deref(),
+        opts.global_pnpmfile.as_deref(),
+    )?
+    .lockfile_checksum()
+    .await;
     let existing_for_resolver: Option<&aube_lockfile::LockfileGraph> = resolve::existing_graph_hint(
         lockfile_pre_parse.as_ref(),
         revalidate_release_policy,
         aube_util::engine_context().enforce_package_extensions_checksum,
         effective_package_extensions_checksum.as_deref(),
+        &pnpmfile_checksum,
     );
 
     // `preResolution` runs here — once, on every install, before any
@@ -1147,19 +1176,17 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             } else {
                 None
             };
-        let pnpmfile_paths = if opts.ignore_pnpmfile || opts.pre_resolution_hook_already_ran {
-            Vec::new()
-        } else {
-            crate::pnpmfile::ordered_paths(
-                crate::pnpmfile::detect_global(&cwd, opts.global_pnpmfile.as_deref()).as_deref(),
-                crate::pnpmfile::detect(
-                    &cwd,
-                    opts.pnpmfile.as_deref(),
-                    ws_config_shared.pnpmfile_path.as_deref(),
-                )
-                .as_deref(),
-            )
-        };
+        let pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
+            &cwd,
+            if opts.pre_resolution_hook_already_ran {
+                Some(true)
+            } else {
+                opts.ignore_pnpmfile
+            },
+            opts.pnpmfile.as_deref(),
+            opts.global_pnpmfile.as_deref(),
+        )?
+        .ordered();
         let importer_ids: Vec<String> = manifests.iter().map(|(path, _)| path.clone()).collect();
         super::run_pnpmfile_pre_resolution(
             &pnpmfile_paths,
@@ -1203,8 +1230,12 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 revalidate_release_policy,
                 effective_package_extensions_checksum: effective_package_extensions_checksum
                     .clone(),
+                pnpmfile_checksum: &pnpmfile_checksum,
                 package_extensions: &dependency_policy.package_extensions,
                 member_lockfiles,
+                read_manifest: &|path: &std::path::Path| {
+                    aube_manifest::PackageJson::from_path(path).ok()
+                },
             })? {
                 Ok(_) => {}
                 Err(aube_lockfile::Error::NotFound(_)) => {
@@ -1246,12 +1277,12 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             has_workspace,
             is_workspace_project,
             ignore_pnpmfile: opts.ignore_pnpmfile,
+            pnpmfile_checksum: &pnpmfile_checksum,
             network_mode: opts.network_mode,
             global_pnpmfile: opts.global_pnpmfile.as_deref(),
             pnpmfile: opts.pnpmfile.as_deref(),
             minimum_release_age_override: opts.minimum_release_age_override,
             ws_package_versions: &ws_package_versions,
-            ignore_scripts: opts.ignore_scripts,
             write_lockfile: !opts.dry_run,
             prog_ref,
         })
@@ -1259,13 +1290,13 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         return Ok(());
     }
 
-    let planned_gvs =
+    let requested_gvs =
         gvs::planned_global_virtual_store(use_global_virtual_store_override, &opts.env_snapshot);
     // The mode-change check must compare the existing `.aube/` tree against
     // what the linker will *actually* write, not the raw requested mode:
     // the linker forces per-project materialization when the hidden hoist
     // tree is on (`hoist=true`, the default) or the layout is `hoisted`.
-    // Predicting the raw `planned_gvs` instead made every non-fast-path
+    // Predicting the raw request instead made every non-fast-path
     // install on a default project see a spurious `disabled → enabled`
     // transition and wipe `node_modules` (issue #71). `resolve_node_linker`
     // is the same resolver the link phase uses, so the two stay in lockstep.
@@ -1295,11 +1326,13 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     )?;
     // Resolve the (symlink-vs-disk × hidden-tree) materialization once, soundly:
     // the illegal shared-store-with-hidden-tree state is unrepresentable. Feeds
-    // the mode-change reset, the prewarm, and (under the embedder profile) the
-    // link phase, so all act on the same values (issue #71 lockstep).
+    // the mode-change reset, the prewarm, the link phase and everything finalize
+    // records, so all act on the same values (issue #71 lockstep). The request
+    // (`requested_gvs`) is not passed on: a record of it describes a layout the
+    // linker may not have built.
     let materialization = gvs::Materialization::resolve(
         aube_util::embedder().gvs_over_default_hoist,
-        planned_gvs,
+        requested_gvs,
         resolved_hoist,
         hoist_explicit,
         resolved_node_linker,
@@ -1316,15 +1349,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     let optional_peer_hoist = (effective_gvs && resolved_hoist).then(|| {
         aube_linker::NamePatterns::new(&aube_settings::resolved::hoist_pattern(&settings_ctx))
     });
-    // Under the `gvs_over_default_hoist` embedder profile, hand the pre-folded
-    // materialization to the link phase so the linker's own
-    // `use_global_virtual_store && hoist` fallback is never reached. `None` on
-    // standalone aube's default path — the link phase resolves hoist itself and
-    // passes the raw override, and the linker re-derives, byte-for-byte unchanged.
-    let gvs_hoist_decision = aube_util::embedder()
-        .gvs_over_default_hoist
-        .then_some(materialization);
-    // `effective_gvs`, not the raw `planned_gvs`: the callee only compares its
+    // `effective_gvs`, not the raw `requested_gvs`: the callee only compares its
     // argument against the on-disk tree, so passing the raw request is what
     // produced the spurious `disabled → enabled` wipe (#71). The reset itself
     // waits until just before the link phase (#841).
@@ -1352,7 +1377,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     // 3. Parse or resolve lockfile, streaming tarball fetches during resolution
     let phase_start = std::time::Instant::now();
     let store = std::sync::Arc::new(super::open_store_with_ctx(&cwd, &settings_ctx)?);
-    let _gvs_lock = planned_gvs
+    let _gvs_lock = requested_gvs
         .then(|| super::gvs_registry::lock_for_install(&store.virtual_store_dir()))
         .transpose()?;
     // Pre-create all 256 two-char shard directories in the CAS root.
@@ -1433,6 +1458,11 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         eprintln!("Waiting for a store prune to finish...");
     });
 
+    // What the drift check and the resolver read of each directory an npm
+    // lockfile links: the state records the read the lockfile was made from.
+    let drift_reads = crate::state::ManifestLog::default();
+    let resolver_reads = crate::state::ManifestLog::default();
+    let read_for_drift = |path: &std::path::Path| drift_reads.read(path);
     let lockfile_result = resolve::select_lockfile_result(resolve::SelectLockfileInput {
         lockfile_enabled,
         mode,
@@ -1448,8 +1478,10 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         lockfile_pre_parse: lockfile_pre_parse.as_ref(),
         revalidate_release_policy,
         effective_package_extensions_checksum,
+        pnpmfile_checksum: &pnpmfile_checksum,
         package_extensions: &dependency_policy.package_extensions,
         member_lockfiles,
+        read_manifest: &read_for_drift,
     })?;
     let local_drift_accepted = matches!(mode, FrozenMode::Frozen)
         && lockfile_result.as_ref().is_ok_and(|(graph, kind)| {
@@ -1462,6 +1494,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     manifests: &manifests,
                     ws_config: &ws_config_shared,
                     package_extensions: &dependency_policy.package_extensions,
+                    read_manifest: &read_for_drift,
                 },
             )
         });
@@ -1489,10 +1522,10 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     // frozen-lockfile path or when the prewarm short-circuits.
     let mut prewarm_graph_hashes: Option<std::sync::Arc<aube_lockfile::graph_hash::GraphHashes>> =
         None;
-    // Whether the post-resolve OSV routing actually covered this
-    // install (assigned by both branches below). Input to the
-    // `defaultTrust` floor.
-    let osv_gate_active;
+    // What the post-resolve OSV routing established about this install's
+    // graph (assigned by both branches below). Input to the `defaultTrust`
+    // floor.
+    let osv_verdict;
     // Whether this install's graph inherits resolution-time vetting
     // from an unchanged lockfile (frozen install / `aube ci` /
     // teammate clone, or a re-resolve that reproduced the locked
@@ -1516,6 +1549,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     // unavailable must not leave state that lets the next (online) install
     // report "already up to date" without it.
     let mut offline_skipped_optional = false;
+    let advisory_vetting_owed = crate::state::read_state_advisory_vetting_owed(&cwd);
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok((mut graph, kind)) => {
             // Under `sharedWorkspaceLockfile=false` the project's own
@@ -1530,6 +1564,41 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             if !shared_workspace_lockfile && has_workspace {
                 let _ = merge_member_lockfile_graphs(&cwd, &mut graph, &manifests);
             }
+            // What a classic yarn.lock lacks is resolved, with the resolver this
+            // install would use; the graph as locked comes back when anything
+            // was, so the new picks are vetted as a fresh resolve's are.
+            let as_locked = if kind == aube_lockfile::LockfileKind::Yarn {
+                resolve::fill_yarn_classic_holes(&mut graph, &manifest, || {
+                    Ok(configure_resolver(
+                        aube_resolver::Resolver::new(std::sync::Arc::new(
+                            make_client(&cwd).with_network_mode(opts.network_mode),
+                        )),
+                        &cwd,
+                        &manifest,
+                        ResolverConfigInputs {
+                            settings_ctx: &settings_ctx,
+                            workspace_config: &ws_config_shared,
+                            workspace_catalogs: &workspace_catalogs,
+                            named_registries: &named_registries,
+                            minimum_release_age_override: opts.minimum_release_age_override,
+                            // Nothing is written, so no platform widening.
+                            target_lockfile_kind: None,
+                            dependency_policy: dependency_policy.clone(),
+                            cache_full_packuments: true,
+                        },
+                        None,
+                    ))
+                })
+                .await?
+            } else {
+                None
+            };
+            let provenance = default_trust::Provenance::of(
+                &cwd,
+                as_locked.as_ref(),
+                &graph,
+                advisory_vetting_owed,
+            );
             let mut missing = std::collections::BTreeSet::new();
             if !kind.records_package_metadata() {
                 missing = resolve::fill_package_metadata_before_fetch(
@@ -1615,7 +1684,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     /*already_linked_shortcut=*/ None,
                     /*force_index_dep_paths=*/ &Default::default(),
                     virtual_store_dir_max_length,
-                    opts.ignore_scripts,
+                    scripts,
                     network_concurrency_setting,
                     verify_store_integrity_setting,
                     strict_store_integrity_setting,
@@ -1623,11 +1692,24 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     opts.git_prepare_depth,
                     inherited_build_policy_for_git_prepare.clone(),
                     resolve_git_shallow_hosts(&settings_ctx),
+                    aube_settings::resolved::deploy_all_files(&settings_ctx),
                 )
                 .await?;
                 prefetched += fetched;
                 resolve::fill_package_metadata_from_disk(&mut graph, &store, &cwd);
             };
+            // A fill's picks go to the scanner a fresh resolve would run, with
+            // the graph the install links: the peer pass above can select a
+            // provider the locked edges alone never reach.
+            if as_locked.is_some() {
+                let scanner =
+                    super::with_settings_ctx(&cwd, aube_settings::resolved::security_scanner);
+                if !scanner.is_empty() {
+                    let scanner_packages =
+                        super::security_scanner::resolved_packages_for_scanner(&graph);
+                    super::security_scanner::run_scanner(&scanner, &cwd, &scanner_packages).await?;
+                }
+            }
             // The lockfile is the trust boundary: trustPolicy is enforced when
             // a version is selected, then the recorded version is trusted on
             // frozen and reused-lockfile installs. Re-fetching publishing
@@ -1687,7 +1769,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             //
             // Scheduling: the gate is fired as a concurrent task that
             // overlaps the tarball-download phase below, then `await`ed
-            // at line `lock_osv_gate_active = …` BEFORE any build /
+            // at line `osv_verdict = …` BEFORE any build /
             // lifecycle script runs (those live in
             // `run_finalize_phase`, well after fetch + link). The set
             // of packages queried and the gating decision are
@@ -1701,6 +1783,8 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             let lock_osv_cwd = cwd.clone();
             let lock_osv_graph = graph.clone();
             let lock_osv_transitive_check = opts.osv_transitive_check;
+            let lock_osv_network_mode = opts.network_mode;
+            let lock_fresh_resolution = provenance.fresh_resolution;
             // Single-task `JoinSet` (abort-on-drop): a few fallible `?`
             // sites sit between here and the gate `await` below
             // (link-strategy / patch loading, the fetch). If any
@@ -1709,13 +1793,15 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             // it doesn't keep doing network I/O post-error. On the
             // normal path the verdict is consumed via `join_next()`
             // below, strictly before any build / lifecycle script.
-            let mut lock_osv_set: tokio::task::JoinSet<miette::Result<bool>> =
+            let mut lock_osv_set: tokio::task::JoinSet<miette::Result<AdvisoryVerdict>> =
                 tokio::task::JoinSet::new();
             lock_osv_set.spawn(async move {
                 super::add_supply_chain::run_post_resolve_osv_routing(
                     &lock_osv_cwd,
                     &lock_osv_graph,
-                    /*fresh_resolution=*/ false,
+                    lock_osv_network_mode,
+                    aube_store::dirs::cache_dir().as_deref(),
+                    lock_fresh_resolution,
                     lock_osv_transitive_check,
                     osv_settings.advisory_check,
                     osv_settings.advisory_check_on_install,
@@ -1724,14 +1810,14 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 )
                 .await
             });
-            // Graph came straight from the lockfile (frozen reinstall /
-            // `aube ci` / clone) — it carries the advisory + cooling
-            // vetting performed when the lockfile was written, so the
-            // `defaultTrust` floor inherits it rather than requiring a
-            // (correctly skipped) per-install OSV run.
-            lockfile_vetted = true;
-            // Nothing was re-resolved, so every pick is inherited.
-            inherited_picks = default_trust::InheritedPicks::All;
+            // A graph straight from the lockfile (frozen reinstall /
+            // `aube ci` / clone) carries the advisory + cooling vetting
+            // performed when the lockfile was written, so the `defaultTrust`
+            // floor inherits it rather than requiring a (correctly skipped)
+            // per-install OSV run. Picks a fill resolved do not, nor a
+            // lockfile whose writer's check was owed.
+            lockfile_vetted = provenance.lockfile_vetted;
+            inherited_picks = provenance.inherited_picks;
 
             // Check index cache, fetch missing tarballs. Tarball client
             // is lazy because eager construction costs ~20ms even when
@@ -1747,7 +1833,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
 
             let lock_node_version = crate::engines::build_node_version();
             let lock_build_policy = std::sync::Arc::new(build_policy.clone());
-            let lock_strategy = resolve_link_strategy(&cwd, &settings_ctx, planned_gvs)?;
+            let lock_strategy = resolve_link_strategy(&cwd, &settings_ctx, effective_gvs)?;
             let (lock_patches, lock_patch_hashes) =
                 crate::patches::load_patches_for_linker(&cwd, &graph)?;
             let (lock_supported_architectures, lock_ignored_optional) =
@@ -1796,7 +1882,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 lock_prewarm_inputs,
                 lock_materialize_rx,
             );
-            let lock_project_local_dep_paths = if planned_gvs {
+            let lock_project_local_dep_paths = if effective_gvs {
                 gvs::legacy_vite_project_local_closure(&graph)
             } else {
                 Default::default()
@@ -1836,7 +1922,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 .then_some(&lock_virtual_store_plan),
                 &lock_project_local_dep_paths,
                 virtual_store_dir_max_length,
-                opts.ignore_scripts,
+                scripts,
                 network_concurrency_setting,
                 verify_store_integrity_setting,
                 strict_store_integrity_setting,
@@ -1844,6 +1930,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 opts.git_prepare_depth,
                 inherited_build_policy_for_git_prepare.clone(),
                 resolve_git_shallow_hosts(&settings_ctx),
+                aube_settings::resolved::deploy_all_files(&settings_ctx),
             )
             .await;
             // Don't abort the materializer on fetch err: the failing
@@ -1881,7 +1968,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             // instead of serializing ahead of them. `join_next()` is
             // `Some` (exactly one spawned task); inner `?` = OSV finding
             // / required-check failure, outer `?` = task-join panic.
-            osv_gate_active = match lock_osv_set.join_next().await {
+            osv_verdict = match lock_osv_set.join_next().await {
                 Some(joined) => joined.into_diagnostic()??,
                 None => unreachable!("OSV JoinSet had exactly one spawned task"),
             };
@@ -1969,20 +2056,13 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             let stream_capacity = fetch_network_concurrency.saturating_mul(16).max(1024);
             let (resolver, mut resolved_rx) =
                 aube_resolver::Resolver::with_stream_capacity(client, stream_capacity);
-            let pnpmfile_paths = if opts.ignore_pnpmfile {
-                Vec::new()
-            } else {
-                crate::pnpmfile::ordered_paths(
-                    crate::pnpmfile::detect_global(&cwd, opts.global_pnpmfile.as_deref())
-                        .as_deref(),
-                    crate::pnpmfile::detect(
-                        &cwd,
-                        opts.pnpmfile.as_deref(),
-                        ws_config_shared.pnpmfile_path.as_deref(),
-                    )
-                    .as_deref(),
-                )
-            };
+            let pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
+                &cwd,
+                opts.ignore_pnpmfile,
+                opts.pnpmfile.as_deref(),
+                opts.global_pnpmfile.as_deref(),
+            )?
+            .ordered();
             // `preResolution` already ran, up where every install path
             // passes through it. Only the `readPackage` host is started
             // here, because it belongs to the resolve that follows.
@@ -2014,11 +2094,13 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                     target_lockfile_kind: lockfile_enabled.then_some(write_kind),
                     dependency_policy: dependency_policy.clone(),
                     cache_full_packuments: true,
-                    ignore_scripts: opts.ignore_scripts,
                 },
                 read_package_hook,
             )
-            .with_keep_importer_pins(matches!(mode, FrozenMode::Fix));
+            .with_linked_manifest_reader({
+                let reads = resolver_reads.clone();
+                std::sync::Arc::new(move |path: &std::path::Path| reads.read(path))
+            });
 
             // Spawn the tarball fetch coordinator — it starts fetching as
             // packages arrive from the resolver, overlapping network I/O.
@@ -2032,13 +2114,20 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             let fetch_progress = prog.clone();
             let fetch_project_root = cwd.clone();
             let fetch_local_client = tarball_client.clone();
-            let fetch_ignore_scripts = opts.ignore_scripts;
             let fetch_git_prepare_depth = opts.git_prepare_depth;
             let fetch_inherited_build_policy = inherited_build_policy_for_git_prepare.clone();
             let fetch_verify_integrity = verify_store_integrity_setting;
             let fetch_strict_integrity = strict_store_integrity_setting;
             let fetch_strict_pkg_content_check = strict_store_pkg_content_check_setting;
+            let fetch_locked_without_integrity: std::collections::HashSet<String> =
+                existing_for_resolver
+                    .into_iter()
+                    .flat_map(|graph| graph.packages.values())
+                    .filter(|pkg| pkg.integrity.is_none())
+                    .map(|pkg| format!("{}@{}", pkg.registry_name(), pkg.version))
+                    .collect();
             let fetch_git_shallow_hosts = resolve_git_shallow_hosts(&settings_ctx);
+            let fetch_deploy_all_files = aube_settings::resolved::deploy_all_files(&settings_ctx);
             // Host-side platform filter for the streaming fetch. The
             // resolver widens its graph filter for aube-lock.yaml so
             // the committed lockfile carries native optionals for every
@@ -2227,10 +2316,11 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                             &fetch_project_root,
                             local,
                             Some(&fetch_local_client),
-                            fetch_ignore_scripts,
+                            scripts,
                             fetch_git_prepare_depth,
                             fetch_inherited_build_policy.clone(),
                             &fetch_git_shallow_hosts,
+                            fetch_deploy_all_files,
                             &pkg.name,
                             &pkg.version,
                         )
@@ -2328,6 +2418,15 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                         .map(|p| p.start_fetch(&pkg.name, &pkg.version));
                     let bytes_progress = fetch_progress.clone();
 
+                    // A package the resolve kept from the lockfile has the
+                    // lockfile's integrity, or none when the lockfile has none.
+                    let integrity_source = if fetch_locked_without_integrity
+                        .contains(&format!("{pkg_registry_name}@{}", pkg.version))
+                    {
+                        lifecycle::IntegritySource::Lockfile
+                    } else {
+                        lifecycle::IntegritySource::Registry
+                    };
                     handles.spawn(crate::dep_chain::scope_current(async move {
                         let _row = row;
                         let _diag_tar = aube_util::diag::Span::new(aube_util::diag::Category::Fetch, "tarball")
@@ -2375,6 +2474,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                                 &pkg_registry_name,
                                 &pkg_version,
                                 integrity.as_deref(),
+                                integrity_source,
                                 fetch_verify_integrity,
                                 fetch_strict_integrity,
                                 fetch_strict_pkg_content_check,
@@ -2481,6 +2581,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                             pkg_registry_name.clone(),
                             pkg_version.clone(),
                             integrity.clone(),
+                            integrity_source,
                             fetch_verify_integrity,
                             fetch_strict_integrity,
                             fetch_strict_pkg_content_check,
@@ -2633,14 +2734,14 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             // scanner so a confirmed-malicious advisory aborts
             // without spawning the scanner.
             let prior_lockfile = lockfile_pre_parse.as_ref().map(|(g, _)| g);
-            let fresh_resolution =
-                super::add_supply_chain::lockfile_has_new_picks(&cwd, prior_lockfile, &graph);
-            // Computed here, while `prior_lockfile` is still borrowed.
-            // `fresh_resolution` collapses this to one bit for the
-            // advisory gate; the cooling-window waiver needs the
-            // per-package answer, because an `aube add` graph is a
-            // mixture and the bit says only that a mixture exists.
-            inherited_picks = default_trust::InheritedPicks::from_prior(prior_lockfile);
+            let provenance = default_trust::Provenance::resolved(
+                &cwd,
+                prior_lockfile,
+                &graph,
+                advisory_vetting_owed,
+            );
+            let fresh_resolution = provenance.fresh_resolution;
+            inherited_picks = provenance.inherited_picks;
             let osv_settings = resolve_osv_routing_settings(&cwd);
             // Fire the OSV gate as a concurrent task that overlaps the
             // tail of the in-flight tarball downloads (`fetch_handle`,
@@ -2656,6 +2757,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             let fresh_osv_cwd = cwd.clone();
             let fresh_osv_graph = graph.clone();
             let fresh_osv_transitive_check = opts.osv_transitive_check;
+            let fresh_osv_network_mode = opts.network_mode;
             // Single-task `JoinSet` rather than a bare `tokio::spawn`
             // so the OSV probe is aborted-on-drop: between here and the
             // gate `await` below sit several fallible `?` sites (the
@@ -2665,12 +2767,14 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             // drop cancels the in-flight probe so no detached task keeps
             // doing network I/O after the CLI has errored. The verdict
             // is consumed via `join_next()` on the success path below.
-            let mut fresh_osv_set: tokio::task::JoinSet<miette::Result<bool>> =
+            let mut fresh_osv_set: tokio::task::JoinSet<miette::Result<AdvisoryVerdict>> =
                 tokio::task::JoinSet::new();
             fresh_osv_set.spawn(async move {
                 super::add_supply_chain::run_post_resolve_osv_routing(
                     &fresh_osv_cwd,
                     &fresh_osv_graph,
+                    fresh_osv_network_mode,
+                    aube_store::dirs::cache_dir().as_deref(),
                     fresh_resolution,
                     fresh_osv_transitive_check,
                     osv_settings.advisory_check,
@@ -2680,12 +2784,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 )
                 .await
             });
-            // The resolver ran, but when it reproduced the locked picks
-            // (`fresh_resolution == false`) the graph still matches what
-            // the lockfile vetted, so the floor may inherit that vetting.
-            // A graph with new picks is covered by this install's OSV
-            // gate (live path) instead, not by inheritance.
-            lockfile_vetted = !fresh_resolution;
+            lockfile_vetted = provenance.lockfile_vetted;
 
             // Bun-compatible security scanner runs against the
             // *resolved* graph — full transitive set with concrete
@@ -2732,7 +2831,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 &link_scope,
                 false,
             )?);
-            let materialize_strategy = resolve_link_strategy(&cwd, &settings_ctx, planned_gvs)?;
+            let materialize_strategy = resolve_link_strategy(&cwd, &settings_ctx, effective_gvs)?;
             let (materialize_patches, materialize_patch_hashes) =
                 crate::patches::load_patches_for_linker(&cwd, &graph)?;
             let (prewarm_supported_architectures, prewarm_ignored_optional) =
@@ -2809,7 +2908,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             // `join_next()` Option is `Some` (we spawned exactly one
             // task); inner `?` surfaces an OSV finding / required-check
             // failure, outer `?` a task-join panic.
-            osv_gate_active = match fresh_osv_set.join_next().await {
+            osv_verdict = match fresh_osv_set.join_next().await {
                 Some(joined) => joined.into_diagnostic()??,
                 None => unreachable!("OSV JoinSet had exactly one spawned task"),
             };
@@ -2920,21 +3019,18 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 // the written lockfile carries the same drift markers pnpm
                 // would. Resolve the local pnpmfile here where `opts` /
                 // `ws_config_shared` live; the helper skips non-pnpm formats.
-                let local_pnpmfile = if opts.ignore_pnpmfile {
-                    None
-                } else {
-                    crate::pnpmfile::detect(
-                        &cwd,
-                        opts.pnpmfile.as_deref(),
-                        ws_config_shared.pnpmfile_path.as_deref(),
-                    )
-                };
+                let pnpmfiles = crate::pnpmfile::Pnpmfiles::resolve(
+                    &cwd,
+                    opts.ignore_pnpmfile,
+                    opts.pnpmfile.as_deref(),
+                    opts.global_pnpmfile.as_deref(),
+                )?;
                 settings::stamp_pnpm_config_checksums(
                     &mut graph,
                     write_kind,
                     &manifest,
                     &settings_ctx,
-                    local_pnpmfile.as_deref(),
+                    &pnpmfiles,
                 )
                 .await;
                 // Annotate the full (pre-host-filter) graph with pnpm-parity
@@ -3106,7 +3202,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                 let catchup_start = std::time::Instant::now();
                 let cwd_for_catchup_client = cwd.clone();
                 let catchup_network_mode = opts.network_mode;
-                let project_local_dep_paths = if planned_gvs {
+                let project_local_dep_paths = if effective_gvs {
                     gvs::legacy_vite_project_local_closure(&graph)
                 } else {
                     Default::default()
@@ -3136,7 +3232,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                         .then_some(&materialize_virtual_store_plan),
                         &project_local_dep_paths,
                         virtual_store_dir_max_length,
-                        opts.ignore_scripts,
+                        scripts,
                         network_concurrency_setting,
                         verify_store_integrity_setting,
                         strict_store_integrity_setting,
@@ -3144,6 +3240,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                         opts.git_prepare_depth,
                         inherited_build_policy_for_git_prepare.clone(),
                         resolve_git_shallow_hosts(&settings_ctx),
+                        aube_settings::resolved::deploy_all_files(&settings_ctx),
                     )
                     .await?;
                 if !catchup_integrities.is_empty() {
@@ -3322,7 +3419,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     let default_trust_floor = default_trust::DefaultTrustFloor::from_settings(
         &settings_ctx,
         opts.minimum_release_age_override,
-        osv_gate_active,
+        osv_verdict == AdvisoryVerdict::Vetted,
         lockfile_vetted,
         inherited_picks,
     );
@@ -3331,6 +3428,9 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     if let Some(reset) = pending_mode_reset {
         reset.reset(&[store.store_v1_dir(), store.virtual_store_dir()])?;
     }
+    let tree_change = crate::state::TreeChange::begin(&cwd)
+        .into_diagnostic()
+        .wrap_err("failed to mark the install as unfinished")?;
     crate::state::remove_linked_graph(&cwd);
     let link::LinkPhaseOutput {
         stats,
@@ -3342,6 +3442,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         managed_bin_links,
     } = link::run_link_phase(link::LinkPhaseInput {
         cwd: &cwd,
+        after_unfinished: tree_change.after_unfinished(),
         register_in_store: opts.register_in_store,
         settings_ctx: &settings_ctx,
         store: store.as_ref(),
@@ -3358,13 +3459,11 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         modules_dir_name: &modules_dir_name,
         virtual_store_dir_max_length,
         link_concurrency_setting,
-        use_global_virtual_store_override,
-        planned_gvs,
-        gvs_hoist_decision,
+        materialization,
         has_workspace,
         dep_selection_filtered: opts.dep_selection.is_filtered(),
         workspace_filter_empty: opts.workspace_filter.is_empty(),
-        ignore_scripts: opts.ignore_scripts,
+        ignore_scripts: scripts.ignored(),
         floor_may_allow_any: default_trust_floor.may_allow_any(),
         prog_ref,
         phase_timings: &mut phase_timings,
@@ -3383,14 +3482,23 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
     {
         sync_package_manager_pin(&lockfile_dir, opts.network_mode).await;
     }
+    for linked in graph.file_link_importers() {
+        let path = cwd.join(linked).join("package.json");
+        if let Some(read) = resolver_reads.get(&path).or_else(|| drift_reads.get(&path)) {
+            manifest_reads.entry(linked.to_string()).or_insert(read);
+        }
+    }
     let finalized = finalize::run_finalize_phase(finalize::FinalizePhaseInput {
         cwd: &cwd,
+        tree_change,
+        nested,
         settings_ctx: &settings_ctx,
         store: store.as_ref(),
         graph: &graph,
         graph_for_link: &graph_for_link,
         ws_dirs: &ws_dirs,
         manifests: &manifests,
+        manifest_reads: &manifest_reads,
         manifest: &manifest,
         lifecycle_manifests: &lifecycle_manifests,
         project_hook_importers: &project_hook_importers,
@@ -3405,7 +3513,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         managed_bin_links: &managed_bin_links,
         node_linker,
         has_workspace,
-        planned_gvs,
+        shared_store: effective_gvs,
         virtual_store_only,
         current_leaf_hashes,
         current_subtree_hashes,
@@ -3418,7 +3526,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
         side_effects_cache_setting,
         side_effects_cache_readonly_setting,
         strict_dep_builds_setting,
-        ignore_scripts: opts.ignore_scripts,
+        scripts,
         skip_root_lifecycle: opts.skip_root_lifecycle,
         npm_link_lifecycle: settings::links_file_directories(
             lockfile_enabled.then_some(write_kind),
@@ -3429,6 +3537,8 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
             &relinked_importers,
         ),
         local_drift_accepted,
+        // A check that could not run, over picks no vetting was inherited for.
+        advisory_vetting_owed: osv_verdict == AdvisoryVerdict::Owed && !lockfile_vetted,
         dep_selection: opts.dep_selection,
         cli_flags: &opts.cli_flags,
         cached_count,
@@ -3722,13 +3832,13 @@ fn has_explicit_store_dir_override(cli_flags: &[(String, String)]) -> bool {
 /// Kept as a command-level boundary because `update` resolves before chaining
 /// into the install pipeline and must invoke the same hook before its resolver.
 pub(crate) async fn run_dev_preinstall(
+    scripts: super::LifecycleScripts,
     project_dir: &std::path::Path,
-    ignore_scripts: bool,
     dry_run: bool,
     lockfile_only: bool,
     initialize_environment_for: Option<&str>,
 ) -> miette::Result<()> {
-    if ignore_scripts || dry_run || lockfile_only {
+    if !scripts.project_hooks() || dry_run || lockfile_only {
         return Ok(());
     }
     let root_dir =
@@ -3740,6 +3850,7 @@ pub(crate) async fn run_dev_preinstall(
     let root_manifest = super::load_manifest_or_default(&root_dir)?;
     let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&root_dir);
     run_root_lifecycle_script(
+        scripts,
         &root_dir,
         &modules_dir_name,
         &root_manifest,
@@ -3752,12 +3863,12 @@ pub(crate) async fn run_dev_preinstall(
 /// lockfile itself before chaining an install (`update`). pnpm runs it
 /// before resolution, so a failing guard leaves the lockfile untouched.
 pub(crate) async fn run_root_preinstall(
+    scripts: super::LifecycleScripts,
     project_dir: &std::path::Path,
-    ignore_scripts: bool,
     lockfile_only: bool,
     command: &str,
 ) -> miette::Result<()> {
-    if ignore_scripts || lockfile_only {
+    if !scripts.project_hooks() || lockfile_only {
         return Ok(());
     }
     let root_dir =
@@ -3774,6 +3885,7 @@ pub(crate) async fn run_root_preinstall(
     super::configure_script_settings_for_cwd(&root_dir, Some(command))?;
     let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&root_dir);
     run_importer_lifecycle(
+        scripts,
         &root_dir,
         &root_dir,
         ".",

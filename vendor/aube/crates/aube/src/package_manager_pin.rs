@@ -357,7 +357,9 @@ pub async fn record_pnpm_env_lockfile(
     .into_diagnostic()?;
     let main = aube_lockfile::pnpm::split_env_document(&content).1;
     let combined = aube_lockfile::pnpm::compose_with_env_document(&env, main);
-    aube_util::fs_atomic::atomic_write(&lockfile_path, combined.as_bytes())
+    // As pnpm writes its lockfile: all of it or, when the rename is refused,
+    // nothing (`LockfileKind::written_in_place_when_rename_refused`).
+    aube_util::fs_atomic::atomic_write_or_fail(&lockfile_path, combined.as_bytes())
         .into_diagnostic()
         .wrap_err_with(|| format!("write {}", lockfile_path.display()))?;
     Ok(Some(version))

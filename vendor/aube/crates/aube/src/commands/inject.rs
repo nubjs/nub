@@ -72,8 +72,9 @@ pub(crate) fn apply_injected(
     let name_to_importer: BTreeMap<String, String> = ws_dirs
         .iter()
         .filter_map(|(name, dir)| {
-            let rel = dir.strip_prefix(root_dir).ok()?;
-            Some((name.clone(), rel.to_string_lossy().into_owned()))
+            dir.strip_prefix(root_dir).ok()?;
+            let importer = super::workspace_importer_path(root_dir, dir).ok()?;
+            Some((name.clone(), importer))
         })
         .collect();
 
