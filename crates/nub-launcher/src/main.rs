@@ -518,7 +518,7 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // spawn — job-object grouping, signal relay, status forwarding — stays.
     #[cfg(not(unix))]
     {
-        let status = spawn::status_forwarding_signals(&mut cmd)
+        let status = spawn::status_forwarding_signals(&mut cmd, spawn::Reach::Child)
             .map_err(|error| node_spawn_error(&node_path, base.as_deref(), error));
         phase("node exited");
         status

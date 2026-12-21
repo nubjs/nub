@@ -295,5 +295,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
 ] }
 
+[target.'cfg(windows)'.dev-dependencies]
+# Process handles and Ctrl+Break for tests/one_process_windows.rs.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
 [lints]
 workspace = true

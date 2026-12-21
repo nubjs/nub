@@ -26,3 +26,5 @@ pub fn verify_or_heal_embedded_runtime_tree(dir: &std::path::Path) -> bool {
 pub mod spawn;
 pub mod vendored_runtime;
 pub mod version;
+#[cfg(windows)]
+mod windows_child;
