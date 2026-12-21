@@ -144,10 +144,9 @@ pub fn find_workspace_packages_with_options(
         for expanded in expand_braces(pattern) {
             validate_workspace_pattern(&definition_path, &expanded, options.boundary)?;
             if negated {
-                neg_matchers.push(
-                    member_glob(&expanded)
-                        .map_err(|e| Error::Parse(definition_path.clone(), e.to_string()))?,
-                );
+                let matcher = member_glob(&expanded)
+                    .map_err(|e| Error::Parse(definition_path.clone(), e.to_string()))?;
+                neg_matchers.push((matcher, expanded));
             } else {
                 positives.push(expanded);
             }
@@ -165,17 +164,12 @@ pub fn find_workspace_packages_with_options(
     let mut packages = Vec::new();
     for pattern in &positives {
         for pkg_dir in expand_workspace_pattern(project_dir, &definition_path, pattern)? {
-            // `pathdiff` produces the as-written-from-`project_dir`
-            // form (`../sibling` for parent-tree matches), which is
-            // what the negation matcher was compiled against. Falling
-            // back to the absolute path for unrelated trees is fine
-            // since the matchers are anchored against the relative
-            // form and won't match an absolute path.
-            let rel = relative_key(&pkg_dir, project_dir);
-            if neg_matchers
-                .iter()
-                .any(|m| member_glob_matches(m, &rel, true))
-            {
+            // Each negation matches in its own frame: `../sibling` as written
+            // from `project_dir` for a relative one, the absolute path for an
+            // absolute one.
+            if neg_matchers.iter().any(|(matcher, negation)| {
+                member_glob_matches(matcher, &member_key(&pkg_dir, project_dir, negation), true)
+            }) {
                 continue;
             }
             let package_path = if let Some(confined_root) = &confined_root {
@@ -241,9 +235,9 @@ fn validate_workspace_pattern(
 /// source of truth, so the reader matches against them here rather than
 /// guessing from the lockfile.
 ///
-/// Matches as the discovery walk does, through [`member_glob`]: braces expand
-/// first, a `!` prefix negates, and a match needs some positive pattern and no
-/// negative one.
+/// Matches as the discovery walk does for `package.json` patterns, through
+/// [`member_glob`]: braces expand first, a `!` prefix negates, and a match
+/// needs some positive pattern and no negative one.
 pub fn matches_member_patterns(path: &str, patterns: &[String]) -> bool {
     // Both discovery branches skip `node_modules` outright, so no path
     // under one is ever a member however well it matches.
@@ -252,6 +246,7 @@ pub fn matches_member_patterns(path: &str, patterns: &[String]) -> bool {
     }
     let mut matched = false;
     for raw in patterns {
+        let raw = npm_member_pattern(raw);
         let (negated, pattern) = raw
             .strip_prefix('!')
             .map_or((false, raw.as_str()), |p| (true, p));
@@ -323,7 +318,12 @@ fn relative_key(dir: &Path, project_dir: &Path) -> String {
 /// deliberately reaches OUTSIDE the project, and the walk renders what it
 /// finds there as `../sibling`. Collapsing the first and preserving the
 /// second is what keeps both answers right.
+///
+/// A leading `/` survives too: pnpm reads an absolute pattern as the
+/// directories at that absolute path, wherever the workspace root is.
+/// npm's `package.json` patterns lose it first ([`npm_member_pattern`]).
 fn normalize_member_pattern(pattern: &str) -> String {
+    let absolute = pattern.starts_with('/');
     let mut components: Vec<&str> = Vec::new();
     for component in pattern.split('/') {
         match component {
@@ -334,7 +334,22 @@ fn normalize_member_pattern(pattern: &str) -> String {
             other => components.push(other),
         }
     }
-    components.join("/")
+    let joined = components.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+/// `dir` in the frame `pattern` is written in: its absolute path for an
+/// absolute pattern, else as written from `project_dir`.
+fn member_key(dir: &Path, project_dir: &Path, pattern: &str) -> String {
+    if Path::new(pattern).is_absolute() {
+        normalize_member_pattern(&dir.to_string_lossy().replace('\\', "/"))
+    } else {
+        relative_key(dir, project_dir)
+    }
 }
 
 fn expand_braces(pattern: &str) -> Vec<String> {
@@ -400,9 +415,8 @@ fn expand_workspace_pattern(
 
     // The project root is never a member through a pattern.
     let is_member = |dir: &Path| {
-        let rel = relative_key(dir, project_dir);
-        !rel.is_empty()
-            && member_glob_matches(&matcher, &rel, false)
+        !relative_key(dir, project_dir).is_empty()
+            && member_glob_matches(&matcher, &member_key(dir, project_dir, &pattern), false)
             && dir.join("package.json").is_file()
     };
     let root = workspace_pattern_root(project_dir, &pattern);
@@ -495,11 +509,8 @@ fn workspace_pattern_root(project_dir: &Path, pattern: &str) -> PathBuf {
             }
             Component::CurDir => {}
             Component::Normal(name) => anchor.push(name),
-            // Absolute / prefix components in a workspace pattern
-            // would be a user error (`pnpm-workspace.yaml#packages`
-            // is documented as project-relative); leave them as-is
-            // so the read_dir below fails cleanly rather than
-            // silently rerooting the walk.
+            // A root or prefix component replaces the anchor, so an
+            // absolute pattern walks from its own absolute base.
             other => anchor.push(other.as_os_str()),
         }
     }
@@ -526,8 +537,17 @@ fn package_json_workspace_patterns(project_dir: &Path) -> Result<Vec<String>, Er
     Ok(pkg
         .workspaces
         .as_ref()
-        .map(|w| w.patterns().to_vec())
+        .map(|w| w.patterns().iter().map(|p| npm_member_pattern(p)).collect())
         .unwrap_or_default())
+}
+
+/// A `package.json` workspace pattern as npm reads it: `@npmcli/map-workspaces`
+/// strips a leading `/` and reads the pattern from the project root, where
+/// pnpm reads an absolute `pnpm-workspace.yaml` pattern as an absolute path.
+fn npm_member_pattern(pattern: &str) -> String {
+    let rest = pattern.trim_start_matches('!');
+    let bangs = &pattern[..pattern.len() - rest.len()];
+    format!("{bangs}{}", rest.trim_start_matches('/'))
 }
 
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
@@ -1181,6 +1201,56 @@ mod tests {
         assert!(canonical.contains(&monorepo.join("package-1")));
         assert!(canonical.contains(&monorepo.join("package-2")));
         assert!(!canonical.contains(&monorepo.join("store/excluded")));
+    }
+
+    /// pnpm reads an absolute `pnpm-workspace.yaml` pattern as an absolute
+    /// path, negations included. npm strips the leading `/` of a
+    /// `package.json` pattern and reads it from the project root.
+    #[test]
+    fn a_leading_slash_is_absolute_for_pnpm_and_root_relative_for_npm() {
+        // One root per case: `WorkspaceConfig::load` caches by project dir.
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("ext/shared");
+        for member in ["a", "b", "deep/c"] {
+            write(&shared.join(member).join("package.json"), "{}");
+        }
+        let base = shared.to_string_lossy().replace('\\', "/");
+        for (case, patterns, want) in [
+            ("star", format!("  - '{base}/*'\n"), ["a", "b"]),
+            (
+                "globstar",
+                format!("  - '{base}/**'\n  - '!{base}/b'\n"),
+                ["a", "c"],
+            ),
+        ] {
+            let root = dir.path().join(case);
+            write(&root.join("package.json"), "{}");
+            write(
+                &root.join("pnpm-workspace.yaml"),
+                &format!("packages:\n{patterns}"),
+            );
+            let found = find_workspace_packages(&root).unwrap();
+            assert_eq!(
+                names(found),
+                want.iter().map(|s| s.to_string()).collect(),
+                "{patterns}"
+            );
+        }
+
+        let root = dir.path().join("npm");
+        write(&root.join("packages/p/package.json"), "{}");
+        write(
+            &root.join("package.json"),
+            r#"{"workspaces":["/packages/*"]}"#,
+        );
+        assert_eq!(
+            names(find_workspace_packages(&root).unwrap()),
+            ["p".to_string()].into_iter().collect()
+        );
+        assert!(matches_member_patterns(
+            "packages/p",
+            &["/packages/*".to_string()]
+        ));
     }
 
     #[test]
