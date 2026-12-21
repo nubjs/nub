@@ -1091,7 +1091,7 @@ async fn similar_name_gate(names: &[String], prompt: &LowDownloadPrompt) -> miet
 /// (`expres`, and `lodahs` since the December 2026 ranking). Those have real
 /// download volume, which is the OSV advisory check's and the downloads floor's
 /// territory rather than a spelling heuristic's: OSV lists every version of
-/// `lodahs` as malicious, so adding it is still refused.
+/// `lodahs` as malicious, so an advisory hit still refuses it.
 fn find_similar_package_name(name: &str, corpus: &str) -> Option<PackageNameSuggestion> {
     let mut best: Option<PackageNameSuggestion> = None;
     for (index, candidate) in corpus.lines().enumerate() {
@@ -1830,7 +1830,7 @@ mod tests {
     #[test]
     fn bundled_corpus_detects_common_package_typo() {
         // The corpus is live download data, and a squat that ranks into it is a
-        // package by design (`lodahs` did, at #95917). Take a misspelling the
+        // package by design (`lodahs` did, at #95918). Take a misspelling the
         // corpus doesn't hold, so this checks the embedded data rather than
         // which squats are popular this week.
         let corpus = aube_resolver::popular_package_names();
