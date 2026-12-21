@@ -235,7 +235,7 @@ fn validate_workspace_pattern(
 /// source of truth, so the reader matches against them here rather than
 /// guessing from the lockfile.
 ///
-/// Matches as the discovery walk does for `package.json` patterns, through
+/// Matches as the discovery walk does, through
 /// [`member_glob`]: braces expand first, a `!` prefix negates, and a match
 /// needs some positive pattern and no negative one.
 pub fn matches_member_patterns(path: &str, patterns: &[String]) -> bool {
@@ -246,7 +246,6 @@ pub fn matches_member_patterns(path: &str, patterns: &[String]) -> bool {
     }
     let mut matched = false;
     for raw in patterns {
-        let raw = npm_member_pattern(raw);
         let (negated, pattern) = raw
             .strip_prefix('!')
             .map_or((false, raw.as_str()), |p| (true, p));
@@ -319,9 +318,10 @@ fn relative_key(dir: &Path, project_dir: &Path) -> String {
 /// finds there as `../sibling`. Collapsing the first and preserving the
 /// second is what keeps both answers right.
 ///
-/// A leading `/` survives too: pnpm reads an absolute pattern as the
-/// directories at that absolute path, wherever the workspace root is.
-/// npm's `package.json` patterns lose it first ([`npm_member_pattern`]).
+/// A leading `/` survives too: pnpm and Yarn read an absolute pattern as
+/// the directories at that absolute path, wherever the workspace root is.
+/// (npm alone strips it and reads the rest from the root; the
+/// `package.json` patterns npm, Yarn and Bun share follow Yarn here.)
 fn normalize_member_pattern(pattern: &str) -> String {
     let absolute = pattern.starts_with('/');
     let mut components: Vec<&str> = Vec::new();
@@ -537,17 +537,8 @@ fn package_json_workspace_patterns(project_dir: &Path) -> Result<Vec<String>, Er
     Ok(pkg
         .workspaces
         .as_ref()
-        .map(|w| w.patterns().iter().map(|p| npm_member_pattern(p)).collect())
+        .map(|w| w.patterns().to_vec())
         .unwrap_or_default())
-}
-
-/// A `package.json` workspace pattern as npm reads it: `@npmcli/map-workspaces`
-/// strips a leading `/` and reads the pattern from the project root, where
-/// pnpm reads an absolute `pnpm-workspace.yaml` pattern as an absolute path.
-fn npm_member_pattern(pattern: &str) -> String {
-    let rest = pattern.trim_start_matches('!');
-    let bangs = &pattern[..pattern.len() - rest.len()];
-    format!("{bangs}{}", rest.trim_start_matches('/'))
 }
 
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
@@ -1204,10 +1195,9 @@ mod tests {
     }
 
     /// pnpm reads an absolute `pnpm-workspace.yaml` pattern as an absolute
-    /// path, negations included. npm strips the leading `/` of a
-    /// `package.json` pattern and reads it from the project root.
+    /// path, negations included, and Yarn an absolute `package.json` one.
     #[test]
-    fn a_leading_slash_is_absolute_for_pnpm_and_root_relative_for_npm() {
+    fn a_leading_slash_is_an_absolute_path() {
         // One root per case: `WorkspaceConfig::load` caches by project dir.
         let dir = tempfile::tempdir().unwrap();
         let shared = dir.path().join("ext/shared");
@@ -1237,20 +1227,18 @@ mod tests {
             );
         }
 
-        let root = dir.path().join("npm");
+        // Yarn reads a `package.json` pattern the same way.
+        let root = dir.path().join("yarn");
         write(&root.join("packages/p/package.json"), "{}");
+        let base = root.to_string_lossy().replace('\\', "/");
         write(
             &root.join("package.json"),
-            r#"{"workspaces":["/packages/*"]}"#,
+            &format!(r#"{{"workspaces":["{base}/packages/*"]}}"#),
         );
         assert_eq!(
             names(find_workspace_packages(&root).unwrap()),
             ["p".to_string()].into_iter().collect()
         );
-        assert!(matches_member_patterns(
-            "packages/p",
-            &["/packages/*".to_string()]
-        ));
     }
 
     #[test]
