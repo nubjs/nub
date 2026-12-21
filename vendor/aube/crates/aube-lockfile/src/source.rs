@@ -232,7 +232,7 @@ impl LocalSource {
     pub fn specifier(&self) -> String {
         match self {
             LocalSource::Git(g) => match &g.subpath {
-                Some(sub) => format!("{}#{}&path:/{}", g.url, g.resolved, sub),
+                Some(sub) => format!("{}#{}&{}", g.url, g.resolved, subpath_fragment(sub)),
                 None => format!("{}#{}", g.url, g.resolved),
             },
             LocalSource::RemoteTarball(t) => t.url.clone(),
@@ -844,6 +844,27 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// A git subpath as the fragment field `parse_git_fragment` reads back
+/// unchanged. pnpm's `path:` form is decoded before the fragment is split at
+/// `&`, so it cannot carry an `&`; a name holding `%`, `&` or `#` is written
+/// as the query field `path=`, encoded. Any other name keeps pnpm's
+/// spelling, so lockfiles written before this do not change.
+pub(crate) fn subpath_fragment(sub: &str) -> String {
+    if !sub.contains(['%', '&', '#']) {
+        return format!("path:/{sub}");
+    }
+    let mut field = String::from("path=");
+    for c in sub.chars() {
+        match c {
+            '%' => field.push_str("%25"),
+            '&' => field.push_str("%26"),
+            '#' => field.push_str("%23"),
+            _ => field.push(c),
+        }
+    }
+    field
+}
+
 /// Parse a git URL fragment into `(committish, subpath)`. Handles the
 /// pnpm/hosted-git-info form `<ref>&path:/sub/dir` (the `path:` key
 /// uses a colon, not `=`, by historical convention) as well as the
@@ -912,13 +933,14 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
             }
             continue;
         }
-        // Try `key=value` first; fall back to `key:value` only for
-        // the small set of selectors we actually handle below. A tag
-        // name with a colon (e.g. `release:2026-01`) is left alone.
-        let split = part.split_once('=').or_else(|| {
-            part.split_once(':')
-                .filter(|(k, _)| matches!(*k, "commit" | "tag" | "head" | "branch" | "path"))
-        });
+        // A `key:value` selector we handle below is matched before the
+        // `=` split, so `path:/a=b` keeps its whole value, as `semver:`
+        // does above. Anything else splits at `=`; a tag name with a
+        // colon (e.g. `release:2026-01`) is left alone.
+        let split = part
+            .split_once(':')
+            .filter(|(k, _)| matches!(*k, "commit" | "tag" | "head" | "branch" | "path"))
+            .or_else(|| part.split_once('='));
         let (key, value) = split.unwrap_or(("", part));
         // Yarn's spelling of the `semver:` selector. Yarn reads an empty
         // range as the one that admits every release, which is `*`.
@@ -1336,6 +1358,10 @@ mod tests {
         assert_eq!(url, "https://github.com/org/dep.git");
         assert_eq!(committish.as_deref(), Some("v0.1.4"));
         assert_eq!(subpath.as_deref(), Some("packages/special"));
+        // The `path:` prefix is read before any `=` in the value.
+        let (_, committish, subpath) = parse_git_spec("github:org/dep#v0.1.4&path:/a=b").unwrap();
+        assert_eq!(committish.as_deref(), Some("v0.1.4"));
+        assert_eq!(subpath.as_deref(), Some("a=b"));
     }
 
     #[test]
@@ -1663,7 +1689,7 @@ mod tests {
 
 #[cfg(test)]
 mod git_fragment_proptests {
-    use super::parse_git_spec;
+    use super::{GitSource, LocalSource, parse_git_spec};
     use proptest::prelude::*;
 
     fn comparator() -> impl Strategy<Value = String> {
@@ -1709,6 +1735,24 @@ mod git_fragment_proptests {
                     prop_assert_eq!(subpath.as_deref(), Some("pkg"), "fragment {}", spec);
                 }
             }
+        }
+
+        #[test]
+        fn subpath_roundtrips_through_specifier(
+            segments in prop::collection::vec("[a-zA-Z0-9 _.&%#=+:-]{1,6}", 1..4)
+                .prop_filter("not a traversal", |v| v.iter().all(|s| s != "." && s != ".."))
+        ) {
+            let sub = segments.join("/");
+            let source = LocalSource::Git(GitSource {
+                url: "https://github.com/org/dep.git".to_string(),
+                committish: None,
+                resolved: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
+                integrity: None,
+                subpath: Some(sub.clone()),
+            });
+            let spec = source.specifier();
+            let (_, _, subpath) = parse_git_spec(&spec).unwrap();
+            prop_assert_eq!(subpath.as_deref(), Some(sub.as_str()), "{}", spec);
         }
 
         #[test]
