@@ -767,13 +767,6 @@ impl LockfileGraph {
         {
             return DriftStatus::Fresh;
         }
-        if let Some(recorded) = self.recorded_declarations.get(importer_path)
-            && let Some(reason) = recorded_declarations_drift(manifest, recorded)
-        {
-            return DriftStatus::Stale {
-                reason: format!("{label}{reason}"),
-            };
-        }
         let lockfile_specs: BTreeMap<&str, &str> = importer_deps
             .iter()
             .filter_map(|d| d.specifier.as_deref().map(|s| (d.name.as_str(), s)))
@@ -1111,6 +1104,16 @@ impl LockfileGraph {
             };
         }
 
+        // What the rows above cannot see: a declaration another section
+        // replaces, which only the lockfile's own record of the importer's
+        // sections carries.
+        if let Some(recorded) = self.recorded_declarations.get(importer_path)
+            && let Some(reason) = recorded_declarations_drift(manifest, recorded)
+        {
+            return DriftStatus::Stale {
+                reason: format!("{label}{reason}"),
+            };
+        }
         DriftStatus::Fresh
     }
 }
