@@ -78,13 +78,14 @@ impl PackumentNeed {
 }
 
 /// What the fetch task knows about a packument it served from the primer.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PrimerSeed {
-    /// The seed was age-pruned (`Seed::sparse`): old versions that are
-    /// neither the highest of their `major.minor` line nor a dist-tag
-    /// target are missing, so a pick from it can sit below a version the
-    /// registry holds (`semver_util::sparse_pick_needs_refetch`).
+    /// The seed leaves out versions the registry holds (`Seed::sparse`),
+    /// so a pick from it can sit below one of them
+    /// (`semver_util::sparse_pick_needs_refetch`).
     pub(super) sparse: bool,
+    /// `Seed::dropped_tops`: the line highests the seed leaves out.
+    pub(super) dropped_tops: Arc<[String]>,
 }
 
 pub(super) type TrustHistory = std::collections::BTreeMap<String, VersionTrustMetadata>;
@@ -99,12 +100,12 @@ pub(super) enum FetchKey {
 }
 
 /// Where a landed packument came from. `Primer` carries the seed's
-/// sparseness so the pick site can tell an age-pruned history — whose pick
-/// may sit below a version the registry holds — from a dense one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// sparseness so the pick site can tell a pruned history — whose pick may
+/// sit below a version the registry holds — from a dense one.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum FetchSource {
     Disk,
-    Primer { sparse: bool },
+    Primer(PrimerSeed),
     Network,
     Exact,
 }
@@ -247,12 +248,13 @@ impl FetchScheduler {
         self.primer_seeded_names.contains_key(name)
     }
 
-    /// Non-consuming peek: was `name` seeded from an age-pruned primer
-    /// entry? False for a dense seed and for a name not primer-seeded.
-    pub(super) fn primer_seed_is_sparse(&self, name: &str) -> bool {
+    /// Non-consuming peek: the line highests a sparse primer seed of `name`
+    /// leaves out. `None` for a dense seed and for a name not primer-seeded.
+    pub(super) fn sparse_primer_seed(&self, name: &str) -> Option<&[String]> {
         self.primer_seeded_names
             .get(name)
-            .is_some_and(|seed| seed.sparse)
+            .filter(|seed| seed.sparse)
+            .map(|seed| &*seed.dropped_tops)
     }
 
     pub(super) async fn drain(&mut self) {
@@ -398,9 +400,10 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         return Ok((
             name,
             packument,
-            FetchSource::Primer {
+            FetchSource::Primer(PrimerSeed {
                 sparse: seed.sparse,
-            },
+                dropped_tops: seed.dropped_tops.into(),
+            }),
             None,
         ));
     }

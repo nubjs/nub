@@ -6,13 +6,20 @@ pub(crate) struct Seed {
     pub(crate) etag: Option<String>,
     #[serde(default, rename = "lm")]
     pub(crate) last_modified: Option<String>,
-    /// `generate-primer.mjs` dropped at least one old version from this
-    /// seed (`--prune-age-days`), keeping the highest version of every
-    /// `major.minor` line and every dist-tag target. The resolver reads
-    /// this to refetch a pick that a dropped version could outrank
+    /// `generate-primer.mjs` left at least one published version out of
+    /// this seed, keeping every dist-tag target and the highest version of
+    /// every `major.minor` line not listed in `dropped_tops`. The resolver
+    /// reads this to refetch a pick that a dropped version could outrank
     /// (`semver_util::sparse_pick_needs_refetch`).
     #[serde(default, rename = "sp")]
     pub(crate) sparse: bool,
+    /// The highest version of each line the seed leaves out, from its
+    /// lowest held version up. The age prune keeps every line's highest, so
+    /// this is empty there; a `--selection` seed holds only the versions
+    /// chosen and names the rest here, as strings, instead of carrying
+    /// their metadata.
+    #[serde(default, rename = "dr")]
+    pub(crate) dropped_tops: Vec<String>,
     #[serde(rename = "p")]
     pub(super) packument: PrimerPackument,
 }

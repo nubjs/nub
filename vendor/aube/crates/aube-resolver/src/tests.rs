@@ -10467,7 +10467,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     // seed picked 4.16.6.
     let seed = make_packument("lodash", &["3.10.1", "4.16.6", "4.17.21"], "4.17.21");
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None, &[])
     };
     assert!(refetch("<4.17.21", "4.16.6"));
     assert!(refetch("4.10.0 - 4.17.20", "4.16.6"));
@@ -10483,7 +10483,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     // between them may be dropped.
     let seed = make_packument("foo", &["1.2.0", "1.2.5"], "1.2.0");
     let refetch = |range: &str, picked: &str, lowest: bool, locked: Option<&str>| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, lowest, locked)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, lowest, locked, &[])
     };
     assert!(refetch("<1.2.5", "1.2.0", false, None));
     // The floor of a range, and a locked version the seed lacks, are
@@ -10499,7 +10499,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     let mut seed = make_packument("baz", &["1.0.1"], "1.0.1");
     seed.versions.get_mut("1.0.1").unwrap().deprecated = Some("use 2.x".to_string());
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None, &[])
     };
     assert!(refetch("^1.0.0", "1.0.1"));
     assert!(!refetch("1.0.1", "1.0.1"));
@@ -10514,7 +10514,7 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
         "7.21.8",
     );
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None, &[])
     };
     assert!(!refetch("^7.21.0", "7.21.8"));
     assert!(!refetch("=7.21.4-esm.4", "7.21.4-esm.4"));
@@ -10526,9 +10526,31 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
     // dropped, so it refetches.
     let seed = make_packument("qux", &["1.0.0", "1.1.2-beta.3"], "1.0.0");
     let refetch = |range: &str, picked: &str| {
-        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None, &[])
     };
     assert!(refetch("1.0.0 || 1.1.1-beta.2", "1.0.0"));
+}
+
+#[test]
+fn sparse_pick_refetches_when_a_dropped_line_top_could_outrank_it() {
+    // A selection seed: 1.0.0 and 1.2.0 chosen, `latest` 2.0.0. The seed
+    // names the highests it left out: 1.1.9 (line 1.1 dropped whole), 1.2.3
+    // (line 1.2 held below its highest) and 2.0.4 (above `latest`'s line
+    // start, untagged).
+    let seed = make_packument("foo", &["1.0.0", "1.2.0", "2.0.0"], "2.0.0");
+    let dropped = ["1.1.9", "1.2.3", "2.0.4"].map(String::from);
+    let refetch = |range: &str, picked: &str, dropped: &[String]| {
+        crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None, dropped)
+    };
+    assert!(refetch(">=1.0.0 <1.2.0", "1.0.0", &dropped));
+    assert!(refetch("^1.0.0", "1.2.0", &dropped));
+    assert!(refetch("~2.0.0", "2.0.0", &dropped));
+    // The listed highest itself is a candidate, not just what lies below it.
+    assert!(refetch("1.0.0 || 1.1.0", "1.0.0", &["1.1.0".to_string()]));
+    // Nothing listed above the pick in the range: the pick stands.
+    assert!(!refetch("~1.0.0", "1.0.0", &dropped));
+    // Without the list the seed reads as complete and settles too low.
+    assert!(!refetch(">=1.0.0 <1.2.0", "1.0.0", &[]));
 }
 
 /// A range whose best match the age prune dropped must not settle on the
@@ -10537,7 +10559,9 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
 /// a sparse seed with a stable line end `lower` and a higher line of the
 /// same major whose highest `upper` has a patch above 0 — then
 /// `<upper` resolves to `upper - 1 patch` on the registry and to `lower`
-/// on the seed. Skips honestly when the primer has no such entry.
+/// on the seed. Skips honestly when the primer has no such entry. A seed
+/// that lists dropped line highests (a `--selection` primer) holds no line
+/// ends to build this from, so only age-pruned seeds qualify.
 #[tokio::test]
 async fn primer_sparse_pick_refetches_when_a_dropped_version_outranks_it() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10545,7 +10569,7 @@ async fn primer_sparse_pick_refetches_when_a_dropped_version_outranks_it() {
 
     let Some((name, lower, dropped, upper)) = crate::primer::names().find_map(|name| {
         let seed = crate::primer::get(name)?;
-        if !seed.sparse {
+        if !seed.sparse || !seed.dropped_tops.is_empty() {
             return None;
         }
         let pkt = seed.packument();

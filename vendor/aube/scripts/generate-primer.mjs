@@ -2,6 +2,7 @@
 import { spawnSync } from 'node:child_process'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
+import { selectChosen, selectVersions } from './primer-select.mjs'
 
 const args = new Map()
 for (let i = 2; i < process.argv.length; i++) {
@@ -28,6 +29,13 @@ const pruneAgeArg = args.get('prune-age-days') ?? '1095'
 const pruneAgeDays = pruneAgeArg === 'none' ? Infinity : Number(pruneAgeArg)
 const out = resolve(args.get('out') ?? `crates/aube-resolver/data/primer-top${top}.json`)
 const namesFile = args.get('names')
+// `{ "<name>": ["<version>", …] }`, a scored pick made elsewhere (the release
+// downloads one from a private pipeline): the primer then holds exactly those
+// packages at those versions, plus their dist-tag targets, instead of the
+// newest `--versions` of the top `--top` names. The pick is the only input;
+// the fetch, the emitted fields and the blob layout stay this script's.
+const selectionFile = args.get('selection')
+const concurrency = Number(args.get('concurrency') ?? 8)
 const namesUrl = args.get('names-url') ?? 'https://raw.githubusercontent.com/jdx/aube-primer-packages/main/data/packages.json'
 const popularNamesOut = args.get('popular-names-out')
 const popularNamesOnly = args.has('popular-names-only')
@@ -42,6 +50,7 @@ if (versions !== Infinity && (!Number.isInteger(versions) || versions < 1)) {
 if (pruneAgeDays !== Infinity && (!Number.isInteger(pruneAgeDays) || pruneAgeDays < 1)) {
   throw new Error('--prune-age-days must be a positive integer or "none"')
 }
+if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error('--concurrency must be a positive integer')
 if (popularNamesOnly && !popularNamesOut) {
   throw new Error('--popular-names-only requires --popular-names-out')
 }
@@ -54,17 +63,32 @@ if (popularNamesOut) {
 }
 if (popularNamesOnly) process.exit(0)
 
-const names = namesFile
-  ? parseNames(await readFile(namesFile, 'utf8'), namesFile)
-  : await fetchPopularNames(namesUrl)
+const selection = selectionFile ? parseSelection(await readFile(selectionFile, 'utf8'), selectionFile) : null
+const names = selection
+  ? [...selection.keys()]
+  : namesFile
+    ? parseNames(await readFile(namesFile, 'utf8'), namesFile)
+    : await fetchPopularNames(namesUrl)
 if (!Array.isArray(names)) throw new Error('package-name source must be a JSON array')
+const wanted = selection ? names : names.slice(0, top)
 
+// Fetched `concurrency` at a time; the primer keeps `wanted`'s order.
+const seeds = new Array(wanted.length)
+let next = 0
+await Promise.all(
+  Array.from({ length: Math.min(concurrency, wanted.length) }, async () => {
+    while (next < wanted.length) {
+      const index = next++
+      const name = wanted[index]
+      const chosen = selection?.get(name)
+      const scope = chosen ? `${chosen.size} chosen` : versions === Infinity ? 'all versions' : `latest ${versions}`
+      console.error(`[${index + 1}/${wanted.length}] ${name} (${scope})`)
+      seeds[index] = await packumentSeed(name, versions, chosen)
+    }
+  }),
+)
 const primer = {}
-for (const [index, name] of names.slice(0, top).entries()) {
-  console.error(`[${index + 1}/${top}] ${name} (${versions === Infinity ? 'all versions' : `latest ${versions}`})`)
-  const seed = await packumentSeed(name, versions)
-  if (seed) primer[name] = seed
-}
+for (const [index, name] of wanted.entries()) if (seeds[index]) primer[name] = seeds[index]
 
 await mkdir(dirname(out), { recursive: true })
 const raw = Buffer.from(`${JSON.stringify(primer)}\n`)
@@ -76,7 +100,7 @@ if (out.endsWith('.json')) {
 }
 console.error(`wrote ${Object.keys(primer).length} packages to ${out}`)
 
-async function packumentSeed(name, keepVersions) {
+async function packumentSeed(name, keepVersions, chosen) {
   const url = `https://registry.npmjs.org/${encodePackageName(name)}`
   // Request the *full* packument, NOT the abbreviated corgi
   // (`application/vnd.npm.install-v1+json`). Corgi omits the `time`
@@ -100,7 +124,13 @@ async function packumentSeed(name, keepVersions) {
     console.error(`  skipped: HTTP ${res.status}`)
     return null
   }
-  const { selected, sparse } = selectVersions(full, keepVersions, pruneAgeDays)
+  const { selected, sparse, droppedTops = [] } = chosen
+    ? selectChosen(full, chosen)
+    : selectVersions(full, keepVersions, pruneAgeDays)
+  if (!selected.length) {
+    console.error('  skipped: none of the chosen versions is published')
+    return null
+  }
   const packument = {
     n: full.name ?? name,
     m: full.modified,
@@ -115,80 +145,9 @@ async function packumentSeed(name, keepVersions) {
     e: res.headers.get('etag'),
     lm: res.headers.get('last-modified'),
     ...(sparse ? { sp: true } : {}),
+    ...(droppedTops.length ? { dr: droppedTops } : {}),
     p: packument,
   }
-}
-
-// The newest `keepVersions` by publish time, minus anything older than
-// `pruneAgeDays` that is neither the highest of its `major.minor` line nor a
-// dist-tag target. A fresh resolve takes the newest version a range admits, so
-// an old version only wins when its whole line is old — and both `^x` and
-// `~x.y` land on the highest of a line, which stays. Every other shape can
-// land on a dropped version (`<4.17.21` against lodash: 4.17.20 is dropped,
-// 4.16.6 stays), so a pruned seed is flagged `sparse` and the resolver
-// refetches such picks (`semver_util::sparse_pick_needs_refetch`). That
-// contract is what the highest-of-line rule exists for: the highest held
-// version of a line must be the highest version of the line. The per-version
-// SHA-512 is the primer's dominant byte cost and does not compress, so every
-// pruned version is ~100 bytes off the shipped binary.
-function selectVersions(packument, keepVersions, pruneAgeDays) {
-  const time = packument.time ?? {}
-  const versions = Object.keys(packument.versions ?? {})
-  const byTime = versions.filter((v) => time[v]).sort((a, b) => time[a].localeCompare(time[b]))
-  const ordered = byTime.length ? byTime : versions
-  const kept = keepVersions === Infinity ? ordered : ordered.slice(-keepVersions)
-  if (pruneAgeDays === Infinity || !byTime.length) return { selected: kept, sparse: false }
-  const cutoff = Date.now() - pruneAgeDays * 86_400_000
-  const highestOfLine = new Map()
-  for (const v of versions) {
-    const line = versionLine(v)
-    const cur = highestOfLine.get(line)
-    if (cur === undefined || compareVersions(v, cur) > 0) highestOfLine.set(line, v)
-  }
-  const pinned = new Set([...highestOfLine.values(), ...Object.values(packument['dist-tags'] ?? {})])
-  const selected = kept.filter((v) => pinned.has(v) || Date.parse(time[v]) >= cutoff)
-  return { selected, sparse: selected.length < kept.length }
-}
-
-// `major.minor`, with prereleases on their own line so a newer `-beta` never
-// evicts the stable release a caret range actually resolves to.
-function versionLine(version) {
-  const m = /^(\d+)\.(\d+)\.\d+(-)?/.exec(version)
-  return m ? `${m[1]}.${m[2]}${m[3] ? '-pre' : ''}` : version
-}
-
-// Semver precedence, enough to order versions within one line: numeric
-// core, then prerelease identifiers (numeric before alphanumeric, a shorter
-// prefix first). Only ever compares two versions of the same line.
-function compareVersions(a, b) {
-  const pa = parseVersion(a)
-  const pb = parseVersion(b)
-  if (pa === null || pb === null) return a.localeCompare(b)
-  for (let i = 0; i < 3; i++) if (pa.core[i] !== pb.core[i]) return pa.core[i] - pb.core[i]
-  if (!pa.pre.length || !pb.pre.length) return pb.pre.length - pa.pre.length
-  const n = Math.max(pa.pre.length, pb.pre.length)
-  for (let i = 0; i < n; i++) {
-    const x = pa.pre[i]
-    const y = pb.pre[i]
-    if (x === undefined) return -1
-    if (y === undefined) return 1
-    const nx = /^\d+$/.test(x)
-    const ny = /^\d+$/.test(y)
-    if (nx && ny) {
-      if (Number(x) !== Number(y)) return Number(x) - Number(y)
-    } else if (nx !== ny) {
-      return nx ? -1 : 1
-    } else if (x !== y) {
-      return x < y ? -1 : 1
-    }
-  }
-  return 0
-}
-
-function parseVersion(version) {
-  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version)
-  if (!m) return null
-  return { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] ? m[4].split('.') : [] }
 }
 
 function trimDistTags(tags = {}, selected) {
@@ -361,6 +320,22 @@ function parseNames(text, source) {
   if (lines.length && lines.every((line) => !/\s/.test(line))) return lines
   if (trimmed.includes('npmjs.com/package/')) return parseNpmRankHtml(trimmed)
   throw new Error(`could not parse package names from ${source}`)
+}
+
+function parseSelection(text, source) {
+  const value = JSON.parse(text)
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${source}: a selection is a JSON object of package name to versions`)
+  }
+  const selection = new Map()
+  for (const [name, list] of Object.entries(value)) {
+    if (!Array.isArray(list) || !list.length || !list.every((v) => typeof v === 'string')) {
+      throw new Error(`${source}: ${name} must map to a non-empty array of version strings`)
+    }
+    selection.set(name, new Set(list))
+  }
+  if (!selection.size) throw new Error(`${source}: the selection is empty`)
+  return selection
 }
 
 function parseNpmRankHtml(html) {

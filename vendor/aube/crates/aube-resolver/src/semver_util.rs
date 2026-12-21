@@ -515,18 +515,21 @@ pub(crate) fn range_resolves_via_dist_tag(packument: &Packument, range_str: &str
     packument.dist_tags.contains_key(range_str) || range_str == "latest"
 }
 
-/// Could a version the primer's age prune DROPPED be what the full
-/// packument picks for `range_str`? `packument` is the sparse seed and
-/// `picked_version` what `pick_version` chose from it.
+/// Could a version the primer generator DROPPED be what the full packument
+/// picks for `range_str`? `packument` is the sparse seed, `picked_version`
+/// what `pick_version` chose from it, and `dropped_tops` the highest
+/// version of each `major.minor` line (prereleases on their own line) the
+/// seed leaves out, from its lowest held version up (`Seed::dropped_tops`).
 ///
-/// The prune (`scripts/generate-primer.mjs`, `--prune-age-days`) keeps the
-/// highest version of every `major.minor` line (prereleases on their own
-/// line) and every dist-tag target, and drops other old versions. So a
-/// dropped version lies below the highest held version of a line the
-/// seed still holds, and a `^x` / `~x.y` pick, which lands on a line's
-/// highest, has nothing dropped above it. A range with an explicit upper
-/// bound (`<4.17.21` against lodash: 4.17.20 dropped, 4.16.6 held) can,
-/// and refetches.
+/// Every dropped version lies at or below the highest version of its line,
+/// held or listed. The age prune (`--prune-age-days`) keeps every line's
+/// highest and every dist-tag target, so its seeds list nothing and a
+/// `^x` / `~x.y` pick, which lands on a line's highest, has nothing dropped
+/// above it. A `--selection` seed holds only the chosen versions and their
+/// dist-tag targets, and lists each line highest it left out. A range with
+/// an explicit upper bound (`<4.17.21` against lodash: 4.17.20 dropped,
+/// 4.16.6 held) or a listed highest above the pick in the range refetches.
+/// Versions below the lowest held one cannot outrank a pick from the seed.
 ///
 /// Conservative wherever the seed cannot prove the pick: `pick_lowest`
 /// (the floor of a range is exactly what was dropped), a locked version
@@ -542,6 +545,7 @@ pub(crate) fn sparse_pick_needs_refetch(
     range_str: &str,
     pick_lowest: bool,
     locked: Option<&str>,
+    dropped_tops: &[String],
 ) -> bool {
     if pick_lowest || locked.is_some_and(|v| !packument.versions.contains_key(v)) {
         return true;
@@ -565,41 +569,48 @@ pub(crate) fn sparse_pick_needs_refetch(
     let Ok(range) = aube_semver::parse_range(normalize_range(range_str)) else {
         return true;
     };
-    // Highest held version per line, keyed `(major, minor, prerelease)`.
-    let mut lines: std::collections::BTreeMap<(u64, u64, bool), node_semver::Version> =
+    // Highest version per line, keyed `(major, minor, prerelease)`, and
+    // whether the seed holds it: a held highest would have been the pick
+    // had the range admitted it, a listed one is itself a candidate.
+    let mut lines: std::collections::BTreeMap<(u64, u64, bool), (node_semver::Version, bool)> =
         std::collections::BTreeMap::new();
-    for v in packument
-        .versions
-        .keys()
-        .filter_map(|v| node_semver::Version::parse(v).ok())
-    {
+    let held = packument.versions.keys().map(|v| (v, true));
+    let listed = dropped_tops.iter().map(|v| (v, false));
+    for (v, is_held) in held.chain(listed) {
+        let Ok(v) = node_semver::Version::parse(v) else {
+            if is_held {
+                continue;
+            }
+            return true;
+        };
         let slot = lines
             .entry((v.major, v.minor, !v.pre_release.is_empty()))
-            .or_insert_with(|| v.clone());
-        if v > *slot {
-            *slot = v;
+            .or_insert_with(|| (v.clone(), is_held));
+        if v > slot.0 {
+            *slot = (v, is_held);
         }
     }
     let picked_line = (picked.major, picked.minor, !picked.pre_release.is_empty());
-    for (&(major, minor, pre), highest) in &lines {
+    for (&(major, minor, pre), (highest, highest_held)) in &lines {
         if *highest <= picked {
             continue;
         }
+        let upper = if *highest_held { "<" } else { "<=" };
         // Where a dropped version of this line could sit above the pick.
         // `overlaps` compares bounds only, so a prerelease line is
         // consulted just when the range names a prerelease of that
         // `major.minor` — npm's rule for admitting one at all.
         let gap = if (major, minor, pre) == picked_line {
-            format!(">{picked} <{highest}")
+            format!(">{picked} {upper}{highest}")
         } else if pre {
             if !range_names_prerelease_of(range_str, major, minor) {
                 continue;
             }
-            format!(">={major}.{minor}.0-0 <{highest}")
-        } else if highest.patch == 0 {
+            format!(">={major}.{minor}.0-0 {upper}{highest}")
+        } else if *highest_held && highest.patch == 0 {
             continue;
         } else {
-            format!(">={major}.{minor}.0 <{highest}")
+            format!(">={major}.{minor}.0 {upper}{highest}")
         };
         match aube_semver::parse_range(&gap) {
             Ok(gap) if range.overlaps(&gap) => return true,
