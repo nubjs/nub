@@ -1570,18 +1570,6 @@ fn test_package_scope() {
 }
 
 #[test]
-fn test_registry_uri_key() {
-    assert_eq!(
-        registry_uri_key("https://registry.example.com/"),
-        "//registry.example.com/"
-    );
-    assert_eq!(
-        registry_uri_key("http://localhost:4873/"),
-        "//localhost:4873/"
-    );
-}
-
-#[test]
 fn registry_auth_matches_the_host_in_any_case_on_either_side() {
     for (registry, key) in [
         ("HTTPS://Registry.Example.com/", "//registry.example.com/"),
@@ -1610,11 +1598,7 @@ fn registry_auth_matches_the_host_in_any_case_on_either_side() {
         assert_eq!(cfg.auth_token_for("https://registry.example.org/"), None);
     }
 
-    // The userinfo and path are case-sensitive, so they stay as written.
-    assert_eq!(
-        registry_uri_key("https://user:Pass@Host.Example:443/Repo/npm/"),
-        "//user:Pass@host.example/Repo/npm/"
-    );
+    // The path is case-sensitive.
     let mut cfg = NpmConfig::default();
     cfg.apply(vec![(
         "//registry.example.com/Repo/:_authToken".into(),
@@ -1664,34 +1648,6 @@ fn login_and_logout_select_exactly_the_tokens_the_reader_sends_to_the_registry()
     for key in ["//registry.example.com/:_auth", "@acme:registry"] {
         assert_eq!(npmrc_token_key_scope(key, &registry_key), None, "{key}");
     }
-}
-
-#[test]
-fn test_registry_uri_key_strips_default_port() {
-    // https default port collapses
-    assert_eq!(
-        registry_uri_key("https://registry.example.com:443/"),
-        "//registry.example.com/"
-    );
-    // http default port collapses
-    assert_eq!(
-        registry_uri_key("http://registry.example.com:80/artifactory/npm/"),
-        "//registry.example.com/artifactory/npm/"
-    );
-    // Non-default port is preserved
-    assert_eq!(
-        registry_uri_key("https://registry.example.com:8443/"),
-        "//registry.example.com:8443/"
-    );
-}
-
-#[test]
-fn test_registry_uri_key_only_strips_matching_default_port() {
-    // https on the http default port (rare but valid) is a *different
-    // server* from https on its own default — don't collapse them.
-    assert_eq!(registry_uri_key("https://host:80/x/"), "//host:80/x/",);
-    // Symmetric case: http on https default port stays distinct.
-    assert_eq!(registry_uri_key("http://host:443/x/"), "//host:443/x/",);
 }
 
 #[test]

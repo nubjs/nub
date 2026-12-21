@@ -423,7 +423,7 @@ fn parse_npmrc_auth(
         let Some((prefix, field)) = key.rsplit_once(':') else {
             continue;
         };
-        let prefix = nerf_dart_key(prefix, default_port(registry_base));
+        let prefix = nerf_dart_key(prefix, registry_base);
         let entry = by_prefix.entry(prefix).or_default();
         match field {
             "_authToken" => entry.auth_token = Some(val),
@@ -471,61 +471,23 @@ fn parse_npmrc_auth(
     None
 }
 
-/// npm's nerfDart form of a registry URL: `//host[:port]/path`, scheme and
-/// trailing slash dropped, and the scheme's default port (443, 80) dropped too,
-/// as `new URL()` does for npm and as the engine keys the credentials it
-/// derives (`YARN_NPM_AUTH_TOKEN` for `https://host:443/npm/` is keyed
-/// `//host/npm/`). A non-default port stays.
+/// npm's nerfDart form of a registry URL, `//host[:port]/path`, as the engine
+/// keys it ([`aube_npmrc::registry_key`]) without the trailing slash, which
+/// the prefix match in [`parse_npmrc_auth`] does not want.
 fn nerf_dart(url: &str) -> String {
-    match split_scheme(url) {
-        Some((rest, default_port)) => nerf_dart_key(rest, default_port),
-        None => nerf_dart_key(url, ""),
-    }
+    aube_npmrc::registry_key(url)
+        .trim_end_matches('/')
+        .to_string()
 }
 
-/// The same form for an `.npmrc` credential key (`//host[:port]/path`), which
-/// carries no scheme: `default_port` is the one of the registry it is matched
-/// against, so `//host:443/npm/` and `//host/npm/` are one key for an https
-/// registry.
-fn nerf_dart_key(key: &str, default_port: &str) -> String {
-    let rest = key.trim_end_matches('/');
-    let Some(authority_and_path) = rest.strip_prefix("//") else {
-        return rest.to_string();
-    };
-    let (authority, path) = authority_and_path
-        .split_once('/')
-        .unwrap_or((authority_and_path, ""));
-    let authority = match authority.strip_suffix(default_port) {
-        Some(host) if !default_port.is_empty() => host,
-        _ => authority,
-    };
-    // A host names the same server in any case, so it is lowercased on both
-    // sides (`new URL()` does it to the registry URL for npm); the userinfo and
-    // path are case-sensitive and stay as written.
-    let host_start = authority.rfind('@').map_or(0, |at| at + 1);
-    let (userinfo, host) = authority.split_at(host_start);
-    let authority = format!("{userinfo}{}", host.to_ascii_lowercase());
-    if path.is_empty() {
-        format!("//{authority}")
-    } else {
-        format!("//{authority}/{path}")
-    }
-}
-
-/// The default port of a URL's scheme, as the `:port` suffix it would carry.
-fn default_port(url: &str) -> &'static str {
-    split_scheme(url).map_or("", |(_, port)| port)
-}
-
-/// Split an `https:` / `http:` URL into its `//host/path` rest and the scheme's
-/// default port. The scheme matches in any case, as `new URL()` reads it.
-fn split_scheme(url: &str) -> Option<(&str, &'static str)> {
-    [("https:", ":443"), ("http:", ":80")]
-        .into_iter()
-        .find_map(|(scheme, port)| {
-            let (head, rest) = url.split_at_checked(scheme.len())?;
-            head.eq_ignore_ascii_case(scheme).then_some((rest, port))
-        })
+/// The same form for an `.npmrc` credential key, which carries no scheme:
+/// only the default port of the registry it is matched against is dropped, so
+/// `//host:443/npm/` and `//host/npm/` are one key for an https registry.
+fn nerf_dart_key(key: &str, registry: &str) -> String {
+    let default_port = aube_npmrc::default_port(registry);
+    aube_npmrc::credential_key(key, default_port.as_slice())
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// npm stores `:_password` base64-encoded; decode it back to plaintext before
