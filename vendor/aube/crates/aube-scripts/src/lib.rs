@@ -1303,31 +1303,41 @@ pub fn apply_npm_manifest_env(
     script_dir: &Path,
     lifecycle_script: &str,
 ) {
-    for key in inherited_package_env(std::env::vars_os().map(|(key, _)| key)) {
+    let stamps = manifest.npm_package_env();
+    let mut stamped: Vec<&str> = stamps.iter().map(|(key, _)| key.as_str()).collect();
+    stamped.push("npm_package_json");
+    for key in inherited_package_env(std::env::vars_os().map(|(key, _)| key), &stamped) {
         cmd.env_remove(key);
     }
     cmd.env("npm_lifecycle_script", lifecycle_script);
     cmd.env("npm_package_json", script_dir.join("package.json"));
-    for (key, value) in manifest.npm_package_env() {
+    for (key, value) in stamps {
         cmd.env(key, value);
     }
 }
 
-/// The inherited `npm_package_*` names to scrub, spelled as the stamps that
-/// follow spell them. Windows names are case-insensitive, and a script that
-/// busybox ran hands its children the capitalized spelling of each one, so
-/// there the prefix matches in any case and the name is removed lowercase.
-fn inherited_package_env(
-    inherited: impl IntoIterator<Item = std::ffi::OsString>,
-) -> impl Iterator<Item = String> {
-    inherited.into_iter().filter_map(|key| {
-        let key = key.to_str()?;
-        let key = if cfg!(windows) {
-            key.to_ascii_lowercase()
+/// The inherited `npm_package_*` names to scrub. Windows names are
+/// case-insensitive, and a script that busybox ran hands its children the
+/// capitalized spelling of each one, so there the prefix matches in any case.
+/// A name in `stamped` is left alone: on Windows a removal and a later set of
+/// one name share a single entry in the command's environment, spelled as the
+/// first of them, and the busybox prologue re-binds that spelling, so the stamp
+/// has to be the first.
+fn inherited_package_env<'a>(
+    inherited: impl IntoIterator<Item = std::ffi::OsString> + 'a,
+    stamped: &'a [&'a str],
+) -> impl Iterator<Item = String> + 'a {
+    let same = |a: &str, b: &str| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
         } else {
-            key.to_string()
-        };
-        key.starts_with("npm_package_").then_some(key)
+            a == b
+        }
+    };
+    inherited.into_iter().filter_map(move |key| {
+        let key = key.to_str()?.to_string();
+        let prefixed = key.get(..12).is_some_and(|head| same(head, "npm_package_"));
+        (prefixed && !stamped.iter().any(|stamp| same(stamp, &key))).then_some(key)
     })
 }
 
@@ -3250,21 +3260,29 @@ mod shell_resolution_tests {
 
     /// An inherited `npm_package_*` name is scrubbed before the running package's
     /// are stamped. On Windows a capitalized one, as a busybox script hands on, is
-    /// the same variable; elsewhere it is another one.
+    /// the same variable; elsewhere it is another one. A name the package stamps
+    /// is left to the stamp, in any case, so the stamp's spelling is the one the
+    /// command keeps.
     #[test]
     fn the_package_env_scrub_matches_names_as_the_platform_does() {
         let inherited = [
-            "npm_package_name",
+            "npm_package_description",
             "NPM_PACKAGE_CONFIG_HOST",
+            "NPM_PACKAGE_CONFIG_APIHOST",
+            "npm_package_name",
             "npm_config_registry",
             "PATH",
         ];
+        let stamped = ["npm_package_name", "npm_package_config_apiHost"];
         let scrubbed: Vec<String> =
-            inherited_package_env(inherited.map(std::ffi::OsString::from)).collect();
+            inherited_package_env(inherited.map(std::ffi::OsString::from), &stamped).collect();
         if cfg!(windows) {
-            assert_eq!(scrubbed, ["npm_package_name", "npm_package_config_host"]);
+            assert_eq!(
+                scrubbed,
+                ["npm_package_description", "NPM_PACKAGE_CONFIG_HOST"]
+            );
         } else {
-            assert_eq!(scrubbed, ["npm_package_name"]);
+            assert_eq!(scrubbed, ["npm_package_description"]);
         }
     }
 
