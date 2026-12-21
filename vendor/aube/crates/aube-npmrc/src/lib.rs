@@ -21,7 +21,7 @@
 pub fn entries(content: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut in_section = false;
-    for line in content.split(['\r', '\n']) {
+    for line in lines(content) {
         let start = line.trim_start_matches(is_js_space);
         if start.is_empty() || start.starts_with([';', '#']) {
             continue;
@@ -40,6 +40,15 @@ pub fn entries(content: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// The physical lines of `content`, broken where `ini` breaks them: at `\n`,
+/// `\r\n` and a lone `\r`. An editor that keeps or replaces lines walks
+/// these, so it sees the settings [`entries`] reads; `str::lines` reads a file
+/// of lone `\r` breaks as one line holding every setting.
+pub fn lines(content: &str) -> impl Iterator<Item = &str> {
+    let content = content.strip_suffix('\r').unwrap_or(content);
+    content.lines().flat_map(|line| line.split('\r'))
 }
 
 /// Whether `line` opens a `[section]` (`ini`'s `^\[([^\]]*)\]\s*$`: no
@@ -282,6 +291,19 @@ mod tests {
                 pair("[x]", "true"),
             ]
         );
+    }
+
+    #[test]
+    fn lines_break_where_ini_breaks_them() {
+        fn split(text: &str) -> Vec<&str> {
+            lines(text).collect()
+        }
+        assert_eq!(
+            split("a=1\r\nb=2\rc=3\n\nd=4\r"),
+            ["a=1", "b=2", "c=3", "", "d=4"]
+        );
+        assert_eq!(split("a=1\r\r\nb=2\n"), ["a=1", "", "b=2"]);
+        assert_eq!(split(""), [] as [&str; 0]);
     }
 
     #[test]
