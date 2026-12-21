@@ -330,6 +330,10 @@ pub(super) struct RawPackageInfo {
     /// `LockedPackage::extra_meta["deprecated"]`.
     #[serde(default)]
     pub(super) deprecated: Option<String>,
+    /// pnpm records the declared `bundledDependencies` here: the names, or
+    /// `true`. Nub recorded the names on the snapshot before.
+    #[serde(default)]
+    pub(super) bundled_dependencies: Option<aube_manifest::BundledDependencies>,
     /// Paired writer field. See `WritablePackageInfo::alias_of`. `None`
     /// for ordinary (non-aliased) packages.
     #[serde(default)]

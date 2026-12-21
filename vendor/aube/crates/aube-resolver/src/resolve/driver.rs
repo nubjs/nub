@@ -1826,6 +1826,9 @@ impl<'a> ResolveDriver<'a> {
                     v.sort();
                     v
                 },
+                bundled_dependencies_declared: aube_lockfile::BundledDeclaration::of(
+                    version_meta.bundled_dependencies.as_ref(),
+                ),
                 tarball_url,
                 registry_git_hosted,
                 // Re-derived by finalize_resolved_graph's named-registry pass.
@@ -2317,6 +2320,7 @@ impl<'a> ResolveDriver<'a> {
             peer_dependencies,
             peer_dependencies_meta,
             bundled_dependencies,
+            bundled_dependencies_declared,
             os,
             cpu,
             libc,
@@ -2458,6 +2462,7 @@ impl<'a> ResolveDriver<'a> {
                         v.sort();
                         v
                     },
+                    bundled_dependencies_declared,
                     declared_dependencies: declared,
                     declared_dependencies_known: true,
                     ..Default::default()
@@ -3330,6 +3335,7 @@ impl<'a> ResolveDriver<'a> {
                     cpu: locked_pkg.cpu.clone(),
                     libc: locked_pkg.libc.clone(),
                     bundled_dependencies: locked_pkg.bundled_dependencies.clone(),
+                    bundled_dependencies_declared: locked_pkg.bundled_dependencies_declared,
                     optional: locked_pkg.optional,
                     transitive_peer_dependencies: locked_pkg.transitive_peer_dependencies.clone(),
                     tarball_url: locked_pkg.tarball_url.clone(),

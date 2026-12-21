@@ -2152,6 +2152,132 @@ fn engines_are_recorded_as_the_pnpm_major_records_each_declared_shape() {
     }
 }
 
+/// pnpm records the declared `bundledDependencies` on the `packages:` entry,
+/// after `peerDependencies`: the names, or `true`, and a declared empty list
+/// only before pnpm 11.19.0. The snapshot never carries it. A lockfile an older
+/// Nub wrote, with the names on the snapshot, still reads.
+#[test]
+fn bundled_dependencies_are_recorded_on_the_package_entry_as_declared() {
+    use crate::BundledDeclaration::{All, Empty, Names};
+    let shapes = [
+        ("listed", vec!["inner".to_string()], Names),
+        ("all", Vec::new(), All),
+        ("empty", Vec::new(), Empty),
+        ("none", Vec::new(), Names),
+    ];
+    let packages: BTreeMap<_, _> = shapes
+        .iter()
+        .map(|(name, names, declared)| {
+            (
+                format!("{name}@1.0.0"),
+                LockedPackage {
+                    name: name.to_string(),
+                    version: "1.0.0".to_string(),
+                    integrity: Some(format!("sha512-{name}")),
+                    dep_path: format!("{name}@1.0.0"),
+                    peer_dependencies: BTreeMap::from([("peer".to_string(), "*".to_string())]),
+                    bundled_dependencies: names.clone(),
+                    bundled_dependencies_declared: *declared,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let graph = LockfileGraph {
+        packages,
+        ..Default::default()
+    };
+    let manifest = PackageJson {
+        name: Some("root".to_string()),
+        ..Default::default()
+    };
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            aube_util::update_engine_context(|c| c.pnpm_records_empty_bundled_dependencies = false);
+        }
+    }
+    let _restore = Restore;
+    for (pnpm, records_empty) in [("pnpm before 11.19.0", true), ("pnpm 11.19.0", false)] {
+        aube_util::update_engine_context(|c| {
+            c.pnpm_records_empty_bundled_dependencies = records_empty
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("pnpm-lock.yaml");
+        write(&out, &graph, &manifest).unwrap();
+        let yaml = std::fs::read_to_string(&out).unwrap();
+        let entry = |name: &str, bundled: &str| {
+            format!(
+                "  {name}@1.0.0:\n    resolution: {{integrity: sha512-{name}}}\n    peerDependencies:\n      peer: '*'\n{bundled}\n"
+            )
+        };
+        let empty = if records_empty {
+            "    bundledDependencies: []\n"
+        } else {
+            ""
+        };
+        for expected in [
+            entry("listed", "    bundledDependencies:\n      - inner\n"),
+            entry("all", "    bundledDependencies: true\n"),
+            entry("empty", empty),
+            entry("none", ""),
+        ] {
+            assert!(
+                yaml.contains(&expected),
+                "{pnpm}: want\n{expected}in\n{yaml}"
+            );
+        }
+        let snapshots = &yaml[yaml.find("\nsnapshots:").unwrap()..];
+        assert!(
+            !snapshots.contains("bundledDependencies"),
+            "{pnpm}: a snapshot carries `bundledDependencies`:\n{yaml}"
+        );
+        let reparsed = parse(&out).unwrap();
+        let read: Vec<_> = shapes
+            .iter()
+            .map(|(name, _, _)| {
+                let pkg = &reparsed.packages[&format!("{name}@1.0.0")];
+                (
+                    pkg.bundled_dependencies.clone(),
+                    pkg.bundled_dependencies_declared,
+                )
+            })
+            .collect();
+        let empty_read = if records_empty { Empty } else { Names };
+        assert_eq!(
+            read,
+            [
+                (vec!["inner".to_string()], Names),
+                (Vec::new(), All),
+                (Vec::new(), empty_read),
+                (Vec::new(), Names),
+            ],
+            "{pnpm}: (names, declaration) read back"
+        );
+        let again = dir.path().join("again").join("pnpm-lock.yaml");
+        std::fs::create_dir_all(again.parent().unwrap()).unwrap();
+        write(&again, &reparsed, &manifest).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&again).unwrap(),
+            yaml,
+            "{pnpm}: rewriting the parsed lockfile changed it"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let older = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(
+        &older,
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\npackages:\n\n  listed@1.0.0:\n    resolution: {integrity: sha512-listed}\n\nsnapshots:\n\n  listed@1.0.0:\n    bundledDependencies:\n      - inner\n",
+    )
+    .unwrap();
+    assert_eq!(
+        parse(&older).unwrap().packages["listed@1.0.0"].bundled_dependencies,
+        ["inner"],
+        "the names an older Nub recorded on the snapshot"
+    );
+}
+
 /// pnpm records the registry `deprecated:` reason on `packages:`
 /// entries, placed after `engines`/`cpu`/`os`/`libc` and before
 /// `hasBin` (verified against pnpm v11 output for `coffee-script` /

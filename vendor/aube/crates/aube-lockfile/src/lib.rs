@@ -560,6 +560,33 @@ pub(crate) fn unsupported_edge(
     }
 }
 
+/// How a package declared `bundledDependencies` beyond the names
+/// [`LockedPackage::bundled_dependencies`] lists. pnpm records the declared
+/// value on the `packages:` entry: `true`, or an empty list (pnpm before
+/// 11.19.0).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BundledDeclaration {
+    /// The names, or nothing when there are none.
+    #[default]
+    Names,
+    /// `true`: every dependency.
+    All,
+    /// `[]`.
+    Empty,
+}
+
+impl BundledDeclaration {
+    pub fn of(declared: Option<&aube_manifest::BundledDependencies>) -> Self {
+        match declared {
+            Some(aube_manifest::BundledDependencies::All(true)) => Self::All,
+            Some(aube_manifest::BundledDependencies::List(names)) if names.is_empty() => {
+                Self::Empty
+            }
+            _ => Self::Names,
+        }
+    }
+}
+
 /// A single resolved package in the lockfile.
 ///
 /// The `dependencies` map keys are dep names and values are the dependency's
@@ -619,6 +646,9 @@ pub struct LockedPackage {
     /// here because the lockfile round-trip doesn't need to preserve
     /// the "unset" vs "empty list" distinction.
     pub bundled_dependencies: Vec<String>,
+    /// How the package declared `bundledDependencies`, where
+    /// `bundled_dependencies` cannot say it.
+    pub bundled_dependencies_declared: BundledDeclaration,
     /// Full registry tarball URL for registry-sourced packages. Only
     /// populated when `LockfileSettings::lockfile_include_tarball_url`
     /// is active on this graph; otherwise `None` and the lockfile
@@ -877,6 +907,7 @@ mod locked_package_tests {
             cpu: PlatformList::default(),
             libc: PlatformList::default(),
             bundled_dependencies: Vec::new(),
+            bundled_dependencies_declared: BundledDeclaration::Names,
             tarball_url: None,
             registry_git_hosted: false,
             force_tarball_url: false,
@@ -1665,8 +1696,11 @@ impl LockfileGraph {
             if pkg.deprecated.is_none() && prior_pkg.deprecated.is_some() {
                 pkg.deprecated = prior_pkg.deprecated.clone();
             }
-            if pkg.bundled_dependencies.is_empty() && !prior_pkg.bundled_dependencies.is_empty() {
+            if pkg.bundled_dependencies.is_empty()
+                && pkg.bundled_dependencies_declared == BundledDeclaration::Names
+            {
                 pkg.bundled_dependencies = prior_pkg.bundled_dependencies.clone();
+                pkg.bundled_dependencies_declared = prior_pkg.bundled_dependencies_declared;
             }
         }
         if self.bun_config_version.is_none() {

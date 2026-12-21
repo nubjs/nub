@@ -4,12 +4,13 @@ use super::dep_path::{
     strip_patch_hash_suffix, version_to_dep_path,
 };
 use super::raw::{
-    RawBinSpec, RawDepSpec, RawPnpmLockfile, RawRuntimeVariant, local_source_from_resolution,
-    parse_raw_lockfile,
+    RawBinSpec, RawDepSpec, RawPackageInfo, RawPnpmLockfile, RawRuntimeVariant, RawSnapshot,
+    local_source_from_resolution, parse_raw_lockfile,
 };
 use crate::{
-    CatalogEntry, DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph,
-    ParseOptions, PeerDepMeta, RuntimePin, RuntimeTarget, RuntimeVariant, git_commits_match,
+    BundledDeclaration, CatalogEntry, DepType, DirectDep, Error, LocalSource, LockedPackage,
+    LockfileGraph, ParseOptions, PeerDepMeta, RuntimePin, RuntimeTarget, RuntimeVariant,
+    git_commits_match,
 };
 use aube_util::path::normalize_lexical;
 use std::collections::{BTreeMap, BTreeSet};
@@ -643,11 +644,10 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                     })
                     .collect();
             }
-            if let Some(snap) = snap
-                && let Some(bundled) = snap.bundled_dependencies.clone()
-            {
-                local_pkg.bundled_dependencies = bundled;
-            }
+            (
+                local_pkg.bundled_dependencies,
+                local_pkg.bundled_dependencies_declared,
+            ) = bundled_dependencies(pkg_info, snap);
             if let Some(pkg_info) = pkg_info
                 && let Some(ref res) = pkg_info.resolution
                 && let Some(mut ls) = local_source_from_resolution(res)
@@ -810,9 +810,8 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         rewrite_snapshot_alias_deps(&mut dependencies, &mut alias_remaps);
         rewrite_snapshot_alias_deps(&mut optional_dependencies, &mut alias_remaps);
         dependencies.extend(optional_dependencies.clone());
-        let bundled_dependencies = snapshot
-            .and_then(|s| s.bundled_dependencies.clone())
-            .unwrap_or_default();
+        let (bundled_dependencies, bundled_dependencies_declared) =
+            bundled_dependencies(pkg_info, snapshot);
         let optional = snapshot.and_then(|s| s.optional).unwrap_or(false);
         let transitive_peer_dependencies = snapshot
             .and_then(|s| s.transitive_peer_dependencies.clone())
@@ -929,6 +928,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 cpu: cpu.into(),
                 libc: libc.into(),
                 bundled_dependencies,
+                bundled_dependencies_declared,
                 optional,
                 transitive_peer_dependencies,
                 tarball_url,
@@ -1572,5 +1572,29 @@ fn git_commit_from_dep_path_version(version: &str) -> Option<&str> {
         Some(commit)
     } else {
         None
+    }
+}
+
+/// `bundledDependencies` from the `packages:` entry, where pnpm records it,
+/// else from the snapshot, where Nub recorded the names before. `true`
+/// names nothing: pnpm leaves bundled packages out of the snapshot.
+fn bundled_dependencies(
+    pkg_info: Option<&RawPackageInfo>,
+    snapshot: Option<&RawSnapshot>,
+) -> (Vec<String>, BundledDeclaration) {
+    match pkg_info.and_then(|p| p.bundled_dependencies.as_ref()) {
+        Some(declared) => {
+            let names = match declared {
+                aube_manifest::BundledDependencies::List(names) => names.clone(),
+                aube_manifest::BundledDependencies::All(_) => Vec::new(),
+            };
+            (names, BundledDeclaration::of(Some(declared)))
+        }
+        None => (
+            snapshot
+                .and_then(|s| s.bundled_dependencies.clone())
+                .unwrap_or_default(),
+            BundledDeclaration::Names,
+        ),
     }
 }

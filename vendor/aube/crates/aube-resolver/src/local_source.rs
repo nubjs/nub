@@ -18,6 +18,7 @@ pub struct LocalManifest {
     pub peer_dependencies: BTreeMap<String, String>,
     pub peer_dependencies_meta: BTreeMap<String, aube_lockfile::PeerDepMeta>,
     pub bundled_dependencies: Vec<String>,
+    pub bundled_dependencies_declared: aube_lockfile::BundledDeclaration,
     pub os: Vec<String>,
     pub cpu: Vec<String>,
     pub libc: Vec<String>,
@@ -65,6 +66,8 @@ impl LocalManifest {
                     .collect()
             })
             .unwrap_or_default();
+        let bundled_dependencies_declared =
+            aube_lockfile::BundledDeclaration::of(pj.bundled_dependencies.as_ref());
         Self {
             version: pj.version.unwrap_or_else(|| "0.0.0".to_string()),
             dependencies: pj.dependencies,
@@ -72,6 +75,7 @@ impl LocalManifest {
             peer_dependencies: pj.peer_dependencies,
             peer_dependencies_meta,
             bundled_dependencies,
+            bundled_dependencies_declared,
             os,
             cpu,
             libc,

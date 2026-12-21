@@ -27,8 +27,8 @@ struct Package {
     source: &'static str,
     /// Has a `postinstall` that writes a `built` file.
     builds: bool,
-    /// The `engines` value as JSON, when it declares one.
-    engines: &'static str,
+    /// More manifest fields, as a JSON object.
+    manifest: &'static str,
 }
 
 fn split(spec: &str) -> (&str, &str) {
@@ -85,8 +85,9 @@ impl Registry {
                     "postinstall": "node -e \"require('fs').writeFileSync('built','')\"",
                 });
             }
-            if !pkg.engines.is_empty() {
-                manifest["engines"] = serde_json::from_str(pkg.engines).unwrap();
+            if !pkg.manifest.is_empty() {
+                let extra: Map<String, Value> = serde_json::from_str(pkg.manifest).unwrap();
+                manifest.as_object_mut().unwrap().extend(extra);
             }
             std::fs::write(src.join("package.json"), manifest.to_string()).unwrap();
             std::fs::write(src.join("index.js"), pkg.source).unwrap();
@@ -900,18 +901,19 @@ fn bracketed_public_hoist_pattern_lines_hoist_under_every_pnpm_major() {
     }
 }
 
-/// pnpm 9 to 11 record a legacy array `engines` in `pnpm-lock.yaml` by
-/// index; pnpm 12 leaves it out. Nub writes what the declared pnpm writes,
+/// pnpm 9 to 11 record a legacy array `engines` by index and pnpm 12 leaves
+/// it out; pnpm before 11.19.0 records a declared empty `bundledDependencies`
+/// and later ones leave it out. Nub writes what the declared pnpm writes,
 /// and an unpinned project gets pnpm 12's lockfile.
 #[test]
-fn a_legacy_array_engines_is_recorded_as_the_declared_pnpm_records_it() {
+fn legacy_manifest_fields_are_recorded_as_the_declared_pnpm_records_them() {
     let registry = Registry::start(&[Package {
         spec: "legacy@1.0.0",
-        engines: r#"["node >= 0.8.0"]"#,
+        manifest: r#"{"engines": ["node >= 0.8.0"], "bundleDependencies": []}"#,
         ..Default::default()
     }]);
     let mut written = Vec::new();
-    for pnpm in ["9.15.9", "10.34.10", "11.29.1", "12.30.1", ""] {
+    for pnpm in ["9.15.9", "10.34.10", "11.18.0", "11.19.0", "12.30.1", ""] {
         let project = registry.project();
         let mut manifest = json!({
             "name": "app", "version": "1.0.0", "private": true,
@@ -924,23 +926,27 @@ fn a_legacy_array_engines_is_recorded_as_the_declared_pnpm_records_it() {
         project.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
         project.nub(&["install", "--lockfile-only"]);
         let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
-        let engines = lockfile
-            .lines()
-            .find_map(|line| line.trim_start().strip_prefix("engines: "))
-            .map(str::to_string);
-        written.push((pnpm, engines));
+        let field = |key: &str| {
+            lockfile
+                .lines()
+                .find_map(|line| line.trim_start().strip_prefix(key))
+                .map(str::to_string)
+        };
+        written.push((pnpm, field("engines: "), field("bundledDependencies: ")));
     }
     let indexed = || Some("{'0': node >= 0.8.0}".to_string());
+    let empty = || Some("[]".to_string());
     assert_eq!(
         written,
         [
-            ("9.15.9", indexed()),
-            ("10.34.10", indexed()),
-            ("11.29.1", indexed()),
-            ("12.30.1", None),
-            ("", None),
+            ("9.15.9", indexed(), empty()),
+            ("10.34.10", indexed(), empty()),
+            ("11.18.0", indexed(), empty()),
+            ("11.19.0", indexed(), None),
+            ("12.30.1", None, None),
+            ("", None, None),
         ],
-        "(declared pnpm, the `engines` pnpm-lock.yaml records)"
+        "(declared pnpm, the `engines` and `bundledDependencies` pnpm-lock.yaml records)"
     );
 }
 

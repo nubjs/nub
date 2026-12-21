@@ -394,7 +394,7 @@ fn claim_bins_of_pkg_dir(
     if let Some(pkg_json) = pkg_json {
         claims.offer_pkg(pkg_dir, name, pkg_json, false)?;
     }
-    claim_bundled_bins(claims, pkg_dir, graph, dep_path)
+    claim_bundled_bins(claims, pkg_dir, pkg_json, graph, dep_path)
 }
 
 /// Hoisted layout: shim every placed package's bins into the `.bin` of
@@ -1036,13 +1036,27 @@ fn bin_link_paths(bin_dir: &Path, name: &str) -> Vec<PathBuf> {
 fn claim_bundled_bins(
     claims: &mut BinClaims,
     pkg_dir: &std::path::Path,
+    pkg_json: Option<&serde_json::Value>,
     graph: &aube_lockfile::LockfileGraph,
     dep_path: &str,
 ) -> miette::Result<()> {
     let Some(locked) = graph.get_package(dep_path) else {
         return Ok(());
     };
-    for bundled in &locked.bundled_dependencies {
+    // `pnpm-lock.yaml` records `bundledDependencies: true` without names, so
+    // a package read from one names its bundle in its own `dependencies`.
+    let every_dependency: Vec<String> = if locked.bundled_dependencies.is_empty()
+        && locked.bundled_dependencies_declared == aube_lockfile::BundledDeclaration::All
+    {
+        pkg_json
+            .and_then(|json| json.get("dependencies"))
+            .and_then(|deps| deps.as_object())
+            .map(|deps| deps.keys().cloned().collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for bundled in locked.bundled_dependencies.iter().chain(&every_dependency) {
         let bundled_dir = pkg_dir.join("node_modules").join(bundled);
         let bundled_pkg_json_path = bundled_dir.join("package.json");
         let Ok(content) = std::fs::read_to_string(&bundled_pkg_json_path) else {
@@ -1439,6 +1453,46 @@ mod tests {
             .join(".bin")
             .join("node-gyp-build-optional-packages");
         (graph, expected_shim)
+    }
+
+    /// `pnpm-lock.yaml` records `bundledDependencies: true` without the
+    /// names, so a package read from one still offers the bins of every
+    /// dependency its manifest bundles.
+    #[test]
+    fn a_bundle_recorded_as_true_offers_the_bins_its_manifest_bundles() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = dir.path().join("parent");
+        let inner = pkg_dir.join("node_modules/inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let manifest = serde_json::json!({
+            "name": "parent", "version": "1.0.0",
+            "dependencies": { "inner": "1.0.0" },
+            "bundleDependencies": true,
+        });
+        std::fs::write(
+            inner.join("package.json"),
+            r#"{"name":"inner","version":"1.0.0","bin":{"inner":"cli.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(inner.join("cli.js"), "#!/usr/bin/env node\n").unwrap();
+        let mut parent = locked("parent", "1.0.0", BTreeMap::new());
+        parent.bundled_dependencies_declared = aube_lockfile::BundledDeclaration::All;
+        let graph = LockfileGraph {
+            packages: BTreeMap::from([("parent@1.0.0".to_string(), parent)]),
+            ..Default::default()
+        };
+        let mut claims = BinClaims::default();
+        claim_bins_of_pkg_dir(
+            &mut claims,
+            &pkg_dir,
+            "parent",
+            Some(&manifest),
+            &graph,
+            "parent@1.0.0",
+        )
+        .unwrap();
+        let claimed: Vec<_> = claims.0.keys().cloned().collect();
+        assert_eq!(claimed, ["inner"], "bins offered for the bundled `inner`");
     }
 
     /// THE LINK-SITE TRANSITIVE-BIN REGRESSION. `maybe_link_dep_bins` is

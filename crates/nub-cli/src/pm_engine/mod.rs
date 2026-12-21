@@ -1694,14 +1694,14 @@ pub(crate) fn parse_major_minor(version: &str) -> (Option<u64>, Option<u64>) {
     (major, minor)
 }
 
-/// Whether an exact pnpm pin is older than 11.28.7. A partial version or a range
-/// is not, so it gets the current behavior.
-fn predates_pnpm_11_28_7(version: &str) -> bool {
+/// Whether an exact pnpm pin is older than `release`. A partial version or a
+/// range is not, so it gets the current behavior.
+fn predates_pnpm(version: &str, release: (u64, u64, u64)) -> bool {
     let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
     let mut next = || parts.next().flatten();
     matches!(
         (next(), next(), next()),
-        (Some(major), Some(minor), Some(patch)) if (major, minor, patch) < (11, 28, 7)
+        (Some(major), Some(minor), Some(patch)) if (major, minor, patch) < release
     )
 }
 
@@ -2464,12 +2464,22 @@ fn apply_engine_config_policy() -> ConfigSurface {
     let pnpm_10_or_older =
         read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 10);
     let hoist_meta_only_peers = !pnpm_10_or_older;
-    let frozen_accepts_local_drift = pnpm_10_or_older
-        || read_branded_pnpm_config
-            && std::env::current_dir()
+    let declared_pnpm_version = read_branded_pnpm_config
+        .then(|| {
+            std::env::current_dir()
                 .ok()
                 .and_then(|dir| nub_core::pm::resolve::declared_pm_version(&dir, "pnpm"))
-                .is_some_and(|version| predates_pnpm_11_28_7(&version));
+        })
+        .flatten();
+    let pnpm_predates = |release| {
+        pnpm_10_or_older
+            || declared_pnpm_version
+                .as_deref()
+                .is_some_and(|version| predates_pnpm(version, release))
+    };
+    let frozen_accepts_local_drift = pnpm_predates((11, 28, 7));
+    // pnpm 11.19.0 stopped recording a declared empty `bundledDependencies`.
+    let records_empty_bundled_dependencies = pnpm_predates((11, 19, 0));
     let workspace_npmrc = match workspace_npmrc_model(&surface, declared_pnpm_major()) {
         nub_core::workspace::npmrc::MemberNpmrc::Ignored => aube_util::WorkspaceNpmrc::RootOnly,
         nub_core::workspace::npmrc::MemberNpmrc::Layered => {
@@ -2514,6 +2524,7 @@ fn apply_engine_config_policy() -> ConfigSurface {
         // only a declared pnpm 9 to 11 pin selects the verbatim record.
         c.pnpm_engines_verbatim =
             read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 11);
+        c.pnpm_records_empty_bundled_dependencies = records_empty_bundled_dependencies;
         c.npmrc_lists_verbatim = read_branded_pnpm_config;
         c.workspace_npmrc = workspace_npmrc;
         c.invocation_dir = cwd.clone();

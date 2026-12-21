@@ -3,7 +3,7 @@ use super::dep_path::{
     version_to_dep_path,
 };
 use super::format::reformat_for_pnpm_parity;
-use crate::{DepType, Error, LocalSource, LockfileGraph, link_from_importer};
+use crate::{BundledDeclaration, DepType, Error, LocalSource, LockfileGraph, link_from_importer};
 use aube_manifest::PackageJson;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -118,6 +118,7 @@ pub(super) fn build(
         .and_then(|name| name.to_str())
         .is_some_and(|name| name == "pnpm-lock.yaml");
     let engines_verbatim = aube_util::engine_context().pnpm_engines_verbatim;
+    let records_empty_bundled = aube_util::engine_context().pnpm_records_empty_bundled_dependencies;
     // pnpm never records workspace members in `packages:`/`snapshots:`;
     // the consuming importer carries `version: link:<dir relative to
     // that importer>` with the manifest's `workspace:` specifier
@@ -711,6 +712,14 @@ pub(super) fn build(
                 has_bin: !pkg.bin.is_empty(),
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_meta,
+                bundled_dependencies: match pkg.bundled_dependencies_declared {
+                    BundledDeclaration::All => Some(serde_json::Value::Bool(true)),
+                    BundledDeclaration::Empty => {
+                        records_empty_bundled.then(|| serde_json::Value::Array(Vec::new()))
+                    }
+                    BundledDeclaration::Names => (!pkg.bundled_dependencies.is_empty())
+                        .then(|| serde_json::json!(pkg.bundled_dependencies)),
+                },
                 alias_of: (!native_pnpm_aliases)
                     .then(|| pkg.alias_of.clone())
                     .flatten(),
@@ -783,6 +792,7 @@ pub(super) fn build(
                 has_bin: pin.has_bin,
                 peer_dependencies: None,
                 peer_dependencies_meta: None,
+                bundled_dependencies: None,
                 alias_of: None,
             },
         );
@@ -871,11 +881,6 @@ pub(super) fn build(
                     Some(pkg.transitive_peer_dependencies.clone())
                 },
                 optional: if pkg.optional { Some(true) } else { None },
-                bundled_dependencies: if pkg.bundled_dependencies.is_empty() {
-                    None
-                } else {
-                    Some(pkg.bundled_dependencies.clone())
-                },
             },
         );
     }
@@ -890,7 +895,6 @@ pub(super) fn build(
                 optional_dependencies: None,
                 transitive_peer_dependencies: None,
                 optional: None,
-                bundled_dependencies: None,
             },
         );
     }
@@ -1399,6 +1403,10 @@ struct WritablePackageInfo {
     peer_dependencies: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peer_dependencies_meta: Option<BTreeMap<String, WritablePeerDepMeta>>,
+    /// The declared names, or `true`, or `[]` (pnpm before 11.19.0). Last, as
+    /// pnpm sorts a key outside its priority list after the listed ones.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bundled_dependencies: Option<serde_json::Value>,
     /// Real registry name for npm-alias deps. Aube-specific extension
     /// (pnpm encodes aliases in the snapshot key itself — e.g.
     /// `odd-alias@npm:is-odd@3.0.1` — but aube keys by `alias@version`
@@ -1415,10 +1423,7 @@ struct WritableSnapshot {
     // Order mirrors pnpm's `LockfilePackageSnapshot` emit order
     // (dependencies → optionalDependencies → transitivePeerDependencies
     // → optional) so a parse-then-write round-trip stays diff-clean
-    // against pnpm's own output. `bundledDependencies` is not in pnpm's
-    // snapshot schema (lives on `LockfilePackageInfo`, pre-existing
-    // aube quirk) — placed last so it does not split the pnpm-
-    // canonical block.
+    // against pnpm's own output.
     #[serde(skip_serializing_if = "Option::is_none")]
     dependencies: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1427,6 +1432,4 @@ struct WritableSnapshot {
     transitive_peer_dependencies: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     optional: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bundled_dependencies: Option<Vec<String>>,
 }

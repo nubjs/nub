@@ -224,6 +224,11 @@ pub struct EngineContext {
     /// only the string ranges of the object form, which is the default.
     pub pnpm_engines_verbatim: bool,
 
+    /// Whether `pnpm-lock.yaml` records a declared empty
+    /// `bundledDependencies: []`, as pnpm before 11.19.0 does. Later pnpm
+    /// records only names or `true`, which is the default.
+    pub pnpm_records_empty_bundled_dependencies: bool,
+
     /// Whether a list setting's plain `key=value` line in a `.npmrc` file is
     /// one element, as npm's `ini` reads it and pnpm keeps it:
     /// `public-hoist-pattern=a,b` is the single pattern `a,b`. An embedder
@@ -529,6 +534,7 @@ impl Default for EngineContext {
             hoist_meta_only_peers: true,
             frozen_accepts_local_drift: false,
             pnpm_engines_verbatim: false,
+            pnpm_records_empty_bundled_dependencies: false,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
             invocation_dir: None,
