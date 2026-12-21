@@ -12543,10 +12543,10 @@ fn exec_program(program: &Path, args: &[String], envs: &[(String, String)]) -> R
     Err(anyhow::Error::new(err).context(format!("could not exec {}", program.display())))
 }
 
-/// No `exec` on Windows: spawn + wait, forwarding the exit code. Exit-code
-/// fidelity through this path is asserted on the windows-latest CI leg
-/// (`tests/pm_shim_windows.rs` — both the `.cmd` fall-through and the
-/// node-run pinned PM).
+/// No `exec` on Windows: spawn a child that ends with this process, and forward
+/// its exit code. Exit-code fidelity through this path is asserted on the
+/// windows-latest CI leg (`tests/pm_shim_windows.rs` — both the `.cmd`
+/// fall-through and the node-run pinned PM).
 #[cfg(not(unix))]
 fn exec_program(program: &Path, args: &[String], envs: &[(String, String)]) -> Result<i32> {
     let mut cmd = std::process::Command::new(program);

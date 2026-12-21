@@ -88,6 +88,24 @@ The persistent shim installed by `nub node shim` is the opposite: it runs the re
 
 For interactive Unix children, [[crates/nub-core/src/node/spawn.rs#foreground_child]] hands the terminal to the child's process group, then sends `SIGCONT`: a child that reads before the parent runs can already be stopped by `SIGTTIN`. The PTY regression test waits for that stop before handing over the terminal, and checks both the stopped negative control and a successful read. The guard restores the parent's foreground group when the child exits.
 
+## Process lifetime
+
+Nub stays alive as the parent of the program it runs, so the two processes have to end like one. Each platform needs its own mechanism for that.
+
+[[crates/nub-core/src/node/spawn.rs#guard_child]] covers the parent being killed outright. It is one call on every platform, so no caller can guard one and forget another.
+
+| | Signals and Ctrl+C | Parent killed outright |
+|---|---|---|
+| Linux | Nub forwards them to the child's process group | `PR_SET_PDEATHSIG` on the child |
+| macOS | Nub forwards them to the child's process group | A watcher process that ends the group when a pipe closes |
+| Windows | The console delivers them to both processes, and Nub waits | A job object that ends its processes when Nub's handle closes |
+
+The two Windows columns depend on each other. The job ends the child the moment Nub dies, so Nub must not die of a Ctrl+C the child is still handling. While a child runs, [[crates/nub-core/src/node/windows_child.rs#track]] leaves the event to the child and exits with its status. Nub then starts nothing else, so an interrupted `nub -r run` stops there.
+
+How far the job reaches depends on the child. Node already puts its own children in such a job, so killing it is enough, and a daemon it started `detached` survives as it would under plain Node. A shell takes nothing down with it, so there the job holds everything beneath the shell. On a normal exit Nub releases the job first, and a program the script left in the background keeps running.
+
+The same rule holds for the wrappers in front of Nub on Windows. The `nubx.exe` stub holds `nub.exe` in a job of its own, and the npm launcher outlives Ctrl+C without passing it on, because Node's `kill` on Windows ends the target at once.
+
 ## Turning it off
 
 Both `--node` and a truthy `NODE_COMPAT` disable runtime augmentation — no hooks, no preload, no injected flags, no path shim. They compose, and they differ in reach.
