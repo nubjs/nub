@@ -357,6 +357,17 @@ fn pick_best(
     ancestors: &[(String, String)],
     is_match: impl Fn(&OverrideRule, &[AncestorFrame<'_>]) -> bool,
 ) -> Option<String> {
+    most_specific(rules, ancestors, is_match)
+        .last()
+        .map(|r| r.replacement.clone())
+}
+
+/// The matching rules that tie on specificity, in [`compile`]'s order.
+fn most_specific<'a>(
+    rules: &'a [OverrideRule],
+    ancestors: &[(String, String)],
+    is_match: impl Fn(&OverrideRule, &[AncestorFrame<'_>]) -> bool,
+) -> Vec<&'a OverrideRule> {
     let frames: Vec<AncestorFrame<'_>> = ancestors
         .iter()
         .map(|(n, v)| AncestorFrame {
@@ -364,45 +375,49 @@ fn pick_best(
             version: v,
         })
         .collect();
-    rules
-        .iter()
-        .filter(|r| is_match(r, &frames))
-        .max_by_key(|r| {
-            let named_parents = r.parents.iter().filter(|p| !p.is_wildcard()).count();
-            named_parents * 2 + usize::from(r.target.version_req.is_some())
-        })
-        .map(|r| r.replacement.clone())
+    let specificity = |r: &OverrideRule| {
+        let named_parents = r.parents.iter().filter(|p| !p.is_wildcard()).count();
+        named_parents * 2 + usize::from(r.target.version_req.is_some())
+    };
+    let matching: Vec<&OverrideRule> = rules.iter().filter(|r| is_match(r, &frames)).collect();
+    let top = matching.iter().map(|r| specificity(r)).max();
+    matching
+        .into_iter()
+        .filter(|r| Some(specificity(r)) == top)
+        .collect()
 }
 
 /// The specifiers a lockfile may record for a root importer's direct
-/// dependency declared as `spec`, which an override rewrote.
+/// dependency declared as `spec`, which an override rewrote. `range` is
+/// what resolution starts from: `spec`, or for a `catalog:` reference the
+/// catalog's range.
 ///
-/// pnpm applies one override, choosing among those that apply by their
-/// declaration order, which a sorted map cannot see, so the replacement of
-/// any rule that applies is one. Resolution picks by specificity, then
-/// matches the overrides once more against the value it wrote; when that
-/// second pass lands on another rule, its replacement is what resolution
-/// records.
-pub fn root_override_specs(rules: &[OverrideRule], name: &str, spec: &str) -> Vec<String> {
+/// Resolution takes the last of the most specific rules that apply, in key
+/// order, and pnpm one of them by declaration order, which a sorted map
+/// cannot see, so each of their replacements is one. When that pick changes
+/// the range, resolution matches the overrides once more against the new
+/// value and records what that second pass gives.
+pub fn root_override_specs(
+    rules: &[OverrideRule],
+    name: &str,
+    spec: &str,
+    range: &str,
+) -> Vec<String> {
     let catalog_reference = crate::pkg::is_catalog_spec(spec);
-    let mut specs: Vec<String> = rules
-        .iter()
-        .filter(|r| {
-            if catalog_reference {
-                matches_catalog_reference(r, name, spec, &[])
-            } else {
-                matches(r, name, spec, &[])
-            }
-        })
-        .map(|r| r.replacement.clone())
-        .collect();
-    let first = if catalog_reference {
-        pick_catalog_override_spec(rules, name, spec, &[])
-    } else {
-        pick_override_spec(rules, name, spec, &[])
-    };
-    if let Some(first) = first.filter(|first| first != "-") {
-        specs.extend(pick_override_spec(rules, name, &first, &[]));
+    let tied = most_specific(rules, &[], |r, frames| {
+        if catalog_reference {
+            matches_catalog_reference(r, name, spec, frames)
+        } else {
+            matches(r, name, spec, frames)
+        }
+    });
+    let mut specs: Vec<String> = tied.iter().map(|r| r.replacement.clone()).collect();
+    if let Some(first) = tied
+        .last()
+        .map(|r| r.replacement.as_str())
+        .filter(|first| *first != "-" && *first != range)
+    {
+        specs.extend(pick_override_spec(rules, name, first, &[]));
     }
     specs
 }

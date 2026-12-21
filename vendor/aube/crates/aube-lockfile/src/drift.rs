@@ -110,6 +110,7 @@ impl LockfileGraph {
                 importer,
                 &manifest,
                 &effective,
+                workspace_catalogs,
                 &no_members,
                 Some(LockfileKind::Npm),
             ) {
@@ -260,7 +261,7 @@ impl LockfileGraph {
         {
             return DriftStatus::Stale { reason };
         }
-        self.check_drift_for_importer(".", manifest, &effective, kind)
+        self.check_drift_for_importer(".", manifest, &effective, workspace_catalogs, kind)
     }
 
     fn check_drift_workspace_with_options(
@@ -307,6 +308,7 @@ impl LockfileGraph {
                 importer_path,
                 manifest,
                 &effective_overrides,
+                workspace_catalogs,
                 &workspace_link_names,
                 kind,
             ) {
@@ -754,12 +756,14 @@ impl LockfileGraph {
         importer_path: &str,
         manifest: &aube_manifest::PackageJson,
         effective_overrides: &BTreeMap<String, String>,
+        workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         kind: Option<LockfileKind>,
     ) -> DriftStatus {
         self.check_drift_for_importer_with_workspace_links(
             importer_path,
             manifest,
             effective_overrides,
+            workspace_catalogs,
             &std::collections::HashSet::new(),
             kind,
         )
@@ -770,6 +774,7 @@ impl LockfileGraph {
         importer_path: &str,
         manifest: &aube_manifest::PackageJson,
         effective_overrides: &BTreeMap<String, String>,
+        workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         workspace_link_names: &std::collections::HashSet<&str>,
         kind: Option<LockfileKind>,
     ) -> DriftStatus {
@@ -962,11 +967,12 @@ impl LockfileGraph {
                     // a direct dep, so a pnpm-generated lockfile shows
                     // `specifier: ">=3.0.5"` even though `package.json`
                     // still reads `^3.0.4`. Accept that as fresh when
-                    // the recorded spec is what an override that applies
-                    // to this dependency rewrites it to — otherwise any
-                    // pnpm-written lockfile with overrides reads stale
+                    // the recorded spec is what resolution or pnpm writes
+                    // for this dependency under these overrides —
+                    // otherwise any lockfile with overrides reads stale
                     // on every frozen install.
-                    if aube_util::overrides::root_override_specs(&override_rules, name, spec)
+                    let range = catalog_range(spec, name, workspace_catalogs).unwrap_or(spec);
+                    if aube_util::overrides::root_override_specs(&override_rules, name, spec, range)
                         .iter()
                         .any(|s| s == locked_spec)
                     {
@@ -1202,19 +1208,31 @@ fn resolve_catalog_refs_in_overrides(
     overrides
         .iter()
         .map(|(k, v)| {
-            let resolved = v
-                .strip_prefix("catalog:")
-                .map(|tail| if tail.is_empty() { "default" } else { tail })
-                .and_then(|cat_name| workspace_catalogs.get(cat_name))
-                .and_then(|cat| {
-                    aube_util::overrides::target_name(k)
-                        .and_then(|package_name| cat.get(&package_name))
-                })
-                .cloned()
-                .unwrap_or_else(|| v.clone());
-            (k.clone(), resolved)
+            let resolved = aube_util::overrides::target_name(k)
+                .and_then(|package_name| catalog_range(v, &package_name, workspace_catalogs))
+                .unwrap_or(v);
+            (k.clone(), resolved.to_string())
         })
         .collect()
+}
+
+/// The range `catalog:` / `catalog:<name>` names for `package`, as resolution
+/// reads it; `None` for any other spec or a missing entry.
+fn catalog_range<'a>(
+    spec: &str,
+    package: &str,
+    workspace_catalogs: &'a BTreeMap<String, BTreeMap<String, String>>,
+) -> Option<&'a str> {
+    let catalog = spec.strip_prefix("catalog:")?;
+    let catalog = if catalog.is_empty() {
+        "default"
+    } else {
+        catalog
+    };
+    workspace_catalogs
+        .get(catalog)?
+        .get(package)
+        .map(String::as_str)
 }
 
 /// Compare two override maps and return a human-readable reason
@@ -2390,8 +2408,12 @@ mod drift_tests {
     }
 
     #[test]
-    fn override_rewritten_spec_reads_fresh_only_where_an_override_gives_it() {
-        let drift = |overrides: &[(&str, &str)], locked: &str, declared: &str| {
+    fn override_rewritten_spec_reads_fresh_only_where_resolution_or_pnpm_writes_it() {
+        let no_catalogs = BTreeMap::new();
+        let drift = |overrides: &[(&str, &str)],
+                     locked: &str,
+                     declared: &str,
+                     catalogs: &BTreeMap<String, BTreeMap<String, String>>| {
             let mut graph = make_graph(&[("semver", locked, &format!("semver@{locked}"))]);
             for (k, v) in overrides {
                 graph.overrides.insert((*k).into(), (*v).into());
@@ -2401,31 +2423,57 @@ mod drift_tests {
                 &make_manifest(&[("semver", declared)]),
                 &overrides,
                 &[],
-                &BTreeMap::new(),
+                catalogs,
             )
         };
+        let stale = |status: DriftStatus| matches!(status, DriftStatus::Stale { .. });
         // Resolution applies `semver@>=7.5.0` to `^7.0.0`, which it
         // intersects, and records `7.6.0`; moving the manifest to `<7`
         // takes the override off, so that pin is stale.
         let one = [("semver@>=7.5.0", "7.6.0")];
-        assert_eq!(drift(&one, "7.6.0", "^7.0.0"), DriftStatus::Fresh);
-        assert!(matches!(
-            drift(&one, "7.6.0", "<7"),
-            DriftStatus::Stale { .. }
-        ));
-        // Both rules apply to `^7.0.0`; pnpm takes whichever was declared
-        // last, so either value is fresh, and one no rule gives is not.
-        let two = [("semver@>=7.5.0 <8", "7.6.0"), ("semver", "7.7.0")];
-        assert_eq!(drift(&two, "7.6.0", "^7.0.0"), DriftStatus::Fresh);
-        assert_eq!(drift(&two, "7.7.0", "^7.0.0"), DriftStatus::Fresh);
-        assert!(matches!(
-            drift(&two, "7.5.0", "^7.0.0"),
-            DriftStatus::Stale { .. }
-        ));
-        // Resolution writes `6.3.1`, then its second pass finds `semver@^6`
-        // applies to that and records `6.3.2`.
+        assert_eq!(
+            drift(&one, "7.6.0", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
+        assert!(stale(drift(&one, "7.6.0", "<7", &no_catalogs)));
+        // A range-keyed rule outranks a bare one in resolution and in pnpm
+        // 11, so the bare rule's pin from before the manifest moved to
+        // `^7.0.0` is stale.
+        let bare = [("semver", "6.3.1"), ("semver@^7", "7.7.0")];
+        assert_eq!(
+            drift(&bare, "7.7.0", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
+        assert!(stale(drift(&bare, "6.3.1", "^7.0.0", &no_catalogs)));
+        // pnpm 11 writes `6.3.1`; resolution writes it too, and since that
+        // is outside `>=7.5.0 <8`, its second pass records the bare `7.7.0`.
+        let second = [("semver@>=7.5.0 <8", "6.3.1"), ("semver", "7.7.0")];
+        assert_eq!(
+            drift(&second, "6.3.1", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
+        assert_eq!(
+            drift(&second, "7.7.0", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
         let chain = [("semver@^7", "6.3.1"), ("semver@^6", "6.3.2")];
-        assert_eq!(drift(&chain, "6.3.2", "^7.0.0"), DriftStatus::Fresh);
+        assert_eq!(
+            drift(&chain, "6.3.2", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
+        // A `catalog:` dependency starts from the catalog's `6.3.1`. The bare
+        // rule writes that same value, so resolution takes no second pass
+        // and `semver@^6`'s `6.3.0` is stale.
+        let catalogs = BTreeMap::from([(
+            "default".to_string(),
+            BTreeMap::from([("semver".to_string(), "6.3.1".to_string())]),
+        )]);
+        let catalog = [("semver", "6.3.1"), ("semver@^6", "6.3.0")];
+        assert_eq!(
+            drift(&catalog, "6.3.1", "catalog:", &catalogs),
+            DriftStatus::Fresh
+        );
+        assert!(stale(drift(&catalog, "6.3.0", "catalog:", &catalogs)));
     }
 
     #[test]
