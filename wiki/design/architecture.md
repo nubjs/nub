@@ -104,6 +104,8 @@ The two Windows columns depend on each other. The job ends the child the moment 
 
 How far the job reaches depends on the child. Node already puts its own children in such a job, so killing it is enough, and a daemon it started `detached` survives as it would under plain Node. A shell takes nothing down with it, so there the job holds everything beneath the shell. On a normal exit Nub releases the job first, and a program the script left in the background keeps running.
 
+A batch file is the one child Nub does not wait out. After Ctrl+C `cmd` asks whether to terminate the job and holds the terminal, so once the program it ran has gone, Nub ends `cmd` as well.
+
 The same rule holds for the wrappers in front of Nub on Windows. The `nubx.exe` stub holds `nub.exe` in a job of its own, and the npm launcher outlives Ctrl+C without passing it on, because Node's `kill` on Windows ends the target at once.
 
 ## Turning it off
