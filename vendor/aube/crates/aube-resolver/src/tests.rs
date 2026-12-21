@@ -10742,6 +10742,64 @@ async fn an_npm_root_links_a_member_whatever_declares_it() {
     }
 }
 
+// A resolve that reuses entries from such a lockfile makes the repairs too: the
+// peer the compatibility database gives `redux-thunk@2.3.0` binds to the `redux`
+// the graph holds, and the package keeps the manifest's peers for the writers.
+#[tokio::test]
+async fn a_resolve_reusing_a_lockfile_without_the_repairs_makes_them() {
+    let node = |name: &str, version: &str| aube_lockfile::LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        ..Default::default()
+    };
+    let existing = LockfileGraph {
+        packages: [node("redux-thunk", "2.3.0"), node("redux", "4.2.1")]
+            .into_iter()
+            .map(|pkg| (pkg.dep_path.clone(), pkg))
+            .collect(),
+        ..Default::default()
+    };
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client).with_dependency_policy(crate::DependencyPolicy {
+        package_extensions: vec![crate::PackageExtension {
+            selector: "redux-thunk@<=2.3.0".to_string(),
+            peer_dependencies: [("redux".to_string(), "^4.0.0".to_string())].into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.extend([
+        ("redux-thunk".to_string(), "2.3.0".to_string()),
+        ("redux".to_string(), "4.2.1".to_string()),
+    ]);
+
+    let graph = resolver
+        .resolve(&manifest, Some(&existing))
+        .await
+        .expect("every package comes from the lockfile");
+
+    let thunk = graph
+        .packages
+        .values()
+        .find(|pkg| pkg.name == "redux-thunk")
+        .unwrap_or_else(|| panic!("no redux-thunk: {:?}", graph.packages.keys()));
+    assert_eq!(
+        thunk.dependencies.get("redux").map(String::as_str),
+        Some("4.2.1"),
+        "the repaired peer binds: {thunk:?}"
+    );
+    assert_eq!(
+        thunk.manifest_peer_dependencies().count(),
+        0,
+        "the manifest's peers stay as the lockfile recorded them: {thunk:?}"
+    );
+}
+
 // npm's and bun's lockfiles record each package as its manifest declares it, so an
 // install from one makes the repairs a resolve makes: the peer the compatibility
 // database gives `debug@2.6.9`, and its optional edge from `backbone` to `jquery`.

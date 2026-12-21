@@ -3304,74 +3304,77 @@ impl<'a> ResolveDriver<'a> {
                     .await;
             }
 
+            let mut reused = LockedPackage {
+                name: task.name.clone(),
+                version: version.clone(),
+                integrity: locked_pkg.integrity.clone(),
+                dependencies: BTreeMap::new(),
+                optional_dependencies: BTreeMap::new(),
+                peer_dependencies: locked_pkg.peer_dependencies.clone(),
+                peer_dependencies_meta: locked_pkg.peer_dependencies_meta.clone(),
+                meta_only_peers: locked_pkg.meta_only_peers.clone(),
+                manifest_peers: locked_pkg.manifest_peers.clone(),
+                dep_path: dep_path.clone(),
+                local_source: locked_pkg.local_source.clone(),
+                os: locked_pkg.os.clone(),
+                cpu: locked_pkg.cpu.clone(),
+                libc: locked_pkg.libc.clone(),
+                bundled_dependencies: locked_pkg.bundled_dependencies.clone(),
+                bundled_dependencies_declared: locked_pkg.bundled_dependencies_declared,
+                optional: locked_pkg.optional,
+                transitive_peer_dependencies: locked_pkg.transitive_peer_dependencies.clone(),
+                tarball_url: locked_pkg.tarball_url.clone(),
+                registry_git_hosted: locked_pkg.registry_git_hosted,
+                force_tarball_url: locked_pkg.force_tarball_url,
+                alias_of: locked_pkg.alias_of.clone(),
+                yarn_checksum: locked_pkg.yarn_checksum.clone(),
+                engines: locked_pkg.engines.clone(),
+                bin: locked_pkg.bin.clone(),
+                declared_dependencies: locked_pkg.declared_dependencies.clone(),
+                declared_dependencies_known: locked_pkg.declared_dependencies_known,
+                declared_optional: locked_pkg.declared_optional.clone(),
+                license: locked_pkg.license.clone(),
+                funding: locked_pkg.funding.clone(),
+                npm_only: locked_pkg.npm_only.clone(),
+                extra_meta: locked_pkg.extra_meta.clone(),
+                has_install_script: locked_pkg.has_install_script,
+                has_shrinkwrap: locked_pkg.has_shrinkwrap,
+                in_bundle: locked_pkg.in_bundle,
+                bundled_packages: locked_pkg.bundled_packages.clone(),
+                deprecated: locked_pkg.deprecated.clone(),
+            };
+            // A lockfile from npm, bun or yarn records the peers the manifest
+            // declares, so reuse makes the repairs a fresh resolve makes.
+            crate::package_ext::repair_locked_peers(
+                &mut reused,
+                &self.resolver.dependency_policy.package_extensions,
+            );
             // pnpm 9 and 10 never supply a peer a package names only in
             // `peerDependenciesMeta`, and they tell one apart by reading the package's
-            // own manifest whenever its lockfile entry lists peers. A lockfile records
-            // such a peer as an optional `*` peer, the same as a declared one, so a
-            // package holding one reads its packument for that alone. Everything else
-            // still comes from the lockfile: its alias and its locked children.
-            let meta_only_peers = if !self.resolver.hoist_meta_only_peers
-                && locked_pkg.local_source.is_none()
-                && locked_pkg.peer_dependencies.iter().any(|(peer, range)| {
+            // own manifest whenever its lockfile entry lists peers. pnpm's lockfile
+            // records such a peer as an optional `*` peer, the same as a declared one,
+            // so a package holding one the repair did not name reads its packument for
+            // that alone. Everything else still comes from the lockfile: its alias and
+            // its locked children.
+            if !self.resolver.hoist_meta_only_peers
+                && reused.local_source.is_none()
+                && reused.peer_dependencies.iter().any(|(peer, range)| {
                     range == "*"
-                        && locked_pkg
+                        && !reused.meta_only_peers.contains(peer)
+                        && reused
                             .peer_dependencies_meta
                             .get(peer)
                             .is_some_and(|meta| meta.optional)
-                }) {
-                let registry_name = locked_pkg
+                })
+            {
+                let registry_name = reused
                     .alias_of
                     .clone()
                     .unwrap_or_else(|| task.registry_name().to_string());
-                self.meta_only_peers_of(&registry_name, &version).await?
-            } else {
-                locked_pkg.meta_only_peers.clone()
-            };
-            // Carry declared peer deps forward from the existing
-            // lockfile so subsequent peer-context computation sees
-            // them without a re-fetch.
-            self.resolved.insert(
-                dep_path.clone(),
-                LockedPackage {
-                    name: task.name.clone(),
-                    version: version.clone(),
-                    integrity: locked_pkg.integrity.clone(),
-                    dependencies: BTreeMap::new(),
-                    optional_dependencies: BTreeMap::new(),
-                    peer_dependencies: locked_pkg.peer_dependencies.clone(),
-                    peer_dependencies_meta: locked_pkg.peer_dependencies_meta.clone(),
-                    meta_only_peers,
-                    manifest_peers: locked_pkg.manifest_peers.clone(),
-                    dep_path: dep_path.clone(),
-                    local_source: locked_pkg.local_source.clone(),
-                    os: locked_pkg.os.clone(),
-                    cpu: locked_pkg.cpu.clone(),
-                    libc: locked_pkg.libc.clone(),
-                    bundled_dependencies: locked_pkg.bundled_dependencies.clone(),
-                    bundled_dependencies_declared: locked_pkg.bundled_dependencies_declared,
-                    optional: locked_pkg.optional,
-                    transitive_peer_dependencies: locked_pkg.transitive_peer_dependencies.clone(),
-                    tarball_url: locked_pkg.tarball_url.clone(),
-                    registry_git_hosted: locked_pkg.registry_git_hosted,
-                    force_tarball_url: locked_pkg.force_tarball_url,
-                    alias_of: locked_pkg.alias_of.clone(),
-                    yarn_checksum: locked_pkg.yarn_checksum.clone(),
-                    engines: locked_pkg.engines.clone(),
-                    bin: locked_pkg.bin.clone(),
-                    declared_dependencies: locked_pkg.declared_dependencies.clone(),
-                    declared_dependencies_known: locked_pkg.declared_dependencies_known,
-                    declared_optional: locked_pkg.declared_optional.clone(),
-                    license: locked_pkg.license.clone(),
-                    funding: locked_pkg.funding.clone(),
-                    npm_only: locked_pkg.npm_only.clone(),
-                    extra_meta: locked_pkg.extra_meta.clone(),
-                    has_install_script: locked_pkg.has_install_script,
-                    has_shrinkwrap: locked_pkg.has_shrinkwrap,
-                    in_bundle: locked_pkg.in_bundle,
-                    bundled_packages: locked_pkg.bundled_packages.clone(),
-                    deprecated: locked_pkg.deprecated.clone(),
-                },
-            );
+                let meta_only = self.meta_only_peers_of(&registry_name, &version).await?;
+                reused.meta_only_peers.extend(meta_only);
+            }
+            self.resolved.insert(dep_path.clone(), reused);
 
             // Enqueue transitive deps from the locked package. Strip
             // any peer-context suffix off the version before treating

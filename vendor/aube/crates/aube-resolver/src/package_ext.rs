@@ -123,26 +123,45 @@ pub(crate) fn apply_package_extensions_to_deps(
     }
 }
 
-/// The peers [`apply_package_extensions`] would add to a package read from a
-/// lockfile that records its manifest's (npm, bun, yarn), which leaves the
-/// repairs out as those package managers do. Only peers: they bind to what
-/// the graph already holds, where an added dependency would need resolving.
-pub(crate) fn apply_peer_extensions(pkg: &mut LockedPackage, extensions: &[PackageExtension]) {
-    if pkg.local_source.is_some() {
-        return;
+/// Give a package read from a lockfile the peers a resolve gives it: those
+/// [`apply_package_extensions`] adds, and a `*` for each peer named only in
+/// `peerDependenciesMeta`. Both an install from a lockfile and a resolve that
+/// reuses its entries go through here. npm, bun and yarn record what the
+/// manifest declares, so the peers read are kept as the manifest's when this
+/// changes them; a lockfile that already records the repairs (pnpm's) gains
+/// nothing. Only peers: they bind to what the graph holds, where an added
+/// dependency would need resolving.
+pub(crate) fn repair_locked_peers(pkg: &mut LockedPackage, extensions: &[PackageExtension]) {
+    let recorded = aube_lockfile::ManifestPeers {
+        peer_dependencies: pkg.peer_dependencies.clone(),
+        peer_dependencies_meta: pkg.peer_dependencies_meta.clone(),
+    };
+    // A non-registry package takes no extension but `dependencies`, as on the
+    // resolve path.
+    if pkg.local_source.is_none() {
+        for extension in extensions {
+            if !package_selector_matches(&extension.selector, pkg.registry_name(), &pkg.version) {
+                continue;
+            }
+            extend_missing(&mut pkg.peer_dependencies, &extension.peer_dependencies);
+            for (name, meta) in &extension.peer_dependencies_meta {
+                pkg.peer_dependencies_meta.entry(name.clone()).or_insert(
+                    aube_lockfile::PeerDepMeta {
+                        optional: meta.optional,
+                    },
+                );
+            }
+        }
     }
-    for extension in extensions {
-        if !package_selector_matches(&extension.selector, pkg.registry_name(), &pkg.version) {
-            continue;
+    for name in pkg.peer_dependencies_meta.keys() {
+        if !pkg.peer_dependencies.contains_key(name) {
+            pkg.peer_dependencies.insert(name.clone(), "*".to_string());
+            pkg.meta_only_peers.insert(name.clone());
         }
-        extend_missing(&mut pkg.peer_dependencies, &extension.peer_dependencies);
-        for (name, meta) in &extension.peer_dependencies_meta {
-            pkg.peer_dependencies_meta
-                .entry(name.clone())
-                .or_insert(aube_lockfile::PeerDepMeta {
-                    optional: meta.optional,
-                });
-        }
+    }
+    if pkg.manifest_peers.is_none() {
+        pkg.manifest_peers =
+            recorded.unless_same(&pkg.peer_dependencies, &pkg.peer_dependencies_meta);
     }
 }
 

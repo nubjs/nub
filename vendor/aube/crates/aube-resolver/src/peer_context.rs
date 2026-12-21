@@ -1004,16 +1004,7 @@ pub fn resolve_lockfile_peers(
     filter: impl FnOnce(&mut LockfileGraph),
 ) -> Result<LockfileGraph, crate::Error> {
     for pkg in graph.packages.values_mut() {
-        let recorded = aube_lockfile::ManifestPeers {
-            peer_dependencies: pkg.peer_dependencies.clone(),
-            peer_dependencies_meta: pkg.peer_dependencies_meta.clone(),
-        };
-        crate::package_ext::apply_peer_extensions(pkg, extensions);
-        pkg.peer_dependencies = pkg.peer_dependencies_with_meta_defaults();
-        if pkg.manifest_peers.is_none() {
-            pkg.manifest_peers =
-                recorded.unless_same(&pkg.peer_dependencies, &pkg.peer_dependencies_meta);
-        }
+        crate::package_ext::repair_locked_peers(pkg, extensions);
     }
     let (mut graph, mut auto_installed) = hoist_auto_installed_peers(graph);
     filter(&mut graph);
