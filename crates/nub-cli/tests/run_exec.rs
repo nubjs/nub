@@ -84,6 +84,57 @@ fn exec_recursive_shell_bin_runs_in_each_members_directory() {
     }
 }
 
+/// Stopping nub stops the bin it launched, for the same `#!/bin/sh` entries: a
+/// process manager sends SIGTERM to nub alone, and a test runner's teardown
+/// sends SIGKILL, which nub cannot forward.
+#[cfg(unix)]
+#[test]
+fn stopping_nub_exec_stops_a_shell_bin() {
+    let root = tmp_dir("exec-sh-stop");
+    write(&root.join("package.json"), r#"{"name":"app"}"#);
+    let bin = root.join("node_modules/.bin/serve");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    nub_core::test_support::write_executable(
+        &bin,
+        "#!/bin/sh\necho $$ > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\nexec sleep 60\n",
+    );
+    // SAFETY: plain calls on pids this test owns.
+    let send = |pid: i32, signal: i32| unsafe { libc::kill(pid, signal) } == 0;
+    let within = |limit: u64, done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(limit);
+        while !done() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        done()
+    };
+
+    for (name, signal) in [("SIGTERM", libc::SIGTERM), ("SIGKILL", libc::SIGKILL)] {
+        let mut nub = Command::new(nub_binary())
+            .args(["exec", "serve", name])
+            .current_dir(&root)
+            .env("XDG_DATA_HOME", tmp_dir("xdg-data"))
+            .env("XDG_CACHE_HOME", tmp_dir("xdg-cache"))
+            .env_remove("NODE_COMPAT")
+            .spawn()
+            .expect("failed to spawn nub");
+        let pid_file = root.join(name);
+        assert!(within(30, &|| pid_file.exists()), "the bin never started");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(send(nub.id() as i32, signal));
+        nub.wait().unwrap();
+        let stopped = within(10, &|| !send(pid, 0));
+        if !stopped {
+            send(pid, libc::SIGKILL);
+        }
+        assert!(stopped, "the bin kept running after nub got {name}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A `/regexp/` selector matching several scripts runs them concurrently. A script
 /// whose shell cannot even be started must say so, as the sequential path and the
 /// workspace path do, rather than exit 1 with no message.
