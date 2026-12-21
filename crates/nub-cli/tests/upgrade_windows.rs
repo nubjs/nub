@@ -200,7 +200,10 @@ fn selfowned_upgrade_waits_out_a_transient_lock_on_the_running_exe() {
     // the upgrade can only be waiting on this handle.
     let deadline = Instant::now() + Duration::from_secs(60);
     while !bin.join("nub.exe.new").exists() && child.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "the upgrade never reached the swap");
+        assert!(
+            Instant::now() < deadline,
+            "the upgrade never reached the swap"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     std::thread::sleep(Duration::from_millis(500));
