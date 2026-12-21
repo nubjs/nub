@@ -790,10 +790,11 @@ impl<'a> ResolveDriver<'a> {
     /// Returns `true` (refetch) when the resolved spec was a dist-tag
     /// (the offline seed's tag pointer may be stale — see below), when
     /// the pick is at the live frontier (`Current`) and the offline seed
-    /// is stale for the active cutoff, or when a `SoftFrozen` pick
-    /// coincides with `trustPolicy=NoDowngrade` (the sparse-seed
-    /// fail-open hazard). Returns `false` (accept the offline pick) for
-    /// frozen picks whose history is settled. See the big comment on the
+    /// is stale for the active cutoff, or when `trustPolicy=NoDowngrade`
+    /// would compare a `SoftFrozen` pick, or any pick from a sparse seed,
+    /// with versions the seed may lack (the truncated-seed fail-open
+    /// hazard). Returns `false` (accept the offline pick) for frozen picks
+    /// whose history is settled. See the big comment on the
     /// matching arm in the pick loop for the full rationale.
     #[allow(clippy::too_many_arguments)]
     fn primer_pick_needs_refetch(
@@ -840,23 +841,37 @@ impl<'a> ResolveDriver<'a> {
         {
             return true;
         }
-        match classify_regime(packument, picked_version) {
+        // The no-downgrade check compares the pick with the versions
+        // published before it, which a primer seed may lack, so it fails
+        // open on a seed missing the strongest of them. It reads them only
+        // for a pick it neither excludes nor ages out
+        // (`trustPolicyIgnoreAfter`), which is what makes the refetch worth
+        // its round trip. A sparse seed can lack them whatever the regime.
+        let policy = &self.resolver.dependency_policy;
+        let trust_reads_history = policy.trust_policy == crate::TrustPolicy::NoDowngrade
+            && crate::trust::no_downgrade_reads_history(
+                packument,
+                picked_version,
+                &policy.trust_policy_exclude,
+                policy.trust_policy_ignore_after,
+            );
+        let sparse_trust = sparse_seed.is_some() && trust_reads_history;
+        match classify_regime(packument, picked_version, sparse_seed.unwrap_or_default()) {
             // Live edge: refetch only if the offline seed predates the
             // active cutoff (the staleness the legacy gate keyed on,
             // now scoped to just the frontier pick that can actually be
             // wrong). No cutoff active → nothing can be stale → accept.
-            Regime::Current => cutoff_for_pkg.is_some_and(|c| !crate::primer::covers_cutoff(c)),
-            // Settled history below a newer major: trustworthy for the
-            // version pick, BUT the no-downgrade check needs the older
-            // trusted neighbors the truncated seed may have dropped —
-            // so refetch when that policy is active. Otherwise accept.
-            Regime::SoftFrozen => {
-                self.resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade
+            Regime::Current => {
+                cutoff_for_pkg.is_some_and(|c| !crate::primer::covers_cutoff(c)) || sparse_trust
             }
+            // Settled history below a newer major: trustworthy for the
+            // version pick, but a maintenance line is exactly where a
+            // truncated seed most likely dropped the older trusted release.
+            Regime::SoftFrozen => trust_reads_history,
             // Settled history within the same major: a refetch could
-            // never surface a newer satisfying version, and the seed's
-            // window covers the relevant neighbors. Always accept.
-            Regime::HardFrozen => false,
+            // never surface a newer satisfying version, and a dense seed's
+            // window covers the relevant neighbors.
+            Regime::HardFrozen => sparse_trust,
         }
     }
 
@@ -1189,18 +1204,21 @@ impl<'a> ResolveDriver<'a> {
                 //    seed is stale (`covers_cutoff` false for the active
                 //    cutoff) we refetch live before trusting it.
                 //
-                //  - SOFT-FROZEN + trustPolicy=NoDowngrade: conservative
+                //  - trustPolicy=NoDowngrade: conservative
                 //    posture-preserving exception. `check_no_downgrade`
                 //    scans *older* versions of the packument for stronger
                 //    trust evidence; on a truncated primer seed an older
                 //    trusted version may be ABSENT, so the check
-                //    silently fails open. A HardFrozen pick is deep
-                //    enough in settled history that the seed's window
-                //    still covers the relevant neighbors, but a
-                //    SoftFrozen pick (a maintenance line under a newer
-                //    major) is exactly where the seed is most likely to
-                //    have dropped the older trusted release — so we
-                //    refetch rather than trust the sparse offline seed.
+                //    silently fails open. A HardFrozen pick from a dense
+                //    seed is deep enough in settled history that the
+                //    seed's window still covers the relevant neighbors,
+                //    but a SoftFrozen pick (a maintenance line under a
+                //    newer major) is exactly where the seed is most likely
+                //    to have dropped the older trusted release, and a
+                //    sparse seed can lack it anywhere — so those refetch
+                //    rather than trust the offline seed, unless the check
+                //    would pass the pick without reading history
+                //    (excluded, or older than `trustPolicyIgnoreAfter`).
                 //    Security posture is never weakened by the new path.
                 PickResult::Found(meta)
                     if self.fetcher.is_primer_seeded(&registry_name)

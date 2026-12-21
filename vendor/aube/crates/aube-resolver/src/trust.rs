@@ -223,15 +223,93 @@ pub fn strongest_prior_evidence(
     best
 }
 
+/// What the no-downgrade check does with `picked_version` before it reads
+/// any other version.
+enum NoDowngradeGate<'a> {
+    /// Passed outright: excluded, a registry that publishes no `time`, or
+    /// published before `ignore_after_minutes`.
+    Pass,
+    /// The registry publishes `time` but not for this version.
+    MissingTime,
+    /// Compared with the versions published before it, at this time.
+    Compare(&'a String),
+}
+
+/// The checks' shared first steps. The exclude check runs *before* the time
+/// lookup so an excluded `name@version` does not surface a `MissingTime`
+/// error when the registry omits the `time` field. Verified against pnpm's
+/// `does not fail with ERR_PNPM_MISSING_TIME when ... excluded` tests.
+///
+/// A registry that doesn't publish `time` at all — local Verdaccio fixtures,
+/// some private mirrors, ancient registry forks — gives no way to compare
+/// evidence chronologically, so the check is skipped rather than failing
+/// every install. This degrades the protection but preserves install
+/// behavior against compliant registries (npmjs.org, JSR, modern Verdaccio).
+/// Diverges from pnpm's strict-throw behavior because trustPolicy is
+/// default-on in aube — strict-throw against the long tail of registries
+/// that omit `time` would make aube unusable on first install.
+fn no_downgrade_gate<'a>(
+    name: &str,
+    time: &'a std::collections::BTreeMap<String, String>,
+    picked_version: &str,
+    exclude: &TrustExcludeRules,
+    ignore_after_minutes: Option<u64>,
+) -> NoDowngradeGate<'a> {
+    let excluded = match node_semver::Version::parse(picked_version) {
+        Ok(version) => exclude.matches(name, &version),
+        Err(_) => exclude.matches_name_only(name),
+    };
+    if excluded || time.is_empty() {
+        return NoDowngradeGate::Pass;
+    }
+    let Some(picked_time) = time.get(picked_version) else {
+        return NoDowngradeGate::MissingTime;
+    };
+    if let Some(minutes) = ignore_after_minutes
+        && minutes > 0
+        && let Some(cutoff) = cutoff_iso8601(minutes)
+        && picked_time.as_str() < cutoff.as_str()
+    {
+        return NoDowngradeGate::Pass;
+    }
+    NoDowngradeGate::Compare(picked_time)
+}
+
+/// Whether [`check_no_downgrade`] reads the versions published before
+/// `picked_version`, or the version's own missing publish time, rather than
+/// passing it outright. A primer seed holds only some of a package's
+/// versions, so only a pick this is true of needs the registry's full
+/// packument for the check.
+pub(crate) fn no_downgrade_reads_history(
+    packument: &Packument,
+    picked_version: &str,
+    exclude: &TrustExcludeRules,
+    ignore_after_minutes: Option<u64>,
+) -> bool {
+    !matches!(
+        no_downgrade_gate(
+            &packument.name,
+            &packument.time,
+            picked_version,
+            exclude,
+            ignore_after_minutes,
+        ),
+        NoDowngradeGate::Pass
+    )
+}
+
+fn missing_time(name: &str, version: &str) -> TrustCheckError {
+    TrustCheckError::MissingTime(MissingTimeDetails {
+        name: name.to_string(),
+        version: version.to_string(),
+    })
+}
+
 /// Run the trust-downgrade check. Returns `Ok(())` when the picked
 /// version is acceptable (excluded, missing-evidence-everywhere, older
 /// than `ignore_after_minutes`, or carrying evidence at least as strong
-/// as the strongest prior version's). Errors otherwise.
-///
-/// Step ordering matters: exclude check runs *before* the time lookup
-/// so an excluded `name@version` does not surface a `MissingTime` error
-/// when the registry omits the `time` field. Verified against pnpm's
-/// `does not fail with ERR_PNPM_MISSING_TIME when ... excluded` tests.
+/// as the strongest prior version's). Errors otherwise. The first steps
+/// are `no_downgrade_gate`'s.
 pub fn check_no_downgrade(
     packument: &Packument,
     picked_version: &str,
@@ -239,42 +317,16 @@ pub fn check_no_downgrade(
     exclude: &TrustExcludeRules,
     ignore_after_minutes: Option<u64>,
 ) -> Result<(), TrustCheckError> {
-    let picked_parsed = node_semver::Version::parse(picked_version).ok();
-
-    if let Some(ref pv) = picked_parsed {
-        if exclude.matches(&packument.name, pv) {
-            return Ok(());
-        }
-    } else if exclude.matches_name_only(&packument.name) {
-        return Ok(());
-    }
-
-    // Registry doesn't publish `time` at all — local Verdaccio fixtures,
-    // some private mirrors, ancient registry forks. Without per-version
-    // publish times we can't compare evidence chronologically, so skip
-    // the check rather than fail every install. This degrades the
-    // protection but preserves install behavior against compliant
-    // registries (npmjs.org, JSR, modern Verdaccio). Diverges from
-    // pnpm's strict-throw behavior because trustPolicy is default-on
-    // in aube — strict-throw against the long tail of registries that
-    // omit `time` would make aube unusable on first install.
-    if packument.time.is_empty() {
-        return Ok(());
-    }
-
-    let Some(picked_time) = packument.time.get(picked_version) else {
-        return Err(TrustCheckError::MissingTime(MissingTimeDetails {
-            name: packument.name.clone(),
-            version: picked_version.to_string(),
-        }));
-    };
-
-    if let Some(minutes) = ignore_after_minutes
-        && minutes > 0
-        && let Some(cutoff) = cutoff_iso8601(minutes)
-        && picked_time.as_str() < cutoff.as_str()
-    {
-        return Ok(());
+    match no_downgrade_gate(
+        &packument.name,
+        &packument.time,
+        picked_version,
+        exclude,
+        ignore_after_minutes,
+    ) {
+        NoDowngradeGate::Pass => return Ok(()),
+        NoDowngradeGate::MissingTime => return Err(missing_time(&packument.name, picked_version)),
+        NoDowngradeGate::Compare(_) => {}
     }
 
     let Some(prior) = strongest_prior_evidence(packument, picked_version) else {
@@ -467,30 +519,13 @@ fn check_no_downgrade_over_history(
     exclude: &TrustExcludeRules,
     ignore_after_minutes: Option<u64>,
 ) -> Result<(), TrustCheckError> {
+    let picked_time =
+        match no_downgrade_gate(name, time, picked_version, exclude, ignore_after_minutes) {
+            NoDowngradeGate::Pass => return Ok(()),
+            NoDowngradeGate::MissingTime => return Err(missing_time(name, picked_version)),
+            NoDowngradeGate::Compare(picked_time) => picked_time,
+        };
     let picked_parsed = node_semver::Version::parse(picked_version).ok();
-    if let Some(ref version) = picked_parsed {
-        if exclude.matches(name, version) {
-            return Ok(());
-        }
-    } else if exclude.matches_name_only(name) {
-        return Ok(());
-    }
-    if time.is_empty() {
-        return Ok(());
-    }
-    let Some(picked_time) = time.get(picked_version) else {
-        return Err(TrustCheckError::MissingTime(MissingTimeDetails {
-            name: name.to_string(),
-            version: picked_version.to_string(),
-        }));
-    };
-    if let Some(minutes) = ignore_after_minutes
-        && minutes > 0
-        && let Some(cutoff) = cutoff_iso8601(minutes)
-        && picked_time.as_str() < cutoff.as_str()
-    {
-        return Ok(());
-    }
 
     let exclude_prereleases = picked_parsed
         .as_ref()
@@ -1645,6 +1680,32 @@ mod tests {
             }
             _ => panic!("expected Downgrade"),
         }
+    }
+
+    /// The primer refetches a pick for this check only when the check reads
+    /// more than the pick's own publish time, which the seed carries: a pick
+    /// aged past the window passes on that alone.
+    #[test]
+    fn only_a_pick_inside_the_window_reads_history() {
+        let p = packument(
+            "foo",
+            vec![
+                (
+                    "1.0.0",
+                    &iso_days_ago(200),
+                    with_provenance(version("foo", "1.0.0")),
+                ),
+                ("1.1.0", &iso_days_ago(150), version("foo", "1.1.0")),
+                ("1.2.0", &iso_days_ago(1), version("foo", "1.2.0")),
+            ],
+        );
+        let none = TrustExcludeRules::default();
+        let window = Some(NUB_IGNORE_AFTER_MIN);
+        assert!(!no_downgrade_reads_history(&p, "1.1.0", &none, window));
+        assert!(no_downgrade_reads_history(&p, "1.2.0", &none, window));
+        assert!(no_downgrade_reads_history(&p, "1.1.0", &none, None));
+        // No publish time for the pick fails the check; a refetch brings it.
+        assert!(no_downgrade_reads_history(&p, "1.3.0", &none, window));
     }
 
     // ---------- TrustExcludeRules parsing ----------

@@ -710,14 +710,21 @@ pub(crate) enum Regime {
 /// for "something higher exists", to match the way ranges resolve in
 /// practice — a dangling `2.0.0-rc.1` shouldn't make a `1.x` pick look
 /// frozen, nor should it count as a higher major over a stable `1.x`.
+///
+/// `dropped_tops` are versions a sparse primer seed lists without holding
+/// (`Seed::dropped_tops`): published all the same, so they count.
 #[inline]
-pub(crate) fn classify_regime(packument: &Packument, picked_version: &str) -> Regime {
+pub(crate) fn classify_regime(
+    packument: &Packument,
+    picked_version: &str,
+    dropped_tops: &[String],
+) -> Regime {
     let Ok(picked) = node_semver::Version::parse(picked_version) else {
         return Regime::Current;
     };
     let mut higher_minor_same_major = false;
     let mut higher_major = false;
-    for ver_str in packument.versions.keys() {
+    for ver_str in packument.versions.keys().chain(dropped_tops) {
         let Ok(v) = node_semver::Version::parse(ver_str) else {
             continue;
         };

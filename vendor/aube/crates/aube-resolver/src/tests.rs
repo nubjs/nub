@@ -1218,7 +1218,10 @@ fn classify_regime_hard_frozen_when_higher_minor_in_same_major() {
     // newer satisfying answer for `~1.0`.
     use crate::semver_util::{Regime, classify_regime};
     let packument = make_packument("foo", &["1.0.0", "1.1.0", "1.2.0", "2.0.0"], "2.0.0");
-    assert_eq!(classify_regime(&packument, "1.0.0"), Regime::HardFrozen);
+    assert_eq!(
+        classify_regime(&packument, "1.0.0", &[]),
+        Regime::HardFrozen
+    );
 }
 
 #[test]
@@ -1227,7 +1230,10 @@ fn classify_regime_soft_frozen_when_only_higher_major_exists() {
     // minor in-major, but a whole newer major — maintenance line.
     use crate::semver_util::{Regime, classify_regime};
     let packument = make_packument("foo", &["1.0.0", "1.2.0", "2.0.0", "2.1.0"], "2.1.0");
-    assert_eq!(classify_regime(&packument, "1.2.0"), Regime::SoftFrozen);
+    assert_eq!(
+        classify_regime(&packument, "1.2.0", &[]),
+        Regime::SoftFrozen
+    );
 }
 
 #[test]
@@ -1236,7 +1242,7 @@ fn classify_regime_current_at_the_frontier() {
     // a newer upstream publish the offline seed can't see is possible.
     use crate::semver_util::{Regime, classify_regime};
     let packument = make_packument("foo", &["1.0.0", "1.1.0", "1.2.0"], "1.2.0");
-    assert_eq!(classify_regime(&packument, "1.2.0"), Regime::Current);
+    assert_eq!(classify_regime(&packument, "1.2.0", &[]), Regime::Current);
 }
 
 #[test]
@@ -1246,7 +1252,7 @@ fn classify_regime_ignores_prereleases() {
     // for regime purposes is the highest *stable* release.
     use crate::semver_util::{Regime, classify_regime};
     let packument = make_packument("foo", &["1.0.0", "1.1.0", "2.0.0-rc.1"], "1.1.0");
-    assert_eq!(classify_regime(&packument, "1.1.0"), Regime::Current);
+    assert_eq!(classify_regime(&packument, "1.1.0", &[]), Regime::Current);
 }
 
 #[test]
@@ -1256,7 +1262,7 @@ fn classify_regime_unparseable_pick_is_current() {
     use crate::semver_util::{Regime, classify_regime};
     let packument = make_packument("foo", &["1.0.0"], "1.0.0");
     assert_eq!(
-        classify_regime(&packument, "not-a-version"),
+        classify_regime(&packument, "not-a-version", &[]),
         Regime::Current
     );
 }
@@ -2403,7 +2409,7 @@ fn primer_frozen_fraction() {
         };
         if let Some(latest) = pkt.dist_tags.get("latest") {
             lt += 1;
-            match classify_regime(&pkt, latest) {
+            match classify_regime(&pkt, latest, &[]) {
                 Regime::HardFrozen => lh += 1,
                 Regime::SoftFrozen => ls += 1,
                 Regime::Current => lc += 1,
@@ -2415,7 +2421,7 @@ fn primer_frozen_fraction() {
                 continue;
             }
             at += 1;
-            match classify_regime(&pkt, ver) {
+            match classify_regime(&pkt, ver, &[]) {
                 Regime::HardFrozen => ah += 1,
                 Regime::SoftFrozen => as_ += 1,
                 Regime::Current => ac += 1,
@@ -2636,12 +2642,19 @@ async fn primer_seeded_abbreviated_cache_does_not_strand_a_range_miss_behind_a_3
     // which would repair the very state pass 2 needs to exercise.
     //
     // Pass 1: served from the primer, which seeds the abbreviated cache.
+    // The trust policy is off on both passes so the no-downgrade check does
+    // not refetch pass 1's pick for the history a sparse seed lacks.
+    let policy = || crate::DependencyPolicy {
+        trust_policy: crate::TrustPolicy::Off,
+        ..crate::DependencyPolicy::default()
+    };
     {
         let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
         let mut resolver = Resolver::new(client)
             .with_packument_cache(cache_dir.clone())
             .with_registry_supports_time_field(true)
-            .with_force_metadata_primer(true);
+            .with_force_metadata_primer(true)
+            .with_dependency_policy(policy());
         let mut manifest = PackageJson::default();
         manifest
             .dependencies
@@ -2660,7 +2673,8 @@ async fn primer_seeded_abbreviated_cache_does_not_strand_a_range_miss_behind_a_3
     let mut resolver = Resolver::new(client)
         .with_packument_cache(cache_dir.clone())
         .with_registry_supports_time_field(true)
-        .with_force_metadata_primer(true);
+        .with_force_metadata_primer(true)
+        .with_dependency_policy(policy());
     let mut manifest = PackageJson::default();
     manifest
         .dependencies
@@ -10561,12 +10575,22 @@ fn sparse_pick_refetches_when_a_dropped_line_top_could_outrank_it() {
 /// `<upper` resolves to `upper - 1 patch` on the registry and to `lower`
 /// on the seed. Skips honestly when the primer has no such entry. A seed
 /// that lists dropped line highests (a `--selection` primer) holds no line
-/// ends to build this from, so only age-pruned seeds qualify.
+/// ends to build this from, so only age-pruned seeds qualify. `lower` is a
+/// month old or more, so nub's 14-day `trustPolicyIgnoreAfter` passes it
+/// without the history the seed lacks.
 #[tokio::test]
 async fn primer_sparse_pick_refetches_when_a_dropped_version_outranks_it() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    const NUB_IGNORE_AFTER_MIN: u64 = 14 * 24 * 60;
+    let month_ago = crate::types::format_iso8601_utc(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            - 30 * 86_400,
+    );
     let Some((name, lower, dropped, upper)) = crate::primer::names().find_map(|name| {
         let seed = crate::primer::get(name)?;
         if !seed.sparse || !seed.dropped_tops.is_empty() {
@@ -10588,7 +10612,11 @@ async fn primer_sparse_pick_refetches_when_a_dropped_version_outranks_it() {
             let standalone = meta.dependencies.is_empty()
                 && meta.optional_dependencies.is_empty()
                 && meta.peer_dependencies.is_empty();
-            if !line_end || !standalone {
+            let aged = pkt
+                .time
+                .get(&lower.to_string())
+                .is_some_and(|t| *t < month_ago);
+            if !line_end || !standalone || !aged {
                 return None;
             }
             let upper = stable.iter().find(|h| {
@@ -10646,14 +10674,18 @@ async fn primer_sparse_pick_refetches_when_a_dropped_version_outranks_it() {
     let full = make_packument(&name, &[&lower, &dropped, &upper], &upper);
     let (registry, hits, server) = spawn_counting_registry(serde_json::to_vec(&full).unwrap());
 
-    let resolve = |range: String| {
+    let resolve = |range: String, ignore_after: Option<u64>| {
         let name = name.clone();
         let registry = registry.clone();
         async move {
             let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
             let mut resolver = Resolver::new(client)
                 .with_force_metadata_primer(true)
-                .with_registry_supports_time_field(true);
+                .with_registry_supports_time_field(true)
+                .with_dependency_policy(crate::DependencyPolicy {
+                    trust_policy_ignore_after: ignore_after,
+                    ..crate::DependencyPolicy::default()
+                });
             let mut manifest = PackageJson::default();
             manifest.dependencies.insert(name.clone(), range);
             let graph = resolver.resolve(&manifest, None).await.expect("resolve");
@@ -10667,7 +10699,7 @@ async fn primer_sparse_pick_refetches_when_a_dropped_version_outranks_it() {
     };
 
     // The seed alone would answer `lower`; the registry holds `dropped`.
-    let picked = resolve(format!("<{upper}")).await;
+    let picked = resolve(format!("<{upper}"), Some(NUB_IGNORE_AFTER_MIN)).await;
     assert_eq!(
         picked, dropped,
         "{name}: sparse seed pick was served without a refetch"
@@ -10681,12 +10713,24 @@ async fn primer_sparse_pick_refetches_when_a_dropped_version_outranks_it() {
     // A tilde range lands on the line's highest, which the prune keeps:
     // served from the seed, no registry traffic.
     let line = node_semver::Version::parse(&lower).unwrap();
-    let picked = resolve(format!("~{}.{}.0", line.major, line.minor)).await;
+    let tilde = format!("~{}.{}.0", line.major, line.minor);
+    let picked = resolve(tilde.clone(), Some(NUB_IGNORE_AFTER_MIN)).await;
     assert_eq!(picked, lower, "{name}: tilde pick must come from the seed");
     assert_eq!(
         hits.load(Ordering::Relaxed),
         1,
         "{name}: tilde pick must not refetch"
+    );
+
+    // With no ignore window the no-downgrade check reads every version
+    // published before the pick, which the seed lacks: the same pick
+    // refetches for it.
+    let picked = resolve(tilde, None).await;
+    assert_eq!(picked, lower, "{name}: tilde pick after the trust refetch");
+    assert_eq!(
+        hits.load(Ordering::Relaxed),
+        2,
+        "{name}: a pick the trust check compares must refetch from a sparse seed"
     );
 
     server.abort();
