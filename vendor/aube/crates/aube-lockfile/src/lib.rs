@@ -792,6 +792,11 @@ pub struct LockedPackage {
     /// that drop a peer-only edge need it to tell a package that declares
     /// no dependencies from one whose declarations were never recorded.
     pub declared_dependencies_known: bool,
+    /// The names in [`Self::declared_dependencies`] the package declares
+    /// under `optionalDependencies`. An edge says which section a resolved
+    /// dependency came from; npm needs it too for one no edge reaches, a
+    /// bundled one.
+    pub declared_optional: BTreeSet<String>,
     /// Package's `license` as npm's lockfile records it (an old
     /// `{type, url}` object becomes its `type`; a list of licenses is kept
     /// whole), with [`aube_manifest::License::summary`] for reports. pnpm /
@@ -1064,6 +1069,7 @@ mod locked_package_tests {
             bin: BTreeMap::new(),
             declared_dependencies: BTreeMap::new(),
             declared_dependencies_known: false,
+            declared_optional: BTreeSet::new(),
             license: Default::default(),
             npm_only: Default::default(),
             funding: Default::default(),

@@ -783,7 +783,7 @@ pub fn write(
             pkg.declared_dependencies.contains_key(n)
                 || !(pkg.declared_dependencies_known || pkg.peer_dependencies.contains_key(n))
         };
-        let optional_deps: BTreeMap<&str, &str> = pkg
+        let mut optional_deps: BTreeMap<&str, &str> = pkg
             .optional_dependencies
             .iter()
             .filter(|(n, value)| {
@@ -821,12 +821,17 @@ pub fn write(
             })
             .collect();
         // A bundled dependency is met by the copy the tarball ships, which
-        // no edge reaches; npm lists it as declared all the same.
+        // no edge reaches; npm lists it in the section that declares it.
         for name in &pkg.bundled_dependencies {
             if let Some(range) = pkg.declared_dependencies.get(name)
                 && !optional_deps.contains_key(name.as_str())
             {
-                deps.entry(name.as_str()).or_insert(range.as_str());
+                let section = if pkg.declared_optional.contains(name) {
+                    &mut optional_deps
+                } else {
+                    &mut deps
+                };
+                section.entry(name.as_str()).or_insert(range.as_str());
             }
         }
 
@@ -888,8 +893,8 @@ pub fn write(
         );
 
         // The bundle sits below its bundler with its bundler's flags, and
-        // `optional` too where only optional edges inside the bundle reach
-        // it.
+        // `optional` too where only optional edges reach it: the bundler's
+        // `optionalDependencies`, or optional ones inside the bundle.
         let optional_within = super::bundle::optional_within(pkg);
         for (bundled, optional_within) in pkg.bundled_packages.iter().zip(optional_within) {
             let optional = optional || is_reachable && optional_within;

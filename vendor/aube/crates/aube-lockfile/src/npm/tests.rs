@@ -6731,6 +6731,71 @@ fn test_write_keeps_a_bundled_copy_s_slot_from_placement() {
     assert_eq!(misresolved(&graph, &written), Vec::<String>::new());
 }
 
+/// A bundled dependency its bundler declares optional stays in
+/// `optionalDependencies`, and it and what only it reaches in the bundle are
+/// `optional`, as npm 11 writes them. One a required bundled dependency also
+/// reaches is not.
+#[test]
+fn test_write_keeps_a_bundled_optional_dependency_optional() {
+    let root = [("b", "1.0.0")];
+    let mut graph = registry_graph(&[("b", "1.0.0", &[])], &root);
+    let bundler = graph.packages.get_mut("b@1.0.0").unwrap();
+    for (name, optional) in [("opt", true), ("req", false)] {
+        bundler.bundled_dependencies.push(name.to_string());
+        bundler
+            .declared_dependencies
+            .insert(name.to_string(), "1.0.0".to_string());
+        if optional {
+            bundler.declared_optional.insert(name.to_string());
+        }
+    }
+    let entry = |json: serde_json::Value| json.as_object().unwrap().clone();
+    bundler.bundled_packages = vec![
+        crate::BundledPackage {
+            path: "opt".to_string(),
+            entry: entry(
+                serde_json::json!({"version": "1.0.0", "dependencies": {"deep": "1.0.0", "shared": "1.0.0"}}),
+            ),
+        },
+        crate::BundledPackage {
+            path: "opt/node_modules/deep".to_string(),
+            entry: entry(serde_json::json!({"version": "1.0.0"})),
+        },
+        crate::BundledPackage {
+            path: "req".to_string(),
+            entry: entry(
+                serde_json::json!({"version": "1.0.0", "dependencies": {"shared": "1.0.0"}}),
+            ),
+        },
+        crate::BundledPackage {
+            path: "shared".to_string(),
+            entry: entry(serde_json::json!({"version": "1.0.0"})),
+        },
+    ];
+    let (written, _) = fresh_npm_write(&graph, &root);
+    let packages = &serde_json::from_str::<serde_json::Value>(&written).unwrap()["packages"];
+    let b = &packages["node_modules/b"];
+    assert_eq!(
+        b["optionalDependencies"],
+        serde_json::json!({"opt": "1.0.0"}),
+        "{written}"
+    );
+    assert_eq!(
+        b["dependencies"],
+        serde_json::json!({"req": "1.0.0"}),
+        "{written}"
+    );
+    for (path, optional) in [
+        ("opt", true),
+        ("opt/node_modules/deep", true),
+        ("req", false),
+        ("shared", false),
+    ] {
+        let entry = &packages[format!("node_modules/b/node_modules/{path}")];
+        assert_eq!(entry["optional"] == true, optional, "{path}:\n{written}");
+    }
+}
+
 /// npm records each directory's dependency sections as its `package.json`
 /// declares them, one name in all three included, but for the
 /// `dependencies` entry an `optionalDependencies` one replaces: a member's

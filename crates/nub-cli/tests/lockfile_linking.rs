@@ -2006,3 +2006,73 @@ fn a_fresh_package_lock_lists_what_a_dependency_bundles() {
         }
     }
 }
+
+/// npm copies a bundler's `bundleDependencies` and the sections that declare
+/// them, and flags `optional` what only its optional ones reach, in a fresh
+/// lock and in one re-resolved from it.
+#[test]
+fn a_fresh_package_lock_records_a_bundle_as_its_bundler_declares_it() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "bundler@1.0.0",
+            dependencies: &["aux@1.0.0"],
+            optional: &["inner@1.0.0"],
+            bundled: &["inner@1.0.0", "inner/node_modules/deep@2.0.0", "aux@1.0.0"],
+            source: "module.exports = require('inner');",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let manifest = |dependencies: &[&str]| {
+        json!({
+            "name": "app", "version": "1.0.0",
+            "dependencies": ranges(dependencies),
+            "packageManager": "npm@11.6.2",
+        })
+        .to_string()
+    };
+    let check = |project: &Project, how: &str| {
+        let locked = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        let packages = &serde_json::from_str::<Value>(&locked).unwrap()["packages"];
+        let bundler = &packages["node_modules/bundler"];
+        assert_eq!(
+            (
+                &bundler["bundleDependencies"],
+                &bundler["dependencies"],
+                &bundler["optionalDependencies"]
+            ),
+            (
+                &json!(["inner", "aux"]),
+                &json!({ "aux": "1.0.0" }),
+                &json!({ "inner": "1.0.0" })
+            ),
+            "{how} wrote:\n{locked}"
+        );
+        for (path, optional) in [
+            ("inner", Some(true)),
+            ("inner/node_modules/deep", Some(true)),
+            ("aux", None),
+        ] {
+            assert_eq!(
+                packages[format!("node_modules/bundler/node_modules/{path}")]["optional"].as_bool(),
+                optional,
+                "{how} wrote `optional` on {path}:\n{locked}"
+            );
+        }
+    };
+    for args in [&["install"][..], &["install", "--lockfile-only"]] {
+        let project = registry.project();
+        project.write("package.json", &manifest(&["bundler@1.0.0"]));
+        project.nub(args);
+        check(&project, &format!("nub {args:?}"));
+        if args == ["install"] {
+            assert_eq!(project.load("bundler"), "deep");
+            project.write("package.json", &manifest(&["bundler@1.0.0", "extra@1.0.0"]));
+            project.nub(&["install", "--lockfile-only"]);
+            check(&project, "a re-resolve from that lock");
+        }
+    }
+}

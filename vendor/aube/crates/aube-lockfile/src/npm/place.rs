@@ -250,18 +250,12 @@ impl<'g> Placement<'g> {
                     .iter()
                     .map(|edge| (edge.name.clone(), edge.want.clone()))
                     .collect()
-            } else if let Some(pkg) = self.placed.get(loc).and_then(|key| self.canonical.get(key)) {
-                // A bundled dependency ships inside its bundler's tarball, so
-                // placement neither places nor moves it: it holds its slot
-                // under the bundler, as `bundled` says, and the writer puts
-                // the copies the tarball ships there.
+            } else if let Some(key) = self.placed.get(loc)
+                && let Some(pkg) = self.canonical.get(key)
+            {
                 pkg.dependencies
-                    .iter()
-                    .filter(|(name, _)| {
-                        !pkg.bundled_dependencies.contains(name) && super::npm_links(pkg, name)
-                    })
-                    .map(|(name, value)| (name.clone(), super::child_canonical_key(name, value)))
-                    .filter(|(_, key)| self.canonical.contains_key(key))
+                    .keys()
+                    .filter_map(|name| Some((name.clone(), self.package_need(key, name)?.want)))
                     .collect()
             } else {
                 Vec::new()
@@ -281,7 +275,12 @@ impl<'g> Placement<'g> {
         self.package_need(self.placed.get(loc)?, name)
     }
 
-    /// What the package `key`'s edge named `name` takes.
+    /// What the package `key`'s edge named `name` takes, if placement
+    /// follows it. It follows none npm does not link
+    /// ([`super::npm_links`]), and none to a bundled dependency, which ships
+    /// inside its bundler's tarball: that holds its slot under the bundler,
+    /// as `bundled` says, and the writer puts the copies the tarball ships
+    /// there.
     fn package_need(&self, key: &str, name: &str) -> Option<Need> {
         let pkg = self.canonical.get(key)?;
         if pkg

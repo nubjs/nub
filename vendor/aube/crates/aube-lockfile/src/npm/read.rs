@@ -311,6 +311,11 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
                 tarball_url,
                 declared_dependencies: declared,
                 declared_dependencies_known: true,
+                declared_optional: package_entry
+                    .optional_dependencies
+                    .keys()
+                    .cloned()
+                    .collect(),
                 engines: package_entry.engines.clone(),
                 bin: package_entry.bin.clone(),
                 license: package_entry.license.clone(),

@@ -61,8 +61,8 @@ pub fn read_bundle(
 }
 
 /// For each of `bundler`'s bundled packages, whether only optional edges
-/// inside the bundle reach it, which makes it `optional` whatever its
-/// bundler is.
+/// reach it, the bundler's own included, which makes it `optional`
+/// whatever its bundler is.
 pub(super) fn optional_within(bundler: &LockedPackage) -> Vec<bool> {
     let records = &bundler.bundled_packages;
     if records.is_empty() {
@@ -78,6 +78,7 @@ pub(super) fn optional_within(bundler: &LockedPackage) -> Vec<bool> {
         let mut queue: VecDeque<&str> = bundler
             .bundled_dependencies
             .iter()
+            .filter(|name| follow_optional || !bundler.declared_optional.contains(*name))
             .filter_map(|name| resolve(&paths, "", name))
             .collect();
         while let Some(path) = queue.pop_front() {

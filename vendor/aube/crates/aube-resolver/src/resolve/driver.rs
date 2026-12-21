@@ -1788,8 +1788,10 @@ impl<'a> ResolveDriver<'a> {
         // store the names on the LockedPackage so restore
         // (from lockfile, skipping this code path) also
         // knows to avoid the sibling symlinks — see the
-        // `.dependencies` write-through downstream.
-        let bundled_names: FxHashSet<String> = version_meta
+        // `.dependencies` write-through downstream. The names stay in
+        // the order the manifest declares them, which npm's and pnpm's
+        // lockfiles copy.
+        let bundle: Vec<String> = version_meta
             .bundled_dependencies
             .as_ref()
             .map(|b| {
@@ -1799,6 +1801,7 @@ impl<'a> ResolveDriver<'a> {
                     .collect()
             })
             .unwrap_or_default();
+        let bundled_names: FxHashSet<String> = bundle.iter().cloned().collect();
 
         self.resolved.insert(
             dep_path.clone(),
@@ -1817,11 +1820,7 @@ impl<'a> ResolveDriver<'a> {
                 os: version_meta.os.clone(),
                 cpu: version_meta.cpu.clone(),
                 libc: version_meta.libc.clone(),
-                bundled_dependencies: {
-                    let mut v: Vec<String> = bundled_names.iter().cloned().collect();
-                    v.sort();
-                    v
-                },
+                bundled_dependencies: bundle,
                 bundled_dependencies_declared: aube_lockfile::BundledDeclaration::of(
                     version_meta.bundled_dependencies.as_ref(),
                 ),
@@ -1877,6 +1876,7 @@ impl<'a> ResolveDriver<'a> {
                     m
                 },
                 declared_dependencies_known: true,
+                declared_optional: version_meta.optional_dependencies.keys().cloned().collect(),
                 license: version_meta.license.clone(),
                 funding: version_meta.funding.clone(),
                 npm_only: version_meta.npm_only.clone(),
@@ -2375,6 +2375,7 @@ impl<'a> ResolveDriver<'a> {
         let bundled: FxHashSet<String> = bundled_dependencies.iter().cloned().collect();
         // The ranges the manifest declared, which the npm / bun / yarn
         // writers emit on a child entry instead of the resolved pin.
+        let declared_optional: BTreeSet<String> = target_optional_deps.keys().cloned().collect();
         let declared: BTreeMap<String, String> = target_deps
             .iter()
             .chain(target_optional_deps.iter())
@@ -2453,14 +2454,11 @@ impl<'a> ResolveDriver<'a> {
                     os: os.clone(),
                     cpu: cpu.clone(),
                     libc: libc.clone(),
-                    bundled_dependencies: {
-                        let mut v = bundled_dependencies;
-                        v.sort();
-                        v
-                    },
+                    bundled_dependencies,
                     bundled_dependencies_declared,
                     declared_dependencies: declared,
                     declared_dependencies_known: true,
+                    declared_optional,
                     ..Default::default()
                 },
             );
@@ -3344,6 +3342,7 @@ impl<'a> ResolveDriver<'a> {
                     bin: locked_pkg.bin.clone(),
                     declared_dependencies: locked_pkg.declared_dependencies.clone(),
                     declared_dependencies_known: locked_pkg.declared_dependencies_known,
+                    declared_optional: locked_pkg.declared_optional.clone(),
                     license: locked_pkg.license.clone(),
                     funding: locked_pkg.funding.clone(),
                     npm_only: locked_pkg.npm_only.clone(),
