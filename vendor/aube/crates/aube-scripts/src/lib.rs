@@ -803,6 +803,17 @@ fn append_script_body(
 /// name is back in the environment every child inherits, and `Object.keys` sees
 /// it — for a consumer in any language, not only Node.
 ///
+/// busybox up-cases only an environment that looks like Windows' own: one where
+/// `PATH`, `COMSPEC` or `PROGRAMDATA` is spelled other than in capitals
+/// (`windows_env` in busybox-w32's `win32/mingw.c`). An environment that already
+/// passed through busybox spells all three in capitals, so a script run by a
+/// nested install or `nub run` keeps every name as it arrives. Which spelling that
+/// is cannot be known here: on Windows a spawn keeps the spelling of an inherited
+/// name it sets (Rust's `Command` merges names case-insensitively), and an
+/// outer busybox hands its children both spellings of every re-bound name. So
+/// each line keeps the lowercase name when the shell has it and takes the
+/// capitalized one otherwise.
+///
 /// It re-binds NAMES, never values, so nothing needs quoting and a value carrying
 /// quotes or newlines cannot break the body. Derived from the command's own env
 /// rather than from a hand-kept list, so a variable added later is covered
@@ -832,7 +843,10 @@ pub fn lowercase_env_prologue(command: &std::process::Command) -> String {
     names.dedup();
     names
         .iter()
-        .map(|name| format!("export {name}=\"${}\"; ", name.to_ascii_uppercase()))
+        .map(|name| {
+            let upper = name.to_ascii_uppercase();
+            format!("export {name}=\"${{{name}-${upper}}}\"; ")
+        })
         .collect()
 }
 
@@ -3177,8 +3191,8 @@ mod shell_resolution_tests {
 
         assert_eq!(
             prologue,
-            "export npm_config_user_agent=\"$NPM_CONFIG_USER_AGENT\"; \
-             export npm_package_name=\"$NPM_PACKAGE_NAME\"; ",
+            "export npm_config_user_agent=\"${npm_config_user_agent-$NPM_CONFIG_USER_AGENT}\"; \
+             export npm_package_name=\"${npm_package_name-$NPM_PACKAGE_NAME}\"; ",
             "only lowercase, exportable, still-set names belong in the prologue"
         );
 
@@ -3188,6 +3202,34 @@ mod shell_resolution_tests {
             body.ends_with("; echo $npm_package_name"),
             "the prologue must end in a separator so the body is a fresh command: {body}"
         );
+    }
+
+    /// A busybox started under another one keeps names as they arrive, and a name
+    /// can arrive in either spelling, so the prologue must read whichever the
+    /// shell has. `sh` looks names up case-sensitively as busybox does, which
+    /// makes it a stand-in for the up-casing shell (capitals only) and for the
+    /// nested one (lowercase only).
+    #[cfg(unix)]
+    #[test]
+    fn the_casing_prologue_reads_the_name_in_either_spelling() {
+        let mut spawn = std::process::Command::new("sh");
+        spawn.env("npm_package_name", "acme");
+        let prologue = lowercase_env_prologue(&spawn);
+        for arrived in ["npm_package_name", "NPM_PACKAGE_NAME"] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{prologue}printf %s \"$npm_package_name\""))
+                .env_remove("npm_package_name")
+                .env_remove("NPM_PACKAGE_NAME")
+                .env(arrived, "acme")
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "acme",
+                "the name arrived as {arrived}"
+            );
+        }
     }
 
     /// `run_script` sets `npm_lifecycle_event` and the manifest variables AFTER it
@@ -3211,7 +3253,9 @@ mod shell_resolution_tests {
             ..Default::default()
         });
         assert!(
-            restored.contains("export npm_lifecycle_event=\"$NPM_LIFECYCLE_EVENT\"; "),
+            restored.contains(
+                "export npm_lifecycle_event=\"${npm_lifecycle_event-$NPM_LIFECYCLE_EVENT}\"; "
+            ),
             "a name set after the shell was built must be re-bound: {restored}"
         );
         assert!(
