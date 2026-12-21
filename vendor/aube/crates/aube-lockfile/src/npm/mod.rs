@@ -29,7 +29,7 @@ pub(crate) use layout::{
 };
 pub use read::parse;
 pub(crate) use source::local_git_source_from_resolved;
-pub use write::write;
+pub use write::{link_slots, write};
 
 #[cfg(test)]
 mod tests;
