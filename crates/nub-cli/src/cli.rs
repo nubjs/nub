@@ -9327,9 +9327,10 @@ fn perform_selfowned_upgrade(install_dir: &Path, version_spec: &str) -> Result<(
 /// a memory-mapped (running) executable cannot be deleted or overwritten, but
 /// its directory ENTRY can be renamed — and a directory containing a mapped
 /// executable cannot be renamed at all, which rules out [`swap_dir`] here
-/// entirely. So: rename the staged binary into bin/ as `nub.exe.new`, move the
-/// live `nub.exe` aside to `nub.exe.old` (succeeds even mid-run; rustup and uv
-/// ride the same fact), rename `nub.exe.new` into place, then refresh the
+/// entirely. So: rename the extracted binary to `nub.exe.ready` in this run's
+/// staging dir, move the live `nub.exe` aside to `nub.exe.old` (succeeds even
+/// mid-run; rustup and uv ride the same fact), rename the ready binary into
+/// place, then refresh the
 /// `nubx.exe` COPY from it (install.ps1 ships nubx as a copy — symlinks need
 /// admin/Developer Mode), then install the `busybox.exe` sidecar and overwrite
 /// the remaining bin/ sidecars so none can go stale against the new binary.
@@ -9358,42 +9359,36 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
     std::fs::create_dir_all(&bin_dir)
         .with_context(|| format!("could not create {}", display_path(&bin_dir)))?;
     let nub = bin_dir.join("nub.exe");
-    let nub_new = bin_dir.join("nub.exe.new");
     let nub_old = bin_dir.join("nub.exe.old");
     let busybox = bin_dir.join("busybox.exe");
     let busybox_old = bin_dir.join("busybox.exe.old");
 
     let _ = std::fs::remove_file(&nub_old);
-    let _ = std::fs::remove_file(&nub_new);
     for alias in ["nubx", "nubr"] {
         let _ = std::fs::remove_file(bin_dir.join(format!("{alias}.exe.old")));
     }
     let _ = std::fs::remove_file(&busybox_old);
 
-    // The new binary moves next to the live one BEFORE the live one moves aside,
-    // so the wait for a scanner to release the freshly extracted file happens
-    // while `nub.exe` is still in place rather than while it is missing.
-    rename_with_retry(&staged_bin.join("nub.exe"), &nub_new).with_context(|| {
-        format!(
-            "nub upgrade: could not move the new binary to {}; the install has \
-             not been modified.",
-            display_path(&nub_new)
-        )
-    })?;
+    // Renaming the extracted binary BEFORE the live one moves aside waits out a
+    // scanner still reading it while `nub.exe` is in place, not while it is
+    // missing. The ready name sits beside `staged_bin`, inside this run's private
+    // staging dir, so a concurrent upgrade cannot swap in its own binary and an
+    // interrupted one leaves nothing in bin/.
+    let nub_ready = staged_bin.with_file_name("nub.exe.ready");
+    rename_with_retry(&staged_bin.join("nub.exe"), &nub_ready).context(
+        "nub upgrade: could not prepare the new binary; the install has not been modified.",
+    )?;
     if nub.exists() {
-        if let Err(e) = rename_with_retry(&nub, &nub_old) {
-            let _ = std::fs::remove_file(&nub_new);
-            return Err(e).with_context(|| {
-                format!(
-                    "nub upgrade: could not move the running {} aside. If a stale \
-                     nub.exe.old is held open by another running nub process, close \
-                     it and retry; the install has not been modified.",
-                    display_path(&nub)
-                )
-            });
-        }
+        rename_with_retry(&nub, &nub_old).with_context(|| {
+            format!(
+                "nub upgrade: could not move the running {} aside. If a stale \
+                 nub.exe.old is held open by another running nub process, close \
+                 it and retry; the install has not been modified.",
+                display_path(&nub)
+            )
+        })?;
     }
-    if let Err(e) = rename_with_retry(&nub_new, &nub) {
+    if let Err(e) = rename_with_retry(&nub_ready, &nub) {
         // Roll the old binary back so the install keeps working.
         let _ = rename_with_retry(&nub_old, &nub);
         return Err(e)

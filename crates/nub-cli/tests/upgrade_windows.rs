@@ -196,10 +196,20 @@ fn selfowned_upgrade_waits_out_a_transient_lock_on_the_running_exe() {
         .spawn()
         .unwrap();
 
-    // `nub.exe.new` lands just before the live exe moves aside, so from then on
-    // the upgrade can only be waiting on this handle.
+    // The upgrade renames the extracted binary to `nub.exe.ready` in its staging
+    // dir just before the live exe moves aside, so from then on it can only be
+    // waiting on this handle.
+    let ready = || {
+        std::fs::read_dir(&install).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".nub-upgrade-")
+                && entry.path().join("staged").join("nub.exe.ready").exists()
+        })
+    };
     let deadline = Instant::now() + Duration::from_secs(60);
-    while !bin.join("nub.exe.new").exists() && child.try_wait().unwrap().is_none() {
+    while !ready() && child.try_wait().unwrap().is_none() {
         assert!(
             Instant::now() < deadline,
             "the upgrade never reached the swap"
