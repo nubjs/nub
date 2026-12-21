@@ -1895,58 +1895,102 @@ fn a_fresh_package_lock_copies_what_npm_copies_from_a_registry_manifest() {
 }
 
 /// The compatibility database repairs a package for the isolated layout, which
-/// npm never sees: `debug@2.6.9` gets an optional `supports-color` peer and
-/// `backbone` an optional edge to `jquery`. A fresh `package-lock.json` records
-/// each as its manifest declares it, and `supports-color`, which only a
-/// devDependency reaches for npm, stays `dev`.
+/// npm and bun never see: `debug@2.6.9` gets an optional `supports-color` peer,
+/// `redux-thunk@2.3.0` a `redux` peer and `backbone` an optional edge to
+/// `jquery`. Their lockfiles record each package as its manifest declares it,
+/// `supports-color`, which only a devDependency reaches for npm, stays `dev`,
+/// and an install from the lockfile makes the repairs again, so each package
+/// finds its import in the shared store.
 #[test]
-fn a_fresh_package_lock_leaves_out_the_compatibility_repairs() {
-    let package = |spec| Package {
+fn a_fresh_lockfile_leaves_out_the_compatibility_repairs() {
+    let package = |spec, source| Package {
         spec,
-        source: "module.exports = 1;",
+        source,
         ..Default::default()
     };
     let registry = Registry::start(&[
-        package("debug@2.6.9"),
-        package("supports-color@1.0.0"),
-        package("backbone@1.6.0"),
-        package("jquery@3.7.1"),
+        package(
+            "debug@2.6.9",
+            "try { module.exports = require('supports-color'); } catch { module.exports = 'none'; }",
+        ),
+        package("supports-color@1.0.0", "module.exports = 'supports-color';"),
+        package(
+            "backbone@1.6.0",
+            "try { module.exports = require('jquery'); } catch { module.exports = 'none'; }",
+        ),
+        package("jquery@3.7.1", "module.exports = 'jquery';"),
+        package(
+            "redux-thunk@2.3.0",
+            "try { module.exports = require('redux'); } catch { module.exports = 'none'; }",
+        ),
+        package("redux@4.2.1", "module.exports = 'redux';"),
     ]);
-    for args in [&["install"][..], &["install", "--lockfile-only"]] {
-        let project = registry.project();
-        project.write(
-            "package.json",
-            &json!({
-                "name": "app", "version": "1.0.0",
-                "dependencies": { "debug": "2.6.9", "backbone": "1.6.0", "jquery": "3.7.1" },
-                "devDependencies": { "supports-color": "1.0.0" },
-                "packageManager": "npm@11.6.2",
-            })
-            .to_string(),
-        );
-        project.nub(args);
-        let locked = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
-        let packages = &serde_json::from_str::<Value>(&locked).unwrap()["packages"];
-        for name in ["debug", "backbone"] {
-            let entry = packages[format!("node_modules/{name}")]
-                .as_object()
-                .unwrap();
-            for section in [
-                "dependencies",
-                "optionalDependencies",
-                "peerDependencies",
-                "peerDependenciesMeta",
-            ] {
-                assert!(
-                    !entry.contains_key(section),
-                    "nub {args:?} gave {name} `{section}`:\n{locked}"
+    for (manager, lockfile) in [
+        ("npm@11.6.2", "package-lock.json"),
+        ("bun@1.2.0", "bun.lock"),
+    ] {
+        for args in [&["install"][..], &["install", "--lockfile-only"]] {
+            let project = registry.project();
+            project.write(
+                "package.json",
+                &json!({
+                    "name": "app", "version": "1.0.0",
+                    "dependencies": {
+                        "debug": "2.6.9", "backbone": "1.6.0", "jquery": "3.7.1",
+                        "redux-thunk": "2.3.0", "redux": "4.2.1",
+                    },
+                    "devDependencies": { "supports-color": "1.0.0" },
+                    "packageManager": manager,
+                })
+                .to_string(),
+            );
+            project.nub(args);
+            let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+            if lockfile == "bun.lock" {
+                for name in ["debug", "backbone", "redux-thunk"] {
+                    let entry = locked
+                        .lines()
+                        .find(|line| line.contains(&format!("\"{name}@")))
+                        .unwrap();
+                    assert!(
+                        entry.contains(", {}, "),
+                        "nub {args:?} gave {name} more than its manifest:\n{locked}"
+                    );
+                }
+            } else {
+                let packages = &serde_json::from_str::<Value>(&locked).unwrap()["packages"];
+                for name in ["debug", "backbone", "redux-thunk"] {
+                    let entry = packages[format!("node_modules/{name}")]
+                        .as_object()
+                        .unwrap();
+                    for section in [
+                        "dependencies",
+                        "optionalDependencies",
+                        "peerDependencies",
+                        "peerDependenciesMeta",
+                    ] {
+                        assert!(
+                            !entry.contains_key(section),
+                            "nub {args:?} gave {name} `{section}`:\n{locked}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    packages["node_modules/supports-color"]["dev"], true,
+                    "nub {args:?} wrote:\n{locked}"
                 );
             }
+            if args.contains(&"--lockfile-only") {
+                project.nub_shared_store(&["install", "--frozen-lockfile"]);
+                for (name, import) in [
+                    ("debug", "supports-color"),
+                    ("backbone", "jquery"),
+                    ("redux-thunk", "redux"),
+                ] {
+                    assert_eq!(project.load(name), import, "{lockfile}:\n{locked}");
+                }
+            }
         }
-        assert_eq!(
-            packages["node_modules/supports-color"]["dev"], true,
-            "nub {args:?} wrote:\n{locked}"
-        );
     }
 }
 

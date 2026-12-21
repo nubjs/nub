@@ -776,9 +776,9 @@ pub fn write(
         // npm copies these sections from the manifest, so an edge outside
         // the declared ranges is not listed: a peer reached as a graph edge
         // goes under `peerDependencies` alone, and an edge only the resolver
-        // has ([`super::npm_links`]) nowhere. A name declared in both
-        // sections keeps both. Without declared ranges only peers are told
-        // apart.
+        // has (`LockedPackage::manifest_links`) nowhere. A name declared in
+        // both sections keeps both. Without declared ranges only peers are
+        // told apart.
         let listed = |n: &str| -> bool {
             pkg.declared_dependencies.contains_key(n)
                 || !(pkg.declared_dependencies_known || pkg.peer_dependencies.contains_key(n))
@@ -1530,7 +1530,7 @@ fn reachable_without(
             continue;
         };
         for (child_name, child_value) in &pkg.dependencies {
-            if !super::npm_links(pkg, child_name) {
+            if !pkg.manifest_links(child_name) {
                 continue;
             }
             if excluded.contains(&DepType::Optional)

@@ -2559,3 +2559,75 @@ fn parse_rebuilds_required_peer_edges_from_placement() {
         "a required peer binds to the nearest placed provider; an optional one is not rebuilt"
     );
 }
+
+/// bun copies each package's manifest, as npm does, so an entry leaves out
+/// what the resolver added: the peer a repair gave `repaired`, and its optional
+/// edge to `x` from the compatibility database. A peer named only in
+/// `peerDependenciesMeta` is listed as bun lists it, with `*`.
+#[test]
+fn test_write_records_a_package_as_its_manifest_declares_it() {
+    let node = |name: &str| LockedPackage {
+        name: name.to_string(),
+        version: "1.0.0".to_string(),
+        integrity: Some(fake_sri(name.chars().next().unwrap())),
+        dep_path: format!("{name}@1.0.0"),
+        declared_dependencies_known: true,
+        ..Default::default()
+    };
+    let optional_peer = |pkg: &mut LockedPackage, peer: &str| {
+        pkg.peer_dependencies.insert(peer.into(), "*".into());
+        pkg.peer_dependencies_meta
+            .insert(peer.into(), crate::PeerDepMeta { optional: true });
+    };
+    let mut repaired = node("repaired");
+    repaired.dependencies.insert("x".into(), "1.0.0".into());
+    repaired
+        .optional_dependencies
+        .insert("x".into(), "1.0.0".into());
+    optional_peer(&mut repaired, "supports-color");
+    repaired.manifest_peers = Some(Default::default());
+    let mut meta_only = node("meta-only");
+    optional_peer(&mut meta_only, "debug");
+    meta_only.manifest_peers = Some(Box::new(crate::ManifestPeers {
+        peer_dependencies: BTreeMap::new(),
+        peer_dependencies_meta: meta_only.peer_dependencies_meta.clone(),
+    }));
+
+    let mut graph = LockfileGraph::default();
+    let names = ["repaired", "meta-only", "x"];
+    for pkg in [repaired, meta_only, node("x")] {
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    graph.importers.insert(
+        ".".to_string(),
+        names
+            .map(|name| DirectDep {
+                name: name.to_string(),
+                dep_path: format!("{name}@1.0.0"),
+                dep_type: DepType::Production,
+                specifier: Some("1.0.0".to_string()),
+            })
+            .into_iter()
+            .collect(),
+    );
+    let manifest = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        dependencies: names
+            .map(|name| (name.to_string(), "1.0.0".to_string()))
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    let packages =
+        &serde_json::from_str::<serde_json::Value>(&strip_jsonc(&written)).unwrap()["packages"];
+    assert_eq!(packages["repaired"][2], serde_json::json!({}), "{written}");
+    assert_eq!(
+        packages["meta-only"][2],
+        serde_json::json!({ "peerDependencies": { "debug": "*" }, "optionalPeers": ["debug"] }),
+        "{written}"
+    );
+}

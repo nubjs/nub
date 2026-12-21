@@ -31,18 +31,5 @@ pub use read::parse;
 pub(crate) use source::local_git_source_from_resolved;
 pub use write::{link_slots, write};
 
-/// Whether npm links `child` from the package `pkg`, which it reads off the
-/// manifest: a dependency it declares, or a peer it names. The resolver links
-/// others npm never sees — a peer a repair added (`debug@2.6.9`'s
-/// `supports-color`), the optional edges the compatibility database wires
-/// (`@eslint/eslintrc` to `eslint`), pnpm's `*` for a peer named only in
-/// `peerDependenciesMeta` — and none may place, flag or list a package.
-/// Without declared ranges (a pnpm lockfile records pins) every edge counts.
-fn npm_links(pkg: &crate::LockedPackage, child: &str) -> bool {
-    !pkg.declared_dependencies_known
-        || pkg.declared_dependencies.contains_key(child)
-        || pkg.declares_peer(child)
-}
-
 #[cfg(test)]
 mod tests;

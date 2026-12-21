@@ -277,17 +277,17 @@ impl<'g> Placement<'g> {
 
     /// What the package `key`'s edge named `name` takes, if placement
     /// follows it. It follows none npm does not link
-    /// ([`super::npm_links`]), and none to a bundled dependency, which ships
-    /// inside its bundler's tarball: that holds its slot under the bundler,
-    /// as `bundled` says, and the writer puts the copies the tarball ships
-    /// there.
+    /// ([`crate::LockedPackage::manifest_links`]), and none to a bundled
+    /// dependency, which ships inside its bundler's tarball: that holds its
+    /// slot under the bundler, as `bundled` says, and the writer puts the
+    /// copies the tarball ships there.
     fn package_need(&self, key: &str, name: &str) -> Option<Need> {
         let pkg = self.canonical.get(key)?;
         if pkg
             .bundled_dependencies
             .iter()
             .any(|bundled| bundled == name)
-            || !super::npm_links(pkg, name)
+            || !pkg.manifest_links(name)
         {
             return None;
         }

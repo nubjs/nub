@@ -997,6 +997,36 @@ impl LockedPackage {
             .filter(move |(peer, _)| meta_only.is_none_or(|names| !names.contains(*peer)))
     }
 
+    /// [`Self::manifest_peer_dependencies`] with a `*` for each peer named only
+    /// in [`Self::manifest_peer_dependencies_meta`].
+    pub fn manifest_peer_dependencies_with_meta_defaults(&self) -> BTreeMap<String, String> {
+        let mut peers: BTreeMap<String, String> = self
+            .manifest_peer_dependencies()
+            .map(|(name, range)| (name.clone(), range.clone()))
+            .collect();
+        for name in self.manifest_peer_dependencies_meta().keys() {
+            peers.entry(name.clone()).or_insert_with(|| "*".to_string());
+        }
+        peers
+    }
+
+    /// Whether the package's manifest declares `name` a dependency, of any
+    /// kind but peer. Without declared ranges (a pnpm lockfile records pins)
+    /// every edge counts.
+    pub fn declares_dependency(&self, name: &str) -> bool {
+        !self.declared_dependencies_known || self.declared_dependencies.contains_key(name)
+    }
+
+    /// Whether a package manager that reads the manifest links `name` from
+    /// this package: a dependency it declares, or a peer it names. The
+    /// resolver links others it never sees: a peer a repair added
+    /// (`debug@2.6.9`'s `supports-color`), the optional edges the
+    /// compatibility database wires (`@eslint/eslintrc` to `eslint`), and
+    /// pnpm's `*` for a peer named only in `peerDependenciesMeta`.
+    pub fn manifest_links(&self, name: &str) -> bool {
+        self.declares_dependency(name) || self.declares_peer(name)
+    }
+
     /// Whether the package's manifest declares `name` a peer.
     pub fn declares_peer(&self, name: &str) -> bool {
         match self.manifest_peers.as_deref() {

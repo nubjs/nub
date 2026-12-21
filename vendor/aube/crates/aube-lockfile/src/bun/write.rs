@@ -230,11 +230,14 @@ pub fn write(
         // `dependencies` + `optionalDependencies` on emission so
         // packages that originally declared optionals round-trip
         // through bun's parser with the same classification.
+        //
+        // bun copies the manifest, as npm does: neither a peer edge nor a
+        // repair's (`LockedPackage::manifest_peers`) is listed.
         let mut deps_obj = serde_json::Map::new();
         let mut opt_deps_obj = serde_json::Map::new();
         for (dep_name, dep_value) in &pkg.dependencies {
             let key = crate::npm::child_canonical_key(dep_name, dep_value);
-            if !canonical.contains_key(&key) || is_peer_only_edge(pkg, dep_name) {
+            if !canonical.contains_key(&key) || !pkg.declares_dependency(dep_name) {
                 continue;
             }
             let rendered = pkg
@@ -263,20 +266,19 @@ pub fn write(
         // Peer declarations survive on bun's per-entry meta.
         // Collapsing them into `dependencies` on re-emit is one of
         // the reported parity bugs, so round-trip through the typed
-        // slot.
-        if !pkg.peer_dependencies.is_empty() {
-            let map: serde_json::Map<String, Value> = pkg
-                .peer_dependencies
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        // slot. bun lists a peer named only in `peerDependenciesMeta`
+        // with `*`.
+        let peers = pkg.manifest_peer_dependencies_with_meta_defaults();
+        if !peers.is_empty() {
+            let map: serde_json::Map<String, Value> = peers
+                .into_iter()
+                .map(|(k, v)| (k, Value::String(v)))
                 .collect();
             meta.insert("peerDependencies".to_string(), Value::Object(map));
         }
-        // `optionalPeers` is bun's compact list form — derive from
-        // `peer_dependencies_meta` when present, fall back to any
-        // original extra_meta["optionalPeers"] array.
+        // `optionalPeers` is bun's compact list form.
         let optional_peer_names: Vec<String> = pkg
-            .peer_dependencies_meta
+            .manifest_peer_dependencies_meta()
             .iter()
             .filter(|(_, v)| v.optional)
             .map(|(k, _)| k.clone())
