@@ -1,7 +1,7 @@
 use super::critical_path::is_likely_native_build;
 use super::git_prepare::{
     ScratchDir, archive_has_path, checkout_build_allowed, checkout_needs_build,
-    prepare_scratch_copy, run_git_dep_prepare, scratch_from_index,
+    run_git_dep_prepare, scratch_copy_off_worker, scratch_from_index_off_worker,
 };
 #[cfg(test)]
 use super::index_remap::remap_indices_to_contextualized;
@@ -416,13 +416,17 @@ pub(super) async fn import_local_source(
             )
             .await?;
             if !build {
-                let index = import_package_directory(store, checkout.path(), deploy_all_files)
-                    .await
+                let index =
+                    import_package_directory(store, checkout.path(), deploy_all_files).await;
+                if let CodeloadCheckout::Scratch(scratch) = checkout {
+                    scratch.remove().await;
+                }
+                let index = index
                     .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
                 return Ok(Some(index));
             }
             let scratch = match checkout {
-                CodeloadCheckout::Cached(dir) => prepare_scratch_copy(&dir, &spec)?,
+                CodeloadCheckout::Cached(dir) => scratch_copy_off_worker(dir, spec.clone()).await?,
                 CodeloadCheckout::Scratch(scratch) => scratch,
             };
             let index = build_git_scratch(
@@ -514,7 +518,7 @@ async fn prepare_git_checkout(
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
     chain: &str,
 ) -> miette::Result<aube_store::PackageIndex> {
-    let scratch = prepare_scratch_copy(checkout, spec)?;
+    let scratch = scratch_copy_off_worker(checkout.to_path_buf(), spec.to_string()).await?;
     build_git_scratch(
         store,
         scratch,
@@ -566,7 +570,7 @@ async fn codeload_checkout(
     }
     let bytes = match fetched {
         Some(bytes) => bytes,
-        None => match scratch_from_index(index, spec) {
+        None => match scratch_from_index_off_worker(index.clone(), spec.to_string()).await {
             Ok(scratch) => return Ok(CodeloadCheckout::Scratch(scratch)),
             // A store missing some of the archive's files is a miss, not
             // a failure: download it as before.
@@ -603,11 +607,18 @@ async fn build_git_scratch(
         inherited_build_policy,
     )
     .await?;
-    let archive = crate::commands::pack::build_archive(scratch.path())
-        .wrap_err_with(|| format!("failed to pack prepared git dep {spec}{chain}"))?;
-    store
-        .import_tarball(&archive.tarball)
-        .map_err(|e| miette!("failed to import prepared {spec}: {e}{chain}"))
+    // Packing, importing and removing the scratch tree are std I/O over the
+    // whole checkout, so they run on a blocking thread.
+    let (store, spec, chain) = (store.clone(), spec.to_string(), chain.to_string());
+    tokio::task::spawn_blocking(move || {
+        let archive = crate::commands::pack::build_archive(scratch.path())
+            .wrap_err_with(|| format!("failed to pack prepared git dep {spec}{chain}"))?;
+        store
+            .import_tarball(&archive.tarball)
+            .map_err(|e| miette!("failed to import prepared {spec}: {e}{chain}"))
+    })
+    .await
+    .map_err(|e| miette!("git dep pack task panicked: {e}"))?
 }
 
 /// The warm-classifier index read key for `pkg`: its lockfile SRI when

@@ -12,6 +12,12 @@ impl ScratchDir {
     pub(super) fn path(&self) -> &std::path::Path {
         &self.0
     }
+
+    /// Remove the tree on a blocking thread, where an async caller would
+    /// otherwise run `Drop`'s `remove_dir_all` on its worker.
+    pub(super) async fn remove(self) {
+        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
+    }
 }
 
 impl Drop for ScratchDir {
@@ -30,10 +36,7 @@ impl Drop for ScratchDir {
 /// prepare script can observe: symlinks stay symlinks, permission
 /// bits (the exec bit above all) survive through `fs::copy`, and file
 /// modification times are carried over best-effort.
-pub(super) fn prepare_scratch_copy(
-    src: &std::path::Path,
-    spec: &str,
-) -> miette::Result<ScratchDir> {
+fn prepare_scratch_copy(src: &std::path::Path, spec: &str) -> miette::Result<ScratchDir> {
     let scratch = new_scratch_dir(src, spec)?;
     copy_checkout(src, scratch.path(), true)
         .map_err(|e| miette!("git dep {spec}: scratch copy failed: {e}"))?;
@@ -43,10 +46,7 @@ pub(super) fn prepare_scratch_copy(
 /// Write a hosted git dep's raw archive, as the store indexed it, into a
 /// fresh temp directory: the source a `prepare` build runs on when the
 /// archive's extracted checkout is no longer cached.
-pub(super) fn scratch_from_index(
-    index: &aube_store::PackageIndex,
-    spec: &str,
-) -> miette::Result<ScratchDir> {
+fn scratch_from_index(index: &aube_store::PackageIndex, spec: &str) -> miette::Result<ScratchDir> {
     let scratch = new_scratch_dir(std::path::Path::new(spec), spec)?;
     for (rel, file) in index {
         let rel = std::path::Path::new(rel);
@@ -83,6 +83,27 @@ pub(super) fn scratch_from_index(
         }
     }
     Ok(scratch)
+}
+
+/// [`prepare_scratch_copy`] on a blocking thread: the copy walks a whole
+/// checkout with std I/O, which must stay off the async workers.
+pub(super) async fn scratch_copy_off_worker(
+    src: std::path::PathBuf,
+    spec: String,
+) -> miette::Result<ScratchDir> {
+    tokio::task::spawn_blocking(move || prepare_scratch_copy(&src, &spec))
+        .await
+        .map_err(|e| miette!("scratch copy task panicked: {e}"))?
+}
+
+/// [`scratch_from_index`] on a blocking thread, for the same reason.
+pub(super) async fn scratch_from_index_off_worker(
+    index: aube_store::PackageIndex,
+    spec: String,
+) -> miette::Result<ScratchDir> {
+    tokio::task::spawn_blocking(move || scratch_from_index(&index, &spec))
+        .await
+        .map_err(|e| miette!("scratch rebuild task panicked: {e}"))?
 }
 
 fn new_scratch_dir(seed: &std::path::Path, spec: &str) -> miette::Result<ScratchDir> {
