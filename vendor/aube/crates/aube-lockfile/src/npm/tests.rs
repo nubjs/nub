@@ -6391,6 +6391,201 @@ fn test_write_places_what_members_install_as_npm_does() {
     }
 }
 
+/// A registry graph for [`fresh_npm_write`]: `(name, version, dependencies)`
+/// rows, each dependency `(name, version)`.
+type Rows<'a> = &'a [(&'a str, &'a str, &'a [(&'a str, &'a str)])];
+
+/// The packages and root rows of `rows` and `root`, with each package's
+/// declarations recorded as exactly what it resolves.
+fn registry_graph(rows: Rows<'_>, root: &[(&str, &str)]) -> LockfileGraph {
+    let mut graph = LockfileGraph::default();
+    for (name, version, deps) in rows {
+        let dependencies: BTreeMap<String, String> = deps
+            .iter()
+            .map(|(dep, v)| (dep.to_string(), v.to_string()))
+            .collect();
+        let dep_path = format!("{name}@{version}");
+        graph.packages.insert(
+            dep_path.clone(),
+            LockedPackage {
+                name: name.to_string(),
+                version: version.to_string(),
+                dep_path,
+                declared_dependencies: dependencies.clone(),
+                declared_dependencies_known: true,
+                dependencies,
+                ..Default::default()
+            },
+        );
+    }
+    let rows = root
+        .iter()
+        .map(|(name, version)| DirectDep {
+            name: name.to_string(),
+            dep_path: format!("{name}@{version}"),
+            dep_type: DepType::Production,
+            specifier: Some(version.to_string()),
+        })
+        .collect();
+    graph.importers.insert(".".to_string(), rows);
+    graph
+}
+
+/// `graph` written with no file to keep, and each `packages` entry as
+/// `path version` or `path -> target`.
+fn fresh_npm_write(graph: &LockfileGraph, root: &[(&str, &str)]) -> (String, Vec<String>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest: aube_manifest::PackageJson = serde_json::from_value(serde_json::json!({
+        "name": "root",
+        "version": "1.0.0",
+        "dependencies": root.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<BTreeMap<_, _>>(),
+    }))
+    .unwrap();
+    let path = tmp.path().join("package-lock.json");
+    write(&path, graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&written).unwrap();
+    let entries = doc["packages"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| !path.is_empty())
+        .map(|(path, entry)| match entry["link"] == true {
+            true => format!("{path} -> {}", entry["resolved"].as_str().unwrap()),
+            false => format!("{path} {}", entry["version"].as_str().unwrap()),
+        })
+        .collect();
+    (written, entries)
+}
+
+/// A peer edge takes any copy of its name the peer range admits, so the
+/// root's `host@1.1.0` serves `peer-only` and `optional-peer`, whose context
+/// resolved `host@1.0.0`; a peer the package also depends on is an ordinary
+/// edge, as Arborist loads it over the peer one, so `peer-and-dep` keeps its
+/// own `host@1.0.0` beside it.
+#[test]
+fn test_write_takes_a_peer_from_any_copy_its_range_admits() {
+    let root = [
+        ("host", "1.1.0"),
+        ("optional-peer", "1.0.0"),
+        ("peer-and-dep", "1.0.0"),
+        ("peer-only", "1.0.0"),
+    ];
+    let mut graph = registry_graph(
+        &[
+            ("host", "1.0.0", &[]),
+            ("host", "1.1.0", &[]),
+            ("optional-peer", "1.0.0", &[]),
+            ("peer-and-dep", "1.0.0", &[("host", "1.0.0")]),
+            ("peer-only", "1.0.0", &[]),
+        ],
+        &root,
+    );
+    for name in ["optional-peer", "peer-and-dep", "peer-only"] {
+        let pkg = graph.packages.get_mut(&format!("{name}@1.0.0")).unwrap();
+        pkg.dependencies
+            .insert("host".to_string(), "1.0.0".to_string());
+        pkg.peer_dependencies
+            .insert("host".to_string(), "^1.0.0".to_string());
+    }
+    // The graph carries a resolved optional peer as an optional edge too.
+    let optional = graph.packages.get_mut("optional-peer@1.0.0").unwrap();
+    optional
+        .optional_dependencies
+        .insert("host".to_string(), "1.0.0".to_string());
+    optional
+        .peer_dependencies_meta
+        .insert("host".to_string(), crate::PeerDepMeta { optional: true });
+    let (_, entries) = fresh_npm_write(&graph, &root);
+    assert_eq!(
+        entries,
+        [
+            "node_modules/host 1.1.0",
+            "node_modules/optional-peer 1.0.0",
+            "node_modules/peer-and-dep 1.0.0",
+            "node_modules/peer-and-dep/node_modules/host 1.0.0",
+            "node_modules/peer-only 1.0.0",
+        ]
+    );
+}
+
+/// A package goes no higher than where it would change what a package below
+/// resolves: `c@1` wants `x@2`, but `a`'s `node_modules` would shadow the
+/// root's `x@1` from `b@1`, which wants it, so `x@2` nests in `c`, as
+/// Arborist's descendant check has it.
+#[test]
+fn test_write_keeps_what_a_package_below_resolves() {
+    let root = [
+        ("a", "1.0.0"),
+        ("b", "2.0.0"),
+        ("c", "2.0.0"),
+        ("x", "1.0.0"),
+    ];
+    let graph = registry_graph(
+        &[
+            ("a", "1.0.0", &[("b", "1.0.0"), ("c", "1.0.0")]),
+            ("b", "1.0.0", &[("x", "1.0.0")]),
+            ("b", "2.0.0", &[]),
+            ("c", "1.0.0", &[("x", "2.0.0")]),
+            ("c", "2.0.0", &[]),
+            ("x", "1.0.0", &[]),
+            ("x", "2.0.0", &[]),
+        ],
+        &root,
+    );
+    let (written, entries) = fresh_npm_write(&graph, &root);
+    assert_eq!(
+        entries,
+        [
+            "node_modules/a 1.0.0",
+            "node_modules/a/node_modules/b 1.0.0",
+            "node_modules/a/node_modules/c 1.0.0",
+            "node_modules/a/node_modules/c/node_modules/x 2.0.0",
+            "node_modules/b 2.0.0",
+            "node_modules/c 2.0.0",
+            "node_modules/x 1.0.0",
+        ]
+    );
+    assert_eq!(misresolved(&graph, &written), Vec::<String>::new());
+}
+
+/// Conflicting versions that depend on each other in a loop (`s@2 -> q@1 ->
+/// r@3 -> s@3 -> q@2 -> s@2`) would nest forever; as Arborist does, the
+/// package that would go below a copy of itself links to that copy, and
+/// every edge still resolves to the version it wants.
+#[test]
+fn test_write_links_a_package_below_a_copy_of_itself() {
+    let root = [("p", "3.0.0")];
+    let graph = registry_graph(
+        &[
+            ("p", "3.0.0", &[("q", "2.0.0"), ("s", "2.0.0")]),
+            ("q", "1.0.0", &[("r", "3.0.0")]),
+            ("q", "2.0.0", &[("s", "2.0.0")]),
+            ("r", "1.0.0", &[]),
+            ("r", "3.0.0", &[("s", "3.0.0")]),
+            ("s", "2.0.0", &[("q", "1.0.0"), ("r", "1.0.0")]),
+            ("s", "3.0.0", &[("q", "2.0.0")]),
+        ],
+        &root,
+    );
+    let (written, entries) = fresh_npm_write(&graph, &root);
+    assert_eq!(
+        entries,
+        [
+            "node_modules/p 3.0.0",
+            "node_modules/q 2.0.0",
+            "node_modules/r 1.0.0",
+            "node_modules/s 2.0.0",
+            "node_modules/s/node_modules/q 1.0.0",
+            "node_modules/s/node_modules/q/node_modules/r 3.0.0",
+            "node_modules/s/node_modules/s 3.0.0",
+            "node_modules/s/node_modules/s/node_modules/q 2.0.0",
+            "node_modules/s/node_modules/s/node_modules/s -> node_modules/s",
+        ]
+    );
+    assert_eq!(misresolved(&graph, &written), Vec::<String>::new());
+}
+
 /// npm records each directory's dependency sections as its `package.json`
 /// declares them, one name in all three included, but for the
 /// `dependencies` entry an `optionalDependencies` one replaces: a member's
@@ -6702,14 +6897,21 @@ fn misresolved(graph: &LockfileGraph, written: &str) -> Vec<String> {
         .clone()
         .into_iter()
         .collect();
-    let resolve =
-        |from: &str, name: &str| match super::layout::resolve_nested(from, name, &packages) {
-            Some(slot) if packages[&slot]["link"] == true => {
-                format!("link:{}", packages[&slot]["resolved"].as_str().unwrap())
-            }
-            Some(slot) => format!("{name}@{}", packages[&slot]["version"].as_str().unwrap()),
-            None => "nothing".to_string(),
+    // A link into `node_modules` points at a package placed above it, and
+    // resolves to that package; any other link, to its directory.
+    let resolve = |from: &str, name: &str| {
+        let Some(mut slot) = super::layout::resolve_nested(from, name, &packages) else {
+            return "nothing".to_string();
         };
+        if packages[&slot]["link"] == true {
+            let target = packages[&slot]["resolved"].as_str().unwrap().to_string();
+            if !target.contains("node_modules/") {
+                return format!("link:{target}");
+            }
+            slot = target;
+        }
+        format!("{name}@{}", packages[&slot]["version"].as_str().unwrap())
+    };
     let (importers, _) = resolutions(graph);
     let mut wrong = Vec::new();
     for (path, entry) in packages.iter().filter(|(_, entry)| entry["link"] != true) {

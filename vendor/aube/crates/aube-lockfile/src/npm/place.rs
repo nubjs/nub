@@ -11,7 +11,10 @@
 //! target's own edge to the name wanting something else, or a consumer below
 //! the target that resolves the name through it wanting what it resolves
 //! today; a package also goes only where the peers it resolves can sit
-//! beside it. The linked directories wait until the queue drains, unless a
+//! beside it. As for Arborist, a peer edge holds for any copy of its name
+//! the peer range admits, a name the package also lists as a dependency not
+//! being a peer edge at all; every other edge holds only for the version the
+//! graph resolves it to. The linked directories wait until the queue drains, unless a
 //! placement leaves one of their edges resolving to another package, which
 //! queues the directory at once. So a member's dependency goes to the root
 //! `node_modules` unless that would change what something already resolves.
@@ -26,6 +29,7 @@ use crate::{DirectDep, LockedPackage, LockfileGraph};
 use aube_util::pkg::locale_compare;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::rc::Rc;
 
 /// What a slot must hold for an edge to resolve: a package's canonical key,
 /// or `link:<dir>` for a link (`link:` alone for one to the root).
@@ -38,12 +42,46 @@ struct Edge {
     want: String,
 }
 
+/// What an edge takes at the slot it resolves to: `want`, which placement
+/// puts there when nothing it takes resolves, and for a peer also any copy
+/// of the name its range admits.
+struct Need {
+    want: String,
+    range: Option<Rc<aube_semver::Range>>,
+}
+
+impl Need {
+    fn exact(want: String) -> Self {
+        Need { want, range: None }
+    }
+
+    fn accepts(&self, canonical: &BTreeMap<String, &LockedPackage>, held: Option<&str>) -> bool {
+        let Some(held) = held else {
+            return false;
+        };
+        held == self.want
+            || self.range.as_ref().is_some_and(|range| {
+                key_name(held) == key_name(&self.want)
+                    && canonical
+                        .get(held)
+                        .is_some_and(|pkg| range.satisfies_str(&pkg.version))
+            })
+    }
+}
+
+/// The name of a canonical `name@version` key.
+fn key_name(key: &str) -> &str {
+    key.rsplit_once('@').map_or(key, |(name, _)| name)
+}
+
 pub(super) struct Placement<'g> {
     canonical: &'g BTreeMap<String, &'g LockedPackage>,
     /// Packages by install path, as canonical keys.
     placed: BTreeMap<String, String>,
     /// Link records by install path, as the directory each points at.
     links: BTreeMap<String, String>,
+    /// Links to a package placed above them, by install path, as its own.
+    pointers: BTreeMap<String, String>,
     /// Each processed importer's edges: its packages, and its links by the
     /// directory `link_target` gives.
     importer_edges: BTreeMap<&'g str, Vec<Edge>>,
@@ -52,6 +90,9 @@ pub(super) struct Placement<'g> {
     importers: BTreeSet<&'g str>,
     /// The locations with an edge of each name: importers and packages.
     consumers: BTreeMap<String, BTreeSet<String>>,
+    /// Each package's peer edges by canonical key, with the range that
+    /// admits a copy.
+    peer_ranges: BTreeMap<&'g str, BTreeMap<&'g str, Rc<aube_semver::Range>>>,
 }
 
 impl<'g> Placement<'g> {
@@ -95,13 +136,42 @@ impl<'g> Placement<'g> {
             .copied()
             .filter(|path| *path != ".")
             .collect();
+        // A peer the package also declares under `dependencies` or
+        // `optionalDependencies` is an ordinary edge, which Arborist loads
+        // over the peer edge. Without recorded declarations that cannot be
+        // told, so every edge stays exact. (`optional_dependencies` is no
+        // guide: it carries the optional peers the graph resolved too.)
+        let peer_ranges = canonical
+            .iter()
+            .filter(|(_, pkg)| pkg.declared_dependencies_known)
+            .map(|(key, pkg)| {
+                let ranges: BTreeMap<&str, Rc<aube_semver::Range>> = pkg
+                    .peer_dependencies
+                    .iter()
+                    .filter(|(peer, _)| {
+                        pkg.dependencies.contains_key(*peer)
+                            && !pkg.declared_dependencies.contains_key(*peer)
+                    })
+                    .filter_map(|(peer, range)| {
+                        Some((
+                            peer.as_str(),
+                            Rc::new(aube_semver::Range::parse_loose(range)?),
+                        ))
+                    })
+                    .collect();
+                (key.as_str(), ranges)
+            })
+            .filter(|(_, ranges)| !ranges.is_empty())
+            .collect();
         let mut placement = Self {
             canonical,
             placed,
             links,
+            pointers: BTreeMap::new(),
             importer_edges,
             importers,
             consumers: BTreeMap::new(),
+            peer_ranges,
         };
         let locations: Vec<String> = placement
             .importer_edges
@@ -115,9 +185,12 @@ impl<'g> Placement<'g> {
         placement
     }
 
-    /// The packages and link records by install path.
+    /// The packages, and the link records with what each resolves to, by
+    /// install path.
     pub(super) fn into_parts(self) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
-        (self.placed, self.links)
+        let mut links = self.links;
+        links.extend(self.pointers);
+        (self.placed, links)
     }
 
     /// Place what the root installs, then what the directories its links
@@ -133,9 +206,12 @@ impl<'g> Placement<'g> {
                 if self.importers.contains(loc.as_str()) {
                     seen.insert(loc.clone());
                 }
-                for (name, want) in self.edges(&loc) {
-                    if self.resolves_to(&loc, &name).as_ref() != Some(&want) {
-                        self.place(&loc, &name, &want, &mut queue);
+                for (name, _) in self.edges(&loc) {
+                    let Some(need) = self.need(&loc, &name) else {
+                        continue;
+                    };
+                    if !need.accepts(self.canonical, self.resolves_to(&loc, &name).as_deref()) {
+                        self.place(&loc, &name, &need, &mut queue);
                     }
                 }
             }
@@ -192,15 +268,20 @@ impl<'g> Placement<'g> {
         edges
     }
 
-    /// What `loc`'s edge named `name` wants, as [`Self::edges`] has it.
-    fn want(&self, loc: &str, name: &str) -> Option<String> {
+    /// What `loc`'s edge named `name` takes, as [`Self::edges`] has it.
+    fn need(&self, loc: &str, name: &str) -> Option<Need> {
         if let Some(edges) = self.importer_edges.get(importer_key(loc)) {
             return edges
                 .iter()
                 .find(|edge| edge.name == name)
-                .map(|edge| edge.want.clone());
+                .map(|edge| Need::exact(edge.want.clone()));
         }
-        let pkg = self.canonical.get(self.placed.get(loc)?)?;
+        self.package_need(self.placed.get(loc)?, name)
+    }
+
+    /// What the package `key`'s edge named `name` takes.
+    fn package_need(&self, key: &str, name: &str) -> Option<Need> {
+        let pkg = self.canonical.get(key)?;
         if pkg
             .bundled_dependencies
             .iter()
@@ -208,8 +289,16 @@ impl<'g> Placement<'g> {
         {
             return None;
         }
-        let key = super::child_canonical_key(name, pkg.dependencies.get(name)?);
-        self.canonical.contains_key(&key).then_some(key)
+        let want = super::child_canonical_key(name, pkg.dependencies.get(name)?);
+        if !self.canonical.contains_key(&want) {
+            return None;
+        }
+        let range = self
+            .peer_ranges
+            .get(key)
+            .and_then(|ranges| ranges.get(name))
+            .cloned();
+        Some(Need { want, range })
     }
 
     fn index(&mut self, loc: &str) {
@@ -226,6 +315,7 @@ impl<'g> Placement<'g> {
             .get(slot)
             .cloned()
             .or_else(|| self.links.get(slot).map(|target| link_value(target)))
+            .or_else(|| self.placed.get(self.pointers.get(slot)?).cloned())
             .or_else(|| self.bundled(slot))
     }
 
@@ -254,6 +344,7 @@ impl<'g> Placement<'g> {
         resolve_nested_by(loc, name, |path| {
             self.placed.contains_key(path)
                 || self.links.contains_key(path)
+                || self.pointers.contains_key(path)
                 || self.bundler(path).is_some()
         })
     }
@@ -285,12 +376,14 @@ impl<'g> Placement<'g> {
         )
     }
 
-    /// Whether placing `want` as `name` at `target` keeps every edge that
-    /// resolves through it resolving as it does, for an edge of `from`.
-    fn verdict(&self, target: &str, name: &str, want: &str, from: &str) -> Verdict {
+    /// Whether placing `need.want` as `name` at `target` keeps every edge
+    /// that resolves through it taking what it resolves to, for an edge of
+    /// `from`.
+    fn verdict(&self, target: &str, name: &str, need: &Need, from: &str) -> Verdict {
+        let want = need.want.as_str();
         let slot = slot(target, name);
         if let Some(held) = self.held(&slot) {
-            return if held == want {
+            return if need.accepts(self.canonical, Some(&held)) {
                 Verdict::Keep
             } else {
                 Verdict::Conflict
@@ -299,7 +392,10 @@ impl<'g> Placement<'g> {
         if target == from {
             return Verdict::Ok;
         }
-        if self.want(target, name).is_some_and(|own| own != want) {
+        if self
+            .need(target, name)
+            .is_some_and(|own| !own.accepts(self.canonical, Some(want)))
+        {
             return Verdict::Conflict;
         }
         let Some(current) = self.resolve(target, name) else {
@@ -317,7 +413,10 @@ impl<'g> Placement<'g> {
             .any(|consumer| {
                 descends(consumer, target)
                     && self.resolve(consumer, name).as_ref() == Some(&current)
-                    && self.want(consumer, name) == held
+                    && self.need(consumer, name).is_some_and(|theirs| {
+                        theirs.accepts(self.canonical, held.as_deref())
+                            && !theirs.accepts(self.canonical, Some(want))
+                    })
             });
         if shadowed {
             Verdict::Conflict
@@ -335,27 +434,29 @@ impl<'g> Placement<'g> {
             return true;
         };
         pkg.peer_dependencies.keys().all(|peer| {
-            let Some(value) = pkg.dependencies.get(peer) else {
+            let Some(need) = self
+                .package_need(want, peer)
+                .filter(|need| need.range.is_some())
+            else {
                 return true;
             };
-            let peer_want = super::child_canonical_key(peer, value);
-            !self.canonical.contains_key(&peer_want)
-                || self.resolves_to(target, peer).as_ref() == Some(&peer_want)
+            need.accepts(self.canonical, self.resolves_to(target, peer).as_deref())
                 || matches!(
-                    self.verdict(target, peer, &peer_want, &slot(target, name)),
+                    self.verdict(target, peer, &need, &slot(target, name)),
                     Verdict::Ok | Verdict::Keep
                 )
         })
     }
 
-    fn place(&mut self, from: &str, name: &str, want: &str, queue: &mut Queue) {
+    fn place(&mut self, from: &str, name: &str, need: &Need, queue: &mut Queue) {
+        let want = need.want.as_str();
         // The highest target where the package and its peers fit, else, as
         // Arborist settles a peer conflict it is not strict about, the
         // highest where the package alone does.
         let (mut chosen, mut alone) = (None, None);
         let mut target = Some(from.to_string());
         while let Some(at) = target {
-            match self.verdict(&at, name, want, from) {
+            match self.verdict(&at, name, need, from) {
                 Verdict::Conflict => break,
                 Verdict::Keep => {
                     (chosen, alone) = (None, None);
@@ -375,10 +476,14 @@ impl<'g> Placement<'g> {
             return;
         };
         let slot = slot(&at, name);
-        // Every placement fills an empty slot and none is undone, so placing
-        // ends once no edge needs a slot. A slot nested deeper than there are
-        // packages could only come from a cycle that never settles, and
-        // refusing it keeps that finite.
+        // A package that would go below a copy of itself links to that copy,
+        // as Arborist ends a loop of conflicting versions (`a1 -> b1 -> a2 ->
+        // b2 -> a1`) that would otherwise nest forever. So no package sits
+        // below itself, no install path is deeper than there are packages,
+        // and every placement fills an empty slot for good: placing ends.
+        // The depth bound only guards that reasoning.
+        let copy_above = std::iter::successors(Some(at.clone()), |p| self.parent(p))
+            .find(|p| self.placed.get(p).map(String::as_str) == Some(want));
         if depth(&slot) > self.canonical.len() + 1 {
             return;
         }
@@ -393,19 +498,20 @@ impl<'g> Placement<'g> {
             .filter(|consumer| consumer.as_str() != from && descends(consumer, &at))
             .cloned()
             .collect();
-        match want.strip_prefix("link:") {
-            Some(target) => {
-                self.links.insert(slot.clone(), target.to_string());
-            }
-            None => {
-                self.placed.insert(slot.clone(), want.to_string());
-                self.index(&slot);
-                queue.push(slot.clone());
-            }
+        if let Some(target) = want.strip_prefix("link:") {
+            self.links.insert(slot.clone(), target.to_string());
+        } else if let Some(copy) = copy_above {
+            self.pointers.insert(slot.clone(), copy);
+        } else {
+            self.placed.insert(slot.clone(), want.to_string());
+            self.index(&slot);
+            queue.push(slot.clone());
         }
         for consumer in shadowed {
             if self.resolve(&consumer, name).as_ref() == Some(&slot)
-                && self.want(&consumer, name).as_deref() != Some(want)
+                && self
+                    .need(&consumer, name)
+                    .is_some_and(|theirs| !theirs.accepts(self.canonical, Some(want)))
             {
                 queue.push(consumer);
             }
