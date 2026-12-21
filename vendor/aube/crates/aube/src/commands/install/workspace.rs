@@ -502,7 +502,8 @@ pub(crate) fn parse_installed_graph(
         {
             super::resolve::fill_package_metadata_from_disk(&mut graph, &store, root);
         }
-        super::resolve::resolve_lockfile_graph(graph, kind, root, ctx, |graph| {
+        let extensions = super::settings::resolve_package_extensions(manifest, ctx)?;
+        super::resolve::resolve_lockfile_graph(graph, kind, root, ctx, &extensions, |graph| {
             if host_only {
                 super::resolve::drop_unsupported_optionals(graph, manifest, &ws_config, ctx);
             }

@@ -1,6 +1,6 @@
 use crate::semver_util::{normalize_range, strip_alias_prefix, version_satisfies};
 use crate::{FxHashMap, PackageExtension, override_rule};
-use aube_lockfile::LockfileGraph;
+use aube_lockfile::{LockedPackage, LockfileGraph};
 use std::collections::BTreeMap;
 
 /// Find the best-matching override rule for a task and return its
@@ -120,6 +120,29 @@ pub(crate) fn apply_package_extensions_to_deps(
             continue;
         }
         extend_missing(deps, &extension.dependencies);
+    }
+}
+
+/// The peers [`apply_package_extensions`] would add to a package read from a
+/// lockfile that records its manifest's (npm, bun, yarn), which leaves the
+/// repairs out as those package managers do. Only peers: they bind to what
+/// the graph already holds, where an added dependency would need resolving.
+pub(crate) fn apply_peer_extensions(pkg: &mut LockedPackage, extensions: &[PackageExtension]) {
+    if pkg.local_source.is_some() {
+        return;
+    }
+    for extension in extensions {
+        if !package_selector_matches(&extension.selector, pkg.registry_name(), &pkg.version) {
+            continue;
+        }
+        extend_missing(&mut pkg.peer_dependencies, &extension.peer_dependencies);
+        for (name, meta) in &extension.peer_dependencies_meta {
+            pkg.peer_dependencies_meta
+                .entry(name.clone())
+                .or_insert(aube_lockfile::PeerDepMeta {
+                    optional: meta.optional,
+                });
+        }
     }
 }
 

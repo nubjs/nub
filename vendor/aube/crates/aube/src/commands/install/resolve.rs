@@ -1324,10 +1324,18 @@ pub(super) fn apply_lockfile_graph_platform_rules(
     manifest: &aube_manifest::PackageJson,
     ws_config: &aube_manifest::workspace::WorkspaceConfig,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
+    package_extensions: &[aube_resolver::PackageExtension],
 ) -> miette::Result<LockfileGraph> {
-    resolve_lockfile_graph(graph, kind, project_dir, settings_ctx, |graph| {
-        drop_unsupported_optionals(graph, manifest, ws_config, settings_ctx);
-    })
+    resolve_lockfile_graph(
+        graph,
+        kind,
+        project_dir,
+        settings_ctx,
+        package_extensions,
+        |graph| {
+            drop_unsupported_optionals(graph, manifest, ws_config, settings_ctx);
+        },
+    )
 }
 
 /// Drop the optional deps that don't match the current platform (or are in
@@ -1356,13 +1364,15 @@ pub(super) fn drop_unsupported_optionals(
 }
 
 /// The graph an install links, from the one its lockfile was read as:
-/// resolves the peers of a format that records no peer contexts. `filter`
-/// runs between the hoist and the peer-context pass.
+/// resolves the peers of a format that records no peer contexts, with the
+/// repairs `package_extensions` make. `filter` runs between the hoist and the
+/// peer-context pass.
 pub(super) fn resolve_lockfile_graph(
     mut graph: LockfileGraph,
     kind: LockfileKind,
     project_dir: &Path,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
+    package_extensions: &[aube_resolver::PackageExtension],
     filter: impl FnOnce(&mut LockfileGraph),
 ) -> miette::Result<LockfileGraph> {
     // npm, yarn and bun lockfiles serialize a flat, pre-hoisted tree and rely
@@ -1390,6 +1400,7 @@ pub(super) fn resolve_lockfile_graph(
         project_dir,
         &peer_options,
         super::settings::resolve_auto_install_peers(settings_ctx),
+        package_extensions,
         filter,
     )
     .map_err(|e| miette!("peer-context pass failed: {e}"))?;

@@ -10741,3 +10741,91 @@ async fn an_npm_root_links_a_member_whatever_declares_it() {
         );
     }
 }
+
+// npm's and bun's lockfiles record each package as its manifest declares it, so an
+// install from one makes the repairs a resolve makes: the peer the compatibility
+// database gives `debug@2.6.9`, and its optional edge from `backbone` to `jquery`.
+#[test]
+fn an_install_from_a_lockfile_without_the_repairs_makes_them() {
+    let node = |name: &str, version: &str| aube_lockfile::LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        ..Default::default()
+    };
+    let mut graph = LockfileGraph::default();
+    let packages = [
+        node("debug", "2.6.9"),
+        node("supports-color", "1.0.0"),
+        node("backbone", "1.6.0"),
+        node("jquery", "3.7.1"),
+    ];
+    graph.importers.insert(
+        ".".to_string(),
+        packages
+            .iter()
+            .map(|pkg| DirectDep {
+                name: pkg.name.clone(),
+                dep_path: pkg.dep_path.clone(),
+                dep_type: DepType::Production,
+                specifier: Some(pkg.version.clone()),
+            })
+            .collect(),
+    );
+    for pkg in packages {
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    let extensions = [
+        crate::PackageExtension {
+            selector: "debug@<4.2.0".to_string(),
+            peer_dependencies_meta: [(
+                "supports-color".to_string(),
+                aube_registry::PeerDepMeta { optional: true },
+            )]
+            .into(),
+            ..Default::default()
+        },
+        crate::PackageExtension {
+            selector: "backbone@*".to_string(),
+            database_peers: [("jquery".to_string(), "*".to_string())].into(),
+            ..Default::default()
+        },
+    ];
+
+    let graph = crate::resolve_lockfile_peers(
+        graph,
+        std::path::Path::new("."),
+        &crate::PeerContextOptions::default(),
+        true,
+        &extensions,
+        |_| {},
+    )
+    .expect("peer pass");
+
+    let package = |name: &str| {
+        graph
+            .packages
+            .values()
+            .find(|pkg| pkg.name == name)
+            .unwrap_or_else(|| panic!("no {name}: {:?}", graph.packages.keys()))
+    };
+    let debug = package("debug");
+    assert_eq!(
+        debug.dependencies.get("supports-color").map(String::as_str),
+        Some("1.0.0"),
+        "the repaired peer binds: {debug:?}"
+    );
+    assert!(
+        debug.manifest_peer_dependencies_meta().is_empty(),
+        "the manifest's peers stay as the lockfile recorded them: {debug:?}"
+    );
+    assert_eq!(
+        package("backbone")
+            .dependencies
+            .get("jquery")
+            .map(String::as_str),
+        Some("3.7.1"),
+        "the database edge binds"
+    );
+}

@@ -972,6 +972,8 @@ pub fn apply_peer_contexts(
 ///   a fidelity gap, never a runtime break, since a later install reads the
 ///   written lockfile as an already-resolved incumbent and consumes the
 ///   suffixes as-is.
+/// * For the same reason no `packageExtensions` repair is made, so the
+///   written lockfile holds only the repairs its source recorded.
 pub fn peer_pass_for_import(
     graph: LockfileGraph,
     kind: LockfileKind,
@@ -981,7 +983,7 @@ pub fn peer_pass_for_import(
         return Ok(graph);
     }
     let options = PeerContextOptions::default();
-    resolve_lockfile_peers(graph, project_dir, &options, true, |_| {})
+    resolve_lockfile_peers(graph, project_dir, &options, true, &[], |_| {})
 }
 
 /// Resolve the peers of a graph read from a lockfile that records no peer
@@ -989,24 +991,42 @@ pub fn peer_pass_for_import(
 /// isn't wanted: after the hoist, because bun keeps a peer nothing else depends
 /// on reachable only through it, and before the rest, so that nothing dropped
 /// can be what a peer resolves to.
+///
+/// Such a lockfile records each package as its manifest declares it, so the
+/// repairs `extensions` make on a resolve are made again here: the peers they
+/// add, and the database's optional edges ([`database_peer_targets`]).
 pub fn resolve_lockfile_peers(
     mut graph: LockfileGraph,
     project_dir: &std::path::Path,
     options: &PeerContextOptions,
     auto_install_peers: bool,
+    extensions: &[PackageExtension],
     filter: impl FnOnce(&mut LockfileGraph),
 ) -> Result<LockfileGraph, crate::Error> {
     for pkg in graph.packages.values_mut() {
+        let recorded = aube_lockfile::ManifestPeers {
+            peer_dependencies: pkg.peer_dependencies.clone(),
+            peer_dependencies_meta: pkg.peer_dependencies_meta.clone(),
+        };
+        crate::package_ext::apply_peer_extensions(pkg, extensions);
         pkg.peer_dependencies = pkg.peer_dependencies_with_meta_defaults();
+        if pkg.manifest_peers.is_none() {
+            pkg.manifest_peers =
+                recorded.unless_same(&pkg.peer_dependencies, &pkg.peer_dependencies_meta);
+        }
     }
     let (mut graph, mut auto_installed) = hoist_auto_installed_peers(graph);
     filter(&mut graph);
+    let database_peers = database_peer_targets(&graph, extensions, options, |graph| {
+        crate::resolve::link_lockfile_members(graph, project_dir);
+    });
     let mut graph = hoist_missing_peers(graph, &mut auto_installed, options, auto_install_peers);
     let members = crate::resolve::link_lockfile_members(&mut graph, project_dir);
     let mut graph = apply_peer_contexts(graph, options)?;
     // The hoisted importer entries were scaffolding for the passes above; pnpm
     // never surfaces auto-installed peers as importer deps.
     remove_auto_installed_peers(&mut graph, &auto_installed);
+    bind_database_peers(&mut graph, &database_peers);
     members.unlink(&mut graph);
     Ok(graph)
 }

@@ -1579,6 +1579,7 @@ async fn run_inner(opts: InstallOptions, cwd: std::path::PathBuf) -> miette::Res
                         &manifest,
                         &ws_config_shared,
                         &settings_ctx,
+                        &dependency_policy.package_extensions,
                     )
                 };
                 if missing.is_empty() {
