@@ -967,7 +967,8 @@ impl LockfileGraph {
                     // pnpm-written lockfile with overrides reads stale
                     // on every frozen install.
                     if aube_util::overrides::root_override_specs(&override_rules, name, spec)
-                        .contains(locked_spec)
+                        .iter()
+                        .any(|s| s == locked_spec)
                     {
                         continue;
                     }
@@ -2389,7 +2390,7 @@ mod drift_tests {
     }
 
     #[test]
-    fn range_keyed_override_reads_fresh_exactly_where_resolution_applies_it() {
+    fn override_rewritten_spec_reads_fresh_only_where_an_override_gives_it() {
         let drift = |overrides: &[(&str, &str)], locked: &str, declared: &str| {
             let mut graph = make_graph(&[("semver", locked, &format!("semver@{locked}"))]);
             for (k, v) in overrides {
@@ -2412,19 +2413,19 @@ mod drift_tests {
             drift(&one, "7.6.0", "<7"),
             DriftStatus::Stale { .. }
         ));
-        // Of two equally specific selectors that both apply, resolution
-        // records the last in key order and pnpm the last declared, so
-        // either value is fresh.
-        let two = [
-            ("semver@>=7.0.0 <7.7.0", "7.6.0"),
-            ("semver@>=7.5.0 <8", "7.7.0"),
-        ];
-        assert_eq!(drift(&two, "7.7.0", "^7.0.0"), DriftStatus::Fresh);
+        // Both rules apply to `^7.0.0`; pnpm takes whichever was declared
+        // last, so either value is fresh, and one no rule gives is not.
+        let two = [("semver@>=7.5.0 <8", "7.6.0"), ("semver", "7.7.0")];
         assert_eq!(drift(&two, "7.6.0", "^7.0.0"), DriftStatus::Fresh);
+        assert_eq!(drift(&two, "7.7.0", "^7.0.0"), DriftStatus::Fresh);
         assert!(matches!(
             drift(&two, "7.5.0", "^7.0.0"),
             DriftStatus::Stale { .. }
         ));
+        // Resolution writes `6.3.1`, then its second pass finds `semver@^6`
+        // applies to that and records `6.3.2`.
+        let chain = [("semver@^7", "6.3.1"), ("semver@^6", "6.3.2")];
+        assert_eq!(drift(&chain, "6.3.2", "^7.0.0"), DriftStatus::Fresh);
     }
 
     #[test]
