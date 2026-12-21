@@ -739,8 +739,7 @@ async fn write_fix_lockfile_update(
         cwd,
         &mut new_graph,
         &output_manifest,
-        None,
-        None,
+        &Default::default(),
     )
     .await?;
     super::write_and_log_lockfile(cwd, &new_graph, &output_manifest)?;

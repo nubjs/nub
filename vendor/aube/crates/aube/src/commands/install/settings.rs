@@ -737,10 +737,9 @@ pub(crate) async fn stamp_pnpm_config_checksums(
 /// every command that rewrites the lockfile; matching that keeps
 /// config-drift detection (ours and pnpm's) honest.
 ///
-/// `ignore_pnpmfile` / `cli_pnpmfile` mirror the install flags: when a
-/// caller honors `--ignore-pnpmfile` the local pnpmfile is excluded
-/// from the checksum (pnpm clears it in that mode); `cli_pnpmfile` is
-/// the `--pnpmfile` override (only `update` exposes one today).
+/// `pnpmfile_flags` are the command's `--ignore-pnpmfile`, `--pnpmfile` and
+/// `--global-pnpmfile`, so the stamp matches what the chained install
+/// expects (only `update` takes them today).
 ///
 /// Fails fast if `pnpm-workspace.yaml` is present but malformed: the
 /// stamped checksums are derived from that config, so falling back to an
@@ -753,8 +752,7 @@ pub(crate) async fn finalize_lockfile_graph(
     cwd: &std::path::Path,
     graph: &mut aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
-    ignore_pnpmfile: Option<bool>,
-    cli_pnpmfile: Option<&std::path::Path>,
+    pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
 ) -> miette::Result<()> {
     let files = crate::commands::FileSources::load(cwd);
     let (_, raw_workspace) = aube_manifest::workspace::load_both(cwd)
@@ -763,7 +761,7 @@ pub(crate) async fn finalize_lockfile_graph(
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let write_kind = crate::commands::lockfile_kind_for_write_with_ctx(cwd, &ctx);
-    let pnpmfiles = crate::pnpmfile::Pnpmfiles::resolve(cwd, ignore_pnpmfile, cli_pnpmfile, None)?;
+    let pnpmfiles = pnpmfile_flags.resolve(cwd)?;
     stamp_pnpm_config_checksums(graph, write_kind, manifest, &ctx, &pnpmfiles).await;
     crate::commands::prepare_resolved_graph_for_lockfile_write(graph);
     Ok(())
@@ -1927,6 +1925,13 @@ mod finalize_lockfile_graph_tests {
         }
     }
 
+    fn ignore_flag() -> crate::pnpmfile::PnpmfileFlags {
+        crate::pnpmfile::PnpmfileFlags {
+            ignore: Some(true),
+            ..Default::default()
+        }
+    }
+
     /// Regression for `aube upgrade`/`dedupe`/`remove`/`audit` dropping
     /// `packageExtensionsChecksum`: every command that rewrites a
     /// pnpm-lock.yaml must stamp the checksum just like `aube install`.
@@ -1949,7 +1954,7 @@ mod finalize_lockfile_graph_tests {
         let mut graph = aube_lockfile::LockfileGraph::default();
         assert!(graph.package_extensions_checksum.is_none());
         // ignore_pnpmfile=Some(true) keeps this assertion node-free.
-        finalize_lockfile_graph(cwd, &mut graph, &manifest(), Some(true), None)
+        finalize_lockfile_graph(cwd, &mut graph, &manifest(), &ignore_flag())
             .await
             .unwrap();
         assert!(
@@ -1983,7 +1988,7 @@ mod finalize_lockfile_graph_tests {
 
         // Default posture (standalone aube): no checksum on aube-lock.yaml.
         let mut graph = aube_lockfile::LockfileGraph::default();
-        finalize_lockfile_graph(cwd, &mut graph, &manifest(), None, None)
+        finalize_lockfile_graph(cwd, &mut graph, &manifest(), &Default::default())
             .await
             .unwrap();
         assert!(
@@ -1996,7 +2001,7 @@ mod finalize_lockfile_graph_tests {
         // but never the pnpmfile checksum.
         aube_util::update_engine_context(|c| c.enforce_package_extensions_checksum = true);
         let mut graph = aube_lockfile::LockfileGraph::default();
-        finalize_lockfile_graph(cwd, &mut graph, &manifest(), None, None)
+        finalize_lockfile_graph(cwd, &mut graph, &manifest(), &Default::default())
             .await
             .unwrap();
         aube_util::update_engine_context(|c| c.enforce_package_extensions_checksum = false);
@@ -2042,7 +2047,7 @@ mod finalize_lockfile_graph_tests {
         .unwrap();
 
         let mut graph = aube_lockfile::LockfileGraph::default();
-        finalize_lockfile_graph(cwd, &mut graph, &manifest(), None, None)
+        finalize_lockfile_graph(cwd, &mut graph, &manifest(), &Default::default())
             .await
             .unwrap();
         assert!(
@@ -2052,7 +2057,7 @@ mod finalize_lockfile_graph_tests {
 
         // --ignore-pnpmfile clears it, matching pnpm.
         let mut ignored = aube_lockfile::LockfileGraph::default();
-        finalize_lockfile_graph(cwd, &mut ignored, &manifest(), Some(true), None)
+        finalize_lockfile_graph(cwd, &mut ignored, &manifest(), &ignore_flag())
             .await
             .unwrap();
         assert!(

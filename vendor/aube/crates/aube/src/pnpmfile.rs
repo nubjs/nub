@@ -122,6 +122,53 @@ pub struct Pnpmfiles {
     pub ignored: bool,
 }
 
+/// A command's three pnpmfile flags, carried as one value so a path that
+/// resolves pnpmfiles cannot drop one of them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PnpmfileFlags {
+    /// `--ignore-pnpmfile[=BOOL]`.
+    pub ignore: Option<bool>,
+    /// `--pnpmfile`.
+    pub local: Option<PathBuf>,
+    /// `--global-pnpmfile`.
+    pub global: Option<PathBuf>,
+}
+
+impl PnpmfileFlags {
+    /// The pnpmfiles these flags select at `cwd`.
+    pub fn resolve(&self, cwd: &Path) -> Result<Pnpmfiles> {
+        Pnpmfiles::resolve(
+            cwd,
+            self.ignore,
+            self.local.as_deref(),
+            self.global.as_deref(),
+        )
+    }
+
+    /// The same flags with relative paths anchored at `cwd`, for a command
+    /// that resolves them again from another directory (a workspace root
+    /// stamping a member's update). `~/` paths stay home-relative.
+    pub fn anchored(&self, cwd: &Path) -> Self {
+        let anchor = |path: &Option<PathBuf>| {
+            path.as_ref().map(|p| {
+                let home_relative = p
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("~/") || s.starts_with("~\\"));
+                if p.is_absolute() || home_relative {
+                    p.clone()
+                } else {
+                    cwd.join(p)
+                }
+            })
+        };
+        Self {
+            ignore: self.ignore,
+            local: anchor(&self.local),
+            global: anchor(&self.global),
+        }
+    }
+}
+
 /// What a reused pnpm lockfile's `pnpmfileChecksum` has to say for the
 /// lockfile to stand, as pnpm's `getOutdatedLockfileSetting` decides it.
 #[derive(Debug, Clone, PartialEq, Eq)]

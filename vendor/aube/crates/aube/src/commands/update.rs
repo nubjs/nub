@@ -126,6 +126,16 @@ pub struct UpdateArgs {
     pub virtual_store: crate::cli_args::VirtualStoreArgs,
 }
 
+impl UpdateArgs {
+    fn pnpmfile_flags(&self) -> crate::pnpmfile::PnpmfileFlags {
+        crate::pnpmfile::PnpmfileFlags {
+            ignore: self.ignore_pnpmfile,
+            local: self.pnpmfile.clone(),
+            global: self.global_pnpmfile.clone(),
+        }
+    }
+}
+
 /// Whether an update must KEEP the version already pinned, rather than move to
 /// `candidate`.
 ///
@@ -895,13 +905,7 @@ async fn run_inner(
     // graph before we hand it to the lockfile writer; without this,
     // `aube install` runs in frozen-prefer mode below and never
     // re-evaluates the hook.
-    let pnpmfile_paths = crate::pnpmfile::Pnpmfiles::resolve(
-        &cwd,
-        args.ignore_pnpmfile,
-        args.pnpmfile.as_deref(),
-        args.global_pnpmfile.as_deref(),
-    )?
-    .ordered();
+    let pnpmfile_paths = args.pnpmfile_flags().resolve(&cwd)?.ordered();
     // No importer list to hand over here — `update` resolves against
     // the root manifest and the workspace members are only enumerated
     // below. The ids are consulted only when there is no lockfile at
@@ -1240,21 +1244,13 @@ async fn run_inner(
         }
     }
 
-    install::finalize_lockfile_graph(
-        &cwd,
-        &mut graph,
-        &manifest,
-        args.ignore_pnpmfile,
-        args.pnpmfile.as_deref(),
-    )
-    .await?;
+    install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, &args.pnpmfile_flags()).await?;
     write_update_lockfile(
         &cwd,
         &graph,
         &manifest,
         &resolve_importer,
-        args.ignore_pnpmfile,
-        absolute_cli_pnpmfile(&cwd, args.pnpmfile.as_deref()).as_deref(),
+        &args.pnpmfile_flags().anchored(&cwd),
     )
     .await?;
 
@@ -2222,8 +2218,7 @@ async fn run_filtered(
                     &pkg.manifest,
                     root_manifest,
                     root_graph,
-                    args.ignore_pnpmfile,
-                    absolute_cli_pnpmfile(&pkg.dir, args.pnpmfile.as_deref()).as_deref(),
+                    &args.pnpmfile_flags().anchored(&pkg.dir),
                 )
                 .await?;
             }
@@ -2333,8 +2328,7 @@ async fn merge_filtered_update_lockfile(
     pkg_manifest: &aube_manifest::PackageJson,
     root_manifest: &aube_manifest::PackageJson,
     root_graph: aube_lockfile::LockfileGraph,
-    ignore_pnpmfile: Option<bool>,
-    cli_pnpmfile: Option<&std::path::Path>,
+    pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
 ) -> miette::Result<()> {
     let importer_path = super::workspace_importer_path(workspace_root, pkg_dir)?;
     let remove_pkg_lockfile = importer_path != ".";
@@ -2362,8 +2356,7 @@ async fn merge_filtered_update_lockfile(
         // Parsed back off the package's OWN lockfile, which is a
         // standalone project lockfile — its sole importer is ".".
         ".",
-        ignore_pnpmfile,
-        cli_pnpmfile,
+        pnpmfile_flags,
     )
     .await?;
     if remove_pkg_lockfile {
@@ -2374,30 +2367,12 @@ async fn merge_filtered_update_lockfile(
     Ok(())
 }
 
-// Resolve a `--pnpmfile` override to an absolute path against `cwd`. The
-// workspace-merge stamp below detects the pnpmfile against `workspace_root`,
-// not the member `cwd`, so a relative override has to be anchored here or it
-// would resolve against the wrong base.
-fn absolute_cli_pnpmfile(
-    cwd: &std::path::Path,
-    cli: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
-    cli.map(|p| {
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            cwd.join(p)
-        }
-    })
-}
-
 async fn write_update_lockfile(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
     source_importer: &str,
-    ignore_pnpmfile: Option<bool>,
-    cli_pnpmfile: Option<&std::path::Path>,
+    pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
 ) -> miette::Result<()> {
     let Some(workspace_root) = crate::dirs::find_workspace_root(cwd) else {
         super::write_and_log_lockfile(cwd, graph, manifest)?;
@@ -2427,8 +2402,7 @@ async fn write_update_lockfile(
         root_graph,
         graph.clone(),
         source_importer,
-        ignore_pnpmfile,
-        cli_pnpmfile,
+        pnpmfile_flags,
     )
     .await
 }
@@ -2441,8 +2415,7 @@ async fn merge_update_graph_into_workspace_lockfile(
     mut root_graph: aube_lockfile::LockfileGraph,
     mut pkg_graph: aube_lockfile::LockfileGraph,
     source_importer: &str,
-    ignore_pnpmfile: Option<bool>,
-    cli_pnpmfile: Option<&std::path::Path>,
+    pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
 ) -> miette::Result<()> {
     let importer_path = super::workspace_importer_path(workspace_root, pkg_dir)?;
     // `source_importer` is the key the member's graph carries, which
@@ -2502,15 +2475,14 @@ async fn merge_update_graph_into_workspace_lockfile(
     // (its package extensions + pnpmfile), matching what an install
     // from the root would write — otherwise the shared lockfile loses
     // the checksums on every `aube update` in a member package. Honor the
-    // same `--ignore-pnpmfile` / `--pnpmfile` flags the member resolve
-    // used so the root stamp can't re-add a pnpmfileChecksum the user
-    // opted out of (or stamp the wrong hook).
+    // same pnpmfile flags the member resolve used so the root stamp can't
+    // re-add a pnpmfileChecksum the user opted out of (or stamp the wrong
+    // hook).
     install::finalize_lockfile_graph(
         workspace_root,
         &mut root_graph,
         root_manifest,
-        ignore_pnpmfile,
-        cli_pnpmfile,
+        pnpmfile_flags,
     )
     .await?;
     super::write_and_log_lockfile(workspace_root, &root_graph, root_manifest)?;
