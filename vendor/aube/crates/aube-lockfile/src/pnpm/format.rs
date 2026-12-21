@@ -5,6 +5,11 @@
 //! values a lockfile holds: every scalar is quoted, and every map and list
 //! flowed or blocked, by the rules pnpm's own output follows, so no field
 //! needs its own formatting rule. Key order is the serializer's.
+//!
+//! One case departs from the fork: a scalar nested in a flow collection stays
+//! on one line, double-quoted if it holds a line feed, as pnpm's later writers
+//! keep it. The fork writes a multi-line one there as a block scalar, which no
+//! YAML reader accepts inside `{}` or `[]`, pnpm's included.
 
 use aube_util::PnpmYamlWriter;
 use yaml_serde::{Mapping, Number, Value};
@@ -32,12 +37,11 @@ const SINGLE_LINE_KEYS: [&str; 4] = ["cpu", "engines", "os", "libc"];
 /// js-yaml's `writeNode` arguments.
 #[derive(Clone, Copy)]
 struct Context<'a> {
-    /// Block style allowed (`flowLevel` is unset, so only a flow parent stops it).
+    /// Block style allowed (`flowLevel` is unset, so only a flow parent stops
+    /// it). A scalar that is not in a block stays on one line.
     block: bool,
     /// The node starts on its parent's line (`- key: …`).
     compact: bool,
-    /// A key, or a flow member under a single-line key: a scalar stays on one line.
-    single_line: bool,
     /// The key this node is the value of.
     key: Option<&'a str>,
 }
@@ -47,16 +51,14 @@ impl<'a> Context<'a> {
         Self {
             block: true,
             compact: true,
-            single_line: false,
             key: None,
         }
     }
 
-    fn flow(single_line: bool) -> Self {
+    fn flow() -> Self {
         Self {
             block: false,
             compact: false,
-            single_line,
             key: None,
         }
     }
@@ -108,7 +110,7 @@ impl Dumper {
                         || matches!(cx.key, Some("packages" | "importers" | "snapshots"));
                     self.block_mapping(level, map, cx.compact, blank_lines)
                 } else {
-                    self.flow_mapping(level, map, single_line)
+                    self.flow_mapping(level, map)
                 }
             }
             Value::Sequence(items) => {
@@ -118,12 +120,12 @@ impl Dumper {
                 } else {
                     let items: Vec<String> = items
                         .iter()
-                        .map(|item| self.node(level, item, Context::flow(false)))
+                        .map(|item| self.node(level, item, Context::flow()))
                         .collect();
                     format!("[{}]", items.join(", "))
                 }
             }
-            Value::String(text) => self.scalar(text, level, cx.single_line, cx.block),
+            Value::String(text) => self.scalar(text, level, !cx.block, cx.block),
             Value::Null => "null".to_string(),
             Value::Bool(value) => value.to_string(),
             Value::Number(number) => js_number(number),
@@ -161,7 +163,6 @@ impl Dumper {
                 Context {
                     block: true,
                     compact: explicit,
-                    single_line: false,
                     key: Some(&key),
                 },
             );
@@ -179,12 +180,12 @@ impl Dumper {
         }
     }
 
-    fn flow_mapping(self, level: usize, map: &Mapping, single_line: bool) -> String {
+    fn flow_mapping(self, level: usize, map: &Mapping) -> String {
         let pairs: Vec<String> = map
             .iter()
             .map(|(key, value)| {
-                let key_dump = self.scalar(&key_text(key), level, single_line, false);
-                let value_dump = self.node(level, value, Context::flow(single_line));
+                let key_dump = self.scalar(&key_text(key), level, true, false);
+                let value_dump = self.node(level, value, Context::flow());
                 let explicit = if is_long(&key_dump) { "? " } else { "" };
                 format!("{explicit}{key_dump}: {value_dump}")
             })
@@ -201,7 +202,6 @@ impl Dumper {
                 Context {
                     block: true,
                     compact: true,
-                    single_line: false,
                     key: None,
                 },
             );
@@ -773,6 +773,38 @@ snapshots:
                 to_pnpm_yaml(&engines, writer).unwrap(),
                 "engines: {node: 18, npm: 1.5, yarn: 1000}\n",
                 "{writer:?}"
+            );
+        }
+    }
+
+    /// A single-line key's map is a flow however deep it sits, so a workspace
+    /// project at `os` is one. Every scalar inside it, keys included, stays on
+    /// one line, and the lockfile reads back as it was.
+    #[test]
+    fn a_multi_line_scalar_in_a_flow_stays_on_one_line() {
+        let value: yaml_serde::Value = yaml_serde::from_str(
+            r#"importers:
+  os:
+    dependencies:
+      a: {specifier: ">=3.0.0\n<4.0.0", version: 3.0.0}
+      "b\nc": {specifier: ^1.0.0, version: 1.0.0}
+    os: ["linux\nx"]
+"#,
+        )
+        .unwrap();
+        let expected = r#"importers:
+
+  os: {dependencies: {a: {specifier: ">=3.0.0\n<4.0.0", version: 3.0.0}, "b\nc": {specifier: ^1.0.0, version: 1.0.0}}, os: ["linux\nx"]}
+"#;
+        for writer in WRITERS {
+            let yaml = to_pnpm_yaml(&value, writer).unwrap();
+            assert_eq!(yaml, expected, "{writer:?}");
+            assert_eq!(
+                yaml_serde::from_str::<yaml_serde::Value>(&yaml)
+                    .ok()
+                    .as_ref(),
+                Some(&value),
+                "{writer:?} must read back what it wrote:\n{yaml}"
             );
         }
     }
