@@ -1818,6 +1818,11 @@ pub(crate) const PNPM_PARITY_VERSION: &str = "11.3.0";
 // @lat: [[research/store-marker-hardcoding#Synthesis / recommendation (recommend-only)]]
 pub(crate) const PROJECT_VIRTUAL_STORE_LEAF: &str = ".store";
 
+/// `virtualStoreDir` and `stateDir` as Nub sets them, relative to the project.
+pub(crate) fn project_store_dir() -> String {
+    format!("node_modules/{PROJECT_VIRTUAL_STORE_LEAF}")
+}
+
 /// Compose the lifecycle-script UA product tokens for the resolved role —
 /// everything before the `<os> <arch>` tail the engine appends. The dialect is
 /// the runner's (`crates/nub-core/src/workspace/scripts.rs`): pnpm's UA shape,
@@ -2466,10 +2471,10 @@ fn apply_engine_config_policy() -> ConfigSurface {
     // dominant v10 model and leaves them unread.
     // `read_manifest_root_config` is true only under nub identity, where
     // root-level config migrated by `nub pm use nub` is the native surface.
-    // `pnpmfile_default_enabled` gates the cwd-default `.pnpmfile`; true only in
-    // the PnpmOrFresh arm. The probe
-    // is engine-free (plain manifest/lockfile-presence reads): ONE walk up the
-    // tree, ONE `current_dir()` read (see [`resolve_config_surface`]).
+    // `pnpmfile_default_enabled` gates the cwd-default `.pnpmfile` and the
+    // `pnpmfile`/`globalPnpmfile` settings; true only in the PnpmOrFresh arm.
+    // The probe is engine-free (plain manifest/lockfile-presence reads): ONE
+    // walk up the tree, ONE `current_dir()` read (see [`resolve_config_surface`]).
     let cwd = std::env::current_dir().ok();
     let surface = cwd
         .as_deref()
@@ -2503,6 +2508,17 @@ fn apply_engine_config_policy() -> ConfigSurface {
             pnpm_npmrc_key_policy(declared_pnpm_major()),
             NpmrcKeyPolicy::Pnpm11Allowlist
         );
+    // An unset `${VAR}` in a user `.npmrc`: npm and pnpm 10 keep the
+    // placeholder, pnpm 11 reads it as empty and takes `${VAR:-default}`. A
+    // pnpm project with no major takes the v10 model. Every other project
+    // (nub identity, Yarn, Bun) reads it as pnpm 11 does, the model the CLI
+    // follows, so a `${NPM_TOKEN}` left unset fetches anonymously rather than
+    // sending the placeholder as a token.
+    let npmrc_lossy_env = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => false,
+        ConfigSurface::PnpmOrFresh => pnpm_v11_incumbent,
+        ConfigSurface::NubIdentity(_) | ConfigSurface::NonPnpmCompat { .. } => true,
+    };
     // pnpm 11 began hoisting an optional peer that a package names only in
     // `peerDependenciesMeta` (debug's `supports-color`); pnpm 9 and 10 take
     // missing peers from `peerDependencies` alone. Only a declared pnpm 9/10
@@ -2552,7 +2568,10 @@ fn apply_engine_config_policy() -> ConfigSurface {
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
+        c.npmrc_lossy_env = npmrc_lossy_env;
         c.hoist_meta_only_peers = hoist_meta_only_peers;
+        c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
+        c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
         // package's manifest moved on from the lockfile.
         c.frozen_accepts_local_drift = frozen_accepts_local_drift;
@@ -3217,7 +3236,7 @@ fn nub_setting_defaults(
     if remix_compat::remix_needs_project_local_store(gvs_root, &workspace_members) {
         gvs_off.push("remix");
     }
-    let store_dir = format!("node_modules/{PROJECT_VIRTUAL_STORE_LEAF}");
+    let store_dir = project_store_dir();
     let mut defaults = vec![
         (
             "defaultLockfileFormat".to_string(),
@@ -3395,7 +3414,7 @@ fn nub_data_dir_from(
 /// first read in the process, which can predate variables this command set
 /// itself (`npm_config_child_concurrency` in [`build_runtime`]).
 pub(crate) fn env_snapshot() -> Vec<(String, String)> {
-    std::env::vars().collect()
+    aube_util::env::utf8_vars()
 }
 
 /// Multi-thread runtime mirroring aube's own `cli_main` shape
@@ -3513,15 +3532,12 @@ fn build_runtime() -> Result<tokio::runtime::Runtime> {
 
 /// Fill in what a lockfile being converted doesn't record (a yarn v1 one has
 /// no peers or platforms, a yarn 2+ one no integrity), from the engine's store
-/// and registry. A no-op for every other kind.
+/// and registry, and refuse one that lacks an entry it needs.
 fn backfill_imported_graph(
     graph: &mut aube_lockfile::LockfileGraph,
     kind: aube_lockfile::LockfileKind,
     root: &Path,
 ) -> Result<()> {
-    if kind.records_package_metadata() && kind.records_integrity() {
-        return Ok(());
-    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

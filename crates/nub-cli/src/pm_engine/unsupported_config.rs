@@ -467,43 +467,15 @@ fn npmrc_project_bool_set(root: &Path, key: &str) -> bool {
     npmrc_bool_set_in(&npmrc_project_paths(root), key)
 }
 
-/// Parse a single scalar key from `.npmrc` content (ini-style `key=value`,
-/// `#`/`;` comments). Returns the LAST occurrence's value. Key match is ASCII
-/// case-insensitive; the kebab and camel spellings of a key do not match each
-/// other.
+/// The LAST value `content` gives `key`, decoded as npm decodes a line
+/// ([`aube_npmrc::entries`]: inline comments, quotes, a bare key meaning
+/// `true`). Key match is ASCII case-insensitive; the kebab and camel spellings
+/// of a key do not match each other.
 fn npmrc_scalar(content: &str, key: &str) -> Option<String> {
-    let mut found = None;
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
-            // Bare `key` (no `=`) — npm treats it as `key=true`.
-            if line.eq_ignore_ascii_case(key) {
-                found = Some(String::new());
-            }
-            continue;
-        };
-        if k.trim().eq_ignore_ascii_case(key) {
-            found = Some(strip_inline_value(v));
-        }
-    }
-    found
-}
-
-/// Strip surrounding quotes from an npmrc value. (npmrc does not support inline
-/// `#` comments on a value line, so only quote-stripping applies.)
-fn strip_inline_value(raw: &str) -> String {
-    let v = raw.trim();
-    for q in ['"', '\''] {
-        if let Some(inner) = v.strip_prefix(q)
-            && let Some(end) = inner.find(q)
-        {
-            return inner[..end].to_string();
-        }
-    }
-    v.to_string()
+    aube_npmrc::entries(content)
+        .into_iter()
+        .rfind(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value)
 }
 
 /// Split a comma- or whitespace-separated list value into lowercased tokens.
@@ -824,15 +796,22 @@ mod tests {
 
     #[test]
     fn scan_fatal_on_legacy_peer_deps() {
-        let d = tmp();
-        fs::write(d.path().join(".npmrc"), "legacy-peer-deps=true\n").unwrap();
-        match scan_unsupported_config(Role::Npm, d.path()) {
-            ScanResult::Fatal(e) => {
-                let msg = e.to_string();
-                assert!(msg.contains("legacy-peer-deps"), "msg: {msg}");
-                assert!(msg.contains("ERR_NUB_UNSUPPORTED_CONFIG"));
+        // npm reads a trailing `# ...` as a comment, so the second line still
+        // turns the setting on.
+        for line in [
+            "legacy-peer-deps=true",
+            "legacy-peer-deps=true # peer conflicts",
+        ] {
+            let d = tmp();
+            fs::write(d.path().join(".npmrc"), format!("{line}\n")).unwrap();
+            match scan_unsupported_config(Role::Npm, d.path()) {
+                ScanResult::Fatal(e) => {
+                    let msg = e.to_string();
+                    assert!(msg.contains("legacy-peer-deps"), "msg: {msg}");
+                    assert!(msg.contains("ERR_NUB_UNSUPPORTED_CONFIG"));
+                }
+                ScanResult::Warn(_) => panic!("{line} must be FATAL"),
             }
-            ScanResult::Warn(_) => panic!("legacy-peer-deps must be FATAL"),
         }
     }
 

@@ -29,7 +29,7 @@
 //! whether a republish is allowed.
 
 use crate::commands::pack::{BuiltArchive, build_archive_with_package_json, tarball_filename};
-use crate::commands::{encode_package_name, ensure_registry_auth_for_package};
+use crate::commands::{LifecycleScripts, encode_package_name, ensure_registry_auth_for_package};
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub};
@@ -75,8 +75,8 @@ pub struct PublishArgs {
     /// Suppresses `prepublishOnly`, `prepublish`, `prepack`, `prepare`,
     /// `postpack`, `publish`, and `postpublish` scripts for this
     /// publish.
-    #[usage(long)]
-    pub ignore_scripts: bool,
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_scripts: Option<bool>,
     /// Emit the publish result as JSON.
     ///
     /// Output matches `npm publish --json` / `pnpm publish --json`; recursive multi-package publishes emit an array.
@@ -480,7 +480,8 @@ async fn publish_one(
 
     // Hooks may rewrite name, version, registry, or tag. Re-resolve the
     // complete target afterward and recheck the registry if it changed.
-    run_publish_lifecycle_pre(pkg_dir, &manifest, args.ignore_scripts).await?;
+    let scripts = LifecycleScripts::for_cwd(pkg_dir, args.ignore_scripts);
+    run_publish_lifecycle_pre(scripts, pkg_dir, &manifest).await?;
     let manifest = super::pack::read_root_manifest(pkg_dir)?;
     let target = resolve_publish_target(&manifest, pkg_dir, config, args, registry_override)?;
 
@@ -515,9 +516,10 @@ async fn publish_one(
     // going to PUT. A recursive no-op publish still avoids file
     // collection, gzip, and body hashing.
     let (archive, manifest) = build_archive_for_publish(pkg_dir)?;
-    super::pack::run_pack_lifecycle_post(pkg_dir, args.ignore_scripts).await?;
+    super::pack::run_pack_lifecycle_post(scripts, pkg_dir).await?;
 
-    publish_archive(archive, manifest, target, client, args, Some(pkg_dir)).await
+    let lifecycle = Some((scripts, pkg_dir));
+    publish_archive(archive, manifest, target, client, args, lifecycle).await
 }
 
 async fn publish_tarball(
@@ -546,7 +548,7 @@ async fn publish_archive(
     target: PublishTarget,
     client: &RegistryClient,
     args: &PublishArgs,
-    lifecycle_dir: Option<&Path>,
+    lifecycle: Option<(LifecycleScripts, &Path)>,
 ) -> miette::Result<PublishOutcome> {
     if args.dry_run {
         // Verify ambient OIDC availability without contacting Fulcio/Rekor,
@@ -645,8 +647,8 @@ async fn publish_archive(
         Err(failure) => return Err(publish_failure_report(failure)),
     }
 
-    if let Some(pkg_dir) = lifecycle_dir {
-        run_publish_lifecycle_post(pkg_dir, &manifest, args.ignore_scripts).await?;
+    if let Some((scripts, pkg_dir)) = lifecycle {
+        run_publish_lifecycle_post(scripts, pkg_dir, &manifest).await?;
     }
 
     Ok(PublishOutcome {
@@ -1125,17 +1127,14 @@ fn read_publish_otp(name: &str, version: &str) -> miette::Result<String> {
 /// manifest is threaded through so the whole chain shares a single
 /// parse of `package.json`.
 async fn run_publish_lifecycle_pre(
+    scripts: LifecycleScripts,
     pkg_dir: &Path,
     manifest: &PackageJson,
-    ignore_scripts: bool,
 ) -> miette::Result<()> {
-    if ignore_scripts {
-        return Ok(());
-    }
-    super::pack::run_root_lifecycle_script(pkg_dir, manifest, "prepublishOnly").await?;
-    super::pack::run_root_lifecycle_script(pkg_dir, manifest, "prepublish").await?;
-    super::pack::run_root_lifecycle_script(pkg_dir, manifest, "prepack").await?;
-    super::pack::run_root_lifecycle_script(pkg_dir, manifest, "prepare").await?;
+    super::pack::run_root_lifecycle_script(scripts, pkg_dir, manifest, "prepublishOnly").await?;
+    super::pack::run_root_lifecycle_script(scripts, pkg_dir, manifest, "prepublish").await?;
+    super::pack::run_root_lifecycle_script(scripts, pkg_dir, manifest, "prepack").await?;
+    super::pack::run_root_lifecycle_script(scripts, pkg_dir, manifest, "prepare").await?;
     Ok(())
 }
 
@@ -1143,15 +1142,12 @@ async fn run_publish_lifecycle_pre(
 /// run only after a successful PUT — a non-2xx response short-circuits
 /// out before we get here, matching pnpm.
 async fn run_publish_lifecycle_post(
+    scripts: LifecycleScripts,
     pkg_dir: &Path,
     manifest: &PackageJson,
-    ignore_scripts: bool,
 ) -> miette::Result<()> {
-    if ignore_scripts {
-        return Ok(());
-    }
-    super::pack::run_root_lifecycle_script(pkg_dir, manifest, "publish").await?;
-    super::pack::run_root_lifecycle_script(pkg_dir, manifest, "postpublish").await?;
+    super::pack::run_root_lifecycle_script(scripts, pkg_dir, manifest, "publish").await?;
+    super::pack::run_root_lifecycle_script(scripts, pkg_dir, manifest, "postpublish").await?;
     Ok(())
 }
 

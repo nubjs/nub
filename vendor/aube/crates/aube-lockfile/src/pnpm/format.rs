@@ -1,476 +1,545 @@
-/// Post-process a `yaml_serde`-emitted pnpm-lock.yaml into the exact
-/// shape real pnpm writes. Five tweaks:
-///
-///   0. Fold `yaml_serde`'s explicit-key form (`? 'KEY'` / `: value`)
-///      back into pnpm's inline `'KEY':` form. yaml_serde switches to
-///      explicit keys once a mapping key grows past ~128 bytes; deeply
-///      nested peer suffixes (an eslint plugin pinned through parser +
-///      eslint + typescript) cross that, while pnpm/js-yaml always quote
-///      the key inline regardless of length.
-///   1. Collapse `resolution:` / `engines:` block maps into flow form
-///      (`resolution: {integrity: sha512-…}`). pnpm writes both inline
-///      and `yaml_serde` can't be coerced into flow style per-field
-///      without a custom emitter.
-///   2. Collapse `cpu:` / `os:` / `libc:` block sequences into flow form
-///      (`cpu: [arm64]`). pnpm writes these short architecture lists
-///      inline; yaml_serde emits them as block sequences.
-///   3. Re-indent the remaining block sequences (e.g.
-///      `transitivePeerDependencies:`) so the `- item` lines sit two
-///      spaces past the key, matching pnpm/js-yaml. yaml_serde aligns
-///      list items with their key instead.
-///   4. Insert blank-line separators above every top-level section
-///      (`settings:`, `importers:`, `packages:`, `snapshots:`, …) and
-///      between 2-indent entries inside the entry-bearing sections
-///      (`importers:`, `packages:`, `snapshots:`). `catalogs:` is
-///      deliberately excluded: pnpm writes the whole nested
-///      catalog-name → package → {specifier, version} block tight (no
-///      blank line after the header, none between catalog names), so it
-///      stays out of the entry-section set.
-///
-/// The rewrites are textual — not YAML-aware — but the keys aube emits
-/// are all simple scalars in the fixed set above, so there's nothing to
-/// quote-escape. Validated by `test_write_byte_identical_to_native_pnpm`.
-pub(super) fn reformat_for_pnpm_parity(yaml: &str) -> String {
-    let folded = fold_explicit_keys(&yaml.lines().collect::<Vec<_>>());
-    let lines: Vec<&str> = folded.iter().map(String::as_str).collect();
+//! The YAML writer for `pnpm-lock.yaml` and `nub.lock`.
+//!
+//! pnpm dumps its lockfile with a fork of js-yaml (`@zkochan/js-yaml`), and a
+//! lockfile is only stable across tools if both write the same bytes. This is
+//! that dumper's layout and quoting, over a value tree. Two properties matter:
+//! the bytes match pnpm's, and every value reads back as itself.
+//!
+//! Quoting depends on where a scalar lands: `>=8, <10` is a plain scalar in a
+//! block map and two entries inside `{…}`. So each scalar is quoted as it is
+//! written, knowing its place. Never restyle YAML that is already text.
 
-    // Pass 1: flow-style blocks + block-sequence re-indentation.
-    let mut compact: Vec<String> = Vec::with_capacity(lines.len());
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        let stripped = line.trim_start();
-        let indent = line.len() - stripped.len();
-        let key = stripped.strip_suffix(':');
-        let is_flow_candidate = matches!(key, Some("resolution") | Some("engines"));
-        if is_flow_candidate && i + 1 < lines.len() {
-            let inner_indent = indent + 2;
-            let mut entries: Vec<String> = Vec::new();
-            let mut all_scalar = true;
-            let mut j = i + 1;
-            while j < lines.len() {
-                let next = lines[j];
-                let n_stripped = next.trim_start();
-                let n_indent = next.len() - n_stripped.len();
-                if n_stripped.is_empty() || n_indent < inner_indent {
-                    break;
-                }
-                if n_indent > inner_indent {
-                    // Nested structure (e.g. a `variants:` list inside
-                    // a `type: variations` resolution) — flow form
-                    // can't represent it with this rewriter; keep the
-                    // whole block as-is.
-                    all_scalar = false;
-                    break;
-                }
-                match n_stripped.split_once(": ") {
-                    Some((k, v)) => entries.push(format!("{k}: {v}")),
-                    None => {
-                        // A key with no inline value (`variants:`)
-                        // introduces a nested block — leave it alone.
-                        all_scalar = false;
-                        break;
-                    }
-                }
-                j += 1;
+use serde::Serialize;
+use yaml_serde::{Mapping, Value};
+
+/// js-yaml writes a mapping key longer than this in the explicit `? key` form,
+/// since a YAML reader may refuse a longer implicit key.
+const MAX_IMPLICIT_KEY: usize = 1024;
+
+/// Render a lockfile document the way pnpm does.
+pub(super) fn to_pnpm_yaml<T: Serialize>(document: &T) -> Result<String, yaml_serde::Error> {
+    let mut out = String::new();
+    match yaml_serde::to_value(document)? {
+        Value::Mapping(map) if !map.is_empty() => write_block_map(&mut out, &map, 0, true, true),
+        other => write_flow(&mut out, &other),
+    }
+    out.push('\n');
+    Ok(out)
+}
+
+/// Where a scalar is written. This decides what it may contain unquoted, and
+/// whether it can span lines.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// A key in a block map.
+    Key,
+    /// A value in a block map or block sequence, at this nesting level.
+    Block(usize),
+    /// Anything inside `{…}` or `[…]`.
+    Flow,
+}
+
+/// Whether pnpm keeps the collection under `key` on one line. It goes by the
+/// key name at any depth, so a dependency named `os` is written in flow form.
+fn is_flow_key(key: Option<&str>, value: &Value) -> bool {
+    match key {
+        Some("cpu" | "engines" | "libc" | "os") => true,
+        Some("resolution") => !matches!(
+            value.get("type").and_then(Value::as_str),
+            Some("binary" | "variations")
+        ),
+        _ => false,
+    }
+}
+
+fn new_line(out: &mut String, level: usize) {
+    out.push('\n');
+    out.extend(std::iter::repeat_n("  ", level));
+}
+
+/// Write the entries of a non-empty map. `inline_first` puts the first entry
+/// on the current line, after a `- ` or `: `. `spaced` puts a blank line above
+/// each entry.
+fn write_block_map(
+    out: &mut String,
+    map: &Mapping,
+    level: usize,
+    mut inline_first: bool,
+    spaced: bool,
+) {
+    for (key, value) in map {
+        if !std::mem::take(&mut inline_first) {
+            if spaced {
+                out.push('\n');
             }
-            // pnpm renders `binary` / `variations` resolutions in
-            // block form even when (like a map-less binary) every
-            // field happens to be scalar — match that.
-            let block_form_type = entries
-                .iter()
-                .any(|e| e == "type: binary" || e == "type: variations");
-            if all_scalar && !block_form_type && !entries.is_empty() {
-                compact.push(format!(
-                    "{}{}: {{{}}}",
-                    " ".repeat(indent),
-                    // `is_flow_candidate` already matched `key` as
-                    // `Some("resolution" | "engines")`, so this can't panic.
-                    key.unwrap(),
-                    entries.join(", ")
-                ));
-                i = j;
+            new_line(out, level);
+        }
+        let key = key_text(key);
+        let explicit = write_key(out, &key, Place::Key);
+        if explicit {
+            new_line(out, level);
+        }
+        out.push(':');
+        write_block_value(out, value, level + 1, Some(&key), explicit);
+    }
+}
+
+/// Write what follows a `:` or `-`: a space and an inline value, or a nested
+/// block on the lines below. `compact` starts that block on this line instead.
+fn write_block_value(
+    out: &mut String,
+    value: &Value,
+    level: usize,
+    key: Option<&str>,
+    compact: bool,
+) {
+    match value {
+        Value::Mapping(map) if !map.is_empty() && !is_flow_key(key, value) => {
+            if compact {
+                out.push(' ');
+            }
+            let spaced = matches!(key, Some("importers" | "packages" | "snapshots"));
+            write_block_map(out, map, level, compact, spaced);
+        }
+        Value::Sequence(items) if !items.is_empty() && !is_flow_key(key, value) => {
+            if compact {
+                out.push(' ');
+            }
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 || !compact {
+                    new_line(out, level);
+                }
+                out.push('-');
+                write_block_value(out, item, level + 1, None, true);
+            }
+        }
+        Value::Mapping(_) | Value::Sequence(_) => {
+            out.push(' ');
+            write_flow(out, value);
+        }
+        scalar => {
+            out.push(' ');
+            write_scalar(out, scalar, Place::Block(level));
+        }
+    }
+}
+
+fn write_flow(out: &mut String, value: &Value) {
+    match value {
+        Value::Mapping(map) => {
+            out.push('{');
+            for (index, (key, value)) in map.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_key(out, &key_text(key), Place::Flow);
+                out.push_str(": ");
+                write_flow(out, value);
+            }
+            out.push('}');
+        }
+        Value::Sequence(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_flow(out, item);
+            }
+            out.push(']');
+        }
+        scalar => write_scalar(out, scalar, Place::Flow),
+    }
+}
+
+/// A key as text. JavaScript object keys are always strings, so pnpm writes a
+/// key that reads as a number or a boolean quoted.
+fn key_text(key: &Value) -> String {
+    match key {
+        Value::String(text) => text.clone(),
+        other => {
+            let mut text = String::new();
+            write_scalar(&mut text, other, Place::Key);
+            text
+        }
+    }
+}
+
+/// Write a key, and say whether it needed the explicit `? ` form.
+fn write_key(out: &mut String, key: &str, place: Place) -> bool {
+    let start = out.len();
+    write_string(out, key, place);
+    let explicit = out[start..].encode_utf16().count() > MAX_IMPLICIT_KEY;
+    if explicit {
+        out.insert_str(start, "? ");
+    }
+    explicit
+}
+
+fn write_scalar(out: &mut String, value: &Value, place: Place) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+        Value::Number(number) => out.push_str(&number.to_string()),
+        Value::String(text) => write_string(out, text, place),
+        Value::Tagged(tagged) => write_flow(out, &tagged.value),
+        Value::Mapping(_) | Value::Sequence(_) => write_flow(out, value),
+    }
+}
+
+fn write_string(out: &mut String, text: &str, place: Place) {
+    let multiline = text.contains('\n');
+    let printable = text.chars().all(|c| c == '\n' || is_printable(c));
+    match place {
+        _ if text.is_empty() => out.push_str("''"),
+        // pnpm writes a string ending in a blank line as a `|+` block, which
+        // takes in the blank line it puts between entries and so reads back
+        // longer. That string is quoted here instead.
+        Place::Block(level) if printable && multiline && !ends_in_blank_line(text) => {
+            write_literal(out, text, level)
+        }
+        _ if !printable || multiline => write_double_quoted(out, text),
+        _ if is_plain(text, place) => out.push_str(text),
+        _ => {
+            out.push('\'');
+            out.push_str(&text.replace('\'', "''"));
+            out.push('\'');
+        }
+    }
+}
+
+fn ends_in_blank_line(text: &str) -> bool {
+    text.strip_suffix('\n')
+        .is_some_and(|body| body.is_empty() || body.ends_with('\n'))
+}
+
+/// Write a `|` block scalar. `-` says the text has no final newline, and an
+/// indented first line needs the indentation width spelled out.
+fn write_literal(out: &mut String, text: &str, level: usize) {
+    out.push('|');
+    if text.trim_start_matches('\n').starts_with(' ') {
+        out.push('2');
+    }
+    let body = text.strip_suffix('\n').unwrap_or_else(|| {
+        out.push('-');
+        text
+    });
+    for line in body.split('\n') {
+        new_line(out, if line.is_empty() { 0 } else { level });
+        out.push_str(line);
+    }
+}
+
+fn write_double_quoted(out: &mut String, text: &str) {
+    use std::fmt::Write;
+    out.push('"');
+    for c in text.chars() {
+        let escape = match c {
+            '\0' => "\\0",
+            '\x07' => "\\a",
+            '\x08' => "\\b",
+            '\t' => "\\t",
+            '\n' => "\\n",
+            '\x0B' => "\\v",
+            '\x0C' => "\\f",
+            '\r' => "\\r",
+            '\x1B' => "\\e",
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\u{85}' => "\\N",
+            '\u{A0}' => "\\_",
+            '\u{2028}' => "\\L",
+            '\u{2029}' => "\\P",
+            c if is_printable(c) => {
+                out.push(c);
                 continue;
             }
-        }
-
-        // Flow-style `cpu:` / `os:` / `libc:` sequences. yaml_serde
-        // aligns the `- item` lines with the key; collect them and
-        // inline as `cpu: [arm64]`. Binding the key name in the pattern
-        // (rather than re-matching + `unwrap()`) keeps the branch panic-free.
-        if let Some(arch_key @ ("cpu" | "os" | "libc")) = key
-            && let Some((items, next_i)) = gather_block_seq(&lines, i, indent)
-        {
-            compact.push(format!(
-                "{}{}: [{}]",
-                " ".repeat(indent),
-                arch_key,
-                items.join(", ")
-            ));
-            i = next_i;
-            continue;
-        }
-
-        // Remaining block sequences (`transitivePeerDependencies:`, …):
-        // keep block form but push each item two spaces past the key so
-        // the indentation matches pnpm.
-        if key.is_some()
-            && let Some((items, next_i)) = gather_block_seq(&lines, i, indent)
-        {
-            compact.push(line.to_string());
-            for item in items {
-                compact.push(format!("{}- {}", " ".repeat(indent + 2), item));
+            c => {
+                // Every unprintable character is below U+10000.
+                let code = c as u32;
+                let _ = match code {
+                    0..=0xFF => write!(out, "\\x{code:02X}"),
+                    _ => write!(out, "\\u{code:04X}"),
+                };
+                continue;
             }
-            i = next_i;
-            continue;
-        }
-
-        compact.push(line.to_string());
-        i += 1;
+        };
+        out.push_str(escape);
     }
-
-    // Pass 2: blank-line separators.
-    // Sections where each 2-indent key-ending-in-`:` is an entry header
-    // that pnpm separates with a blank line above. `overrides:` /
-    // `time:` / `settings:` carry scalar key→value pairs instead and
-    // stay tight. `catalogs:` is also tight: its 2-indent keys are
-    // catalog *names* (`default:`), and pnpm emits the whole nested
-    // block without blank lines (verified against pnpm v11 output) —
-    // including it here would wrongly inject a blank after `catalogs:`
-    // and between catalog names.
-    const ENTRY_SECTIONS: &[&str] = &["importers:", "packages:", "snapshots:"];
-    let mut out = String::with_capacity(yaml.len() + 512);
-    let mut in_entries = false;
-    for (idx, line) in compact.iter().enumerate() {
-        let stripped = line.trim_start();
-        let indent = line.len() - stripped.len();
-        let is_top = indent == 0 && !stripped.is_empty();
-        // Entry headers inside `packages:` / `snapshots:` are always at
-        // 2-indent with a `:` in the line. Either trailing (`foo@1:`
-        // with a child block below) or inline (`foo@1: {}` for empty
-        // snapshots). List markers (`- …`) never appear at this level,
-        // so a leading `-` rules out false positives on
-        // `ignoredOptionalDependencies:` items.
-        let is_entry_header =
-            in_entries && indent == 2 && !stripped.starts_with('-') && stripped.contains(':');
-
-        if (is_top && idx > 0) || is_entry_header {
-            out.push('\n');
-        }
-        out.push_str(line);
-        out.push('\n');
-
-        if is_top {
-            in_entries = ENTRY_SECTIONS.contains(&stripped);
-        }
-    }
-    out
+    out.push('"');
 }
 
-/// Fold `yaml_serde`'s explicit-key form back into pnpm's inline form.
-///
-/// Past ~128 bytes yaml_serde emits a mapping entry as
-///
-/// ```text
-///   ? 'very…long…key'
-///   : dependencies:
-///       dep: 1.0.0
-///     transitivePeerDependencies:
-///     - supports-color
-/// ```
-///
-/// pnpm/js-yaml always write the quoted key inline:
-///
-/// ```text
-///   'very…long…key':
-///     dependencies:
-///       dep: 1.0.0
-///     transitivePeerDependencies:
-///     - supports-color
-/// ```
-///
-/// The value block under `: ` already carries pnpm-equivalent indentation,
-/// so only the key line and the first value line need rewriting: drop the
-/// `? ` indicator, and replace the `: ` indicator with two spaces (or keep
-/// an inline `{}` value on the key line). Later passes then collapse/
-/// re-indent the value block exactly as they do for inline-key entries.
-fn fold_explicit_keys(lines: &[&str]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        let stripped = line.trim_start();
-        let indent = line.len() - stripped.len();
-        if let Some(key) = stripped.strip_prefix("? ") {
-            // The value indicator is the next non-blank line at the same
-            // indent (yaml_serde never separates them, but skip blanks
-            // defensively).
-            let mut j = i + 1;
-            while j < lines.len() && lines[j].trim().is_empty() {
-                j += 1;
-            }
-            if let Some(vline) = lines.get(j) {
-                let v_stripped = vline.trim_start();
-                let v_indent = vline.len() - v_stripped.len();
-                let value = v_stripped
-                    .strip_prefix(": ")
-                    .or_else(|| (v_stripped == ":").then_some(""));
-                if v_indent == indent
-                    && let Some(rest) = value
-                {
-                    let pad = " ".repeat(indent);
-                    if rest.is_empty() || starts_block_map(rest) {
-                        // Block-map value: key on its own line, the first
-                        // child re-indented two spaces past the key.
-                        out.push(format!("{pad}{key}:"));
-                        if !rest.is_empty() {
-                            out.push(format!("{pad}  {rest}"));
-                        }
-                    } else {
-                        // Inline value such as `{}` stays on the key line.
-                        out.push(format!("{pad}{key}: {rest}"));
-                    }
-                    i = j + 1;
-                    continue;
-                }
-            }
-        }
-        out.push(line.to_string());
-        i += 1;
-    }
-    out
+fn is_printable(c: char) -> bool {
+    matches!(c,
+        ' '..='~'
+        | '\u{A1}'..='\u{2027}'
+        | '\u{202A}'..='\u{D7FF}'
+        | '\u{E000}'..='\u{FEFE}'
+        | '\u{FF00}'..='\u{FFFD}'
+        | '\u{10000}'..)
 }
 
-/// Whether the text after an explicit-key `: ` indicator is the first
-/// entry of a block map (`dependencies:`, `optional: true`,
-/// `'@scope/x': 1.0.0`) rather than an inline value (`{}`, a scalar).
-/// yaml_serde quotes any scalar that contains `: `, so an unquoted
-/// `k: v` or a quoted key followed by `:` can only be a map entry.
-fn starts_block_map(rest: &str) -> bool {
-    match rest.chars().next() {
-        Some(q @ ('\'' | '"')) => rest[1..]
-            .find(q)
-            .is_some_and(|end| rest[1 + end + 1..].starts_with(':')),
-        Some('{' | '[') => false,
-        _ => rest.ends_with(':') || rest.contains(": "),
+/// Whether one line of printable text reads back as itself without quotes.
+fn is_plain(text: &str, place: Place) -> bool {
+    const FLOW_INDICATORS: [char; 5] = [',', '[', ']', '{', '}'];
+    const INDICATORS: &str = "-?:,[]{}#&*!|=>'\"%@` ";
+    if text.starts_with(|c| INDICATORS.contains(c)) || text.ends_with([' ', ':']) {
+        return false;
     }
+    let flow = place == Place::Flow;
+    let mut previous = ' ';
+    for c in text.chars() {
+        let ends_scalar = match c {
+            '#' => previous == ' ',
+            ' ' => previous == ':',
+            // pnpm leaves `a:?` and `a:,` bare in here. Nub's reader refuses
+            // the first, and pnpm's own the second.
+            '?' => flow && previous == ':',
+            c => flow && FLOW_INDICATORS.contains(&c),
+        };
+        if ends_scalar {
+            return false;
+        }
+        previous = c;
+    }
+    !reads_as_other_type(text)
 }
 
-/// Collect a *scalar* `yaml_serde`-emitted block sequence whose key is on
-/// `lines[key_idx]`. yaml_serde aligns `- item` lines with their key, so
-/// the items sit at `key_indent` (not `key_indent + 2`). Returns the item
-/// values (with the `- ` marker stripped) and the index of the first line
-/// past the sequence.
-///
-/// Returns `None` when the key does not introduce a scalar sequence:
-/// either the next line is not a `- ` item (a map or scalar), or an item
-/// is followed by a deeper continuation line — i.e. the sequence holds
-/// map items (the runtime-pin `variants:` / `targets:` lists). Those can't
-/// be re-indented by a flat textual shift without corrupting their nested
-/// structure, so the caller leaves them exactly as `yaml_serde` wrote them.
-fn gather_block_seq(
-    lines: &[&str],
-    key_idx: usize,
-    key_indent: usize,
-) -> Option<(Vec<String>, usize)> {
-    let mut items = Vec::new();
-    let mut j = key_idx + 1;
-    while j < lines.len() {
-        let next = lines[j];
-        let n_stripped = next.trim_start();
-        let n_indent = next.len() - n_stripped.len();
-        if n_indent != key_indent || !n_stripped.starts_with("- ") {
-            break;
-        }
-        items.push(n_stripped[2..].to_string());
-        j += 1;
+/// Whether js-yaml would read the plain scalar `text` as something other than
+/// a string.
+fn reads_as_other_type(text: &str) -> bool {
+    matches!(
+        text,
+        "~" | "null"
+            | "Null"
+            | "NULL"
+            | "true"
+            | "True"
+            | "TRUE"
+            | "false"
+            | "False"
+            | "FALSE"
+            | "<<"
+    ) || is_number(text)
+        || is_timestamp(text)
+}
+
+/// js-yaml's `int` and `float` types. `_` is a digit separator.
+fn is_number(text: &str) -> bool {
+    fn after_digits(text: &str) -> &str {
+        text.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_')
     }
-    if items.is_empty() {
-        return None;
+    if text.ends_with('_') {
+        return false;
     }
-    // Pure-scalar guard: a line deeper than the key after the last item
-    // is a map-item continuation (e.g. `variants:` holds `- resolution:`
-    // blocks). Bail so the caller leaves such sequences untouched.
-    //
-    // NOTE: this detects map items only via a deeper continuation line.
-    // A sequence of single-field inline maps with no continuation
-    // (`- type: tarball` directly followed by a sibling key at the key's
-    // indent) would slip through and be re-indented as if scalar. aube
-    // never emits that shape — every map-item sequence in pnpm-lock
-    // (`variants:` / `targets:`) carries nested content — and
-    // `leaves_map_item_sequences_untouched` covers the real paths. Any
-    // new yaml_serde-emitted sequence shape must re-check this guard.
-    if let Some(stop) = lines.get(j) {
-        let s = stop.trim_start();
-        let stop_indent = stop.len() - s.len();
-        if !s.is_empty() && stop_indent > key_indent {
-            return None;
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    for (prefix, radix) in [("0b", 2), ("0o", 8), ("0x", 16)] {
+        if let Some(digits) = unsigned.strip_prefix(prefix) {
+            return digits.contains(|c| c != '_')
+                && digits.chars().all(|c| c == '_' || c.is_digit(radix));
         }
     }
-    Some((items, j))
+    if matches!(unsigned, ".inf" | ".Inf" | ".INF") || matches!(text, ".nan" | ".NaN" | ".NAN") {
+        return true;
+    }
+    let rest = if unsigned.starts_with(|c: char| c.is_ascii_digit()) {
+        let rest = after_digits(unsigned);
+        rest.strip_prefix('.').map_or(rest, after_digits)
+    } else {
+        // js-yaml reads `+.5` as text. Nub's reader takes it for a number.
+        match unsigned.strip_prefix('.') {
+            Some(digits) if after_digits(digits) != digits => after_digits(digits),
+            _ => return false,
+        }
+    };
+    let Some(exponent) = rest.strip_prefix(['e', 'E']) else {
+        return rest.is_empty();
+    };
+    let exponent = exponent.strip_prefix(['-', '+']).unwrap_or(exponent);
+    !exponent.is_empty() && exponent.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// js-yaml's `timestamp` type: a full date, optionally with a time and a zone.
+fn is_timestamp(text: &str) -> bool {
+    /// Take `min..=max` digits off the front.
+    fn digits<'a>(text: &mut &'a str, min: usize, max: usize) -> Option<&'a str> {
+        let count = text
+            .bytes()
+            .take(max)
+            .take_while(u8::is_ascii_digit)
+            .count();
+        let (taken, rest) = text.split_at(count);
+        *text = rest;
+        (count >= min).then_some(taken)
+    }
+    fn take(text: &mut &str, expected: &[char]) -> Option<()> {
+        *text = text.strip_prefix(expected)?;
+        Some(())
+    }
+    fn parse(mut text: &str) -> Option<()> {
+        let text = &mut text;
+        digits(text, 4, 4)?;
+        take(text, &['-'])?;
+        let month = digits(text, 1, 2)?;
+        take(text, &['-'])?;
+        let day = digits(text, 1, 2)?;
+        if text.is_empty() {
+            return (month.len() == 2 && day.len() == 2).then_some(());
+        }
+        if take(text, &['T', 't']).is_none() {
+            take(text, &[' '])?;
+            *text = text.trim_start_matches(' ');
+        }
+        digits(text, 1, 2)?;
+        take(text, &[':'])?;
+        digits(text, 2, 2)?;
+        take(text, &[':'])?;
+        digits(text, 2, 2)?;
+        if take(text, &['.']).is_some() {
+            digits(text, 0, usize::MAX)?;
+        }
+        let zone = &mut text.trim_start_matches(' ');
+        if text.is_empty() || *zone == "Z" {
+            return Some(());
+        }
+        take(zone, &['-', '+'])?;
+        digits(zone, 1, 2)?;
+        if !zone.is_empty() {
+            take(zone, &[':'])?;
+            digits(zone, 2, 2)?;
+        }
+        zone.is_empty().then_some(())
+    }
+    parse(text).is_some()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::reformat_for_pnpm_parity;
+    use super::to_pnpm_yaml;
+    use yaml_serde::{Mapping, Value};
 
-    #[test]
-    fn collapses_cpu_os_libc_into_flow_sequences() {
-        // yaml_serde aligns block-sequence items with their key; pnpm
-        // writes these short architecture lists inline.
-        let input = "packages:\n  '@rollup/rollup-darwin-arm64@4.61.0':\n    resolution: {integrity: sha512-aaa==}\n    cpu:\n    - arm64\n    os:\n    - darwin\n    libc:\n    - glibc\n";
-        let out = reformat_for_pnpm_parity(input);
-        assert!(out.contains("    cpu: [arm64]\n"), "cpu flow:\n{out}");
-        assert!(out.contains("    os: [darwin]\n"), "os flow:\n{out}");
-        assert!(out.contains("    libc: [glibc]\n"), "libc flow:\n{out}");
-        // No leftover block-sequence dashes for these keys.
-        assert!(!out.contains("- arm64"), "no block cpu:\n{out}");
-        assert!(!out.contains("- darwin"), "no block os:\n{out}");
+    fn map(entries: impl IntoIterator<Item = (String, Value)>) -> Value {
+        let entries = entries.into_iter().map(|(k, v)| (Value::String(k), v));
+        Value::Mapping(Mapping::from_iter(entries))
     }
 
+    /// The YAML half of this fixture is what pnpm's own writer produced for
+    /// the JSON half. It holds each shape the layout depends on: flow keys at
+    /// any depth, blank lines between entries, nested lists, long keys, and
+    /// text that looks like YAML.
     #[test]
-    fn flow_sequence_keeps_multiple_items_comma_separated() {
-        let input = "packages:\n  pkg@1.0.0:\n    os:\n    - darwin\n    - linux\n";
-        let out = reformat_for_pnpm_parity(input);
-        assert!(out.contains("    os: [darwin, linux]\n"), "{out}");
+    fn lays_out_a_document_as_pnpm_does() {
+        let document: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/pnpm-writer.json")).unwrap();
+        let expected = include_str!("../../tests/fixtures/pnpm-writer.yaml").replace("\r\n", "\n");
+        let written = to_pnpm_yaml(&document).unwrap();
+        assert!(
+            written == expected,
+            "expected:\n{expected}\nwrote:\n{written}"
+        );
+        assert_eq!(yaml_serde::from_str::<Value>(&written).unwrap(), document);
     }
 
+    /// Each row is a string, then what pnpm's own writer makes of it as a
+    /// value in a block map, inside `{…}`, and as a key.
     #[test]
-    fn reindents_transitive_peer_dependencies_two_spaces() {
-        // pnpm indents block-sequence items two spaces past the key;
-        // yaml_serde aligns them with the key.
-        let input = "snapshots:\n  rollup@4.61.0:\n    dependencies:\n      '@types/estree': 1.0.9\n    transitivePeerDependencies:\n    - supports-color\n";
-        let out = reformat_for_pnpm_parity(input);
-        assert!(
-            out.contains("    transitivePeerDependencies:\n      - supports-color\n"),
-            "tPD reindented:\n{out}"
-        );
+    fn quotes_what_pnpm_quotes() {
+        #[rustfmt::skip]
+        let rows = [
+            ("^10.0.0,>=14.0.0", "^10.0.0,>=14.0.0", "'^10.0.0,>=14.0.0'", "^10.0.0,>=14.0.0"),
+            ("a[b]{c}", "a[b]{c}", "'a[b]{c}'", "a[b]{c}"),
+            ("[a]", "'[a]'", "'[a]'", "'[a]'"),
+            (">=8", "'>=8'", "'>=8'", "'>=8'"),
+            ("1.0.0", "1.0.0", "1.0.0", "1.0.0"),
+            ("1.10", "'1.10'", "'1.10'", "'1.10'"),
+            ("1_000", "'1_000'", "'1_000'", "'1_000'"),
+            ("0x1F", "'0x1F'", "'0x1F'", "'0x1F'"),
+            ("0o17", "'0o17'", "'0o17'", "'0o17'"),
+            ("-1e+3", "'-1e+3'", "'-1e+3'", "'-1e+3'"),
+            (".5", "'.5'", "'.5'", "'.5'"),
+            (".e0", ".e0", ".e0", ".e0"),
+            ("+.INF", "'+.INF'", "'+.INF'", "'+.INF'"),
+            ("null", "'null'", "'null'", "'null'"),
+            ("true", "'true'", "'true'", "'true'"),
+            ("yes", "yes", "yes", "yes"),
+            ("<<", "'<<'", "'<<'", "'<<'"),
+            ("2020-01-01", "'2020-01-01'", "'2020-01-01'", "'2020-01-01'"),
+            ("2020-1-1", "2020-1-1", "2020-1-1", "2020-1-1"),
+            ("2020-1-1 1:00:00 +1", "'2020-1-1 1:00:00 +1'", "'2020-1-1 1:00:00 +1'", "'2020-1-1 1:00:00 +1'"),
+            ("@a/b", "'@a/b'", "'@a/b'", "'@a/b'"),
+            ("a#b", "a#b", "a#b", "a#b"),
+            ("a #b", "'a #b'", "'a #b'", "'a #b'"),
+            ("a:b", "a:b", "a:b", "a:b"),
+            ("a: b", "'a: b'", "'a: b'", "'a: b'"),
+            ("a:", "'a:'", "'a:'", "'a:'"),
+            ("a ", "'a '", "'a '", "'a '"),
+            ("'a'", "'''a'''", "'''a'''", "'''a'''"),
+            ("a'b", "a'b", "a'b", "a'b"),
+            ("é", "é", "é", "é"),
+            ("\t\u{A0}", r#""\t\_""#, r#""\t\_""#, r#""\t\_""#),
+            ("\u{FEFF}", r#""\uFEFF""#, r#""\uFEFF""#, r#""\uFEFF""#),
+            ("a\nb", "|-\n  a\n  b", r#""a\nb""#, r#""a\nb""#),
+            ("a\n\nb\n", "|\n  a\n\n  b", r#""a\n\nb\n""#, r#""a\n\nb\n""#),
+            ("\n b", "|2-\n\n   b", r#""\n b""#, r#""\n b""#),
+            ("", "''", "''", "''"),
+        ];
+        for (text, block, flow, key) in rows {
+            let value = map([("v".to_string(), Value::String(text.to_string()))]);
+            assert_eq!(to_pnpm_yaml(&value).unwrap(), format!("v: {block}\n"));
+            assert_eq!(
+                to_pnpm_yaml(&map([("engines".to_string(), value)])).unwrap(),
+                format!("engines: {{v: {flow}}}\n")
+            );
+            assert_eq!(
+                to_pnpm_yaml(&map([(text.to_string(), Value::Bool(true))])).unwrap(),
+                format!("{key}: true\n")
+            );
+        }
     }
 
+    /// Every string of up to three characters that YAML could misread, in
+    /// every place a lockfile holds free text.
     #[test]
-    fn catalogs_block_stays_tight_like_pnpm() {
-        // pnpm v11 writes `catalogs:` as one tight nested block: no
-        // blank line after the header, none between catalog names. Only
-        // the top-level section separators (blank line *before*
-        // `catalogs:` and before the next section) apply.
-        let input = "settings:\n  autoInstallPeers: true\ncatalogs:\n  default:\n    esbuild:\n      specifier: ^0.27.0\n      version: 0.27.7\n  evens:\n    is-even:\n      specifier: ^1.0.0\n      version: 1.0.0\nimporters:\n  .:\n    dependencies:\n      esbuild:\n        specifier: 'catalog:'\n        version: 0.27.7\n";
-        let out = reformat_for_pnpm_parity(input);
-        // No blank line after the `catalogs:` header…
-        assert!(
-            out.contains("catalogs:\n  default:\n"),
-            "tight header:\n{out}"
-        );
-        // …and none between catalog names.
-        assert!(
-            out.contains("      version: 0.27.7\n  evens:\n"),
-            "tight catalog names:\n{out}"
-        );
-        // Top-level separators are still present: a blank line before
-        // `catalogs:` and before the following `importers:` section.
-        assert!(
-            out.contains("\n\ncatalogs:\n"),
-            "blank before catalogs:\n{out}"
-        );
-        assert!(
-            out.contains("\n\nimporters:\n"),
-            "blank before importers:\n{out}"
-        );
-    }
-
-    #[test]
-    fn folds_explicit_long_keys_into_inline_form() {
-        // yaml_serde emits a >128-byte mapping key in explicit `? `/`: `
-        // form; pnpm always writes the quoted key inline. A multi-key value
-        // block (dependencies + optionalDependencies + transitivePeer-
-        // Dependencies) must end up indented exactly like an inline-key
-        // snapshot — every child carried over verbatim, not just the first.
-        let long = "@typescript-eslint/eslint-plugin@7.18.0(@typescript-eslint/parser@7.18.0(eslint@8.57.1)(typescript@5.6.3))(eslint@8.57.1)(typescript@5.6.3)";
-        let input = format!(
-            "snapshots:\n  ? '{long}'\n  : dependencies:\n      '@typescript-eslint/parser': 7.18.0(eslint@8.57.1)(typescript@5.6.3)\n    optionalDependencies:\n      typescript: 5.6.3\n    transitivePeerDependencies:\n    - supports-color\n"
-        );
-        let out = reformat_for_pnpm_parity(&input);
-        assert!(
-            out.contains(&format!("  '{long}':\n")),
-            "inline key:\n{out}"
-        );
-        assert!(
-            out.contains("    dependencies:\n      '@typescript-eslint/parser': 7.18.0(eslint@8.57.1)(typescript@5.6.3)\n"),
-            "deps reindented:\n{out}"
-        );
-        assert!(
-            out.contains("    optionalDependencies:\n      typescript: 5.6.3\n"),
-            "optionalDependencies carried over verbatim:\n{out}"
-        );
-        assert!(
-            out.contains("    transitivePeerDependencies:\n      - supports-color\n"),
-            "tPD reindented:\n{out}"
-        );
-        assert!(!out.contains("? '"), "no explicit key left:\n{out}");
-        assert!(!out.contains("\n  : "), "no value indicator left:\n{out}");
-    }
-
-    #[test]
-    fn folds_explicit_long_key_whose_value_starts_with_a_scalar_field() {
-        // A URL-keyed optional snapshot with no deps is `optional: true`
-        // alone. Folding it onto the key line produced
-        // `'<url key>': optional: true`, which reads back as a string and
-        // fails the next install with "expected struct RawSnapshot".
-        let long = "@next/swc-darwin-arm64@https://vercel-packages.vercel.app/next/commits/7b58e5880cbac52ec705ee2039e963c32a854951/@next/swc-darwin-arm64";
-        let input = format!(
-            "snapshots:\n  ? '{long}'\n  : optional: true\n    dependencies:\n      '@scope/dep': 1.0.0\n  ? '{long}-2'\n  : '@scope/key': 1.0.0\n"
-        );
-        let out = reformat_for_pnpm_parity(&input);
-        assert!(
-            out.contains(&format!(
-                "  '{long}':\n    optional: true\n    dependencies:\n      '@scope/dep': 1.0.0\n"
-            )),
-            "scalar-first value block kept as a map:\n{out}"
-        );
-        assert!(
-            out.contains(&format!("  '{long}-2':\n    '@scope/key': 1.0.0\n")),
-            "quoted-key-first value block kept as a map:\n{out}"
-        );
-        let parsed: yaml_serde::Value = yaml_serde::from_str(&out).unwrap();
-        assert!(
-            parsed["snapshots"][long.to_string()]["optional"]
-                .as_bool()
-                .unwrap_or(false),
-            "round-trips as a map with optional: true:\n{out}"
-        );
-    }
-
-    #[test]
-    fn folds_explicit_long_key_with_empty_map_value() {
-        // An empty snapshot (`{}`) with a long key keeps the value inline.
-        let long = "a-very-long-package-name-that-definitely-exceeds-the-yaml-serde-explicit-key-threshold@1.0.0(peer-one@1.0.0)(peer-two@2.0.0)(peer-three@3.0.0)";
-        let input = format!("snapshots:\n  ? '{long}'\n  : {{}}\n");
-        let out = reformat_for_pnpm_parity(&input);
-        assert!(
-            out.contains(&format!("  '{long}': {{}}\n")),
-            "inline empty:\n{out}"
-        );
-        assert!(!out.contains("? '"), "no explicit key left:\n{out}");
-    }
-
-    #[test]
-    fn leaves_map_item_sequences_untouched() {
-        // A runtime-pin `variants:` / `targets:` block holds map items
-        // (each `- resolution:` carries a nested block). A flat +2 shift
-        // can't re-indent those without desyncing the nested keys, so the
-        // rewriter must leave them exactly as yaml_serde wrote them.
-        let input = "packages:\n  node@runtime:24.4.1:\n    resolution:\n      type: variations\n      variants:\n      - resolution:\n          archive: tarball\n          type: binary\n        targets:\n        - cpu: arm64\n          os: darwin\n";
-        let out = reformat_for_pnpm_parity(input);
-        // `variants:` map items stay at the key's own indent (untouched).
-        assert!(
-            out.contains("      variants:\n      - resolution:\n"),
-            "{out}"
-        );
-        // Inner `targets:` map items likewise untouched.
-        assert!(
-            out.contains("        targets:\n        - cpu: arm64\n"),
-            "{out}"
-        );
-        // The variations resolution is not flow-collapsed.
-        assert!(!out.contains("resolution: {type: variations"), "{out}");
+    fn every_short_string_reads_back_as_itself() {
+        const PIECES: &[&str] = &[
+            ",", " ", "}", "]", "{", "[", ":", "#", "'", "\"", "x", "1", "\n", "-", "?", "&", "*",
+            "!", "|", ">", "%", "@", "`", "=", "~", ".", "+", "\\", "\t", "é",
+        ];
+        let mut texts = vec![String::new()];
+        let mut start = 0;
+        for _ in 0..3 {
+            let end = texts.len();
+            for index in start..end {
+                for piece in PIECES {
+                    texts.push(format!("{}{piece}", texts[index]));
+                }
+            }
+            start = end;
+        }
+        for texts in texts.chunks(512) {
+            let strings = || texts.iter().cloned().map(Value::String);
+            let list = || Value::Sequence(strings().collect());
+            let values = || {
+                map(strings()
+                    .enumerate()
+                    .map(|(i, text)| (format!("k{i}"), text)))
+            };
+            let keys = || map(texts.iter().map(|text| (text.clone(), Value::Bool(true))));
+            // `packages` puts a blank line after each value.
+            let document = map([
+                ("values".to_string(), values()),
+                ("keys".to_string(), keys()),
+                ("list".to_string(), list()),
+                ("packages".to_string(), values()),
+                ("engines".to_string(), values()),
+                ("resolution".to_string(), keys()),
+                ("os".to_string(), list()),
+            ]);
+            let written = to_pnpm_yaml(&document).unwrap();
+            match yaml_serde::from_str::<Value>(&written) {
+                Ok(read) => assert!(read == document, "read back differently:\n{written}"),
+                Err(err) => panic!("{err} in:\n{written}"),
+            }
+        }
     }
 }

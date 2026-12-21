@@ -59,13 +59,6 @@ pub(crate) fn cas_file_matches_len(path: &Path, expected_len: u64) -> bool {
         .unwrap_or(false)
 }
 
-fn wait_for_cas_file_len(path: &Path, expected_len: u64) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
-    while !cas_file_matches_len(path, expected_len) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_micros(250));
-    }
-}
-
 /// The opt-in store-compression gate, resolved once from the
 /// environment. Returns `Some(gate)` only when `AUBE_COMPRESS_STORE` is
 /// set; otherwise `None` and the CAS write path is byte-for-byte the
@@ -155,12 +148,32 @@ mod compress_gate_tests {
     }
 }
 
+/// Write `content` to a tempfile beside `path`, ready to be renamed onto it.
+fn stage_cas_file(path: &Path, content: &[u8]) -> Result<tempfile::NamedTempFile, Error> {
+    use std::io::Write;
+    let io_err = |e| Error::Io(path.to_path_buf(), e);
+    let parent = path
+        .parent()
+        .ok_or_else(|| io_err(std::io::ErrorKind::NotFound.into()))?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(&format!(".{}-cas-", aube_util::prog()))
+        .tempfile_in(parent)
+        .map_err(io_err)?;
+    staged.write_all(content).map_err(io_err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .map_err(io_err)?;
+    }
+    Ok(staged)
+}
+
 /// Outcome of `create_cas_file`. `Created` means we wrote the bytes
 /// at the final path; `AlreadyExisted` means another writer (or a
-/// previous import) had already committed bit-identical content. The
-/// distinction lets `import_bytes` skip the post-write length check
-/// on the freshly-created path — the file IS exactly the bytes we
-/// just wrote.
+/// previous import) had already committed bit-identical content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CasWriteOutcome {
     Created,
@@ -202,12 +215,10 @@ impl Store {
         Ok(())
     }
 
-    /// Atomically create `path` without overwriting an existing CAS entry.
-    /// `AlreadyExists` is a no-op here; callers that know the expected content
-    /// length must verify it before trusting a reused path. Non-empty files are
-    /// written through a sibling temp file and persisted with no-clobber
-    /// semantics so an interrupted import cannot leave a torn file at the
-    /// content-addressed path. We intentionally do not fsync every CAS file:
+    /// Create `path` without overwriting a complete CAS entry. On `Ok`, `path`
+    /// holds every byte of `content`, and no other importer will take it away.
+    /// An entry of the wrong length is replaced (see [`Self::replace_torn_entry`]).
+    /// We intentionally do not fsync every CAS file:
     /// cold installs import tens of thousands of files, and package-index
     /// loading rejects missing/truncated entries so they can be fetched again.
     /// `NotFound` means a concurrent prune or a missed `ensure_shards_exist`
@@ -253,17 +264,10 @@ impl Store {
                 // *within* this process per shard: two threads importing
                 // the same hash (a CAS-dedupe across packages, 35% of
                 // files on dep-heavy graphs like MUI/CodeMirror) would
-                // otherwise both attempt create_new — the loser sees an
-                // EEXIST against the winner's still-empty fd and the
-                // caller's size-mismatch recovery in `import_bytes` would
-                // unlink the file out from under the still-writing
-                // winner. The shard mutex sequences the open+write so the
-                // loser only observes the file at its final size.
-                //
-                // Crashed-predecessor recovery (the unlink+rewrite path
-                // that the slow path defers to `import_bytes`) runs here
-                // while the mutex is still held, so the caller's recovery
-                // can safely no-op for fast-path writes.
+                // otherwise both attempt create_new, and the loser would
+                // rewrite an entry the winner is still filling. The shard
+                // mutex sequences the open+write so the loser only observes
+                // the file at its final size.
                 //
                 // On APFS the fast path is ~2.25x faster than
                 // tempfile+chmod+persist (~64µs/file vs ~145µs/file in
@@ -322,39 +326,14 @@ impl Store {
                             .open(path);
                         match open_result {
                             Ok(mut f) => {
-                                f.set_permissions(force_mode.clone())
+                                f.set_permissions(force_mode)
                                     .map_err(|e| Error::Io(path.to_path_buf(), e))?;
                                 f.write_all(bytes)
                                     .map_err(|e| Error::Io(path.to_path_buf(), e))?;
                                 return Ok(CasWriteOutcome::Created);
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                                // Holding the shard lock, so any in-process
-                                // writer for this hash already finished. If
-                                // the file size matches, it's a genuine
-                                // dedupe. If not, it's a crashed-predecessor
-                                // remnant — unlink and rewrite inline.
-                                if cas_file_matches_len(path, bytes.len() as u64) {
-                                    return Ok(CasWriteOutcome::AlreadyExisted);
-                                }
-                                let _ = xx::file::remove_file(path);
-                                match std::fs::OpenOptions::new()
-                                    .mode(0o644)
-                                    .create_new(true)
-                                    .write(true)
-                                    .open(path)
-                                {
-                                    Ok(mut f) => {
-                                        f.set_permissions(force_mode)
-                                            .map_err(|e| Error::Io(path.to_path_buf(), e))?;
-                                        f.write_all(bytes)
-                                            .map_err(|e| Error::Io(path.to_path_buf(), e))?;
-                                        return Ok(CasWriteOutcome::Created);
-                                    }
-                                    Err(e) => {
-                                        return Err(Error::Io(path.to_path_buf(), e));
-                                    }
-                                }
+                                return Ok(CasWriteOutcome::AlreadyExisted);
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                                 // Shard dir missing — fall through to the slow
@@ -378,24 +357,7 @@ impl Store {
                 // fast-path branch above re-enables it under an
                 // exclusive store lock.
                 let _ = this; // suppress unused warning on non-Unix targets
-                let parent = path.parent().ok_or_else(|| {
-                    Error::Io(path.to_path_buf(), std::io::ErrorKind::NotFound.into())
-                })?;
-                let mut tmp = tempfile::Builder::new()
-                    .prefix(&format!(".{}-cas-", aube_util::prog()))
-                    .tempfile_in(parent)
-                    .map_err(|e| Error::Io(path.to_path_buf(), e))?;
-                use std::io::Write;
-                tmp.write_all(bytes)
-                    .map_err(|e| Error::Io(path.to_path_buf(), e))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    tmp.as_file()
-                        .set_permissions(std::fs::Permissions::from_mode(0o644))
-                        .map_err(|e| Error::Io(path.to_path_buf(), e))?;
-                }
-                return match tmp.persist_noclobber(path) {
+                return match stage_cas_file(path, bytes)?.persist_noclobber(path) {
                     Ok(_) => Ok(CasWriteOutcome::Created),
                     Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
                         Ok(CasWriteOutcome::AlreadyExisted)
@@ -417,8 +379,8 @@ impl Store {
             }
         }
 
-        match do_create_and_write(self, path, content) {
-            Ok(outcome) => Ok(outcome),
+        let outcome = match do_create_and_write(self, path, content) {
+            Ok(outcome) => outcome,
             Err(Error::Io(_, ref ioe)) if ioe.kind() == std::io::ErrorKind::NotFound => {
                 // Shard dir missing. `ensure_shards_exist` normally
                 // pre-creates all 256 shards; this only fires when the
@@ -428,9 +390,44 @@ impl Store {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| Error::Io(parent.to_path_buf(), e))?;
                 }
-                do_create_and_write(self, path, content)
+                do_create_and_write(self, path, content)?
             }
-            Err(e) => Err(e),
+            Err(e) => return Err(e),
+        };
+        match content {
+            Some(bytes)
+                if outcome == CasWriteOutcome::AlreadyExisted
+                    && !cas_file_matches_len(path, bytes.len() as u64) =>
+            {
+                Self::replace_torn_entry(stage_cas_file(path, bytes)?, path, bytes.len() as u64)
+            }
+            _ => Ok(outcome),
+        }
+    }
+
+    /// Put a finished sibling tempfile where a CAS entry has the wrong length.
+    ///
+    /// The entry is either what a killed direct writer left behind or one that
+    /// another process is filling right now, and the two look the same. One
+    /// rename is right for both: a live writer carries on into an inode nobody
+    /// can reach by name, and its import still ends with every byte at `path`.
+    ///
+    /// Never unlink the entry first, and never wait for its writer. Unlinking
+    /// can remove a complete file another process published since the length
+    /// check. Waiting on the store's `.install.lock` hangs a nested install (a
+    /// git dependency's `prepare`, or a lifecycle script running an install)
+    /// for good, because its parent holds that lock until the child is done.
+    fn replace_torn_entry(
+        staged: tempfile::NamedTempFile,
+        path: &Path,
+        len: u64,
+    ) -> Result<CasWriteOutcome, Error> {
+        match staged.persist(path) {
+            Ok(_) => Ok(CasWriteOutcome::Created),
+            // Windows refuses to rename over a file someone has open, which is
+            // harmless once that someone has published the complete entry.
+            Err(_) if cas_file_matches_len(path, len) => Ok(CasWriteOutcome::AlreadyExisted),
+            Err(e) => Err(Error::Io(path.to_path_buf(), e.error)),
         }
     }
 
@@ -459,23 +456,7 @@ impl Store {
                 .map_err(|e| Error::Io(store_path.clone(), e))?;
         }
 
-        // The macOS byte importer publishes directly into the final path while
-        // holding this same shard lock. Hold it through publication and any
-        // recovery so a streamed writer cannot unlink an in-progress file.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let _shard_guard = hex_hash
-            .get(..2)
-            .and_then(|shard| u8::from_str_radix(shard, 16).ok())
-            .map(|shard| {
-                FAST_PATH_SHARD_LOCKS[shard as usize]
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-            });
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let mut recovery_lock = None;
-
         let mut retried_missing_parent = false;
-        let mut retried_torn_entry = false;
         let outcome = loop {
             match temp.persist_noclobber(&store_path) {
                 Ok(_) => break CasWriteOutcome::Created,
@@ -492,49 +473,11 @@ impl Store {
                     retried_missing_parent = true;
                 }
                 Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    temp = e.file;
-                    if !cas_file_matches_len(&store_path, len) {
-                        wait_for_cas_file_len(&store_path, len);
-                    }
-                    // A slow-path process can observe a partial final file
-                    // owned by another process that holds the macOS install
-                    // lock and is writing directly. Wait for that process
-                    // before deciding the entry is torn. The in-process shard
-                    // mutex above separately serializes recovery threads in
-                    // this process.
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    if !self.fast_path.load(Ordering::Acquire)
-                        && !cas_file_matches_len(&store_path, len)
-                        && recovery_lock.is_none()
-                    {
-                        let lock_dir = self
-                            .root
-                            .parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_else(|| self.root.clone());
-                        std::fs::create_dir_all(&lock_dir)
-                            .map_err(|e| Error::Io(lock_dir.clone(), e))?;
-                        let lock_path = lock_dir.join(".install.lock");
-                        let file = std::fs::OpenOptions::new()
-                            .create(true)
-                            .truncate(false)
-                            .write(true)
-                            .open(&lock_path)
-                            .map_err(|e| Error::Io(lock_path.clone(), e))?;
-                        file.lock().map_err(|e| Error::Io(lock_path.clone(), e))?;
-                        recovery_lock = Some(file);
-                    }
-                    if cas_file_matches_len(&store_path, len) {
-                        break CasWriteOutcome::AlreadyExisted;
-                    } else if retried_torn_entry {
-                        return Err(Error::Io(store_path.clone(), e.error));
+                    break if cas_file_matches_len(&store_path, len) {
+                        CasWriteOutcome::AlreadyExisted
                     } else {
-                        // Match `import_bytes` recovery for a crashed predecessor:
-                        // retain our complete staging file, remove the torn CAS
-                        // entry, and retry the no-clobber publish once.
-                        let _ = xx::file::remove_file(&store_path);
-                        retried_torn_entry = true;
-                    }
+                        Self::replace_torn_entry(e.file, &store_path, len)?
+                    };
                 }
                 Err(e) => return Err(Error::Io(store_path.clone(), e.error)),
             }
@@ -609,11 +552,6 @@ impl Store {
         // install). On a warm CAS, concurrent writers are safe: EEXIST
         // means another writer already materialized this content (same
         // hash = same bytes), so we skip and share the entry.
-        //
-        // `Created` means we just wrote the bytes — they are exactly
-        // `content.len()` by construction, no need to re-stat. Only
-        // the `AlreadyExisted` branch can produce a torn file (from a
-        // crashed predecessor) so the length check runs there only.
         let outcome = self.create_cas_file(&store_path, Some(content))?;
         // Surface CAS dedup hit/miss to diag so cold vs warm vs partial
         // installs can be classified post-hoc. `cas_hit` fires when an
@@ -628,75 +566,6 @@ impl Store {
                 format!(r#"{{"size":{}}}"#, content.len())
             });
         }
-        // The Linux/macOS fast path verifies the file size inline under its
-        // shard mutex before returning `AlreadyExisted`, so this
-        // recovery only needs to run when we took the tempfile path.
-        // Skipping it there also prevents a race where the recovery
-        // unlinks a file that another in-process thread is concurrently
-        // re-creating after observing the same crashed-predecessor.
-        //
-        // The target check matches the cfg gate on the only code path that
-        // flips `fast_path` to true and the inline recovery above.
-        let fast_path_handled_recovery = (cfg!(target_os = "linux") || cfg!(target_os = "macos"))
-            && self.fast_path.load(Ordering::Acquire);
-        if outcome == CasWriteOutcome::AlreadyExisted && !fast_path_handled_recovery {
-            // A length mismatch from this branch can mean either
-            //   (a) a crashed predecessor left a torn file (the recovery
-            //       case this code was originally written for), or
-            //   (b) on Linux/macOS, another *process* is currently writing to
-            //       the same path via the fast path (no atomic publish
-            //       at the final path, so its in-progress fd is visible
-            //       by name to other writers).
-            // Burning the file in case (b) would unlink the active
-            // writer's inode and trigger a cascading recovery race. Wait
-            // briefly (50ms is dozens of typical small-file writes) for
-            // the partial file to settle. If it stays mismatched past
-            // the deadline, treat it as (a) and recover.
-            if !cas_file_matches_len(&store_path, content.len() as u64) {
-                wait_for_cas_file_len(&store_path, content.len() as u64);
-            }
-            // An unlocked writer may have observed a direct writer's
-            // in-progress final path. Coordinate with that writer before
-            // deciding the entry is torn, then recheck under the lock.
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let _recovery_lock = if !cas_file_matches_len(&store_path, content.len() as u64) {
-                let lock_dir = self
-                    .root
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| self.root.clone());
-                std::fs::create_dir_all(&lock_dir).map_err(|e| Error::Io(lock_dir.clone(), e))?;
-                let lock_path = lock_dir.join(".install.lock");
-                let file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(&lock_path)
-                    .map_err(|e| Error::Io(lock_path.clone(), e))?;
-                file.lock().map_err(|e| Error::Io(lock_path, e))?;
-                Some(file)
-            } else {
-                None
-            };
-            if !cas_file_matches_len(&store_path, content.len() as u64) {
-                let _ = xx::file::remove_file(&store_path);
-                self.create_cas_file(&store_path, Some(content))?;
-                if !cas_file_matches_len(&store_path, content.len() as u64) {
-                    let actual_len = store_path.metadata().map(|metadata| metadata.len()).ok();
-                    return Err(Error::Io(
-                        store_path.clone(),
-                        std::io::Error::other(format!(
-                            "CAS entry has wrong size after import: expected {} bytes, got {}",
-                            content.len(),
-                            actual_len
-                                .map(|len| format!("{len} bytes"))
-                                .unwrap_or_else(|| "missing file".to_owned())
-                        )),
-                    ));
-                }
-            }
-        }
-
         if executable {
             // Behavior note: this branch now runs unconditionally when
             // `executable=true`, including when the content file
@@ -855,10 +724,6 @@ impl Store {
         // for a compressed Outcome, but a fail-soft plain fallback inside
         // `compress_bytes` could still race a concurrent writer.
         if !cas_file_matches_len(&store_path, stored_bytes.len() as u64) {
-            wait_for_cas_file_len(&store_path, stored_bytes.len() as u64);
-        }
-        if !cas_file_matches_len(&store_path, stored_bytes.len() as u64) {
-            let _ = xx::file::remove_file(&store_path);
             return self.import_bytes(stored_bytes, executable);
         }
 

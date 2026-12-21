@@ -198,26 +198,25 @@ fn read_materialized_pkg_json(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_materialized_pkg_json_cached(
-    cache: &mut PkgJsonCache,
+fn read_materialized_pkg_json_cached<'a>(
+    cache: &'a mut PkgJsonCache,
     aube_dir: &std::path::Path,
     dep_path: &str,
     name: &str,
     virtual_store_dir_max_length: usize,
     placements: Option<&aube_linker::HoistedPlacements>,
-) -> miette::Result<Option<serde_json::Value>> {
-    if let Some(value) = cache.get(dep_path) {
-        return Ok(value.clone());
+) -> miette::Result<Option<&'a serde_json::Value>> {
+    if !cache.contains_key(dep_path) {
+        let value = read_materialized_pkg_json(
+            aube_dir,
+            dep_path,
+            name,
+            virtual_store_dir_max_length,
+            placements,
+        )?;
+        cache.insert(dep_path.to_string(), value);
     }
-    let value = read_materialized_pkg_json(
-        aube_dir,
-        dep_path,
-        name,
-        virtual_store_dir_max_length,
-        placements,
-    )?;
-    cache.insert(dep_path.to_string(), value.clone());
-    Ok(value)
+    Ok(cache.get(dep_path).and_then(Option::as_ref))
 }
 
 /// Who gets a bin name when several dependencies of one `.bin` declare it. The
@@ -226,26 +225,23 @@ fn read_materialized_pkg_json_cached(
 ///
 /// The order, strongest first:
 ///
-/// 1. A package's own bins beat those of a package bundled inside another.
-///    pnpm does not link bundled bins at all, so they yield to everything.
-/// 2. `pkg_owns_bin`, as pnpm's `compareCommandsInConflict`.
-/// 3. A dependency installed under its own package name beats one that is not
+/// 1. `pkg_owns_bin`, as pnpm's `compareCommandsInConflict`.
+/// 2. A dependency installed under its own package name beats one that is not
 ///    (`"ts5": "npm:typescript@5"`). **This tier is nub's, not pnpm's.** pnpm goes
 ///    straight to the tie-breaks below, so `typescript@5` beside
 ///    `ts7: npm:typescript@7` runs 7 when a script says `tsc`. The alias is there
 ///    so that code can import a second copy; it should not change which compiler
 ///    the project's plain `typescript` dependency answers to.
-/// 4. The greater package name, then the greater version, as pnpm.
+/// 3. The greater package name, then the greater version, as pnpm.
 #[derive(Clone)]
 struct BinProvider {
     pkg_name: String,
     version: Option<node_semver::Version>,
     aliased: bool,
-    bundled: bool,
 }
 
 impl BinProvider {
-    fn new(install_name: &str, pkg_json: &serde_json::Value, bundled: bool) -> Self {
+    fn new(install_name: &str, pkg_json: &serde_json::Value) -> Self {
         let declared_name = pkg_json.get("name").and_then(|name| name.as_str());
         Self {
             pkg_name: declared_name.unwrap_or(install_name).to_string(),
@@ -254,17 +250,12 @@ impl BinProvider {
                 .and_then(|version| version.as_str())
                 .and_then(|version| node_semver::Version::parse(version).ok()),
             aliased: declared_name.is_some_and(|name| name != install_name),
-            bundled,
         }
     }
 
     fn compare_for_bin(&self, other: &Self, bin_name: &str) -> std::cmp::Ordering {
-        other
-            .bundled
-            .cmp(&self.bundled)
-            .then_with(|| {
-                pkg_owns_bin(bin_name, &self.pkg_name).cmp(&pkg_owns_bin(bin_name, &other.pkg_name))
-            })
+        pkg_owns_bin(bin_name, &self.pkg_name)
+            .cmp(&pkg_owns_bin(bin_name, &other.pkg_name))
             .then_with(|| other.aliased.cmp(&self.aliased))
             .then_with(|| aube_util::pkg::locale_compare(&self.pkg_name, &other.pkg_name))
             .then_with(|| self.version.cmp(&other.version))
@@ -315,9 +306,8 @@ impl BinClaims {
         pkg_dir: &Path,
         install_name: &str,
         pkg_json: &serde_json::Value,
-        bundled: bool,
     ) -> miette::Result<()> {
-        let provider = BinProvider::new(install_name, pkg_json, bundled);
+        let provider = BinProvider::new(install_name, pkg_json);
         let entries = if let Some(bin) = pkg_json.get("bin") {
             bin_entries(pkg_dir, Some(&provider.pkg_name), bin)
         } else if let Some(dir_bin) = pkg_json.get("directories").and_then(|d| d.get("bin")) {
@@ -345,13 +335,11 @@ impl BinClaims {
     }
 }
 
-/// Offer one materialized dep's own and bundled bins.
-#[allow(clippy::too_many_arguments)]
+/// Offer one materialized dep's bins.
 fn claim_bins_for_dep(
     claims: &mut BinClaims,
     cache: &mut PkgJsonCache,
     aube_dir: &std::path::Path,
-    graph: &aube_lockfile::LockfileGraph,
     dep_path: &str,
     name: &str,
     virtual_store_dir_max_length: usize,
@@ -372,29 +360,10 @@ fn claim_bins_for_dep(
         virtual_store_dir_max_length,
         placements,
     )?;
-    claim_bins_of_pkg_dir(claims, &pkg_dir, name, pkg_json.as_ref(), graph, dep_path)
-}
-
-/// Offer one package's own bins (plus its bundled deps'), resolving every
-/// target against the caller's `pkg_dir`.
-///
-/// Split out of [`claim_bins_for_dep`] so the hoisted pass can hand in a
-/// *concrete* placement directory. A package whose name conflicts with a
-/// shallower version is materialized once per site, and each site's shims
-/// must point at its own copy — `materialized_pkg_dir` only ever returns
-/// the shallowest, so the deeper sites need their path passed in.
-fn claim_bins_of_pkg_dir(
-    claims: &mut BinClaims,
-    pkg_dir: &std::path::Path,
-    name: &str,
-    pkg_json: Option<&serde_json::Value>,
-    graph: &aube_lockfile::LockfileGraph,
-    dep_path: &str,
-) -> miette::Result<()> {
     if let Some(pkg_json) = pkg_json {
-        claims.offer_pkg(pkg_dir, name, pkg_json, false)?;
+        claims.offer_pkg(&pkg_dir, name, pkg_json)?;
     }
-    claim_bundled_bins(claims, pkg_dir, graph, dep_path)
+    Ok(())
 }
 
 /// Hoisted layout: shim every placed package's bins into the `.bin` of
@@ -442,15 +411,13 @@ fn link_hoisted_placement_bins(
             virtual_store_dir_max_length,
             Some(placements),
         )?;
-        let bin_dir = dep_modules_dir_for(pkg_dir, &pkg.name).join(".bin");
-        claim_bins_of_pkg_dir(
-            claims_by_dir.entry(bin_dir).or_default(),
-            pkg_dir,
-            &pkg.name,
-            pkg_json.as_ref(),
-            graph,
-            dep_path,
-        )?;
+        // A package whose name conflicts with a shallower version is placed
+        // once per site, and each site's shims point at its own copy.
+        if let Some(pkg_json) = pkg_json {
+            let bin_dir = dep_modules_dir_for(pkg_dir, &pkg.name).join(".bin");
+            let claims = claims_by_dir.entry(bin_dir).or_default();
+            claims.offer_pkg(pkg_dir, &pkg.name, pkg_json)?;
+        }
     }
     for (bin_dir, claims) in claims_by_dir {
         claims.link(&bin_dir, shim_opts, managed, preserved)?;
@@ -522,7 +489,6 @@ fn link_importer_dep_bins(
                 &mut claims,
                 cache,
                 aube_dir,
-                graph,
                 &dep.dep_path,
                 &dep.name,
                 virtual_store_dir_max_length,
@@ -575,7 +541,7 @@ fn claim_bins_from_dir(
         parsed
     };
     if let Some(pkg_json) = pkg_json {
-        claims.offer_pkg(pkg_dir, name, &pkg_json, false)?;
+        claims.offer_pkg(pkg_dir, name, &pkg_json)?;
     }
     Ok(())
 }
@@ -657,7 +623,10 @@ pub(crate) fn maybe_link_dep_bins(
 /// shims for the root's *direct* deps. `run_dep_hook` walks the enclosing
 /// `.bin` chain closest-first, so the dep's own transitive bins win.
 ///
-/// Isolated mode only. Under hoisted, `link_hoisted_placement_bins` already
+/// Packages with bundled dependencies also get [`link_bundled_bins`], in either
+/// layout.
+///
+/// The rest is isolated mode only. Under hoisted, `link_hoisted_placement_bins` already
 /// puts every placed package's bins in the `.bin` beside it, which is where
 /// Node resolves that copy from, and `run_dep_hook`'s chain walk reaches
 /// every one of those directories. Running this pass under hoisted would
@@ -676,6 +645,38 @@ pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> miette::Result<()> {
         managed,
         preserved,
     } = input;
+    for (dep_path, pkg) in &graph.packages {
+        // Ask the package, since not every lockfile records what it bundles.
+        let pkg_json = read_materialized_pkg_json_cached(
+            cache,
+            aube_dir,
+            dep_path,
+            &pkg.name,
+            virtual_store_dir_max_length,
+            placements,
+        )?;
+        let bundles = |key| pkg_json.is_some_and(|pkg_json| pkg_json.get(key).is_some());
+        if !bundles("bundledDependencies") && !bundles("bundleDependencies") {
+            continue;
+        }
+        let isolated_dir;
+        let pkg_dirs = match placements {
+            Some(placements) => placements.all_package_dirs(dep_path),
+            None => {
+                isolated_dir = [materialized_pkg_dir(
+                    aube_dir,
+                    dep_path,
+                    &pkg.name,
+                    virtual_store_dir_max_length,
+                    None,
+                )];
+                &isolated_dir[..]
+            }
+        };
+        for pkg_dir in pkg_dirs {
+            link_bundled_bins(pkg_dir, shim_opts, managed, preserved)?;
+        }
+    }
     if placements.is_some() {
         // Hoisted — skip. See function doc.
         return Ok(());
@@ -731,7 +732,6 @@ pub(crate) fn link_dep_bins(input: LinkDepBinsInput<'_>) -> miette::Result<()> {
                 &mut claims,
                 cache,
                 aube_dir,
-                graph,
                 &child_dep_path,
                 child_name,
                 virtual_store_dir_max_length,
@@ -1024,36 +1024,56 @@ fn bin_link_paths(bin_dir: &Path, name: &str) -> Vec<PathBuf> {
     vec![link]
 }
 
-/// Hoist bins declared by a package's `bundledDependencies` into
-/// `bin_dir`. The bundled children live under
-/// `<pkg_dir>/node_modules/<bundled>/` straight from the tarball — the
-/// resolver never walks them, so they don't show up in the regular
-/// packument-driven bin-linking pass and need this companion hoist.
-/// Matches pnpm's post-bin-linking pass for `hasBundledDependencies`.
-/// Used by both the root importer (`link_bins`) and the per-workspace
-/// loop so a workspace package depending on a parent with bundled deps
-/// sees the children's bins in its own `node_modules/.bin`.
-fn claim_bundled_bins(
-    claims: &mut BinClaims,
-    pkg_dir: &std::path::Path,
-    graph: &aube_lockfile::LockfileGraph,
-    dep_path: &str,
+/// Link the commands of the packages a dependency ships inside its own tarball
+/// into that dependency's `node_modules/.bin`, as pnpm and npm do. They serve
+/// the dependency's own scripts, so the project's `.bin` never holds them.
+///
+/// Every package in that directory counts, as in pnpm: a bundled package's own
+/// dependencies sit beside it without being listed.
+///
+/// Projects can share this directory, and the build cache fingerprints it. So a
+/// shim here says nothing about the project, which rules out the usual
+/// `NODE_PATH`. Node finds the same packages by walking up.
+fn link_bundled_bins(
+    pkg_dir: &Path,
+    shim_opts: aube_linker::BinShimOptions,
+    managed: &mut ManagedBinLinks,
+    preserved: Option<&PreservedBinLinks>,
 ) -> miette::Result<()> {
-    let Some(locked) = graph.get_package(dep_path) else {
-        return Ok(());
-    };
-    for bundled in &locked.bundled_dependencies {
-        let bundled_dir = pkg_dir.join("node_modules").join(bundled);
-        let bundled_pkg_json_path = bundled_dir.join("package.json");
-        let Ok(content) = std::fs::read_to_string(&bundled_pkg_json_path) else {
+    let modules_dir = pkg_dir.join("node_modules");
+    let mut claims = BinClaims::default();
+    for (name, dir) in packages_in(&modules_dir) {
+        let Ok(content) = std::fs::read_to_string(dir.join("package.json")) else {
             continue;
         };
-        let Ok(bundled_pkg_json) = serde_json::from_str::<serde_json::Value>(&content) else {
+        let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&content) else {
             continue;
         };
-        claims.offer_pkg(&bundled_dir, bundled, &bundled_pkg_json, true)?;
+        claims.offer_pkg(&dir, &name, &pkg_json)?;
     }
-    Ok(())
+    let shim_opts = aube_linker::BinShimOptions {
+        extend_node_path: false,
+        hidden_modules_dir: None,
+        ..shim_opts
+    };
+    claims.link(&modules_dir.join(".bin"), shim_opts, managed, preserved)
+}
+
+/// The name and directory of every package directly inside a `node_modules`.
+fn packages_in(modules_dir: &Path) -> Vec<(String, PathBuf)> {
+    let entries = |dir: &Path| {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        entries.filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+    };
+    let mut packages = Vec::new();
+    for (name, dir) in entries(modules_dir) {
+        if name.starts_with('@') {
+            packages.extend(entries(&dir).map(|(child, dir)| (format!("{name}/{child}"), dir)));
+        } else if !name.starts_with('.') {
+            packages.push((name, dir));
+        }
+    }
+    packages
 }
 
 /// Shim an importer's OWN `bin` field (the root, or a workspace member into
@@ -1439,6 +1459,103 @@ mod tests {
             .join(".bin")
             .join("node-gyp-build-optional-packages");
         (graph, expected_shim)
+    }
+
+    /// `unlisted` is a dependency of the bundled `tool`, so it ships beside it
+    /// without being in `bundleDependencies`.
+    #[test]
+    fn bundled_bins_go_inside_the_package_that_ships_them() {
+        let bundled = ["tool", "unlisted", "@scope/scoped"];
+        for node_linker in ["isolated", "hoisted"] {
+            let project = tempfile::tempdir().unwrap();
+            let modules = project.path().join("node_modules");
+            let aube_dir = modules.join(".aube");
+
+            let host = locked("host", "1.0.0", BTreeMap::new());
+            let direct = DirectDep {
+                name: "host".to_string(),
+                dep_path: "host@1.0.0".to_string(),
+                dep_type: DepType::Production,
+                specifier: None,
+            };
+            let graph = LockfileGraph {
+                importers: BTreeMap::from([(".".to_string(), vec![direct])]),
+                packages: BTreeMap::from([("host@1.0.0".to_string(), host)]),
+                ..Default::default()
+            };
+            let placements = (node_linker == "hoisted").then(|| {
+                let dirs = vec![modules.join("host")];
+                let placed = BTreeMap::from([("host@1.0.0".to_string(), dirs)]);
+                aube_linker::HoistedPlacements::from_package_dirs(placed)
+            });
+            let host_dir =
+                materialized_pkg_dir(&aube_dir, "host@1.0.0", "host", 120, placements.as_ref());
+            let write = |dir: &Path, name: &str, bin: &str| {
+                std::fs::create_dir_all(dir).unwrap();
+                let manifest = format!(
+                    r#"{{"name":"{name}","bin":{{"{bin}":"cli.js"}},"bundleDependencies":["tool","@scope/scoped"]}}"#
+                );
+                std::fs::write(dir.join("package.json"), manifest).unwrap();
+                std::fs::write(dir.join("cli.js"), "#!/usr/bin/env node\n").unwrap();
+            };
+            write(&host_dir, "host", "host");
+            for name in bundled {
+                let bin = name.rsplit('/').next().unwrap();
+                write(&host_dir.join("node_modules").join(name), name, bin);
+            }
+
+            let shim_opts = aube_linker::BinShimOptions {
+                extend_node_path: true,
+                prefer_symlinked_executables: Some(false),
+                hidden_modules_dir: Some(&aube_dir),
+            };
+            let mut managed = ManagedBinLinks::default();
+            let root_deps = graph.root_deps();
+            link_importer_dep_bins(
+                project.path(),
+                &modules.join(".bin"),
+                root_deps,
+                &aube_dir,
+                &graph,
+                120,
+                placements.as_ref(),
+                shim_opts,
+                &mut PkgJsonCache::new(),
+                None,
+                &mut WsPkgJsonCache::new(),
+                &mut managed,
+                None,
+            )
+            .unwrap();
+            link_dep_bins(LinkDepBinsInput {
+                aube_dir: &aube_dir,
+                graph: &graph,
+                virtual_store_dir_max_length: 120,
+                placements: placements.as_ref(),
+                shim_opts,
+                cache: &mut PkgJsonCache::new(),
+                managed: &mut managed,
+                preserved: None,
+            })
+            .unwrap();
+
+            let bins = |modules: &Path| {
+                let names = packages_in(&modules.join(".bin")).into_iter();
+                let mut names: Vec<_> = names.map(|(name, _)| name).collect();
+                names.retain(|name| !name.contains('.'));
+                names.sort();
+                names
+            };
+            assert_eq!(bins(&modules), ["host"], "the project, {node_linker}");
+            let host_modules = host_dir.join("node_modules");
+            assert_eq!(
+                bins(&host_modules),
+                ["scoped", "tool", "unlisted"],
+                "the package, {node_linker}"
+            );
+            let shim = std::fs::read_to_string(host_modules.join(".bin/tool")).unwrap();
+            assert!(!shim.contains("NODE_PATH"), "{node_linker}: {shim}");
+        }
     }
 
     /// THE LINK-SITE TRANSITIVE-BIN REGRESSION. `maybe_link_dep_bins` is

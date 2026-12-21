@@ -7,9 +7,8 @@
 //! ordering, env-var placeholders all get thrown away). This module keeps
 //! the raw lines verbatim and only mutates matching `key=value` entries.
 //!
-//! Keys are matched by literal equality of the part before `=`. That's
-//! enough for the auth use case, where the keys are fully qualified
-//! (`//host/:_authToken`, `@scope:registry`, `_authToken`).
+//! Lines are read and written through [`aube_npmrc`], the same grammar every
+//! reader applies, so a value that holds `#`, `;` or `=` reads back as set.
 
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub, registry_uri_key_pub};
 use miette::{Context, IntoDiagnostic, miette};
@@ -24,16 +23,26 @@ pub fn registry_host_key(url: &str) -> String {
     registry_uri_key_pub(url)
 }
 
-/// Parsed-ish view of a `.npmrc`: each line is kept as-is except for
-/// `key=value` lines, which are split so `set` / `remove` can address them
-/// by key. Comments, blanks, and malformed lines pass through untouched.
+/// Parsed-ish view of a `.npmrc`: every line is kept as written, and an
+/// assignment also carries its key as npm reads it, so `set` / `remove` can
+/// address it. Comments, blanks, and everything from the first `[section]`
+/// header on pass through untouched: no reader takes a key there as a
+/// setting, so a new one goes above it.
 pub struct NpmrcEdit {
     lines: Vec<Line>,
 }
 
 enum Line {
     Raw(String),
-    Entry { key: String, value: String },
+    Entry { key: String, line: String },
+}
+
+impl Line {
+    fn text(&self) -> &str {
+        match self {
+            Line::Raw(line) | Line::Entry { line, .. } => line,
+        }
+    }
 }
 
 impl NpmrcEdit {
@@ -45,70 +54,74 @@ impl NpmrcEdit {
         } else {
             String::new()
         };
-        let mut lines = Vec::new();
-        for line in content.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
-                lines.push(Line::Raw(line.to_string()));
-                continue;
-            }
-            if let Some((k, v)) = line.split_once('=') {
-                lines.push(Line::Entry {
-                    key: k.trim().to_string(),
-                    value: v.trim().to_string(),
-                });
-            } else {
-                lines.push(Line::Raw(line.to_string()));
-            }
-        }
+        let mut in_section = false;
+        let lines = content
+            .lines()
+            .map(|line| {
+                in_section |= aube_npmrc::is_section_header(line);
+                match aube_npmrc::entries(line).as_slice() {
+                    [(key, _)] if !in_section => Line::Entry {
+                        key: key.clone(),
+                        line: line.to_string(),
+                    },
+                    _ => Line::Raw(line.to_string()),
+                }
+            })
+            .collect();
         Ok(Self { lines })
     }
 
+    fn entry(key: &str, value: &str) -> Line {
+        Line::Entry {
+            key: key.to_string(),
+            line: format!("{}={}", aube_npmrc::encode(key), aube_npmrc::encode(value)),
+        }
+    }
+
+    /// Where [`Self::set`] puts a new line: above the first `[section]`.
+    fn insert_index(&self) -> usize {
+        let lines: Vec<&str> = self.lines.iter().map(Line::text).collect();
+        aube_npmrc::setting_insert_index(&lines)
+    }
+
     /// Set `key=value`, removing every existing entry for `key` first and
-    /// appending the new one. Removing all duplicates (rather than
-    /// updating just the first) matters because `NpmConfig::apply` is
+    /// adding the new one after the other settings. Removing all duplicates
+    /// (rather than updating just the first) matters because `NpmConfig::apply` is
     /// last-write-wins at parse time — a stale trailing duplicate would
     /// otherwise silently override the value we just set, and a leftover
     /// `key[]=` line would turn it back into a list.
     pub fn set(&mut self, key: &str, value: &str) {
         self.remove(key);
-        self.lines.push(Line::Entry {
-            key: key.to_string(),
-            value: value.to_string(),
-        });
+        let at = self.insert_index();
+        self.lines.insert(at, Self::entry(key, value));
     }
 
     /// Replace `key` with one `key[]=` line per item, the list form npm's `ini`
     /// and every pnpm major read without splitting an item on its commas.
     pub fn set_list(&mut self, key: &str, items: &[String]) {
         self.remove(key);
-        for item in items {
-            self.lines.push(Line::Entry {
-                key: format!("{key}[]"),
-                value: item.clone(),
-            });
-        }
+        let at = self.insert_index();
+        let lines = items
+            .iter()
+            .map(|item| Self::entry(&format!("{key}[]"), item));
+        self.lines.splice(at..at, lines);
     }
 
-    /// Return every `key=value` entry in file order, dropping raw
-    /// comment/blank lines, with each value unquoted and a list setting's
-    /// `key[]=` lines folded into one `key[]` entry, as every reader sees them. Used by `config list` to enumerate
-    /// the file without reparsing it and duplicating the comment-handling
-    /// logic, and by callers that merge into a value before [`Self::set`]
-    /// replaces it.
+    /// Return every `key=value` entry in file order, decoded as every reader
+    /// decodes it, with a list setting's `key[]=` lines folded into one
+    /// `key[]` entry. Used by `config list` to enumerate the file, and by
+    /// callers that merge into a value before [`Self::set`] replaces it.
     pub fn entries(&self) -> Vec<(String, String)> {
-        aube_settings::values::fold_npmrc_lists(
-            self.lines
-                .iter()
-                .filter_map(|line| match line {
-                    Line::Entry { key, value } => Some((
-                        key.clone(),
-                        aube_registry::config::strip_matched_quotes(value).to_string(),
-                    )),
-                    Line::Raw(_) => None,
-                })
-                .collect(),
-        )
+        aube_settings::values::fold_npmrc_lists(aube_npmrc::entries(&self.render()))
+    }
+
+    fn render(&self) -> String {
+        let mut out = String::new();
+        for line in &self.lines {
+            out.push_str(line.text());
+            out.push('\n');
+        }
+        out
     }
 
     /// Remove all entries matching `key`, its `key[]=` list lines included.
@@ -143,20 +156,7 @@ impl NpmrcEdit {
                 .map_err(|refusal| miette!("{refusal}"))?;
         }
         let write_path = symlink_target_or_self(path).into_diagnostic()?;
-        let mut out = String::new();
-        for line in &self.lines {
-            match line {
-                Line::Raw(s) => out.push_str(s),
-                Line::Entry { key, value } => {
-                    out.push_str(key);
-                    out.push('=');
-                    out.push_str(value);
-                }
-            }
-            out.push('\n');
-        }
-
-        aube_util::fs_atomic::atomic_write(&write_path, out.as_bytes())
+        aube_util::fs_atomic::atomic_write(&write_path, self.render().as_bytes())
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to write {}", write_path.display()))?;
         // .npmrc commonly holds _authToken values. Default umask
@@ -292,6 +292,44 @@ mod tests {
         );
         assert!(edit.remove("ca"));
         assert_eq!(edit.entries().len(), 1);
+    }
+
+    #[test]
+    fn a_set_value_reads_back_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".npmrc");
+        std::fs::write(&path, "tag=a # note\nflag\n").unwrap();
+
+        let mut edit = NpmrcEdit::load(&path).unwrap();
+        assert!(edit.remove("flag"));
+        edit.set("registry", "https://r.example.com/#frag;x");
+        edit.set("_auth", "dXNlcjpwYXNz==");
+        edit.save(&path).unwrap();
+
+        let reread = NpmrcEdit::load(&path).unwrap().entries();
+        let pairs = [
+            ("tag", "a"),
+            ("registry", "https://r.example.com/#frag;x"),
+            ("_auth", "dXNlcjpwYXNz=="),
+        ];
+        assert_eq!(reread, pairs.map(|(k, v)| (k.to_string(), v.to_string())));
+    }
+
+    #[test]
+    fn a_setting_is_written_above_a_section_and_the_section_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".npmrc");
+        std::fs::write(&path, "registry=https://a.example/\n[meta]\nregistry=x\n").unwrap();
+
+        let mut edit = NpmrcEdit::load(&path).unwrap();
+        edit.set("registry", "https://b.example/");
+        edit.set_list("ca", &["pem".to_string()]);
+        edit.save(&path).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "registry=https://b.example/\nca[]=pem\n[meta]\nregistry=x\n"
+        );
     }
 
     #[test]

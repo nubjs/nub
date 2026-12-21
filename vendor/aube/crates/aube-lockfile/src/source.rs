@@ -174,6 +174,29 @@ impl LocalSource {
         matches!(self, LocalSource::Git(_) | LocalSource::RemoteTarball(_))
     }
 
+    /// The repository a package is checked out from and built by its own
+    /// `prepare`: a git dependency, or a hosted one recorded as its codeload
+    /// archive. Its key names a commit, which imports with or without the
+    /// output of that `prepare`, so the key vouches for nothing on disk.
+    /// Fetch, the install state and both linkers decide by this one answer.
+    pub fn git_prepared_source(&self) -> Option<std::borrow::Cow<'_, GitSource>> {
+        match self {
+            LocalSource::Git(git) => Some(std::borrow::Cow::Borrowed(git)),
+            LocalSource::RemoteTarball(tarball) => {
+                tarball.as_hosted_git_source().map(std::borrow::Cow::Owned)
+            }
+            LocalSource::Directory(_)
+            | LocalSource::Tarball(_)
+            | LocalSource::Link(_)
+            | LocalSource::Portal(_)
+            | LocalSource::Exec(_) => None,
+        }
+    }
+
+    pub fn is_git_prepared(&self) -> bool {
+        self.git_prepared_source().is_some()
+    }
+
     /// The path as a POSIX-style string with forward-slash separators.
     /// `Path::display()` and `to_string_lossy()` honor the host's
     /// separator (backslash on Windows), which would make `dep_path`
@@ -1257,6 +1280,27 @@ mod tests {
                 "{url} must not be treated as a hosted git tarball",
             );
         }
+    }
+
+    #[test]
+    fn a_hosted_git_archive_is_git_prepared_and_a_plain_tarball_is_not() {
+        let tarball = |url: &str| {
+            LocalSource::RemoteTarball(RemoteTarballSource {
+                url: url.to_string(),
+                integrity: String::new(),
+                git_hosted: false,
+            })
+        };
+        let sha = "1c6264b795492e8fdecbc82cb8802fcfbfc08d26";
+        let archive = tarball(&format!("https://codeload.github.com/o/r/tar.gz/{sha}"));
+        assert_eq!(
+            archive
+                .git_prepared_source()
+                .map(|git| git.resolved.clone()),
+            Some(sha.to_string())
+        );
+        assert!(!tarball("https://example.com/r.tgz").is_git_prepared());
+        assert!(!LocalSource::Directory("r".into()).is_git_prepared());
     }
 
     #[test]

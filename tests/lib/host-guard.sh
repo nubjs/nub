@@ -87,6 +87,11 @@ sandbox_user_env() {
     exit 2
   fi
   mkdir -p "$root/home" || exit 2
+  # The env names the physical root: tools compare paths after resolving symlinks
+  # (Node realpaths a script before Yarn PnP looks up its owner), and macOS's temp
+  # dir sits behind /var -> /private/var.
+  root="$(nub_host_physical_dir "$root")"
+  [ -n "$root" ] || exit 2
   export __NUB_SANDBOX_ROOT="$root"
 
   # cargo and rustup locate themselves from HOME; pin them before it moves.

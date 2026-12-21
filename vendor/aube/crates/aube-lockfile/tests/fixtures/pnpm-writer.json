@@ -1,0 +1,110 @@
+{
+  "lockfileVersion": "9.0",
+  "settings": {
+    "autoInstallPeers": true,
+    "excludeLinksFromLockfile": false
+  },
+  "catalogs": {
+    "default": {
+      "esbuild": {
+        "specifier": "^0.27.0",
+        "version": "0.27.7"
+      }
+    },
+    "evens": {
+      "is-even": {
+        "specifier": "^1.0.0",
+        "version": "1.0.0"
+      }
+    }
+  },
+  "ignoredOptionalDependencies": [
+    "fsevents"
+  ],
+  "importers": {
+    ".": {
+      "dependencies": {
+        "esbuild": {
+          "specifier": "catalog:",
+          "version": "0.27.7"
+        },
+        "os": {
+          "specifier": "^0.1.2",
+          "version": "0.1.2"
+        }
+      }
+    },
+    "packages/a": {}
+  },
+  "packages": {
+    "@rollup/rollup-darwin-arm64@4.61.0": {
+      "resolution": {
+        "integrity": "sha512-aaa=="
+      },
+      "engines": {
+        "node": "^18.0.0, ^20.0.0 || >=22",
+        "npm": ">=8"
+      },
+      "cpu": [
+        "arm64"
+      ],
+      "os": [
+        "darwin",
+        "!win32"
+      ],
+      "libc": [
+        "glibc"
+      ],
+      "deprecated": "Renamed:\n- use @rollup/core\n\nengines:\n  node: 18",
+      "hasBin": true
+    },
+    "node@runtime:24.4.1": {
+      "resolution": {
+        "type": "variations",
+        "variants": [
+          {
+            "resolution": {
+              "archive": "tarball",
+              "type": "binary"
+            },
+            "targets": [
+              {
+                "cpu": "arm64",
+                "os": "darwin"
+              },
+              {
+                "cpu": "x64",
+                "libc": "musl",
+                "os": "linux"
+              }
+            ]
+          }
+        ]
+      },
+      "version": "24.4.1"
+    }
+  },
+  "snapshots": {
+    "@typescript-eslint/eslint-plugin@7.18.0(@typescript-eslint/parser@7.18.0(eslint@8.57.1)(typescript@5.6.3))(eslint@8.57.1)(typescript@5.6.3)": {
+      "dependencies": {
+        "@types/estree": "1.0.9"
+      },
+      "optionalDependencies": {
+        "typescript": "5.6.3"
+      },
+      "transitivePeerDependencies": [
+        "supports-color"
+      ]
+    },
+    "@typescript-eslint/eslint-plugin@7.18.0(@typescript-eslint/parser@7.18.0(eslint@8.57.1)(typescript@5.6.3))(eslint@8.57.1)(typescript@5.6.3)(a@1.0.0)": {
+      "optional": true
+    },
+    "@typescript-eslint/eslint-plugin@7.18.0(@typescript-eslint/parser@7.18.0(eslint@8.57.1)(typescript@5.6.3))(eslint@8.57.1)(typescript@5.6.3)(b@1.0.0)": {},
+    "a@1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111": {
+      "optional": true,
+      "dependencies": {
+        "b": "1.0.0"
+      }
+    }
+  }
+}

@@ -1,7 +1,7 @@
 use super::berry::{
     PatchSelector, parse_berry_spec, patch_protocol_path, range_has_protocol, split_berry_header,
 };
-use super::classic::{parse_npm_alias_real_name, parse_spec_name};
+use super::classic::{parse_npm_alias_real_name, parse_spec_name, resolved_sha1_integrity};
 use super::*;
 use crate::{DepType, LocalSource, LockedPackage};
 use proptest::prelude::*;
@@ -83,6 +83,78 @@ bar@^2.0.0:
     assert_eq!(root.len(), 1);
     assert_eq!(root[0].name, "foo");
     assert_eq!(root[0].dep_path, "foo@1.2.3");
+}
+
+/// Lockfiles written before Yarn 1.10 have no `integrity`; Yarn 1 verifies such
+/// a tarball against the SHA-1 after `#` in `resolved`.
+#[test]
+fn a_classic_entry_without_integrity_is_verified_by_its_resolved_sha1() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"# yarn lockfile v1
+
+foo@^1.0.0:
+  version "1.0.0"
+  resolved "https://example.com/foo-1.0.0.tgz#0123456789abcdef0123456789abcdef01234567"
+
+bar@^1.0.0:
+  version "1.0.0"
+  resolved "https://example.com/bar-1.0.0.tgz#0123456789abcdef0123456789abcdef01234567"
+  integrity sha512-bar
+"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let manifest = make_manifest(&[("foo", "^1.0.0"), ("bar", "^1.0.0")], &[]);
+    let graph = parse(tmp.path(), &manifest).unwrap();
+
+    assert_eq!(
+        graph.packages["foo@1.0.0"].integrity.as_deref(),
+        Some("sha1-ASNFZ4mrze8BI0VniavN7wEjRWc=")
+    );
+    assert_eq!(
+        graph.packages["bar@1.0.0"].integrity.as_deref(),
+        Some("sha512-bar")
+    );
+}
+
+/// A `resolved` fragment that is not 40 hex digits: one short or long, or one
+/// with a character that is not a hex digit, ASCII or otherwise.
+fn malformed_sha1_fragment() -> impl Strategy<Value = String> {
+    prop_oneof![
+        "[0-9a-fA-F]{0,39}",
+        "[0-9a-fA-F]{41,60}",
+        ("[0-9a-fA-F]{0,39}", "[^0-9a-fA-F#]", "[0-9a-fA-F]{0,39}")
+            .prop_map(|(head, odd, tail)| format!("{head}{odd}{tail}")),
+    ]
+}
+
+proptest! {
+    /// Any 40-digit fragment, in either case, stands for the SHA-1 it spells.
+    #[test]
+    fn a_resolved_sha1_fragment_reads_as_its_digest(
+        digest in prop::array::uniform20(any::<u8>()),
+        upper in prop::collection::vec(any::<bool>(), 40),
+        url in "https://[a-z]{1,8}\\.example/[a-z/-]{0,20}\\.tgz",
+    ) {
+        use base64::Engine;
+        let hex: String = digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            .chars()
+            .zip(&upper)
+            .map(|(c, &up)| if up { c.to_ascii_uppercase() } else { c })
+            .collect();
+        let sri = format!("sha1-{}", base64::engine::general_purpose::STANDARD.encode(digest));
+        prop_assert_eq!(resolved_sha1_integrity(&format!("{url}#{hex}")), Some(sri));
+    }
+
+    /// Any other fragment, or none, stands for no digest, and never panics.
+    #[test]
+    fn a_malformed_resolved_fragment_reads_as_no_digest(fragment in malformed_sha1_fragment()) {
+        let after_hash = format!("https://r.example/p.tgz#{fragment}");
+        prop_assert_eq!(resolved_sha1_integrity(&after_hash), None);
+        let no_hash = format!("https://r.example/p-{fragment}.tgz");
+        prop_assert_eq!(resolved_sha1_integrity(&no_hash), None);
+    }
 }
 
 #[test]
@@ -167,12 +239,12 @@ fn test_parse_scoped_and_multi_spec() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let content = r#"# yarn lockfile v1
 
-"@scope/pkg@^1.0.0", "@scope/pkg@^1.1.0":
+"@scope/pkg@>=1.0.0, <2.0.0", "@scope/pkg@^1.1.0":
   version "1.1.0"
   integrity sha512-zzz
 "#;
     std::fs::write(tmp.path(), content).unwrap();
-    let manifest = make_manifest(&[("@scope/pkg", "^1.0.0")], &[]);
+    let manifest = make_manifest(&[("@scope/pkg", ">=1.0.0, <2.0.0")], &[]);
     let graph = parse(tmp.path(), &manifest).unwrap();
 
     assert!(graph.packages.contains_key("@scope/pkg@1.1.0"));
@@ -355,6 +427,50 @@ fn test_parse_npm_protocol_alias_canonical_spec_first() {
         aliased.alias_of.as_deref(),
         Some("@docusaurus/react-loadable")
     );
+}
+
+/// Yarn 1 merges an npm alias into the block of the package it names, in
+/// either order (angular-cli 17 and typescript-eslint v6 have both). An edge on
+/// either name resolves to a package of that name.
+#[test]
+fn classic_block_merging_an_alias_into_its_target_keys_each_name() {
+    for header in [
+        r#""string-width-cjs@npm:string-width@^4.2.0", string-width@^4.1.0:"#,
+        r#"string-width@^4.1.0, "string-width-cjs@npm:string-width@^4.2.0":"#,
+    ] {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let content = format!(
+            r#"# yarn lockfile v1
+
+"@isaacs/cliui@8.0.2":
+  version "8.0.2"
+  dependencies:
+    string-width "^4.1.0"
+    string-width-cjs "npm:string-width@^4.2.0"
+
+{header}
+  version "4.2.3"
+  integrity sha512-ccc
+"#
+        );
+        std::fs::write(tmp.path(), content).unwrap();
+        let manifest = make_manifest(&[("@isaacs/cliui", "8.0.2")], &[]);
+        let graph = parse(tmp.path(), &manifest).unwrap();
+
+        let cliui = &graph.packages["@isaacs/cliui@8.0.2"];
+        for name in ["string-width", "string-width-cjs"] {
+            assert_eq!(
+                cliui.dependencies.get(name).map(String::as_str),
+                Some("4.2.3"),
+                "{name} under {header}"
+            );
+        }
+        let real = &graph.packages["string-width@4.2.3"];
+        assert_eq!(real.alias_of, None, "{header}");
+        let alias = &graph.packages["string-width-cjs@4.2.3"];
+        assert_eq!(alias.name, "string-width-cjs", "{header}");
+        assert_eq!(alias.registry_name(), "string-width", "{header}");
+    }
 }
 
 #[test]
@@ -562,6 +678,10 @@ fn test_split_berry_header() {
     );
     let single = split_berry_header("foo@npm:1.0.0");
     assert_eq!(single, vec!["foo@npm:1.0.0".to_string()]);
+    assert_eq!(
+        split_berry_header("p-limit@npm:^3.0.2, p-limit@npm:^3.1.0 "),
+        ["p-limit@npm:^3.0.2", "p-limit@npm:^3.1.0 "]
+    );
 }
 
 #[test]
@@ -2417,42 +2537,123 @@ fn test_parse_berry_unquoted_numeric_version() {
     assert_eq!(graph.packages["two-part@1.0"].version, "1.0");
 }
 
-/// Same scalar hazard applies to dependency values:
-/// `peerDependencies: { foo: 5 }` writes a YAML number, and
-/// boolean-looking tags or ranges can parse as booleans. The parser
-/// routes dep values through `yaml_scalar_as_string` so a future
-/// regression shows up as a missing peer edge rather than a parse
-/// error.
+/// The same edges as yarn 2 and 3 write them, with no `npm:` and no quotes, and
+/// as yarn 4 does. An unquoted `1.10` is a range, not the number 1.1.
 #[test]
-fn test_parse_berry_typed_dep_values() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let content = r#"__metadata:
-  version: 8
-  cacheKey: 10c0
+fn berry_resolves_a_packages_dependencies_as_every_major_writes_them() {
+    let bare = "    leaf: 1.10\n    \"@s/leaf\": ^2.0.0\n    alias: \"npm:leaf@^2\"\n    spaced: \"^3.1.0 \"\n";
+    let with_protocol = "    leaf: \"npm:1.10\"\n    \"@s/leaf\": \"npm:^2.0.0\"\n    alias: \"npm:leaf@^2\"\n    spaced: \"npm:^3.1.0 \"\n";
+    for (meta, edges) in [(4, bare), (6, bare), (8, with_protocol)] {
+        let block = |header: &str, name: &str, version: &str| {
+            format!("\"{header}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n")
+        };
+        let lock = format!(
+            "__metadata:\n  version: {meta}\n\n{}{}{}{}{}  dependencies:\n{edges}",
+            block("leaf@npm:1.10", "leaf", "1.10.7"),
+            block("alias@npm:leaf@^2", "leaf", "2.0.0"),
+            block("@s/leaf@npm:^2.0.0", "@s/leaf", "2.1.0"),
+            // A published manifest's trailing space survives into the lockfile.
+            block("spaced@npm:^3.0.2, spaced@npm:^3.1.0 ", "spaced", "3.1.0"),
+            block("parent@npm:1.0.0", "parent", "1.0.0"),
+        );
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), lock).unwrap();
+        let graph = parse(tmp.path(), &make_manifest(&[("parent", "1.0.0")], &[])).unwrap();
+        let deps = &graph.packages["parent@1.0.0"].dependencies;
+        let deps: Vec<_> = deps.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        assert_eq!(
+            deps,
+            [
+                ("@s/leaf", "2.1.0"),
+                ("alias", "2.0.0"),
+                ("leaf", "1.10.7"),
+                ("spaced", "3.1.0")
+            ],
+            "lockfile version {meta}"
+        );
+        assert_eq!(
+            graph.check_required_entries(crate::LockfileKind::YarnBerry),
+            crate::DriftStatus::Fresh
+        );
+    }
+}
 
-"foo@npm:^1.0.0":
-  version: 1.0.0
-  resolution: "foo@npm:1.0.0"
-  peerDependencies:
-    numeric-peer: 5
-    bool-peer: true
-  languageName: node
-  linkType: hard
-"#;
-    std::fs::write(tmp.path(), content).unwrap();
-    let manifest = make_manifest(&[], &[]);
-    let graph = parse(tmp.path(), &manifest).unwrap();
-    let foo = &graph.packages["foo@1.0.0"];
-    assert_eq!(
-        foo.peer_dependencies
-            .get("numeric-peer")
-            .map(String::as_str),
-        Some("5")
+/// Yarn writes a header of any length; YAML limits an implicit key to 1024
+/// characters. A comment that long is not a header.
+#[test]
+fn berry_reads_a_header_longer_than_a_yaml_key() {
+    let header = (0..40)
+        .map(|i| format!("resolve@patch:resolve@^1.{i}.0#~builtin<compat/resolve>"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(header.len() > 1024);
+    let comment = format!("# {header}:\n");
+    let lock = format!(
+        "{comment}{comment}__metadata:\n  version: 6\n\n\"{header}\":\n  version: 1.22.0\n  resolution: \"resolve@patch:resolve@npm%3A1.22.0#~builtin<compat/resolve>::version=1.22.0&hash=07638b\"\n\n\"resolve@npm:^1.20.0\":\n  version: 1.22.0\n  resolution: \"resolve@npm:1.22.0\"\n"
     );
-    assert_eq!(
-        foo.peer_dependencies.get("bool-peer").map(String::as_str),
-        Some("true")
-    );
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), lock).unwrap();
+    let graph = parse(tmp.path(), &make_manifest(&[("resolve", "^1.20.0")], &[])).unwrap();
+    assert!(graph.packages.contains_key("resolve@1.22.0"));
+}
+
+/// A dependency the lockfile states and has no entry for stays in the graph, so
+/// the shared check can name it. An optional one is allowed to be absent.
+#[test]
+fn a_required_dependency_with_no_entry_is_reported_for_either_format() {
+    let classic = "parent@1.0.0:\n  version \"1.0.0\"\n  dependencies:\n    gone \"^2.0.0\"\n  optionalDependencies:\n    absent \"1.0.0\"\n";
+    let berry = "__metadata:\n  version: 6\n\n\"parent@npm:1.0.0\":\n  version: 1.0.0\n  resolution: \"parent@npm:1.0.0\"\n  dependencies:\n    absent: 1.0.0\n    gone: ^2.0.0\n  dependenciesMeta:\n    absent:\n      optional: true\n";
+    for lock in [classic, berry] {
+        let read = |lock: &str| {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(tmp.path(), lock).unwrap();
+            let graph = parse(tmp.path(), &make_manifest(&[("parent", "1.0.0")], &[])).unwrap();
+            graph.check_required_entries(crate::LockfileKind::Yarn)
+        };
+        let crate::DriftStatus::Stale { reason } = read(lock) else {
+            panic!("the missing entry went unreported:\n{lock}");
+        };
+        assert!(
+            reason.contains("parent@1.0.0") && reason.contains("gone@^2.0.0"),
+            "{reason}"
+        );
+        let without = lock
+            .replace("    gone \"^2.0.0\"\n", "")
+            .replace("    gone: ^2.0.0\n", "");
+        assert_eq!(
+            read(&without),
+            crate::DriftStatus::Fresh,
+            "only `gone` is missing"
+        );
+    }
+}
+
+/// A published package that depends on one of the project's own workspaces gets
+/// that folder, as yarn gives it: classic locks nothing for the pair, and berry
+/// puts the range on the workspace's header.
+#[test]
+fn a_packages_dependency_on_a_workspace_is_a_link_to_it() {
+    let classic = "parent@1.0.0:\n  version \"1.0.0\"\n  dependencies:\n    member \"^1.0.0\"\n";
+    let berry = "__metadata:\n  version: 6\n\n\"member@^1.0.0, member@workspace:pkgs/member\":\n  version: 0.0.0-use.local\n  resolution: \"member@workspace:pkgs/member\"\n\n\"parent@npm:1.0.0\":\n  version: 1.0.0\n  resolution: \"parent@npm:1.0.0\"\n  dependencies:\n    member: ^1.0.0\n";
+    for lock in [classic, berry] {
+        let root = tempfile::tempdir().unwrap();
+        let member = root.path().join("pkgs/member");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"member","version":"1.2.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("yarn.lock"), lock).unwrap();
+        let mut manifest = make_manifest(&[("parent", "1.0.0")], &[]);
+        manifest.workspaces = serde_json::from_str(r#"["pkgs/*"]"#).unwrap();
+        let graph = parse(&root.path().join("yarn.lock"), &manifest).unwrap();
+        let tail = &graph.packages["parent@1.0.0"].dependencies["member"];
+        assert_eq!(
+            graph.packages[&format!("member@{tail}")].local_source,
+            Some(LocalSource::Link(PathBuf::from("pkgs/member"))),
+        );
+    }
 }
 
 /// Berry's `https:` tarball protocol and `git+ssh:` / `git:`
@@ -3858,4 +4059,164 @@ fn test_berry_member_links_workspace_sibling() {
             "{name} must convert to {entry:?}:\n{written}"
         );
     }
+}
+
+/// A workspace member's own required peers link to what the install holds: a
+/// workspace in range, else the root's copy, else the newest version in range
+/// that the declared graph reaches. An optional peer, one nothing satisfies,
+/// or one only a leftover entry nothing requests satisfies, stays out.
+#[test]
+fn a_members_own_peers_link_to_what_the_install_holds() {
+    let classic = "# yarn lockfile v1\n\nhub@^1.0.0:\n  version \"1.0.0\"\n  dependencies:\n    leaf \"^1.2.0\"\n\nleaf@~1.0.0:\n  version \"1.0.0\"\n\nleaf@^1.2.0:\n  version \"1.5.0\"\n\nrooted@1.1.0:\n  version \"1.1.0\"\n  dependencies:\n    leaf \"~1.0.0\"\n\nrooted@^1.5.0:\n  version \"1.9.0\"\n\nopt@^1.0.0:\n  version \"1.0.0\"\n\nleftover@^1.0.0:\n  version \"1.0.0\"\n";
+    let berry = "__metadata:\n  version: 6\n\n\"hub@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"hub@npm:1.0.0\"\n  dependencies:\n    leaf: ^1.2.0\n\n\"leaf@npm:~1.0.0\":\n  version: 1.0.0\n  resolution: \"leaf@npm:1.0.0\"\n\n\"leaf@npm:^1.2.0\":\n  version: 1.5.0\n  resolution: \"leaf@npm:1.5.0\"\n\n\"rooted@npm:1.1.0\":\n  version: 1.1.0\n  resolution: \"rooted@npm:1.1.0\"\n  dependencies:\n    leaf: ~1.0.0\n\n\"rooted@npm:^1.5.0\":\n  version: 1.9.0\n  resolution: \"rooted@npm:1.9.0\"\n\n\"opt@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"opt@npm:1.0.0\"\n\n\"leftover@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"leftover@npm:1.0.0\"\n";
+    for (lock, records_specifier) in [(classic, true), (berry, false)] {
+        let root = tempfile::tempdir().unwrap();
+        for (dir, body) in [
+            (
+                "pkgs/app",
+                r#"{"name":"app","version":"1.0.0","peerDependencies":{"utils":"^1.0.0","leaf":"^1.0.0","rooted":"^1.0.0","opt":"^1.0.0","absent":"^1.0.0","leftover":"^1.0.0"},"peerDependenciesMeta":{"opt":{"optional":true}}}"#,
+            ),
+            ("pkgs/utils", r#"{"name":"utils","version":"1.0.0"}"#),
+        ] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+            std::fs::write(root.path().join(dir).join("package.json"), body).unwrap();
+        }
+        std::fs::write(root.path().join("yarn.lock"), lock).unwrap();
+        let mut manifest = make_manifest(&[("rooted", "1.1.0"), ("hub", "^1.0.0")], &[]);
+        manifest.workspaces = serde_json::from_str(r#"["pkgs/*"]"#).unwrap();
+        let graph = parse(&root.path().join("yarn.lock"), &manifest).unwrap();
+
+        let peers: Vec<(&str, &str, Option<&str>)> = graph.importers["pkgs/app"]
+            .iter()
+            .map(|d| (d.name.as_str(), d.dep_path.as_str(), d.specifier.as_deref()))
+            .collect();
+        let range = |r| records_specifier.then_some(r);
+        assert_eq!(
+            peers,
+            [
+                ("leaf", "leaf@1.5.0", range("^1.0.0")),
+                ("rooted", "rooted@1.1.0", range("^1.0.0")),
+                ("utils", "utils@1.0.0", range("^1.0.0")),
+            ],
+            "{}",
+            if records_specifier {
+                "classic"
+            } else {
+                "berry"
+            }
+        );
+    }
+}
+
+/// Yarn 1 keeps a name declared in several sections once: in the first of
+/// `optionalDependencies`, `dependencies` and `devDependencies`, under the
+/// first range that is neither empty nor `*`. typescript-eslint v6's
+/// website-eslint declares `@typescript-eslint/types` as 6.0.0 and as a
+/// 5.62.0 dev dependency, and its yarn.lock has no 5.62.0.
+#[test]
+fn a_classic_manifest_keeps_a_repeated_dependency_in_one_section() {
+    let root = tempfile::tempdir().unwrap();
+    for (dir, body) in [
+        (
+            "pkgs/site",
+            r#"{"name":"site","version":"1.0.0","dependencies":{"types":"6.0.0","both":"^1.0.0","star":"*"},"devDependencies":{"types":"5.62.0","star":"^1.0.0"},"optionalDependencies":{"both":"^1.0.0"}}"#,
+        ),
+        ("pkgs/types", r#"{"name":"types","version":"6.0.0"}"#),
+    ] {
+        std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        std::fs::write(root.path().join(dir).join("package.json"), body).unwrap();
+    }
+    std::fs::write(
+        root.path().join("yarn.lock"),
+        "# yarn lockfile v1\n\nboth@^1.0.0:\n  version \"1.0.0\"\n\nstar@^1.0.0:\n  version \"1.2.0\"\n",
+    )
+    .unwrap();
+    let mut manifest = make_manifest(&[], &[]);
+    manifest.workspaces = serde_json::from_str(r#"["pkgs/*"]"#).unwrap();
+    let graph = parse(&root.path().join("yarn.lock"), &manifest).unwrap();
+
+    let mut rows: Vec<(&str, &str, DepType, Option<&str>)> = graph.importers["pkgs/site"]
+        .iter()
+        .map(|d| {
+            (
+                d.name.as_str(),
+                d.dep_path.as_str(),
+                d.dep_type,
+                d.specifier.as_deref(),
+            )
+        })
+        .collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            ("both", "both@1.0.0", DepType::Optional, Some("^1.0.0")),
+            ("star", "star@1.2.0", DepType::Production, Some("^1.0.0")),
+            ("types", "types@6.0.0", DepType::Production, Some("6.0.0")),
+        ]
+    );
+    let mut manifests = vec![(".".to_string(), manifest.clone())];
+    for member in ["pkgs/site", "pkgs/types"] {
+        let path = root.path().join(member).join("package.json");
+        let member_manifest = aube_manifest::PackageJson::from_path(&path).unwrap();
+        manifests.push((member.to_string(), member_manifest));
+    }
+    assert_eq!(
+        graph.check_drift_workspace_for_kind(
+            &manifests,
+            &BTreeMap::new(),
+            &[],
+            &BTreeMap::new(),
+            true,
+            crate::LockfileKind::Yarn,
+        ),
+        crate::DriftStatus::Fresh
+    );
+}
+
+/// A `resolutions` entry that sends a package to a local folder: Yarn 1
+/// records the dependency's own pattern with `version "0.0.0"` and no
+/// `resolved`, beside the folder's block (typescript-eslint v6 sends its
+/// `@swc/core-*` platform packages to `link:./tools/dummypkg`).
+#[test]
+fn a_classic_resolution_to_a_local_folder_links_the_folder() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"# yarn lockfile v1
+
+"@s/parent@1.0.0":
+  version "1.0.0"
+  resolved "https://registry.example.com/@s/parent/-/parent-1.0.0.tgz"
+  optionalDependencies:
+    "@s/plat" "1.3.55"
+
+"@s/plat@1.3.55":
+  version "0.0.0"
+  uid ""
+
+"@s/plat@link:./tools/dummy":
+  version "0.0.0"
+  uid ""
+"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let mut manifest = make_manifest(&[("@s/parent", "1.0.0")], &[]);
+    manifest.extra.insert(
+        "resolutions".into(),
+        serde_json::json!({ "@s/plat": "link:./tools/dummy" }),
+    );
+    let graph = parse(tmp.path(), &manifest).unwrap();
+
+    let parent = &graph.packages["@s/parent@1.0.0"];
+    let target = format!("@s/plat@{}", parent.optional_dependencies["@s/plat"]);
+    assert_eq!(
+        graph.packages[&target].local_source,
+        Some(LocalSource::Link(PathBuf::from("./tools/dummy")))
+    );
+    assert!(
+        graph
+            .packages
+            .values()
+            .all(|p| p.local_source.is_some() || p.name != "@s/plat"),
+        "no registry @s/plat to fetch: {:?}",
+        graph.packages.keys().collect::<Vec<_>>()
+    );
 }

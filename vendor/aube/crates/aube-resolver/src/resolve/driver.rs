@@ -1027,11 +1027,20 @@ impl<'a> ResolveDriver<'a> {
         // filter on the single name+range match (a vulnerable match is
         // dropped, not skipped past), so look up the first in-range
         // candidate and apply `.filter(..)` to it.
-        let locked_version = self
+        let preferred;
+        let locked_version = match self
             .locked_index
             .find_first_in_range(&task.name, &task.range)
-            .map(|p| p.version.as_str())
-            .filter(|v| !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges));
+        {
+            Some(locked) => Some(locked.version.as_str()),
+            None => {
+                preferred = self
+                    .resolver
+                    .preferred_version(task.registry_name(), &task.range);
+                preferred.as_deref()
+            }
+        }
+        .filter(|v| !is_vulnerable(task.registry_name(), v, &self.resolver.vulnerable_ranges));
 
         // Direct deps in time-based and lowest-direct modes pick the
         // lowest satisfying version; everything else picks highest.
@@ -1787,7 +1796,7 @@ impl<'a> ResolveDriver<'a> {
         // (from lockfile, skipping this code path) also
         // knows to avoid the sibling symlinks — see the
         // `.dependencies` write-through downstream.
-        let bundled_names: FxHashSet<String> = version_meta
+        let bundled_names: Vec<String> = version_meta
             .bundled_dependencies
             .as_ref()
             .map(|b| {
@@ -1814,11 +1823,7 @@ impl<'a> ResolveDriver<'a> {
                 os: version_meta.os.iter().cloned().collect(),
                 cpu: version_meta.cpu.iter().cloned().collect(),
                 libc: version_meta.libc.iter().cloned().collect(),
-                bundled_dependencies: {
-                    let mut v: Vec<String> = bundled_names.iter().cloned().collect();
-                    v.sort();
-                    v
-                },
+                bundled_dependencies: bundled_names.clone(),
                 tarball_url,
                 registry_git_hosted,
                 // Re-derived by finalize_resolved_graph's named-registry pass.
@@ -2019,7 +2024,7 @@ impl<'a> ResolveDriver<'a> {
             |name| {
                 version_meta.dependencies.contains_key(name)
                     || version_meta.optional_dependencies.contains_key(name)
-                    || bundled_names.contains(name)
+                    || bundled_names.iter().any(|bundled| bundled == name)
             },
             &dep_path,
             &child_ancestors,
@@ -2446,11 +2451,7 @@ impl<'a> ResolveDriver<'a> {
                     os: os.clone(),
                     cpu: cpu.clone(),
                     libc: libc.clone(),
-                    bundled_dependencies: {
-                        let mut v = bundled_dependencies;
-                        v.sort();
-                        v
-                    },
+                    bundled_dependencies,
                     declared_dependencies: declared,
                     declared_dependencies_known: true,
                     ..Default::default()
@@ -3110,15 +3111,10 @@ impl<'a> ResolveDriver<'a> {
     /// Returns true when a lockfile entry handled the task (whether
     /// fully resolved or dropped as a platform-mismatched optional).
     async fn try_lockfile_reuse(&mut self, task: &mut ResolveTask) -> Result<bool, Error> {
-        let Some(locked_pkg) = self.importer_pin(task).or_else(|| {
-            self.locked_index.find_satisfying(
-                &task.name,
-                &task.range,
-                task.registry_name(),
-                task.is_root || task.real_name.is_some(),
-                &self.resolver.vulnerable_ranges,
-            )
-        }) else {
+        let Some(locked_pkg) = self
+            .importer_pin(task)
+            .or_else(|| self.locked_for_range(task))
+        else {
             return Ok(false);
         };
         // Drop optional deps whose platform constraints don't match
@@ -3416,9 +3412,6 @@ impl<'a> ResolveDriver<'a> {
         Ok(true)
     }
 
-    /// The package the existing lockfile binds this importer's direct
-    /// dependency to, when it still satisfies the range. `None` unless
-    /// [`keep_importer_pins`](crate::Resolver::with_keep_importer_pins) is on.
     /// The peers `name@version` names only in `peerDependenciesMeta`, read from
     /// its packument after the package extensions and `readPackage` hook a fresh
     /// resolve applies. Empty when the version cannot be had, which leaves each
@@ -3463,8 +3456,14 @@ impl<'a> ResolveDriver<'a> {
             .collect())
     }
 
+    /// The package the existing lockfile binds this importer's direct
+    /// dependency to, when it still satisfies the range. An edit elsewhere in
+    /// the manifest leaves that binding where it was, as pnpm and Bun do;
+    /// without it a direct dependency would take whichever locked version of
+    /// its name a lookup by range finds, which can be a copy another importer
+    /// pinned.
     fn importer_pin(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
-        if !task.is_root || !self.resolver.keep_importer_pins {
+        if !task.is_root {
             return None;
         }
         let graph = self.existing?;
@@ -3509,8 +3508,62 @@ impl<'a> ResolveDriver<'a> {
         }) else {
             return false;
         };
+        // The highest version the lockfile holds for the range outranks
+        // whichever one this resolve settled first, so the lockfile reuse that
+        // follows binds the task to it. Under a Yarn dedupe the highest version
+        // the lockfile held does, for the pick.
+        if pin.is_none() {
+            if self.resolver.highest_locked_version
+                && self
+                    .locked_for_range(task)
+                    .is_some_and(|locked| locked.version != matched_ver)
+            {
+                return false;
+            }
+            let registry_name = task.registry_name();
+            if self.resolver.highest_preferred_version
+                && self
+                    .resolver
+                    .preferred_version(registry_name, &task.range)
+                    .is_some_and(|preferred| {
+                        preferred != matched_ver
+                            && !is_vulnerable(
+                                registry_name,
+                                &preferred,
+                                &self.resolver.vulnerable_ranges,
+                            )
+                    })
+            {
+                return false;
+            }
+        }
         self.link_to_existing_version(task, &matched_ver);
         true
+    }
+
+    /// The locked package a task without an importer pin reuses: the first
+    /// satisfying one in dep-path order, or the highest under
+    /// [`Resolver::with_highest_locked_version`](crate::Resolver::with_highest_locked_version).
+    fn locked_for_range(&self, task: &ResolveTask) -> Option<&'a LockedPackage> {
+        let exact_identity = task.is_root || task.real_name.is_some();
+        let (name, range, vulnerable) = (&task.name, &task.range, &self.resolver.vulnerable_ranges);
+        if self.resolver.highest_locked_version {
+            self.locked_index.find_highest_satisfying(
+                name,
+                range,
+                task.registry_name(),
+                exact_identity,
+                vulnerable,
+            )
+        } else {
+            self.locked_index.find_satisfying(
+                name,
+                range,
+                task.registry_name(),
+                exact_identity,
+                vulnerable,
+            )
+        }
     }
 
     /// Bind a parked auto-installed peer to the HIGHEST already-resolved

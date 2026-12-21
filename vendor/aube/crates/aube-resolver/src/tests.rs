@@ -9827,6 +9827,26 @@ async fn optional_dep_with_both_fetches_in_flight() {
     server.abort();
 }
 
+/// A client for a registry nothing listens on. An optional edge whose exact
+/// version the cache lacks is fetched before it is skipped, and with the
+/// default retries each refused request sits through about 70 seconds of
+/// backoff, so the client makes one attempt.
+fn unreachable_registry() -> Arc<aube_registry::client::RegistryClient> {
+    use aube_registry::config::{FetchPolicy, NpmConfig, normalize_registry_url_pub};
+    Arc::new(
+        aube_registry::client::RegistryClient::from_config_with_policy(
+            NpmConfig {
+                registry: normalize_registry_url_pub("http://127.0.0.1:1/"),
+                ..Default::default()
+            },
+            FetchPolicy {
+                retries: 0,
+                ..Default::default()
+            },
+        ),
+    )
+}
+
 /// A registry that carries the package but not the requested version —
 /// a mirror holding only the platform bindings its own users have pulled
 /// — must not fail the install when the dep is optional. Reported as
@@ -9836,9 +9856,7 @@ async fn optional_dep_with_both_fetches_in_flight() {
 /// the platform filter was about to drop it.
 #[tokio::test]
 async fn optional_dep_with_no_matching_version_is_skipped() {
-    let client = Arc::new(aube_registry::client::RegistryClient::new(
-        "http://127.0.0.1:1/",
-    ));
+    let client = unreachable_registry();
     let mut resolver = Resolver::new(client);
     resolver.cache.insert(
         "p-map".to_string(),
@@ -9873,9 +9891,7 @@ async fn optional_dep_with_no_matching_version_is_skipped() {
 /// parsed, so this pins the resolver's own rule, not just the parser's.
 #[tokio::test]
 async fn transitive_dep_listed_in_both_maps_is_optional() {
-    let client = Arc::new(aube_registry::client::RegistryClient::new(
-        "http://127.0.0.1:1/",
-    ));
+    let client = unreachable_registry();
     let mut resolver = Resolver::new(client);
     let mut parent = make_packument("tsc-like", &["1.0.0"], "1.0.0");
     let meta = parent.versions.get_mut("1.0.0").unwrap();
@@ -9921,9 +9937,7 @@ async fn transitive_dep_listed_in_both_maps_is_optional() {
 /// `getWantedDependencies` makes it.
 #[tokio::test]
 async fn root_dep_listed_in_both_maps_is_optional() {
-    let client = Arc::new(aube_registry::client::RegistryClient::new(
-        "http://127.0.0.1:1/",
-    ));
+    let client = unreachable_registry();
     let mut resolver = Resolver::new(client);
     resolver.cache.insert(
         "native-binding".to_string(),
@@ -9976,9 +9990,7 @@ fn no_match_for_a_prerelease_range_lists_prereleases() {
 /// matches nothing is still a hard failure.
 #[tokio::test]
 async fn required_dep_with_no_matching_version_still_fails() {
-    let client = Arc::new(aube_registry::client::RegistryClient::new(
-        "http://127.0.0.1:1/",
-    ));
+    let client = unreachable_registry();
     let mut resolver = Resolver::new(client);
     resolver.cache.insert(
         "native-binding".to_string(),

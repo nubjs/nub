@@ -1,4 +1,5 @@
 use crate::{GitSource, LocalSource, RemoteTarballSource};
+use aube_manifest::BundledDependencies;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -341,6 +342,21 @@ pub(super) struct RawPackageInfo {
     /// entries, where the version lives in the dep-path key itself.
     #[serde(default)]
     pub(super) version: Option<String>,
+    #[serde(default)]
+    pub(super) bundled_dependencies: Option<BundledDependencies>,
+}
+
+impl RawPackageInfo {
+    /// The dependencies this package ships inside its own tarball. Lockfiles
+    /// written before Nub put the list where pnpm does have it on the snapshot.
+    pub(super) fn bundled(info: Option<&Self>, snapshot: Option<&RawSnapshot>) -> Vec<String> {
+        match info.and_then(|info| info.bundled_dependencies.as_ref()) {
+            Some(BundledDependencies::List(names)) => names.clone(),
+            _ => snapshot
+                .and_then(|snapshot| snapshot.bundled_dependencies.clone())
+                .unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

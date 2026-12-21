@@ -2111,6 +2111,42 @@ fn engines_star_values_are_dropped_like_pnpm() {
     );
 }
 
+/// A version range with a comma is one value in a block map and several inside
+/// `{…}`, and a deprecation notice can hold lines that look like YAML. Either
+/// one used to produce a lockfile that no tool could read again (terser@5.3.6).
+#[test]
+fn text_that_looks_like_yaml_survives_a_write() {
+    let deprecated = "Please use:\n- foo\n\nengines:\n  node: 1";
+    let dep_path = "terser@5.3.6".to_string();
+    let pkg = LockedPackage {
+        name: "terser".to_string(),
+        version: "5.3.6".to_string(),
+        integrity: Some("sha512-terser".to_string()),
+        dep_path: dep_path.clone(),
+        engines: BTreeMap::from([
+            ("node".to_string(), "^10.0.0,^11.0.0,>=14.0.0".to_string()),
+            ("npm".to_string(), "6.x, 7.x || [8]".to_string()),
+        ]),
+        os: ["linux, darwin".to_string()].into_iter().collect(),
+        extra_meta: BTreeMap::from([("deprecated".to_string(), deprecated.into())]),
+        ..Default::default()
+    };
+    let graph = LockfileGraph {
+        packages: BTreeMap::from([(dep_path.clone(), pkg.clone())]),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("pnpm-lock.yaml");
+    write(&out, &graph, &PackageJson::default()).unwrap();
+
+    let yaml = std::fs::read_to_string(&out).unwrap();
+    let read = parse(&out).unwrap_or_else(|e| panic!("{e}\n{yaml}"));
+    let read = &read.packages[&dep_path];
+    assert_eq!(read.engines, pkg.engines, "{yaml}");
+    assert_eq!(read.os, pkg.os, "{yaml}");
+    assert_eq!(read.extra_meta["deprecated"], deprecated, "{yaml}");
+}
+
 /// pnpm records the registry `deprecated:` reason on `packages:`
 /// entries, placed after `engines`/`cpu`/`os`/`libc` and before
 /// `hasBin` (verified against pnpm v11 output for `coffee-script` /
@@ -2262,8 +2298,8 @@ fn test_write_prunes_time_to_direct_importer_deps() {
     write(&lockfile_path, &graph, &PackageJson::default()).unwrap();
     let written = std::fs::read_to_string(&lockfile_path).unwrap();
 
-    assert!(written.contains("\n  foo@1.0.0: 2026-01-01T00:00:00.000Z\n"));
-    assert!(!written.contains("\n  bar@2.0.0: 2026-01-02T00:00:00.000Z\n"));
+    assert!(written.contains("\n  foo@1.0.0: '2026-01-01T00:00:00.000Z'\n"));
+    assert!(!written.contains("'2026-01-02T00:00:00.000Z'"));
 }
 
 #[test]
@@ -2308,8 +2344,8 @@ fn test_write_preserves_real_name_time_for_aube_aliases() {
     write(&lockfile_path, &graph, &PackageJson::default()).unwrap();
     let written = std::fs::read_to_string(&lockfile_path).unwrap();
 
-    assert!(written.contains("\n  alias-pkg@1.0.0: 2026-01-01T00:00:00.000Z\n"));
-    assert!(!written.contains("\n  real-pkg@1.0.0: 2026-01-01T00:00:00.000Z\n"));
+    assert!(written.contains("\n  alias-pkg@1.0.0: '2026-01-01T00:00:00.000Z'\n"));
+    assert!(!written.contains("\n  real-pkg@1.0.0: '2026"));
 }
 
 #[test]
@@ -2428,6 +2464,43 @@ fn overrides_round_trip_through_pnpm_lock_yaml() {
     assert_eq!(reparsed.overrides.len(), 2);
     assert_eq!(reparsed.overrides.get("lodash").unwrap(), "4.17.21");
     assert_eq!(reparsed.overrides.get("foo").unwrap(), "npm:bar@^2");
+}
+
+/// pnpm lists a package's bundled dependencies on its `packages:` entry. Nub
+/// links their commands from that list, and used to look for it only on the
+/// snapshot, where its own lockfiles had it.
+#[test]
+fn bundled_dependencies_stay_where_pnpm_puts_them() {
+    let list = "    bundledDependencies:\n      - node-pre-gyp\n      - '@s/a'\n";
+    let lockfile = |package: &str, snapshot: &str| {
+        format!(
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
+             excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n      \
+             grpc:\n        specifier: 1.24.11\n        version: 1.24.11\n\npackages:\n\n  \
+             grpc@1.24.11:\n    resolution: {{integrity: sha512-grpc}}\n{package}\nsnapshots:\n\n  \
+             grpc@1.24.11:{snapshot}\n"
+        )
+    };
+    let current = lockfile(list, " {}");
+    let from_older_nub = lockfile("", &format!("\n{}", list.trim_end()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    for source in [&current, &from_older_nub] {
+        std::fs::write(&path, source).unwrap();
+        let graph = parse(&path).unwrap();
+        assert_eq!(
+            graph.packages["grpc@1.24.11"].bundled_dependencies,
+            ["node-pre-gyp", "@s/a"],
+            "{source}"
+        );
+        write(&path, &graph, &PackageJson::default()).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written == current, "from:\n{source}\nwrote:\n{written}");
+    }
+
+    let everything = current.replace(list, "    bundledDependencies: true\n");
+    std::fs::write(&path, everything).unwrap();
+    parse(&path).expect("pnpm also records `true`");
 }
 
 /// Top-level blocks must follow pnpm's `sortLockfileKeys` ROOT_KEYS
