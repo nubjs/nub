@@ -2278,6 +2278,69 @@ fn bundled_dependencies_are_recorded_on_the_package_entry_as_declared() {
     );
 }
 
+/// pnpm writes every map under the key `resolution` or `engines` in flow
+/// form, so a dependency of either name is a flow map in `importers:` too
+/// (measured, pnpm 9 to 12).
+#[test]
+fn a_dependency_named_engines_or_resolution_is_a_flow_map_as_pnpm_writes_it() {
+    let names = ["engines", "resolution"];
+    let packages = names
+        .iter()
+        .map(|name| {
+            (
+                format!("{name}@1.0.0"),
+                LockedPackage {
+                    name: name.to_string(),
+                    version: "1.0.0".to_string(),
+                    integrity: Some(format!("sha512-{name}")),
+                    dep_path: format!("{name}@1.0.0"),
+                    engines: [("node", ">=4")].into_iter().collect(),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    let deps = names.iter().map(|name| DirectDep {
+        name: name.to_string(),
+        dep_path: format!("{name}@1.0.0"),
+        dep_type: DepType::Production,
+        specifier: Some("^1.0.0".to_string()),
+    });
+    let graph = LockfileGraph {
+        importers: BTreeMap::from([(".".to_string(), deps.collect())]),
+        packages,
+        ..Default::default()
+    };
+    let manifest = PackageJson {
+        name: Some("root".to_string()),
+        dependencies: names
+            .iter()
+            .map(|name| (name.to_string(), "^1.0.0".to_string()))
+            .collect(),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("pnpm-lock.yaml");
+    write(&out, &graph, &manifest).unwrap();
+    let yaml = std::fs::read_to_string(&out).unwrap();
+    for name in names {
+        assert!(
+            yaml.contains(&format!(
+                "      {name}: {{specifier: ^1.0.0, version: 1.0.0}}\n"
+            )),
+            "importer dependency `{name}` is a flow map, as pnpm writes it:\n{yaml}"
+        );
+        assert!(
+            yaml.contains(&format!(
+                "  {name}@1.0.0:\n    resolution: {{integrity: sha512-{name}}}\n    engines: {{node: '>=4'}}\n"
+            )),
+            "the `{name}` package entry keeps flow `resolution` and `engines`:\n{yaml}"
+        );
+    }
+    let reparsed = parse(&out).unwrap();
+    assert_eq!(reparsed.importers["."].len(), 2, "{yaml}");
+}
+
 /// pnpm records the registry `deprecated:` reason on `packages:`
 /// entries, placed after `engines`/`cpu`/`os`/`libc` and before
 /// `hasBin` (verified against pnpm v11 output for `coffee-script` /

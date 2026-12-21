@@ -42,9 +42,11 @@ pub(super) fn reformat_for_pnpm_parity(yaml: &str) -> String {
         let stripped = line.trim_start();
         let indent = line.len() - stripped.len();
         let key = stripped.strip_suffix(':');
-        // `engines` holds whatever the package declared (pnpm 9 to 11),
-        // nested maps such as a cordova plugin's `cordovaDependencies`
-        // included.
+        // pnpm's YAML writer flows every map under these two key names, a
+        // dependency named `engines` or `resolution` in `importers:` or
+        // `catalogs:` included. `engines` holds whatever the package
+        // declared (pnpm 9 to 11), nested maps such as a cordova plugin's
+        // `cordovaDependencies` included.
         if key == Some("engines")
             && let Some((flow, next)) = flow_map(&lines, i + 1, indent + 2)
         {
