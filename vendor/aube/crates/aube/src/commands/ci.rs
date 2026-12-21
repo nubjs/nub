@@ -20,9 +20,9 @@ use super::install;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct CiArgs {
-    /// Skip lifecycle scripts (no-op; aube already skips by default)
-    #[usage(long)]
-    pub ignore_scripts: bool,
+    /// Skip all lifecycle scripts, the project's own and its dependencies'
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_scripts: Option<bool>,
     /// Skip optionalDependencies; don't install optional native modules
     #[usage(long)]
     pub no_optional: bool,
@@ -50,6 +50,7 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
         network: _,
         virtual_store: _,
     } = args;
+    cli_flags.extend(super::ignore_scripts_flag(ignore_scripts));
     let cwd = crate::dirs::workspace_or_project_root()?;
     let lock = super::take_project_lock(&cwd)?;
 
@@ -65,7 +66,6 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
     }
 
     // Strict frozen install. Any drift is an error, no lockfile is an error.
-    // Propagate --ignore-scripts so root lifecycle hooks are skipped.
     let opts = install::InstallOptions {
         // A real project root that persists, unlike the `dlx` and `deploy`
         // scratch targets.
@@ -76,14 +76,13 @@ pub async fn run(args: CiArgs) -> miette::Result<()> {
         mode: install::FrozenMode::Frozen,
         rewrite_lockfile: false,
         dep_selection: install::DepSelection::from_flags(false, false, no_optional),
-        ignore_pnpmfile: false,
+        ignore_pnpmfile: None,
         pnpmfile: None,
         global_pnpmfile: None,
         // `ci` is an install in its own right, not a stage chained after
         // one — it runs the hook itself.
         pre_resolution_hook_already_ran: false,
         root_preinstall_already_ran: false,
-        ignore_scripts,
         dry_run: false,
         lockfile_only: false,
         merge_git_branch_lockfiles: false,

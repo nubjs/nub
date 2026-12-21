@@ -916,8 +916,8 @@ pub enum Command {
         fail_if_no_match: bool,
 
         /// Skip `pre<x>` / `post<x>` lifecycle hooks for every script run.
-        #[usage(long)]
-        ignore_scripts: bool,
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        ignore_scripts: Option<bool>,
 
         /// Override the shell used to invoke the script command.
         #[usage(long, value_name = "PATH")]
@@ -1478,8 +1478,21 @@ pub enum Command {
         no_frozen_lockfile: bool,
 
         /// Use the lockfile when fresh, re-resolve when stale (default outside CI).
-        #[usage(long, conflicts("--frozen-lockfile", "--no-frozen-lockfile"))]
+        #[usage(
+            long,
+            conflicts("--frozen-lockfile", "--no-frozen-lockfile"),
+            overrides = "--no-prefer-frozen-lockfile"
+        )]
         prefer_frozen_lockfile: bool,
+
+        /// pnpm's `--prefer-frozen-lockfile=false`: re-resolve even when fresh.
+        #[usage(
+            long,
+            hide,
+            conflicts = "--frozen-lockfile",
+            overrides = "--prefer-frozen-lockfile"
+        )]
+        no_prefer_frozen_lockfile: bool,
 
         /// Rewrite the lockfile, keeping its pinned versions and re-resolving
         /// only what drifted.
@@ -1490,27 +1503,32 @@ pub enum Command {
         #[usage(short = 'P', long, visible_alias = "production")]
         prod: bool,
 
-        /// Install only devDependencies.
-        #[usage(short = 'D', long, conflicts("--prod"))]
+        /// Install only devDependencies. `--prod` wins over it, as in pnpm.
+        #[usage(short = 'D', long)]
         dev: bool,
 
+        /// `install -g` is an `add`, routed before the native install. Declared
+        /// so pnpm's `--global false` reads as a project install.
+        #[usage(short = 'g', long, hide)]
+        global: bool,
+
         /// Skip all lifecycle scripts (root and dependency).
-        #[usage(long)]
-        ignore_scripts: bool,
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        ignore_scripts: Option<bool>,
 
         /// Run this pnpmfile instead of the project's own one. Relative
         /// paths resolve against the project root. Naming a path this way
         /// is what loads hooks in a project whose incumbent is not pnpm.
-        #[usage(long, value_name = "PATH", conflicts("--ignore-pnpmfile"))]
+        #[usage(long, value_name = "PATH")]
         pnpmfile: Option<PathBuf>,
 
         /// Run this pnpmfile before the project's own one.
-        #[usage(long, value_name = "PATH", conflicts("--ignore-pnpmfile"))]
+        #[usage(long, value_name = "PATH")]
         global_pnpmfile: Option<PathBuf>,
 
-        /// Skip `.pnpmfile.cjs` / `.pnpmfile.mjs` hooks for this install.
-        #[usage(long)]
-        ignore_pnpmfile: bool,
+        /// Run no pnpmfile for this install, overriding `ignorePnpmfile`.
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        ignore_pnpmfile: Option<bool>,
 
         /// Skip optionalDependencies.
         #[usage(long)]
@@ -1586,13 +1604,13 @@ pub enum Command {
         #[usage(short = 'P', long, visible_alias = "production")]
         prod: bool,
 
-        /// Install only devDependencies.
-        #[usage(short = 'D', long, conflicts("--prod"))]
+        /// Install only devDependencies. `--prod` wins over it, as in pnpm.
+        #[usage(short = 'D', long)]
         dev: bool,
 
         /// Skip all lifecycle scripts (root and dependency).
-        #[usage(long)]
-        ignore_scripts: bool,
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        ignore_scripts: Option<bool>,
 
         /// Skip optionalDependencies.
         #[usage(long)]
@@ -2924,6 +2942,10 @@ Commands:\n\
     crate::pm_engine::dispatch_verb(spec, "global config", &args, &pm)
 }
 
+/// The subcommands whose first positional ends nub's flags: every word after it
+/// belongs to the script, binary or file being run.
+const FORWARDING_SUBCOMMANDS: &[&str] = &["run", "exec", "watch", "nubx"];
+
 /// Parse a forwarding subcommand (`run`/`exec`/`watch`) by splitting off the
 /// verbatim position-3 suffix first, parsing only the prefix, then
 /// appending the suffix to the parsed `args`. `upgrade`/`help` have no
@@ -2981,6 +3003,18 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
         return crate::pm_engine::run_node_gyp_bootstrap(&rest[1..]);
     }
 
+    // pnpm's value grammar for every switch (`--prod=false`, `-D false`,
+    // `--no-x`), read against the same tables the parser uses below. Before the
+    // `install` → `add` routing and the forwarding split, both of which scan argv
+    // by hand and would otherwise read a detached `false` as a package or a script.
+    let rest = match crate::switches::normalize(Cli::command(), &rest, FORWARDING_SUBCOMMANDS) {
+        Ok(rest) => rest,
+        Err(message) => {
+            eprintln!("{}", crate::switches::usage_error(&message));
+            return Ok(2);
+        }
+    };
+
     // Compatibility alias: npm and pnpm treat `install <pkg>` / `i <pkg>` (and
     // the global form `install -g <pkg>`) as a package add. Route that shape
     // through the engine's `add` implementation, translating pnpm's save
@@ -3013,7 +3047,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
         return crate::pm_engine::dispatch_verb(spec, &subcommand, &rest[1..], &pm);
     }
 
-    let forwards = matches!(subcommand.as_str(), "run" | "exec" | "watch" | "nubx");
+    let forwards = FORWARDING_SUBCOMMANDS.contains(&subcommand.as_str());
 
     let (prefix, suffix) = if forwards {
         split_subcommand_argv(rest)
@@ -3150,7 +3184,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 // ORs in `parallel`/concurrency separately.
                 stream,
                 if_present,
-                ignore_scripts,
+                ignore_scripts: ignore_scripts == Some(true),
                 script_shell,
                 aggregate_output,
                 resume_from,
@@ -3459,13 +3493,22 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             run_help(sub, false);
             Ok(0)
         }
+        // A `-g` the routing above did not see as a word of its own, inside a
+        // cluster with a value flag (`-gCdir`): the same `add` as a whole `-g`.
+        Some(Command::Install { global: true, .. }) => {
+            let spec = crate::pm_engine::lookup_verb("add").expect("add is an engine verb");
+            let pm = suggest_package_manager(&env::current_dir()?);
+            crate::pm_engine::dispatch_verb(spec, &subcommand, &parser_argv[2..], &pm)
+        }
         Some(Command::Install {
             frozen_lockfile,
             no_frozen_lockfile,
             prefer_frozen_lockfile,
+            no_prefer_frozen_lockfile,
             fix_lockfile,
             prod,
             dev,
+            global: _,
             ignore_scripts,
             pnpmfile,
             global_pnpmfile,
@@ -3493,6 +3536,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 frozen_lockfile,
                 no_frozen_lockfile,
                 prefer_frozen_lockfile,
+                no_prefer_frozen_lockfile,
                 fix_lockfile,
                 prod,
                 dev,
@@ -4370,14 +4414,8 @@ fn write_preload_chain(
     };
     let path = dir.join(&name);
     // Write via a sibling temp file so a concurrent nub writing the same chainer can
-    // never observe a half-written one. The counter is for `run -r`, whose members
-    // build their options on threads of ONE process, so the pid alone can collide.
-    static NEXT_TMP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let tmp = dir.join(format!(
-        "{name}.{}.{}.tmp",
-        std::process::id(),
-        NEXT_TMP.fetch_add(1, Ordering::Relaxed)
-    ));
+    // never observe a half-written one.
+    let tmp = dir.join(format!("{name}.{}.tmp", nub_core::rand_suffix()));
     std::fs::write(&tmp, body)
         .with_context(|| format!("could not write the preload chainer {}", tmp.display()))?;
     std::fs::rename(&tmp, &path)
@@ -11950,11 +11988,9 @@ enum ShimPlan {
     /// `npm ci` / `npm install` under `nub pm shim --route-installs`: run the
     /// install on nub's engine, in this process (`nub ci` / `nub install
     /// --no-frozen-lockfile` with npm's flags translated, every lifecycle
-    /// script allowed as npm allows them). `ignore_scripts` is npm's
-    /// effective value: the command line, else its config.
+    /// script allowed as npm allows them).
     EngineInstall {
         route: nub_core::pm::shim::NpmEngineInstall,
-        ignore_scripts: bool,
     },
 }
 
@@ -11992,20 +12028,14 @@ fn run_pm_shim(invoked: nub_core::pm::shim::ShimName, args: &[String]) -> Result
             Ok(1)
         }
         ShimPlan::Exec { program, args, env } => exec_program(&program, &args, &env),
-        ShimPlan::EngineInstall {
-            route,
-            ignore_scripts,
-        } => run_shim_engine_install(route, ignore_scripts),
+        ShimPlan::EngineInstall { route } => run_shim_engine_install(route),
     }
 }
 
 /// The routed install: the corepack-style notice names what runs in place of
 /// npm, then the engine runs in-process exactly as `nub ci` / `nub install`
 /// would from this cwd.
-fn run_shim_engine_install(
-    route: nub_core::pm::shim::NpmEngineInstall,
-    ignore_scripts: bool,
-) -> Result<i32> {
+fn run_shim_engine_install(route: nub_core::pm::shim::NpmEngineInstall) -> Result<i32> {
     use nub_core::pm::shim::NpmInstallVerb;
     // npm hands every lifecycle script `NODE_ENV=production` exactly when
     // dev dependencies are effectively omitted (`buildOmitList` in npm's
@@ -12031,7 +12061,7 @@ fn run_shim_engine_install(
     match route.verb {
         NpmInstallVerb::Ci => crate::pm_engine::run_ci(crate::pm_engine::CiFlags {
             prod: route.prod,
-            ignore_scripts,
+            ignore_scripts: route.ignore_scripts,
             no_optional: route.no_optional,
             allow_all_builds: true,
             npm_lifecycle: true,
@@ -12040,7 +12070,7 @@ fn run_shim_engine_install(
         NpmInstallVerb::Install => crate::pm_engine::run_install(crate::pm_engine::InstallFlags {
             no_frozen_lockfile: true,
             prod: route.prod,
-            ignore_scripts,
+            ignore_scripts: route.ignore_scripts,
             no_optional: route.no_optional,
             allow_all_builds: true,
             npm_lifecycle: true,
@@ -12147,14 +12177,7 @@ fn shim_plan_at(
     {
         let root = shim_lockfile_root(cwd);
         if root.join("package-lock.json").is_file() || root.join("npm-shrinkwrap.json").is_file() {
-            // The command line outranks npm's config, as it does for npm.
-            let ignore_scripts = route
-                .ignore_scripts
-                .unwrap_or_else(|| shim::npm_ignore_scripts_configured(&root));
-            return Ok(ShimPlan::EngineInstall {
-                route,
-                ignore_scripts,
-            });
+            return Ok(ShimPlan::EngineInstall { route });
         }
     }
 
@@ -13349,6 +13372,34 @@ mod tests {
             .is_err(),
             "the frozen-lockfile flags are mutually exclusive"
         );
+    }
+
+    #[test]
+    fn a_false_global_keeps_install_on_the_project() {
+        let args = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let route = |parts: &[&str]| {
+            let words =
+                crate::switches::normalize(Cli::command(), &args(parts), FORWARDING_SUBCOMMANDS)
+                    .unwrap();
+            install_to_add_args(&words)
+        };
+        for spelled in [
+            &["install", "--global", "false"][..],
+            &["install", "-g", "false"],
+            &["i", "--global=false"],
+            &["install", "-g=false"],
+        ] {
+            assert_eq!(route(spelled), None, "{spelled:?} installs the project");
+        }
+        assert_eq!(
+            route(&["install", "--global", "false", "express"]),
+            Some(args(&["add", "express"]))
+        );
+        assert_eq!(
+            route(&["install", "--global", "true", "express"]),
+            Some(args(&["add", "--global", "express"]))
+        );
+        assert_eq!(route(&["install", "-Pg"]), Some(args(&["add", "-g"])));
     }
 
     #[test]
@@ -15348,13 +15399,7 @@ mod tests {
         )
         .unwrap();
         match top_level_plan(ShimName::Npm, &ci, &dir, true).unwrap() {
-            ShimPlan::EngineInstall {
-                route,
-                ignore_scripts,
-            } => {
-                assert_eq!(route.verb, NpmInstallVerb::Ci);
-                assert!(!ignore_scripts, "no config and no flag: scripts run");
-            }
+            ShimPlan::EngineInstall { route } => assert_eq!(route.verb, NpmInstallVerb::Ci),
             other => {
                 panic!("an opted-in npm ci with an npm lockfile runs on the engine, got {other:?}")
             }
@@ -15366,25 +15411,6 @@ mod tests {
             ),
             "without the opt-in the real npm runs"
         );
-        // npm's config decides when the command line is silent, and the
-        // command line wins when it is not.
-        std::fs::write(dir.join(".npmrc"), "ignore-scripts=true\n").unwrap();
-        assert!(matches!(
-            top_level_plan(ShimName::Npm, &ci, &dir, true).unwrap(),
-            ShimPlan::EngineInstall {
-                ignore_scripts: true,
-                ..
-            }
-        ));
-        let explicit = vec!["ci".to_string(), "--ignore-scripts=false".to_string()];
-        assert!(matches!(
-            top_level_plan(ShimName::Npm, &explicit, &dir, true).unwrap(),
-            ShimPlan::EngineInstall {
-                ignore_scripts: false,
-                ..
-            }
-        ));
-        std::fs::remove_file(dir.join(".npmrc")).unwrap();
         // A pinned npm still routes the install; the pin governs npm's other verbs.
         std::fs::write(
             dir.join("package.json"),

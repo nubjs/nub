@@ -63,10 +63,17 @@ impl Resolver {
             .collect();
         let with_linked;
         let manifests = if self.npm_links {
+            let from_disk = |path: &std::path::Path| PackageJson::from_path(path).ok();
+            let read: &(dyn Fn(&std::path::Path) -> Option<PackageJson> + Sync) =
+                match self.linked_manifest_reader.as_deref() {
+                    Some(read) => read,
+                    None => &from_disk,
+                };
             let found = crate::npm_linked_directories(
                 &self.project_root,
                 manifests,
                 &self.workspace_members,
+                read,
             );
             self.linked_directories = found.links;
             if found.importers.is_empty() {

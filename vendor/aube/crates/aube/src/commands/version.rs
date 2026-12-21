@@ -26,8 +26,8 @@ pub struct VersionArgs {
     pub allow_same_version: bool,
 
     /// Skip `preversion` / `version` / `postversion` lifecycle scripts.
-    #[usage(long)]
-    pub ignore_scripts: bool,
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_scripts: Option<bool>,
 
     /// Emit the result as JSON instead of `v<version>` text.
     #[usage(long)]
@@ -91,15 +91,17 @@ pub async fn run(args: VersionArgs) -> miette::Result<()> {
         ));
     }
 
+    let scripts = super::LifecycleScripts::for_cwd(&cwd, args.ignore_scripts);
+
     // npm/pnpm order: `preversion` fires BEFORE the manifest is
     // rewritten so the script sees the outgoing version and can
     // abort the bump (e.g. "refuse to bump while tests are red"). We
     // re-read the manifest between each hook so `npm_package_version`
     // reflects the right state of the world — preversion sees the
     // old version, version/postversion see the new one.
-    if !args.ignore_scripts {
+    if !scripts.ignored() {
         let manifest = super::pack::read_root_manifest(&cwd)?;
-        super::pack::run_root_lifecycle_script(&cwd, &manifest, "preversion").await?;
+        super::pack::run_root_lifecycle_script(scripts, &cwd, &manifest, "preversion").await?;
     }
 
     // Re-read the raw file *after* preversion: a common idiom is
@@ -122,9 +124,9 @@ pub async fn run(args: VersionArgs) -> miette::Result<()> {
     // commit. Scripts usually regenerate derived files here (e.g.
     // `version: 'git add CHANGELOG.md'`) so they're included in the
     // version tag's tree. Matches npm docs.
-    if !args.ignore_scripts {
+    if !scripts.ignored() {
         let manifest = super::pack::read_root_manifest(&cwd)?;
-        super::pack::run_root_lifecycle_script(&cwd, &manifest, "version").await?;
+        super::pack::run_root_lifecycle_script(scripts, &cwd, &manifest, "version").await?;
     }
 
     // Skip git ops when the version hasn't actually changed (e.g.
@@ -152,9 +154,9 @@ pub async fn run(args: VersionArgs) -> miette::Result<()> {
     // step, in which case postversion just fires after the manifest
     // write). Common idiom when tagging is enabled is
     // `postversion: 'git push && git push --tags'`.
-    if !args.ignore_scripts {
+    if !scripts.ignored() {
         let manifest = super::pack::read_root_manifest(&cwd)?;
-        super::pack::run_root_lifecycle_script(&cwd, &manifest, "postversion").await?;
+        super::pack::run_root_lifecycle_script(scripts, &cwd, &manifest, "postversion").await?;
     }
 
     if args.json {

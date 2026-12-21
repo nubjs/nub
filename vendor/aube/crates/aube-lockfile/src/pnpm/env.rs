@@ -15,7 +15,7 @@
 //! `snapshots:` share the main document's per-entry shape, so rendering
 //! goes through the same projection and formatter.
 
-use super::format::reformat_for_pnpm_parity;
+use super::format::to_pnpm_yaml;
 use crate::{Error, LockfileGraph};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -228,8 +228,7 @@ pub fn render_package_manager_env(
         packages,
         snapshots,
     };
-    let yaml = yaml_serde::to_string(&doc).map_err(|e| Error::parse(path, e.to_string()))?;
-    Ok(reformat_for_pnpm_parity(&yaml))
+    to_pnpm_yaml(&doc).map_err(|e| Error::parse(path, e.to_string()))
 }
 
 fn without_peers(key: &str) -> &str {

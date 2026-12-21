@@ -11,9 +11,7 @@ use build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, parse_allow_build_value,
     parse_deny_build_value, reject_conflicting_build_flags,
 };
-use manifest::{
-    AddManifestOptions, update_manifest_for_add, workspace_protocol_override_from_flags,
-};
+use manifest::{AddManifestOptions, flag_pair, update_manifest_for_add};
 use miette::{Context, IntoDiagnostic, miette};
 
 /// Options for embedders that need npm-style `install(dir, { add })`
@@ -29,7 +27,8 @@ pub struct AddToProjectOptions {
     /// Save packages to `peerDependencies`. Combine with [`Self::save_dev`]
     /// to install the peer locally for development as well.
     pub save_peer: bool,
-    /// Skip root and dependency lifecycle scripts regardless of project policy.
+    /// Skip root and dependency lifecycle scripts regardless of project
+    /// policy. `false` leaves it to the project's `ignoreScripts` setting.
     pub ignore_scripts: bool,
     /// Ignore install freshness state and re-resolve/relink the project.
     pub force: bool,
@@ -164,7 +163,7 @@ pub(crate) async fn add_to_project_with_overrides(
                     packages,
                     AddManifestOptions {
                         save_dev: options.save_dev,
-                        save_exact: options.save_exact,
+                        save_exact: options.save_exact.then_some(true),
                         save_optional: options.save_optional,
                         save_peer: options.save_peer,
                         save_types: Some(false),
@@ -189,7 +188,7 @@ pub(crate) async fn add_to_project_with_overrides(
         Ok(()) => {
             let mut install_options = install::InstallOptions::with_mode(install::FrozenMode::Fix);
             install_options.project_dir = Some(project_dir.to_path_buf());
-            install_options.ignore_scripts = options.ignore_scripts;
+            install_options.set_ignore_scripts(options.ignore_scripts.then_some(true));
             install_options.run_dev_preinstall = true;
             install_options.script_command = "add";
             apply_add_lifecycle(&mut install_options, &[project_dir.to_path_buf()])?;
@@ -198,7 +197,7 @@ pub(crate) async fn add_to_project_with_overrides(
             install_options.osv_transitive_check = options.osv_transitive_check && !options.offline;
             apply_dangerously_allow_all_builds(
                 &mut install_options,
-                options.dangerously_allow_all_builds,
+                options.dangerously_allow_all_builds.then_some(true),
             );
             install_options.control = options.control;
             install_options.embedder_runtime = options.runtime;
@@ -234,7 +233,7 @@ pub struct AddArgs {
     #[usage(short = 'D', long)]
     pub save_dev: bool,
     /// Pin the exact resolved version (no `^` prefix).
-    #[usage(short = 'E', long)]
+    #[usage(short = 'E', long, overrides = "--no-save-exact")]
     pub save_exact: bool,
     /// Install the package globally.
     ///
@@ -298,7 +297,7 @@ pub struct AddArgs {
     ///
     /// Bypasses the `allowBuilds` allowlist for this invocation. Do not
     /// use in CI. Mirrors pnpm's `--dangerously-allow-all-builds`.
-    #[usage(long)]
+    #[usage(long, overrides = "--no-dangerously-allow-all-builds")]
     pub dangerously_allow_all_builds: bool,
     /// Mark a dependency's lifecycle scripts as reviewed and denied.
     ///
@@ -327,14 +326,20 @@ pub struct AddArgs {
     /// documents alongside `install`. `add` chains an install, and it is
     /// that install which runs the hooks, so these three exist to steer
     /// it rather than to do anything here.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    #[usage(long, value_name = "PATH")]
     pub global_pnpmfile: Option<std::path::PathBuf>,
-    /// Skip running `.pnpmfile.mjs` / `.pnpmfile.cjs` hooks for this add.
-    #[usage(long)]
-    pub ignore_pnpmfile: bool,
+    /// Run no pnpmfile for this add, overriding `ignorePnpmfile`.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_pnpmfile: Option<bool>,
     /// Skip root and approved dependency lifecycle scripts.
-    #[usage(long, hide)]
-    pub ignore_scripts: bool,
+    #[usage(
+        long,
+        hide,
+        value_name = "BOOL",
+        require_equals,
+        default_missing = "true"
+    )]
+    pub ignore_scripts: Option<bool>,
     /// Resolve and write the lockfile (and `package.json`), but skip
     /// linking `node_modules`.
     ///
@@ -342,11 +347,15 @@ pub struct AddArgs {
     /// updated to match; only the on-disk `node_modules` link pass is
     /// skipped. Mirrors `pnpm add --lockfile-only` — handy for tooling
     /// (Dependabot and friends) that only needs the lockfile refreshed.
-    // Declared here (between `--ignore-scripts` and `--no-save`) to keep
+    // Declared here (between `--ignore-scripts` and the `--no-*` flags) to keep
     // the default-heading long-only flags alphabetically ordered, which
     // `cli_ordering_tests::test_cli_ordering` enforces.
     #[usage(long, conflicts = "--no-save")]
     pub lockfile_only: bool,
+    /// pnpm's `--dangerously-allow-all-builds=false`: keep the allowlist
+    /// whatever `dangerouslyAllowAllBuilds` is set to.
+    #[usage(long, hide, overrides = "--dangerously-allow-all-builds")]
+    pub no_dangerously_allow_all_builds: bool,
     /// Install without persisting the dependency to `package.json`.
     ///
     /// Snapshots `package.json` and the lockfile, links the named
@@ -360,6 +369,10 @@ pub struct AddArgs {
     /// manifest.
     #[usage(long, conflicts = "--global")]
     pub no_save: bool,
+    /// pnpm's `--save-exact=false`: apply the save prefix whatever
+    /// `save-exact` is set to.
+    #[usage(long, hide, overrides = "--save-exact")]
+    pub no_save_exact: bool,
     /// Inverse of `--save-types`, for a project with `saveTypes` turned on.
     #[usage(long, overrides = "--save-types")]
     pub no_save_types: bool,
@@ -378,7 +391,7 @@ pub struct AddArgs {
     /// Mirrors pnpm's `--pnpmfile <path>`; relative paths resolve
     /// against the project root. Like the two flags above it, this
     /// steers the install `add` chains rather than acting here.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
     /// Save the new dependency into the workspace's default catalog.
     ///
@@ -480,6 +493,7 @@ pub async fn run(
         save_dev,
         save_optional,
         save_exact,
+        no_save_exact,
         save_peer,
         save_types,
         no_save_types,
@@ -500,11 +514,17 @@ pub async fn run(
         allow_new_name,
         allow_low_downloads,
         dangerously_allow_all_builds,
+        no_dangerously_allow_all_builds,
         deny_build,
         lockfile,
         network,
         virtual_store,
     } = args;
+    let save_exact = flag_pair(save_exact, no_save_exact);
+    let dangerously_allow_all_builds = flag_pair(
+        dangerously_allow_all_builds,
+        no_dangerously_allow_all_builds,
+    );
     for value in &allow_build {
         parse_allow_build_value(value).map_err(|error| miette!("{error}"))?;
     }
@@ -563,6 +583,7 @@ pub async fn run(
                 pnpmfile: pnpmfile.map(absolutise),
                 global_pnpmfile: global_pnpmfile.map(absolutise),
                 ignore_pnpmfile,
+                ignore_scripts,
             },
             lockfile,
             network,
@@ -692,10 +713,10 @@ pub async fn run(
                 save_exact,
                 save_optional,
                 save_peer,
-                save_types: manifest::types_flag(save_types, no_save_types),
+                save_types: flag_pair(save_types, no_save_types),
                 network_mode: aube_registry::NetworkMode::Online,
                 save_catalog: save_catalog_target,
-                workspace_protocol_override: workspace_protocol_override_from_flags(
+                workspace_protocol_override: flag_pair(
                     save_workspace_protocol,
                     no_save_workspace_protocol,
                 ),
@@ -725,7 +746,7 @@ pub async fn run(
             install::FrozenMode::Fix,
         ));
         apply_dangerously_allow_all_builds(&mut install_opts, dangerously_allow_all_builds);
-        install_opts.ignore_scripts = ignore_scripts;
+        install_opts.set_ignore_scripts(ignore_scripts);
         install_opts.run_dev_preinstall = true;
         install_opts.script_command = "add";
         apply_add_lifecycle(&mut install_opts, std::slice::from_ref(&cwd))?;
@@ -766,15 +787,15 @@ pub async fn run(
     pipeline_result
 }
 
+/// `None` leaves `dangerouslyAllowAllBuilds` to its setting.
 pub(super) fn apply_dangerously_allow_all_builds(
     install_opts: &mut install::InstallOptions,
-    enabled: bool,
+    flag: Option<bool>,
 ) {
-    if enabled {
-        install_opts.dangerously_allow_all_builds = true;
-        install_opts.cli_flags.push((
-            "dangerously-allow-all-builds".to_string(),
-            "true".to_string(),
-        ));
-    }
+    let Some(enabled) = flag else { return };
+    install_opts.dangerously_allow_all_builds = enabled;
+    install_opts.cli_flags.push((
+        "dangerously-allow-all-builds".to_string(),
+        enabled.to_string(),
+    ));
 }

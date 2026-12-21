@@ -28,6 +28,7 @@ pub use default_trust::is_default_trusted;
 pub use policy::{AllowDecision, BuildPolicy, BuildPolicyError, pattern_matches};
 
 use aube_manifest::PackageJson;
+use aube_util::tree_lock::LockToken;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -200,6 +201,11 @@ struct ScriptSettingsState {
     settings: ScriptSettings,
     node_bin_dir_precedes_project_bins: bool,
     output_reporter: Option<std::sync::Arc<dyn ScriptOutputReporter>>,
+    /// Locks held by whoever waits for the scripts spawned here.
+    held_locks: Vec<LockToken>,
+    /// Set once this install begins npm's link pass: the directories whose
+    /// hooks it and every run above it build. See [`begin_link_pass`].
+    link_pass: Option<std::collections::BTreeSet<String>>,
 }
 
 static SCRIPT_SETTINGS: std::sync::OnceLock<std::sync::RwLock<ScriptSettingsState>> =
@@ -211,13 +217,19 @@ tokio::task_local! {
     static INSTALL_SCRIPT_SETTINGS: ScriptSettingsSlot;
 }
 
-/// Run an install with an isolated script-settings snapshot.
-pub async fn scope<F: std::future::Future>(future: F) -> F::Output {
+/// Run an install with an isolated script-settings snapshot. Its scripts may
+/// pass `lock`, and every lock the enclosing scope's scripts may pass.
+pub async fn scope<F: std::future::Future>(lock: Option<LockToken>, future: F) -> F::Output {
+    let mut held_locks = INSTALL_SCRIPT_SETTINGS
+        .try_with(|_| script_settings_state().held_locks)
+        .unwrap_or_default();
+    held_locks.extend(lock);
+    let state = ScriptSettingsState {
+        held_locks,
+        ..Default::default()
+    };
     INSTALL_SCRIPT_SETTINGS
-        .scope(
-            std::sync::Arc::new(std::sync::RwLock::new(ScriptSettingsState::default())),
-            future,
-        )
+        .scope(std::sync::Arc::new(std::sync::RwLock::new(state)), future)
         .await
 }
 
@@ -225,13 +237,91 @@ pub async fn scope<F: std::future::Future>(future: F) -> F::Output {
 pub fn scope_current<F: std::future::Future>(
     future: F,
 ) -> impl std::future::Future<Output = F::Output> {
-    let settings = INSTALL_SCRIPT_SETTINGS.try_with(std::sync::Arc::clone).ok();
-    async move {
-        match settings {
-            Some(settings) => INSTALL_SCRIPT_SETTINGS.scope(settings, future).await,
+    CurrentScope::capture().run(future)
+}
+
+/// The current install's scope, to carry onto a thread with its own runtime.
+pub struct CurrentScope(Option<ScriptSettingsSlot>);
+
+impl CurrentScope {
+    pub fn capture() -> Self {
+        Self(INSTALL_SCRIPT_SETTINGS.try_with(std::sync::Arc::clone).ok())
+    }
+
+    pub async fn run<F: std::future::Future>(self, future: F) -> F::Output {
+        match self.0 {
+            Some(slot) => INSTALL_SCRIPT_SETTINGS.scope(slot, future).await,
             None => future.await,
         }
     }
+}
+
+/// Let the scripts spawned from here pass `lock` until [`release_lock`].
+/// Outside an install scope this covers the whole process: a command such as
+/// `remove` runs its own hooks before and after the install it chains into.
+pub fn hold_lock(lock: &LockToken) {
+    with_state_mut(|state| state.held_locks.push(lock.clone()));
+}
+
+pub fn release_lock(lock: &LockToken) {
+    with_state_mut(|state| state.held_locks.retain(|held| held != lock));
+}
+
+/// A token that every script spawned from here carries.
+pub fn lock_token() -> LockToken {
+    with_state_mut(|state| {
+        if state.held_locks.is_empty() {
+            state.held_locks.push(LockToken::without_lock());
+        }
+    });
+    let held = script_settings_state().held_locks.pop();
+    held.expect("a lock is held from here on")
+}
+
+fn with_state_mut(change: impl Fn(&mut ScriptSettingsState)) {
+    let apply = |slot: &std::sync::RwLock<ScriptSettingsState>| {
+        change(
+            &mut slot
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+    };
+    if INSTALL_SCRIPT_SETTINGS
+        .try_with(|slot| apply(slot))
+        .is_err()
+    {
+        apply(script_settings_lock());
+    }
+}
+
+/// Begin npm's link pass over `dirs`, each an absolute, canonical path. The runs
+/// that scripts spawned from here start learn that these directories' hooks
+/// are this run's, as are the ones every run above it took.
+pub fn begin_link_pass(dirs: impl IntoIterator<Item = String>) {
+    let mut taken = links_built_above().unwrap_or_default();
+    taken.extend(dirs);
+    with_state_mut(|state| state.link_pass = Some(taken.clone()));
+}
+
+/// The linked directories whose hooks a run above this process built or is
+/// building. `None` when no run above has begun its link pass, which is then
+/// still ahead of it.
+pub fn links_built_above() -> Option<std::collections::BTreeSet<String>> {
+    let dirs = std::env::var_os(link_pass_key())?;
+    Some(
+        dirs.to_string_lossy()
+            .split('\n')
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn link_pass_key() -> String {
+    format!(
+        "__{}_LINK_PASS",
+        aube_util::embedder().name.to_ascii_uppercase()
+    )
 }
 
 fn script_settings_lock() -> &'static std::sync::RwLock<ScriptSettingsState> {
@@ -335,7 +425,7 @@ mod scoped_settings_tests {
         let first_barrier = std::sync::Arc::clone(&barrier);
         let second_barrier = std::sync::Arc::clone(&barrier);
 
-        let first = scope(async move {
+        let first = scope(None, async move {
             set_script_settings_with_path_order(
                 ScriptSettings {
                     command: Some("first".to_string()),
@@ -354,7 +444,7 @@ mod scoped_settings_tests {
             .await
             .unwrap()
         });
-        let second = scope(async move {
+        let second = scope(None, async move {
             set_script_settings(ScriptSettings {
                 command: Some("second".to_string()),
                 ..ScriptSettings::default()
@@ -713,6 +803,17 @@ fn append_script_body(
 /// name is back in the environment every child inherits, and `Object.keys` sees
 /// it — for a consumer in any language, not only Node.
 ///
+/// busybox up-cases only an environment that looks like Windows' own: one where
+/// `PATH`, `COMSPEC` or `PROGRAMDATA` is spelled other than in capitals
+/// (`windows_env` in busybox-w32's `win32/mingw.c`). An environment that already
+/// passed through busybox spells all three in capitals, so a script run by a
+/// nested install or `nub run` keeps every name as it arrives. Which spelling that
+/// is cannot be known here: on Windows a spawn keeps the spelling of an inherited
+/// name it sets (Rust's `Command` merges names case-insensitively), and an
+/// outer busybox hands its children both spellings of every re-bound name. So
+/// each line keeps the lowercase name when the shell has it and takes the
+/// capitalized one otherwise.
+///
 /// It re-binds NAMES, never values, so nothing needs quoting and a value carrying
 /// quotes or newlines cannot break the body. Derived from the command's own env
 /// rather than from a hand-kept list, so a variable added later is covered
@@ -742,7 +843,10 @@ pub fn lowercase_env_prologue(command: &std::process::Command) -> String {
     names.dedup();
     names
         .iter()
-        .map(|name| format!("export {name}=\"${}\"; ", name.to_ascii_uppercase()))
+        .map(|name| {
+            let upper = name.to_ascii_uppercase();
+            format!("export {name}=\"${{{name}-${upper}}}\"; ")
+        })
         .collect()
 }
 
@@ -1199,16 +1303,42 @@ pub fn apply_npm_manifest_env(
     script_dir: &Path,
     lifecycle_script: &str,
 ) {
-    for (key, _) in std::env::vars_os() {
-        if key.to_str().is_some_and(|k| k.starts_with("npm_package_")) {
-            cmd.env_remove(&key);
-        }
+    let stamps = manifest.npm_package_env();
+    let mut stamped: Vec<&str> = stamps.iter().map(|(key, _)| key.as_str()).collect();
+    stamped.push("npm_package_json");
+    for key in inherited_package_env(std::env::vars_os().map(|(key, _)| key), &stamped) {
+        cmd.env_remove(key);
     }
     cmd.env("npm_lifecycle_script", lifecycle_script);
     cmd.env("npm_package_json", script_dir.join("package.json"));
-    for (key, value) in manifest.npm_package_env() {
+    for (key, value) in stamps {
         cmd.env(key, value);
     }
+}
+
+/// The inherited `npm_package_*` names to scrub. Windows names are
+/// case-insensitive, and a script that busybox ran hands its children the
+/// capitalized spelling of each one, so there the prefix matches in any case.
+/// A name in `stamped` is left alone: on Windows a removal and a later set of
+/// one name share a single entry in the command's environment, spelled as the
+/// first of them, and the busybox prologue re-binds that spelling, so the stamp
+/// has to be the first.
+fn inherited_package_env<'a>(
+    inherited: impl IntoIterator<Item = std::ffi::OsString> + 'a,
+    stamped: &'a [&'a str],
+) -> impl Iterator<Item = String> + 'a {
+    let same = |a: &str, b: &str| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    inherited.into_iter().filter_map(move |key| {
+        let key = key.to_str()?.to_string();
+        let prefixed = key.get(..12).is_some_and(|head| same(head, "npm_package_"));
+        (prefixed && !stamped.iter().any(|stamp| same(stamp, &key))).then_some(key)
+    })
 }
 
 fn safe_jail_env_key(key: &str) -> bool {
@@ -1789,6 +1919,14 @@ pub async fn run_script(
     // `env_clear`: name/version/json plus the deep-flattened
     // engines/config/bin, and the raw script body (`npm_lifecycle_script`).
     apply_npm_manifest_env(&mut cmd, manifest, script_dir, script_cmd);
+    if let Some((key, tokens)) = aube_util::tree_lock::env_for_scripts(&state.held_locks) {
+        cmd.env(key, tokens);
+    }
+    // Never empty, so a pass over no directories still reads as begun.
+    if let Some(dirs) = state.link_pass.clone().or_else(links_built_above) {
+        let dirs: Vec<String> = dirs.into_iter().collect();
+        cmd.env(link_pass_key(), format!("\n{}", dirs.join("\n")));
+    }
     // Last, after every `env` call above: a casing-restoring shell's prologue is
     // derived from the environment on `cmd`.
     append_script_body(&mut cmd, settings, script_cmd);
@@ -2082,16 +2220,14 @@ fn unshare_one_file(path: &Path, mode: u32) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     // `parent` is the caller's own node_modules, and a crashed run leaves this
-    // temp behind (hence the cleanup below), so the leaf is brand-scoped to the
-    // active embedder rather than hardcoded.
+    // temp behind, so the leaf is brand-scoped to the active embedder rather
+    // than hardcoded.
     let tmp = parent.join(format!(
         ".{}-unshare-{}-{}.tmp",
         aube_util::prog(),
-        std::process::id(),
+        aube_util::fs_atomic::unique_token(),
         file_name
     ));
-    // Best-effort cleanup of a leftover temp from a crashed prior run.
-    let _ = std::fs::remove_file(&tmp);
     std::fs::write(&tmp, &bytes)?;
     // Restore the original mode, including the +x bit, so executables
     // stay executable. The fresh inode owner is always us, so it is
@@ -2527,7 +2663,7 @@ mod spawn_program_tests {
             https_proxy: Some("http://proxy.invalid".to_string()),
             ..ScriptSettings::default()
         };
-        scope(async move {
+        scope(None, async move {
             set_script_settings(settings);
             let shell = spawn_shell("tool --flag");
             let direct = spawn_program(Path::new("/usr/bin/tool"), "tool", ["--flag"]);
@@ -3081,8 +3217,8 @@ mod shell_resolution_tests {
 
         assert_eq!(
             prologue,
-            "export npm_config_user_agent=\"$NPM_CONFIG_USER_AGENT\"; \
-             export npm_package_name=\"$NPM_PACKAGE_NAME\"; ",
+            "export npm_config_user_agent=\"${npm_config_user_agent-$NPM_CONFIG_USER_AGENT}\"; \
+             export npm_package_name=\"${npm_package_name-$NPM_PACKAGE_NAME}\"; ",
             "only lowercase, exportable, still-set names belong in the prologue"
         );
 
@@ -3092,6 +3228,62 @@ mod shell_resolution_tests {
             body.ends_with("; echo $npm_package_name"),
             "the prologue must end in a separator so the body is a fresh command: {body}"
         );
+    }
+
+    /// A busybox started under another one keeps names as they arrive, and a name
+    /// can arrive in either spelling, so the prologue must read whichever the
+    /// shell has. `sh` looks names up case-sensitively as busybox does, which
+    /// makes it a stand-in for the up-casing shell (capitals only) and for the
+    /// nested one (lowercase only).
+    #[cfg(unix)]
+    #[test]
+    fn the_casing_prologue_reads_the_name_in_either_spelling() {
+        let mut spawn = std::process::Command::new("sh");
+        spawn.env("npm_package_name", "acme");
+        let prologue = lowercase_env_prologue(&spawn);
+        for arrived in ["npm_package_name", "NPM_PACKAGE_NAME"] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{prologue}printf %s \"$npm_package_name\""))
+                .env_remove("npm_package_name")
+                .env_remove("NPM_PACKAGE_NAME")
+                .env(arrived, "acme")
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "acme",
+                "the name arrived as {arrived}"
+            );
+        }
+    }
+
+    /// An inherited `npm_package_*` name is scrubbed before the running package's
+    /// are stamped. On Windows a capitalized one, as a busybox script hands on, is
+    /// the same variable; elsewhere it is another one. A name the package stamps
+    /// is left to the stamp, in any case, so the stamp's spelling is the one the
+    /// command keeps.
+    #[test]
+    fn the_package_env_scrub_matches_names_as_the_platform_does() {
+        let inherited = [
+            "npm_package_description",
+            "NPM_PACKAGE_CONFIG_HOST",
+            "NPM_PACKAGE_CONFIG_APIHOST",
+            "npm_package_name",
+            "npm_config_registry",
+            "PATH",
+        ];
+        let stamped = ["npm_package_name", "npm_package_config_apiHost"];
+        let scrubbed: Vec<String> =
+            inherited_package_env(inherited.map(std::ffi::OsString::from), &stamped).collect();
+        if cfg!(windows) {
+            assert_eq!(
+                scrubbed,
+                ["npm_package_description", "NPM_PACKAGE_CONFIG_HOST"]
+            );
+        } else {
+            assert_eq!(scrubbed, ["npm_package_description"]);
+        }
     }
 
     /// `run_script` sets `npm_lifecycle_event` and the manifest variables AFTER it
@@ -3115,7 +3307,9 @@ mod shell_resolution_tests {
             ..Default::default()
         });
         assert!(
-            restored.contains("export npm_lifecycle_event=\"$NPM_LIFECYCLE_EVENT\"; "),
+            restored.contains(
+                "export npm_lifecycle_event=\"${npm_lifecycle_event-$NPM_LIFECYCLE_EVENT}\"; "
+            ),
             "a name set after the shell was built must be re-bound: {restored}"
         );
         assert!(

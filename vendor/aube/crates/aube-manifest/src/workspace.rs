@@ -1,17 +1,16 @@
 //! Workspace-level configuration (`pnpm-workspace.yaml` /
 //! `aube-workspace.yaml`) read + write.
 //!
-//! Split into four submodules:
+//! Split into five submodules:
 //! - [`config`] — typed `WorkspaceConfig`, parsing, in-memory caches,
 //!   and the `config_write_target` rule.
 //! - [`edits`] — generic yaml/json edit helpers shared by every
 //!   workspace-level mutation.
 //! - [`mutations`] — the domain-specific mutations: `allowBuilds`
 //!   and `patchedDependencies`.
-//! - `yaml_patch` — optional comment-preserving diff-and-apply on top
-//!   of `yamlpatch`, with a manual injector for new sub-mappings (which
-//!   `yamlpatch::Op::Add` mishandles). Enabled by the
-//!   `workspace-yaml-preserve` feature.
+//! - `yaml_render` — how settings are written as YAML.
+//! - `yaml_patch` — optional comment-preserving edits of an existing file.
+//!   Enabled by the `workspace-yaml-preserve` feature.
 //!
 //! The submodules are private; the public API is re-exported from
 //! this module so callers continue to use `aube_manifest::workspace::X`.
@@ -23,6 +22,7 @@ mod edits;
 mod mutations;
 #[cfg(feature = "workspace-yaml-preserve")]
 mod yaml_patch;
+mod yaml_render;
 
 pub use config::{
     ConfigWriteTarget, JailBuildPermission, SupportedArchitectures, WorkspaceConfig,
@@ -64,25 +64,72 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
 }
 
 /// Shape-only check for a `package.json`'s `workspaces` field, skipping the
-/// full `PackageJson` parse for every ancestor in the walk.
+/// full `PackageJson` parse for every ancestor in the walk. An object without
+/// `packages` (a Yarn 1 member setting only `nohoist`) names no workspace, and
+/// Yarn 1 walks on past it to the root (`findWorkspaceRoot`).
 fn package_json_has_workspaces(path: &Path) -> bool {
     #[derive(serde::Deserialize)]
     struct ShapeOnly {
         #[serde(default)]
-        workspaces: Option<serde::de::IgnoredAny>,
+        workspaces: Option<serde_json::Value>,
     }
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
-    serde_json::from_slice::<ShapeOnly>(&bytes)
-        .map(|s| s.workspaces.is_some())
-        .unwrap_or(false)
+    serde_json::from_slice::<ShapeOnly>(&bytes).is_ok_and(|s| match s.workspaces {
+        Some(serde_json::Value::Object(ws)) => ws.contains_key("packages"),
+        Some(serde_json::Value::Null) | None => false,
+        Some(_) => true,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::edits::workspace_yaml_submap;
     use super::*;
+
+    /// A Yarn 1 member may set only `nohoist` in `workspaces` (cypress's
+    /// packages/eslint-config). It parses, names no packages, writes back as
+    /// it was, and is no workspace root: the walk goes on to the real one. An
+    /// object naming none of the known keys still fails.
+    #[test]
+    fn a_nohoist_only_member_parses_and_is_not_a_root() {
+        let root = tempfile::tempdir().unwrap();
+        let member = root.path().join("packages/eslint-config");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"private":true,"workspaces":{"packages":["packages/*"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"m","workspaces":{"nohoist":["x","x/**"]}}"#,
+        )
+        .unwrap();
+        let workspaces = crate::PackageJson::from_path(&member.join("package.json"))
+            .unwrap()
+            .workspaces
+            .unwrap();
+        assert!(workspaces.patterns().is_empty());
+        assert_eq!(
+            serde_json::to_value(&workspaces).unwrap(),
+            serde_json::json!({ "nohoist": ["x", "x/**"] })
+        );
+        assert_eq!(
+            find_workspace_root(&member),
+            Some(root.path().to_path_buf())
+        );
+
+        let typo = root.path().join("typo");
+        std::fs::create_dir_all(&typo).unwrap();
+        std::fs::write(
+            typo.join("package.json"),
+            r#"{"name":"t","workspaces":{"pacakges":["a"]}}"#,
+        )
+        .unwrap();
+        assert!(crate::PackageJson::from_path(&typo.join("package.json")).is_err());
+    }
 
     #[test]
     fn test_empty_config() {
@@ -200,15 +247,6 @@ ignoredOptionalDependencies:
             config.ignored_optional_dependencies,
             vec!["fsevents", "dtrace-provider"]
         );
-    }
-
-    #[test]
-    fn test_pnpmfile_path() {
-        let yaml = r#"
-pnpmfilePath: config/pnpmfile.cjs
-"#;
-        let config: WorkspaceConfig = yaml_serde::from_str(yaml).unwrap();
-        assert_eq!(config.pnpmfile_path.as_deref(), Some("config/pnpmfile.cjs"));
     }
 
     #[test]
@@ -618,7 +656,7 @@ updateConfig:
     #[cfg(feature = "workspace-yaml-preserve")]
     #[test]
     fn edit_workspace_yaml_preserves_comments_around_unchanged_keys() {
-        // The whole point of going through yamlpatch: a structural
+        // The whole point of patching the source: a structural
         // change to one key must not strip comments attached to keys
         // the closure didn't touch. Without a comment-preserving
         // backend, the previous yaml_serde round-trip would erase
@@ -762,10 +800,7 @@ patchedDependencies:
     fn edit_workspace_yaml_adds_nested_mapping_under_existing_parent() {
         // Same shape as the top-level case below, but the new
         // sub-mapping (`my-catalog`) lands under an *existing*
-        // `catalogs:` block. yamlpatch's Op::Add mishandles this by
-        // collapsing nested indentation; the helper has to fall
-        // through to direct injection to keep the YAML structurally
-        // valid.
+        // `catalogs:` block, one level deeper than its siblings.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pnpm-workspace.yaml");
         std::fs::write(&path, "catalogs:\n  evens:\n    is-even: ^1.0.0\n").unwrap();
@@ -871,11 +906,7 @@ patchedDependencies:
     fn edit_workspace_yaml_replaces_scalar_with_nested_mapping() {
         // Greptile follow-up: when a key changes from a scalar value
         // (or any non-mapping shape) to a non-empty sub-mapping, the
-        // raw `Op::Replace` path through yamlpatch strips nested
-        // indentation. The diff plumbing has to split the change into
-        // a Remove + manual injection so the new sub-mapping's
-        // children land at the canonical column rather than aliased
-        // to the parent's.
+        // children go on lines of their own below the key.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pnpm-workspace.yaml");
         std::fs::write(&path, "shamefullyHoist: true\nplaceholder: legacy\n").unwrap();

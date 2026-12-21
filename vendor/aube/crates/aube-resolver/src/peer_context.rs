@@ -724,7 +724,7 @@ pub fn remove_auto_installed_peers(graph: &mut LockfileGraph, hoisted: &AutoInst
     // bind differently there than under the packages that use it. Nothing
     // reaches that variant once the importer entry is gone.
     if !hoisted.is_empty() {
-        crate::platform::prune_unreachable(graph);
+        graph.retain_reached();
     }
 }
 

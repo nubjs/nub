@@ -321,3 +321,41 @@ fn guard_rewrites_when_only_a_catalog_specifier_changes() {
         "the widened catalog range must reach the lockfile:\n{written}"
     );
 }
+
+/// An edited pnpmfile hook that resolves to the same graph changes only
+/// `pnpmfileChecksum`. Skipping that write left the old checksum on disk, so
+/// a frozen install (ours and pnpm's) refused the lockfile the install just
+/// wrote.
+#[test]
+fn guard_rewrites_when_only_the_pnpmfile_checksum_changes() {
+    aube_util::set_embedder(&NO_CHURN_TOOL);
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("package.json"), r#"{"name":"t"}"#).unwrap();
+    let manifest = PackageJson::default();
+
+    let with_checksum = |checksum: &str| {
+        let mut g = graph_with(vec![pkg("ms", "2.1.3", "sha512-AAA==")]);
+        g.pnpmfile_checksum = Some(checksum.to_string());
+        g
+    };
+    let path = write_lockfile_as(
+        dir.path(),
+        &with_checksum("sha256-v1"),
+        &manifest,
+        LockfileKind::Pnpm,
+    )
+    .unwrap();
+    write_lockfile_as(
+        dir.path(),
+        &with_checksum("sha256-v2"),
+        &manifest,
+        LockfileKind::Pnpm,
+    )
+    .unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        written.contains("pnpmfileChecksum: sha256-v2"),
+        "the edited hook's checksum must reach the lockfile:\n{written}"
+    );
+}

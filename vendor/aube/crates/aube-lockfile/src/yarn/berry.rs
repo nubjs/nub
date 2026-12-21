@@ -2,8 +2,66 @@ use crate::{
     DepType, DirectDep, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
     RemoteTarballSource,
 };
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// One top-level block. Yarn's own YAML schema has no scalar type but the
+/// string, so every field is read as its source text: yarn 3 writes the range
+/// `1.10` unquoted, and a typed read of it looks for a range `1.1`.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Block {
+    version: Option<String>,
+    resolution: Option<String>,
+    checksum: Option<String>,
+    conditions: Option<String>,
+    dependencies: BTreeMap<String, String>,
+    optional_dependencies: BTreeMap<String, String>,
+    dependencies_meta: BTreeMap<String, DepMeta>,
+    peer_dependencies: BTreeMap<String, String>,
+    peer_dependencies_meta: BTreeMap<String, DepMeta>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct DepMeta {
+    optional: bool,
+}
+
+/// The blocks by header. Two with one header are an unfinished merge, which
+/// yarn refuses, so this does too.
+struct Blocks(BTreeMap<String, Block>);
+
+impl<'de> Deserialize<'de> for Blocks {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Blocks;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a mapping of lockfile blocks")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Blocks, M::Error> {
+                let mut blocks = BTreeMap::new();
+                while let Some((header, block)) = map.next_entry::<String, Block>()? {
+                    if blocks.contains_key(&header) {
+                        return Err(serde::de::Error::custom(format!(
+                            "two blocks for \"{header}\""
+                        )));
+                    }
+                    blocks.insert(header, block);
+                }
+                Ok(Blocks(blocks))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
 
 /// Parse a yarn berry (v2+) lockfile's pre-read contents.
 ///
@@ -14,22 +72,18 @@ pub(super) fn parse_berry_str(
     content: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<LockfileGraph, Error> {
-    let doc: yaml_serde::Value = yaml_serde::from_str(content)
+    let content = explicit_long_headers(content);
+    let Blocks(mut blocks) = yaml_serde::from_str(&content)
         .map_err(|e| Error::parse_yaml_err(path, content.to_string(), &e))?;
-    let map = doc
-        .as_mapping()
-        .ok_or_else(|| Error::parse(path, "yarn berry lockfile root must be a mapping"))?;
 
     // Validate `__metadata.version` — berry has been at major
     // version 3 since yarn 2, 6 from yarn 3.x, and 8 from yarn 4.x.
     // We accept any value >= 3; the shape we care about (block
     // headers, `resolution:` / `checksum:`) hasn't changed across
     // those versions.
-    let meta_version = map
-        .get("__metadata")
-        .and_then(|m| m.as_mapping())
-        .and_then(|m| m.get("version"))
-        .and_then(|v| v.as_u64())
+    let meta_version = blocks
+        .remove("__metadata")
+        .and_then(|meta| meta.version?.parse::<u64>().ok())
         .unwrap_or(0);
     if meta_version < 3 {
         return Err(Error::parse(
@@ -58,6 +112,8 @@ pub(super) fn parse_berry_str(
     // `file:` edge inside a local package is that package's `resolution:`.
     let mut local_by_locator: BTreeMap<(String, String), String> = BTreeMap::new();
     let mut resolution_of: BTreeMap<String, String> = BTreeMap::new();
+    // Every workspace, by the dep_path its descriptors resolve to.
+    let mut workspace_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut packages: BTreeMap<String, LockedPackage> = BTreeMap::new();
     let mut patched_dependencies: BTreeMap<String, String> = BTreeMap::new();
     // Under `strict_unsupported_source` (nub), a block whose protocol the
@@ -99,45 +155,26 @@ pub(super) fn parse_berry_str(
         }
     }
 
-    for (key, value) in map {
-        let Some(key_str) = key.as_str() else {
-            continue;
-        };
+    for (key, block) in blocks {
+        let key_str = key.as_str();
         if key_str.starts_with("__") {
             continue;
         }
-        let block = value.as_mapping().ok_or_else(|| {
-            Error::parse(
-                path,
-                format!("yarn berry block '{key_str}' is not a mapping"),
-            )
-        })?;
 
         let specs = split_berry_header(key_str);
         if specs.is_empty() {
             continue;
         }
 
-        // Berry writes versions unquoted (`version: 1.0.0`). Depending
-        // on the YAML resolver, scalar-looking versions may parse as
-        // non-string values, so coerce them back to strings rather than
-        // reporting "has no version" against a spec that obviously does.
-        let version = block
-            .get("version")
-            .and_then(yaml_scalar_as_string)
-            .ok_or_else(|| {
-                Error::parse(path, format!("yarn berry block '{key_str}' has no version"))
-            })?;
-
-        let resolution = block
-            .get("resolution")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                Error::parse(
-                    path,
-                    format!("yarn berry block '{key_str}' has no resolution"),
-                )
-            })?;
+        let version = block.version.ok_or_else(|| {
+            Error::parse(path, format!("yarn berry block '{key_str}' has no version"))
+        })?;
+        let resolution = block.resolution.as_deref().ok_or_else(|| {
+            Error::parse(
+                path,
+                format!("yarn berry block '{key_str}' has no resolution"),
+            )
+        })?;
         let (res_name, res_protocol, res_body) = parse_berry_spec(resolution).ok_or_else(|| {
             Error::parse(
                 path,
@@ -166,9 +203,11 @@ pub(super) fn parse_berry_str(
                 // the member's own manifest has the one its importers and
                 // the sibling fallback below key on.
                 let version = member_versions.get(res_name).unwrap_or(&version);
+                let dep_path = format!("{res_name}@{version}");
                 for spec in &specs {
-                    spec_to_dep_path.insert(spec.clone(), format!("{res_name}@{version}"));
+                    spec_to_dep_path.insert(spec.clone(), dep_path.clone());
                 }
+                workspace_dirs.insert(dep_path, PathBuf::from(res_body));
                 continue;
             }
             "patch" => match patch_protocol_path(res_body) {
@@ -182,6 +221,15 @@ pub(super) fn parse_berry_str(
                         "yarn berry patch protocol in block '{}' is not supported — entry skipped",
                         key_str,
                     );
+                    // Yarn locks the package it patches as well, so whatever
+                    // asks for the patched one gets that.
+                    for spec in &specs {
+                        let dep_path = format!("{res_name}@{version}");
+                        if let Some((unqualified, _)) = spec.split_once("::") {
+                            spec_to_dep_path.insert(unqualified.to_string(), dep_path.clone());
+                        }
+                        spec_to_dep_path.insert(spec.clone(), dep_path);
+                    }
                     continue;
                 }
                 PatchSelector::Multiple => {
@@ -212,7 +260,7 @@ pub(super) fn parse_berry_str(
             // in the URL.
             "http" | "https" => {
                 let url = format!("{res_protocol}:{res_body}");
-                classify_remote(&url, block)
+                classify_remote(&url)
             }
             // Git via a non-HTTP transport. Covers `git:`, `ssh:`, and
             // the compound `git+ssh:` / `git+https:` / `git+file:`
@@ -325,18 +373,21 @@ pub(super) fn parse_berry_str(
         // Yarn writes a package's optional dependencies under
         // `dependencies:`, flagged `optional: true` in `dependenciesMeta`;
         // split them back out so platform filtering can prune them.
-        let mut raw_deps = collect_dep_map(block, "dependencies");
-        let peer_deps = collect_dep_map(block, "peerDependencies");
-        let peer_deps_meta = collect_peer_meta(block);
-        let mut optional_deps = collect_dep_map(block, "optionalDependencies");
-        for name in collect_optional_meta(block) {
-            if let Some(range) = raw_deps.remove(&name) {
+        let mut raw_deps = block.dependencies;
+        let mut optional_deps = block.optional_dependencies;
+        for (name, _) in block.dependencies_meta.iter().filter(|(_, m)| m.optional) {
+            if let Some((name, range)) = raw_deps.remove_entry(name) {
                 optional_deps.insert(name, range);
             }
         }
+        let peer_deps_meta = block
+            .peer_dependencies_meta
+            .into_iter()
+            .map(|(name, DepMeta { optional })| (name, crate::PeerDepMeta { optional }))
+            .collect();
         let (os, cpu, libc) = block
-            .get("conditions")
-            .and_then(|v| v.as_str())
+            .conditions
+            .as_deref()
             .map(parse_conditions)
             .unwrap_or_default();
 
@@ -357,11 +408,6 @@ pub(super) fn parse_berry_str(
             .map(|(n, v)| (n.clone(), format!("{n}@{v}")))
             .collect();
 
-        let checksum = block
-            .get("checksum")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-
         if !packages.contains_key(&dep_path) {
             packages.insert(
                 dep_path.clone(),
@@ -369,13 +415,13 @@ pub(super) fn parse_berry_str(
                     name: res_name.to_string(),
                     version: version.clone(),
                     integrity: None,
-                    yarn_checksum: checksum,
+                    yarn_checksum: block.checksum,
                     dependencies: raw_deps_specs,
                     optional_dependencies: optional_deps_specs,
                     os,
                     cpu,
                     libc,
-                    peer_dependencies: peer_deps,
+                    peer_dependencies: block.peer_dependencies,
                     peer_dependencies_meta: peer_deps_meta,
                     dep_path: dep_path.clone(),
                     local_source,
@@ -412,12 +458,17 @@ pub(super) fn parse_berry_str(
             .collect(),
         _ => Vec::new(),
     };
-    let resolve_override =
-        |from: Option<(&str, &str)>, name: &str, range: &str| -> Option<String> {
-            yarn_resolution(&yarn_resolutions, from, name, range).or_else(|| {
-                crate::override_match::apply(&resolution_rules, name, range).map(str::to_string)
-            })
-        };
+    // The ranges to look an edge up under, likeliest first. Every edge, a
+    // manifest's or a package's, goes through this.
+    let ranges = |from: Option<(&str, &str)>, name: &str, range: &str| -> Vec<String> {
+        let semver = range.strip_prefix("npm:").unwrap_or(range);
+        let other_override = crate::override_match::apply(&resolution_rules, name, semver);
+        yarn_resolution(&yarn_resolutions, from, name, range)
+            .into_iter()
+            .chain([range.to_string()])
+            .chain(other_override.map(str::to_string))
+            .collect()
+    };
     for (spec, dep_path) in unqualified_local {
         if let Some(dep_path) = dep_path {
             spec_to_dep_path.entry(spec).or_insert(dep_path);
@@ -433,7 +484,17 @@ pub(super) fn parse_berry_str(
     // classic readers, it gets an alias-keyed package (`string-width-cjs@4.2.3`,
     // `alias_of: string-width`) for the edge to name.
     let mut aliases: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut links: BTreeMap<String, LockedPackage> = BTreeMap::new();
     let mut tail = |name: &str, target: &str| -> String {
+        // A published package can depend on one of the project's workspaces.
+        // That has no package to name, so it is the link the pnpm reader
+        // builds for the same edge.
+        if let Some(dir) = workspace_dirs.get(target) {
+            let link = super::workspace_link_package(name, dir);
+            let tail = crate::npm::dep_path_tail(name, &link.dep_path).to_string();
+            links.insert(link.dep_path.clone(), link);
+            return tail;
+        }
         if let Some(rest) = target.strip_prefix(name).and_then(|r| r.strip_prefix('@')) {
             return rest.to_string();
         }
@@ -465,44 +526,37 @@ pub(super) fn parse_berry_str(
                     out.insert(name.clone(), tail(name, target));
                     continue;
                 }
-                if let Some(target) = crate::resolve_dep_spec(
-                    raw_spec,
-                    optional,
-                    &spec_to_dep_path,
-                    &unsupported,
-                    path,
-                )? {
-                    out.insert(name.clone(), tail(name, &target));
-                    continue;
-                }
-                // Miss: a root `resolutions` may have rewritten this
-                // transitive descriptor's block key (see the note above).
-                // Retry the resolution-rewritten candidate before giving up,
-                // mirroring `push_direct`. `raw_spec` is `name@<tail>`; strip
-                // the `name@` and any `npm:` protocol to get the semver range
-                // `override_match` reasons about.
-                let range = raw_spec
-                    .strip_prefix(&format!("{name}@"))
-                    .unwrap_or(raw_spec);
-                let bare = range.strip_prefix("npm:").unwrap_or(range);
                 let declarer = pkg.registry_name();
                 let reference = resolution_of
                     .get(dep_path)
                     .and_then(|res| res.strip_prefix(&format!("{declarer}@")))
                     .unwrap_or(&pkg.version);
-                if let Some(resolved) = resolve_override(Some((declarer, reference)), name, bare) {
-                    for candidate in berry_spec_candidates(name, bare, Some(&resolved)) {
-                        if let Some(target) = crate::resolve_dep_spec(
-                            &candidate,
-                            optional,
-                            &spec_to_dep_path,
-                            &unsupported,
-                            path,
-                        )? {
-                            out.insert(name.clone(), tail(name, &target));
-                            break;
-                        }
+                let mut target = None;
+                for candidate in ranges(Some((declarer, reference)), name, declared)
+                    .iter()
+                    .flat_map(|range| berry_spec_candidates(name, range))
+                {
+                    target = crate::resolve_dep_spec(
+                        &candidate,
+                        optional,
+                        &spec_to_dep_path,
+                        &unsupported,
+                        path,
+                    )?;
+                    if target.is_some() {
+                        break;
                     }
+                }
+                match target {
+                    Some(target) => {
+                        out.insert(name.clone(), tail(name, &target));
+                    }
+                    // Keep the edge, pointing at nothing, as every reader
+                    // does, so `check_required_entries` reports it.
+                    None if !optional => {
+                        out.insert(name.clone(), declared.to_string());
+                    }
+                    None => {}
                 }
             }
             Ok(out)
@@ -532,6 +586,7 @@ pub(super) fn parse_berry_str(
         alias.dep_path = alias_key.clone();
         packages.insert(alias_key, alias);
     }
+    packages.extend(links);
 
     // A dep on a workspace SIBLING binds to the local member. Berry usually
     // records the sibling's `workspace:*` descriptor in `spec_to_dep_path`
@@ -568,14 +623,10 @@ pub(super) fn parse_berry_str(
                        into: &mut Vec<DirectDep>,
                        skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
      -> Result<(), Error> {
-        let resolved = resolve_override(from, name, range);
-        let resolved = resolved.as_deref();
-        // A `resolutions` replacement wins over the declared range, as in
-        // `berry_spec_candidates` below.
+        let ranges = ranges(from, name, range);
         let workspace = importer.replace('\\', "/");
-        if let Some(dep_path) = resolved
-            .into_iter()
-            .chain([range])
+        if let Some(dep_path) = ranges
+            .iter()
             .find_map(|r| local_by_workspace.get(&(local_descriptor(name, r), workspace.clone())))
         {
             into.push(DirectDep {
@@ -586,16 +637,20 @@ pub(super) fn parse_berry_str(
             });
             return Ok(());
         }
-        let candidates = berry_spec_candidates(name, range, resolved);
+        let candidates = ranges.iter().flat_map(|r| berry_spec_candidates(name, r));
         let optional = matches!(dep_type, DepType::Optional);
-        for candidate in &candidates {
+        for candidate in candidates {
             // `resolve_dep_spec`: `Some(dep_path)` when the candidate resolves;
             // `Err` for a NON-optional unsupported source (the eager fatal);
             // `None` for a genuine miss OR an optional unsupported source
             // (already warned inside the helper).
-            if let Some(dep_path) =
-                crate::resolve_dep_spec(candidate, optional, &spec_to_dep_path, &unsupported, path)?
-            {
+            if let Some(dep_path) = crate::resolve_dep_spec(
+                &candidate,
+                optional,
+                &spec_to_dep_path,
+                &unsupported,
+                path,
+            )? {
                 into.push(DirectDep {
                     name: name.to_string(),
                     dep_path,
@@ -608,7 +663,7 @@ pub(super) fn parse_berry_str(
             // helper; record it as a consciously-skipped optional so a frozen
             // install's drift check tolerates the absent dep, exactly like a
             // platform-filtered optional (drift.rs `skipped_optional_dependencies`).
-            if optional && unsupported.contains_key(candidate) {
+            if optional && unsupported.contains_key(&candidate) {
                 skipped
                     .entry(importer.to_string())
                     .or_default()
@@ -627,8 +682,9 @@ pub(super) fn parse_berry_str(
         Ok(())
     };
 
-    // Build the direct deps for one manifest (root or member) in dependency-
-    // type order, so a member importer carries its own dev/prod/optional split.
+    // The direct deps of one manifest (root or member), each declared name
+    // once, from the section and under the range Yarn installs it from.
+    let no_ignored = std::collections::BTreeSet::new();
     let build_importer = |importer: &str,
                           pj: &aube_manifest::PackageJson,
                           skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
@@ -639,23 +695,21 @@ pub(super) fn parse_berry_str(
             importer,
             pj.name.as_deref().map(|n| (n, reference.as_str())),
         );
-        for (name, range) in &pj.dependencies {
-            push_direct(name, range, DepType::Production, owner, &mut out, skipped)?;
-        }
-        for (name, range) in &pj.dev_dependencies {
-            push_direct(name, range, DepType::Dev, owner, &mut out, skipped)?;
-        }
-        for (name, range) in &pj.optional_dependencies {
-            push_direct(name, range, DepType::Optional, owner, &mut out, skipped)?;
+        let declared = crate::declared_dependencies(
+            pj,
+            &no_ignored,
+            crate::SectionPrecedence::YarnBerry,
+            |_| false,
+        );
+        for (name, range, dep_type) in declared {
+            push_direct(name, range, dep_type, owner, &mut out, skipped)?;
         }
         Ok(out)
     };
 
     let mut importers = BTreeMap::new();
-    importers.insert(
-        ".".to_string(),
-        build_importer(".", manifest, &mut skipped_optional)?,
-    );
+    let root = build_importer(".", manifest, &mut skipped_optional)?;
+    importers.insert(".".to_string(), root);
 
     // Reconstruct each workspace-member importer from its on-disk manifest.
     // Without this, a frozen install off a berry yarn.lock links only the root
@@ -664,6 +718,27 @@ pub(super) fn parse_berry_str(
     for (member_dir, member_pj) in &member_manifests {
         let member_direct = build_importer(member_dir, member_pj, &mut skipped_optional)?;
         importers.insert(member_dir.clone(), member_direct);
+    }
+    // Peers last: a candidate has to be something the declared graph installs.
+    let reached = super::reached(importers.values().flatten(), &packages);
+    let peers: Vec<(String, Vec<DirectDep>)> = std::iter::once((".".to_string(), manifest))
+        .chain(member_manifests.iter().map(|(dir, pj)| (dir.clone(), pj)))
+        .map(|(dir, pj)| {
+            let peers = super::importer_peers(
+                pj,
+                &importers["."],
+                &packages,
+                &reached,
+                workspace_link,
+                false,
+            );
+            (dir, peers)
+        })
+        .collect();
+    for (dir, peers) in peers {
+        if let Some(direct) = importers.get_mut(&dir) {
+            direct.extend(peers);
+        }
     }
 
     // A direct npm alias (`choice: npm:is-odd@1.0.0`) resolves to the real
@@ -702,15 +777,56 @@ pub(super) fn parse_berry_str(
     })
 }
 
+/// YAML caps an implicit key at 1024 characters and yarn's own reader does not:
+/// storybook 6.5's lockfile heads one block with a 1112-character list of
+/// `resolve@patch:` descriptors. Such a header is spelled as an explicit `? key`,
+/// which has no limit.
+fn explicit_long_headers(content: &str) -> std::borrow::Cow<'_, str> {
+    const LIMIT: usize = 1024;
+    let long = |line: &str| line.len() > LIMIT && !line.starts_with([' ', '#']);
+    if !content.lines().any(long) {
+        return std::borrow::Cow::Borrowed(content);
+    }
+    let mut out = String::with_capacity(content.len() + 64);
+    for line in content.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\n', '\r']);
+        match text.strip_suffix(':') {
+            Some(key) if long(text) => {
+                out.push_str("? ");
+                out.push_str(key);
+                out.push_str("\n:\n");
+            }
+            _ => out.push_str(line),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Split a berry block header like `"foo@npm:^1.0.0, foo@npm:^2.0.0"`
-/// into individual specs. The YAML layer already unquoted the key;
-/// berry separates multiple specs inside the single key string with
-/// `", "` (space required). Leading/trailing whitespace tolerated.
+/// into its descriptors as yarn does, on `/ *, */`: a space beside a comma
+/// separates, and any other is part of the range. A published manifest's
+/// `"p-limit": "^3.1.0 "` is locked as `p-limit@npm:^3.1.0 ` and named that
+/// way in the dependent's block, so trimming it would orphan the edge.
 pub(super) fn split_berry_header(header: &str) -> Vec<String> {
-    header
-        .split(", ")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let parts: Vec<&str> = header.split(',').collect();
+    let last = parts.len() - 1;
+    parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let part = if i > 0 {
+                part.trim_start_matches(' ')
+            } else {
+                part
+            };
+            if i < last {
+                part.trim_end_matches(' ')
+            } else {
+                part
+            }
+        })
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
         .collect()
 }
 
@@ -735,31 +851,13 @@ pub(super) fn parse_berry_spec(spec: &str) -> Option<(&str, &str, &str)> {
     Some((name, protocol, body))
 }
 
-/// Build the ordered list of berry spec strings to try when matching
-/// a manifest entry against the lockfile's spec-to-dep-path index.
-/// First we try the raw `name@range` (covers cases where the manifest
-/// already carries a protocol prefix like `workspace:*`); failing
-/// that, fall back to `name@npm:range` which is the default berry
-/// adds when the user writes an un-prefixed semver range.
-///
-/// When a root `resolution` rewrites this dep's descriptor, yarn keys
-/// the block by the *resolved* range — so we try the resolved
-/// descriptor first, before the manifest range. The resolution value
-/// may already carry a protocol (`patch:...`, `npm:...`); the same
-/// raw-then-`npm:` candidate pair covers both spellings.
-fn berry_spec_candidates(name: &str, range: &str, resolved: Option<&str>) -> Vec<String> {
-    let mut out = Vec::with_capacity(4);
-    let mut push_for = |r: &str| {
-        out.push(format!("{name}@{r}"));
-        if !range_has_protocol(r) {
-            out.push(format!("{name}@npm:{r}"));
-        }
-    };
-    if let Some(resolved) = resolved.filter(|r| *r != range) {
-        push_for(resolved);
-    }
-    push_for(range);
-    out
+/// The descriptors `name` with a declared `range` can be locked under: as
+/// written, which covers a range with a protocol of its own (`workspace:*`,
+/// `patch:…`), or with the `npm:` yarn adds to one without. A manifest omits it,
+/// and so does a dependency inside a yarn 2 or 3 lockfile.
+fn berry_spec_candidates(name: &str, range: &str) -> impl Iterator<Item = String> {
+    let npm = (!range_has_protocol(range)).then(|| format!("{name}@npm:{range}"));
+    [format!("{name}@{range}")].into_iter().chain(npm)
 }
 
 /// True when a manifest range carries a berry protocol prefix like
@@ -780,58 +878,6 @@ pub(super) fn range_has_protocol(range: &str) -> bool {
     // but yarn itself doesn't emit any and the `file:` spelling
     // handles those deps).
     !head.is_empty() && head.chars().all(|c| c.is_ascii_alphabetic() || c == '+')
-}
-
-/// Render a scalar YAML value as its source-text-equivalent string.
-///
-/// Berry emits scalar fields unquoted in several places. YAML parsers
-/// may resolve integer-, float-, or boolean-looking tokens to typed
-/// values; returning those as strings preserves the graph edge instead
-/// of silently dropping an otherwise valid lockfile entry.
-fn yaml_scalar_as_string(v: &yaml_serde::Value) -> Option<String> {
-    match v {
-        yaml_serde::Value::String(s) => Some(s.clone()),
-        yaml_serde::Value::Number(n) => Some(n.to_string()),
-        yaml_serde::Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
-}
-
-/// Extract a `BTreeMap<name, value>` from a sub-mapping like
-/// `dependencies:` or `peerDependencies:`. Missing section or
-/// non-mapping values return empty. Values go through
-/// `yaml_scalar_as_string` for the same reason `version` does — a
-/// bare `dep: 5` would otherwise silently drop the edge instead of
-/// recording `"5"` as the range.
-fn collect_dep_map(block: &yaml_serde::Mapping, key: &str) -> BTreeMap<String, String> {
-    block
-        .get(key)
-        .and_then(|v| v.as_mapping())
-        .map(|m| {
-            m.iter()
-                .filter_map(|(k, v)| Some((k.as_str()?.to_string(), yaml_scalar_as_string(v)?)))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Names flagged `optional: true` in a block's `dependenciesMeta`.
-fn collect_optional_meta(block: &yaml_serde::Mapping) -> Vec<String> {
-    block
-        .get("dependenciesMeta")
-        .and_then(|v| v.as_mapping())
-        .map(|m| {
-            m.iter()
-                .filter(|(_, v)| {
-                    v.as_mapping()
-                        .and_then(|meta| meta.get("optional"))
-                        .and_then(|o| o.as_bool())
-                        .unwrap_or(false)
-                })
-                .filter_map(|(k, _)| Some(k.as_str()?.to_string()))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// A block's `conditions:` as npm-style `os`/`cpu`/`libc` lists. Yarn writes
@@ -903,29 +949,6 @@ pub(super) fn parse_conditions(
         }
     }
     (os, cpu, libc)
-}
-
-/// Pull `peerDependenciesMeta` into our structured form. Only the
-/// `optional` flag round-trips through aube's model; other keys in
-/// the meta block (if any) are ignored.
-fn collect_peer_meta(block: &yaml_serde::Mapping) -> BTreeMap<String, crate::PeerDepMeta> {
-    block
-        .get("peerDependenciesMeta")
-        .and_then(|v| v.as_mapping())
-        .map(|m| {
-            m.iter()
-                .filter_map(|(k, v)| {
-                    let name = k.as_str()?.to_string();
-                    let meta = v.as_mapping()?;
-                    let optional = meta
-                        .get("optional")
-                        .and_then(|o| o.as_bool())
-                        .unwrap_or(false);
-                    Some((name, crate::PeerDepMeta { optional }))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// The decoded `locator=` qualifier of a header spec or resolution
@@ -1224,7 +1247,7 @@ fn strip_commit_hash(url: &str) -> String {
 /// repo (if it has a commit hash suffix or a `.git` path) or a plain
 /// tarball download. Checksum / integrity lives on the `checksum:`
 /// field and round-trips through `yarn_checksum`.
-fn classify_remote(url: &str, _block: &yaml_serde::Mapping) -> Option<LocalSource> {
+fn classify_remote(url: &str) -> Option<LocalSource> {
     if url.ends_with(".git") || url.contains(".git#") {
         Some(LocalSource::Git(GitSource {
             url: strip_commit_hash(url),
@@ -1521,7 +1544,7 @@ pub fn write_berry(
         out.push_str(block);
     }
 
-    crate::atomic_write_lockfile(path, out.as_bytes())?;
+    crate::atomic_write_lockfile(path, out.as_bytes(), crate::LockfileKind::YarnBerry)?;
     Ok(())
 }
 

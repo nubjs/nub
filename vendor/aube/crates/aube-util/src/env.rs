@@ -222,6 +222,18 @@ pub fn is_ci() -> bool {
     std::env::var_os("CI").is_some()
 }
 
+/// The process environment as text pairs, leaving out any name or value that
+/// is not UTF-8. `std::env::vars` panics on such a pair, and a shell can hold
+/// one (a `NODE_OPTIONS` with a stray byte), so every read of the whole
+/// environment for settings goes through here; `clippy.toml` refuses the std
+/// call. No setting parses from bytes that are not text, and children still
+/// inherit the pair from the real environment.
+pub fn utf8_vars() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
 pub fn home_dir() -> Option<PathBuf> {
     if let Some(h) = std::env::var_os("HOME") {
         return Some(h.into());

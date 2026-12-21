@@ -502,6 +502,263 @@ fn pnpmfile_honored_under_pnpm_incumbent_without_warning() {
     );
 }
 
+/// pnpm 10 and 11 name a project's pnpmfiles with the `pnpmfile` setting,
+/// which replaces the default, run `globalPnpmfile` first, and run none
+/// under `ignorePnpmfile` unless `--ignore-pnpmfile=false` says otherwise.
+/// `--ignore-pnpmfile` outranks `--pnpmfile` without refusing the pair.
+/// pnpm 10 also reads all three from `.npmrc`; pnpm 11 reads settings from
+/// YAML only. A named file that is missing fails the install.
+#[test]
+fn pnpmfile_settings_name_the_hooks_a_pnpm_project_runs() {
+    let hook = |name: &str| {
+        format!(
+            r#"module.exports = {{ hooks: {{ preResolution(ctx) {{ require('fs').appendFileSync('ran.txt', '{name} '); return ctx; }} }} }};"#
+        )
+    };
+    let manifest = |major: u32| {
+        format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{major}.0.0"}}"#)
+    };
+    let (default, a, b, g) = (hook("default"), hook("a"), hook("b"), hook("g"));
+    let dir = project(
+        "pnpmfile-settings",
+        &[
+            ("pnpm-lock.yaml", EMPTY_LOCK),
+            (".pnpmfile.cjs", &default),
+            ("a.cjs", &a),
+            ("b.cjs", &b),
+            ("g.cjs", &g),
+        ],
+    );
+    let npmrc = std::fs::read_to_string(dir.join(".npmrc")).unwrap();
+    let ran_with = |major: u32, yaml: Option<&str>, npmrc_extra: &str, flags: &[&str]| {
+        std::fs::write(dir.join("package.json"), manifest(major)).unwrap();
+        std::fs::write(dir.join(".npmrc"), format!("{npmrc}{npmrc_extra}")).unwrap();
+        let _ = std::fs::remove_file(dir.join("pnpm-workspace.yaml"));
+        if let Some(yaml) = yaml {
+            std::fs::write(dir.join("pnpm-workspace.yaml"), yaml).unwrap();
+        }
+        let _ = std::fs::remove_file(dir.join("ran.txt"));
+        let args = [&["install", "--no-frozen-lockfile"][..], flags].concat();
+        let (stdout, stderr, code) = run(&dir, &args);
+        let ran = std::fs::read_to_string(dir.join("ran.txt")).unwrap_or_default();
+        (code, ran, format!("{stdout}{stderr}"))
+    };
+    let ran =
+        |major: u32, yaml: Option<&str>, npmrc_extra: &str| ran_with(major, yaml, npmrc_extra, &[]);
+    let yaml = "pnpmfile:\n  - a.cjs\n  - b.cjs\nglobalPnpmfile: g.cjs\n";
+    for major in [10, 11] {
+        let (code, order, out) = ran(major, Some(yaml), "");
+        assert_eq!((code, order.as_str()), (0, "g a b "), "pnpm {major}: {out}");
+    }
+    let npmrc_names = "pnpmfile=b.cjs\nglobal-pnpmfile=g.cjs\n";
+    let (code, order, out) = ran(10, None, npmrc_names);
+    assert_eq!((code, order.as_str()), (0, "g b "), "pnpm 10 .npmrc: {out}");
+    let (code, order, out) = ran(11, None, npmrc_names);
+    assert_eq!(
+        (code, order.as_str()),
+        (0, "default "),
+        "pnpm 11 .npmrc: {out}"
+    );
+    for (major, yaml, npmrc_extra, flags, want) in [
+        (10, None, "ignore-pnpmfile=true\n", &[][..], ""),
+        (
+            10,
+            None,
+            "ignore-pnpmfile=true\n",
+            &["--ignore-pnpmfile=false"][..],
+            "default ",
+        ),
+        (11, None, "ignore-pnpmfile=true\n", &[][..], "default "),
+        (11, Some("ignorePnpmfile: true\n"), "", &[][..], ""),
+        (
+            11,
+            Some("ignorePnpmfile: true\n"),
+            "",
+            &["--ignore-pnpmfile=false"][..],
+            "default ",
+        ),
+        (11, None, "", &["--ignore-pnpmfile"][..], ""),
+        (
+            10,
+            None,
+            "ignore-pnpmfile=true\n",
+            &["--ignore-pnpmfile=false", "--pnpmfile", "a.cjs"][..],
+            "a ",
+        ),
+        (
+            11,
+            Some("ignorePnpmfile: true\n"),
+            "",
+            &[
+                "--ignore-pnpmfile=false",
+                "--pnpmfile",
+                "a.cjs",
+                "--global-pnpmfile",
+                "g.cjs",
+            ][..],
+            "g a ",
+        ),
+        (
+            11,
+            None,
+            "",
+            &[
+                "--ignore-pnpmfile",
+                "--pnpmfile",
+                "a.cjs",
+                "--global-pnpmfile",
+                "g.cjs",
+            ][..],
+            "",
+        ),
+    ] {
+        let (code, order, out) = ran_with(major, yaml, npmrc_extra, flags);
+        assert_eq!(
+            (code, order.as_str()),
+            (0, want),
+            "pnpm {major} {yaml:?} {npmrc_extra:?} {flags:?}: {out}"
+        );
+    }
+    let (code, order, out) = ran(11, Some("pnpmfile: missing.cjs\n"), "");
+    assert_ne!(code, 0, "{out}");
+    assert_eq!(order, "", "{out}");
+    // The diagnostic wraps at the terminal width, so match its parts.
+    assert!(
+        out.contains("PNPMFILE_NOT_FOUND") && out.contains("missing.cjs"),
+        "{out}"
+    );
+}
+
+/// A pnpm lockfile records the checksum of the pnpmfile hooks it was resolved
+/// with. As in pnpm 10 and 11, a frozen install refuses one the hook files no
+/// longer match, and a plain or `--lockfile-only` install resolves again and
+/// records the new checksum. A file named twice is hashed once.
+/// `--ignore-pnpmfile` leaves the recorded checksum standing under pnpm 11;
+/// pnpm 10 compares it against none. A global pnpmfile's hooks alone record
+/// the hash of no files.
+#[test]
+fn a_changed_pnpmfile_outdates_a_frozen_lockfile() {
+    let hook = |tag: &str| {
+        format!(
+            "module.exports = {{ hooks: {{ readPackage(pkg) {{ return pkg; }} }} }}; // {tag}\n"
+        )
+    };
+    let manifest = |major: u32| {
+        format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{major}.0.0"}}"#)
+    };
+    let dir = project(
+        "pnpmfile-checksum",
+        &[
+            ("package.json", &manifest(11)),
+            ("pnpm-lock.yaml", EMPTY_LOCK),
+            (".pnpmfile.cjs", &hook("v1")),
+        ],
+    );
+    // Each run starts without node_modules, so none rides the warm path.
+    let install = |args: &[&str]| {
+        let _ = std::fs::remove_dir_all(dir.join("node_modules"));
+        let (stdout, stderr, code) = run(&dir, &[&["install"][..], args].concat());
+        (code, format!("{stdout}{stderr}"))
+    };
+    let recorded = || {
+        std::fs::read_to_string(dir.join("pnpm-lock.yaml"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("pnpmfileChecksum: "))
+            .map(str::to_string)
+    };
+    let refused = |(code, out): &(i32, String)| {
+        *code != 0 && out.contains("OUTDATED_LOCKFILE") && out.contains("pnpmfile")
+    };
+
+    let run1 = install(&["--frozen-lockfile"]);
+    assert!(
+        refused(&run1),
+        "a hook added after the lockfile: {}",
+        run1.1
+    );
+    let (code, out) = install(&["--prefer-frozen-lockfile"]);
+    assert_eq!(code, 0, "{out}");
+    let first = recorded().expect("a plain install records the checksum");
+    let (code, out) = install(&["--frozen-lockfile"]);
+    assert_eq!(code, 0, "{out}");
+
+    std::fs::write(dir.join(".pnpmfile.cjs"), hook("v2")).unwrap();
+    let edited = install(&["--frozen-lockfile"]);
+    assert!(refused(&edited), "an edited hook: {}", edited.1);
+    let (code, out) = install(&["--lockfile-only"]);
+    assert_eq!(code, 0, "{out}");
+    assert_ne!(recorded(), Some(first), "--lockfile-only records the edit");
+
+    std::fs::write(
+        dir.join("pnpm-workspace.yaml"),
+        "pnpmfile:\n  - .pnpmfile.cjs\n  - .pnpmfile.cjs\n",
+    )
+    .unwrap();
+    let (code, out) = install(&["--frozen-lockfile"]);
+    assert_eq!(code, 0, "a file named twice hashes as one: {out}");
+    std::fs::remove_file(dir.join("pnpm-workspace.yaml")).unwrap();
+
+    let (code, out) = install(&["--frozen-lockfile", "--ignore-pnpmfile"]);
+    assert_eq!(code, 0, "pnpm 11 keeps the recorded checksum: {out}");
+    std::fs::write(dir.join("package.json"), manifest(10)).unwrap();
+    let ignored = install(&["--frozen-lockfile", "--ignore-pnpmfile"]);
+    assert!(
+        refused(&ignored),
+        "pnpm 10 compares it against none: {}",
+        ignored.1
+    );
+
+    std::fs::remove_file(dir.join(".pnpmfile.cjs")).unwrap();
+    std::fs::write(dir.join("g.cjs"), hook("g")).unwrap();
+    let (code, out) = install(&["--lockfile-only", "--global-pnpmfile", "g.cjs"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        recorded().as_deref(),
+        Some("sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="),
+        "a global pnpmfile's hooks alone record the hash of no files: {out}"
+    );
+}
+
+/// A project pnpmfile that is also the global one: pnpm 10 loads it once, as
+/// the global, and leaves it out of `pnpmfileChecksum`; pnpm 11 hashes it.
+#[test]
+fn a_pnpmfile_named_as_the_global_too_is_hashed_as_each_major_does() {
+    let manifest = |major: u32| {
+        format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{major}.0.0"}}"#)
+    };
+    let dir = project(
+        "pnpmfile-global-twice",
+        &[
+            ("pnpm-lock.yaml", EMPTY_LOCK),
+            (
+                ".pnpmfile.cjs",
+                "module.exports = { hooks: { readPackage(pkg) { return pkg; } } };\n",
+            ),
+        ],
+    );
+    let recorded = |major: u32, flags: &[&str]| {
+        std::fs::write(dir.join("package.json"), manifest(major)).unwrap();
+        let args = [&["install", "--lockfile-only"][..], flags].concat();
+        let (stdout, stderr, code) = run(&dir, &args);
+        assert_eq!(code, 0, "pnpm {major} {flags:?}: {stdout}{stderr}");
+        std::fs::read_to_string(dir.join("pnpm-lock.yaml"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("pnpmfileChecksum: "))
+            .map(str::to_string)
+    };
+    let twice = ["--global-pnpmfile", ".pnpmfile.cjs"];
+    let file_hash = recorded(11, &[]);
+    assert!(file_hash.is_some());
+    assert_eq!(recorded(11, &twice), file_hash, "pnpm 11 hashes the file");
+    assert_eq!(
+        recorded(10, &twice).as_deref(),
+        Some("sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="),
+        "pnpm 10 hashes no files"
+    );
+}
+
 /// `nub pm pin` — the lightweight lock. It writes ONLY the two nub identity
 /// fields (the exact corepack `packageManager: nub@<v>` pin that arms the
 /// self-shim, plus the beside-it devEngines caret) and touches nothing else:

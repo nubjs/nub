@@ -50,6 +50,13 @@ pub(super) fn try_install_fast_path(
     if !compatibility_metadata_is_current(cwd, opts, &snapshot.layout) {
         return Ok(None);
     }
+    // An offline install that skipped a configured advisory check leaves a
+    // tree that is current but unvetted. An install that can reach OSV takes
+    // the pipeline, which runs the check and clears the debt.
+    if snapshot.advisory_vetting_owed && opts.network_mode != aube_registry::NetworkMode::Offline {
+        tracing::debug!("install warm path skipped: an advisory check is owed");
+        return Ok(None);
+    }
     opts.control.check_cancelled()?;
     let total = snapshot
         .package_count
@@ -91,7 +98,13 @@ fn install_fast_path_eligible(
         && !opts.merge_git_branch_lockfiles
         && !opts.strict_no_lockfile
         && !dangerously_allow_all_builds
-        && modules_cache_sweep_default;
+        && modules_cache_sweep_default
+        // The state hash covers the pnpmfiles the settings name, not one a
+        // flag names or skips, so that run takes the pipeline and its
+        // lockfile checks.
+        && opts.pnpmfile.is_none()
+        && opts.global_pnpmfile.is_none()
+        && opts.ignore_pnpmfile.is_none();
     if !preconditions_met {
         return false;
     }
@@ -257,6 +270,9 @@ pub(super) fn emit_up_to_date(cwd: &Path, opts: &InstallOptions) -> miette::Resu
         let strict = aube_settings::resolved::strict_dep_builds(&ctx)
             || aube_settings::resolved::paranoid(&ctx);
         super::print_already_up_to_date();
+        if super::super::LifecycleScripts::resolve(&ctx).ignored() {
+            return Ok(());
+        }
         return super::unreviewed_builds::report(&unreviewed, strict, cwd);
     }
     super::print_already_up_to_date();

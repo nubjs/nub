@@ -116,6 +116,58 @@ impl InheritedPicks {
     }
 }
 
+/// What an install may take as already vetted: the picks of the lockfile on
+/// disk, and nothing a resolve added to them. One answer for both install
+/// paths, so a graph the lockfile did not wholly supply never passes as one
+/// it did.
+pub(crate) struct Provenance {
+    /// The graph holds a public registry pick the lockfile did not, or the
+    /// lockfile holds picks the install that wrote it never vetted, so the
+    /// advisory gate queries the live API.
+    pub(crate) fresh_resolution: bool,
+    /// It holds none, so the floor may inherit the lockfile's vetting.
+    pub(crate) lockfile_vetted: bool,
+    pub(crate) inherited_picks: InheritedPicks,
+}
+
+impl Provenance {
+    /// The resolver produced `graph`, starting from `prior`. `owed`: the last
+    /// install left the lockfile's vetting owed
+    /// ([`crate::state::InstallState::advisory_vetting_owed`]).
+    pub(crate) fn resolved(
+        cwd: &std::path::Path,
+        prior: Option<&aube_lockfile::LockfileGraph>,
+        graph: &aube_lockfile::LockfileGraph,
+        owed: bool,
+    ) -> Self {
+        let fresh_resolution =
+            owed || crate::commands::add_supply_chain::lockfile_has_new_picks(cwd, prior, graph);
+        Self {
+            fresh_resolution,
+            lockfile_vetted: !fresh_resolution,
+            inherited_picks: InheritedPicks::from_prior(prior),
+        }
+    }
+
+    /// `graph` was read from the lockfile; `as_locked` is the graph as read,
+    /// when anything was resolved into it since.
+    pub(crate) fn of(
+        cwd: &std::path::Path,
+        as_locked: Option<&aube_lockfile::LockfileGraph>,
+        graph: &aube_lockfile::LockfileGraph,
+        owed: bool,
+    ) -> Self {
+        match as_locked {
+            None => Self {
+                fresh_resolution: owed,
+                lockfile_vetted: !owed,
+                inherited_picks: InheritedPicks::All,
+            },
+            Some(locked) => Self::resolved(cwd, Some(locked), graph, owed),
+        }
+    }
+}
+
 /// Resolved floor state for one install. Construct via
 /// [`DefaultTrustFloor::from_settings`] after the post-resolve OSV
 /// routing has run (its return value is the `osv_gate_active` input),
@@ -434,6 +486,44 @@ pub(crate) fn dep_build_scripts_may_run(
 mod tests {
     use super::*;
     use aube_manifest::AllowBuildRaw;
+
+    /// A pick resolved into a graph read from the lockfile is a new pick:
+    /// the live advisory gate runs, the floor inherits nothing for it, and
+    /// the lockfile's own picks keep their inheritance.
+    #[test]
+    fn a_pick_resolved_into_a_locked_graph_is_not_inherited() {
+        let pkg = |name: &str| aube_lockfile::LockedPackage {
+            name: name.into(),
+            version: "1.0.0".into(),
+            dep_path: format!("{name}@1.0.0"),
+            ..Default::default()
+        };
+        let locked = aube_lockfile::LockfileGraph {
+            packages: [("parent@1.0.0".to_string(), pkg("parent"))].into(),
+            ..Default::default()
+        };
+        let mut filled = locked.clone();
+        filled.packages.insert("child@1.0.0".into(), pkg("child"));
+        let cwd = tempfile::tempdir().unwrap();
+
+        let unchanged = Provenance::of(cwd.path(), None, &locked, false);
+        assert!(!unchanged.fresh_resolution && unchanged.lockfile_vetted);
+        assert!(unchanged.inherited_picks.contains("parent@1.0.0"));
+
+        // A lockfile whose writer vetted nothing passes on nothing to inherit.
+        let owed = Provenance::of(cwd.path(), None, &locked, true);
+        assert!(owed.fresh_resolution && !owed.lockfile_vetted);
+        assert!(owed.inherited_picks.contains("parent@1.0.0"));
+
+        let provenance = Provenance::of(cwd.path(), Some(&locked), &filled, false);
+        assert!(
+            provenance.fresh_resolution,
+            "the live advisory gate must run"
+        );
+        assert!(!provenance.lockfile_vetted);
+        assert!(provenance.inherited_picks.contains("parent@1.0.0"));
+        assert!(!provenance.inherited_picks.contains("child@1.0.0"));
+    }
 
     fn active_floor() -> DefaultTrustFloor {
         DefaultTrustFloor {

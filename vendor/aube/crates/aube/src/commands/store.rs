@@ -1065,10 +1065,11 @@ fn apply_trees_prune(trees: &Path, plan: &TreesPrunePlan) {
     }
     let mut state = plan.deferred.clone();
     for tree in &plan.entries {
-        if aube_linker::remove_dir_all_with_retry(&tree.path).is_err() {
+        if aube_linker::remove_published_dir(&tree.path).is_err() {
             state.insert(tree.name.clone(), tree.first_seen);
         }
     }
+    aube_linker::sweep_all_staging_dirs(trees);
     // `state` holds only entries still on disk and still unreferenced, so the
     // file cannot grow without bound.
     write_grace_state(trees, &state);
@@ -1245,7 +1246,7 @@ fn apply_legacy_gvs_prune(plan: &LegacyGvsPrunePlan) {
     let mut state = plan.deferred.clone();
     let mut all_removed = true;
     for entry in &plan.entries {
-        if aube_linker::remove_dir_all_with_retry(&entry.path).is_err() {
+        if aube_linker::remove_published_dir(&entry.path).is_err() {
             state.insert(entry.name.clone(), entry.first_seen);
             all_removed = false;
         }

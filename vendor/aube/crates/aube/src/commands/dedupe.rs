@@ -1,9 +1,13 @@
 //! `aube dedupe` — collapse redundant lockfile versions by re-resolving fresh.
 //!
 //! The resolver's `resolve(&manifest, existing)` reuses versions from `existing`
-//! when they satisfy a range. Passing `existing = None` forces a fresh resolve
-//! that always picks the highest version satisfying each range, which
-//! naturally collapses duplicates left over from past adds/removes/updates.
+//! when they satisfy a range, along with the edges each locked package records.
+//! Passing `existing = None` re-reads every package's own ranges, and each range
+//! prefers the versions the lockfile holds, so a duplicate left over from past
+//! adds, removes and updates collapses while a release published since does not
+//! move anything. In a yarn.lock each range takes the highest of them that
+//! satisfies it, as Yarn's dedupe does; elsewhere a range prefers a version some
+//! project manifest names, as pnpm's does.
 
 use super::install;
 use miette::{Context, IntoDiagnostic, miette};
@@ -36,7 +40,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     // Read the existing lockfile purely for the diff. We do NOT pass it to
     // the resolver — passing `None` is what makes this "dedupe" instead of
     // "install": the resolver won't reuse stale pinned versions.
-    let existing = aube_lockfile::parse_lockfile(&cwd, &manifest).ok();
+    let existing = aube_lockfile::parse_lockfile_with_kind(&cwd, &manifest).ok();
 
     // Discover workspace packages so we resolve every importer, not just
     // the root package.json. Without this, dedupe would produce a graph
@@ -45,45 +49,34 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     let workspace_packages = aube_workspace::find_workspace_packages(&cwd)
         .into_diagnostic()
         .wrap_err("failed to discover workspace packages")?;
-    let is_workspace = !workspace_packages.is_empty();
 
     let mut manifests: Vec<(String, aube_manifest::PackageJson)> =
         vec![(".".to_string(), manifest.clone())];
-    let mut ws_package_versions: HashMap<String, String> = HashMap::new();
-
-    if is_workspace {
-        for pkg_dir in &workspace_packages {
-            let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
-                .map_err(miette::Report::new)
-                .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
-
-            let rel_path = pkg_dir
-                .strip_prefix(&cwd)
-                .unwrap_or(pkg_dir)
-                .to_string_lossy()
-                .to_string();
-
-            if let Some(name) = &pkg_manifest.name {
-                let version = pkg_manifest.version.as_deref().unwrap_or("0.0.0");
-                ws_package_versions.insert(name.clone(), version.to_string());
-            }
-
-            manifests.push((rel_path, pkg_manifest));
-        }
-    }
+    let (members, ws_package_versions) = member_manifests(&cwd, &workspace_packages)?;
+    manifests.extend(members);
 
     let workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
-    let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs)?;
+    let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs, None)?;
+    if let Some((locked, kind)) = &existing {
+        resolver = resolver
+            .with_preferred_versions(locked)
+            .with_highest_preferred_version(kind.dedupes_to_highest_version());
+        if !kind.dedupes_to_highest_version() {
+            resolver = resolver.with_manifest_preferences(manifests.iter().map(|(_, m)| m));
+        }
+    }
     let mut graph = resolver
         .resolve_workspace(&manifests, None, &ws_package_versions)
         .await
         .map_err(miette::Report::new)
         .wrap_err("failed to resolve dependencies")?;
 
-    let (removed, added) = diff_graphs(existing.as_ref(), &graph);
+    let existing_graph = existing.as_ref().map(|(g, kind)| (g, *kind));
+    let (removed, added) = diff_graphs(existing_graph, &graph);
+    let moved = moved_bindings(existing_graph, &graph);
 
     // No changes: report and exit cleanly.
-    if removed.is_empty() && added.is_empty() {
+    if removed.is_empty() && added.is_empty() && moved.is_empty() {
         eprintln!(
             "Lockfile is already deduped ({} packages)",
             graph.packages.len()
@@ -98,8 +91,16 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     for dep_path in &added {
         eprintln!("  + {dep_path}");
     }
+    for binding in &moved {
+        eprintln!("  ~ {binding}");
+    }
+    let moved_note = match moved.len() {
+        0 => String::new(),
+        1 => ", 1 dependency moved".to_string(),
+        n => format!(", {n} dependencies moved"),
+    };
     eprintln!(
-        "Dedupe: {} removed, {} added (net {} packages)",
+        "Dedupe: {} removed, {} added (net {} packages){moved_note}",
         removed.len(),
         added.len(),
         added.len() as i64 - removed.len() as i64,
@@ -109,7 +110,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         return Err(miette!("dedupe --check: lockfile is not deduped"));
     }
 
-    install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, false, None).await?;
+    install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, &Default::default()).await?;
     super::write_and_log_lockfile(&cwd, &graph, &manifest)?;
 
     // Resync node_modules against the new lockfile.
@@ -120,6 +121,33 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     .await?;
 
     Ok(())
+}
+
+type MemberManifests = (
+    Vec<(String, aube_manifest::PackageJson)>,
+    HashMap<String, String>,
+);
+
+/// Each workspace member's manifest under its importer key, the `/`-separated
+/// form the lockfile records on every platform, and each member's version.
+fn member_manifests(
+    cwd: &std::path::Path,
+    workspace_packages: &[std::path::PathBuf],
+) -> miette::Result<MemberManifests> {
+    let mut manifests = Vec::new();
+    let mut versions = HashMap::new();
+    for pkg_dir in workspace_packages {
+        let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
+            .map_err(miette::Report::new)
+            .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
+        if let Some(name) = &pkg_manifest.name {
+            let version = pkg_manifest.version.as_deref().unwrap_or("0.0.0");
+            versions.insert(name.clone(), version.to_string());
+        }
+        let importer = super::workspace_importer_path(cwd, pkg_dir)?;
+        manifests.push((importer, pkg_manifest));
+    }
+    Ok((manifests, versions))
 }
 
 /// Diff two lockfile graphs by dep_path. Returns `(removed, added)` — packages
@@ -138,11 +166,16 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
 /// while the lockfile stayed byte-identical, and `--check` failed
 /// forever. (`exec:` and non-member `link:` deps resolve symmetrically;
 /// they are excluded on the writer-parity ground alone.)
+///
+/// A format that records no peer contexts keys a package by name and version
+/// alone, so the fresh graph's peer-context suffixes are dropped before the
+/// comparison; otherwise every package with a peer read as changed.
 fn diff_graphs(
-    existing: Option<&aube_lockfile::LockfileGraph>,
+    existing: Option<(&aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
     new: &aube_lockfile::LockfileGraph,
 ) -> (Vec<String>, Vec<String>) {
-    fn serialized_keys(pkgs: &BTreeMap<String, aube_lockfile::LockedPackage>) -> BTreeSet<&String> {
+    let peer_contexts = existing.is_none_or(|(_, kind)| kind.records_peer_contexts());
+    let serialized_keys = |pkgs: &BTreeMap<String, aube_lockfile::LockedPackage>| {
         use aube_lockfile::LocalSource;
         pkgs.iter()
             .filter(|(_, pkg)| {
@@ -151,29 +184,114 @@ fn diff_graphs(
                     Some(LocalSource::Link(_) | LocalSource::Exec(_))
                 )
             })
-            .map(|(key, _)| key)
-            .collect()
-    }
+            .map(|(key, _)| {
+                if peer_contexts {
+                    key.clone()
+                } else {
+                    key.split('(').next().unwrap_or(key).to_string()
+                }
+            })
+            .collect::<BTreeSet<String>>()
+    };
 
     let empty: BTreeMap<String, aube_lockfile::LockedPackage> = BTreeMap::new();
-    let old_keys = serialized_keys(existing.map(|g| &g.packages).unwrap_or(&empty));
+    let old_keys = serialized_keys(existing.map(|(g, _)| &g.packages).unwrap_or(&empty));
     let new_keys = serialized_keys(&new.packages);
 
-    let removed: Vec<String> = old_keys
-        .difference(&new_keys)
-        .map(|s| s.to_string())
-        .collect();
-    let added: Vec<String> = new_keys
-        .difference(&old_keys)
-        .map(|s| s.to_string())
-        .collect();
+    let removed: Vec<String> = old_keys.difference(&new_keys).cloned().collect();
+    let added: Vec<String> = new_keys.difference(&old_keys).cloned().collect();
     (removed, added)
+}
+
+/// The dependency edges a fresh resolve binds to another version than the
+/// lockfile does, in a format whose own dedupe moves them: an importer's direct
+/// dependency as `<importer>: <name> <old> → <new>`, a package's as
+/// `<package>: <name> <old> → <new>`. A range can move to a version the graph
+/// keeps elsewhere, which adds and removes no package; pnpm's check diffs every
+/// importer's and every snapshot's dependencies, and Yarn's every descriptor, so
+/// both report it. Only registry targets count, and only an edge both graphs hold.
+fn moved_bindings(
+    existing: Option<(&aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
+    new: &aube_lockfile::LockfileGraph,
+) -> Vec<String> {
+    let Some((old, kind)) = existing.filter(|(_, kind)| kind.dedupe_reports_moved_dependencies())
+    else {
+        return Vec::new();
+    };
+    let peer_contexts = kind.records_peer_contexts();
+    let bindings = |graph: &aube_lockfile::LockfileGraph| {
+        let version_of = |dep_path: &str| {
+            graph
+                .packages
+                .get(dep_path)
+                .filter(|pkg| pkg.local_source.is_none())
+                .map(|pkg| pkg.version.clone())
+        };
+        let mut bindings: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        for (importer, deps) in &graph.importers {
+            for dep in deps {
+                if let Some(version) = version_of(&dep.dep_path) {
+                    bindings
+                        .entry((importer.clone(), dep.name.clone()))
+                        .or_default()
+                        .insert(version);
+                }
+            }
+        }
+        for (key, pkg) in &graph.packages {
+            if pkg.local_source.is_some() {
+                continue;
+            }
+            let owner = if peer_contexts {
+                key.as_str()
+            } else {
+                key.split('(').next().unwrap_or(key)
+            };
+            for (name, tail) in &pkg.dependencies {
+                if let Some(version) = version_of(&format!("{name}@{tail}")) {
+                    bindings
+                        .entry((owner.to_string(), name.clone()))
+                        .or_default()
+                        .insert(version);
+                }
+            }
+        }
+        bindings
+    };
+    let (old, new) = (bindings(old), bindings(new));
+    let list =
+        |versions: &BTreeSet<String>| versions.iter().cloned().collect::<Vec<_>>().join(", ");
+    old.iter()
+        .filter_map(|(key @ (owner, name), was)| {
+            let now = new.get(key)?;
+            (was != now).then(|| format!("{owner}: {name} {} → {}", list(was), list(now)))
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aube_lockfile::{LockedPackage, LockfileGraph};
+    use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph, LockfileKind};
+
+    /// A member's importer key is the lockfile's `/`-separated form on every
+    /// platform; a native Windows key (`packages\\m`) matched no importer, so a
+    /// member's move dropped out of the report. A backslash is an ordinary file name
+    /// character on Unix, which lets this stand in for the Windows path.
+    #[test]
+    fn a_member_is_keyed_as_the_lockfile_keys_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("packages\\m");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"m","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let (manifests, versions) = member_manifests(dir.path(), &[member]).unwrap();
+        assert_eq!(manifests[0].0, "packages/m");
+        assert_eq!(versions["m"], "1.0.0");
+    }
 
     fn pkg(dep_path: &str, name: &str, version: &str, alias_of: Option<&str>) -> LockedPackage {
         LockedPackage {
@@ -242,11 +360,77 @@ snapshots:
             Some("is-number"),
         )]);
         assert_eq!(
-            diff_graphs(Some(&parsed), &fresh),
+            diff_graphs(Some((&parsed, LockfileKind::Pnpm)), &fresh),
             (Vec::new(), Vec::new()),
             "parsed keys {:?} must match a fresh resolve",
             parsed.packages.keys().collect::<Vec<_>>()
         );
+    }
+
+    /// A yarn.lock or package-lock.json names a package with a peer by its
+    /// version alone, where a fresh resolve appends the peer it bound; pnpm's
+    /// format records the peer too, so there the suffix is a change.
+    #[test]
+    fn a_peer_suffix_counts_only_in_a_format_that_records_it() {
+        let parsed = graph(vec![pkg("consumer@1.0.0", "consumer", "1.0.0", None)]);
+        let fresh = graph(vec![pkg(
+            "consumer@1.0.0(provider@1.0.0)",
+            "consumer",
+            "1.0.0",
+            None,
+        )]);
+        let none = (Vec::new(), Vec::new());
+        for kind in [
+            LockfileKind::YarnBerry,
+            LockfileKind::Npm,
+            LockfileKind::Bun,
+        ] {
+            assert_eq!(diff_graphs(Some((&parsed, kind)), &fresh), none, "{kind:?}");
+        }
+        assert_ne!(
+            diff_graphs(Some((&parsed, LockfileKind::Pnpm)), &fresh),
+            none
+        );
+    }
+
+    /// A range moved onto a version another importer keeps adds and removes no
+    /// package. pnpm's and Yarn's checks report it; npm's dedupe moves a direct
+    /// dependency only to drop a copy.
+    #[test]
+    fn a_moved_range_counts_where_the_formats_dedupe_moves_it() {
+        let bound = |root: &str| {
+            let mut g = graph(vec![
+                pkg("picocolors@1.0.0", "picocolors", "1.0.0", None),
+                pkg("picocolors@1.1.1", "picocolors", "1.1.1", None),
+            ]);
+            for (importer, dep_path) in [
+                (".", root),
+                ("packages/a", "picocolors@1.0.0"),
+                ("packages/b", "picocolors@1.1.1"),
+            ] {
+                g.importers
+                    .entry(importer.to_string())
+                    .or_default()
+                    .push(DirectDep {
+                        name: "picocolors".to_string(),
+                        dep_path: dep_path.to_string(),
+                        dep_type: DepType::Production,
+                        specifier: None,
+                    });
+            }
+            g
+        };
+        let (parsed, fresh) = (bound("picocolors@1.0.0"), bound("picocolors@1.1.1"));
+        for kind in [LockfileKind::Pnpm, LockfileKind::YarnBerry] {
+            let existing = Some((&parsed, kind));
+            assert_eq!(diff_graphs(existing, &fresh), (Vec::new(), Vec::new()));
+            assert_eq!(
+                moved_bindings(existing, &fresh),
+                vec![".: picocolors 1.0.0 → 1.1.1".to_string()],
+                "{kind:?}"
+            );
+        }
+        assert!(moved_bindings(Some((&parsed, LockfileKind::Npm)), &fresh).is_empty());
     }
 
     /// The shape the reader must never hand back: a lingering canonical
@@ -269,7 +453,7 @@ snapshots:
             "7.0.0",
             Some("is-number"),
         )]);
-        let (removed, added) = diff_graphs(Some(&parsed), &fresh);
+        let (removed, added) = diff_graphs(Some((&parsed, LockfileKind::Pnpm)), &fresh);
         assert_eq!(removed, vec!["is-number@7.0.0".to_string()]);
         assert!(added.is_empty());
     }
@@ -324,7 +508,7 @@ snapshots:
             pkg("wrap-ansi@7.0.0", "wrap-ansi", "7.0.0", None),
         ]);
         assert_eq!(
-            diff_graphs(Some(&parsed), &fresh),
+            diff_graphs(Some((&parsed, LockfileKind::Pnpm)), &fresh),
             (Vec::new(), Vec::new()),
             "parsed keys {:?} must match a fresh resolve",
             parsed.packages.keys().collect::<Vec<_>>()

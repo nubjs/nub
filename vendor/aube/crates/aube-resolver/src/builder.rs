@@ -1,7 +1,7 @@
 use crate::FxHashMap;
 use crate::{
-    DependencyPolicy, MinimumReleaseAge, ReadPackageHook, ResolutionMode, ResolvedPackage,
-    Resolver, SupportedArchitectures, override_rule,
+    DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, ReadPackageHook, ResolutionMode,
+    ResolvedPackage, Resolver, SupportedArchitectures, override_rule,
 };
 use aube_registry::client::RegistryClient;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,10 +45,14 @@ impl Resolver {
             named_registries: BTreeMap::new(),
             read_package_hook: None,
             dependency_policy: DependencyPolicy::default(),
-            keep_importer_pins: false,
+            highest_locked_version: false,
+            preferred_versions: BTreeMap::new(),
+            manifest_specifiers: BTreeMap::new(),
+            highest_preferred_version: false,
             npm_links: false,
             section_precedence: aube_lockfile::SectionPrecedence::default(),
             linked_directories: BTreeSet::new(),
+            linked_manifest_reader: None,
             workspace_members: BTreeMap::new(),
             vulnerable_ranges: BTreeMap::new(),
             git_shallow_hosts: Vec::new(),
@@ -100,10 +104,14 @@ impl Resolver {
                 named_registries: BTreeMap::new(),
                 read_package_hook: None,
                 dependency_policy: DependencyPolicy::default(),
-                keep_importer_pins: false,
+                highest_locked_version: false,
+                preferred_versions: BTreeMap::new(),
+                manifest_specifiers: BTreeMap::new(),
+                highest_preferred_version: false,
                 npm_links: false,
                 section_precedence: aube_lockfile::SectionPrecedence::default(),
                 linked_directories: BTreeSet::new(),
+                linked_manifest_reader: None,
                 workspace_members: BTreeMap::new(),
                 vulnerable_ranges: BTreeMap::new(),
                 git_shallow_hosts: Vec::new(),
@@ -363,13 +371,119 @@ impl Resolver {
         self
     }
 
-    /// Keep each importer's locked pick for its direct dependencies. Without
-    /// this, a direct dependency takes the first locked version of that name
-    /// that satisfies its range, which can be a nested copy another package
-    /// needed rather than the one the importer was locked to.
-    pub fn with_keep_importer_pins(mut self, value: bool) -> Self {
-        self.keep_importer_pins = value;
+    /// Bind a range the existing lockfile has no answer for to the highest
+    /// version it locks that satisfies the range, as pnpm and Bun do. Without
+    /// this, the first such version in dep-path order wins, and so does the
+    /// first one settled earlier in the same resolve.
+    pub fn with_highest_locked_version(mut self, value: bool) -> Self {
+        self.highest_locked_version = value;
         self
+    }
+
+    /// Pick, for a range, the highest of `graph`'s versions that satisfies it,
+    /// as pnpm's and Yarn's dedupe prefer the versions their lockfile holds.
+    /// Unlike an existing lockfile, the graph is reused for nothing else: each
+    /// package comes from its packument, with the dependencies it declares.
+    pub fn with_preferred_versions(mut self, graph: &aube_lockfile::LockfileGraph) -> Self {
+        for pkg in graph.packages.values() {
+            if pkg.local_source.is_none() && !pkg.in_bundle {
+                let versions = self
+                    .preferred_versions
+                    .entry(pkg.registry_name().to_string())
+                    .or_default();
+                if !versions.contains(&pkg.version) {
+                    versions.push(pkg.version.clone());
+                }
+            }
+        }
+        self
+    }
+
+    /// Let the highest preferred version within a range outrank a version this
+    /// resolve already settled the name on, as Yarn's dedupe moves each range
+    /// to the highest version its lockfile holds. Without this a range dedupes
+    /// onto a settled version that satisfies it, as pnpm's does onto a version
+    /// a project manifest names.
+    pub fn with_highest_preferred_version(mut self, value: bool) -> Self {
+        self.highest_preferred_version = value;
+        self
+    }
+
+    /// Weigh what every importer's manifest specifies, as pnpm seeds its preferred
+    /// versions from all project manifests before it resolves anything. A range then
+    /// dedupes onto a version another manifest names whichever importer the resolve
+    /// reaches first, so a root `^1.0.0` locked to 1.1.1 moves onto a member's exact
+    /// `1.0.0` just as a member's range moves onto the root's.
+    pub fn with_manifest_preferences<'m>(
+        mut self,
+        manifests: impl IntoIterator<Item = &'m aube_manifest::PackageJson>,
+    ) -> Self {
+        for manifest in manifests {
+            let specs = manifest
+                .dependencies
+                .iter()
+                .chain(&manifest.dev_dependencies)
+                .chain(&manifest.optional_dependencies);
+            for (name, spec) in specs {
+                let (name, spec) = spec
+                    .strip_prefix("npm:")
+                    .and_then(|aliased| aliased.rsplit_once('@'))
+                    .filter(|(real, _)| !real.is_empty())
+                    .unwrap_or((name.as_str(), spec.as_str()));
+                if crate::semver_util::is_semver_range(spec) {
+                    self.manifest_specifiers
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(spec.to_string());
+                }
+            }
+        }
+        self
+    }
+
+    /// The preferred version of `registry_name` within `range`, weighed as pnpm's
+    /// resolver does: each manifest specifier other than `range` itself adds a million
+    /// to every version it admits, a version the lockfile holds adds one, and the
+    /// heaviest wins, the higher on a tie. Without manifest preferences that is the
+    /// highest version the lockfile holds.
+    pub(crate) fn preferred_version(&self, registry_name: &str, range: &str) -> Option<String> {
+        use crate::semver_util::version_satisfies;
+        let locked = self
+            .preferred_versions
+            .get(registry_name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let specifiers = self
+            .manifest_specifiers
+            .get(registry_name)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let named = specifiers
+            .iter()
+            .filter(|spec| node_semver::Version::parse(spec.as_str()).is_ok());
+        let weight = |version: &String| {
+            let admitting = specifiers
+                .iter()
+                .filter(|spec| spec.as_str() != range && version_satisfies(version, spec))
+                .count() as u64;
+            admitting * 1_000_000 + u64::from(locked.contains(version))
+        };
+        locked
+            .iter()
+            .chain(named)
+            .filter(|version| version_satisfies(version, range))
+            .max_by(|a, b| {
+                weight(a).cmp(&weight(b)).then_with(|| {
+                    match (
+                        node_semver::Version::parse(a.as_str()),
+                        node_semver::Version::parse(b.as_str()),
+                    ) {
+                        (Ok(a), Ok(b)) => a.cmp(&b),
+                        _ => a.cmp(b),
+                    }
+                })
+            })
+            .cloned()
     }
 
     /// Link `file:` directories instead of copying them, and resolve each
@@ -377,6 +491,13 @@ impl Resolver {
     /// an npm lockfile. See [`crate::npm_linked_directories`].
     pub fn with_npm_links(mut self, value: bool) -> Self {
         self.npm_links = value;
+        self
+    }
+
+    /// Read each linked directory's `package.json` with `read`, so the caller
+    /// can record the manifests the resolve was made from.
+    pub fn with_linked_manifest_reader(mut self, read: LinkedManifestReader) -> Self {
+        self.linked_manifest_reader = Some(read);
         self
     }
 

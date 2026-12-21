@@ -25,6 +25,7 @@ mod pm_engine;
 mod prefix;
 mod project_config;
 mod self_shim;
+mod switches;
 mod verify_deps;
 
 use anyhow::Result;

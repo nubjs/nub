@@ -101,7 +101,10 @@ async fn download_verify_extract(
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or("node-archive");
-    let archive_path = downloads.join(format!("{archive_name}.{}", std::process::id()));
+    let archive_path = downloads.join(format!(
+        "{archive_name}.{}",
+        aube_util::fs_atomic::unique_token()
+    ));
     let actual = stream_to_file(http, &spec.url, &archive_path, progress).await?;
 
     progress.on_phase(Some(version), InstallPhase::Verifying);
@@ -116,7 +119,10 @@ async fn download_verify_extract(
 
     // Extract into staging, then atomically publish.
     progress.on_phase(Some(version), InstallPhase::Extracting);
-    let staging = staging_root.join(format!("{version}.{}", std::process::id()));
+    let staging = staging_root.join(format!(
+        "{version}.{}",
+        aube_util::fs_atomic::unique_token()
+    ));
     std::fs::create_dir_all(&staging)
         .map_err(|e| Error::io(format!("create {}", staging.display()), e))?;
     let extract_archive = archive_path.clone();

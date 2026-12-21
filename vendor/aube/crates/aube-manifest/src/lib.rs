@@ -324,7 +324,7 @@ impl BundledDependencies {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Workspaces {
     /// Bare single-pattern form. npm accepts
@@ -335,12 +335,11 @@ pub enum Workspaces {
     String(String),
     Array(Vec<String>),
     Object {
-        // `packages` stays required (no `#[serde(default)]`) so that a
-        // typo like `"pacakges"` fails deserialization instead of
-        // silently producing an empty vec. Bun's object form always
-        // includes `packages`, so this doesn't lock out the catalog use
-        // case.
-        packages: Vec<String>,
+        // Absent in a Yarn 1 member that sets only `nohoist`. An object
+        // naming none of the four keys is refused (see `Deserialize`), so a
+        // typo like `"pacakges"` still fails instead of meaning no packages.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        packages: Option<Vec<String>>,
         // The three optional fields below are PRESENCE-AWARE — `Option`
         // around an already-emptiable collection — because npm copies a
         // manifest's `workspaces` verbatim into `packages[""]` of
@@ -370,12 +369,58 @@ pub enum Workspaces {
     },
 }
 
+impl<'de> Deserialize<'de> for Workspaces {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Shape {
+            String(String),
+            Array(Vec<String>),
+            Object {
+                #[serde(default)]
+                packages: Option<Vec<String>>,
+                #[serde(default)]
+                nohoist: Option<Vec<String>>,
+                #[serde(default)]
+                catalog: Option<BTreeMap<String, String>>,
+                #[serde(default)]
+                catalogs: Option<BTreeMap<String, BTreeMap<String, String>>>,
+            },
+        }
+        Ok(match Shape::deserialize(deserializer)? {
+            Shape::String(s) => Workspaces::String(s),
+            Shape::Array(v) => Workspaces::Array(v),
+            Shape::Object {
+                packages: None,
+                nohoist: None,
+                catalog: None,
+                catalogs: None,
+            } => {
+                return Err(serde::de::Error::custom(
+                    "`workspaces` names none of `packages`, `nohoist`, `catalog` or `catalogs`",
+                ));
+            }
+            Shape::Object {
+                packages,
+                nohoist,
+                catalog,
+                catalogs,
+            } => Workspaces::Object {
+                packages,
+                nohoist,
+                catalog,
+                catalogs,
+            },
+        })
+    }
+}
+
 impl Workspaces {
     pub fn patterns(&self) -> &[String] {
         match self {
             Workspaces::String(s) => std::slice::from_ref(s),
             Workspaces::Array(v) => v,
-            Workspaces::Object { packages, .. } => packages,
+            Workspaces::Object { packages, .. } => packages.as_deref().unwrap_or_default(),
         }
     }
 
@@ -1386,6 +1431,9 @@ pub enum Error {
     #[error("failed to parse {0}: {1}")]
     #[diagnostic(code(ERR_AUBE_MANIFEST_YAML_PARSE))]
     YamlParse(std::path::PathBuf, String),
+    #[error("failed to update {0}: {1}")]
+    #[diagnostic(code(ERR_AUBE_MANIFEST_YAML_PARSE))]
+    YamlEdit(std::path::PathBuf, String),
 }
 
 /// JSON parse failure with enough info for `miette`'s `fancy` handler to

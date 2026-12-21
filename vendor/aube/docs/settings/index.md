@@ -22,8 +22,9 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`auditConfig.ignoreCves`](#setting-auditconfig-ignorecves) | `list<string>` | Deprecated list of CVE identifiers ignored by audit. |
 | [`supportedArchitectures`](#setting-supportedarchitectures) | `object` | Specify architectures for optional dependency installation. |
 | [`ignoredOptionalDependencies`](#setting-ignoredoptionaldependencies) | `list<string>` | Skip optional dependencies by name. |
-| [`pnpmfilePath`](#setting-pnpmfilepath) | `string` | Location of the pnpmfile hook file. |
+| [`pnpmfile`](#setting-pnpmfile) | `list<string>` | The project's pnpmfiles, run in place of the default one. |
 | [`globalPnpmfile`](#setting-globalpnpmfile) | `string` | Path to a second pnpmfile that runs before the project's pnpmfile. |
+| [`ignorePnpmfile`](#setting-ignorepnpmfile) | `bool` | Run no pnpmfile at all, the global one included. |
 | [`minimumReleaseAge`](#setting-minimumreleaseage) | `int` | Delay installation of newly published versions (minutes). |
 | [`minimumPackageAge`](#setting-minimumpackageage) | `int` | Challenge newly registered package names during `aube add` (minutes). |
 | [`minimumReleaseAgeExclude`](#setting-minimumreleaseageexclude) | `list<string>` | Packages exempt from the `minimumReleaseAge` requirement. |
@@ -329,25 +330,22 @@ Skip optional dependencies by name.
 Named entries are skipped even if their platform/arch matches. Distinct
 from `--no-optional`, which drops *all* optional deps at install time.
 
-### `pnpmfilePath` {#setting-pnpmfilepath}
+### `pnpmfile` {#setting-pnpmfile}
 
-Location of the pnpmfile hook file.
+The project's pnpmfiles, run in place of the default one.
 
-- Type: `string`
+- Type: `list<string>`
 - Default: `undefined`
 - CLI flags: `--pnpmfile`
-- Environment: `AUBE_PNPMFILE_PATH`
-- Workspace YAML keys: `pnpmfilePath`
+- .npmrc keys: `pnpmfile`
+- Workspace YAML keys: `pnpmfile`
 
-Override for the pnpmfile discovery path. Defaults to
-`<project>/.pnpmfile.mjs` when present, otherwise `<project>/.pnpmfile.cjs`.
-Relative paths resolve against the project root; absolute paths are used
-as-is. A path that points at a missing file is a hard miss — aube emits a
-warning and runs with no pnpmfile rather than silently falling back to the
-default.
+Names the project's pnpmfile, or several, run in order in place of
+`<project>/.pnpmfile.mjs` / `<project>/.pnpmfile.cjs`. Relative paths resolve
+against the project root and `~/` against the home directory. A named file
+that is missing fails the command, as it does in pnpm.
 
-`--pnpmfile <path>` mirrors pnpm's CLI flag and takes precedence over the
-workspace yaml entry.
+`--pnpmfile <path>` takes precedence over the setting.
 
 Examples:
 
@@ -360,17 +358,36 @@ Path to a second pnpmfile that runs before the project's pnpmfile.
 - Type: `string`
 - Default: `undefined`
 - CLI flags: `--global-pnpmfile`
-- Environment: `AUBE_GLOBAL_PNPMFILE`
+- .npmrc keys: `global-pnpmfile`
+- Workspace YAML keys: `globalPnpmfile`
 
-Mirrors pnpm's `--global-pnpmfile <path>`. The global hook runs first and
-the local pnpmfile (if any) runs second, so per-project hooks can override
-org-wide rules. Relative paths resolve against the project root; absolute
-paths are used as-is. A typo (target missing) is a hard miss with a warning
-rather than a silent skip.
+Mirrors pnpm's `globalPnpmfile`. The global hook runs first and the
+project's pnpmfiles run after it, so per-project hooks can override
+org-wide rules. Relative paths resolve against the project root and `~/`
+against the home directory. A missing file fails the command, as it does
+in pnpm.
 
 Examples:
 
 - `aube install --global-pnpmfile ~/.config/aube/hooks.cjs`
+
+### `ignorePnpmfile` {#setting-ignorepnpmfile}
+
+Run no pnpmfile at all, the global one included.
+
+- Type: `bool`
+- Default: `false`
+- CLI flags: `--ignore-pnpmfile`
+- .npmrc keys: `ignore-pnpmfile`
+- Workspace YAML keys: `ignorePnpmfile`
+
+Mirrors pnpm's `ignorePnpmfile`: neither the project's pnpmfiles nor
+`globalPnpmfile` run. `--ignore-pnpmfile` and `--ignore-pnpmfile=false`
+override it for one command.
+
+Examples:
+
+- `aube install --ignore-pnpmfile`
 
 ### `minimumReleaseAge` {#setting-minimumreleaseage}
 

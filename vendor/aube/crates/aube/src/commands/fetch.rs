@@ -117,7 +117,7 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
 
     // `aube fetch` is a prefetch-only operation: the user is asking
     // us to populate the global store without running any scripts
-    // against their tree. Pass `ignore_scripts=true` so git deps
+    // against their tree, so git deps
     // with a `prepare` script get imported as-is instead of
     // triggering a nested install inside the clone.
     //
@@ -138,7 +138,7 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
         &store,
         client,
         None,
-        /*ignore_scripts=*/ true,
+        super::LifecycleScripts::OFF,
         /*git_prepare_depth=*/ 0,
         git_shallow_hosts,
     )

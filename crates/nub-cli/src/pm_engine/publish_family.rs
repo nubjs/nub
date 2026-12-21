@@ -128,6 +128,19 @@ pub(super) fn print_page(page: Option<String>) {
     );
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Set by a test that wants each engine verb's command table: the next
+    /// root to parse records itself here and exits instead of parsing.
+    pub(crate) static ROOT_PROBE: std::cell::RefCell<Option<Vec<&'static usage_rs::argv::Command<'static>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn probe_root(root: &'static usage_rs::argv::Command<'static>) -> bool {
+    ROOT_PROBE.with_borrow_mut(|probe| probe.as_mut().map(|roots| roots.push(root)).is_some())
+}
+
 /// [`print_page`] on stderr, for a usage failure and for the automatic help
 /// `arg_required_else_help` raises (which usage models as a failure, exit 2).
 pub(super) fn eprint_page(page: Option<String>) {
@@ -178,11 +191,22 @@ macro_rules! verb_cli {
                 use crate::pm_engine::publish_family::{
                     Parsed, eprint_page, print_page, set_display_name,
                 };
+                #[cfg(test)]
+                if crate::pm_engine::publish_family::probe_root(Self::command()) {
+                    return Parsed::Exit(0);
+                }
+                set_display_name(bin);
+                let args = match crate::switches::normalize(Self::command(), args, &[]) {
+                    Ok(args) => args,
+                    Err(message) => {
+                        eprint_page(Some(crate::switches::usage_error(&message)));
+                        return Parsed::Exit(aube_codes::exit::EXIT_CLI_USAGE);
+                    }
+                };
                 let owned: Vec<::std::ffi::OsString> =
                     args.iter().map(::std::ffi::OsString::from).collect();
                 let argv: Vec<&::std::ffi::OsStr> =
                     owned.iter().map(::std::ffi::OsString::as_os_str).collect();
-                set_display_name(bin);
                 match Self::parse_from(&argv) {
                     Ok(parsed) => Parsed::Ok(parsed),
                     Err(usage_rs::Error::Help { cmd, long }) => {

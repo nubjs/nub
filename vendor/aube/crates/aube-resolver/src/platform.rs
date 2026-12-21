@@ -329,45 +329,7 @@ pub fn filter_graph(
 
     // 3. Garbage-collect unreachable packages by walking from the
     //    surviving roots.
-    prune_unreachable(graph);
-}
-
-/// Drop every package no importer reaches.
-pub(crate) fn prune_unreachable(graph: &mut aube_lockfile::LockfileGraph) {
-    use crate::FxHashSet;
-
-    let mut reachable: FxHashSet<String> = FxHashSet::default();
-    let mut stack: Vec<String> = Vec::new();
-    for deps in graph.importers.values() {
-        for dep in deps {
-            stack.push(dep.dep_path.clone());
-        }
-    }
-    while let Some(dep_path) = stack.pop() {
-        if !reachable.insert(dep_path.clone()) {
-            continue;
-        }
-        if let Some(pkg) = graph.packages.get(&dep_path) {
-            // pnpm mirrors active optional edges into `dependencies`, but
-            // Yarn Berry records them only in `optional_dependencies`.
-            for (name, tail) in pkg
-                .dependencies
-                .iter()
-                .chain(pkg.optional_dependencies.iter())
-            {
-                // Resolve the edge through every reader convention,
-                // including the git/remote-tarball `name@url+<hash>` form
-                // — otherwise a canonically-keyed git/tarball child (and
-                // its whole subtree) is unreachable here and gets GC'd.
-                if let Some(child) =
-                    aube_lockfile::resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k))
-                {
-                    stack.push(child);
-                }
-            }
-        }
-    }
-    graph.packages.retain(|k, _| reachable.contains(k));
+    graph.retain_reached();
 }
 
 /// Set each package's `optional` flag the way pnpm marks the

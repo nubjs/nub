@@ -105,6 +105,7 @@ pub const ERR_AUBE_FILTER_GIT_FAILED: &str = "ERR_AUBE_FILTER_GIT_FAILED";
 pub const ERR_AUBE_MANIFEST_PARSE: &str = "ERR_AUBE_MANIFEST_PARSE";
 pub const ERR_AUBE_MANIFEST_YAML_PARSE: &str = "ERR_AUBE_MANIFEST_YAML_PARSE";
 pub const ERR_AUBE_INVALID_PACKAGE_EXTENSION: &str = "ERR_AUBE_INVALID_PACKAGE_EXTENSION";
+pub const ERR_AUBE_PNPMFILE_NOT_FOUND: &str = "ERR_AUBE_PNPMFILE_NOT_FOUND";
 
 // ── engine / cli ────────────────────────────────────────────────────
 pub const ERR_AUBE_UNSUPPORTED_ENGINE: &str = "ERR_AUBE_UNSUPPORTED_ENGINE";
@@ -609,6 +610,12 @@ pub const ALL: &[CodeMeta] = &[
         name: ERR_AUBE_INVALID_PACKAGE_EXTENSION,
         category: category::MANIFEST_WORKSPACE,
         description: "A `packageExtensions` entry had an invalid object shape or non-string dependency range.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: ERR_AUBE_PNPMFILE_NOT_FOUND,
+        category: category::MANIFEST_WORKSPACE,
+        description: "A pnpmfile named by `--pnpmfile`, `--global-pnpmfile` or the `pnpmfile` / `globalPnpmfile` settings does not exist.",
         exit_code: None,
     },
     CodeMeta {
