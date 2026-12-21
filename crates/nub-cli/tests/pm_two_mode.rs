@@ -720,6 +720,45 @@ fn a_changed_pnpmfile_outdates_a_frozen_lockfile() {
     );
 }
 
+/// A project pnpmfile that is also the global one: pnpm 10 loads it once, as
+/// the global, and leaves it out of `pnpmfileChecksum`; pnpm 11 hashes it.
+#[test]
+fn a_pnpmfile_named_as_the_global_too_is_hashed_as_each_major_does() {
+    let manifest = |major: u32| {
+        format!(r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{major}.0.0"}}"#)
+    };
+    let dir = project(
+        "pnpmfile-global-twice",
+        &[
+            ("pnpm-lock.yaml", EMPTY_LOCK),
+            (
+                ".pnpmfile.cjs",
+                "module.exports = { hooks: { readPackage(pkg) { return pkg; } } };\n",
+            ),
+        ],
+    );
+    let recorded = |major: u32, flags: &[&str]| {
+        std::fs::write(dir.join("package.json"), manifest(major)).unwrap();
+        let args = [&["install", "--lockfile-only"][..], flags].concat();
+        let (stdout, stderr, code) = run(&dir, &args);
+        assert_eq!(code, 0, "pnpm {major} {flags:?}: {stdout}{stderr}");
+        std::fs::read_to_string(dir.join("pnpm-lock.yaml"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("pnpmfileChecksum: "))
+            .map(str::to_string)
+    };
+    let twice = ["--global-pnpmfile", ".pnpmfile.cjs"];
+    let file_hash = recorded(11, &[]);
+    assert!(file_hash.is_some());
+    assert_eq!(recorded(11, &twice), file_hash, "pnpm 11 hashes the file");
+    assert_eq!(
+        recorded(10, &twice).as_deref(),
+        Some("sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="),
+        "pnpm 10 hashes no files"
+    );
+}
+
 /// `nub pm pin` — the lightweight lock. It writes ONLY the two nub identity
 /// fields (the exact corepack `packageManager: nub@<v>` pin that arms the
 /// self-shim, plus the beside-it devEngines caret) and touches nothing else:

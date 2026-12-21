@@ -285,7 +285,9 @@ impl Pnpmfiles {
     /// pnpm's `pnpmfileChecksum`: the hash of the project's files, `None`
     /// unless one of the files that run, the global one included, exports
     /// hooks. A global file's hooks alone record the hash of no files. A file
-    /// that fails to load or read counts as hookless, with a warning.
+    /// that fails to load or read counts as hookless, with a warning. A
+    /// project file that is also the global one is hashed as pnpm 11 does;
+    /// pnpm 10 loads it once, as the global, and leaves it out.
     pub async fn checksum(&self) -> Option<String> {
         let mut hooked = false;
         for path in self.ordered() {
@@ -301,7 +303,18 @@ impl Pnpmfiles {
         if !hooked {
             return None;
         }
-        hash_off_worker(self.local.clone()).await
+        let global_hashed = aube_util::engine_context().global_pnpmfile_duplicate_hashed;
+        hash_off_worker(self.hashed_files(global_hashed)).await
+    }
+
+    /// The files `pnpmfileChecksum` covers: the project's, less one that is
+    /// also the global file unless `global_hashed`.
+    fn hashed_files(&self, global_hashed: bool) -> Vec<PathBuf> {
+        self.local
+            .iter()
+            .filter(|path| global_hashed || self.global.as_ref() != Some(*path))
+            .cloned()
+            .collect()
     }
 
     /// The order pnpm runs them in: global first, so a project's hooks land
