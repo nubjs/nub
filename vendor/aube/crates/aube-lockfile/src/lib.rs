@@ -343,6 +343,10 @@ pub enum SectionPrecedence {
     /// `dependencies`, `*` included (measured, 4.9.1). A production install
     /// re-resolves the `dependencies` range, which a lockfile cannot record.
     YarnBerry,
+    /// Bun's for the root: that of Yarn 2 and later, without the declaration that
+    /// [`replaced_by_optional`] names (measured, 1.5.0). A workspace project keeps
+    /// all of its declarations: see [`SectionPrecedence::for_importer`].
+    Bun,
 }
 
 impl SectionPrecedence {
@@ -352,13 +356,74 @@ impl SectionPrecedence {
             LockfileKind::Npm | LockfileKind::NpmShrinkwrap => Self::Npm,
             LockfileKind::Yarn => Self::Yarn1,
             LockfileKind::YarnBerry => Self::YarnBerry,
-            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun => Self::Pnpm,
+            LockfileKind::Bun => Self::Bun,
+            LockfileKind::Aube | LockfileKind::Pnpm => Self::Pnpm,
+        }
+    }
+
+    /// The precedence for the project at `importer_path`.
+    pub fn for_importer(self, importer_path: &str) -> Self {
+        match self {
+            Self::Bun if importer_path != "." => Self::YarnBerry,
+            _ => self,
         }
     }
 }
 
+/// Whether Bun drops the root's declaration of `name` in `section`: one in
+/// `optionalDependencies` replaces the first of `dependencies` and
+/// `devDependencies` that has the name, and bun.lock has no row for it.
+pub(crate) fn replaced_by_optional(
+    manifest: &aube_manifest::PackageJson,
+    name: &str,
+    section: DepType,
+) -> bool {
+    manifest.optional_dependencies.contains_key(name)
+        && match section {
+            DepType::Production => true,
+            DepType::Dev => !manifest.dependencies.contains_key(name),
+            DepType::Optional => false,
+        }
+}
+
+/// The section whose range `name` gets when `precedence` installs it from
+/// `section`.
+pub fn range_section(
+    manifest: &aube_manifest::PackageJson,
+    precedence: SectionPrecedence,
+    name: &str,
+    section: DepType,
+) -> DepType {
+    use DepType::{Dev, Optional, Production};
+    let (order, skip_unversioned) = match precedence {
+        SectionPrecedence::Pnpm | SectionPrecedence::Npm => return section,
+        SectionPrecedence::Yarn1 => ([Optional, Production, Dev], true),
+        SectionPrecedence::YarnBerry | SectionPrecedence::Bun => {
+            ([Dev, Optional, Production], false)
+        }
+    };
+    let counts = |candidate: &DepType| {
+        let range = declarations_in(manifest, *candidate).get(name);
+        range.is_some_and(|range| !skip_unversioned || (!range.is_empty() && range != "*"))
+            && !(precedence == SectionPrecedence::Bun
+                && replaced_by_optional(manifest, name, *candidate))
+    };
+    order.into_iter().find(counts).unwrap_or(section)
+}
+
+fn declarations_in(
+    manifest: &aube_manifest::PackageJson,
+    section: DepType,
+) -> &BTreeMap<String, String> {
+    match section {
+        DepType::Production => &manifest.dependencies,
+        DepType::Dev => &manifest.dev_dependencies,
+        DepType::Optional => &manifest.optional_dependencies,
+    }
+}
+
 /// The dependencies `manifest` declares, each name once, from the section
-/// `precedence` installs it from.
+/// `precedence` installs it from and under the range of its [`range_section`].
 ///
 /// Under npm's precedence a name `is_workspace_member` accepts is the root's
 /// link to that member: Arborist gives the root a `workspace` edge for every
@@ -373,32 +438,9 @@ pub fn declared_dependencies<'m>(
     is_workspace_member: impl Fn(&str) -> bool + Copy + 'm,
 ) -> impl Iterator<Item = (&'m String, &'m String, DepType)> + 'm {
     let npm = precedence == SectionPrecedence::Npm;
-    // The range a name installs under: its own section's, except under Yarn.
-    let range = move |name: &str, own: &'m String| -> &'m String {
-        let (order, skip_unversioned) = match precedence {
-            SectionPrecedence::Pnpm | SectionPrecedence::Npm => return own,
-            SectionPrecedence::Yarn1 => (
-                [
-                    &manifest.optional_dependencies,
-                    &manifest.dependencies,
-                    &manifest.dev_dependencies,
-                ],
-                true,
-            ),
-            SectionPrecedence::YarnBerry => (
-                [
-                    &manifest.dev_dependencies,
-                    &manifest.optional_dependencies,
-                    &manifest.dependencies,
-                ],
-                false,
-            ),
-        };
-        order
-            .into_iter()
-            .filter_map(|section| section.get(name))
-            .find(|r| !skip_unversioned || (!r.is_empty() && r.as_str() != "*"))
-            .unwrap_or(own)
+    let range = move |name: &str, own: &'m String, section: DepType| -> &'m String {
+        let section = range_section(manifest, precedence, name, section);
+        declarations_in(manifest, section).get(name).unwrap_or(own)
     };
     let member = move |name: &str| npm && is_workspace_member(name);
     let in_production = move |name: &str| manifest.dependencies.contains_key(name);
@@ -410,7 +452,13 @@ pub fn declared_dependencies<'m>(
         .filter(move |(name, _)| {
             member(name.as_str()) || (!in_optional(name.as_str()) && !in_dev(name.as_str()))
         })
-        .map(move |(name, own)| (name, range(name, own), DepType::Production));
+        .map(move |(name, own)| {
+            (
+                name,
+                range(name, own, DepType::Production),
+                DepType::Production,
+            )
+        });
     let dev = manifest
         .dev_dependencies
         .iter()
@@ -431,7 +479,7 @@ pub fn declared_dependencies<'m>(
             } else {
                 DepType::Dev
             };
-            (name, range(name, own), section)
+            (name, range(name, own, DepType::Dev), section)
         });
     let optional = manifest
         .optional_dependencies
@@ -449,7 +497,7 @@ pub fn declared_dependencies<'m>(
             } else {
                 DepType::Optional
             };
-            (name, range(name, own), section)
+            (name, range(name, own, DepType::Optional), section)
         });
     production.chain(dev).chain(optional)
 }
@@ -2055,16 +2103,16 @@ mod section_precedence_tests {
         picked
     }
 
-    /// Both Yarn majors keep pnpm's sections and take the range from another:
-    /// Yarn 1 the first that names a version in pnpm's order, Yarn 2 and later
-    /// the first in npm's.
+    /// Yarn and Bun keep pnpm's sections and take the range from another: Yarn 1
+    /// the first that names a version in pnpm's order, Yarn 2 and later the first
+    /// in npm's. Bun's root first loses a declaration to `optionalDependencies`.
     #[test]
-    fn yarn_takes_a_name_s_range_from_its_own_order_of_sections() {
+    fn yarn_and_bun_take_a_name_s_range_from_their_own_order_of_sections() {
         let manifest: aube_manifest::PackageJson = serde_json::from_str(
             r#"{
-                "dependencies": {"star": "*", "empty": "", "own": "1.0.0", "both": "^6.0.0", "devstar": "^6.0.0"},
-                "devDependencies": {"star": "^2.0.0", "empty": "^3.0.0", "own": "^4.0.0", "opt": "^5.0.0", "devstar": "*"},
-                "optionalDependencies": {"opt": "*", "both": "7.0.0"}
+                "dependencies": {"star": "*", "empty": "", "own": "1.0.0", "both": "^6.0.0", "devstar": "^6.0.0", "all": "1.0.0"},
+                "devDependencies": {"star": "^2.0.0", "empty": "^3.0.0", "own": "^4.0.0", "opt": "^5.0.0", "devstar": "*", "all": "2.0.0"},
+                "optionalDependencies": {"opt": "*", "both": "7.0.0", "all": "3.0.0"}
             }"#,
         )
         .unwrap();
@@ -2079,6 +2127,7 @@ mod section_precedence_tests {
         assert_eq!(
             rows(SectionPrecedence::Pnpm),
             [
+                "all 3.0.0 Optional",
                 "both 7.0.0 Optional",
                 "devstar ^6.0.0 Production",
                 "empty  Production",
@@ -2090,6 +2139,7 @@ mod section_precedence_tests {
         assert_eq!(
             rows(SectionPrecedence::Yarn1),
             [
+                "all 3.0.0 Optional",
                 "both 7.0.0 Optional",
                 "devstar ^6.0.0 Production",
                 "empty ^3.0.0 Production",
@@ -2101,6 +2151,7 @@ mod section_precedence_tests {
         assert_eq!(
             rows(SectionPrecedence::YarnBerry),
             [
+                "all 2.0.0 Optional",
                 "both 7.0.0 Optional",
                 "devstar * Production",
                 "empty ^3.0.0 Production",
@@ -2108,6 +2159,22 @@ mod section_precedence_tests {
                 "own ^4.0.0 Production",
                 "star ^2.0.0 Production",
             ]
+        );
+        assert_eq!(
+            rows(SectionPrecedence::Bun.for_importer(".")),
+            [
+                "all 2.0.0 Optional",
+                "both 7.0.0 Optional",
+                "devstar * Production",
+                "empty ^3.0.0 Production",
+                "opt * Optional",
+                "own ^4.0.0 Production",
+                "star ^2.0.0 Production",
+            ]
+        );
+        assert_eq!(
+            rows(SectionPrecedence::Bun.for_importer("packages/a")),
+            rows(SectionPrecedence::YarnBerry)
         );
     }
 

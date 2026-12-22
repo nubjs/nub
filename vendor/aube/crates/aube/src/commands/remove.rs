@@ -134,6 +134,7 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
         &manifest,
         workspace_catalogs.clone(),
         args.ignore_scripts,
+        super::lockfile_kind_for_write(&cwd)?,
     )?;
 
     if uninstall_hooks {

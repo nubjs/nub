@@ -1,5 +1,5 @@
 use super::projects::{self, Projects};
-use crate::{Error, LocalSource, LockedPackage, LockfileGraph};
+use crate::{DepType, Error, LocalSource, LockedPackage, LockfileGraph};
 use aube_util::path::{normalize_dep_path, normalize_lexical};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -89,11 +89,17 @@ pub fn write(
                 pairs.push(("bin".to_string(), bin.clone()));
             }
         }
-        if !pj.dependencies.is_empty() {
-            pairs.push(("dependencies".to_string(), json!(pj.dependencies)));
-        }
-        if !pj.dev_dependencies.is_empty() {
-            pairs.push(("devDependencies".to_string(), json!(pj.dev_dependencies)));
+        for (section, field, declared) in [
+            (DepType::Production, "dependencies", &pj.dependencies),
+            (DepType::Dev, "devDependencies", &pj.dev_dependencies),
+        ] {
+            let kept: BTreeMap<_, _> = declared
+                .iter()
+                .filter(|(name, _)| !(is_root && crate::replaced_by_optional(pj, name, section)))
+                .collect();
+            if !kept.is_empty() {
+                pairs.push((field.to_string(), json!(kept)));
+            }
         }
         if !pj.optional_dependencies.is_empty() {
             pairs.push((

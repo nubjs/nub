@@ -3032,6 +3032,60 @@ fn a_yarn_berry_dependency_repeated_as_a_dev_dependency_installs_under_the_dev_r
     assert_eq!(project.load("child"), "child 1.0.0");
 }
 
+/// Bun installs a repeated name under its `devDependencies` range too. In the
+/// root an `optionalDependencies` declaration first replaces one of the others, so
+/// a name in those two gets the optional range there and the dev range in a
+/// member. `nub update` rewrites the range that counts.
+#[test]
+fn a_bun_dependency_repeated_in_another_section_installs_under_buns_range() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("child@1.0.0", "module.exports = 'child 1.0.0'"),
+        package("child@2.0.0", "module.exports = 'child 2.0.0'"),
+        package("child@3.0.0", "module.exports = 'child 3.0.0'"),
+        package("maybe@1.0.0", "module.exports = 'maybe 1.0.0'"),
+        package("maybe@2.0.0", "module.exports = 'maybe 2.0.0'"),
+    ]);
+    let project = registry.project();
+    let member = Project {
+        dir: project.dir.join("a"),
+        home: project.home.clone(),
+    };
+    std::fs::create_dir_all(&member.dir).unwrap();
+    let mut manifest = json!({
+        "name": "a", "version": "1.0.0", "private": true,
+        "dependencies": { "child": "2.0.0" },
+        "devDependencies": { "child": "1.0.0", "maybe": "1.0.0" },
+        "optionalDependencies": { "maybe": "2.0.0" },
+    });
+    member.write("package.json", &manifest.to_string());
+    manifest["name"] = "root".into();
+    manifest["workspaces"] = json!(["a"]);
+    manifest["packageManager"] = "bun@1.5.0".into();
+    project.write("package.json", &manifest.to_string());
+
+    project.nub(&["install"]);
+    project.nub(&["install", "--frozen-lockfile"]);
+    for (at, maybe) in [(&project, "maybe 2.0.0"), (&member, "maybe 1.0.0")] {
+        assert_eq!(at.load("child"), "child 1.0.0");
+        assert_eq!(at.load("maybe"), maybe);
+    }
+
+    for at in [&project, &member] {
+        at.nub(&["update", "--latest", "child"]);
+        let updated = std::fs::read(at.dir.join("package.json")).unwrap();
+        let updated: Value = serde_json::from_slice(&updated).unwrap();
+        assert_eq!(updated["dependencies"]["child"], "2.0.0");
+        assert_eq!(updated["devDependencies"]["child"], "3.0.0");
+        assert_eq!(at.load("child"), "child 3.0.0");
+    }
+    project.nub(&["install", "--frozen-lockfile"]);
+}
+
 /// Yarn 1 records a dependency that `resolutions` sends to a local folder
 /// under the dependency's own pattern, with no tarball. The install links the
 /// folder instead of fetching version 0.0.0 from the registry.
