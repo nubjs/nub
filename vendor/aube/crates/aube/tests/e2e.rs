@@ -1360,6 +1360,71 @@ fn git_dep_prepare_is_refused_unless_the_allowlist_names_its_source() {
     );
 }
 
+/// Projects that do not build a package share one directory for it in the
+/// global virtual store. Approving its build in one of them moves that
+/// project to a directory of its own before the scripts run, as pnpm does,
+/// so the project that denies the build never sees their output.
+#[test]
+fn an_approved_build_stays_out_of_projects_that_deny_it() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo(
+        &sbx,
+        &[(
+            "package.json",
+            r#"{ "name": "scripted", "version": "1.0.0",
+                 "scripts": { "postinstall": "node -e \"require('fs').appendFileSync('ran.txt', '1')\"" } }"#,
+        )],
+    );
+    let project = |name: &str, allow: &str| {
+        let dir = sbx.home.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".npmrc"),
+            "enableGlobalVirtualStore=true\nhoist=false\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("package.json"),
+            format!(
+                r#"{{ "name": "{name}", "version": "0.0.0", "dependencies": {{ "scripted": "{url}" }},
+                     "pnpm": {{ "allowBuilds": {{ {allow} }} }} }}"#
+            ),
+        )
+        .unwrap();
+        dir
+    };
+    let ran = |dir: &std::path::Path| {
+        fs::read_to_string(dir.join("node_modules/scripted/ran.txt")).unwrap_or_default()
+    };
+    let aube =
+        |dir: &std::path::Path, args: &[&str]| sbx.cmd().current_dir(dir).args(args).assert();
+
+    let denies = project("denies", r#""scripted": false"#);
+    let approves = project("approves", "");
+    aube(&denies, &["install"]).success();
+    aube(&approves, &["install"]).code(1);
+    let shared =
+        |dir: &std::path::Path| fs::canonicalize(dir.join("node_modules/scripted")).unwrap();
+    assert_eq!(shared(&denies), shared(&approves), "neither builds it yet");
+
+    aube(&approves, &["approve-builds", "--all"]).success();
+    assert_eq!(ran(&approves), "1");
+    assert_eq!(
+        ran(&denies),
+        "",
+        "the build reached a project that denies it"
+    );
+
+    // The project's own directory from here on: scripts run again in place,
+    // and an install finds them already run.
+    aube(&approves, &["rebuild"]).success();
+    assert_eq!(ran(&approves), "11");
+    aube(&approves, &["install"]).success();
+    assert_eq!(ran(&approves), "11");
+    assert_eq!(ran(&denies), "");
+}
+
 /// A git dependency with no `prepare` but a `prepack` and its `main`
 /// missing is built too, and its publishing scripts run with their
 /// `pre`/`post` hooks, as `npm run prepack` runs them for pnpm: here

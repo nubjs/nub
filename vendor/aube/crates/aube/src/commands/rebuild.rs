@@ -19,7 +19,8 @@ use std::collections::HashSet;
 /// auto-install: `aube install` already runs these same scripts after
 /// linking, so triggering an install here would double-run every script
 /// on a stale tree. Users who actually want a fresh install should run
-/// `aube install`.
+/// `aube install`. The one tree it links again, with scripts off, is one in
+/// the global virtual store whose build policy changed ([`relink_to_build`]).
 #[derive(Debug, usage_rs::Args)]
 pub struct RebuildArgs {
     /// Optional package names. When supplied, only matching deps'
@@ -183,8 +184,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                 node_linker_setting,
                 aube_settings::resolved::NodeLinker::Hoisted
             );
-            let canonicalize_package_dir = cfg!(windows)
-                && isolated
+            let shared_store = isolated
                 && super::install::detect_existing_global_virtual_store(
                     &cwd,
                     &aube_dir,
@@ -192,6 +192,18 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                     &super::global_virtual_store_dir(&cwd),
                 )
                 .unwrap_or(false);
+            let canonicalize_package_dir = cfg!(windows) && shared_store;
+            if shared_store {
+                let current = super::install::BuildKeys::new(
+                    &graph,
+                    &policy,
+                    aube_settings::resolved::default_trust(&settings_ctx),
+                    node_version.as_deref(),
+                );
+                if !crate::state::read_build_keys(&cwd).is_some_and(|keys| keys.cover(&current)) {
+                    relink_to_build(&cwd, &graph).await?;
+                }
+            }
             let prefer_symlinked_executables =
                 aube_settings::resolved::prefer_symlinked_executables(&settings_ctx)
                     .or(isolated.then_some(false));
@@ -296,6 +308,37 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
     }
 
     Ok(())
+}
+
+/// Link the installed tree again under the current build policy, as pnpm's
+/// `rebuild` does under its global virtual store. A package that was not
+/// allowed to build when it was linked shares its directory with every other
+/// project that does not build it, and scripts run there would put their
+/// output in all of them.
+async fn relink_to_build(
+    cwd: &std::path::Path,
+    graph: &aube_lockfile::LockfileGraph,
+) -> miette::Result<()> {
+    let mut opts = super::install::InstallOptions::with_mode(super::install::FrozenMode::Frozen);
+    opts.project_dir = Some(cwd.to_path_buf());
+    opts.dep_selection = crate::state::read_dep_selection(cwd);
+    // `rebuild` runs the scripts itself, for the packages it was asked for.
+    opts.set_ignore_scripts(Some(true));
+    opts.control = super::install::InstallControl::silent();
+    // What a `--filter` install left out stays out.
+    if let Some(linked) = crate::state::known_linked_importers(cwd)
+        && !graph.importers.keys().all(|key| linked.contains(key))
+    {
+        opts.workspace_filter = aube_workspace::selector::EffectiveFilter::from_filters(
+            linked.iter().map(|importer| format!("./{importer}")),
+        );
+    }
+    Box::pin(super::install::run(opts)).await.wrap_err_with(|| {
+        format!(
+            "cannot link the packages to build; run `{}`, which also runs their approved scripts",
+            aube_util::cmd("install")
+        )
+    })
 }
 
 async fn run_filtered(

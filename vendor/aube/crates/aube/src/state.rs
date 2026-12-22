@@ -11,6 +11,7 @@ const LINKED_GRAPH_FILE_NAME: &str = "linked-graph.json";
 const LICENSE_STATE_FILE_NAME: &str = "licenses.json";
 const HOISTED_PLACEMENTS_FILE_NAME: &str = "hoisted-placements.json";
 const DEP_SELECTION_FILE_NAME: &str = "dep-selection.json";
+const BUILD_KEYS_FILE_NAME: &str = "build-keys.json";
 const LINKED_IMPORTERS_FILE_NAME: &str = "linked-importers.json";
 const UNFINISHED_FILE_NAME: &str = "link-in-progress";
 
@@ -1613,6 +1614,25 @@ pub fn read_dep_selection(project_dir: &Path) -> DepSelection {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+/// Record what the build policy added to the shared store's paths when the
+/// install linked the tree. A sidecar for [`write_dep_selection`]'s reason.
+pub(crate) fn write_build_keys(
+    project_dir: &Path,
+    keys: &crate::commands::install::BuildKeys,
+) -> Result<(), std::io::Error> {
+    let state_path = state_dir(project_dir);
+    remove_legacy_state_file(&state_path)?;
+    std::fs::create_dir_all(&state_path)?;
+    let json = serde_json::to_vec(keys)?;
+    aube_util::fs_atomic::atomic_write(&state_path.join(BUILD_KEYS_FILE_NAME), &json)
+}
+
+/// `None` when no install recorded any, an older version's included.
+pub(crate) fn read_build_keys(project_dir: &Path) -> Option<crate::commands::install::BuildKeys> {
+    let bytes = std::fs::read(state_dir(project_dir).join(BUILD_KEYS_FILE_NAME)).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// The `modules_dir_name` directories an install of `project_dir` links

@@ -412,6 +412,13 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         state::write_linked_importers(cwd, &graph_for_link.importers.keys().cloned().collect())
             .into_diagnostic()
             .wrap_err("failed to record the linked importers")?;
+        let default_trust = aube_settings::resolved::default_trust(settings_ctx);
+        state::write_build_keys(
+            cwd,
+            &super::BuildKeys::new(graph, build_policy, default_trust, node_version),
+        )
+        .into_diagnostic()
+        .wrap_err("failed to record the packages linked to be built")?;
     }
 
     // 7a. Dependency lifecycle scripts (allowBuilds).

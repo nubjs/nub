@@ -2,7 +2,7 @@ use super::add_supply_chain::AdvisoryVerdict;
 use super::make_client;
 use crate::progress::InstallProgress;
 use miette::{Context, IntoDiagnostic, miette};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
 mod advisory;
@@ -393,18 +393,66 @@ pub(crate) fn package_build_is_allowed(
 /// unknown at prewarm time, which computes these same hashes before the floor
 /// exists. Folding the engine for a package that then does not build costs a
 /// little store dedup; omitting it for one that does is the ABI bug.
+///
+/// An explicit denial is final, so a denied package keeps the plain path. On
+/// the engine's path it would be handed the files a project that allows the
+/// build left there.
 pub(crate) fn build_may_key_engine(
     policy: &aube_scripts::BuildPolicy,
     pkg: &aube_lockfile::LockedPackage,
     default_trust_enabled: bool,
 ) -> bool {
-    package_build_is_allowed(policy, pkg)
-        || (default_trust_enabled
-            // Registry-resolved only, matching `DefaultTrustFloor::trusts` so an
-            // alias or a file:/git package cannot borrow a listed name's bucket.
-            && pkg.local_source.is_none()
-            && !pkg.registry_git_hosted
-            && aube_scripts::is_default_trusted(pkg.registry_name()))
+    match default_trust::decide_package_build(policy, pkg) {
+        aube_scripts::AllowDecision::Allow => true,
+        aube_scripts::AllowDecision::Deny => false,
+        aube_scripts::AllowDecision::Unspecified => {
+            default_trust_enabled
+                // Registry-resolved only, matching `DefaultTrustFloor::trusts` so an
+                // alias or a file:/git package cannot borrow a listed name's bucket.
+                && pkg.local_source.is_none()
+                && !pkg.registry_git_hosted
+                && aube_scripts::is_default_trusted(pkg.registry_name())
+        }
+    }
+}
+
+/// What the build policy adds to the shared store's paths: the engine, and
+/// the packages that carry it ([`build_may_key_engine`]). Recorded when a tree
+/// is linked, so `rebuild` can tell that a package it is about to build still
+/// sits on the path every project that does not build it uses.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct BuildKeys {
+    engine: Option<String>,
+    packages: BTreeSet<String>,
+}
+
+impl BuildKeys {
+    pub(crate) fn new(
+        graph: &aube_lockfile::LockfileGraph,
+        policy: &aube_scripts::BuildPolicy,
+        default_trust_enabled: bool,
+        node_version: Option<&str>,
+    ) -> Self {
+        Self {
+            engine: node_version.map(|v| aube_lockfile::graph_hash::engine_name_default(v).0),
+            packages: graph
+                .packages
+                .values()
+                .filter(|pkg| build_may_key_engine(policy, pkg, default_trust_enabled))
+                .map(|pkg| {
+                    pkg.source_approval_key()
+                        .unwrap_or_else(|| format!("{}@{}", pkg.registry_name(), pkg.version))
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether a tree linked with these keys has every package of `current` on
+    /// a path of its own engine.
+    pub(crate) fn cover(&self, current: &Self) -> bool {
+        current.packages.is_empty()
+            || (self.engine == current.engine && current.packages.is_subset(&self.packages))
+    }
 }
 
 #[derive(Default)]
@@ -3724,6 +3772,43 @@ mod engine_fold_agreement_tests {
             "the engine taint must cascade to every dependent, or a consumer's \
              path points at an ABI it did not key"
         );
+    }
+
+    #[test]
+    fn a_denied_package_never_shares_a_path_with_its_built_copy() {
+        // On the default-trust list, so only an explicit decision separates
+        // the two.
+        let pkg = locked("better-sqlite3");
+        let policy = |allow: bool| {
+            let rules = BTreeMap::from([(
+                "better-sqlite3".to_string(),
+                aube_manifest::AllowBuildRaw::Bool(allow),
+            )]);
+            aube_scripts::BuildPolicy::from_config(&rules, &[], &[], false).0
+        };
+        assert!(build_may_key_engine(&policy(true), &pkg, true));
+        assert!(!build_may_key_engine(&policy(false), &pkg, true));
+    }
+
+    #[test]
+    fn build_keys_cover_a_policy_that_builds_no_more_than_the_linked_one() {
+        let mut graph = aube_lockfile::LockfileGraph::default();
+        for name in ["a", "b"] {
+            graph.packages.insert(format!("{name}@1.0.0"), locked(name));
+        }
+        let keys = |allow: &[&str], node: &str| {
+            let rules = allow
+                .iter()
+                .map(|name| (name.to_string(), aube_manifest::AllowBuildRaw::Bool(true)))
+                .collect();
+            let policy = aube_scripts::BuildPolicy::from_config(&rules, &[], &[], false).0;
+            BuildKeys::new(&graph, &policy, false, Some(node))
+        };
+        let linked = keys(&["a"], "22.15.0");
+        assert!(linked.cover(&keys(&["a"], "22.16.0")));
+        assert!(linked.cover(&keys(&[], "24.0.0")), "nothing to build");
+        assert!(!linked.cover(&keys(&["a", "b"], "22.15.0")), "b is new");
+        assert!(!linked.cover(&keys(&["a"], "24.0.0")), "another Node ABI");
     }
 
     fn locked(name: &str) -> aube_lockfile::LockedPackage {
