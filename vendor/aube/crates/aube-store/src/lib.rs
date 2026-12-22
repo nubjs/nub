@@ -2361,6 +2361,64 @@ mod tests {
         assert!(dir.starts_with(&cache), "{}", dir.display());
     }
 
+    /// The remotes share one scratch clone, so a tag an earlier one left there
+    /// must not stop the next from bringing its own of the same name.
+    #[test]
+    fn test_git_shallow_clone_takes_a_tag_an_earlier_remote_also_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (stale, _) = fixture_repo(tmp.path(), "stale", Some("v1.0.0"));
+        let (good, sha) = fixture_repo(tmp.path(), "good", Some("v1.0.0"));
+        // Only the tag reaches `sha` now.
+        let amended = git_command()
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["commit", "-q", "--allow-empty", "--amend", "-m", "amended"])
+            .current_dir(&good)
+            .status()
+            .unwrap();
+        assert!(amended.success());
+        let cache = tmp.path().join("cache");
+        let (_, head) =
+            crate::git::git_shallow_clone_at(&cache, &[stale, good], &sha, false).unwrap();
+        assert_eq!(head, sha);
+    }
+
+    /// A full annotated tag id peels to the commit it tags. A pin of any other
+    /// length must prefix HEAD even when a ref carries its name, which
+    /// `rev-parse` would resolve first.
+    #[test]
+    fn test_names_commit_peels_only_a_full_tag_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = git_command()
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(tmp.path())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        git(&["tag", "-a", "v1.0.0", "-m", "v1.0.0"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let tag = git(&["rev-parse", "v1.0.0"]);
+        let branch = if head.starts_with("abcdef12") {
+            "12abcdef"
+        } else {
+            "abcdef12"
+        };
+        // As long as a SHA-256 id, which a SHA-1 repository has none of.
+        let long = "ab".repeat(32);
+        git(&["branch", branch]);
+        git(&["branch", &long]);
+
+        assert!(crate::git::names_commit(tmp.path(), &tag, &head));
+        assert!(crate::git::names_commit(tmp.path(), &head[..7], &head));
+        assert!(!crate::git::names_commit(tmp.path(), branch, &head));
+        assert!(!crate::git::names_commit(tmp.path(), &long, &head));
+    }
+
     #[test]
     fn test_git_commands_disable_terminal_prompts() {
         let command = git_command();
