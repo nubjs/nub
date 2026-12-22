@@ -262,9 +262,12 @@ pub fn xdg_data_home() -> Option<PathBuf> {
 }
 
 /// Every reader of the variable goes through here, so that they and nub-core's
-/// `cache_dir()` name one directory for a relative value or one with `..` in it.
+/// `cache_dir()` name one directory, whatever the value: relative, with `..` in it, or
+/// ending in a space.
 pub fn xdg_cache_home() -> Option<PathBuf> {
-    non_empty_path_var("XDG_CACHE_HOME").map(resolve_against_cwd)
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|path| !path.is_empty())
+        .map(|path| resolve_against_cwd(path.into()))
 }
 
 /// `path.resolve(path)`: absolute, with each `..` taking the name before it, whatever
