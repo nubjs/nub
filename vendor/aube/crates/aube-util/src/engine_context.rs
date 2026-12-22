@@ -218,6 +218,12 @@ pub struct EngineContext {
     /// does. An embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
     pub hoist_meta_only_peers: bool,
 
+    /// Whether the lockfile takes the SSH address of a hosted Git repository
+    /// that only SSH reached, as pnpm 9 to 11 do. pnpm 12 records the HTTPS one
+    /// for every machine and leaves SSH to Git's `insteadOf`; an embedder
+    /// mirroring it sets it `false`.
+    pub records_ssh_git_remote: bool,
+
     /// Whether a run that skips the pnpmfile (`ignorePnpmfile`) leaves the
     /// lockfile's recorded `pnpmfileChecksum` standing, as pnpm 11 does. pnpm
     /// 10 compares it against no checksum, so a frozen install fails; an
@@ -549,6 +555,7 @@ impl Default for EngineContext {
             npmrc_settings_allowlist: false,
             npmrc_lossy_env: false,
             hoist_meta_only_peers: true,
+            records_ssh_git_remote: true,
             ignored_pnpmfile_keeps_checksum: true,
             global_pnpmfile_duplicate_hashed: true,
             frozen_accepts_local_drift: false,

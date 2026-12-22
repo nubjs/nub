@@ -864,9 +864,11 @@ pub(crate) async fn resolve_git_source(
             "clone",
             subpath_for_clone.as_deref(),
         )?;
-        // pnpm and Bun clone the recorded URL alone. Where only SSH reaches the
-        // repository, that is the URL to record, as pnpm does.
-        let ssh_url = hosted.map(|hosted| hosted.ssh_url());
+        // pnpm and Bun clone the recorded URL alone, so where only SSH reaches
+        // the repository, that is the URL to record.
+        let ssh_url = hosted
+            .filter(|_| aube_util::engine_context().records_ssh_git_remote)
+            .map(|hosted| hosted.ssh_url());
         let url = aube_store::git_clone_remote(&clone_dir)
             .filter(|served| ssh_url.as_ref() == Some(served))
             .unwrap_or(original_url);

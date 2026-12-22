@@ -2535,6 +2535,8 @@ fn apply_engine_config_policy() -> ConfigSurface {
     let pnpm_10_or_older =
         read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 10);
     let hoist_meta_only_peers = !pnpm_10_or_older;
+    let pnpm_12_or_newer =
+        read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major >= 12);
     let pnpm_version = read_branded_pnpm_config
         .then(|| nub_core::pm::resolve::declared_pm_version(cwd.as_deref()?, "pnpm"))
         .flatten();
@@ -2588,6 +2590,7 @@ fn apply_engine_config_policy() -> ConfigSurface {
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.hoist_meta_only_peers = hoist_meta_only_peers;
+        c.records_ssh_git_remote = !pnpm_12_or_newer;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
