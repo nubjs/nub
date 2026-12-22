@@ -173,19 +173,7 @@ pub fn spawn_tracked(
     #[cfg(unix)]
     {
         let _ = reach;
-        let watcher = super::unix_child::prepare(cmd);
-        match spawn_with_eagain_retry(cmd) {
-            Ok(child) => {
-                super::unix_child::track(child.id(), watcher);
-                Ok((child, ChildGuard {}))
-            }
-            Err(error) => {
-                if let Some(watcher) = watcher {
-                    watcher.dismiss();
-                }
-                Err(error)
-            }
-        }
+        Ok((super::unix_child::spawn(cmd)?, ChildGuard {}))
     }
     #[cfg(windows)]
     {
@@ -4715,8 +4703,8 @@ mod tests {
         // siblings. Only a set satisfies both — every live child is a target, and
         // each removes exactly its own on exit.
         unix_child::reset();
-        unix_child::track(111, None);
-        unix_child::track(222, None);
+        unix_child::track(111);
+        unix_child::track(222);
         assert_eq!(
             unix_child::tracked(),
             vec![111, 222],
@@ -4899,6 +4887,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_signal_during_a_launch_reaches_the_program() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        unix_child::reset();
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60");
+        // SAFETY: async-signal-safe calls. They send this process a signal while it waits
+        // for the program to start, and hold the launch open so that it is dealt with first.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::kill(libc::getppid(), libc::SIGUSR2);
+                libc::usleep(200_000);
+                Ok(())
+            });
+        }
+        let (mut child, _guard) = spawn_tracked(&mut cmd, Reach::Tree).expect("spawn sleep");
+        let status = loop_wait(&mut child, std::time::Duration::from_secs(5));
+        untrack_child(child.id(), status.as_ref());
+        assert_eq!(
+            status.and_then(|s| s.signal()),
+            Some(libc::SIGUSR2),
+            "the program never got the signal nub heard while starting it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn one_signal_reaches_every_concurrently_tracked_child() {
         let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         // Regression for #685. `nub run -r` runs members on concurrent worker threads
@@ -4989,8 +5004,8 @@ mod tests {
         // forwarding for everyone still running. A later Ctrl-C then reached nothing
         // at all. Removing only its own entry is what keeps the survivors reachable.
         unix_child::reset();
-        unix_child::track(4321, None);
-        unix_child::track(8765, None);
+        unix_child::track(4321);
+        unix_child::track(8765);
         untrack_child(4321, None);
         assert_eq!(
             unix_child::tracked(),

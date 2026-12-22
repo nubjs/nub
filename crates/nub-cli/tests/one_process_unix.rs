@@ -341,8 +341,13 @@ fn ctrl_z_pauses_the_program_and_gives_the_shell_back() {
             assert!(server.runs(), "{how}: fg stopped the program");
             terminal.press("\x1a");
             assert!(terminal.has_prompt(), "{how}: Ctrl+Z only worked once");
-            terminal.press("fg\n");
-            assert!(server.runs(), "{how}: fg did not resume the program");
+            // News of a stopped program may still be waiting for nub when it wakes up.
+            terminal.press("kill -CHLD %1\nfg\n");
+            assert!(
+                server.runs(),
+                "{how}: fg did not resume the program: {}",
+                terminal.screen()
+            );
 
             terminal.press("\x03");
             assert!(terminal.has_prompt(), "{how}: Ctrl+C did not end it");
@@ -442,7 +447,8 @@ fn keys_reach_everything_running_together() {
                 assert!(server.is_still(), "{how}: Ctrl+Z did not pause {name}");
             }
             terminal.press("fg\n");
-            assert!(all_run(), "{how}: fg did not resume both");
+            let resumed = all_run();
+            assert!(resumed, "{how}: fg left one: {}", terminal.screen());
 
             terminal.press("\x03");
             for server in &servers {
@@ -514,6 +520,36 @@ fn ctrl_c_ends_the_script_that_runs_nub() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The program that died of Ctrl+C decides, also when another one shuts down cleanly after
+/// it.
+#[test]
+fn ctrl_c_ends_the_script_that_runs_several_programs() {
+    let dir = project("several");
+    std::fs::write(dir.join("tidy.js"), SERVER.replace("exit(7)", "exit(0)")).unwrap();
+    for (package, program) in [("left", "idle"), ("right", "tidy")] {
+        let script = format!("exec node ../../{program}.js {package}");
+        let manifest = format!(r#"{{"name":"{package}","scripts":{{"go":"{script}"}}}}"#);
+        std::fs::write(
+            dir.join(format!("packages/{package}/package.json")),
+            manifest,
+        )
+        .unwrap();
+    }
+    let script = "./nub run -r --parallel go\ntouch next\n";
+    std::fs::write(dir.join("both.sh"), script).unwrap();
+    let servers = ["left", "right"].map(|name| Server::new(&dir, name));
+    let mut terminal = Terminal::open(&dir);
+    terminal.press("bash both.sh\n");
+    let all_run = servers.iter().all(Server::runs);
+    assert!(all_run, "never started: {}", terminal.screen());
+    terminal.press("\x03");
+    assert!(terminal.has_prompt(), "{}", terminal.screen());
+    assert!(servers.iter().all(Server::stops), "one outlived Ctrl+C");
+    assert_eq!(servers[1].len("ints"), 1, "SIGINTs for the clean one");
+    assert!(!dir.join("next").exists(), "the script went on");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// npm and pnpm go on too: a program that shuts down cleanly on Ctrl+C has succeeded.
 #[test]
 fn a_handled_ctrl_c_is_followed_by_the_post_script() {
@@ -555,5 +591,53 @@ fn stopping_nub_stops_the_program() {
             assert!(server.stops(), "{how}: still running after {name}");
         });
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Nub has the signal to itself then: the script is over, and what it left in the
+/// background keeps nub reading its output.
+#[test]
+fn a_signal_after_a_program_has_ended_ends_the_run() {
+    let dir = project("ended");
+    for (package, script, after) in [
+        ("left", "sleep 60 & echo >../../began", ""),
+        // Reached by a run that lost the signal.
+        ("right", "exec sleep 60", r#","dependencies":{"left":"*"}"#),
+    ] {
+        let manifest = format!(r#"{{"name":"{package}","scripts":{{"go":"{script}"}}{after}}}"#);
+        let file = dir.join(format!("packages/{package}/package.json"));
+        std::fs::write(file, manifest).unwrap();
+    }
+    let mut nub = command("./nub", &dir)
+        .args(["run", "-r", "go"])
+        .spawn()
+        .unwrap();
+    let began = within(PATIENCE, || dir.join("began").exists());
+    assert!(began, "never started");
+    std::thread::sleep(Duration::from_millis(200));
+    // SAFETY: a child this test has not reaped.
+    unsafe { libc::kill(nub.id() as i32, libc::SIGTERM) };
+    let ended = within(PATIENCE, || nub.try_wait().unwrap().is_some());
+    // Does nothing to one that ended.
+    let _ = nub.kill();
+    assert!(ended, "the run went on after SIGTERM");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `nohup` starts a program that way, and every one of the script's has to stay so.
+#[test]
+fn a_signal_nub_was_started_to_ignore_stays_ignored() {
+    let dir = project("ignore");
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","scripts":{"pregone":"kill -HUP $$; echo >pre","gone":"kill -HUP $$; echo >main"}}"#,
+    )
+    .unwrap();
+    let status = command("sh", &dir)
+        .args(["-c", "trap '' HUP; exec ./nub run gone"])
+        .status()
+        .unwrap();
+    assert!(dir.join("pre").exists(), "the first program died: {status}");
+    assert!(dir.join("main").exists(), "the second one died: {status}");
     let _ = std::fs::remove_dir_all(&dir);
 }

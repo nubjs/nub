@@ -123,6 +123,8 @@ The `node` a script runs is Nub as well, and it has nothing left to do once Node
 
 A program that handles Ctrl+C or SIGTERM and exits with 0 has succeeded. Its `post` script and the next package run after it, as with npm and pnpm.
 
+With no program running, between two scripts for instance, a signal acts on Nub itself. One that arrives while Nub is starting a program is passed on as soon as the program runs. [[crates/nub-core/src/node/unix_child.rs#spawn]] keeps that order, and the table at the top of its file checks every step against a key and against `kill -9`.
+
 If Ctrl+C killed the program, Nub dies of SIGINT too instead of exiting with 130. A shell ends its loop or script only when the command died of the signal.
 
 ## Turning it off
