@@ -9,12 +9,6 @@ use aube_util::overrides::OverrideMap;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Test shim shadowing the manifest-taking `read::parse`. Every v2/v3
-/// reader test predates the manifest param (consulted only on the
-/// legacy `<v2` path), so default it. Legacy-path tests below call
-/// `super::read::parse` with an explicit manifest. A local item beats
-/// the `use super::*` glob import, so this requires no churn at the 30+
-/// existing call sites.
 fn on_disk<'a>(
     root: &'a Path,
     manifests: &'a [(String, aube_manifest::PackageJson)],
@@ -30,6 +24,12 @@ fn from_disk(path: &Path) -> Option<aube_manifest::PackageJson> {
     aube_manifest::PackageJson::from_path(path).ok()
 }
 
+/// Test shim shadowing the manifest-taking `read::parse`. Every v2/v3
+/// reader test predates the manifest param (consulted only on the
+/// legacy `<v2` path), so default it. Legacy-path tests below call
+/// `super::read::parse` with an explicit manifest. A local item beats
+/// the `use super::*` glob import, so this requires no churn at the 30+
+/// existing call sites.
 fn parse(path: &Path) -> Result<LockfileGraph, Error> {
     super::read::parse(path, &aube_manifest::PackageJson::default())
 }
