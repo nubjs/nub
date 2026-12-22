@@ -763,7 +763,7 @@ pub(crate) fn append_npmrc(
         appended.push(format!("{key}={value}"));
     }
     if !body.is_empty() {
-        let mut lines: Vec<&str> = existing.lines().collect();
+        let mut lines: Vec<&str> = aube_npmrc::lines(&existing).collect();
         let at = aube_npmrc::setting_insert_index(&lines);
         let content = if at == lines.len() {
             let mut content = existing.clone();
