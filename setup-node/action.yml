@@ -82,7 +82,7 @@ outputs:
     value: ${{ steps.cache.outputs.cache-hit }}
   caching-enabled:
     description: "Whether caching is active for this run ('true'/'false'). Reflects the resolved cache/package-manager-cache/auto-detect decision, independent of whether a cache was hit."
-    value: ${{ steps.cacheflag.outputs.enabled }}
+    value: ${{ steps.cachepaths.outputs.enabled || steps.cacheflag.outputs.enabled }}
 
 runs:
   using: "composite"
@@ -257,6 +257,15 @@ runs:
         pmc="$(echo "${PMC_IN:-true}" | tr '[:upper:]' '[:lower:]')"
         dir="${WORKDIR:-.}"
 
+        # The lockfile turns caching on by itself (below) and is what the cache key
+        # hashes (the cachekey step), so both read this one lookup. Every name is a
+        # lockfile Nub reads; its own comes first, since only Nub writes one.
+        lockfile=""
+        for f in nub.lock pnpm-lock.yaml npm-shrinkwrap.json package-lock.json bun.lock bun.lockb yarn.lock; do
+          [ -f "$dir/$f" ] && lockfile="$f" && break
+        done
+        echo "lockfile=$lockfile" >> "$GITHUB_OUTPUT"
+
         if [ -n "$lc" ]; then
           # 1. explicit `cache` value wins.
           case "$lc" in
@@ -272,9 +281,7 @@ runs:
           #    package.json that declares a packageManager or devEngines also opts
           #    in (setup-node enables when packageManager/devEngines is present).
           enabled=false
-          for f in pnpm-lock.yaml package-lock.json bun.lock bun.lockb yarn.lock; do
-            [ -f "$dir/$f" ] && enabled=true && break
-          done
+          [ -n "$lockfile" ] && enabled=true
           if [ "$enabled" = "false" ] && [ -f "$dir/package.json" ]; then
             # require() treats a bare path as a module lookup, so pass an absolute
             # path to read the package.json reliably for any working-directory.
@@ -298,9 +305,20 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        store="$(nub store path 2>/dev/null)"
+        # A cache only saves time, so a nub that refuses here (a project config it
+        # cannot read yet, before the install) costs the cache and not the job.
+        # Its reason goes in the warning.
+        err="${RUNNER_TEMP:-/tmp}/nub-store-path.stderr"
+        if ! store="$(nub store path 2>"$err")" || [ -z "$store" ]; then
+          why="$(tr -d '\r' < "$err")"
+          why="${why//%/%25}"; why="${why//$'\n'/%0A}"
+          echo "::warning::Caching is off for this run: 'nub store path' failed.%0A${why}"
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/nub"
         {
+          echo "enabled=true"
           echo "store=$store"
           echo "node-cache=$cache_root/node"
           echo "pm-cache=$cache_root/pm"
@@ -312,10 +330,11 @@ runs:
     #    is honored verbatim (it may already be a repo-relative path / glob).
     - name: Compute cache key
       id: cachekey
-      if: steps.cacheflag.outputs.enabled == 'true'
+      if: steps.cachepaths.outputs.enabled == 'true'
       shell: bash
       env:
         DEP_PATH: ${{ inputs.cache-dependency-path }}
+        LOCKFILE: ${{ steps.cacheflag.outputs.lockfile }}
         WORKDIR: ${{ inputs.working-directory }}
       run: |
         set -euo pipefail
@@ -325,14 +344,10 @@ runs:
         if [ -n "$DEP_PATH" ]; then
           dep_glob="$DEP_PATH"
         else
-          # auto-detect: first present lockfile (pnpm > npm > bun > yarn) under
-          # the working directory. Emit a workspace-relative path so hashFiles()
+          # auto-detect: the lockfile the caching state step found under the
+          # working directory. Emit a workspace-relative path so hashFiles()
           # resolves it (hashFiles is rooted at GITHUB_WORKSPACE).
-          dep_glob=""
-          for f in pnpm-lock.yaml package-lock.json bun.lock bun.lockb yarn.lock; do
-            [ -f "$dir/$f" ] && dep_glob="${prefix}${f}" && break
-          done
-          dep_glob="${dep_glob:-${prefix}package.json}"
+          dep_glob="${prefix}${LOCKFILE:-package.json}"
         fi
         # A newline-delimited list needs the heredoc form, as pin-glob below.
         {
@@ -348,7 +363,7 @@ runs:
         # delimited glob list for hashFiles() (multiline GITHUB_OUTPUT value).
         {
           echo "pin-glob<<PINEOF"
-          for f in .node-version .nvmrc; do
+          for f in .node-version .nvmrc .tool-versions; do
             [ -f "$dir/$f" ] && echo "${prefix}${f}"
           done
           echo "PINEOF"
@@ -358,8 +373,8 @@ runs:
     #    a partial warm hit even on a fresh lockfile (huge over cold).
     - name: Cache nub store
       id: cache
-      if: steps.cacheflag.outputs.enabled == 'true'
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+      if: steps.cachepaths.outputs.enabled == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
       with:
         path: |
           ${{ steps.cachepaths.outputs.store }}
