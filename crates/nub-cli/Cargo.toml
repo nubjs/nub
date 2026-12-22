@@ -178,6 +178,8 @@ aube-settings = { path = "../../vendor/aube/crates/aube-settings" }
 # Registry URL normalization helpers for translating incumbent Bun config into
 # the engine's existing `.npmrc`-shaped registry/auth model.
 aube-registry = { path = "../../vendor/aube/crates/aube-registry" }
+# The one `.npmrc` line reader and writer, shared with the engine.
+aube-npmrc = { path = "../../vendor/aube/crates/aube-npmrc" }
 # Engine error-code constants + the bespoke exit-code table; consumed by the
 # presentation layer (src/pm_engine/present.rs) for the ERR_AUBE_→ERR_NUB_
 # rewrite and the cli_main-compatible exit mapping.

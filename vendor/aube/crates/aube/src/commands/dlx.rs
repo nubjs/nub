@@ -445,9 +445,7 @@ fn dlx_install_options(allow_build: &[String]) -> InstallOptions {
         // `allowedBuildDependencies=["*"]` in ~/.npmrc (common for
         // convenience) gets every dlx'd package running arbitrary
         // postinstall code. That is how supply chain attacks land.
-        opts.ignore_scripts = true;
-        opts.cli_flags
-            .push(("ignore-scripts".to_string(), "true".to_string()));
+        opts.set_ignore_scripts(Some(true));
     } else {
         // The isolated dlx allowlist should skip unapproved transitive
         // builds, not fail the one-off command because the user's project
@@ -470,10 +468,9 @@ fn dlx_install_options(allow_build: &[String]) -> InstallOptions {
 ///
 /// Entries come back already normalized to `key=value` pairs from the same
 /// loader `install::run` consumes, so re-parsing the synthesized file yields
-/// identical values. Values are written verbatim (npm/aube parse the whole
-/// remainder after the first `=` as the value); a stray newline in a value —
-/// which `.npmrc` cannot represent and the loader could never have produced —
-/// is dropped defensively so a single entry can't inject extra lines.
+/// identical values: each key and value goes through [`aube_npmrc::encode`],
+/// so a `#`, `;`, quote or line break in it can neither cut the value nor
+/// inject another line.
 ///
 /// Best-effort: a missing project `.npmrc` writes nothing, and the install
 /// still runs with user-scope config + built-in defaults (the prior behavior).
@@ -494,19 +491,9 @@ fn write_project_npmrc_into_scratch(
             vec![value]
         };
         for value in items {
-            let value = value.replace(['\n', '\r'], "");
-            body.push_str(&key);
+            body.push_str(&aube_npmrc::encode(&key));
             body.push('=');
-            // The reader trims a value and strips one pair of quotes, so a
-            // value it would change goes back out quoted.
-            if value.trim() != value || aube_registry::config::strip_matched_quotes(&value) != value
-            {
-                body.push('"');
-                body.push_str(&value);
-                body.push('"');
-            } else {
-                body.push_str(&value);
-            }
+            body.push_str(&aube_npmrc::encode(&value));
             body.push('\n');
         }
     }
@@ -767,7 +754,6 @@ mod tests {
     #[test]
     fn dlx_install_skips_scripts_by_default() {
         let opts = dlx_install_options(&[]);
-        assert!(opts.ignore_scripts);
         assert!(
             opts.cli_flags
                 .iter()
@@ -779,7 +765,6 @@ mod tests {
     fn dlx_install_allows_scripts_when_builds_are_approved() {
         let allow_build = vec!["esbuild".to_string()];
         let opts = dlx_install_options(&allow_build);
-        assert!(!opts.ignore_scripts);
         assert!(opts.build_policy_override.is_some());
         assert!(
             opts.cli_flags
@@ -831,11 +816,15 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         std::fs::write(
             user.path().join(".npmrc"),
-            "public-hoist-pattern[]=\" child \"\npublic-hoist-pattern[]=a,b\n",
+            "public-hoist-pattern[]=\" child \"\npublic-hoist-pattern[]=a,b\ntag=\"a#b;c\"\n",
         )
         .unwrap();
 
         write_project_npmrc_into_scratch(user.path(), scratch.path()).unwrap();
+        assert_eq!(
+            aube_registry::config::load_project_npmrc_entries(scratch.path()),
+            aube_registry::config::load_project_npmrc_entries(user.path()),
+        );
 
         let read = |dir: &std::path::Path| {
             let entries = aube_registry::config::load_project_npmrc_entries(dir);

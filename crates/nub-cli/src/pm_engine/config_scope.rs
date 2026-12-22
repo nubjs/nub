@@ -34,6 +34,7 @@
 
 use aube_lockfile::LockfileKind;
 use aube_manifest::PackageJson;
+use aube_util::overrides::OverrideMap;
 use std::collections::BTreeMap;
 
 /// Which top-level / namespaced source a dependency-override entry came from.
@@ -116,7 +117,7 @@ pub(crate) fn gather_tagged_overrides(manifest: &PackageJson) -> Vec<TaggedOverr
 /// A stable sort by rank keeps within-source declaration order, then
 /// later-wins on key collision reproduces a sequential per-source insert —
 /// byte-identical to the engine's historical fold.
-pub(crate) fn fold_tagged_overrides(tagged: Vec<TaggedOverride>) -> BTreeMap<String, String> {
+pub(crate) fn fold_tagged_overrides(tagged: Vec<TaggedOverride>) -> OverrideMap {
     let rank = |s: OverrideSource| match s {
         OverrideSource::Resolutions => 0u8,
         OverrideSource::NamespacedOverrides => 1,
@@ -124,7 +125,7 @@ pub(crate) fn fold_tagged_overrides(tagged: Vec<TaggedOverride>) -> BTreeMap<Str
     };
     let mut tagged = tagged;
     tagged.sort_by_key(|t| rank(t.source));
-    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    let mut out = OverrideMap::new();
     for t in tagged {
         out.insert(t.key, t.value);
     }
@@ -278,7 +279,7 @@ pub(crate) fn scope_overrides(
     major: Option<u64>,
     minor: Option<u64>,
     tagged: &[TaggedOverride],
-) -> (BTreeMap<String, String>, Vec<IgnoredField>) {
+) -> (OverrideMap, Vec<IgnoredField>) {
     let keep = |src: OverrideSource| match src {
         OverrideSource::Overrides => honors_overrides(role, major, minor),
         OverrideSource::Resolutions => honors_resolutions(role, major),

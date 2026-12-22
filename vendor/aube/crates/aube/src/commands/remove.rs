@@ -13,8 +13,8 @@ pub struct RemoveArgs {
     #[usage(short = 'g', long)]
     pub global: bool,
     /// Skip root lifecycle scripts during the chained reinstall
-    #[usage(long)]
-    pub ignore_scripts: bool,
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_scripts: Option<bool>,
     /// Remove the dependency from the workspace root's `package.json`.
     ///
     /// Applies regardless of the current working directory: walks up
@@ -68,7 +68,8 @@ pub async fn run(
     }
 
     let cwd = crate::dirs::project_root()?;
-    install::run_dev_preinstall(&cwd, args.ignore_scripts, false, false, Some("remove")).await?;
+    let scripts = super::LifecycleScripts::for_cwd(&cwd, args.ignore_scripts);
+    install::run_dev_preinstall(scripts, &cwd, false, false, Some("remove")).await?;
     remove_from_project(args, true).await
 }
 
@@ -80,6 +81,7 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
     let packages = &args.packages[..];
     let cwd = crate::dirs::project_root()?;
     let lock = super::take_install_project_lock(&cwd)?;
+    let scripts = super::LifecycleScripts::for_cwd(&cwd, args.ignore_scripts);
     let manifest_path = cwd.join("package.json");
 
     let mut manifest = super::load_manifest(&manifest_path)?;
@@ -127,14 +129,19 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
     // Built for its validation alone — the removal path never resolves
     // standalone, so a malformed policy still fails before package.json
     // is touched.
-    let _resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs.clone())?;
+    let _resolver = super::build_resolver(
+        &cwd,
+        &manifest,
+        workspace_catalogs.clone(),
+        args.ignore_scripts,
+    )?;
 
     if uninstall_hooks {
         run_uninstall_hooks(
+            scripts,
             &cwd,
             &[(cwd.clone(), manifest_before_removal)],
             &aube_scripts::PRE_UNINSTALL_HOOKS,
-            args.ignore_scripts,
         )
         .await?;
     }
@@ -226,7 +233,7 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
     let used_lockfile_prune = graph.is_some();
     if let Some(graph) = graph.as_mut() {
         eprintln!("Pruned lockfile to {} packages", graph.packages.len());
-        install::finalize_lockfile_graph(&cwd, graph, &manifest, false, None).await?;
+        install::finalize_lockfile_graph(&cwd, graph, &manifest, &Default::default()).await?;
         super::write_and_log_lockfile(&cwd, graph, &manifest)?;
     }
 
@@ -252,7 +259,7 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
         super::chained_frozen_mode(install::FrozenMode::Fix)
     };
     let mut opts = install::InstallOptions::with_mode(mode);
-    opts.ignore_scripts = args.ignore_scripts;
+    opts.set_ignore_scripts(args.ignore_scripts);
     if let Some(graph) = graph.as_ref() {
         // A verified index means every referenced CAS shard exists. Keep the
         // normal remove path offline only when the entire retained registry
@@ -300,10 +307,10 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
     )?;
     if uninstall_hooks {
         run_uninstall_hooks(
+            scripts,
             &cwd,
             &[(cwd.clone(), manifest)],
             &aube_scripts::POST_UNINSTALL_HOOKS,
-            args.ignore_scripts,
         )
         .await?;
     }
@@ -314,20 +321,20 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
 /// Run `hooks` in each of `projects` (directory and manifest), in order.
 /// pnpm runs a `remove`'s uninstall stages in every project that loses a
 /// dependency: `preuninstall` and `uninstall` before anything is unlinked,
-/// `postuninstall` after. Skipped like every project hook — with
-/// `--ignore-scripts`, and under `virtualStoreOnly`.
+/// `postuninstall` after. Skipped like every project hook — when scripts
+/// are ignored, and under `virtualStoreOnly`.
 async fn run_uninstall_hooks(
+    scripts: super::LifecycleScripts,
     cwd: &std::path::Path,
     projects: &[(std::path::PathBuf, aube_manifest::PackageJson)],
     hooks: &[aube_scripts::LifecycleHook],
-    ignore_scripts: bool,
 ) -> miette::Result<()> {
     let defined = projects.iter().any(|(_, manifest)| {
         hooks
             .iter()
             .any(|hook| manifest.scripts.contains_key(hook.script_name()))
     });
-    if ignore_scripts || !defined {
+    if !scripts.project_hooks() || !defined {
         return Ok(());
     }
     let root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
@@ -341,6 +348,7 @@ async fn run_uninstall_hooks(
         let importer = super::workspace_importer_path(&root, dir)?;
         for &hook in hooks {
             install::run_importer_lifecycle(
+                scripts,
                 &root,
                 dir,
                 &importer,
@@ -478,14 +486,14 @@ async fn run_filtered(
                     .map(|(_, dir, _)| (dir.clone(), manifest))
             })
             .collect();
+    let scripts = super::LifecycleScripts::for_cwd(&root, args.ignore_scripts);
     let result = async {
-        install::run_dev_preinstall(&root, args.ignore_scripts, false, false, Some("remove"))
-            .await?;
+        install::run_dev_preinstall(scripts, &root, false, false, Some("remove")).await?;
         run_uninstall_hooks(
+            scripts,
             &root,
             &hook_projects,
             &aube_scripts::PRE_UNINSTALL_HOOKS,
-            args.ignore_scripts,
         )
         .await?;
         let mut ignored_builds = None;
@@ -499,10 +507,10 @@ async fn run_filtered(
             )?;
         }
         run_uninstall_hooks(
+            scripts,
             &root,
             &hook_projects,
             &aube_scripts::POST_UNINSTALL_HOOKS,
-            args.ignore_scripts,
         )
         .await?;
         ignored_builds.map_or(Ok(()), Err)

@@ -271,6 +271,8 @@ Force one version of a package everywhere in the graph. A selector is a bare nam
 }
 ```
 
+When several selectors match a dependency, only one applies: parent-scoped first, then the narrowest range (any range beats a bare name), then first declared. In a pnpm, npm, or Bun project, precedence follows that package manager instead (for pnpm, the pinned version).
+
 <Callout>
 Read the [full docs](https://pnpm.io/settings/dependency-resolution#overrides) on pnpm.io.
 </Callout>
@@ -505,7 +507,7 @@ Dependencies can declare `preinstall`, `install`, and `postinstall` scripts. Nub
 nub approve-builds                # approve packages, then build them
 nub add --allow-build=<pkg> <pkg> # pre-approve as you add it
 nub rebuild                       # re-run already-approved scripts
-nub install --ignore-scripts      # skip dependency build scripts
+nub install --ignore-scripts      # skip project and dependency scripts
 ```
 
 Approving builds runs the approved packages' scripts in the same invocation, as pnpm does. No follow-up install is needed.
@@ -571,7 +573,13 @@ Members run in dependency order, each after the members it depends on. The root'
 | `nub add <pkg>` in a workspace | `preinstall`, `install`, `postinstall`, in the root and the project you add to |
 | `nub add <pkg>` in a single project, `nub update <pkg>`, `nub rebuild` | none |
 
-`--ignore-scripts` skips all of them.
+Pass `--ignore-scripts` to skip them for one command, or disable project hooks and dependency builds in `.npmrc`:
+
+```ini title=".npmrc"
+ignore-scripts=true
+```
+
+Override it for one run with `--ignore-scripts=false`.
 
 ### Build failures
 

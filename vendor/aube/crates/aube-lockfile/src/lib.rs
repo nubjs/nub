@@ -29,12 +29,13 @@ pub use merge::{MergeReport, merge_branch_lockfiles};
 pub(crate) use source::normalize_git_fragment;
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
-    parse_git_spec, parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge,
+    git_remote_urls, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge,
     shared_local_dep_path,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
+use aube_util::overrides::OverrideMap;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,7 +67,7 @@ pub struct LockfileGraph {
     /// re-running the resolver. The resolver parses these into
     /// `override_rule::OverrideRule`s at the start of each resolve
     /// pass.
-    pub overrides: BTreeMap<String, String>,
+    pub overrides: OverrideMap,
     /// pnpm's top-level `packageExtensionsChecksum:` — a `sha256-`
     /// prefixed `object-hash` of the effective `packageExtensions`
     /// config. Lets pnpm detect that the extensions changed (and the
@@ -332,6 +333,17 @@ pub enum SectionPrecedence {
     /// `optionalDependencies` (measured, npm 11.20, for the root, a member
     /// and a linked directory alike).
     Npm,
+    /// Yarn 1's `cleanDependencies`: pnpm's order of sections, but under the
+    /// first range in that order that is neither empty nor `*`, wherever it
+    /// was written (measured, 1.22.22). typescript-eslint v6's website-eslint
+    /// declares a package at 6.0.0 and as a 5.62.0 dev dependency, and its
+    /// yarn.lock holds only 6.0.0.
+    Yarn1,
+    /// Yarn 2 and later: pnpm's order of sections, under the range npm's order
+    /// picks, `devDependencies` then `optionalDependencies` then
+    /// `dependencies`, `*` included (measured, 4.9.1). A production install
+    /// re-resolves the `dependencies` range, which a lockfile cannot record.
+    YarnBerry,
 }
 
 impl SectionPrecedence {
@@ -339,7 +351,9 @@ impl SectionPrecedence {
     pub fn of(kind: LockfileKind) -> Self {
         match kind {
             LockfileKind::Npm | LockfileKind::NpmShrinkwrap => Self::Npm,
-            _ => Self::Pnpm,
+            LockfileKind::Yarn => Self::Yarn1,
+            LockfileKind::YarnBerry => Self::YarnBerry,
+            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun => Self::Pnpm,
         }
     }
 }
@@ -360,6 +374,33 @@ pub fn declared_dependencies<'m>(
     is_workspace_member: impl Fn(&str) -> bool + Copy + 'm,
 ) -> impl Iterator<Item = (&'m String, &'m String, DepType)> + 'm {
     let npm = precedence == SectionPrecedence::Npm;
+    // The range a name installs under: its own section's, except under Yarn.
+    let range = move |name: &str, own: &'m String| -> &'m String {
+        let (order, skip_unversioned) = match precedence {
+            SectionPrecedence::Pnpm | SectionPrecedence::Npm => return own,
+            SectionPrecedence::Yarn1 => (
+                [
+                    &manifest.optional_dependencies,
+                    &manifest.dependencies,
+                    &manifest.dev_dependencies,
+                ],
+                true,
+            ),
+            SectionPrecedence::YarnBerry => (
+                [
+                    &manifest.dev_dependencies,
+                    &manifest.optional_dependencies,
+                    &manifest.dependencies,
+                ],
+                false,
+            ),
+        };
+        order
+            .into_iter()
+            .filter_map(|section| section.get(name))
+            .find(|r| !skip_unversioned || (!r.is_empty() && r.as_str() != "*"))
+            .unwrap_or(own)
+    };
     let member = move |name: &str| npm && is_workspace_member(name);
     let in_production = move |name: &str| manifest.dependencies.contains_key(name);
     let in_optional = move |name: &str| manifest.optional_dependencies.contains_key(name);
@@ -370,7 +411,7 @@ pub fn declared_dependencies<'m>(
         .filter(move |(name, _)| {
             member(name.as_str()) || (!in_optional(name.as_str()) && !in_dev(name.as_str()))
         })
-        .map(|(name, range)| (name, range, DepType::Production));
+        .map(move |(name, own)| (name, range(name, own), DepType::Production));
     let dev = manifest
         .dev_dependencies
         .iter()
@@ -385,13 +426,13 @@ pub fn declared_dependencies<'m>(
                 }
             }
         })
-        .map(move |(name, range)| {
+        .map(move |(name, own)| {
             let section = if member(name.as_str()) {
                 DepType::Production
             } else {
                 DepType::Dev
             };
-            (name, range, section)
+            (name, range(name, own), section)
         });
     let optional = manifest
         .optional_dependencies
@@ -403,13 +444,13 @@ pub fn declared_dependencies<'m>(
                 !ignored_optional_dependencies.contains(*name) && !in_dev(name.as_str())
             }
         })
-        .map(move |(name, range)| {
+        .map(move |(name, own)| {
             let section = if member(name.as_str()) {
                 DepType::Production
             } else {
                 DepType::Optional
             };
-            (name, range, section)
+            (name, range(name, own), section)
         });
     production.chain(dev).chain(optional)
 }
@@ -1121,7 +1162,11 @@ impl LockfileGraph {
             let Some(pkg) = self.packages.get(&dep_path) else {
                 continue;
             };
-            for (child_name, child_version) in &pkg.dependencies {
+            // Readers mirror active optional edges into `dependencies`; a graph
+            // built by hand need not.
+            for (child_name, child_version) in
+                pkg.dependencies.iter().chain(&pkg.optional_dependencies)
+            {
                 // Resolve across reader conventions (yarn full dep_path,
                 // npm/pnpm tail, git/tarball URL); `None` = edge outside the
                 // graph, skip. A raw `name@tail` reconstruction doubled the
@@ -1408,6 +1453,25 @@ impl LockfileGraph {
             .filter(|(dep_path, _)| reachable.contains(*dep_path))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
+    }
+
+    /// The graph restricted to what some importer reaches. A lockfile can still
+    /// carry an entry nothing requests; Yarn 1 and pnpm install none, and the
+    /// install drops it through [`Self::retain_reached`], the same walk.
+    pub fn reached(&self) -> LockfileGraph {
+        self.filter_deps(|_| true)
+    }
+
+    /// Drop every package no importer reaches, in place.
+    pub fn retain_reached(&mut self) {
+        let reached = self.transitive_closure(
+            self.importers
+                .values()
+                .flatten()
+                .map(|dep| dep.dep_path.as_str()),
+        );
+        self.packages
+            .retain(|dep_path, _| reached.contains(dep_path));
     }
 
     /// Produce a new `LockfileGraph` containing only the direct deps that match
@@ -1990,6 +2054,62 @@ mod section_precedence_tests {
         .collect();
         picked.sort();
         picked
+    }
+
+    /// Both Yarn majors keep pnpm's sections and take the range from another:
+    /// Yarn 1 the first that names a version in pnpm's order, Yarn 2 and later
+    /// the first in npm's.
+    #[test]
+    fn yarn_takes_a_name_s_range_from_its_own_order_of_sections() {
+        let manifest: aube_manifest::PackageJson = serde_json::from_str(
+            r#"{
+                "dependencies": {"star": "*", "empty": "", "own": "1.0.0", "both": "^6.0.0", "devstar": "^6.0.0"},
+                "devDependencies": {"star": "^2.0.0", "empty": "^3.0.0", "own": "^4.0.0", "opt": "^5.0.0", "devstar": "*"},
+                "optionalDependencies": {"opt": "*", "both": "7.0.0"}
+            }"#,
+        )
+        .unwrap();
+        let rows = |precedence| {
+            let mut rows: Vec<String> =
+                declared_dependencies(&manifest, &BTreeSet::new(), precedence, |_| false)
+                    .map(|(name, range, section)| format!("{name} {range} {section:?}"))
+                    .collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(
+            rows(SectionPrecedence::Pnpm),
+            [
+                "both 7.0.0 Optional",
+                "devstar ^6.0.0 Production",
+                "empty  Production",
+                "opt * Optional",
+                "own 1.0.0 Production",
+                "star * Production",
+            ]
+        );
+        assert_eq!(
+            rows(SectionPrecedence::Yarn1),
+            [
+                "both 7.0.0 Optional",
+                "devstar ^6.0.0 Production",
+                "empty ^3.0.0 Production",
+                "opt ^5.0.0 Optional",
+                "own 1.0.0 Production",
+                "star ^2.0.0 Production",
+            ]
+        );
+        assert_eq!(
+            rows(SectionPrecedence::YarnBerry),
+            [
+                "both 7.0.0 Optional",
+                "devstar * Production",
+                "empty ^3.0.0 Production",
+                "opt ^5.0.0 Optional",
+                "own ^4.0.0 Production",
+                "star ^2.0.0 Production",
+            ]
+        );
     }
 
     #[test]

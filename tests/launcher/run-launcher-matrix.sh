@@ -13,14 +13,17 @@
 #
 # Scenarios (all host-runnable; the non-owner staged-copy case needs Docker —
 # docker-non-owner.sh):
-#   heal           first call runs + rewrites the on-PATH entry to an sh trampoline
+#   heal           first call runs + heals the command into an sh trampoline; a
+#                  symlink entry stays a symlink (its target is what is rewritten)
 #   zero-node      second call spawns ZERO node (the shim-tax avoidance, ~50ms->~1ms)
 #   polyglot       the healed entry, run AS a node script, still exec's native (race)
 #   nubx-verb      nubx keeps its verb through the heal (bin/nubx, "nubx-mode")
 #   ensure-chmod   a 0o644 native we OWN is chmod'd +x in place by ensureExecutable
 #   foreign        `nub` files on PATH that do NOT resolve to us are left untouched —
 #                  including ones that NAME our launcher without dispatching to it
-#   concurrency    N concurrent first-calls -> 0 failures (the polyglot 0/600 claim)
+#   concurrency    N concurrent first-calls -> 0 failures
+#   readonly-pkg   a symlink entry whose package bin/ is read-only is left alone
+#   linked-src     a symlink into a linked source checkout never rewrites the source
 #
 # Usage: run-launcher-matrix.sh [node-bin-dir ...]
 # With no node dirs it sweeps ~/.nvm/versions/node/* (so the heal is validated on
@@ -84,8 +87,8 @@ run_block() {
   if [ -s "$dest/node.log" ]; then no "node spawned post-heal ($style): $(wc -l <"$dest/node.log") spawn(s)"
   else ok "zero node post-heal ($style)"; fi
 
-  # polyglot: the healed entry run AS a node script still exec's native (the race the
-  # 0/600 claim rests on — a concurrent node mid-heal reads the JS fallback, not sh).
+  # polyglot: the healed entry run AS a node script still exec's native (the race a
+  # concurrent node mid-heal hits: it reads the JS fallback, not sh).
   local pn; pn=$(PATH="$nodedir:$PATH" node "$BIN/nub" --version 2>&1)
   case "$pn" in *9.9.9-ci*) ok "healed entry runs via node too (polyglot) ($style)";;
     *) no "polyglot-as-node ($style): $pn";; esac
@@ -116,6 +119,15 @@ run_block() {
   # here, so the recovery is an in-place chmod — assert the native is now +x.
   if [ -x "$HOST/nub" ]; then ok "native chmod'd +x in place by ensureExecutable ($style)"
   else no "native still not executable after first call ($style)"; fi
+
+  # entry type: a symlink entry must STAY a symlink, healed through to the package file
+  # it resolves to. Renaming a file over the symlink changes its type under a concurrent
+  # Node's main-script realpath (lstat, then readlink -> EINVAL), which crashed 1 of 200
+  # first calls on CI. The concurrency scenario only catches that by luck; this always does.
+  if [ "$style" = symlink ]; then
+    if [ -L "$BIN/nub" ] && [ -L "$BIN/nubx" ]; then ok "entries stay symlinks ($style)"
+    else no "symlink entry replaced instead of healed through ($style)"; fi
+  fi
 }
 
 # --- concurrency: N concurrent FIRST calls, 0 failures ---------------------------
@@ -157,7 +169,6 @@ run_foreign() {
   local dest="$FIXTURE_BASE-foreign"
   bash "$SCRIPT_DIR/make-fixture.sh" "$dest" symlink >/dev/null
   echo "== verify-before-clobber (foreign nub) =="
-  mkdir -p "$dest/foreign"
   local ourreal
   ourreal=$("$nodedir/node" -e 'console.log(require("fs").realpathSync(process.argv[1]))' \
     "$dest/node_modules/@nubjs/nub/bin/nub")
@@ -167,15 +178,21 @@ run_foreign() {
   # we do not own — and an unrelated `nub@1.0.0` really is on npm.
   probe_foreign() {
     local label="$1" body="$2" mode="$3"
+    # A fresh fixture per probe: the heal rewrites our own bin/nub, after which running
+    # it never reaches the PATH walk again and the probe would pass without testing.
+    bash "$SCRIPT_DIR/make-fixture.sh" "$dest" symlink >/dev/null
+    mkdir -p "$dest/foreign"
     printf '%b' "$body" > "$dest/foreign/nub"
     chmod "$mode" "$dest/foreign/nub"
     local before; before=$(cat "$dest/foreign/nub")
     # Run OUR launcher with the foreign nub FIRST on PATH. Our launcher must heal only
-    # an entry whose realpath leads to us; the foreign one must be left untouched.
+    # an entry whose realpath leads to us; the foreign one must be left untouched. Our
+    # own entry, behind it, being healed proves the walk judged the foreign one first.
     PATH="$dest/foreign:$dest/bin:$nodedir:$PATH" \
       "$dest/node_modules/@nubjs/nub/bin/nub" --version >/dev/null 2>&1
-    if [ "$before" = "$(cat "$dest/foreign/nub")" ]; then ok "foreign untouched: $label"
-    else no "foreign CLOBBERED: $label"; fi
+    if [ "$before" != "$(cat "$dest/foreign/nub")" ]; then no "foreign CLOBBERED: $label"
+    elif [ "$(head -1 "$dest/bin/nub")" != "#!/bin/sh" ]; then no "heal never reached our entry: $label"
+    else ok "foreign untouched: $label"; fi
   }
 
   probe_foreign "plain shim" '#!/bin/sh\necho foreign-untouched\n' 0755
@@ -193,7 +210,43 @@ run_foreign() {
     "# cmd-shim-target=$ourreal\nexec echo foreign-untouched\n" 0644
 }
 
-# Sweep the matrix. Concurrency + foreign run once per Node (style varies inside).
+# --- write-through limits: read-only package dir, linked source checkout ---------
+# The heal writes through a symlink entry to our own bin/<verb> and never replaces the
+# symlink. Where it must not write through, nothing is rewritten and the call still runs
+# through the Node launcher: a read-only package bin/, and a package that is a linked
+# source checkout (`npm link`, a workspace) rather than an installed copy under
+# node_modules, whose bin/nub is a tracked file `npm pack` would ship.
+untouched() { # label dest pkgbin
+  local label="$1" dest="$2" pkgbin="$3"
+  if [ -L "$dest/bin/nub" ] && [ "$(head -1 "$pkgbin/nub")" = "#!/usr/bin/env node" ]; then
+    ok "entry and package file left alone ($label)"
+  else no "$label: entry $(ls -l "$dest/bin/nub"), package file $(head -1 "$pkgbin/nub")"; fi
+}
+run_write_through_limits() {
+  local nodedir="$1" dest o
+  dest="$FIXTURE_BASE-readonly"
+  bash "$SCRIPT_DIR/make-fixture.sh" "$dest" symlink >/dev/null
+  echo "== read-only package dir =="
+  if [ "$(id -u)" = 0 ]; then echo "  skip: root writes through a read-only directory"
+  else
+    chmod 555 "$dest/node_modules/@nubjs/nub/bin"
+    o=$(PATH="$dest/bin:$dest/fakenode:$nodedir:$PATH" "$dest/bin/nub" --version 2>&1)
+    chmod 755 "$dest/node_modules/@nubjs/nub/bin"
+    case "$o" in *9.9.9-ci*) ok "first call runs (readonly-pkg)";; *) no "first call (readonly-pkg): $o";; esac
+    untouched readonly-pkg "$dest" "$dest/node_modules/@nubjs/nub/bin"
+  fi
+
+  dest="$FIXTURE_BASE-linked"
+  bash "$SCRIPT_DIR/make-fixture.sh" "$dest" symlink >/dev/null
+  echo "== linked source checkout =="
+  mv "$dest/node_modules/@nubjs/nub" "$dest/src-nub"
+  ln -s ../../src-nub "$dest/node_modules/@nubjs/nub"
+  o=$(PATH="$dest/bin:$dest/fakenode:$nodedir:$PATH" "$dest/bin/nub" --version 2>&1)
+  case "$o" in *9.9.9-ci*) ok "first call runs (linked-src)";; *) no "first call (linked-src): $o";; esac
+  untouched linked-src "$dest" "$dest/src-nub/bin"
+}
+
+# Sweep the matrix. Concurrency, foreign and the write-through limits run once per Node.
 #
 # `scan`/`decl`/`declrel` are parse-isolating styles, so they run through run_block
 # only. The concurrency scenario guards the polyglot WRITE race, which is identical
@@ -207,6 +260,7 @@ for nodedir in "${NODE_DIRS[@]}"; do
     run_concurrency "$style" "$nodedir"
   done
   run_foreign "$nodedir"
+  run_write_through_limits "$nodedir"
 done
 
 echo

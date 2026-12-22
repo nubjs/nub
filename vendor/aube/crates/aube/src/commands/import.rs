@@ -10,8 +10,14 @@ pub struct ImportArgs {
     /// Accepted for compatibility — `aube import` today only writes the
     /// lockfile and does not chain into install, so this is a
     /// no-op, kept so wrappers that already pass it keep working.
-    #[usage(long, hide)]
-    pub ignore_scripts: bool,
+    #[usage(
+        long,
+        hide,
+        value_name = "BOOL",
+        require_equals,
+        default_missing = "true"
+    )]
+    pub ignore_scripts: Option<bool>,
     /// Write only the converted lockfile and skip linking
     /// `node_modules` afterwards.
     ///

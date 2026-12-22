@@ -78,6 +78,10 @@ semver = "1"
 # launches and the version pnpm-lock.yaml records agree. A dependency-free leaf
 # (regex only), unlike the rest of the engine.
 aube-semver = { path = "../../vendor/aube/crates/aube-semver" }
+# `.npmrc` lines and `${VAR}` placeholders read as the vendored engine reads
+# them, so the launcher's registry and auth lookups agree with the install. A
+# dependency-free leaf, like aube-semver.
+aube-npmrc = { path = "../../vendor/aube/crates/aube-npmrc" }
 # The host guard: refuses persistent-environment writes outside temp and
 # third-party downloads off disposable hosts in test and development builds.
 nub-host-guard = { path = "../nub-host-guard" }

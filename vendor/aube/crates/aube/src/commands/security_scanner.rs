@@ -30,15 +30,16 @@
 //! aube spawns:
 //!
 //! ```text
-//! node --experimental-strip-types <runner.mjs>
+//! node [--experimental-strip-types] <runner.mjs>
 //!   AUBE_SCANNER_SPEC=<spec>
 //!   AUBE_BRIDGE_DIR=<temp>
 //! ```
 //!
-//! `--experimental-strip-types` lets node load `.ts` scanner
-//! entrypoints directly (Socket's package, for example, points
-//! `exports` at `./src/index.ts` and ships no compile step).
-//! Requires Node 22.6+.
+//! `--experimental-strip-types`, passed to a node that accepts it
+//! (22.6 and later), lets node load `.ts` scanner entrypoints
+//! directly (Socket's package, for example, points `exports` at
+//! `./src/index.ts` and ships no compile step). A `.ts` entrypoint
+//! needs Node 22.6+; a `.js` or `.mjs` one runs on any supported Node.
 //!
 //! ## Fired from
 //!
@@ -233,6 +234,31 @@ fn write_bridge_dir() -> Result<tempfile::TempDir, String> {
     Ok(dir)
 }
 
+/// Whether `node` accepts `--experimental-strip-types` (22.6 and later),
+/// probed once per binary. `--version` answers after option parsing and
+/// before any `NODE_OPTIONS` preload runs, and the probe is bounded, so it
+/// cannot hold the install before the scanner's own timeout starts.
+async fn strips_types(node: &Path) -> bool {
+    static PROBED: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
+    > = std::sync::LazyLock::new(Default::default);
+    if let Some(&known) = PROBED.lock().unwrap().get(node) {
+        return known;
+    }
+    let probe = tokio::process::Command::new(node)
+        .args(["--experimental-strip-types", "--version"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    let accepted = tokio::time::timeout(Duration::from_secs(10), probe)
+        .await
+        .is_ok_and(|status| status.is_ok_and(|status| status.success()));
+    PROBED.lock().unwrap().insert(node.to_path_buf(), accepted);
+    accepted
+}
+
 async fn invoke(
     scanner_spec: &str,
     cwd: &Path,
@@ -243,17 +269,20 @@ async fn invoke(
         .map_err(|e| format!("failed to encode scanner request: {e}"))?;
 
     let bridge = write_bridge_dir()?;
-    let mut cmd = tokio::process::Command::new(crate::runtime::internal_node_program());
-    cmd.current_dir(cwd)
-        // `--experimental-strip-types` lets node import `.ts`
-        // entrypoints (Socket's scanner package is the canonical
-        // example — ships raw TS with `"exports": "./src/index.ts"`).
-        // No-op on node ≥ 23.6 where it's default-on. Errors on
-        // < 22.6 with a clear "unknown flag" message; the
-        // fail-closed failure path then surfaces that error and
-        // refuses the install rather than letting it through.
-        .arg("--experimental-strip-types")
-        .arg("--input-type=module")
+    let node = crate::runtime::internal_node_program();
+    let mut cmd = tokio::process::Command::new(&node);
+    cmd.current_dir(cwd);
+    // `--experimental-strip-types` lets node import `.ts` entrypoints
+    // (Socket's scanner package ships raw TS with
+    // `"exports": "./src/index.ts"`). Node before 22.6 rejects the flag
+    // outright, which used to fail every scanner there, `.mjs` ones
+    // included, so it goes only to a node that takes it. A `.ts` scanner
+    // on an older node still fails closed, on node's own
+    // unknown-extension error.
+    if strips_types(&node).await {
+        cmd.arg("--experimental-strip-types");
+    }
+    cmd.arg("--input-type=module")
         .arg("-e")
         .arg(RUNNER_SOURCE)
         .stdin(Stdio::piped())

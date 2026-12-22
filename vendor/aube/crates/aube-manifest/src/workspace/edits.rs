@@ -8,8 +8,7 @@
 //! to mutate whichever file holds the value today.
 
 use super::config::{ConfigWriteTarget, config_write_target, workspace_yaml_existing};
-#[cfg(feature = "workspace-yaml-preserve")]
-use super::yaml_patch;
+use super::yaml_render::render_document;
 use std::path::{Path, PathBuf};
 
 /// The manifest config namespaces, compatible first (lower precedence),
@@ -469,13 +468,9 @@ pub(super) fn workspace_yaml_submap<'a>(
 /// canonical formatting.
 ///
 /// The closure mutates a parsed `yaml_serde::Mapping`. With preservation
-/// enabled, the helper reduces the before-vs-after diff to a minimal sequence
-/// of `yamlpatch` operations against the original source, leaving untouched
-/// content byte-identical. A no-op closure never rewrites the file in either
-/// mode.
-///
-/// For brand-new or empty files there is no source to preserve, so the
-/// helper falls back to `yaml_serde::to_string` for the initial write.
+/// enabled, the helper applies the before-vs-after diff to the original source
+/// as a few small edits, leaving untouched content byte-identical. A no-op
+/// closure never rewrites the file in either mode.
 /// Read the top-level string-sequence `key` from the workspace yaml at `path`.
 /// Returns an empty vec when the file, the key, or a sequence value is absent
 /// (a scalar/other value under `key` yields empty — the caller decides how to
@@ -538,8 +533,12 @@ where
 
     let mut doc: Value = match original_source.as_deref() {
         Some(content) => crate::parse_yaml(path, content.to_string())?,
-        None => Value::Mapping(Mapping::new()),
+        None => Value::Null,
     };
+    // A file holding only comments parses to null, like an empty one.
+    if doc.is_null() {
+        doc = Value::Mapping(Mapping::new());
+    }
 
     let map = doc.as_mapping_mut().ok_or_else(|| {
         crate::Error::YamlParse(
@@ -563,58 +562,26 @@ where
 }
 
 /// Persist a structural change against `path` while preserving untouched
-/// comments and formatting. Fresh files are serialized directly because
-/// there is no original source to preserve.
-#[cfg(feature = "workspace-yaml-preserve")]
+/// comments and formatting. There is nothing to preserve in a new file, nor
+/// without the `workspace-yaml-preserve` feature.
 fn write_workspace_yaml(
     path: &Path,
     original_source: Option<&str>,
     before: &yaml_serde::Mapping,
     after: &yaml_serde::Mapping,
 ) -> Result<(), crate::Error> {
-    let bytes: Vec<u8> = match original_source {
-        Some(source) => yaml_patch::apply_diff(path, source, before, after)?,
-        None => {
-            let raw = yaml_serde::to_string(&yaml_serde::Value::Mapping(after.clone()))
-                .map_err(|e| crate::Error::YamlParse(path.to_path_buf(), e.to_string()))?;
-            indent_block_sequences(&raw).into_bytes()
-        }
+    #[cfg(feature = "workspace-yaml-preserve")]
+    let patched = original_source
+        .map(|source| super::yaml_patch::apply_diff(path, source, before, after))
+        .transpose()?;
+    #[cfg(not(feature = "workspace-yaml-preserve"))]
+    let patched: Option<Vec<u8>> = {
+        let _ = (original_source, before);
+        None
     };
+    let bytes = patched.unwrap_or_else(|| render_document(after).into_bytes());
     aube_util::fs_atomic::atomic_write(path, &bytes)
-        .map_err(|e| crate::Error::Io(path.to_path_buf(), e))?;
-    Ok(())
-}
-
-#[cfg(not(feature = "workspace-yaml-preserve"))]
-fn write_workspace_yaml(
-    path: &Path,
-    _original_source: Option<&str>,
-    _before: &yaml_serde::Mapping,
-    after: &yaml_serde::Mapping,
-) -> Result<(), crate::Error> {
-    let raw = yaml_serde::to_string(&yaml_serde::Value::Mapping(after.clone()))
-        .map_err(|e| crate::Error::YamlParse(path.to_path_buf(), e.to_string()))?;
-    let bytes = indent_block_sequences(&raw);
-    aube_util::fs_atomic::atomic_write(path, bytes.as_bytes())
         .map_err(|e| crate::Error::Io(path.to_path_buf(), e))
-}
-
-/// Bump every block-sequence item line (`- ...`) by two spaces. Leaves
-/// already-indented lines and non-sequence lines alone. yaml_serde's
-/// output uses a single indent step per nesting level, so this produces
-/// the `parent:\n  - item` shape humans expect. Only used on the
-/// fresh-file write path; yamlpatch preserves the user's existing
-/// indentation otherwise.
-fn indent_block_sequences(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 16);
-    for line in input.split_inclusive('\n') {
-        let stripped = line.trim_start_matches(' ');
-        if stripped.starts_with("- ") || stripped == "-\n" || stripped == "-" {
-            out.push_str("  ");
-        }
-        out.push_str(line);
-    }
-    out
 }
 
 #[cfg(test)]

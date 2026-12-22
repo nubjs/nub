@@ -384,7 +384,10 @@ async fn self_download(
         .map_err(|e| Error::io(format!("create {}", downloads.display()), e))?;
     std::fs::create_dir_all(&staging_root)
         .map_err(|e| Error::io(format!("create {}", staging_root.display()), e))?;
-    let archive_path = downloads.join(format!("{archive_name}.{}", std::process::id()));
+    let archive_path = downloads.join(format!(
+        "{archive_name}.{}",
+        aube_util::fs_atomic::unique_token()
+    ));
     let actual = stream_to_file(&http, &url, &archive_path, progress).await?;
 
     // Expected checksum: GitHub's server-computed asset digest first
@@ -416,7 +419,10 @@ async fn self_download(
     }
 
     progress.on_phase(Some(version), InstallPhase::Extracting);
-    let staging = staging_root.join(format!("{version}.{}", std::process::id()));
+    let staging = staging_root.join(format!(
+        "{version}.{}",
+        aube_util::fs_atomic::unique_token()
+    ));
     std::fs::create_dir_all(&staging)
         .map_err(|e| Error::io(format!("create {}", staging.display()), e))?;
     let extract_from = archive_path.clone();

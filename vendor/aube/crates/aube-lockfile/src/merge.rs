@@ -238,21 +238,16 @@ fn merge_into(dst: &mut LockfileGraph, src: LockfileGraph, report: &mut MergeRep
         // peep. Now record the conflict when values differ, still
         // pick base for determinism but tell the user the other
         // branch wanted something else.
-        use std::collections::btree_map::Entry;
-        match dst.overrides.entry(k) {
-            Entry::Vacant(slot) => {
-                slot.insert(v);
+        match dst.overrides.get(&k) {
+            None => {
+                dst.overrides.insert(k, v);
             }
-            Entry::Occupied(slot) => {
-                if slot.get() != &v {
-                    report.conflicts.push(format!(
-                        "override `{}`: kept {} over {}",
-                        slot.key(),
-                        slot.get(),
-                        v
-                    ));
-                }
+            Some(kept) if *kept != v => {
+                report
+                    .conflicts
+                    .push(format!("override `{k}`: kept {kept} over {v}"));
             }
+            Some(_) => {}
         }
     }
     for name in src.ignored_optional_dependencies {

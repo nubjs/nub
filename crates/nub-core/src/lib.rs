@@ -26,6 +26,39 @@ pub mod workspace;
 /// (the launcher).
 pub use nub_host_guard as host_guard;
 
+/// A random suffix for a staging path. `RandomState` is std's only door to the
+/// OS random source, and every instance has its own keys.
+///
+/// Never use the pid alone. Containers that share a cache volume each have a
+/// pid 1, and a restarted container gets its old pids back, so two runs would
+/// stage into one directory.
+pub fn rand_suffix() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(())
+}
+
+/// How long a killed run's staging directory stays before a later run removes
+/// it. Nothing tells a dead run's directory from a live one's except age.
+const STALE_WORK_DIR_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Remove the `.tmp-*` directories that killed downloads left in `store`. A
+/// stranded Node extraction is about 90 MB.
+pub(crate) fn sweep_stale_work_dirs(store: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(store) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let stale = entry.file_name().to_string_lossy().starts_with(".tmp-")
+            && entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > STALE_WORK_DIR_AGE));
+        if stale {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// The platform's PATH-list separator: `;` on Windows, `:` elsewhere (A9). The
 /// standard library exposes no constant for this — only `env::join_paths` /
 /// `env::split_paths` use it internally — so it's named once here for the

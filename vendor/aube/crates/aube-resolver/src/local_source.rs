@@ -1,7 +1,7 @@
 use crate::{Error, ResolveTask};
-use aube_lockfile::{GitSource, LocalSource, LockedPackage, git_commits_match, parse_hosted_git};
+use aube_lockfile::{GitSource, LocalSource, LockedPackage, git_commits_match, git_remote_urls};
 use aube_registry::client::RegistryClient;
-use aube_util::path::normalize_lexical;
+use aube_util::path::{normalize_dep_path, normalize_lexical};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -83,6 +83,25 @@ impl LocalManifest {
             .map(Self::from_package_json)
             .map_err(|e| e.to_string())
     }
+}
+
+/// An override value as pnpm records it for a dependency of the importer at
+/// `importer_path`. A relative `file:` or `link:` path is written from the
+/// project root in an override, and from the importer in its specifier.
+pub(crate) fn importer_specifier(value: &str, importer_path: &str) -> String {
+    let relative = |protocol: &str| {
+        let path = Path::new(value.strip_prefix(protocol)?);
+        if path.is_absolute() || path.starts_with("~") {
+            return None;
+        }
+        let importer = normalize_lexical(Path::new(importer_path));
+        let path = pathdiff::diff_paths(normalize_lexical(path), importer)?;
+        let path = normalize_dep_path(&path.to_string_lossy());
+        Some(format!("{protocol}{path}"))
+    };
+    relative("file:")
+        .or_else(|| relative("link:"))
+        .unwrap_or_else(|| value.to_string())
 }
 
 /// Rewrite a `LocalSource` whose path is relative to `importer_root`
@@ -378,12 +397,6 @@ pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> 
             _ => None,
         }
     }
-    fn repository(url: &str) -> String {
-        parse_hosted_git(url).map_or_else(
-            || url.strip_prefix("git+").unwrap_or(url).to_string(),
-            |hosted| hosted.https_url(),
-        )
-    }
     let Some(declared) = LocalSource::parse(declared, Path::new("")) else {
         return false;
     };
@@ -392,7 +405,7 @@ pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> 
             let names_a_commit = |git_ref: &&str| {
                 git_ref.len() >= 7 && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
             };
-            repository(&held.url) == repository(&declared.url)
+            git_remote_urls(&held.url) == git_remote_urls(&declared.url)
                 && held.subpath == declared.subpath
                 && declared
                     .committish
@@ -543,7 +556,9 @@ fn read_git_package_manifest(
 /// Hosted-tarball routing matches npm/pnpm semantics: the lockfile's
 /// stored `url` is canonical-identity only — even when it carries an
 /// SSH form the user has no key for, we re-derive an HTTPS URL from
-/// the `(host, owner, repo)` tuple at fetch time. Returns the
+/// the `(host, owner, repo)` tuple at fetch time, and fall back to its
+/// SSH URL when HTTPS cannot reach the repo, as a private one on a host
+/// with only an SSH key ([`aube_lockfile::git_remote_urls`]). Returns the
 /// original URL unchanged in `LocalSource::Git.url` so a subsequent
 /// `aube install` produces the same lockfile bytes (cross-tool
 /// compat with pnpm / npm / yarn).
@@ -558,25 +573,18 @@ pub(crate) async fn resolve_git_source(
     let committish = git.committish.clone();
     let subpath = git.subpath.clone();
     let hosted = aube_lockfile::parse_hosted_git(&original_url);
-    // Use the HTTPS form when talking to git for hosted hosts — the
-    // lockfile-canonical `git+ssh://git@…` URL would dial SSH and
-    // fail for users with no `~/.ssh/`. Non-hosted URLs go through
-    // unchanged so SSH-only setups keep working.
-    let runtime_url = hosted
-        .as_ref()
-        .map(|h| h.https_url())
-        .unwrap_or_else(|| original_url.clone());
+    let remotes = aube_lockfile::git_remote_urls(&original_url);
 
     // Resolve the committish to a 40-char SHA. `git_resolve_ref`
     // short-circuits on a SHA and shells `git ls-remote` for branch /
-    // tag / HEAD. Passing the rewritten HTTPS URL means hosted
+    // tag / HEAD. Trying the rewritten HTTPS URL first means hosted
     // branch/tag refs are pinnable from a host with no SSH key
     // configured.
-    let runtime_url_for_ref = runtime_url.clone();
+    let remotes_for_ref = remotes.clone();
     let committish_for_ref = committish.clone();
     let name_for_ref = name.to_string();
     let resolved_sha = tokio::task::spawn_blocking(move || -> Result<String, Error> {
-        let seed = aube_store::git_resolve_ref(&runtime_url_for_ref, committish_for_ref.as_deref())
+        let seed = aube_store::git_resolve_ref(&remotes_for_ref, committish_for_ref.as_deref())
             .map_err(|e| Error::Registry(name_for_ref.clone(), e.to_string()))?;
         // Only full SHAs survive — abbreviated user-written prefixes
         // come back unchanged from `git_resolve_ref` and need to fall
@@ -741,17 +749,16 @@ pub(crate) async fn resolve_git_source(
         }
     }
 
-    // Fallback: shallow git clone over the rewritten HTTPS URL (or the
-    // original URL for non-hosted hosts). Same `spawn_blocking` dance
-    // the original implementation used.
-    let runtime_url_for_clone = runtime_url;
+    // Fallback: shallow git clone over the rewritten HTTPS URL, then SSH
+    // (or the original URL for non-hosted hosts). Same `spawn_blocking`
+    // dance the original implementation used.
     let original_url_for_lockfile = original_url.clone();
     let resolved_sha_for_clone = resolved_sha.clone();
     let subpath_for_clone = subpath.clone();
     let name_for_clone = name.to_string();
     let (local, manifest) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
         let (clone_dir, resolved) =
-            aube_store::git_shallow_clone(&runtime_url_for_clone, &resolved_sha_for_clone, shallow)
+            aube_store::git_shallow_clone(&remotes, &resolved_sha_for_clone, shallow)
                 .map_err(|e| Error::Registry(name_for_clone.clone(), e.to_string()))?;
         let pkg_root = match &subpath_for_clone {
             Some(sub) => clone_dir.join(sub),
@@ -872,6 +879,24 @@ mod source_match_tests {
     use super::*;
 
     #[test]
+    fn a_local_override_is_recorded_from_its_importer() {
+        for (value, importer, recorded) in [
+            ("file:./bare", ".", "file:bare"),
+            ("link:./libs/x", "packages/a", "link:../../libs/x"),
+            ("link:../x", "packages/a", "link:../../../x"),
+            ("link:./packages/a", "packages/a", "link:."),
+            ("file:~/x", "packages/a", "file:~/x"),
+            ("^1.0.0", "packages/a", "^1.0.0"),
+        ] {
+            assert_eq!(importer_specifier(value, importer), recorded);
+            assert!(
+                aube_util::overrides::records_override(recorded, value, importer),
+                "{value} from {importer}"
+            );
+        }
+    }
+
+    #[test]
     fn a_held_source_matches_only_the_declaration_it_came_from() {
         let parse = |spec: &str| LocalSource::parse(spec, Path::new("")).unwrap();
         let tarball = parse("https://example.com/a.tgz");
@@ -903,15 +928,18 @@ mod source_match_tests {
             })
         };
         let cloned = git("git+ssh://git@github.com/acme/child.git", None);
+        // Yarn Berry's lockfile keeps an SCP-style path after `ssh://` verbatim.
+        let berry = git("git+ssh://git@github.com:acme/child.git", None);
         let archived = LocalSource::parse(
             &format!("https://codeload.github.com/acme/child/tar.gz/{sha}"),
             Path::new(""),
         )
         .unwrap();
-        for held in [&cloned, &archived] {
+        for held in [&cloned, &berry, &archived] {
             for declared in [
                 format!("github:acme/child#{sha}"),
                 format!("acme/child#{sha}"),
+                format!("git+ssh://git@github.com:acme/child.git#{sha}"),
                 format!("git+ssh://git@github.com/acme/child.git#{sha}"),
                 format!("git+https://github.com/acme/child.git#{}", &sha[..7]),
                 format!("https://codeload.github.com/acme/child/tar.gz/{sha}"),
@@ -948,6 +976,10 @@ mod source_match_tests {
         assert!(!source_matches_declaration(
             &git("https://git.example.com/a.git", Some("packages/a")),
             "git+https://git.example.com/a.git"
+        ));
+        assert!(source_matches_declaration(
+            &git("git+ssh://git@git.example.com:group/a.git", None),
+            "git+ssh://git@git.example.com:group/a.git#main"
         ));
     }
 }

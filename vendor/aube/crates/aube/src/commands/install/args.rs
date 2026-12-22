@@ -2,8 +2,8 @@ use super::{DepSelection, FrozenMode, FrozenOverride, GlobalVirtualStoreFlags};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct InstallArgs {
-    /// Install only devDependencies.
-    #[usage(short = 'D', long, conflicts = "--prod")]
+    /// Install only devDependencies. `--prod` wins over it, as in pnpm.
+    #[usage(short = 'D', long)]
     pub dev: bool,
     /// Skip devDependencies; install only production deps.
     #[usage(short = 'P', long, long = "production")]
@@ -45,14 +45,14 @@ pub struct InstallArgs {
     /// resolve against the project root. The global hook runs first
     /// and the local hook (if any) runs second, so local mutations
     /// win on conflicts — matching pnpm's composition order.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    #[usage(long, value_name = "PATH")]
     pub global_pnpmfile: Option<std::path::PathBuf>,
-    /// Skip running `.pnpmfile.mjs` / `.pnpmfile.cjs` hooks for this install.
-    #[usage(long)]
-    pub ignore_pnpmfile: bool,
-    /// Skip lifecycle scripts (no-op; aube already skips by default).
-    #[usage(long)]
-    pub ignore_scripts: bool,
+    /// Run no pnpmfile for this install, overriding `ignorePnpmfile`.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_pnpmfile: Option<bool>,
+    /// Skip all lifecycle scripts, the project's own and its dependencies'.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_scripts: Option<bool>,
     /// Read and write the lockfile in the given directory.
     ///
     /// Instead of placing the lockfile alongside `package.json`, the
@@ -125,10 +125,8 @@ pub struct InstallArgs {
     ///
     /// Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve
     /// against the project root; absolute paths are used as-is. Wins
-    /// over `pnpmfilePath` from `pnpm-workspace.yaml`. A typo (target
-    /// missing) is a hard miss with a warning rather than a silent
-    /// fallback to the default.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    /// over the `pnpmfile` setting. A missing file fails the command.
+    #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
     /// Prefer cached metadata over revalidation; only hit the network on a miss.
     #[usage(long, conflicts = "--offline")]
@@ -243,6 +241,7 @@ impl InstallArgs {
                 "true".to_string(),
             ));
         }
+        out.extend(crate::commands::ignore_scripts_flag(self.ignore_scripts));
         // `--fix-lockfile` is a distinct `FrozenMode::Fix` state, not a
         // `frozen-lockfile=false` shorthand — don't leak it into the
         // settings bag; `into_options` routes it directly.
@@ -293,7 +292,6 @@ impl InstallArgs {
             global_pnpmfile: self.global_pnpmfile,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
-            ignore_scripts: self.ignore_scripts,
             dry_run: self.dry_run,
             lockfile_only: self.lockfile_only,
             rewrite_lockfile: self.fix_lockfile,
@@ -383,11 +381,11 @@ pub struct InstallOptions {
     pub dep_selection: DepSelection,
     /// `--ignore-pnpmfile`: don't load or execute `.pnpmfile.mjs` / `.pnpmfile.cjs`
     /// hooks for this install, even if one exists in the project root.
-    pub ignore_pnpmfile: bool,
+    pub ignore_pnpmfile: Option<bool>,
     /// `--pnpmfile <path>`: override the local pnpmfile location for
-    /// this run. Wins over `pnpmfilePath` in `pnpm-workspace.yaml` and
-    /// the `.pnpmfile.mjs` / `.pnpmfile.cjs` defaults. `None` falls
-    /// back to the workspace yaml + default search.
+    /// this run. Wins over the `pnpmfile` setting and the
+    /// `.pnpmfile.mjs` / `.pnpmfile.cjs` defaults. `None` falls back to
+    /// the setting, then the default search.
     pub pnpmfile: Option<std::path::PathBuf>,
     /// `--global-pnpmfile <path>`: add a second pnpmfile that runs
     /// *before* the local one, so org-wide rules can be layered under
@@ -406,10 +404,6 @@ pub struct InstallOptions {
     /// an argumentless `aube update`, which runs it before the lockfile
     /// changes, as pnpm does. The chained install then skips it.
     pub root_preinstall_already_ran: bool,
-    /// `--ignore-scripts`: skip root lifecycle scripts (`preinstall`,
-    /// `install`, `postinstall`, `prepare`) *and* every dependency's
-    /// lifecycle scripts, regardless of `allowBuilds`.
-    pub ignore_scripts: bool,
     /// `--dry-run`: resolve dependencies and report the planned lockfile
     /// shape without writing lockfiles, node_modules, install state, or
     /// lifecycle outputs.
@@ -497,7 +491,7 @@ pub struct InstallOptions {
     /// `add`, `remove`, `dedupe`, `dlx`, patch tooling, the
     /// `ensure_installed` auto-install before `run`/`test` — must skip
     /// them so a chained `aube add foo` doesn't re-run an expensive root
-    /// postinstall on every invocation. Independent of `ignore_scripts`,
+    /// postinstall on every invocation. Independent of `ignoreScripts`,
     /// which also skips dep scripts. `with_mode()` defaults to `true`
     /// (chained-call constructor). The exceptions are argumentless
     /// `aube install` (`InstallArgs::into_options`), argumentless
@@ -582,6 +576,15 @@ impl ProjectStages {
 }
 
 impl InstallOptions {
+    /// Record the command's `--ignore-scripts[=bool]`. There is no field for
+    /// it: the install resolves `ignoreScripts`, flag included, from its
+    /// settings context, so `None` (and a caller that never calls this) leaves
+    /// the answer to the project's configuration rather than to "run them".
+    pub fn set_ignore_scripts(&mut self, flag: Option<bool>) {
+        self.cli_flags
+            .extend(crate::commands::ignore_scripts_flag(flag));
+    }
+
     /// Construct with the given frozen mode and all other flags at their
     /// defaults. Used by commands that chain into install (`add`, `remove`,
     /// `update`, `ensure_installed`) where none of the install-specific flags
@@ -593,12 +596,11 @@ impl InstallOptions {
             mode,
             rewrite_lockfile: false,
             dep_selection: DepSelection::All,
-            ignore_pnpmfile: false,
+            ignore_pnpmfile: None,
             pnpmfile: None,
             global_pnpmfile: None,
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
-            ignore_scripts: false,
             dry_run: false,
             lockfile_only: false,
             merge_git_branch_lockfiles: false,

@@ -1360,6 +1360,38 @@ fn test_explicit_reflink_falls_back_to_copy_not_hardlink() {
     );
 }
 
+/// The name a file is linked to may already be a hardlink to a store file: a
+/// killed run left it, or two paths in one package differ only in case. Writing
+/// through it would change the store's copy for every project.
+#[test]
+fn linking_over_a_store_hardlink_leaves_the_store_file_alone() {
+    for strategy in [
+        LinkStrategy::Hardlink,
+        LinkStrategy::ReflinkAuto,
+        LinkStrategy::Reflink,
+        LinkStrategy::Copy,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("store/files"));
+        let first = store.import_bytes(b"first", false).unwrap();
+        let second = store.import_bytes(b"second", false).unwrap();
+        let dst = dir.path().join("file.js");
+        let linker = Linker::new_with_gvs(&store, strategy, true);
+
+        for leftover in [&first, &second] {
+            let _ = std::fs::remove_file(&dst);
+            std::fs::hard_link(&leftover.store_path, &dst).unwrap();
+            linker
+                .link_file_fresh(&second, "file.js", &dst, None)
+                .unwrap();
+
+            assert_eq!(std::fs::read(&dst).unwrap(), b"second", "{strategy:?}");
+            assert_eq!(std::fs::read(&first.store_path).unwrap(), b"first");
+            assert_eq!(std::fs::read(&second.store_path).unwrap(), b"second");
+        }
+    }
+}
+
 #[test]
 fn test_link_all_creates_top_level_entries() {
     let dir = tempfile::tempdir().unwrap();
@@ -2201,7 +2233,7 @@ fn gvs_shareable_source_dep_without_index_errors_loudly() {
 /// SCOPED git/url source the raw path resolves to a nested dir that
 /// never exists, so a relink re-ran `materialize_into` over the already
 /// populated entry and its transitive-dep sibling symlink collided with
-/// EEXIST. The second `link_all` must be a clean cache hit.
+/// EEXIST. The second `link_all` must relink it cleanly.
 #[test]
 fn gvs_off_relinks_scoped_git_source_without_eexist() {
     use aube_lockfile::{GitSource, LocalSource};
@@ -3428,6 +3460,38 @@ fn patch_change_rewrites_project_local_entries_under_gvs() {
             "{layout}: patch-remove must restore the unpatched bytes"
         );
     }
+}
+
+// A link that fails after it rewrote an entry never reaches the record of what
+// it applied. The patch going back to what the record says must still rewrite it.
+#[test]
+fn a_patch_reverted_after_a_failed_link_is_reverted_in_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let (store, indices) = setup_store_with_files(dir.path());
+    let graph = make_graph();
+    let patch = "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'foo';\n\\ No newline at end of file\n+module.exports = 'patched';\n\\ No newline at end of file\n";
+    let link = |patches: crate::Patches| {
+        Linker::new_with_gvs(&store, LinkStrategy::Copy, false)
+            .with_hoist(false)
+            .with_patches(patches)
+            .link_all(&project_dir, &graph, &indices)
+    };
+    let nm = project_dir.join("node_modules");
+    let foo = || std::fs::read_to_string(nm.join("foo/index.js")).unwrap();
+    link(Default::default()).unwrap();
+
+    let bar = &indices["bar@2.0.0"]["index.js"].store_path;
+    let hidden = dir.path().join("hidden");
+    std::fs::rename(bar, &hidden).unwrap();
+    std::fs::remove_dir_all(nm.join(".aube/bar@2.0.0")).unwrap();
+    link([("foo@1.0.0".to_string(), patch.to_string())].into()).unwrap_err();
+    assert_eq!(foo(), "module.exports = 'patched';");
+
+    std::fs::rename(&hidden, bar).unwrap();
+    link(Default::default()).unwrap();
+    assert_eq!(foo(), "module.exports = 'foo';");
 }
 
 // A sidecar from a linker that skipped the wipe under the global store may

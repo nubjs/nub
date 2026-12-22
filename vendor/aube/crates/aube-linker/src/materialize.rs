@@ -11,7 +11,6 @@ use aube_store::{PackageIndex, StoredFile};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -21,9 +20,11 @@ enum MaterializePlacement {
 }
 
 fn materialize_tmp_name() -> String {
-    static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
-    format!(".tmp-{}-{id}", std::process::id())
+    format!(
+        "{}{}",
+        crate::sweep::STAGING_PREFIX,
+        aube_util::fs_atomic::unique_token()
+    )
 }
 
 fn place_materialized_entry(src: &Path, dst: &Path) -> io::Result<MaterializePlacement> {
@@ -79,8 +80,71 @@ fn is_transient_rename_error(err: &io::Error) -> bool {
 /// along. The upstream `hard_link`/`reflink` attempts deliberately do NOT
 /// retry: they already fall through to this copy, so retrying them too would
 /// double the worst-case stall per file for no added recovery.
-fn copy_through_transients(src: &Path, dst: &Path) -> io::Result<u64> {
-    crate::sweep::with_transient_retry(|| std::fs::copy(src, dst))
+fn copy_through_transients(src: &Path, dst: &Path) -> io::Result<()> {
+    crate::sweep::with_transient_retry(|| replacing_name(dst, || copy_new_file(src, dst)))
+}
+
+/// Run `create`, which must fail rather than open an existing `dst`. If the
+/// name is taken, unlink the NAME and try once more.
+///
+/// `dst` may be a hardlink to a store file, so nothing here may ever write
+/// through it: truncating it empties the store's copy, for every project. The
+/// name is taken when a package ships two paths that differ only in case and
+/// the filesystem folds case; the later path wins, as it does for npm.
+fn replacing_name<T>(dst: &Path, mut create: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match create() {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(dst)?;
+            create()
+        }
+        other => other,
+    }
+}
+
+/// `std::fs::copy`, except that an existing `dst` is an error. `fs::copy`
+/// truncates it instead.
+#[cfg(unix)]
+fn copy_new_file(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut reader = std::fs::File::open(src)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let to = std::ffi::CString::new(dst.as_os_str().as_bytes())?;
+        // SAFETY: `reader` owns the fd and `to` is a live C string.
+        if unsafe { libc::fclonefileat(reader.as_raw_fd(), libc::AT_FDCWD, to.as_ptr(), 0) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    let permissions = reader.metadata()?.permissions();
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(permissions.mode())
+        .open(dst)?;
+    // The open mode went through the umask.
+    writer.set_permissions(permissions)?;
+    io::copy(&mut reader, &mut writer).map(drop)
+}
+
+/// `std::fs::copy`, except that an existing `dst` is an error. Claiming the
+/// name first makes the file `fs::copy` then overwrites one of our own.
+#[cfg(not(unix))]
+fn copy_new_file(src: &Path, dst: &Path) -> io::Result<()> {
+    drop(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)?,
+    );
+    std::fs::copy(src, dst).map(drop)
 }
 
 /// Test-only switch that forces the reflink attempt in
@@ -779,7 +843,7 @@ impl Linker {
         let pkg_nm_dir_fd: Option<std::fs::File> = None;
 
         // `materialize_into` always writes into a fresh location
-        // (either a `.tmp-<pid>-...` staging dir for the global virtual
+        // (either a `.tmp-*` staging dir for the global virtual
         // store or a per-project `.aube/<dep_path>` just created by
         // the caller), so we can skip the `remove_file(dst)` that
         // `link_file` does defensively. Pass `fresh = true` to suppress
@@ -846,7 +910,7 @@ impl Linker {
         // we no longer need a per-symlink mkdirp. We also skip the
         // `symlink_metadata().is_ok()` existence check: callers
         // guarantee the target directory is freshly created (either a
-        // `.tmp-<pid>-...` staging dir for the global virtual store or
+        // `.tmp-*` staging dir for the global virtual store or
         // a per-project `.aube/<dep_path>` that the caller just
         // ensured is empty), so nothing can be in the way.
         for (dep_name, dep_version) in &pkg.dependencies {
@@ -946,7 +1010,7 @@ impl Linker {
                     .unwrap_or_else(|| sibling_abs.clone())
             };
 
-            // Staged materialization writes into `.tmp-<pid>-<id>/`,
+            // Staged materialization writes into `.tmp-*/`,
             // then atomic-renames into `final_base_dir/<subdir>/`.
             // POSIX symlinks store the relative offset verbatim.
             // Offset stays invariant under the wrapper rename, so the
@@ -971,11 +1035,10 @@ impl Linker {
     }
 
     /// Hardlink-or-copy a file into a freshly-created destination.
-    /// Assumes `dst` does not exist — callers (`materialize_into`)
-    /// always write into a `.tmp-<pid>-...` staging dir, so the defensive
-    /// `remove_file(dst)` an idempotent variant would need is skipped.
-    /// Eliminates one syscall per linked file (~45k on the medium
-    /// benchmark fixture).
+    /// Expects `dst` not to exist — callers (`materialize_into`) write into
+    /// a fresh staging dir — so it spends no syscall checking (~45k files on
+    /// the medium benchmark fixture). Every create below fails on an existing
+    /// name instead, and [`replacing_name`] handles that.
     pub(crate) fn link_file_fresh(
         &self,
         stored: &StoredFile,
@@ -1034,12 +1097,12 @@ impl Linker {
                                 "forced reflink failure (test)",
                             ))
                         } else {
-                            reflink_copy::reflink(&stored.store_path, dst)
+                            replacing_name(dst, || reflink_copy::reflink(&stored.store_path, dst))
                         }
                     }
                     #[cfg(not(test))]
                     {
-                        reflink_copy::reflink(&stored.store_path, dst)
+                        replacing_name(dst, || reflink_copy::reflink(&stored.store_path, dst))
                     }
                 };
                 if let Err(e) = reflink_result {
@@ -1069,7 +1132,7 @@ impl Linker {
                     // cause of the copy, so reporting only `e` would point at
                     // the wrong failure.
                     let hardlinked = if auto {
-                        match std::fs::hard_link(&stored.store_path, dst) {
+                        match replacing_name(dst, || std::fs::hard_link(&stored.store_path, dst)) {
                             Ok(()) => {
                                 trace!("reflink failed, fell back to hardlink: {e}");
                                 true
@@ -1099,47 +1162,49 @@ impl Linker {
             }
             LinkStrategy::Hardlink => {
                 #[cfg(target_os = "linux")]
-                let hardlink_result = if let Some(dst_dir) = dst_dir {
-                    use std::ffi::CString;
-                    use std::os::fd::AsRawFd;
-                    use std::os::unix::ffi::OsStrExt;
+                let hard_link = || {
+                    if let Some(dst_dir) = dst_dir {
+                        use std::ffi::CString;
+                        use std::os::fd::AsRawFd;
+                        use std::os::unix::ffi::OsStrExt;
 
-                    let source = CString::new(stored.store_path.as_os_str().as_bytes());
-                    let relative = CString::new(rel_path.as_bytes());
-                    match (source, relative) {
-                        (Ok(source), Ok(relative)) => {
-                            // SAFETY: both C strings live through the call and
-                            // `dst_dir` owns a valid package-directory fd.
-                            let result = unsafe {
-                                libc::linkat(
-                                    libc::AT_FDCWD,
-                                    source.as_ptr(),
-                                    dst_dir.as_raw_fd(),
-                                    relative.as_ptr(),
-                                    0,
-                                )
-                            };
-                            if result == 0 {
-                                Ok(())
-                            } else {
-                                Err(std::io::Error::last_os_error())
+                        let source = CString::new(stored.store_path.as_os_str().as_bytes());
+                        let relative = CString::new(rel_path.as_bytes());
+                        match (source, relative) {
+                            (Ok(source), Ok(relative)) => {
+                                // SAFETY: both C strings live through the call and
+                                // `dst_dir` owns a valid package-directory fd.
+                                let result = unsafe {
+                                    libc::linkat(
+                                        libc::AT_FDCWD,
+                                        source.as_ptr(),
+                                        dst_dir.as_raw_fd(),
+                                        relative.as_ptr(),
+                                        0,
+                                    )
+                                };
+                                if result == 0 {
+                                    Ok(())
+                                } else {
+                                    Err(std::io::Error::last_os_error())
+                                }
                             }
+                            _ => Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "hardlink path contains nul",
+                            )),
                         }
-                        _ => Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "hardlink path contains nul",
-                        )),
+                    } else {
+                        std::fs::hard_link(&stored.store_path, dst)
                     }
-                } else {
-                    std::fs::hard_link(&stored.store_path, dst)
                 };
                 #[cfg(not(target_os = "linux"))]
-                let hardlink_result = {
+                let hard_link = || {
                     let _ = dst_dir;
                     std::fs::hard_link(&stored.store_path, dst)
                 };
 
-                if let Err(e) = hardlink_result {
+                if let Err(e) = replacing_name(dst, hard_link) {
                     core::hint::cold_path();
                     if !stored.store_path.exists() {
                         return Err(missing_source());
@@ -1436,18 +1501,16 @@ impl Linker {
         // cache — sharing one tmp dir means one build's
         // `remove_dir_all`/`link_file_fresh` corrupts the other's
         // in-flight tree before its atomic publish, landing a partial
-        // tree in the global store. A per-call counter keeps each build
+        // tree in the global store. A per-call token keeps each build
         // isolated; the atomic `rename` below still makes the redundant
         // second build a harmless lost race. (The isolated linker never
         // hit this — it par_iters a dep_path-keyed map, so its leaves
         // are always distinct.)
-        let uniq = {
-            static NEXT_TREE_TMP_ID: AtomicU64 = AtomicU64::new(0);
-            NEXT_TREE_TMP_ID.fetch_add(1, Ordering::Relaxed)
-        };
-        let tmp = trees_dir.join(format!(".tmp-tree-{}-{uniq}-{leaf}", std::process::id()));
-        // Clear any leftover from a crashed predecessor.
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = trees_dir.join(format!(
+            "{}tree-{}-{leaf}",
+            crate::sweep::STAGING_PREFIX,
+            aube_util::fs_atomic::unique_token()
+        ));
 
         // Reuse the per-file fill. Collect unique parents first (same
         // single-pass mkdir discipline as `materialize_into`).

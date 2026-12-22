@@ -2,9 +2,10 @@ use super::dep_path::{
     dep_path_tail, parse_dep_path, peerless_dep_path, rewrite_peer_suffix, strip_patch_hash_suffix,
     version_to_dep_path,
 };
-use super::format::reformat_for_pnpm_parity;
+use super::format::to_pnpm_yaml;
 use crate::{DepType, Error, LocalSource, LockfileGraph, link_from_importer};
 use aube_manifest::PackageJson;
+use aube_util::overrides::OverrideMap;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -66,8 +67,7 @@ mod tests {
 /// Write a LockfileGraph as pnpm-lock.yaml v9 format.
 pub fn write(path: &Path, graph: &LockfileGraph, manifest: &PackageJson) -> Result<(), Error> {
     let Built { lockfile, .. } = build(path, graph, manifest)?;
-    let yaml = yaml_serde::to_string(&lockfile).map_err(|e| Error::parse(path, e.to_string()))?;
-    let mut yaml = reformat_for_pnpm_parity(&yaml);
+    let mut yaml = to_pnpm_yaml(&lockfile).map_err(|e| Error::parse(path, e.to_string()))?;
     // The env document (pnpm 11+'s package-manager pin) belongs to the
     // package-manager sync, not to this writer: carry the one on disk
     // across, as pnpm's `save_value_to_path` does.
@@ -79,7 +79,7 @@ pub fn write(path: &Path, graph: &LockfileGraph, manifest: &PackageJson) -> Resu
     // truncated pnpm-lock.yaml on disk, next install failed to
     // parse and the user thought their lockfile was gone. See
     // atomic_write_lockfile for full rationale.
-    crate::atomic_write_lockfile(path, yaml.as_bytes())?;
+    crate::atomic_write_lockfile(path, yaml.as_bytes(), crate::LockfileKind::Pnpm)?;
     Ok(())
 }
 
@@ -725,6 +725,7 @@ pub(super) fn build(
                 has_bin: !pkg.bin.is_empty(),
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_meta,
+                bundled_dependencies: pkg.bundled_dependencies.clone(),
                 alias_of: (!native_pnpm_aliases)
                     .then(|| pkg.alias_of.clone())
                     .flatten(),
@@ -797,6 +798,7 @@ pub(super) fn build(
                 has_bin: pin.has_bin,
                 peer_dependencies: None,
                 peer_dependencies_meta: None,
+                bundled_dependencies: Vec::new(),
                 alias_of: None,
             },
         );
@@ -885,11 +887,6 @@ pub(super) fn build(
                     Some(pkg.transitive_peer_dependencies.clone())
                 },
                 optional: if pkg.optional { Some(true) } else { None },
-                bundled_dependencies: if pkg.bundled_dependencies.is_empty() {
-                    None
-                } else {
-                    Some(pkg.bundled_dependencies.clone())
-                },
             },
         );
     }
@@ -904,7 +901,6 @@ pub(super) fn build(
                 optional_dependencies: None,
                 transitive_peer_dependencies: None,
                 optional: None,
-                bundled_dependencies: None,
             },
         );
     }
@@ -1122,7 +1118,7 @@ pub(super) struct WritablePnpmLockfile {
     // serialize through yaml_serde and want byte-for-byte parity with
     // pnpm output (the field is skipped when empty).
     #[serde(skip_serializing_if = "Option::is_none")]
-    overrides: Option<BTreeMap<String, String>>,
+    overrides: Option<OverrideMap>,
     /// pnpm v9's top-level `packageExtensionsChecksum:` — emitted right
     /// after `overrides:` and before `pnpmfileChecksum:` when the
     /// effective config declares any `packageExtensions`. Already
@@ -1314,15 +1310,12 @@ struct WritablePackageInfo {
     /// after `resolution:` when the package declared any engines —
     /// minus entries whose value is exactly `*`, which pnpm drops (so a
     /// manifest's `engines: {node: '*'}` yields no `engines:` line).
-    /// Emitted as a block map here — `reformat_for_pnpm_parity` flips it
-    /// to flow form to match pnpm byte-for-byte.
     #[serde(skip_serializing_if = "Option::is_none")]
     engines: Option<BTreeMap<String, String>>,
     // pnpm v9 emits `cpu`, then `os`, then `libc` after `engines` and
     // before `hasBin` (see pnpm's `sortLockfileKeys` ORDERED_KEYS:
     // cpu=6, os=7, libc=8). Keep this order to stay byte-identical with
-    // pnpm-written lockfiles for native packages. `reformat_for_pnpm_parity`
-    // flips each of these block sequences to flow form (`cpu: [arm64]`).
+    // pnpm-written lockfiles for native packages.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cpu: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1344,6 +1337,10 @@ struct WritablePackageInfo {
     peer_dependencies: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peer_dependencies_meta: Option<BTreeMap<String, WritablePeerDepMeta>>,
+    /// Last, because pnpm's key order names `bundleDependencies` and so sorts
+    /// this spelling after every key it knows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    bundled_dependencies: Vec<String>,
     /// Real registry name for npm-alias deps. Aube-specific extension
     /// (pnpm encodes aliases in the snapshot key itself — e.g.
     /// `odd-alias@npm:is-odd@3.0.1` — but aube keys by `alias@version`
@@ -1360,10 +1357,7 @@ struct WritableSnapshot {
     // Order mirrors pnpm's `LockfilePackageSnapshot` emit order
     // (dependencies → optionalDependencies → transitivePeerDependencies
     // → optional) so a parse-then-write round-trip stays diff-clean
-    // against pnpm's own output. `bundledDependencies` is not in pnpm's
-    // snapshot schema (lives on `LockfilePackageInfo`, pre-existing
-    // aube quirk) — placed last so it does not split the pnpm-
-    // canonical block.
+    // against pnpm's own output.
     #[serde(skip_serializing_if = "Option::is_none")]
     dependencies: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1372,6 +1366,4 @@ struct WritableSnapshot {
     transitive_peer_dependencies: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     optional: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bundled_dependencies: Option<Vec<String>>,
 }
