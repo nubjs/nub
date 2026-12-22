@@ -8,6 +8,7 @@ use std::io::Write;
 mod advisory;
 mod args;
 mod bin_linking;
+mod bin_sweep;
 pub(crate) mod control;
 mod critical_path;
 mod default_trust;
@@ -48,6 +49,7 @@ pub(crate) use bin_linking::{
     LinkDepBinsInput, ManagedBinLinks, PkgJsonCache, dep_modules_dir_for, link_dep_bins,
     materialized_pkg_dir, remove_managed_bin_links, remove_unclaimed_preserved_bin_links,
 };
+pub(crate) use bin_sweep::remove_dangling_commands;
 pub use control::{
     INSTALL_OUTPUT_CODE_LIFECYCLE_SCRIPT, InstallControl, InstallEvent, InstallOutputLevel,
     InstallOutputMode, InstallPhase, InstallProgressSnapshot, InstallPrompt, InstallPromptFuture,
@@ -69,6 +71,7 @@ use lifecycle::{
     validate_required_scripts,
 };
 pub use resolve::backfill_imported_graph;
+pub use workspace::{fold_project_lockfile, projects_missing_from};
 pub(crate) use workspace::{
     order_lifecycle_manifests, parse_installed_graph, parse_project_lockfile,
     unshared_lockfile_workspace_root,
@@ -1310,10 +1313,31 @@ async fn run_inner(
                 pnpmfile_checksum: &pnpmfile_checksum,
                 package_extensions: &dependency_policy.package_extensions,
                 member_lockfiles,
+                install_selection: &|graph| {
+                    let scope = LinkScope {
+                        root_only: has_workspace && !link_all_workspace_importers,
+                        relinked_importers: workspace::relinked_importers(
+                            &cwd,
+                            link::resolve_node_linker(&settings_ctx)?,
+                            &manifests,
+                        ),
+                    };
+                    let mut linked =
+                        selected_for_install(&cwd, &workspace_packages, graph, &opts, &scope)?;
+                    resolve::drop_unsupported_optionals(
+                        &mut linked,
+                        &manifest,
+                        &ws_config_shared,
+                        &settings_ctx,
+                    );
+                    Ok(linked)
+                },
                 read_manifest: &|path: &std::path::Path| {
                     aube_manifest::PackageJson::from_path(path).ok()
                 },
-            })? {
+            })?
+            .lockfile
+            {
                 Ok(_) => {}
                 Err(aube_lockfile::Error::NotFound(_)) => {
                     return Err(miette!(
@@ -1540,7 +1564,10 @@ async fn run_inner(
     let drift_reads = crate::state::ManifestLog::default();
     let resolver_reads = crate::state::ManifestLog::default();
     let read_for_drift = |path: &std::path::Path| drift_reads.read(path);
-    let lockfile_result = resolve::select_lockfile_result(resolve::SelectLockfileInput {
+    let resolve::SelectedLockfile {
+        lockfile: lockfile_result,
+        local_drift_accepted,
+    } = resolve::select_lockfile_result(resolve::SelectLockfileInput {
         lockfile_enabled,
         mode,
         cwd: &cwd,
@@ -1558,23 +1585,19 @@ async fn run_inner(
         pnpmfile_checksum: &pnpmfile_checksum,
         package_extensions: &dependency_policy.package_extensions,
         member_lockfiles,
+        install_selection: &|graph| {
+            let mut linked =
+                selected_for_install(&cwd, &workspace_packages, graph, &opts, &link_scope)?;
+            resolve::drop_unsupported_optionals(
+                &mut linked,
+                &manifest,
+                &ws_config_shared,
+                &settings_ctx,
+            );
+            Ok(linked)
+        },
         read_manifest: &read_for_drift,
     })?;
-    let local_drift_accepted = matches!(mode, FrozenMode::Frozen)
-        && lockfile_result.as_ref().is_ok_and(|(graph, kind)| {
-            resolve::frozen_accepted_local_drift(
-                graph,
-                *kind,
-                &resolve::LocalDriftProject {
-                    cwd: &cwd,
-                    manifest: &manifest,
-                    manifests: &manifests,
-                    ws_config: &ws_config_shared,
-                    package_extensions: &dependency_policy.package_extensions,
-                    read_manifest: &read_for_drift,
-                },
-            )
-        });
 
     // Deprecation messages from freshly-resolved packages. Only the
     // no-lockfile branch below populates this; the lockfile-reuse branch
@@ -3851,6 +3874,21 @@ struct LinkScope {
     root_only: bool,
     /// See [`workspace::relinked_importers`].
     relinked_importers: std::collections::BTreeSet<String>,
+}
+
+/// The part of `graph` that the sections and projects this install selects
+/// reach.
+fn selected_for_install(
+    cwd: &std::path::Path,
+    workspace_packages: &[std::path::PathBuf],
+    graph: &aube_lockfile::LockfileGraph,
+    opts: &InstallOptions,
+    scope: &LinkScope,
+) -> miette::Result<aube_lockfile::LockfileGraph> {
+    if !opts.dep_selection.is_filtered() && opts.workspace_filter.is_empty() && !scope.root_only {
+        return Ok(graph.clone());
+    }
+    filter_graph_for_install(cwd, workspace_packages, graph, opts, scope, false)
 }
 
 fn filter_graph_for_install(

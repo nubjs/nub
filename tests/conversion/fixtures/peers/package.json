@@ -2,11 +2,12 @@
   "name": "conversion-peers",
   "version": "1.0.0",
   "private": true,
-  "description": "Cross-format lockfile conversion fixture: peer dependencies. react-dom@18 has a peerDep on react@18, exercising peer resolution across lockfile formats.",
+  "description": "Cross-format lockfile conversion fixture: peer dependencies. react-dom@18 has a peerDep on react@18, exercising peer resolution across lockfile formats. clipanion declares typanion both as a dependency and as a peer, which a lockfile must keep as a dependency.",
   "dependencies": {
     "react": "18.3.1",
     "react-dom": "18.3.1",
-    "ms": "^2.1.3"
+    "ms": "^2.1.3",
+    "clipanion": "4.0.0-rc.4"
   },
   "devDependencies": {
     "type-fest": "^4.0.0"

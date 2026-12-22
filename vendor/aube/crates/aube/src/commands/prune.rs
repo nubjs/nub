@@ -242,11 +242,8 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
             &mut stats,
         )?;
 
-        // Clean any .bin/ entries that now point at nothing.
-        let bin = nm.join(".bin");
-        if bin.is_dir() {
-            prune_dangling_bins(&bin, &mut stats)?;
-        }
+        stats.bins +=
+            super::install::remove_dangling_commands(&nm, &cwd.join(&modules_dir_name), &aube_dir);
     }
 
     // Summary
@@ -386,26 +383,4 @@ fn is_dangling_store_symlink(path: &Path, store_leaf: Option<&std::ffi::OsStr>) 
         return false;
     }
     matches!(std::fs::read_link(path), Ok(t) if t.components().any(|c| c.as_os_str() == leaf))
-}
-
-/// Remove any `.bin/` entry whose symlink target no longer resolves.
-fn prune_dangling_bins(bin: &Path, stats: &mut PruneStats) -> miette::Result<()> {
-    for entry in std::fs::read_dir(bin).into_diagnostic()? {
-        let entry = entry.into_diagnostic()?;
-        let path = entry.path();
-
-        // Only touch symlinks — some installs leave real files in .bin/
-        let Ok(meta) = path.symlink_metadata() else {
-            continue;
-        };
-        if !meta.file_type().is_symlink() {
-            continue;
-        }
-
-        // `.exists()` follows the link; returns false for dangling ones.
-        if !path.exists() && std::fs::remove_file(&path).is_ok() {
-            stats.bins += 1;
-        }
-    }
-    Ok(())
 }

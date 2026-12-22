@@ -79,6 +79,25 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// Whether `path` names something under `dir`. `path` itself is not followed, and
+/// can be missing.
+///
+/// The folders above it are compared with `dir` as what they are, not as they
+/// are spelled: one reached through a link (macOS's `/tmp`, a relocated home) or
+/// by its short Windows name (`RUNNER~1`) has two spellings.
+pub fn lies_under(path: &Path, dir: &Path) -> bool {
+    let (path, dir) = (normalize_lexical(path), normalize_lexical(dir));
+    if path.starts_with(&dir) {
+        return true;
+    }
+    let Ok(dir) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    path.ancestors()
+        .skip(1)
+        .any(|folder| std::fs::canonicalize(folder).is_ok_and(|folder| folder == dir))
+}
+
 /// A local dependency path in the form pnpm records it: forward slashes,
 /// lexically normalized (`./dep`, `unused/../dep` -> `dep`), and `.` for the
 /// project itself. Two spellings of one path give the same string.

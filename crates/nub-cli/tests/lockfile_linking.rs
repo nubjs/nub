@@ -26,11 +26,15 @@ struct Package {
     optional: &'static [&'static str],
     /// The `os` list its manifest declares.
     os: &'static [&'static str],
+    /// The commands it provides, each of them its `index.js`.
+    bin: &'static [&'static str],
     source: &'static str,
     /// Has a `postinstall` that writes a `built` file.
     builds: bool,
     /// The program its `postinstall` runs, when that is another one.
     postinstall: &'static str,
+    /// Has a command of its own name.
+    runs: bool,
     /// The range of its versions that the registry has an advisory for.
     vulnerable: &'static str,
 }
@@ -84,8 +88,14 @@ impl Registry {
                 "peerDependenciesMeta": optional(pkg.meta_peers),
                 "optionalDependencies": ranges(pkg.optional),
             });
+            if pkg.runs {
+                manifest["bin"] = "index.js".into();
+            }
             if !pkg.os.is_empty() {
                 manifest["os"] = json!(pkg.os);
+            }
+            if !pkg.bin.is_empty() {
+                manifest["bin"] = pkg.bin.iter().map(|name| (*name, "index.js")).collect();
             }
             if pkg.builds {
                 manifest["scripts"] = json!({
@@ -113,6 +123,10 @@ impl Registry {
             manifest["hasInstallScript"] = (pkg.builds || !pkg.postinstall.is_empty()).into();
             manifest["dist"] = json!({ "tarball": format!("{url}{path}"), "integrity": integrity });
             integrities.insert(pkg.spec, integrity);
+            responses.insert(
+                format!("/{name}/{version}"),
+                serde_json::to_vec(&manifest).unwrap(),
+            );
             let versions = packuments.entry(name).or_default();
             versions.insert(version.to_string(), manifest);
             responses.insert(format!("/{path}"), tarball);
@@ -508,6 +522,22 @@ impl Project {
             String::from_utf8_lossy(&out.stdout).trim(),
             String::from_utf8_lossy(&out.stderr)
         )
+    }
+
+    /// The names in `.bin`, one for each command's three files on Windows.
+    fn commands(&self) -> Vec<String> {
+        let names: std::collections::BTreeSet<String> =
+            std::fs::read_dir(self.dir.join("node_modules/.bin"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| {
+                    let name = entry.file_name().into_string().unwrap();
+                    let command = name.strip_suffix(".cmd").or(name.strip_suffix(".ps1"));
+                    command.unwrap_or(&name).to_string()
+                })
+                .collect();
+        names.into_iter().collect()
     }
 
     fn entry(&self, name: &str) -> PathBuf {
@@ -1432,6 +1462,95 @@ fn a_root_prune_after_a_filtered_install_passes_a_member_it_left_out() {
             project.nub(&["rebuild"]);
             assert_eq!(app.load("dep"), "dep");
         }
+    }
+}
+
+/// The isolated layout keeps a removed package in the virtual store for days,
+/// so a command left in `.bin` still ran it.
+#[test]
+fn a_command_leaves_the_project_with_its_package() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "tool@1.0.0",
+            bin: &["tool", "dropped", "shared"],
+            source: "#!/usr/bin/env node\nconsole.log('tool 1');",
+            ..Default::default()
+        },
+        Package {
+            spec: "tool@2.0.0",
+            bin: &["tool", "shared"],
+            source: "#!/usr/bin/env node\nconsole.log('tool 2');",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            bin: &["other", "shared"],
+            source: "#!/usr/bin/env node\nconsole.log('other');",
+            ..Default::default()
+        },
+        Package {
+            spec: "dev@1.0.0",
+            bin: &["dev"],
+            source: "#!/usr/bin/env node\nconsole.log('dev');",
+            ..Default::default()
+        },
+    ]);
+    for linker in ["isolated", "hoisted"] {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}node-linker={linker}\n"));
+        let root = |tool: &str| {
+            json!({
+                "name": "root", "version": "1.0.0", "private": true,
+                "workspaces": ["packages/*"],
+                "dependencies": { "tool": tool, "other": "1.0.0" },
+                "devDependencies": { "dev": "1.0.0" },
+            })
+            .to_string()
+        };
+        project.write("package.json", &root("1.0.0"));
+        std::fs::create_dir_all(project.dir.join("packages/member")).unwrap();
+        // A hoisted tree would put the member's own dependency in the root.
+        let member_deps = match linker {
+            "isolated" => json!({ "tool": "1.0.0" }),
+            _ => json!({}),
+        };
+        project.write(
+            "packages/member/package.json",
+            &json!({ "name": "member", "version": "1.0.0", "dependencies": member_deps })
+                .to_string(),
+        );
+        let member = Project {
+            dir: project.dir.join("packages/member"),
+            home: project.home.clone(),
+        };
+        project.nub_shared_store(&["install"]);
+        let installed = ["dev", "dropped", "other", "shared", "tool"];
+        assert_eq!(project.commands(), installed, "{linker}");
+        assert_eq!(
+            project.nub(&["exec", "shared"]).trim(),
+            "tool 1",
+            "{linker}"
+        );
+
+        project.write("package.json", &root("2.0.0"));
+        project.nub_shared_store(&["install", "--filter", "root"]);
+        assert_eq!(
+            project.commands(),
+            ["dev", "other", "shared", "tool"],
+            "{linker}"
+        );
+        if linker == "isolated" {
+            // Not selected, and still on the old version.
+            assert_eq!(member.commands(), ["dropped", "shared", "tool"]);
+        }
+
+        project.nub_shared_store(&["remove", "-w", "tool"]);
+        assert_eq!(project.commands(), ["dev", "other", "shared"], "{linker}");
+        assert_eq!(project.nub(&["exec", "shared"]).trim(), "other", "{linker}");
+
+        project.nub_shared_store(&["prune", "--prod"]);
+        assert_eq!(project.commands(), ["other", "shared"], "{linker}");
     }
 }
 
@@ -3216,6 +3335,141 @@ fn a_yarn_1_member_that_sets_only_nohoist_is_still_a_member() {
     assert_eq!(member.load("b"), "b");
 }
 
+/// pnpm's lockfile names a package's dependency like any of its peers when it is
+/// both, and holds no declared range. npm and Yarn take a package's dependencies
+/// from their lockfile, so the converted one follows each package's own manifest,
+/// except where an override picked a version the range excludes.
+#[test]
+fn a_lockfile_converted_from_pnpm_lists_what_each_package_declares() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "tool@1.0.0",
+            dependencies: &["engine@1.0.0", "leaf@1.0.0"],
+            peers: &["engine@1.0.0", "host@1.0.0"],
+            ..Package::default()
+        },
+        Package {
+            spec: "engine@1.0.0",
+            ..Package::default()
+        },
+        Package {
+            spec: "host@1.0.0",
+            ..Package::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            ..Package::default()
+        },
+        Package {
+            spec: "leaf@2.0.0",
+            ..Package::default()
+        },
+        Package {
+            spec: "yarn@1.22.22",
+            runs: true,
+            ..Package::default()
+        },
+        Package {
+            spec: "npm@11.21.3",
+            runs: true,
+            ..Package::default()
+        },
+    ]);
+    for (target, lockfile) in [
+        ("yarn@1.22.22", "yarn.lock"),
+        ("npm@11.21.3", "package-lock.json"),
+    ] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "packageManager": "pnpm@11.29.1",
+                "dependencies": { "host": "1.0.0", "tool": "1.0.0" },
+            })
+            .to_string(),
+        );
+        project.write("pnpm-workspace.yaml", "overrides:\n  leaf: 2.0.0\n");
+        project.nub(&["install", "--lockfile-only"]);
+        project.nub(&["pm", "use", target]);
+        let converted = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+        let asks: BTreeMap<String, String> = match target {
+            "npm@11.21.3" => {
+                let lock: Value = serde_json::from_str(&converted).unwrap();
+                let tool = &lock["packages"]["node_modules/tool"]["dependencies"];
+                serde_json::from_value(tool.clone()).unwrap()
+            }
+            _ => {
+                let (_, tool) = converted.split_once("\ntool@1.0.0:\n").unwrap();
+                let (_, tool) = tool.split_once("  dependencies:\n").unwrap();
+                tool.lines()
+                    .map_while(|line| line.strip_prefix("    ")?.split_once(' '))
+                    .map(|(name, range)| (name.into(), range.trim_matches('"').into()))
+                    .collect()
+            }
+        };
+        let expected = [("engine", "1.0.0"), ("leaf", "2.0.0")];
+        let expected = expected.map(|(name, range)| (name.to_string(), range.to_string()));
+        assert_eq!(asks, BTreeMap::from(expected), "{target}:\n{converted}");
+    }
+}
+
+/// With `sharedWorkspaceLockfile: false` pnpm keeps a lockfile per project, and the
+/// root's lists the root alone. npm and Yarn have one for all of them.
+#[test]
+fn a_switch_takes_the_lockfile_of_every_project_along() {
+    let leaf = |spec, source| Package {
+        spec,
+        source,
+        ..Package::default()
+    };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        leaf("leaf@1.0.0", "module.exports = 'root'"),
+        leaf("leaf@2.0.0", "module.exports = 'a'"),
+        leaf("leaf@3.0.0", "module.exports = 'b'"),
+        manager("yarn@1.22.22"),
+        manager("npm@11.21.3"),
+    ]);
+    for target in ["yarn@1.22.22", "npm@11.21.3"] {
+        let root = registry.project();
+        let project = |name: &str| Project {
+            dir: root.dir.join(name),
+            home: root.home.clone(),
+        };
+        let projects = [
+            ("root", "leaf@1.0.0", project("")),
+            ("a", "leaf@2.0.0", project("a")),
+            ("b", "leaf@3.0.0", project("b")),
+        ];
+        for (name, spec, project) in &projects {
+            std::fs::create_dir_all(&project.dir).unwrap();
+            let mut manifest = json!({ "name": name, "dependencies": ranges(&[spec]) });
+            if *name == "root" {
+                manifest["packageManager"] = "pnpm@11.29.1".into();
+                manifest["private"] = true.into();
+                manifest["workspaces"] = json!(["a", "b"]);
+            }
+            project.write("package.json", &manifest.to_string());
+            let lockfile = registry.lockfile(LockfileKind::Pnpm, &[spec], &[spec]);
+            project.write("pnpm-lock.yaml", &lockfile);
+        }
+        root.write(
+            "pnpm-workspace.yaml",
+            "packages: [a, b]\nsharedWorkspaceLockfile: false\n",
+        );
+        root.nub(&["pm", "use", target]);
+        root.nub(&["install", "--frozen-lockfile"]);
+        for (name, _, project) in &projects {
+            assert_eq!(project.load("leaf"), *name, "{target}");
+            assert!(!project.dir.join("pnpm-lock.yaml").exists(), "{target}");
+        }
+    }
+}
+
 /// The Node a project pins, as pnpm records it, with NODE for a version.
 const LOCKED_NODE: &str = "      node:
         specifier: runtime:^NODE
@@ -3375,12 +3629,13 @@ fn audit_covers_every_project_of_a_shared_lockfile() {
     project.nub(&["audit"]);
 }
 
-/// pnpm clones the address its lockfile records. Of a repository only SSH
-/// reaches, pnpm 11 records the SSH address and pnpm 12 the HTTPS one, however the
-/// project spells it. Both keep a login the project declares. pnpm 12 refuses the
-/// marker of a host's archive on a clone.
+/// pnpm clones the address its lockfile records. pnpm 11 records one that works:
+/// SSH's where only SSH reaches the repository or the project asks for it, HTTPS's
+/// otherwise. pnpm 12 always records HTTPS's. Either ends in `.git` however the
+/// project spells it, and keeps a declared login. pnpm 12 refuses the marker of a
+/// host's archive on a clone.
 #[test]
-fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
+fn a_private_repository_is_recorded_as_the_projects_pnpm_does() {
     let registry = Registry::start(&[]);
     let project = registry.project();
     let repo = registry.root.join("acme/leaf.git");
@@ -3393,9 +3648,11 @@ fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
         &gitconfig,
         format!(
             "[user]\n name = t\n email = t@example.com\n\
-             [url \"file:///{served}/acme/\"]\n insteadOf = ssh://git@github.com/acme/\n\
+             [url \"file:///{served}/acme/\"]\n insteadOf = ssh://git@github.com/acme/\n \
+             insteadOf = https://github.com/corp/\n insteadOf = https://github.com/both/\n \
+             insteadOf = ssh://git@github.com/both/\n\
              [url \"file:///{served}/unreachable/\"]\n insteadOf = https://github.com/acme/\n \
-             insteadOf = https://me:token@github.com/acme/\n"
+             insteadOf = https://me:token@github.com/acme/\n insteadOf = ssh://git@github.com/corp/\n"
         ),
     )
     .unwrap();
@@ -3428,12 +3685,17 @@ fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
         "ssh://git@github.com/acme/leaf.git",
         "https://me:token@github.com/acme/leaf.git",
     );
+    let corp = "https://github.com/corp/leaf.git";
+    let both = "ssh://git@github.com/both/leaf.git";
     for (pnpm, declared, address) in [
         ("11.29.1", "github:acme/leaf", ssh),
         ("12.30.1", "github:acme/leaf", https),
         ("12.30.1", "git+ssh://git@github.com/acme/leaf.git", https),
         ("11.29.1", login, login),
         ("12.30.1", login, login),
+        ("11.29.1", "git+https://github.com/corp/leaf", corp),
+        ("11.29.1", "git+ssh://git@github.com/corp/leaf.git", corp),
+        ("11.29.1", "git+ssh://git@github.com/both/leaf.git", both),
     ] {
         project.write(
             "package.json",

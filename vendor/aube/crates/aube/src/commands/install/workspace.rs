@@ -586,6 +586,63 @@ fn fold_member_graph(
     }
 }
 
+/// The projects of the workspace at `root` that its own lockfile, read as `graph`,
+/// doesn't list. With `sharedWorkspaceLockfile: false` each has a lockfile of its
+/// own, and the root's lists the root alone.
+pub fn projects_missing_from(
+    root: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+) -> miette::Result<Vec<PathBuf>> {
+    let projects = aube_workspace::find_workspace_packages(root).into_diagnostic()?;
+    let mut missing = Vec::new();
+    for dir in projects {
+        let importer = crate::commands::workspace_importer_path(root, &dir)?;
+        if importer != "." && !graph.importers.contains_key(&importer) {
+            missing.push(dir);
+        }
+    }
+    Ok(missing)
+}
+
+/// Add what the project at `dir` locked in a lockfile of its own to `graph`, the
+/// workspace root's, for a format that has one lockfile for all of them.
+///
+/// Such a format has one entry for a package version, so where two projects locked
+/// different versions below it the first one's stay.
+pub fn fold_project_lockfile(
+    root: &Path,
+    dir: &Path,
+    graph: &mut aube_lockfile::LockfileGraph,
+) -> miette::Result<()> {
+    let importer = crate::commands::workspace_importer_path(root, dir)?;
+    let manifest =
+        aube_manifest::PackageJson::from_path(&dir.join("package.json")).into_diagnostic()?;
+    let project = parse_member_lockfile(root, &importer, &manifest)
+        .map_err(|e| miette!("{importer}: {e}"))?;
+    let edges = |pkg: &aube_lockfile::LockedPackage| {
+        (pkg.dependencies.clone(), pkg.optional_dependencies.clone())
+    };
+    let split: Vec<&str> = project
+        .packages
+        .iter()
+        .filter(|(key, pkg)| {
+            let held = graph.packages.get(*key);
+            held.is_some_and(|held| edges(held) != edges(pkg))
+        })
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if !split.is_empty() {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
+            "{importer} and another project locked {} with different dependencies. A lockfile \
+             for every project holds one set, so {importer} gets the other project's",
+            super::resolve::first_few(&split),
+        );
+    }
+    fold_member_graph(graph, &importer, project);
+    Ok(())
+}
+
 /// [`merge_member_lockfile_graphs`] for a command that acts on what the last
 /// install linked: every member's lockfile is folded in as it is, and a
 /// member whose packages it can't establish is an error. A member may have no
