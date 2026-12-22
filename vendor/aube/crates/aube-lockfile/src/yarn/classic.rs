@@ -176,10 +176,12 @@ pub(super) fn parse_classic_str(
                     .chain(block.optional_dependencies.iter())
                     .map(|(n, r)| (n.clone(), r.clone()))
                     .collect();
-                let tarball_url = block
-                    .fields
-                    .get("resolved")
-                    .and_then(|url| yarn_resolved_tarball_url(url));
+                // Without its commit a repository's web address looks like an
+                // archive's.
+                let tarball_url = match &local_source {
+                    Some(LocalSource::Git(_)) => None,
+                    _ => resolved.and_then(yarn_resolved_tarball_url),
+                };
                 let extra_meta = tarball_url
                     .as_deref()
                     .filter(|url| yarn_resolved_tarball_url_needs_preserve(url))
@@ -821,20 +823,17 @@ fn classic_git_source(resolved: Option<&str>) -> Option<LocalSource> {
 /// ends in the commit, and not for a tarball, whose `resolved` ends in its
 /// SHA-1. Nothing else in the block tells the two apart, so this is Yarn's own
 /// rule (`GitResolver.isVersion`): a path that ends in `.git`, or two segments
-/// on a host it knows.
+/// after a host it knows.
 fn yarn_clones(range: &str) -> bool {
     let url = strip_hash_fragment(range);
+    let on_git_host = http_url_host(url).is_some_and(|host| {
+        ["github.com", "gitlab.com", "bitbucket.com", "bitbucket.org"].contains(&host.as_str())
+    });
     let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let (authority, path) = after_scheme.split_once('/').unwrap_or((after_scheme, ""));
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host.split_once(':').map_or(host, |(host, _)| host);
-    url.ends_with(".git")
-        || (["github.com", "gitlab.com", "bitbucket.com", "bitbucket.org"].contains(&host)
-            && path
-                .split('/')
-                .filter(|segment| !segment.is_empty())
-                .count()
-                == 2)
+    let segments = after_scheme
+        .split('/')
+        .filter(|segment| !segment.is_empty());
+    url.ends_with(".git") || (on_git_host && segments.count() == 3)
 }
 
 /// Classify a yarn-classic spec's source. Classic encodes the protocol in

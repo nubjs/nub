@@ -160,6 +160,33 @@ fn a_classic_tarball_url_is_read_with_its_checksum() {
     }
 }
 
+#[test]
+fn a_classic_repository_address_keeps_its_commit_in_package_lock_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let yarn_lock = dir.path().join("yarn.lock");
+    std::fs::write(
+        &yarn_lock,
+        r#"# yarn lockfile v1
+
+"foo@https://github.com/u/r#v1.0.0":
+  version "1.0.0"
+  resolved "https://github.com/u/r#0123456789abcdef0123456789abcdef01234567"
+"#,
+    )
+    .unwrap();
+    let manifest = make_manifest(&[("foo", "https://github.com/u/r#v1.0.0")], &[]);
+    let graph = parse(&yarn_lock, &manifest).unwrap();
+
+    let package_lock = dir.path().join("package-lock.json");
+    crate::npm::write(&package_lock, &graph, &manifest).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&package_lock).unwrap()).unwrap();
+    assert_eq!(
+        written["packages"]["node_modules/foo"]["resolved"],
+        "git+ssh://git@github.com/u/r.git#0123456789abcdef0123456789abcdef01234567"
+    );
+}
+
 /// A `resolved` fragment that is not 40 hex digits: one short or long, or one
 /// with a character that is not a hex digit, ASCII or otherwise.
 fn malformed_sha1_fragment() -> impl Strategy<Value = String> {
@@ -4252,6 +4279,7 @@ fn classic_local_source_classification() {
     // writes 40 hex digits after either.
     for (url, clones) in [
         ("https://github.com/u/r", true),
+        ("https://GitHub.com/u/r", true),
         ("https://me:token@gitlab.com/u/r/", true),
         ("https://git.example.com:8443/u/r.git", true),
         ("https://git.example.com/u/r", false),
