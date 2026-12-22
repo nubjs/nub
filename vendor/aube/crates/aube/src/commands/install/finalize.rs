@@ -425,11 +425,14 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             node_version,
             source_scripts,
         );
-        if let Some(mut earlier) = state::read_build_keys(cwd) {
-            // `rebuild` goes by the install before it, not by this relink.
-            if links_to_build {
-                build_keys.trusted = std::mem::take(&mut earlier.trusted);
-            }
+        let earlier = state::read_build_keys(cwd);
+        // `rebuild` goes by the install before it, not by this relink. One by an
+        // older version recorded no trust, so none is assumed.
+        if links_to_build {
+            let trusted = earlier.as_ref().map(|keys| keys.trusted.clone());
+            build_keys.trusted = trusted.unwrap_or_default();
+        }
+        if let Some(earlier) = earlier {
             build_keys = build_keys.keeping(earlier, graph_for_link);
         }
         state::write_build_keys(cwd, &build_keys)

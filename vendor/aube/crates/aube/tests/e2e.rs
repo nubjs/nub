@@ -1769,22 +1769,21 @@ fn a_rebuild_of_a_package_that_builds_by_default_follows_the_last_install() {
     let (registry, _) = serve_flaky_registry("esbuild", tarball, Default::default());
     // Without the age gate nothing builds by default.
     let settings = format!("registry={registry}\ndefaultTrust=true\nminimumReleaseAge=0\n");
-    let project = |name: &str| {
+    let project = |name: &str, manifest: &str| {
         let dir = sbx.home.join(name);
-        shared_store_project(
-            &dir,
-            r#"{ "name": "app", "version": "0.0.0", "dependencies": { "esbuild": "1.0.0" } }"#,
-        );
+        shared_store_project(&dir, manifest);
         let npmrc = fs::read_to_string(dir.join(".npmrc")).unwrap();
         fs::write(dir.join(".npmrc"), npmrc + &settings).unwrap();
         dir
     };
+    let esbuild =
+        r#"{ "name": "app", "version": "0.0.0", "dependencies": { "esbuild": "1.0.0" } }"#;
     let ran = |dir: &std::path::Path| {
         fs::read_to_string(dir.join("node_modules/esbuild/ran.txt")).unwrap_or_default()
     };
     let run = |dir: &std::path::Path, args: &[&str]| sbx.cmd().current_dir(dir).args(args).assert();
 
-    let builds = project("builds");
+    let builds = project("builds", esbuild);
     sbx.cmd()
         .current_dir(&builds)
         .env("npm_config_minimum_release_age", "1440")
@@ -1793,11 +1792,36 @@ fn a_rebuild_of_a_package_that_builds_by_default_follows_the_last_install() {
         .success();
     let first = ran(&builds);
     assert_eq!(first.lines().count(), 1);
-    let skips = project("skips");
+    let skips = project("skips", esbuild);
     run(&skips, &["install"]).code(1);
     assert_eq!(ran(&skips), first, "the two share the directory");
     run(&skips, &["rebuild"]).code(1);
     assert_eq!(ran(&skips), first);
+
+    // An older version's install left no record of what it trusted, and the
+    // relink for the approved build decides nothing for it.
+    let url = git_repo_with_postinstall(&sbx);
+    let upgraded = project(
+        "upgraded",
+        &format!(
+            r#"{{ "name": "app", "version": "0.0.0",
+                 "dependencies": {{ "esbuild": "1.0.0", "scripted": "{url}" }},
+                 "pnpm": {{ "allowBuilds": {{ "scripted@{url}": true }} }} }}"#
+        ),
+    );
+    run(&upgraded, &["install"]).code(1);
+    let record = upgraded.join("node_modules/.aube-state/build-keys.json");
+    fs::remove_file(&record).unwrap();
+    for _ in 0..2 {
+        sbx.cmd()
+            .current_dir(&upgraded)
+            .env("npm_config_minimum_release_age", "1440")
+            .arg("rebuild")
+            .assert()
+            .code(1);
+        assert!(record.exists(), "the project was linked again");
+        assert_eq!(ran(&upgraded), first);
+    }
 
     let bin = sbx.home.join("other-node");
     fs::create_dir_all(&bin).unwrap();
