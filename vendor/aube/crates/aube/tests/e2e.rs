@@ -1351,10 +1351,12 @@ fn git_dep_prepare_is_refused_unless_the_allowlist_names_its_source() {
     }
 
     install(r#""prep-demo": false"#).success();
+    let installed = sbx.project.join("node_modules/prep-demo");
     assert!(
-        sbx.project.join("node_modules/prep-demo/build.js").exists()
-            && !sbx.project.join("node_modules/prep-demo/dist").exists(),
-        "a denied build installs the checkout as it is"
+        installed.join("package.json").exists()
+            && !installed.join("build.js").exists()
+            && !installed.join("dist").exists(),
+        "a denied build installs the unbuilt checkout's packed files, as pnpm does"
     );
 }
 
@@ -1437,6 +1439,37 @@ fn git_dep_build_is_decided_under_pnpms_exact_key() {
             "allowBuilds {{{key}: {allowed}}}"
         );
     }
+}
+
+/// `deployAllFiles` decides which files of a `file:` directory install, so
+/// turning it on or off leaves a warm project out of date. `.npmrc` bytes are
+/// part of the freshness hash already; the environment is not, so this sets it
+/// there.
+#[test]
+fn turning_deploy_all_files_on_or_off_reinstalls_a_file_directory() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    sbx.write_file(
+        "dep/package.json",
+        r#"{ "name": "dep", "version": "1.0.0", "files": ["index.js"] }"#,
+    );
+    sbx.write_file("dep/index.js", "");
+    sbx.write_file("dep/extra.js", "");
+    sbx.write_manifest(
+        r#"{ "name": "consumer", "version": "0.0.0", "dependencies": { "dep": "file:dep" } }"#,
+    );
+    let extra = || sbx.project.join("node_modules/dep/extra.js").exists();
+
+    sbx.cmd().arg("install").assert().success();
+    assert!(!extra(), "pack's selection leaves extra.js out");
+    sbx.cmd()
+        .arg("install")
+        .env("npm_config_deploy_all_files", "true")
+        .assert()
+        .success();
+    assert!(extra(), "deployAllFiles installs every file");
+    sbx.cmd().arg("install").assert().success();
+    assert!(!extra(), "turning it off again drops extra.js");
 }
 
 /// A gzipped tarball shaped like a codeload archive: every entry under one
@@ -1584,10 +1617,23 @@ fn hosted_git_tarball_dep_runs_its_prepare_script() {
         "the prepared package is what `files` publishes, not the raw archive"
     );
 
-    // Scripts disabled: the archive is linked as fetched, unbuilt.
+    // Unbuilt, with scripts disabled or the build denied, it installs the
+    // archive's packed files, as the same dependency recorded as a git
+    // clone does and as pnpm's git-hosted tarball fetcher does.
+    let unbuilt = |what: &str| {
+        let installed = sbx.project.join("node_modules/demo");
+        assert!(
+            installed.join("package.json").exists()
+                && !installed.join("build.js").exists()
+                && !installed.join("dist").exists(),
+            "{what} installs the unbuilt archive's packed files"
+        );
+    };
     install(&["--ignore-scripts"]).success();
-    assert!(sbx.project.join("node_modules/demo/build.js").exists());
-    assert!(!sbx.project.join("node_modules/demo/dist").exists());
+    unbuilt("--ignore-scripts");
+    manifest(r#""demo@git+https://github.com/acme/demo.git": false"#);
+    install(&[]).success();
+    unbuilt("a denied build");
 }
 
 /// A member's lockfile records a `file:` dep relative to the member, which

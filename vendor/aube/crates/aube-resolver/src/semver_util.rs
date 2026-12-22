@@ -1,4 +1,5 @@
 use aube_registry::Packument;
+pub(crate) use aube_util::pkg::strip_alias_prefix;
 
 /// Outcome of [`pick_version`]. Distinguishes "nothing in the range
 /// at all" from "the cutoff filtered every otherwise-satisfying
@@ -754,21 +755,6 @@ pub(crate) fn highest_stable_version(packument: &Packument) -> Option<String> {
         }
     }
     best.map(|(_, k)| k)
-}
-/// Extract the trailing `@<version>` from an `npm:<name>@<version>`
-/// or `jsr:<name>@<version>` alias spec. Returns the input unchanged
-/// when the spec isn't an alias or doesn't carry a version tail.
-#[inline]
-pub(crate) fn strip_alias_prefix(range: &str) -> &str {
-    for prefix in ["npm:", "jsr:"] {
-        if let Some(rest) = range.strip_prefix(prefix) {
-            return match rest.rfind('@') {
-                Some(at) if at > 0 => &rest[at + 1..],
-                _ => rest,
-            };
-        }
-    }
-    range
 }
 
 #[inline]

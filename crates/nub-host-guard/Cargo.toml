@@ -1,0 +1,24 @@
+# The host guard every persistent-environment write and every third-party-code
+# download in nub passes through, factored out so nub-core (shell profiles, shim
+# directories, Node downloads) and the vendored engine via aube-util (global
+# installs, the link registry, user config, package tarballs, git dependencies)
+# enforce ONE rule. Keep this crate dependency-free: nub-core links it into the
+# size-sensitive nub-launcher too.
+#
+# SELF-CONTAINED MANIFEST (no `*.workspace = true`): a member of the ROOT
+# workspace, but also a cross-workspace path dependency of nub-core (and so of
+# the standalone crates/nub-launcher workspace, whose release `cross` build mounts
+# only that tree) and of vendor/aube's aube-util. Inherited fields would have no
+# workspace root to resolve against there ("failed to find a workspace root").
+[package]
+name = "nub-host-guard"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/nubjs/nub"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

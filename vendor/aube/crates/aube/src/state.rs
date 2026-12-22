@@ -12,6 +12,7 @@ const LICENSE_STATE_FILE_NAME: &str = "licenses.json";
 const HOISTED_PLACEMENTS_FILE_NAME: &str = "hoisted-placements.json";
 const DEP_SELECTION_FILE_NAME: &str = "dep-selection.json";
 const LINKED_IMPORTERS_FILE_NAME: &str = "linked-importers.json";
+const UNFINISHED_FILE_NAME: &str = "link-in-progress";
 
 /// The install-state directory name, `.<name>-state`. Standalone aube:
 /// `.aube-state`.
@@ -29,18 +30,23 @@ fn state_dir_name() -> String {
 /// `modulesDir` override would create a phantom `node_modules/`
 /// directory just to hold the state directory.
 fn resolve_paths(project_dir: &Path) -> (PathBuf, PathBuf) {
-    crate::commands::with_settings_ctx(project_dir, |ctx| {
-        let modules_dir = project_dir.join(aube_settings::resolved::modules_dir(ctx));
-        let raw_state = aube_settings::resolved::state_dir(ctx);
-        let state_parent = if raw_state == DEFAULT_STATE_DIR {
-            modules_dir.clone()
-        } else {
-            crate::commands::expand_setting_path(&raw_state, project_dir)
-                .unwrap_or_else(|| modules_dir.clone())
-        };
-        let state_dir = state_parent.join(state_dir_name());
-        (modules_dir, state_dir)
-    })
+    crate::commands::with_settings_ctx(project_dir, |ctx| resolve_paths_with(project_dir, ctx))
+}
+
+fn resolve_paths_with(
+    project_dir: &Path,
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> (PathBuf, PathBuf) {
+    let modules_dir = project_dir.join(aube_settings::resolved::modules_dir(ctx));
+    let raw_state = aube_settings::resolved::state_dir(ctx);
+    let state_parent = if raw_state == DEFAULT_STATE_DIR {
+        modules_dir.clone()
+    } else {
+        crate::commands::expand_setting_path(&raw_state, project_dir)
+            .unwrap_or_else(|| modules_dir.clone())
+    };
+    let state_dir = state_parent.join(state_dir_name());
+    (modules_dir, state_dir)
 }
 
 fn state_dir(project_dir: &Path) -> PathBuf {
@@ -184,6 +190,13 @@ pub struct InstallState {
     /// every clean install would read back as legacy-unknown.
     #[serde(default)]
     pub deferred_dep_builds: Option<Vec<String>>,
+    /// The install published a graph no advisory check covered: an offline
+    /// resolve, say, whose OSV check could not run. Its lockfile then carries
+    /// no vetting for the next install to inherit, so that one checks the
+    /// graph as a fresh resolve would before the `defaultTrust` floor trusts
+    /// anything in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub advisory_vetting_owed: bool,
     /// The importers a `--filter` install linked (`.` plus the selected
     /// members), or `None` when the install covered the whole workspace.
     /// The install warm path holds a filtered state only to a selection
@@ -204,6 +217,11 @@ pub struct InstallState {
     /// only directories, so it cannot tell a rebuilt archive apart.
     #[serde(default)]
     pub local_archives_hashed: bool,
+    /// Whether the install handed its git dependencies' nested installs an
+    /// explicit `--ignore-scripts=false`, or `None` with no git dependency.
+    /// See [`git_prepare_flag`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_prepare_forced: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -251,6 +269,9 @@ struct FreshnessState {
     /// struct.
     #[serde(default)]
     deferred_dep_builds: Option<Vec<String>>,
+    /// See [`InstallState::advisory_vetting_owed`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    advisory_vetting_owed: bool,
     /// See [`InstallState::workspace_selection`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_selection: Option<BTreeSet<String>>,
@@ -260,6 +281,8 @@ struct FreshnessState {
     local_drift_accepted: bool,
     #[serde(default)]
     local_archives_hashed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_prepare_forced: Option<bool>,
 }
 
 /// `(size, mtime)` snapshot used by `R1` mtime fast path. mtime is
@@ -330,6 +353,61 @@ impl FileMeta {
     }
 }
 
+/// A `package.json` as the install read it. The state records this, not the
+/// file as it is when the install ends: an edit made while the install ran was
+/// not installed, and the next check has to see it as a change.
+#[derive(Debug, Clone)]
+pub struct ManifestRead {
+    hash: String,
+    meta: Option<FileMeta>,
+    shape: Option<String>,
+}
+
+impl ManifestRead {
+    /// The file's bytes, and what the state records about them. The meta is
+    /// taken first, per [`FileMeta`].
+    pub fn read(path: &Path) -> std::io::Result<(Vec<u8>, Self)> {
+        let meta = FileMeta::capture(path);
+        let bytes = std::fs::read(path)?;
+        let shape = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .map(|parsed| hex::encode(aube_util::hash::manifest_install_shape_digest(&parsed)));
+        let read = Self {
+            hash: hash_bytes(&bytes),
+            meta,
+            shape,
+        };
+        Ok((bytes, read))
+    }
+}
+
+/// The `package.json`s that one step of an install read, by path, each as that
+/// step first read it. An npm `file:` directory's manifest is read by the
+/// drift check and, when that finds drift, again by the resolver, and the state
+/// records the read the lockfile was made from.
+#[derive(Clone, Default)]
+pub struct ManifestLog(std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, ManifestRead>>>);
+
+impl ManifestLog {
+    pub fn read(&self, path: &Path) -> Option<aube_manifest::PackageJson> {
+        let (manifest, read) = crate::commands::read_manifest(path).ok()?;
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(path.to_path_buf())
+            .or_insert(read);
+        Some(manifest)
+    }
+
+    pub fn get(&self, path: &Path) -> Option<ManifestRead> {
+        let reads = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reads.get(path).cloned()
+    }
+}
+
 impl From<&InstallState> for FreshnessState {
     fn from(state: &InstallState) -> Self {
         Self {
@@ -348,10 +426,12 @@ impl From<&InstallState> for FreshnessState {
             layout: state.layout.clone(),
             unreviewed_builds: state.unreviewed_builds.clone(),
             deferred_dep_builds: state.deferred_dep_builds.clone(),
+            advisory_vetting_owed: state.advisory_vetting_owed,
             workspace_selection: state.workspace_selection.clone(),
             workspace_selection_recorded: state.workspace_selection_recorded,
             local_drift_accepted: state.local_drift_accepted,
             local_archives_hashed: state.local_archives_hashed,
+            git_prepare_forced: state.git_prepare_forced,
         }
     }
 }
@@ -601,6 +681,9 @@ fn check_needs_install_compute(
     // No state directory = never installed (or `rm -rf <modulesDir>` wiped it).
     let _diag_read =
         aube_util::diag::Span::new(aube_util::diag::Category::Frozen, "read_state_file");
+    if state_path.join(UNFINISHED_FILE_NAME).exists() {
+        return Some("the last install did not finish".into());
+    }
     let mut state = match read_or_migrate_fresh_state(&state_path) {
         Some(s) => s,
         None => return Some("install state not found".into()),
@@ -759,8 +842,25 @@ fn check_needs_install_compute(
         return Some(reason);
     }
 
+    // Empty after an install that ignored scripts: its builds never ran, so
+    // the tree is incomplete for an install that would run them, and current
+    // for one that would not. Without the second half a project whose config
+    // ignores scripts could never be up to date.
     if state.dep_build_policy_hash.is_empty() {
-        return Some("dependency build policy state is missing".into());
+        let cli = cli_flags.unwrap_or_default();
+        let resolve = crate::commands::LifecycleScripts::resolve;
+        if !crate::commands::with_settings_ctx_and_cli(project_dir, cli, resolve).ignored() {
+            return Some("the previous install did not run dependency builds".into());
+        }
+    }
+
+    if state.git_prepare_forced == Some(false)
+        && git_prepare_flag(project_dir, cli_flags.unwrap_or_default()) == Some(false)
+    {
+        return Some(
+            "--ignore-scripts=false reaches git dependency builds the last install left to their own config"
+                .into(),
+        );
     }
 
     let _diag_layout =
@@ -980,7 +1080,7 @@ fn member_lockfiles_stale(project_dir: &Path, state: &FreshnessState) -> Option<
 /// Detect a workspace member added since the last install. Complements
 /// [`package_jsons_stale`], which only revisits members it *recorded* (so it
 /// catches an edited or deleted member but never a newly-added one). Each
-/// current member is keyed exactly the way [`collect_package_json_hashes_from_manifests`]
+/// current member is keyed exactly the way [`package_json_reads`]
 /// records it — the root-as-member (`packages: ['.']`) under `.`, every other
 /// member under `<rel>/package.json` — and a member whose key is absent from
 /// `package_json_hashes` is new. Returns `Some(reason)` on the first new
@@ -1002,6 +1102,19 @@ fn member_lockfiles_stale(project_dir: &Path, state: &FreshnessState) -> Option<
 /// would leave exactly the trees it was written to rescue sealed
 /// forever. The cost is one full install per project on upgrade, and
 /// that install writes the field, so it never repeats.
+/// The `--ignore-scripts` a git dependency's nested install is handed. Without
+/// an explicit `false`, a checkout whose own config turns scripts off skips its
+/// `prepare`; only the nested install knows which did, so an install given the
+/// flag after one that was not rebuilds every git dependency.
+fn git_prepare_flag(project_dir: &Path, cli: &[(String, String)]) -> Option<bool> {
+    crate::commands::with_settings_ctx_and_cli(
+        project_dir,
+        cli,
+        crate::commands::LifecycleScripts::resolve,
+    )
+    .nested_flag()
+}
+
 fn deferred_dep_builds_stale(state: &FreshnessState) -> Option<String> {
     match state.deferred_dep_builds.as_deref() {
         Some([]) => None,
@@ -1142,7 +1255,8 @@ fn collect_gvs_nested_links(
 
 pub struct WriteStateInput<'a> {
     pub section_filtered: bool,
-    pub package_json_hashes: BTreeMap<String, String>,
+    /// Keyed as [`package_json_reads`] keys them.
+    pub package_jsons: BTreeMap<String, ManifestRead>,
     pub cli_flags: &'a [(String, String)],
     pub package_content_hashes: BTreeMap<String, String>,
     pub graph_lthash: String,
@@ -1155,6 +1269,8 @@ pub struct WriteStateInput<'a> {
     /// owed", which is what distinguishes a fresh clean install from
     /// state written before the field existed.
     pub deferred_dep_builds: Vec<String>,
+    /// See [`InstallState::advisory_vetting_owed`].
+    pub advisory_vetting_owed: bool,
     /// See [`InstallState::workspace_selection`].
     pub workspace_selection: Option<BTreeSet<String>>,
     /// See [`InstallState::local_drift_accepted`].
@@ -1164,7 +1280,7 @@ pub struct WriteStateInput<'a> {
 pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(), std::io::Error> {
     let WriteStateInput {
         section_filtered,
-        package_json_hashes,
+        package_jsons,
         cli_flags,
         package_content_hashes,
         graph_lthash,
@@ -1173,6 +1289,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         layout,
         unreviewed_builds,
         deferred_dep_builds,
+        advisory_vetting_owed,
         workspace_selection,
         local_drift_accepted,
     } = input;
@@ -1191,38 +1308,31 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         snapshot_active_lockfile(project_dir, &state_path)?;
     let settings_hash = hash_settings(project_dir, cli_flags);
     let release_policy_hash = hash_release_policy(project_dir, cli_flags);
+    let git_prepare_forced = layout
+        .graph
+        .packages
+        .values()
+        .any(|pkg| {
+            pkg.local_source
+                .as_ref()
+                .is_some_and(aube_lockfile::LocalSource::is_git_prepared)
+        })
+        .then(|| git_prepare_flag(project_dir, cli_flags) == Some(false));
     let install_layout = InstallLayoutState::from_graph(project_dir, &layout)?;
 
-    let package_json_shape_digests: BTreeMap<String, String> = package_json_hashes
-        .keys()
-        .filter_map(|rel| {
-            let path = if rel == "." {
-                project_dir.join("package.json")
-            } else {
-                project_dir.join(rel)
-            };
-            let bytes = std::fs::read(&path).ok()?;
-            let parsed: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-            Some((
-                rel.clone(),
-                hex::encode(aube_util::hash::manifest_install_shape_digest(&parsed)),
-            ))
-        })
+    let package_json_shape_digests: BTreeMap<String, String> = package_jsons
+        .iter()
+        .filter_map(|(rel, read)| Some((rel.clone(), read.shape.clone()?)))
         .collect();
-
-    // Capture (size, mtime) per manifest so the next freshness check
-    // can skip the BLAKE3 hash on the warm path. See R1 docstring on
-    // FreshnessState.package_json_meta.
-    let package_json_meta: BTreeMap<String, FileMeta> = package_json_hashes
-        .keys()
-        .filter_map(|rel| {
-            let path = if rel == "." {
-                project_dir.join("package.json")
-            } else {
-                project_dir.join(rel)
-            };
-            FileMeta::capture(&path).map(|m| (rel.clone(), m))
-        })
+    // Lets the next freshness check skip the BLAKE3 hash on the warm path. See
+    // R1 docstring on FreshnessState.package_json_meta.
+    let package_json_meta: BTreeMap<String, FileMeta> = package_jsons
+        .iter()
+        .filter_map(|(rel, read)| Some((rel.clone(), read.meta.clone()?)))
+        .collect();
+    let package_json_hashes: BTreeMap<String, String> = package_jsons
+        .into_iter()
+        .map(|(rel, read)| (rel, read.hash))
         .collect();
 
     // `sharedWorkspaceLockfile=false` writes one lockfile per member and
@@ -1254,10 +1364,12 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         layout: Some(install_layout),
         unreviewed_builds,
         deferred_dep_builds: Some(deferred_dep_builds),
+        advisory_vetting_owed,
         workspace_selection,
         workspace_selection_recorded: true,
         local_drift_accepted,
         local_archives_hashed: true,
+        git_prepare_forced,
     };
 
     let fresh_state = FreshnessState::from(&state);
@@ -1417,11 +1529,13 @@ pub fn read_state_delta_snapshot(project_dir: &Path) -> Option<DeltaStateSnapsho
     })
 }
 
-/// Layout and package count from one read of the install state.
+/// What the install warm path reads, from one read of the install state.
 pub struct StartupStateSnapshot {
     pub layout: InstallLayoutState,
     /// Missing fingerprints retain the lockfile-count fallback for older state.
     pub package_count: Option<usize>,
+    /// See [`InstallState::advisory_vetting_owed`].
+    pub advisory_vetting_owed: bool,
 }
 
 pub fn read_state_startup_snapshot(project_dir: &Path) -> Option<StartupStateSnapshot> {
@@ -1430,6 +1544,7 @@ pub fn read_state_startup_snapshot(project_dir: &Path) -> Option<StartupStateSna
         layout: state.layout?,
         package_count: (!state.package_content_hashes.is_empty())
             .then_some(state.package_content_hashes.len()),
+        advisory_vetting_owed: state.advisory_vetting_owed,
     })
 }
 
@@ -1653,44 +1768,92 @@ pub fn read_state_layout_linker(project_dir: &Path) -> Option<InstallLayoutMode>
     Some(read_state(&state_dir(project_dir))?.layout?.linker)
 }
 
-/// Name of the sentinel that marks a link phase as IN PROGRESS.
-fn link_sentinel(project_dir: &Path) -> PathBuf {
-    state_dir(project_dir).join("link-in-progress")
+/// A change to `node_modules` that has not finished.
+///
+/// The install state describes the last install that finished, so it says
+/// nothing about a later one that was killed while it changed the tree. Nothing
+/// may read the state as a description of the tree while this mark exists.
+///
+/// A script of the install can run another install in the project. The mark then
+/// holds the name of the last one that began, or [`DESCRIBED`] once that one
+/// wrote its state. The outer install's state would describe a tree that is gone.
+pub struct TreeChange {
+    mark: PathBuf,
+    name: String,
+    began: std::time::SystemTime,
+    after_unfinished: bool,
 }
 
-/// Mark the tree as mid-link. Called before the linker is allowed to
-/// mutate `node_modules`, and cleared only once the install finishes.
-///
-/// This exists because the install state alone cannot answer "is the tree
-/// on disk intact?". State is rewritten at the END of a successful install
-/// and removed only on `--force` / a GVS switch, so state written by a
-/// SUCCESSFUL install outlives a LATER install that died partway through
-/// relinking. Anything keying reuse on state alone would then treat a
-/// half-materialized package directory as complete — the same class of bug
-/// as nubjs/nub#552, arrived at from the other side.
-///
-/// Best-effort: a sentinel we fail to write just means the next install
-/// declines to reuse and does the full wipe-and-refill, which is exactly
-/// today's behavior. Failing the install over it would be worse.
-pub fn mark_link_in_progress(project_dir: &Path) {
-    let path = link_sentinel(project_dir);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+const DESCRIBED: &str = "described";
+
+impl TreeChange {
+    /// Mark the tree before the first change to it. Fails when it can't, since
+    /// the change would otherwise be one that nothing can tell was cut short.
+    pub fn begin(project_dir: &Path) -> std::io::Result<Self> {
+        let mark = state_dir(project_dir).join(UNFINISHED_FILE_NAME);
+        if let Some(parent) = mark.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let after_unfinished = mark.exists();
+        let name = aube_util::fs_atomic::unique_token();
+        std::fs::write(&mark, &name)?;
+        Ok(Self {
+            mark,
+            name,
+            began: std::time::SystemTime::now(),
+            after_unfinished,
+        })
     }
-    let _ = std::fs::write(&path, b"");
+
+    pub fn began(&self) -> std::time::SystemTime {
+        self.began
+    }
+
+    /// Whether the tree already held an unfinished change.
+    pub fn after_unfinished(&self) -> bool {
+        self.after_unfinished
+    }
+
+    /// Whether no other install changed the tree since this one began.
+    pub fn is_latest(&self) -> bool {
+        std::fs::read_to_string(&self.mark).is_ok_and(|name| name == self.name)
+    }
+
+    /// The tree is what the state says. `nested` is for a run inside one of the
+    /// scripts of the install whose change this is, which that install finishes.
+    /// A nested run that was cut short keeps its mark. So does a change that was
+    /// there before a run that wrote no state (`recorded`): that run's own
+    /// change was described by no state either.
+    pub fn finish(self, nested: bool, recorded: bool) {
+        let described = std::fs::read_to_string(&self.mark).is_ok_and(|name| name == DESCRIBED);
+        if !(described || (self.is_latest() && (recorded || !self.after_unfinished))) {
+            return;
+        }
+        let _ = if nested && self.after_unfinished {
+            std::fs::write(&self.mark, DESCRIBED)
+        } else {
+            std::fs::remove_file(&self.mark)
+        };
+    }
 }
 
-/// Clear the mid-link sentinel. Called once the install has completed and
-/// the tree is known to match the state written alongside it.
-pub fn clear_link_in_progress(project_dir: &Path) {
-    let _ = std::fs::remove_file(link_sentinel(project_dir));
-}
-
-/// Whether the last link phase ran to completion. `false` means either a
-/// link is in flight or one died partway, and in both cases nothing on
-/// disk may be reused.
-pub fn link_completed_cleanly(project_dir: &Path) -> bool {
-    !link_sentinel(project_dir).exists()
+/// When the change to `project_dir`'s tree that never finished began, looked up
+/// where the install keeps its state. `default_state_dir` is the `stateDir` an
+/// embedder gives its installs, for a process that registered no defaults.
+pub fn unfinished_change_since(
+    project_dir: &Path,
+    default_state_dir: &str,
+) -> Option<std::time::SystemTime> {
+    let defaults = [("stateDir".to_string(), default_state_dir.to_string())];
+    let state_dir = crate::commands::with_settings_ctx(project_dir, |ctx| {
+        let ctx = aube_settings::ResolveCtx {
+            embedder_defaults: &defaults,
+            ..*ctx
+        };
+        resolve_paths_with(project_dir, &ctx).1
+    });
+    let mark = state_dir.join(UNFINISHED_FILE_NAME);
+    mark.metadata().ok()?.modified().ok()
 }
 
 /// Read the unreviewed-builds spec keys recorded by the last
@@ -1717,10 +1880,29 @@ pub fn read_state_deferred_dep_builds(project_dir: &Path) -> Option<Vec<String>>
     read_or_migrate_fresh_state(&state_dir(project_dir))?.deferred_dep_builds
 }
 
+/// See [`InstallState::advisory_vetting_owed`]. False with no state, which is
+/// a clone's lockfile: what its author vetted.
+pub fn read_state_advisory_vetting_owed(project_dir: &Path) -> bool {
+    read_or_migrate_fresh_state(&state_dir(project_dir))
+        .is_some_and(|state| state.advisory_vetting_owed)
+}
+
 /// Remove the install state directory. Missing state is not an error.
+///
+/// What says the tree is current goes first: a removal cut short may not leave
+/// it without the mark that the tree is unfinished.
 pub fn remove_state(project_dir: &Path) -> Result<(), std::io::Error> {
     let state_path = state_dir(project_dir);
     let result = if state_path.is_dir() {
+        for path in [
+            fresh_state_file(&state_path),
+            install_state_file(&state_path),
+        ] {
+            match std::fs::remove_file(path) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+        }
         std::fs::remove_dir_all(state_path)
     } else {
         std::fs::remove_file(state_path)
@@ -2407,18 +2589,14 @@ fn read_installed_package_manifest(
     Ok(Some(parsed))
 }
 
-pub fn collect_package_json_hashes_from_manifests(
-    project_dir: &Path,
-    manifests: &[(String, aube_manifest::PackageJson)],
-) -> BTreeMap<String, String> {
-    collect_package_json_hashes(project_dir, manifests.iter().map(|(rel, _)| rel.as_str()))
-}
-
-/// [`collect_package_json_hashes_from_manifests`] for importers named by path.
-pub fn collect_package_json_hashes<'a>(
+/// What the state records for each importer's manifest: `.` for the root,
+/// `<rel>/package.json` for another. `reads` is keyed by importer path; a
+/// manifest missing from it is read now.
+pub fn package_json_reads<'a>(
     project_dir: &Path,
     importers: impl IntoIterator<Item = &'a str>,
-) -> BTreeMap<String, String> {
+    reads: &BTreeMap<String, ManifestRead>,
+) -> BTreeMap<String, ManifestRead> {
     importers
         .into_iter()
         .collect::<Vec<_>>()
@@ -2429,15 +2607,17 @@ pub fn collect_package_json_hashes<'a>(
             } else {
                 project_dir.join(rel).join("package.json")
             };
-            if !pkg_json.is_file() {
-                return None;
-            }
             let key = if rel == "." {
                 ".".to_string()
             } else {
                 relative_path_or_original(&pkg_json, project_dir)
             };
-            Some((key, hash_file(&pkg_json)))
+            let read = match reads.get(rel) {
+                Some(read) => read.clone(),
+                None if pkg_json.is_file() => ManifestRead::read(&pkg_json).ok()?.1,
+                None => return None,
+            };
+            Some((key, read))
         })
         .collect()
 }
@@ -2451,8 +2631,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // like catalog, overrides, packageExtensions, onlyBuiltDependencies
     // where any change means a real re-resolve.
     let files = crate::commands::FileSources::load(project_dir);
-    let (ws_config, raw_workspace) =
-        aube_manifest::workspace::load_both(project_dir).unwrap_or_default();
+    let (_, raw_workspace) = aube_manifest::workspace::load_both(project_dir).unwrap_or_default();
     let env = aube_settings::values::capture_env();
     let ctx = files.ctx(&raw_workspace, &env, cli_flags);
     let mut hasher = blake3::Hasher::new();
@@ -2486,6 +2665,13 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     hasher.update(b"package_import_method=");
     hasher.update(format!("{package_import_method:?}").as_bytes());
     hasher.update(b"\0");
+    // deployAllFiles picks which files of a `file:` directory or an unbuilt
+    // git checkout install. `.npmrc` bytes are hashed below, but the setting
+    // also comes from the environment. Hashed only when set, so turning it on
+    // or off makes a warm tree stale while every default project keeps its hash.
+    if aube_settings::resolved::deploy_all_files(&ctx) {
+        hasher.update(b"deploy_all_files=true\0");
+    }
     // enable_global_virtual_store is Option<bool>. Debug format keeps
     // None/Some(true)/Some(false) distinct which matters because Some(false)
     // is user opt out while None is "follow default".
@@ -2495,12 +2681,12 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     hasher.update(b"\0");
     let cache_dir = crate::commands::resolved_cache_dir_with_ctx(project_dir, &ctx);
     hasher.update(b"cache_dir=");
-    hasher.update(cache_dir.as_os_str().as_encoded_bytes());
+    hasher.update(hashed_path(&cache_dir).as_os_str().as_encoded_bytes());
     hasher.update(b"\0");
     let store_dir = crate::commands::resolved_store_dir_with_ctx(project_dir, &ctx);
     hasher.update(b"store_dir=");
     if let Some(store_dir) = store_dir {
-        hasher.update(store_dir.as_os_str().as_encoded_bytes());
+        hasher.update(hashed_path(&store_dir).as_os_str().as_encoded_bytes());
     }
     hasher.update(b"\0");
     let lockfile_enabled = aube_settings::resolved::lockfile(&ctx);
@@ -2683,7 +2869,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
             paths.push(home.join(".npmrc"));
         }
         for path in &paths {
-            hasher.update(path.as_os_str().as_encoded_bytes());
+            hasher.update(hashed_path(path).as_os_str().as_encoded_bytes());
             hasher.update(b"\x1f");
             if let Ok(bytes) = std::fs::read(path) {
                 hasher.update(&bytes);
@@ -2692,23 +2878,29 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         }
     }
     hasher.update(b"\0");
-    // pnpmfile content. A local `.pnpmfile.{cjs,mjs}` (or a
-    // `pnpmfilePath` override) `readPackage` / `afterAllResolved` hook
-    // rewrites the resolved tree, so editing it must re-resolve. The
-    // workspace-yaml hash above only catches the `pnpmfilePath` *setting*,
-    // not the hook file's bytes — without this a changed pnpmfile rode the
-    // warm path and the hook (e.g. dependency pins) silently never
-    // re-applied, leaving node_modules and the lockfile stale (and pnpm's
-    // `readPackage` log never reappeared). Mirrors pnpm folding the
-    // pnpmfile into its own up-to-date check.
+    // pnpmfile content. A pnpmfile's `readPackage` / `afterAllResolved`
+    // hook rewrites the resolved tree, so editing it must re-resolve. The
+    // settings hash above only catches the `pnpmfile` *setting*, not the
+    // hook file's bytes — without this a changed pnpmfile rode the warm
+    // path and the hook (e.g. dependency pins) silently never re-applied,
+    // leaving node_modules and the lockfile stale (and pnpm's `readPackage`
+    // log never reappeared). Mirrors pnpm folding the pnpmfile into its own
+    // up-to-date check. A named pnpmfile that is missing hashes apart from
+    // every real one, so the warm path misses and the install reports it.
     hasher.update(b"pnpmfile=");
-    if let Some(path) =
-        crate::pnpmfile::detect(project_dir, None, ws_config.pnpmfile_path.as_deref())
-    {
-        hasher.update(path.as_os_str().as_encoded_bytes());
-        hasher.update(b"\x1f");
-        if let Ok(bytes) = std::fs::read(&path) {
-            hasher.update(&bytes);
+    match crate::pnpmfile::Pnpmfiles::resolve(project_dir, None, None, None) {
+        Ok(pnpmfiles) => {
+            for path in pnpmfiles.ordered() {
+                hasher.update(hashed_path(&path).as_os_str().as_encoded_bytes());
+                hasher.update(b"\x1f");
+                if let Ok(bytes) = std::fs::read(&path) {
+                    hasher.update(&bytes);
+                }
+                hasher.update(b"\x1e");
+            }
+        }
+        Err(_) => {
+            hasher.update(b"\x15missing");
         }
     }
     hasher.update(b"\0");
@@ -2794,7 +2986,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // The rules `install::bin_linking` decides a shared bin name by. Bump when
     // they change what a `.bin` holds: an upgrade would otherwise keep the old
     // shims behind "already up to date" until something else moved this hash.
-    hasher.update(b"bin_rules=1\0");
+    hasher.update(b"bin_rules=2\0");
     format!("blake3:{}", hasher.finalize().to_hex())
 }
 
@@ -2832,6 +3024,29 @@ fn hash_release_age_settings(hasher: &mut blake3::Hasher, ctx: &aube_settings::R
     hasher.update(format!("minimum_release_age_strict={minimum_release_age_strict}\0").as_bytes());
 }
 
+/// A path as the filesystem names it, so that two spellings of one place hash
+/// alike. One project sees both: `add` and the other verbs that lock the project
+/// install from its canonical directory (`\\?\C:\Users\...` on Windows), a
+/// plain install from the path it was given, and an install run from a script
+/// under busybox sees `HOME` spelled with forward slashes. The deepest existing
+/// ancestor is resolved, so a file that does not exist yet keeps one spelling.
+fn hashed_path(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return missing.iter().rev().fold(real, |dir, name| dir.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 fn hash_file(path: &Path) -> String {
     // BLAKE3 is 3–5× faster than SHA-256 on the state-check hot path.
     // The `"blake3:"` prefix makes old `"sha256:"` state mismatch on
@@ -2861,14 +3076,14 @@ fn empty_blake3_hash() -> &'static str {
 mod tests {
     use super::{
         InstallLayoutMode, InstallLayoutState, InstallState, InstalledPackageState, LINKS_REVISION,
-        WriteStateInput, WriteStateLayout, collect_package_json_hashes_from_manifests,
-        deferred_dep_builds_stale, empty_blake3_hash, fresh_state_file,
-        gvs_nested_links_are_current, hash_file, hash_release_age_settings, hash_release_policy,
-        hash_settings, install_state_file, links_outdated, member_lockfiles_stale,
-        new_workspace_member, outdated_links_lockfile, preview_list, read_hoisted_placements,
-        read_or_migrate_fresh_state, read_state, read_state_startup_snapshot,
-        relative_path_or_original, release_policy_changed_since_last_run, remove_state, state_dir,
-        verify_install_layout, write_hoisted_placements, write_state,
+        WriteStateInput, WriteStateLayout, deferred_dep_builds_stale, empty_blake3_hash,
+        fresh_state_file, gvs_nested_links_are_current, hash_file, hash_release_age_settings,
+        hash_release_policy, hash_settings, install_state_file, links_outdated,
+        member_lockfiles_stale, new_workspace_member, outdated_links_lockfile, package_json_reads,
+        preview_list, read_hoisted_placements, read_or_migrate_fresh_state, read_state,
+        read_state_startup_snapshot, relative_path_or_original,
+        release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
+        write_hoisted_placements, write_state,
     };
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -2996,10 +3211,12 @@ mod tests {
             }),
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
 
         assert_eq!(
@@ -3448,7 +3665,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_package_json_hashes_from_manifests_uses_file_paths_for_workspaces() {
+    fn package_json_reads_use_file_paths_for_workspaces() {
         let project_dir = temp_project_dir("manifest-hash-keys");
         let root_pkg = project_dir.join("package.json");
         let ws_pkg = project_dir.join("packages/foo/package.json");
@@ -3457,21 +3674,10 @@ mod tests {
         std::fs::write(&root_pkg, "{\"name\":\"root\"}").expect("root package.json should write");
         std::fs::write(&ws_pkg, "{\"name\":\"foo\"}").expect("workspace package.json should write");
 
-        let manifests = vec![
-            (".".to_string(), aube_manifest::PackageJson::default()),
-            (
-                "packages/foo".to_string(),
-                aube_manifest::PackageJson::default(),
-            ),
-        ];
+        let reads = package_json_reads(&project_dir, [".", "packages/foo"], &BTreeMap::new());
 
-        let hashes = collect_package_json_hashes_from_manifests(&project_dir, &manifests);
-
-        assert_eq!(hashes.get("."), Some(&hash_file(&root_pkg)));
-        assert_eq!(
-            hashes.get("packages/foo/package.json"),
-            Some(&hash_file(&ws_pkg))
-        );
+        assert_eq!(reads["."].hash, hash_file(&root_pkg));
+        assert_eq!(reads["packages/foo/package.json"].hash, hash_file(&ws_pkg));
     }
 
     #[test]
@@ -3493,6 +3699,11 @@ mod tests {
         std::fs::write(&path, value.to_string()).unwrap();
         let snapshot = read_state_startup_snapshot(&project_dir).unwrap();
         assert_eq!(snapshot.package_count, Some(2));
+        assert!(!snapshot.advisory_vetting_owed);
+        value["advisory_vetting_owed"] = serde_json::json!(true);
+        std::fs::write(&path, value.to_string()).unwrap();
+        let snapshot = read_state_startup_snapshot(&project_dir).unwrap();
+        assert!(snapshot.advisory_vetting_owed);
         assert_eq!(
             snapshot.layout.gvs_nested_links.unwrap()["entry/dep"],
             "../other"
@@ -3567,10 +3778,12 @@ mod tests {
             }),
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
         std::fs::write(install_state_file(&state_path), json).expect("state should write");
@@ -3624,10 +3837,12 @@ mod tests {
                 "better-sqlite3@11.5.0".to_string(),
             ],
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
         std::fs::write(install_state_file(&state_path), json).expect("state should write");
@@ -3676,10 +3891,12 @@ mod tests {
             layout: None,
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(vec!["esbuild@0.24.0".to_string()]),
+            advisory_vetting_owed: true,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
         std::fs::write(install_state_file(&state_path), json).expect("state should write");
@@ -3690,6 +3907,7 @@ mod tests {
             Some(vec!["esbuild@0.24.0".to_string()]),
             "the owed build must survive into the sidecar the delta filter reads"
         );
+        assert!(super::read_state_advisory_vetting_owed(&project_dir));
     }
 
     /// The delta filter distinguishes three states, and collapsing the
@@ -3966,10 +4184,12 @@ mod tests {
             layout: None,
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
         let reformatted = r#"{
   "name": "x",
@@ -4034,10 +4254,12 @@ mod tests {
             layout: None,
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
 
         // Every recorded member matches what is on disk → fresh.
@@ -4077,7 +4299,7 @@ mod tests {
         // to the warm path (nubjs/nub#441). `new_workspace_member` fills the
         // gap by re-enumerating current members against the recorded manifest
         // hashes — keyed by the member's `package.json` path, matching
-        // `collect_package_json_hashes_from_manifests`.
+        // `package_json_reads`.
         let dir = temp_project_dir("new-workspace-member");
         std::fs::write(dir.join("pnpm-workspace.yaml"), "packages:\n  - 'apps/*'\n").unwrap();
         std::fs::write(
@@ -4117,10 +4339,12 @@ mod tests {
             layout: None,
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
 
         // Every current member was recorded → fresh.
@@ -4179,10 +4403,12 @@ mod tests {
             layout: None,
             unreviewed_builds: Vec::new(),
             deferred_dep_builds: Some(Vec::new()),
+            advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
             local_archives_hashed: true,
+            git_prepare_forced: None,
         };
 
         // Root + apps/server both recorded → fresh (no churn on the root).
@@ -4196,7 +4422,7 @@ mod tests {
         // freshness verdict — otherwise the hook silently never re-applies
         // and the lockfile + node_modules go stale on the warm path.
         //
-        // `hash_settings` reaches the cwd-default arm of `pnpmfile::detect`, so
+        // `hash_settings` reaches the cwd-default arm of `Pnpmfiles::resolve`, so
         // this shares the process-global gate seam with pnpmfile's own tests
         // even though it lives in another module of the same test binary.
         let _lock = crate::pnpmfile::default_gate_lock();
@@ -4227,6 +4453,25 @@ mod tests {
             hash_settings(&dir, &[]),
             "removing the pnpmfile must restore the baseline hash"
         );
+    }
+
+    /// `add` installs from the project lock's canonical directory and a plain
+    /// install from the path it was given. On Windows the two never match
+    /// (`\\?\C:\...`); a symlink to the project is the same split on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn settings_hash_is_the_same_for_two_spellings_of_one_project() {
+        let _lock = crate::pnpmfile::default_gate_lock();
+        let dir = temp_project_dir("settings-hash-spelling");
+        std::fs::write(dir.join("package.json"), r#"{"name":"x"}"#).unwrap();
+        std::fs::write(dir.join(".npmrc"), "node-linker=isolated\n").unwrap();
+        let link = dir.with_file_name(format!(
+            "{}-link",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(hash_settings(&dir, &[]), hash_settings(&link, &[]));
     }
 
     #[test]
@@ -4349,7 +4594,7 @@ mod tests {
                 dir,
                 WriteStateInput {
                     section_filtered: false,
-                    package_json_hashes: BTreeMap::new(),
+                    package_jsons: BTreeMap::new(),
                     cli_flags: &[],
                     package_content_hashes: BTreeMap::new(),
                     graph_lthash: String::new(),
@@ -4367,6 +4612,7 @@ mod tests {
                     },
                     unreviewed_builds: Vec::new(),
                     deferred_dep_builds: Vec::new(),
+                    advisory_vetting_owed: false,
                     workspace_selection: None,
                     local_drift_accepted: false,
                 },
@@ -4479,10 +4725,12 @@ mod tests {
                 layout: None,
                 unreviewed_builds: unreviewed,
                 deferred_dep_builds: deferred,
+                advisory_vetting_owed: false,
                 workspace_selection: None,
                 workspace_selection_recorded: true,
                 local_drift_accepted: false,
                 local_archives_hashed: true,
+                git_prepare_forced: None,
             }
         }
 

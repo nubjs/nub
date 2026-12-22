@@ -24,6 +24,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Only its own blackhole server is contacted, so no disposable-host gate; the
+# user dirs are still sandboxed, since each case redirects only XDG_CACHE_HOME.
+. "$HERE/../lib/host-guard.sh" || exit 2
+sandbox_user_env "$WORK/sandbox"
+
 if [ ! -x "$NUB" ]; then
   echo "no nub binary at $NUB — build one first:" >&2
   echo "  scripts/rust-build.sh build -p nub-cli --profile fast" >&2

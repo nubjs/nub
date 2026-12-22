@@ -94,10 +94,18 @@ function makeAsyncHooks(core) {
   // transpile branch of loadInner.
   let classicRequire = false;
 
+  // Whether the main thread has Nub's classic `require()` and the loader a facade calls
+  // where Node lacks `commonjs-sync` (below 22.15). See the transpile branch of loadInner.
+  let commonJsFacade = false;
+
   async function initialize(data) {
     if (data && data.classicRequire) {
       classicRequire = true;
       core.setCommonJsEmit(true);
+    }
+    if (data && data.commonJsFacade) {
+      commonJsFacade = true;
+      core.setCommonJsFacade(true);
     }
     if (data && data.standaloneLoader) CLOBBER_MAP.clear();
     if (data && data.standaloneLoader) utilRateShimsEnabled = false;
@@ -266,8 +274,13 @@ function makeAsyncHooks(core) {
       // native call (nub's addon), available on every supported Node — no parser
       // warm-up needed (the old `await ensureParser()` for the ESM-only oxc-parser
       // is gone with the package).
-      const result = loadTranspile(url, ext);
-      if (!classicRequire || result?.format !== "commonjs") return result;
+      const result = loadTranspile(url, ext, undefined, context?.[core.MAIN_THREAD_LOAD]?.commonJsEmit);
+      if (result?.format !== "commonjs") return result;
+      // Below 22.15 the facade is the one way into the main thread's CommonJS loader.
+      // A user's hook above this one would see the facade in place of the CommonJS it
+      // may rewrite, so beside one the source goes to Node's wrapper as before.
+      if (commonJsFacade) return userLoader || userHooksAbove() ? result : core.forImport(url, result);
+      if (!classicRequire) return result;
       // A CommonJS file runs in Node's CommonJS loader, never from source in the ES
       // module loader, whose `require()` sends every load back through this worker with
       // an import's context, and on 22 releases before 22.23 throws once it has run an

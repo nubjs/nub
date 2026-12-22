@@ -33,6 +33,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 # shellcheck source=tests/bench/install/provenance.sh
 source "$(cd "$(dirname "$0")" && pwd)/provenance.sh"   # bench_env_json / bench_inject_env
+# shellcheck source=tests/lib/host-guard.sh
+source "$REPO_ROOT/tests/lib/host-guard.sh"
+require_disposable_host "the warm-install benchmark installs real registry packages with nub, pnpm and bun"
 NUB="${NUB:-$REPO_ROOT/target/release/nub}"
 # Resolve NUB to an absolute path — the timed install commands run with --cwd set
 # to a fixture dir, so a relative NUB= override must still resolve.
@@ -42,6 +45,9 @@ TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 
 TRASH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bench-warm-gvs-trash-$$-XXXXXX")"
 trap 'rm -rf "$TRASH_DIR" 2>/dev/null || true' EXIT
+# Every tool's stores and config live in a sandboxed HOME. Before the npmrc
+# exports below, which this would otherwise unset.
+sandbox_user_env "$TRASH_DIR/sandbox"
 
 # Empty npmrc so a host ~/.npmrc can't route fetches away from the bench target.
 EMPTY_NPMRC="$TRASH_DIR/empty.npmrc"

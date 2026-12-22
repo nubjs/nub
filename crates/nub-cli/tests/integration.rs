@@ -9957,6 +9957,45 @@ fn watch_env_guard_rejects_non_utf8_ambient_node_options() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A Unix environment may hold a value that is not UTF-8. Commands that read
+/// their settings from the environment skip it rather than panic.
+#[cfg(unix)]
+#[test]
+fn pm_commands_run_with_a_non_utf8_value_in_the_environment() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = unique_test_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+    let project = dir.join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("package.json"),
+        r#"{"name":"env-bytes","version":"1.0.0","scripts":{"hi":"echo hi"}}"#,
+    )
+    .unwrap();
+    for args in [&["install"][..], &["run", "hi"]] {
+        let output = Command::new(nub_binary())
+            .args(args)
+            .current_dir(&project)
+            .env("HOME", dir.join("home"))
+            .env("USERPROFILE", dir.join("home"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("npm_config_registry", "http://127.0.0.1:1/")
+            .env("ENV_BYTES", std::ffi::OsString::from_vec(vec![b'a', 0xff]))
+            .output()
+            .expect("spawn nub");
+        assert!(
+            output.status.success(),
+            "nub {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `--no-env-file` on the watch path: the `.env*` files are neither handed to the
 /// watched Node as `--env-file` args nor injected via `Command::env`, so the child
 /// sees none of them. The watch loop never exits on its own, so the probe writes

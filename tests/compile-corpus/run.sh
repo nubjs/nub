@@ -13,6 +13,12 @@ set -euo pipefail
 NUB="${NUB:?set NUB to the nub binary under test}"
 WORK="${1:-${TMPDIR:-/tmp}/nub-compile-corpus}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh"
+require_disposable_host "the compile corpus installs real npm packages, with their native install scripts"
+# npm's cache and config, nub's caches and anything an install script writes per
+# user land in a scratch HOME, apart from the work dir the caller chose.
+sandbox_user_env "$(mktemp -d "${TMPDIR:-/tmp}/nub-compile-corpus-env.XXXXXX")"
 
 mkdir -p "$WORK" && cd "$WORK"
 WORK="$PWD"

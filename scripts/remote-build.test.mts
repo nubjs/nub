@@ -189,6 +189,14 @@ void test("every job uses a target dir that survives the bake's cleanup of ~/src
   }
 });
 
+// Debug builds of nub refuse package and runtime downloads off disposable hosts, so a job
+// without the marker fails every install-backed test instead of running it.
+void test("every job marks the builder as disposable for the host guard", () => {
+  for (const job of ["clippy", "test", "adhoc"]) {
+    assert.match(jobScript(job, "fast"), /^export __NUB_DISPOSABLE_HOST=1$/m, `${job} would be refused every download`);
+  }
+});
+
 // sshd runs `bash -s` non-interactively; Ubuntu's .bashrc returns before any appended
 // PATH line, so rustup's env is never applied and cargo dies with 127.
 void test("every job sources cargo's env, since a non-interactive ssh shell never does", () => {

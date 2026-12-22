@@ -22,6 +22,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { argv, exit, stderr, env } from 'node:process'
+import { requireDisposableHost, sandboxUserEnv } from '../lib/host-guard.mjs'
 
 const STORAGE_DIR = join(import.meta.dirname, 'storage')
 const REGISTRY = 'https://registry.npmjs.org'
@@ -182,6 +183,7 @@ export function buildMinimalPackument(opts: {
 }
 
 async function main(): Promise<void> {
+  requireDisposableHost('tests/registry/seed.mts downloads package tarballs from npm')
   const specs = argv.slice(2).map(parseSpec)
   if (specs.length === 0) {
     stderr.write('Usage: seed.mts <pkg>@<version>...\n')
@@ -200,7 +202,8 @@ async function main(): Promise<void> {
     ...specs.map(s => `${s.name}@${s.version}`),
   ], {
     stdio: 'inherit',
-    env,
+    // `node` on PATH may be nub's shim, which keeps runtimes under HOME.
+    env: sandboxUserEnv(mkdtempSync(join(tmpdir(), 'nub-seed-env-'))),
   })
   if (checkResult.status !== 0) {
     stderr.write('seed: safety check failed — refusing to seed\n')

@@ -12,7 +12,7 @@ mod npm_links;
 pub mod locked_index;
 #[cfg(not(feature = "bench"))]
 pub(crate) mod locked_index;
-pub mod override_rule;
+pub use aube_util::overrides as override_rule;
 mod package_ext;
 mod peer_context;
 pub mod platform;
@@ -86,7 +86,6 @@ use local_source::{dep_path_for, should_block_exotic_subdep};
 #[cfg(test)]
 use package_ext::{
     apply_package_extensions, apply_package_extensions_to_deps, package_selector_matches,
-    pick_override_spec,
 };
 #[cfg(test)]
 use peer_context::{
@@ -101,6 +100,7 @@ use types::format_iso8601_utc;
 use aube_lockfile::DepType;
 use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
+use aube_util::overrides::OverrideMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -110,6 +110,11 @@ use tokio::sync::mpsc;
 // FxHashMap name to avoid touching every call site.
 pub(crate) use aube_util::collections::FxMap as FxHashMap;
 pub(crate) use aube_util::collections::FxSet as FxHashSet;
+
+/// Reads a linked directory's `package.json`. See
+/// [`Resolver::with_linked_manifest_reader`].
+pub type LinkedManifestReader =
+    std::sync::Arc<dyn Fn(&std::path::Path) -> Option<aube_manifest::PackageJson> + Send + Sync>;
 
 /// BFS dependency resolver.
 pub struct Resolver {
@@ -146,11 +151,13 @@ pub struct Resolver {
     /// replacement spec). Round-tripped verbatim through the lockfile
     /// for drift detection; the compiled form in `override_rules` is
     /// what the resolver hot loop actually consults.
-    overrides: BTreeMap<String, String>,
+    overrides: OverrideMap,
     /// Compiled view of `overrides`. Built by `with_overrides`.
     /// Unparseable selector keys are dropped at compile time so the
     /// matcher never has to think about them.
     override_rules: Vec<override_rule::OverrideRule>,
+    /// Which of `override_rules` applies when several match a dependency.
+    override_selection: override_rule::OverrideSelection,
     /// Names listed in the root manifest's `pnpm.ignoredOptionalDependencies`.
     /// Any optional dep (root or transitive) whose name is in this set is
     /// dropped before enqueueing — the resolver never fetches or locks it.
@@ -201,10 +208,14 @@ pub struct Resolver {
     /// `--ignore-pnpmfile` was not set.
     read_package_hook: Option<Box<dyn ReadPackageHook>>,
     dependency_policy: DependencyPolicy,
-    /// Bind each importer's direct dependency to the version the existing
-    /// lockfile records for that importer whenever it still satisfies the
-    /// range. See [`Resolver::with_keep_importer_pins`].
-    keep_importer_pins: bool,
+    /// See [`Resolver::with_highest_locked_version`].
+    highest_locked_version: bool,
+    /// See [`Resolver::with_preferred_versions`].
+    preferred_versions: BTreeMap<String, Vec<String>>,
+    /// See [`Resolver::with_manifest_preferences`].
+    manifest_specifiers: BTreeMap<String, Vec<String>>,
+    /// See [`Resolver::with_highest_preferred_version`].
+    highest_preferred_version: bool,
     /// See [`Resolver::with_npm_links`].
     npm_links: bool,
     /// See [`Resolver::with_section_precedence`].
@@ -212,6 +223,8 @@ pub struct Resolver {
     /// The `file:` directories a resolve links, project-relative, found from
     /// the importers when `npm_links` is set.
     linked_directories: BTreeSet<String>,
+    /// See [`Resolver::with_linked_manifest_reader`].
+    linked_manifest_reader: Option<LinkedManifestReader>,
     /// Each workspace member's name and directory. An npm root links a
     /// member's name to the member, whatever section declares it and with
     /// whatever specifier. Set by each resolve from its importers and
@@ -349,6 +362,11 @@ pub(crate) struct ResolveTask {
     /// signal the local-source resolver would re-anchor `link:./libs/x`
     /// against the importer or parent dir and walk to a phantom path.
     pub(crate) range_from_override: bool,
+    /// Overrides have had their one say on this dependency. They apply to the
+    /// range a package declares, never to the value one wrote, so a task that is
+    /// parked and comes back, or a lockfile edge that already holds that value,
+    /// is not matched again.
+    pub(crate) override_decided: bool,
 }
 
 impl ResolveTask {
@@ -385,6 +403,7 @@ impl ResolveTask {
             real_name: None,
             ancestors: Arc::from([]),
             range_from_override: false,
+            override_decided: false,
         }
     }
 
@@ -411,6 +430,7 @@ impl ResolveTask {
             real_name: None,
             ancestors,
             range_from_override: false,
+            override_decided: false,
         }
     }
 }

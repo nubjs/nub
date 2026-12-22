@@ -12,7 +12,7 @@ mod tarball;
 
 pub use git::{
     codeload_cache_integrity, codeload_cache_lookup, extract_codeload_tarball, git_host_in_list,
-    git_resolve_ref, git_shallow_clone, git_url_host,
+    git_ls_remote, git_resolve_ref, git_shallow_clone, git_url_host,
 };
 
 #[cfg(test)]
@@ -494,6 +494,19 @@ impl Store {
             ));
         }
         let file = self.open_maintenance_lock()?;
+        // An install keeps its lease while its scripts run. A prune started by
+        // one of them would wait for the install, which waits for the script.
+        if aube_util::tree_lock::inside_a_script()
+            && matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+        {
+            return Err(Error::Io(
+                self.maintenance_lock_path(),
+                std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "a script of a running install cannot prune the store",
+                ),
+            ));
+        }
         file.lock()
             .map_err(|e| Error::Io(self.maintenance_lock_path(), e))?;
         Ok(StoreMaintenanceGuard(file))
@@ -775,59 +788,91 @@ mod tests {
         contender.try_lock().unwrap();
     }
 
+    /// A nested install meets a half-written entry while its parent holds the
+    /// install lock and waits for it, so an importer that waits for that lock
+    /// hangs both for good.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn unlocked_import_waits_for_direct_writer_before_recovery() {
+    fn half_written_entry_is_replaced_while_another_install_holds_the_lock() {
         use std::io::Write;
-        use std::sync::mpsc;
-        use std::time::Duration;
 
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("v1/files");
-        let store = Store::at(root);
+        let store = Store::at(tmp.path().join("v1/files"));
         store.ensure_shards_exist().unwrap();
-
-        let content = b"a direct writer may still be filling this CAS object";
-        let hex_hash = blake3_hex(content);
-        let store_path = store.file_path_from_hex(&hex_hash);
-        let lock_path = tmp.path().join("v1/.install.lock");
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .unwrap();
+        let lock = std::fs::File::create(tmp.path().join("v1/.install.lock")).unwrap();
         lock.try_lock().unwrap();
 
-        let mut partial = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&store_path)
-            .unwrap();
-        partial.write_all(&content[..1]).unwrap();
-        partial.flush().unwrap();
+        type Import = fn(&Store, &[u8]) -> Result<StoredFile, Error>;
+        let importers: [(&str, Import); 2] = [
+            ("buffered", |store, content| {
+                store.import_bytes(content, false)
+            }),
+            ("streamed", |store, content| {
+                let mut temp = tempfile::NamedTempFile::new_in(store.root()).unwrap();
+                temp.write_all(content).unwrap();
+                store.import_hashed_tempfile(temp, blake3_hex(content), content.len() as u64, false)
+            }),
+        ];
+        for (name, import) in importers {
+            let content = format!("{name}: every byte of this entry").into_bytes();
+            let path = store.file_path_from_hex(&blake3_hex(&content));
+            let mut direct_writer = std::fs::File::create_new(&path).unwrap();
+            direct_writer.write_all(&content[..1]).unwrap();
 
-        let import_store = store.clone();
-        let (finished_tx, finished_rx) = mpsc::channel();
-        let importer = std::thread::spawn(move || {
-            let result = import_store.import_bytes(content, false);
-            finished_tx.send(()).unwrap();
-            result
-        });
+            let (done, finished) = std::sync::mpsc::channel();
+            let (importer, bytes) = (store.clone(), content.clone());
+            std::thread::spawn(move || done.send(import(&importer, &bytes).map(|_| ())));
+            finished
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("{name} import waited for the install lock"))
+                .unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), content, "{name} import");
 
-        assert!(matches!(
-            finished_rx.recv_timeout(Duration::from_millis(200)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
+            direct_writer.write_all(&content[1..]).unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                content,
+                "{name}: the direct writer finishing late must not disturb the entry"
+            );
+        }
+    }
 
-        partial.write_all(&content[1..]).unwrap();
-        partial.flush().unwrap();
-        drop(partial);
-        drop(lock);
+    /// The lock holder and another install can start healing one torn entry at
+    /// once. Neither may fail, nor lose the entry after its import succeeded.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn two_installs_healing_one_torn_entry_both_succeed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("v1/files");
+        let lock_holder = Store::at(root.clone());
+        lock_holder.ensure_shards_exist().unwrap();
+        let lock = std::fs::File::create(tmp.path().join("v1/.install.lock")).unwrap();
+        lock.try_lock().unwrap();
+        lock_holder.enable_fast_path(lock);
+        let other = Store::at(root);
 
-        finished_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let stored = importer.join().unwrap().unwrap();
-        assert_eq!(std::fs::read(stored.store_path).unwrap(), content);
+        for round in 0..500 {
+            let content = format!("round {round}: every byte of this entry").into_bytes();
+            let path = other.file_path_from_hex(&blake3_hex(&content));
+            std::fs::write(&path, &content[..1]).unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                for (name, store) in [("lock holder", &lock_holder), ("other install", &other)] {
+                    let (start, content, path) = (&start, &content, &path);
+                    scope.spawn(move || {
+                        start.wait();
+                        store
+                            .import_bytes(content, false)
+                            .unwrap_or_else(|e| panic!("round {round}, {name}: {e}"));
+                        assert_eq!(
+                            &std::fs::read(path).unwrap(),
+                            content,
+                            "round {round}, {name}"
+                        );
+                    });
+                }
+            });
+        }
     }
 
     #[test]
@@ -2217,8 +2262,80 @@ mod tests {
     fn test_git_resolve_ref_rejects_dash_prefixed_url() {
         // Must refuse before ever spawning `git ls-remote`. Confirms
         // the validation runs at the public entry point.
-        let err = git_resolve_ref("--upload-pack=/tmp/evil", None).unwrap_err();
+        let err = git_resolve_ref(&["--upload-pack=/tmp/evil".to_string()], None).unwrap_err();
         assert!(matches!(err, Error::Git(_)));
+    }
+
+    /// A repository under `root` holding one empty commit, built through
+    /// `git_command`, which shuts the user's git config out of tests.
+    /// Returns its path, as a remote URL, and the commit's sha.
+    fn fixture_repo(root: &Path, name: &str, tag: Option<&str>) -> (String, String) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = git_command().args(args).current_dir(&dir).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            name,
+        ]);
+        if let Some(tag) = tag {
+            git(&["tag", tag]);
+        }
+        (dir.display().to_string(), git(&["rev-parse", "HEAD"]))
+    }
+
+    /// A remote that cannot be listed hands over to the next, as an
+    /// unreachable HTTPS URL hands a private repo to SSH. A remote that
+    /// lists no matching ref is the answer: the next is not asked.
+    #[test]
+    fn test_git_resolve_ref_moves_on_only_from_an_unlistable_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tagged, sha) = fixture_repo(tmp.path(), "tagged", Some("v1.0.0"));
+        let (untagged, _) = fixture_repo(tmp.path(), "untagged", None);
+        let missing = tmp.path().join("missing").display().to_string();
+
+        let resolved = git_resolve_ref(&[missing.clone(), tagged.clone()], Some("v1.0.0")).unwrap();
+        assert_eq!(resolved, sha);
+        let err = git_resolve_ref(&[untagged, tagged], Some("v1.0.0")).unwrap_err();
+        assert!(
+            matches!(err, Error::Git(ref m) if m.contains("no ref matched")),
+            "{err}"
+        );
+        let err = git_resolve_ref(&[missing], Some("v1.0.0")).unwrap_err();
+        assert!(
+            matches!(err, Error::Git(ref m) if m.contains("ls-remote")),
+            "{err}"
+        );
+    }
+
+    /// A remote whose fetch succeeds without the pinned commit, such as a
+    /// stale mirror an `insteadOf` rule points HTTPS at, hands over to the
+    /// next remote instead of failing the checkout.
+    #[test]
+    fn test_git_shallow_clone_moves_on_from_a_remote_without_the_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (stale, _) = fixture_repo(tmp.path(), "stale", None);
+        let (good, sha) = fixture_repo(tmp.path(), "good", None);
+        let cache = tmp.path().join("cache");
+        let (dir, head) =
+            crate::git::git_shallow_clone_at(&cache, &[stale, good], &sha, false).unwrap();
+        assert_eq!(head, sha);
+        assert!(dir.starts_with(&cache), "{}", dir.display());
     }
 
     #[test]
@@ -2237,7 +2354,11 @@ mod tests {
         // by handing a non-existent URL — if the fast path regressed
         // into a network call, the test would fail to spawn git.
         let sha = "0123456789ABCDEF0123456789abcdef01234567";
-        let resolved = git_resolve_ref("https://example.invalid/missing.git", Some(sha)).unwrap();
+        let resolved = git_resolve_ref(
+            &["https://example.invalid/missing.git".to_string()],
+            Some(sha),
+        )
+        .unwrap();
         assert_eq!(resolved, "0123456789abcdef0123456789abcdef01234567");
     }
 
@@ -2495,7 +2616,8 @@ mod tests {
 
     #[test]
     fn test_git_shallow_clone_rejects_dash_prefixed_url() {
-        let err = git_shallow_clone("--upload-pack=/tmp/evil", "main", false).unwrap_err();
+        let err =
+            git_shallow_clone(&["--upload-pack=/tmp/evil".to_string()], "main", false).unwrap_err();
         assert!(matches!(err, Error::Git(_)));
     }
 
@@ -2504,7 +2626,12 @@ mod tests {
         // `git checkout -- <commit>` treats <commit> as a pathspec,
         // so the `--` separator is unavailable at that call site.
         // The entry-point check is the only defense.
-        let err = git_shallow_clone("https://github.com/u/r.git", "-X-evil", false).unwrap_err();
+        let err = git_shallow_clone(
+            &["https://github.com/u/r.git".to_string()],
+            "-X-evil",
+            false,
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::Git(_)));
     }
 

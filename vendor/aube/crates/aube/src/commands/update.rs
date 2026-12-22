@@ -73,17 +73,23 @@ pub struct UpdateArgs {
     ///
     /// Mirrors pnpm's `--global-pnpmfile <path>`. The global hook runs
     /// first and the local hook (if any) runs second.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    #[usage(long, value_name = "PATH")]
     pub global_pnpmfile: Option<std::path::PathBuf>,
-    /// Skip running `.pnpmfile.mjs` / `.pnpmfile.cjs` hooks for this update.
-    #[usage(long)]
-    pub ignore_pnpmfile: bool,
+    /// Run no pnpmfile for this update, overriding `ignorePnpmfile`.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_pnpmfile: Option<bool>,
     /// Skip lifecycle scripts.
     ///
     /// Skips the root `pnpm:devPreinstall` hook and all approved
     /// dependency build scripts in the chained install.
-    #[usage(long, hide)]
-    pub ignore_scripts: bool,
+    #[usage(
+        long,
+        hide,
+        value_name = "BOOL",
+        require_equals,
+        default_missing = "true"
+    )]
+    pub ignore_scripts: Option<bool>,
     /// Internal recursive-update marker: the workspace root hook already ran.
     #[usage(skip)]
     dev_preinstall_already_run: bool,
@@ -109,8 +115,8 @@ pub struct UpdateArgs {
     ///
     /// Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve
     /// against the project root; absolute paths are used as-is. Wins
-    /// over `pnpmfilePath` from `pnpm-workspace.yaml`.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    /// over the `pnpmfile` setting.
+    #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
     #[usage(flatten)]
     pub lockfile: crate::cli_args::LockfileArgs,
@@ -118,6 +124,16 @@ pub struct UpdateArgs {
     pub network: crate::cli_args::NetworkArgs,
     #[usage(flatten)]
     pub virtual_store: crate::cli_args::VirtualStoreArgs,
+}
+
+impl UpdateArgs {
+    fn pnpmfile_flags(&self) -> crate::pnpmfile::PnpmfileFlags {
+        crate::pnpmfile::PnpmfileFlags {
+            ignore: self.ignore_pnpmfile,
+            local: self.pnpmfile.clone(),
+            global: self.global_pnpmfile.clone(),
+        }
+    }
 }
 
 /// Whether an update must KEEP the version already pinned, rather than move to
@@ -244,17 +260,11 @@ async fn run_inner(
     }
     let lock = super::take_install_project_lock(&cwd)?;
     if !args.dev_preinstall_already_run {
-        install::run_dev_preinstall(
-            &cwd,
-            args.ignore_scripts,
-            false,
-            args.lockfile_only,
-            Some("update"),
-        )
-        .await?;
+        let scripts = super::LifecycleScripts::for_cwd(&cwd, args.ignore_scripts);
+        install::run_dev_preinstall(scripts, &cwd, false, args.lockfile_only, Some("update"))
+            .await?;
         if runs_project_lifecycle(&args) {
-            install::run_root_preinstall(&cwd, args.ignore_scripts, args.lockfile_only, "update")
-                .await?;
+            install::run_root_preinstall(scripts, &cwd, args.lockfile_only, "update").await?;
         }
     }
     let manifest_path = cwd.join("package.json");
@@ -895,16 +905,7 @@ async fn run_inner(
     // graph before we hand it to the lockfile writer; without this,
     // `aube install` runs in frozen-prefer mode below and never
     // re-evaluates the hook.
-    let pnpmfile_paths = if args.ignore_pnpmfile {
-        Vec::new()
-    } else {
-        let (ws, _) = aube_manifest::workspace::load_both(&cwd).unwrap_or_default();
-        crate::pnpmfile::ordered_paths(
-            crate::pnpmfile::detect_global(&cwd, args.global_pnpmfile.as_deref()).as_deref(),
-            crate::pnpmfile::detect(&cwd, args.pnpmfile.as_deref(), ws.pnpmfile_path.as_deref())
-                .as_deref(),
-        )
-    };
+    let pnpmfile_paths = args.pnpmfile_flags().resolve(&cwd)?.ordered();
     // No importer list to hand over here — `update` resolves against
     // the root manifest and the workspace members are only enumerated
     // below. The ids are consulted only when there is no lockfile at
@@ -920,7 +921,8 @@ async fn run_inner(
             None => (None, Vec::new()),
         };
     let (workspace_package_versions, workspace_member_dirs) = workspace_members(&cwd)?;
-    let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs)?;
+    let mut resolver =
+        super::build_resolver(&cwd, &manifest, workspace_catalogs, args.ignore_scripts)?;
     if let Some(host) = read_package_host {
         resolver = resolver
             .with_read_package_hook(Box::new(host) as Box<dyn aube_resolver::ReadPackageHook>);
@@ -1003,12 +1005,40 @@ async fn run_inner(
                 aube_manifest::PackageJson::from_path(&cwd.join(&importer).join("package.json"))
                     .map_err(miette::Report::new)
                     .wrap_err_with(|| format!("failed to read {importer}/package.json"))?;
-            let pins =
-                pin_unlocked_direct_deps(existing, filtered, &importer, &mut member_manifest);
+            let declared = member_manifest.clone();
+            let pins = pin_unlocked_direct_deps(
+                existing,
+                filtered,
+                &importer,
+                &mut member_manifest,
+                |name, spec| resolver.override_decides(&importer, &declared, name, spec),
+            );
             member_pins.push((importer.clone(), pins));
             resolver_manifests.push((importer, member_manifest));
         }
     }
+    // The range the resolver is handed, which an importer records unless an
+    // override replaces it.
+    let resolved_with = |key: &str| {
+        let m = &resolver_manifests[0].1;
+        m.dependencies
+            .get(key)
+            .or_else(|| m.dev_dependencies.get(key))
+            .or_else(|| m.optional_dependencies.get(key))
+    };
+    // What an override gives a dependency says nothing about the range its
+    // project declares: written there, it could meet another override on the
+    // next install. So the range stays, or becomes the one the command names,
+    // as in pnpm 12.
+    let overridden: BTreeSet<&String> = manifest_keys_to_update
+        .iter()
+        .filter(|key| {
+            resolved_with(key).is_some_and(|spec| {
+                let (importer, manifest) = &resolver_manifests[0];
+                resolver.override_decides(importer, manifest, key, spec)
+            })
+        })
+        .collect();
     let mut graph = resolver
         .resolve_workspace(
             &resolver_manifests,
@@ -1047,6 +1077,9 @@ async fn run_inner(
     let mut catalog_updates: BTreeMap<super::CatalogSource, Vec<super::catalogs::CatalogUpdate>> =
         BTreeMap::new();
     for target in &catalog_targets {
+        if overridden.contains(&target.manifest_key) {
+            continue;
+        }
         let real_name = resolve_real_name(&target.manifest_key);
         let Some(resolved) = lookup_pkg(
             &graph,
@@ -1190,13 +1223,19 @@ async fn run_inner(
                     continue;
                 }
             }
-            let Some(resolved) =
+            let named = explicit_specs.get(key);
+            let mut exact_pin = args.exact || named.is_some_and(|s| spec_pins_exact(s));
+            let resolved = if overridden.contains(key) {
+                let named = named.filter(|spec| aube_semver::parse_range(spec).is_ok());
+                // A range is written as the command gives it.
+                exact_pin |= named.is_some_and(|spec| node_semver::Version::parse(spec).is_err());
+                named.cloned()
+            } else {
                 lookup_pkg(&graph, &new_importers, key, &real_name).map(|p| p.version.clone())
-            else {
+            };
+            let Some(resolved) = resolved else {
                 continue;
             };
-            let exact_pin =
-                args.exact || explicit_specs.get(key).is_some_and(|s| spec_pins_exact(s));
             let new_spec = rewrite_specifier(&original, &real_name, &resolved, exact_pin);
             if new_spec == original {
                 continue;
@@ -1215,22 +1254,17 @@ async fn run_inner(
             // agrees with the manifest it is written beside. Left stale, the
             // chained install reads it as drift and re-resolves the whole
             // workspace, which can move another importer's copy of the same
-            // package (nubjs/nub#1001). Only where the importer holds the
-            // range the resolver was handed: anything else is an override's.
-            let resolved_with = {
-                let m = &resolver_manifests[0].1;
-                m.dependencies
-                    .get(key)
-                    .or_else(|| m.dev_dependencies.get(key))
-                    .or_else(|| m.optional_dependencies.get(key))
-                    .cloned()
-            };
+            // package (nubjs/nub#1001).
             for dep in graph
                 .importers
                 .get_mut(resolve_importer.as_str())
                 .into_iter()
                 .flatten()
-                .filter(|dep| dep.name == *key && dep.specifier == resolved_with)
+                .filter(|dep| {
+                    dep.name == *key
+                        && !overridden.contains(key)
+                        && dep.specifier.as_ref() == resolved_with(key)
+                })
             {
                 dep.specifier = Some(new_spec.clone());
             }
@@ -1242,21 +1276,13 @@ async fn run_inner(
         }
     }
 
-    install::finalize_lockfile_graph(
-        &cwd,
-        &mut graph,
-        &manifest,
-        args.ignore_pnpmfile,
-        args.pnpmfile.as_deref(),
-    )
-    .await?;
+    install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, &args.pnpmfile_flags()).await?;
     write_update_lockfile(
         &cwd,
         &graph,
         &manifest,
         &resolve_importer,
-        args.ignore_pnpmfile,
-        absolute_cli_pnpmfile(&cwd, args.pnpmfile.as_deref()).as_deref(),
+        &args.pnpmfile_flags().anchored(&cwd),
     )
     .await?;
 
@@ -1292,7 +1318,7 @@ async fn run_inner(
 async fn run_global(args: UpdateArgs) -> miette::Result<Option<i32>> {
     reject_unsupported_pkg_specs(&args.packages)?;
 
-    let layout = super::global::GlobalLayout::resolve()?;
+    let layout = super::global::GlobalLayout::resolve_for_write()?;
     let packages = super::global::scan_packages(&layout.pkg_dir);
     if packages.is_empty() {
         return Err(miette!("no global packages installed"));
@@ -2058,17 +2084,10 @@ async fn run_filtered(
         super::no_projects_matched(&root, filter, super::NoMatchReport::Scope)?;
         return Ok(None);
     }
-    install::run_dev_preinstall(
-        &root,
-        args.ignore_scripts,
-        false,
-        args.lockfile_only,
-        Some("update"),
-    )
-    .await?;
+    let scripts = super::LifecycleScripts::for_cwd(&root, args.ignore_scripts);
+    install::run_dev_preinstall(scripts, &root, false, args.lockfile_only, Some("update")).await?;
     if runs_project_lifecycle(&args) {
-        install::run_root_preinstall(&root, args.ignore_scripts, args.lockfile_only, "update")
-            .await?;
+        install::run_root_preinstall(scripts, &root, args.lockfile_only, "update").await?;
     }
     args.dev_preinstall_already_run = true;
     let shared_workspace_lockfile = resolve_shared_workspace_lockfile(&root)?;
@@ -2231,8 +2250,7 @@ async fn run_filtered(
                     &pkg.manifest,
                     root_manifest,
                     root_graph,
-                    args.ignore_pnpmfile,
-                    absolute_cli_pnpmfile(&pkg.dir, args.pnpmfile.as_deref()).as_deref(),
+                    &args.pnpmfile_flags().anchored(&pkg.dir),
                 )
                 .await?;
             }
@@ -2284,7 +2302,7 @@ fn chained_install_options(args: &UpdateArgs) -> install::InstallOptions {
     chained.ignore_pnpmfile = args.ignore_pnpmfile;
     chained.pnpmfile = args.pnpmfile.clone();
     chained.global_pnpmfile = args.global_pnpmfile.clone();
-    chained.ignore_scripts = args.ignore_scripts;
+    chained.set_ignore_scripts(args.ignore_scripts);
     chained.script_command = "update";
     // Fresh update resolutions should receive the same live OSV check
     // whether the install is per-project or deferred to the workspace root.
@@ -2342,8 +2360,7 @@ async fn merge_filtered_update_lockfile(
     pkg_manifest: &aube_manifest::PackageJson,
     root_manifest: &aube_manifest::PackageJson,
     root_graph: aube_lockfile::LockfileGraph,
-    ignore_pnpmfile: bool,
-    cli_pnpmfile: Option<&std::path::Path>,
+    pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
 ) -> miette::Result<()> {
     let importer_path = super::workspace_importer_path(workspace_root, pkg_dir)?;
     let remove_pkg_lockfile = importer_path != ".";
@@ -2371,8 +2388,7 @@ async fn merge_filtered_update_lockfile(
         // Parsed back off the package's OWN lockfile, which is a
         // standalone project lockfile — its sole importer is ".".
         ".",
-        ignore_pnpmfile,
-        cli_pnpmfile,
+        pnpmfile_flags,
     )
     .await?;
     if remove_pkg_lockfile {
@@ -2383,30 +2399,12 @@ async fn merge_filtered_update_lockfile(
     Ok(())
 }
 
-// Resolve a `--pnpmfile` override to an absolute path against `cwd`. The
-// workspace-merge stamp below detects the pnpmfile against `workspace_root`,
-// not the member `cwd`, so a relative override has to be anchored here or it
-// would resolve against the wrong base.
-fn absolute_cli_pnpmfile(
-    cwd: &std::path::Path,
-    cli: Option<&std::path::Path>,
-) -> Option<std::path::PathBuf> {
-    cli.map(|p| {
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            cwd.join(p)
-        }
-    })
-}
-
 async fn write_update_lockfile(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
     source_importer: &str,
-    ignore_pnpmfile: bool,
-    cli_pnpmfile: Option<&std::path::Path>,
+    pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
 ) -> miette::Result<()> {
     let Some(workspace_root) = crate::dirs::find_workspace_root(cwd) else {
         super::write_and_log_lockfile(cwd, graph, manifest)?;
@@ -2436,8 +2434,7 @@ async fn write_update_lockfile(
         root_graph,
         graph.clone(),
         source_importer,
-        ignore_pnpmfile,
-        cli_pnpmfile,
+        pnpmfile_flags,
     )
     .await
 }
@@ -2450,8 +2447,7 @@ async fn merge_update_graph_into_workspace_lockfile(
     mut root_graph: aube_lockfile::LockfileGraph,
     mut pkg_graph: aube_lockfile::LockfileGraph,
     source_importer: &str,
-    ignore_pnpmfile: bool,
-    cli_pnpmfile: Option<&std::path::Path>,
+    pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
 ) -> miette::Result<()> {
     let importer_path = super::workspace_importer_path(workspace_root, pkg_dir)?;
     // `source_importer` is the key the member's graph carries, which
@@ -2511,15 +2507,14 @@ async fn merge_update_graph_into_workspace_lockfile(
     // (its package extensions + pnpmfile), matching what an install
     // from the root would write — otherwise the shared lockfile loses
     // the checksums on every `aube update` in a member package. Honor the
-    // same `--ignore-pnpmfile` / `--pnpmfile` flags the member resolve
-    // used so the root stamp can't re-add a pnpmfileChecksum the user
-    // opted out of (or stamp the wrong hook).
+    // same pnpmfile flags the member resolve used so the root stamp can't
+    // re-add a pnpmfileChecksum the user opted out of (or stamp the wrong
+    // hook).
     install::finalize_lockfile_graph(
         workspace_root,
         &mut root_graph,
         root_manifest,
-        ignore_pnpmfile,
-        cli_pnpmfile,
+        pnpmfile_flags,
     )
     .await?;
     super::write_and_log_lockfile(workspace_root, &root_graph, root_manifest)?;
@@ -2677,12 +2672,13 @@ fn unbind_peers_on_unlocked(
 /// dropped to that exact locked version in `manifest`, so re-resolving the
 /// member cannot move it. Returns `(name, original spec)` for every pin. Only
 /// plain semver ranges that still admit the locked version are pinned;
-/// aliases and protocol specs are left alone.
+/// aliases, protocol specs and what an override decides are left alone.
 fn pin_unlocked_direct_deps(
     existing: &aube_lockfile::LockfileGraph,
     filtered: &aube_lockfile::LockfileGraph,
     importer: &str,
     manifest: &mut aube_manifest::PackageJson,
+    overridden: impl Fn(&str, &str) -> bool,
 ) -> Vec<(String, String)> {
     let mut pins = Vec::new();
     for dep in existing.importers.get(importer).into_iter().flatten() {
@@ -2707,7 +2703,7 @@ fn pin_unlocked_direct_deps(
                 .ok()
                 .zip(node_semver::Version::parse(&locked.version).ok())
                 .is_some_and(|(range, version)| range.satisfies_node(&version));
-            if still_in_range && locked.alias_of.is_none() {
+            if still_in_range && locked.alias_of.is_none() && !overridden(&dep.name, spec) {
                 pins.push((
                     dep.name.clone(),
                     std::mem::replace(spec, locked.version.clone()),

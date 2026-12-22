@@ -19,6 +19,10 @@
 # Prerequisites: a C++ compiler and Python 3, as node-gyp itself requires.
 set -euo pipefail
 
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh"
+require_disposable_host "the node-gyp header harness downloads a Node release from nodejs.org"
+
 NUB_ARG="${1:?usage: run.sh <path-to-nub>}"
 NUB="$(cd "$(dirname "$NUB_ARG")" && pwd)/$(basename "$NUB_ARG")"
 NODE_VERSION="${NODE_VERSION:-26.8.2}"
@@ -35,6 +39,8 @@ command -v c++ >/dev/null 2>&1 || command -v g++ >/dev/null 2>&1 || fail "a C++ 
 SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/nub-node-gyp-headers-XXXXXX")"
 trap 'rm -rf "$SANDBOX"' EXIT
 DEVDIR="$SANDBOX/devdir"
+# The provisioned Node lands in the sandbox's data dir, not the runner's.
+sandbox_user_env "$SANDBOX"
 
 # The seeding reads an installed Node, so provision it first. On a machine that
 # has never seen this version, the install that provisions it still downloads

@@ -59,23 +59,20 @@ pub fn package_extensions_checksum(extensions: &BTreeMap<String, Value>) -> Opti
 /// pnpm's `pnpmfileChecksum` (`createHashFromMultipleFiles`).
 ///
 /// `paths` are the *local* pnpmfiles that participate in the checksum;
-/// pnpm excludes the global pnpmfile. Returns `None` when no paths are
-/// given (caller omits the field). Paths are sorted before hashing to
-/// match pnpm, which sorts the file list first.
-pub fn pnpmfile_checksum(paths: &[PathBuf]) -> std::io::Result<Option<String>> {
-    if paths.is_empty() {
-        return Ok(None);
-    }
+/// pnpm excludes the global pnpmfile. No paths hash as the empty string,
+/// which pnpm records when only the global pnpmfile has hooks. Paths are
+/// sorted before hashing to match pnpm, which sorts the file list first.
+pub fn pnpmfile_checksum(paths: &[PathBuf]) -> std::io::Result<String> {
     let mut sorted: Vec<&PathBuf> = paths.iter().collect();
     sorted.sort();
     if sorted.len() == 1 {
-        return Ok(Some(hash_pnpmfile(sorted[0])?));
+        return hash_pnpmfile(sorted[0]);
     }
     let hashes = sorted
         .iter()
         .map(|p| hash_pnpmfile(p))
         .collect::<std::io::Result<Vec<String>>>()?;
-    Ok(Some(sha256_base64_prefixed(hashes.join(",").as_bytes())))
+    Ok(sha256_base64_prefixed(hashes.join(",").as_bytes()))
 }
 
 /// `@pnpm/crypto.hash`'s `createHashFromFile`: read the file as UTF-8,
@@ -431,8 +428,11 @@ mod tests {
     }
 
     #[test]
-    fn pnpmfile_checksum_empty_is_none() {
-        assert_eq!(pnpmfile_checksum(&[]).unwrap(), None);
+    fn pnpmfile_checksum_of_no_files_hashes_the_empty_string() {
+        assert_eq!(
+            pnpmfile_checksum(&[]).unwrap(),
+            "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+        );
     }
 
     #[test]
@@ -444,7 +444,7 @@ mod tests {
         let expected = sha256_base64_prefixed(b"module.exports = { hooks: {} };\n");
         assert_eq!(
             pnpmfile_checksum(std::slice::from_ref(&path)).unwrap(),
-            Some(expected)
+            expected
         );
     }
 
@@ -476,7 +476,7 @@ mod tests {
         let expected = sha256_base64_prefixed(format!("{ha},{hb}").as_bytes());
         assert_eq!(
             pnpmfile_checksum(&[b.clone(), a.clone()]).unwrap(),
-            Some(expected)
+            expected
         );
     }
 }

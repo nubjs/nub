@@ -798,10 +798,9 @@ catalog:
             written.contains("# is-odd: keep, used by tooling"),
             "surviving annotation lost:\n{written}"
         );
-        // Entry's key:value line is gone. yamlpatch may leave the
-        // orphaned `# is-even: legacy ...` annotation behind on its own
-        // line; we accept that — preserving stray user text is a
-        // feature, not a bug, and the alternative (heuristically
+        // Entry's key:value line is gone. The `# is-even: legacy ...`
+        // annotation stays on its own line — preserving stray user text
+        // is a feature, not a bug, and the alternative (heuristically
         // hunting for "owner" comments) would risk eating real ones.
         assert!(
             !written.contains("is-even: ^1.0.0"),

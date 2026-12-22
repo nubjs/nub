@@ -13,6 +13,10 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$SCRIPT_DIR/../lib/host-guard.sh" || exit 2
+# Checked on the host; the markers are forwarded so smoke.sh's check agrees.
+require_disposable_host "the Docker smoke installs a real package from the npm registry"
 VARIANTS=("$@")
 [ ${#VARIANTS[@]} -gt 0 ] || VARIANTS=(glibc musl)
 
@@ -29,7 +33,7 @@ for v in "${VARIANTS[@]}"; do
   fi
   tag="nub-smoke:$v"
   if docker build -f "$dockerfile" -t "$tag" "$REPO_DIR"; then
-    docker run --rm "$tag" || fails=$((fails+1))
+    docker run --rm -e GITHUB_ACTIONS -e __NUB_DISPOSABLE_HOST "$tag" || fails=$((fails+1))
   else
     echo "FAIL: Docker build for $v failed" >&2
     fails=$((fails+1))

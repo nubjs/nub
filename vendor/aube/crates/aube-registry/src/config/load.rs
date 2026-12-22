@@ -413,6 +413,7 @@ struct NpmrcCacheKey {
     read_branded_pnpm_config: bool,
     read_pnpm_config_env_registry: bool,
     npmrc_settings_allowlist: bool,
+    npmrc_lossy_env: bool,
     workspace_npmrc: aube_util::WorkspaceNpmrc,
     read_yarn_config: bool,
     synthetic_user_npmrc_entries: Vec<(String, String)>,
@@ -439,6 +440,7 @@ fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
         read_branded_pnpm_config: ctx.read_branded_pnpm_config,
         read_pnpm_config_env_registry: ctx.read_pnpm_config_env_registry,
         npmrc_settings_allowlist: ctx.npmrc_settings_allowlist,
+        npmrc_lossy_env: ctx.npmrc_lossy_env,
         workspace_npmrc: ctx.workspace_npmrc,
         read_yarn_config: ctx.read_yarn_config,
         synthetic_user_npmrc_entries: ctx.synthetic_user_npmrc_entries,
@@ -1037,7 +1039,7 @@ pub fn user_npmrc_path() -> Option<PathBuf> {
 /// for an embedder that reads `.npmrc` files itself and must layer the
 /// environment on top the way the engine does.
 pub fn env_config_entries() -> Vec<(String, String)> {
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    let env = aube_util::env::utf8_vars();
     let mut entries = Vec::new();
     if aube_util::engine_context().read_yarn_config {
         entries.extend(yarnrc::yarn_env_entries_from(&env));

@@ -634,7 +634,7 @@ pub(crate) fn make_client(cwd: &std::path::Path) -> aube_registry::client::Regis
 /// existing lockfile, registry map) from the same sources the rest
 /// of the install pipeline consumes, so install and update see an
 /// identical hook contract. `paths` is the (`global`, `local`) order
-/// produced by [`crate::pnpmfile::ordered_paths`]; passing the whole
+/// produced by [`crate::pnpmfile::Pnpmfiles::ordered`]; passing the whole
 /// slice keeps the global-first-then-local contract in one place
 /// instead of duplicating it at every install/update call site.
 pub(crate) async fn run_pnpmfile_pre_resolution(
@@ -721,16 +721,21 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
 /// detects the existing lockfile kind so the platform-widening
 /// behaves identically to the install that wrote that lockfile, and
 /// passes `minimum_release_age_override = None` since these commands
-/// don't expose `--minimum-release-age` today.
+/// don't expose `--minimum-release-age` today. `ignore_scripts` is the
+/// command's `--ignore-scripts`: resolving an `exec:` dependency runs it.
 pub(crate) fn build_resolver(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     catalogs: CatalogMap,
+    ignore_scripts: Option<bool>,
 ) -> miette::Result<aube_resolver::Resolver> {
     let (ws_config, raw_workspace) = aube_manifest::workspace::load_both(cwd).unwrap_or_default();
     let files = FileSources::load(cwd);
     let env = aube_settings::values::process_env();
-    let ctx = files.ctx(&raw_workspace, env, &[]);
+    let cli: Vec<_> = super::ignore_scripts_flag(ignore_scripts)
+        .into_iter()
+        .collect();
+    let ctx = files.ctx(&raw_workspace, env, &cli);
     // `aube update` and friends always rewrite a lockfile, so pick a
     // target kind. Resolve the project's format (existing lockfile,
     // or the `package.json`-declared package manager's format on a
@@ -765,7 +770,6 @@ pub(crate) fn build_resolver(
             // mutating `dist-tags` between commands). The abbreviated
             // cache stays on either way.
             cache_full_packuments: false,
-            ignore_scripts: false,
         },
         None,
     ))

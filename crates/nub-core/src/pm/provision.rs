@@ -14,7 +14,6 @@
 //! runs against an unpinned runtime.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -408,7 +407,7 @@ fn record_tag_resolution(pm_store: &Path, registry_base: &str, tag: &str, versio
         serde_json::json!({ "version": version, "at": now.as_secs() }),
     );
     let _ = std::fs::create_dir_all(pm_store);
-    let tmp = pm_store.join(format!(".resolved-tags-{}.tmp", std::process::id()));
+    let tmp = pm_store.join(format!(".resolved-tags-{}.tmp", crate::rand_suffix()));
     if std::fs::write(&tmp, serde_json::Value::Object(map).to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, &file);
     }
@@ -482,8 +481,8 @@ fn install(
     // rename. The guard cleans it up on every exit path. A failure here is the
     // canonical read-only-store symptom (a CI/container with an unwritable cache):
     // name the dir and the fix so it isn't an opaque ENOENT/EACCES.
-    let work = pm_store.join(format!(".tmp-{}-{}", dist.version, std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
+    crate::sweep_stale_work_dirs(pm_store);
+    let work = pm_store.join(format!(".tmp-{}-{}", dist.version, crate::rand_suffix()));
     std::fs::create_dir_all(&work).with_context(|| {
         format!(
             "cannot create the package-manager store dir {} — its parent is missing or \
@@ -579,9 +578,8 @@ fn extract_and_place(
     let work = pm_store.join(format!(
         ".tmp-place-{}-{}",
         dist.version,
-        std::process::id()
+        crate::rand_suffix()
     ));
-    let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).with_context(|| {
         format!(
             "cannot create the package-manager store dir {} — its parent is missing or \
@@ -712,12 +710,7 @@ fn rename_to_unique_sibling(
 }
 
 fn next_quarantine_path(pm_store: &Path, version: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-    pm_store.join(format!(
-        ".tmp-replaced-{version}-{}-{sequence}",
-        std::process::id()
-    ))
+    pm_store.join(format!(".tmp-replaced-{version}-{}", crate::rand_suffix()))
 }
 
 #[cfg(test)]

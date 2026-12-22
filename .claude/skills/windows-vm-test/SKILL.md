@@ -3,8 +3,11 @@ name: windows-vm-test
 description: >-
   Run ad-hoc Nub tests and debugging probes in the maintainer's existing local
   Windows 11 ARM64 QEMU/HVF VM when its external disk and runbook are present.
-  Use for interactive win32-arm64 or Windows-on-ARM x64-emulation checks; use
-  ci-adhoc-test for true x64-native behavior or when the local VM is unavailable.
+  Use for interactive win32-arm64 or Windows-on-ARM x64-emulation checks of
+  first-party code with synthetic, offline fixtures; use ci-adhoc-test or a
+  disposable Google Cloud Windows VM for anything that fetches or runs
+  third-party code, for true x64-native behavior, or when the local VM is
+  unavailable.
 metadata:
   internal: true
 ---
@@ -12,6 +15,8 @@ metadata:
 # Windows VM testing
 
 Operate the existing VM; do not provision one. The known-good guest was Windows 11 ARM64 under QEMU/HVF at `/Volumes/Plex/nub-winvm`, with host port 2222 forwarded to guest SSH. The VM tests win32-arm64 natively and win32-x64 under emulation. True win32-x64-native behavior requires `windows-latest` through `ci-adhoc-test`.
+
+**This guest runs on the developer Mac, so it is not disposable infrastructure for third-party code.** Probe only first-party behavior with hand-written fixtures here: `.cmd` resolution, path handling, ACLs, spawn and shell selection. Anything that installs registry packages, runs lifecycle or native postinstall scripts, uses `nubx`/dlx, installs globally (`npm install -g` included) or downloads Node runs on a `windows-latest` / `windows-11-arm` runner via `ci-adhoc-test`, or on a throwaway Google Cloud Windows VM (`gcloud-vm`) — never here (AGENTS.md § Third-party code and persistent writes never run on a developer machine). Inside the guest, a probe that could touch PATH (including the HKCU `Path`), a profile or a global dir still points `USERPROFILE`, `APPDATA`, `LOCALAPPDATA` and HOME at a scratch dir (`tests/lib/host-guard.mjs` does this for Node harnesses).
 
 ## Fail-closed preflight
 
@@ -108,7 +113,7 @@ Use `Get-Command nub -All`, `where.exe nub`, `Get-Item`, and `Get-Acl` for resol
 
 ## Run the Windows survey
 
-After the runbook's clean-snapshot restore, copy and run `tests/windows/papercut-survey.ps1`:
+`tests/windows/papercut-survey.ps1` installs registry packages and runs `nubx` and native postinstall scripts, so it does **not** run in this local guest. Run it on a disposable Windows host — a `ci-adhoc-test` workflow on a Windows runner, or a throwaway `gcloud-vm` Windows box — with the invocation below:
 
 ```powershell
 & "$HOME\papercut-survey.ps1" `
@@ -118,8 +123,8 @@ After the runbook's clean-snapshot restore, copy and run `tests/windows/papercut
 exit $LASTEXITCODE
 ```
 
-Retrieve `nub-papercut/results.json` and any focused log before stopping or reverting the guest.
+Retrieve `nub-papercut/results.json` and any focused log before the disposable host is deleted.
 
 ## Evidence and CI boundary
 
-Record the host commit, guest build/architecture, binary architecture, exact PowerShell invocation, exit status, stdout/stderr, and retrieved artifacts. The local ARM VM does not prove x64-native behavior and is not a clean hosted runner. Invoke `ci-adhoc-test` for a fresh Windows environment, x64-native behavior, unavailable local storage, or release-platform evidence.
+Record the host commit, guest build/architecture, binary architecture, exact PowerShell invocation, exit status, stdout/stderr, and retrieved artifacts. The local ARM VM does not prove x64-native behavior and is not a clean hosted runner. Invoke `ci-adhoc-test` for a fresh Windows environment, any third-party code, x64-native behavior, unavailable local storage, or release-platform evidence.

@@ -30,35 +30,30 @@ The reference checkout `.repos/pnpm` tracks pnpm's `main`, which drifts from the
 | `allowlist.txt` | known-OK failures: intended divergences + tracked bugs (GENERATED — see below) |
 | `gen-allowlist.mjs` | regenerates `allowlist.txt` from a run's results JSON, bucketed by category |
 
-## Running it locally
+## Running it
+
+Runs on CI or the disposable builder only, never on a developer machine: it clones pnpm, installs its monorepo and runs its suite, so `run.sh` exits 2 anywhere else (`tests/lib/host-guard.sh`). HOME and the XDG dirs point at a temp sandbox. The suite's registry mock launches verdaccio through a real `pnpm` (not the commands under test, which go to nub via the seam); `run.sh` puts Corepack's `pnpm` on its own PATH from inside the sandbox, so nothing is installed globally.
 
 ```bash
-# Build nub first.
-cargo build -p nub-cli
-
-# A real pnpm must be on PATH — NOT for the commands under test (those go to nub
-# via the seam), but for the suite's registry mock, which launches verdaccio via
-# `pnpm --use-node-version=20.x`. Install one separate from any nub shim:
-npm install -g pnpm@11.3.0
-
+# In a script for: nub scripts/remote-build.ts --job adhoc --script <file> --detach
 # Full suite (clones to a temp dir, pins v11.3.0):
-tests/pnpm-conformance/run.sh target/debug/nub
+tests/pnpm-conformance/run.sh "$NUB_BIN"
 
 # A single test file (fast iteration; stale-allowlist check is skipped on subsets):
-tests/pnpm-conformance/run.sh target/debug/nub v11.3.0 test/root.ts
+tests/pnpm-conformance/run.sh "$NUB_BIN" v11.3.0 test/root.ts
 
 # Reuse a clone across runs (skips the slow bootstrap). A reused clone whose
 # checked-out tag differs from the requested pin is re-checked-out automatically.
-PNPM_CLONE_DIR=/tmp/pnpm-conf KEEP_CLONE=1 tests/pnpm-conformance/run.sh target/debug/nub
+PNPM_CLONE_DIR=/tmp/pnpm-conf KEEP_CLONE=1 tests/pnpm-conformance/run.sh "$NUB_BIN"
 ```
 
 Exit 0 iff no failing test is a SURPRISE (an un-allowlisted divergence). A stale allowlist entry is reported but does NOT fail the run — a known failure that starts passing is an improvement, not a regression.
 
-## Safe local runs — the re-entry guard + process cap
+## Bounded runs — the re-entry guard + process cap
 
 The seam swap makes `pnpm` resolve to the nub shim **everywhere** on a `node_modules/.bin` PATH in the monorepo (jest-config declares `pnpm: workspace:*`, so its `.bin/pnpm` points at the swapped front-door seam too), not only at the test seam. nub-as-pnpm runs lifecycle scripts with `.bin` on PATH, so without a guard a nested `pnpm` (a lifecycle script, dlx, or runtime provision) re-enters nub install and self-spawns unbounded — a fork bomb (once observed locally at ~10k processes).
 
-Two defenses make local runs safe:
+Two defenses keep a run bounded:
 
 - **Re-entry guard (the real fix).** Only the FIRST shim entry is the command under test (nub). It stamps a sentinel env var; a NESTED entry detects the sentinel and execs the REAL pnpm instead — so nested infra `pnpm` terminates exactly as it would in a real-pnpm run. Real pnpm is taken from the `*.orig-pnpm` backup the swap saves (content-verified, so a corrupt backup falls through to a global pnpm on PATH that lives outside the clone).
 - **Process cap (belt-and-suspenders).** `run.sh` sets `ulimit -u` to `current-process-count + headroom` before running, so any future recursion regression still cannot melt the host. Set `NUB_CONF_PROC_HEADROOM` to tune the headroom (default 800), or `NUB_CONF_NO_ULIMIT=1` to skip it (e.g. when relying on a container `--pids-limit` instead).

@@ -25,21 +25,21 @@ Unit tests and synthetic fixtures validate individual code paths in isolation. B
 
 ## The loop
 
-```sh
-# Build nub
-cargo build -p nub-cli
+On CI or the disposable builder only, never a developer machine: it installs from the registry and runs the installed tools, so `run.sh` exits 2 anywhere else (`tests/lib/host-guard.sh`).
 
+```sh
+# In a script for: nub scripts/remote-build.ts --job adhoc --script <file> --detach
 # Run the harness (scaffolds the fixture on first run, installs from registry)
-tests/daily-driver/run.sh target/debug/nub
+tests/daily-driver/run.sh "$NUB_BIN"
 
 # Reuse an existing fixture (skip the scaffold + install for iteration)
-FIXTURE=/tmp/nub-daily-driver tests/daily-driver/run.sh target/debug/nub
+FIXTURE=/tmp/nub-daily-driver tests/daily-driver/run.sh "$NUB_BIN"
 
 # Keep the sandbox on success for inspection
-KEEP=1 tests/daily-driver/run.sh target/debug/nub
+KEEP=1 tests/daily-driver/run.sh "$NUB_BIN"
 ```
 
-`SANDBOX_ROOT=<dir>` pins the sandbox directory for `HOME`/`XDG_*` isolation.
+`SANDBOX_ROOT=<dir>` (inside the temp dir) pins the sandbox directory for `HOME`/`XDG_*` isolation.
 
 ## CI gating
 

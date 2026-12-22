@@ -18,10 +18,36 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# host-guard:require-disposable-host (the PowerShell form of tests/lib/host-guard.sh).
+# This installs a registry package with an install script, so it runs only on
+# GitHub Actions or the disposable cloud builder, never on a developer machine.
+if (-not ($env:GITHUB_ACTIONS -eq 'true' -or ($env:__NUB_DISPOSABLE_HOST -eq '1' -and -not ((Test-Path variable:IsMacOS) -and $IsMacOS)))) {
+  [Console]::Error.WriteLine('host-guard: refusing to run: this gate installs better-sqlite3 from the registry, which never runs on a developer machine. Run it in a branch-scoped CI probe (the ci-adhoc-test skill).')
+  exit 2
+}
 # RUNNER_TEMP can have shared ancestors that the launcher rejects as a cache root.
 $work = Join-Path $env:USERPROFILE ('nub-compile-native-' + [Guid]::NewGuid().ToString('N'))
 if (Test-Path $work) { Remove-Item -Recurse -Force $work }
 New-Item -ItemType Directory -Force -Path $work | Out-Null
+# Per-user dirs live under the work dir (the PowerShell form of sandbox_user_env
+# in tests/lib/host-guard.sh), so npm's cache and config and nub's caches stay out
+# of the runner's profile while the cache root stays user-owned.
+# host-guard:sandbox-user-env
+$sandboxHome = Join-Path $work 'home'
+foreach ($pair in @(
+    @('APPDATA', 'AppData\Roaming'), @('LOCALAPPDATA', 'AppData\Local'),
+    @('XDG_CONFIG_HOME', '.config'), @('XDG_DATA_HOME', '.local\share'),
+    @('XDG_STATE_HOME', '.local\state'), @('XDG_BIN_HOME', '.local\bin'))) {
+  $dir = Join-Path $sandboxHome $pair[1]
+  New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  Set-Item -Path "env:$($pair[0])" -Value $dir
+}
+$env:XDG_CACHE_HOME = Join-Path $work 'cache'
+$env:HOME = $sandboxHome
+$env:USERPROFILE = $sandboxHome
+$env:npm_config_userconfig = Join-Path $sandboxHome '.npmrc'
+$env:npm_config_cache = Join-Path $sandboxHome 'npm-cache'
+$env:__NUB_HOST_GUARD = '1'
 Push-Location $work
 
 try {

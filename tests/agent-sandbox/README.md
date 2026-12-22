@@ -8,7 +8,7 @@ A growing share of nub invocations happen inside an agent's command sandbox. Tho
 
 ## Running it
 
-macOS only (both sandboxes use Seatbelt here).
+macOS only (both sandboxes use Seatbelt here), and only on a GitHub Actions macOS runner (a branch-scoped probe, see the `ci-adhoc-test` skill), never a developer machine: the control arm installs registry packages and runs `nub x cowsay` unsandboxed, so `run.mjs` exits 2 anywhere else (`tests/lib/host-guard.mjs`).
 
 ```sh
 cd tests/agent-sandbox
@@ -39,7 +39,7 @@ The control run separates "the flow is broken" from "the sandbox broke it" — n
 
 ## Regeneration notes
 
-- Snapshots are regenerated **manually on a maintainer Mac**, like vite-task's (their Claude snapshot explicitly waits for an `srt` binary to regenerate). They are not wired into CI: the sandbox CLIs are pinned devDependencies, but their default profiles change on upstream's schedule, so a CI leg would go red on upstream releases rather than on nub regressions.
+- Snapshots are regenerated **manually, in a one-off macOS CI probe**. vite-task regenerates its own by hand too (their Claude snapshot explicitly waits for an `srt` binary to regenerate). They are not wired into a standing CI job: the sandbox CLIs are pinned devDependencies, but their default profiles change on upstream's schedule, so a CI leg would go red on upstream releases rather than on nub regressions.
 - The unsandboxed `nubx` control needs network access to the npm registry.
 - Output is normalized (ANSI, paths, versions, durations, hashes, sizes, progress lines) in `run.mjs`. If a snapshot diff is pure noise, extend `normalize()` rather than hand-editing a snapshot.
 - Bumping the pinned `@openai/codex` / `@anthropic-ai/sandbox-runtime` versions is a deliberate act: regenerate snapshots in the same commit and read the diff — it is the changelog of what the agent sandboxes changed underneath nub.
