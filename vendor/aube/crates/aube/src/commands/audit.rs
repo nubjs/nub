@@ -787,10 +787,10 @@ fn widen_vulnerable_direct_pins(
     graph: &aube_lockfile::LockfileGraph,
     vulnerable_ranges: &BTreeMap<String, Vec<String>>,
 ) {
-    let direct_versions = direct_versions_by_name(graph);
+    let direct_versions = direct_versions(graph);
     for (key, spec) in mutable_manifest_dep_entries(manifest) {
         let real_name = specifier::real_name(&key, spec).to_string();
-        let Some(version) = direct_versions.get(&real_name) else {
+        let Some(version) = direct_versions.get(&key) else {
             continue;
         };
         let Some(ranges) = vulnerable_ranges.get(&real_name) else {
@@ -811,15 +811,15 @@ fn update_direct_manifest_specs(
     new_graph: &aube_lockfile::LockfileGraph,
     updated_names: &BTreeSet<String>,
 ) -> bool {
-    let before = direct_versions_by_name(old_graph);
-    let after = direct_versions_by_name(new_graph);
+    let before = direct_versions(old_graph);
+    let after = direct_versions(new_graph);
     let mut wrote_any = false;
     for (key, spec) in mutable_manifest_dep_entries(manifest) {
         let real_name = specifier::real_name(&key, spec).to_string();
         if !updated_names.contains(&real_name) {
             continue;
         }
-        let (Some(old), Some(new)) = (before.get(&real_name), after.get(&real_name)) else {
+        let (Some(old), Some(new)) = (before.get(&key), after.get(&key)) else {
             continue;
         };
         if old == new {
@@ -860,22 +860,19 @@ fn manifest_spec_for_dep(
         aube_lockfile::DepType::Dev => &manifest.dev_dependencies,
         aube_lockfile::DepType::Optional => &manifest.optional_dependencies,
     };
-    section.get(&dep.name).cloned().or_else(|| {
-        section
-            .iter()
-            .find(|(key, spec)| specifier::real_name(key, spec) == dep.name)
-            .map(|(_, spec)| spec.clone())
-    })
+    section.get(&dep.name).cloned()
 }
 
-fn direct_versions_by_name(graph: &aube_lockfile::LockfileGraph) -> BTreeMap<String, String> {
+/// The version of each direct dependency, by its key in `package.json`: an alias
+/// and the package it names can both be one, at two versions.
+fn direct_versions(graph: &aube_lockfile::LockfileGraph) -> BTreeMap<String, String> {
     graph
         .root_deps()
         .iter()
         .filter_map(|dep| {
             graph
                 .get_package(&dep.dep_path)
-                .map(|pkg| (pkg.registry_name().to_string(), pkg.version.clone()))
+                .map(|pkg| (dep.name.clone(), pkg.version.clone()))
         })
         .collect()
 }
@@ -1314,6 +1311,53 @@ mod tests {
                 saved
             );
         }
+    }
+
+    #[test]
+    fn audit_update_tells_an_alias_from_the_package_it_names() {
+        let graph = |entries: [(&str, &str); 2]| {
+            let mut graph = aube_lockfile::LockfileGraph::default();
+            for (name, version) in entries {
+                let dep_path = format!("{name}@{version}");
+                let package = aube_lockfile::LockedPackage {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    dep_path: dep_path.clone(),
+                    alias_of: (name != "semver").then(|| "semver".to_string()),
+                    ..Default::default()
+                };
+                graph.packages.insert(dep_path.clone(), package);
+                let deps = graph.importers.entry(".".to_string()).or_default();
+                deps.push(aube_lockfile::DirectDep {
+                    name: name.to_string(),
+                    dep_path,
+                    dep_type: aube_lockfile::DepType::Production,
+                    specifier: None,
+                });
+            }
+            graph
+        };
+        let manifest = |semver: &str| aube_manifest::PackageJson {
+            dependencies: BTreeMap::from([
+                ("semver".to_string(), semver.to_string()),
+                ("semver6".to_string(), "npm:semver@6.3.1".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let before = graph([("semver", "7.5.0"), ("semver6", "6.3.1")]);
+        let vulnerable = [("semver".to_string(), vec![">=7.0.0 <7.5.2".to_string()])];
+
+        let mut widened = manifest("7.5.0");
+        widen_vulnerable_direct_pins(&mut widened, &before, &BTreeMap::from(vulnerable));
+        assert_eq!(widened.dependencies, manifest(">=7.5.0").dependencies);
+
+        let after = graph([("semver", "7.5.2"), ("semver6", "6.3.1")]);
+        let mut saved = manifest("7.5.0");
+        let updated = BTreeSet::from(["semver".to_string()]);
+        assert!(update_direct_manifest_specs(
+            &mut saved, &before, &after, &updated
+        ));
+        assert_eq!(saved.dependencies, manifest("7.5.2").dependencies);
     }
 
     #[test]

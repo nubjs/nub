@@ -26,6 +26,11 @@ pub(crate) fn with_range(spec: &str, real_name: &str, range: &str) -> String {
     }
 }
 
+/// Whether an `update` that names no version raises `spec`.
+pub(crate) fn follows_updates(spec: &str) -> bool {
+    range_of(spec).starts_with(['^', '~'])
+}
+
 pub(crate) fn admits(range: &str, version: &str) -> bool {
     node_semver::Version::parse(version)
         .ok()

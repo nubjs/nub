@@ -1016,6 +1016,34 @@ EOF
 	CASES
 }
 
+@test "aube update tells an alias from a dependency on the package it names" {
+	# alias, itself a package too | its range | what is updated | saved range | installed version
+	while IFS='|' read -r alias declared target saved installed; do
+		for home in package.json pnpm-workspace.yaml; do
+			rm -rf node_modules ./*lock*
+			printf 'packages:\n  - "."\ncatalog:\n  %s: %s\n' "$alias" "$declared" >pnpm-workspace.yaml
+			spec=$declared
+			[ $home = package.json ] || spec=catalog:
+			echo "{\"name\":\"root\",\"private\":true,\"dependencies\":{\"is-odd\":\"0.1.2\",\"$alias\":\"$spec\"}}" >package.json
+			run aube install
+			assert_success
+			# shellcheck disable=SC2086
+			run aube update --lockfile-only $target
+			assert_success
+			run grep -F "npm:is-odd@$saved" $home
+			assert_success
+			run aube install --frozen-lockfile
+			assert_success
+			run node -p '["is-odd", process.argv[1]].map(name => require(`./node_modules/${name}/package.json`).version).join(" ")' "$alias"
+			assert_output "0.1.2 $installed"
+		done
+	done <<-'CASES'
+		z-odd|npm:is-odd@0.1.2|z-odd@3.0.0|3.0.0|3.0.0
+		z-odd|npm:is-odd@^3.0.0||^3.0.1|3.0.1
+		is-even|npm:is-odd@~3.0.0|--latest is-even|~3.0.1|3.0.1
+	CASES
+}
+
 @test "aube update goes by the section a repeated name is installed from" {
 	# other section | its range | overridden range | flag | what is saved
 	while IFS='|' read -r section range overridden flag saved; do

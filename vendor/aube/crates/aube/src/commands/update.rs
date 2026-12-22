@@ -376,8 +376,17 @@ async fn run_inner(
         .map(String::as_str)
         .collect();
 
-    let resolve_real_name =
-        |manifest_key: &str| real_name_from_spec(manifest_key, all_specifiers.get(manifest_key));
+    // The package each one installs, by its own `npm:` alias or its catalog entry's.
+    let mut workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
+    let real_names: BTreeMap<String, String> = all_specifiers
+        .iter()
+        .map(|(key, spec)| {
+            let entry = catalog_name_from_spec(spec)
+                .and_then(|catalog| workspace_catalogs.get(catalog)?.get(key));
+            let real_name = specifier::real_name(key, entry.unwrap_or(spec));
+            (key.clone(), real_name.to_string())
+        })
+        .collect();
 
     // Determine which packages to update.
     //
@@ -525,7 +534,7 @@ async fn run_inner(
             if aube_util::pkg::is_workspace_spec(original) {
                 continue;
             }
-            let real_name = resolve_real_name(key);
+            let real_name = real_names[key].clone();
             // Candidate "current" versions to compare against the registry
             // `latest`: the manifest pin (if exact) and the locked version
             // (if any). Either tipping above latest is enough to preserve.
@@ -533,7 +542,7 @@ async fn run_inner(
                 exact_pin_version(original).and_then(|p| node_semver::Version::parse(p).ok());
             let locked_pin = existing
                 .as_ref()
-                .and_then(|g| lookup_pkg(g, &existing_importers, key, &real_name))
+                .and_then(|g| lookup_pkg(g, &existing_importers, key))
                 .and_then(|p| node_semver::Version::parse(&p.version).ok());
             if manifest_pin.is_none() && locked_pin.is_none() {
                 continue;
@@ -648,6 +657,7 @@ async fn run_inner(
                 &manifest_keys_to_update,
                 &manifest,
                 &all_specifiers,
+                &real_names,
                 &explicit_specs,
                 existing.as_ref(),
                 &existing_importers,
@@ -694,6 +704,7 @@ async fn run_inner(
                     &picker_keys,
                     &manifest,
                     &all_specifiers,
+                    &real_names,
                     existing.as_ref(),
                     &existing_importers,
                     &preserve_pin,
@@ -749,12 +760,13 @@ async fn run_inner(
     // in the same invocation, exactly as it would have alone.
     let cosmetic_rewrite_eligible = !latest && rewrites_specifier_setting && !no_save;
 
-    let real_names_to_update: std::collections::HashSet<String> = manifest_keys_to_update
+    // Another dependency on the package an alias names keeps its version.
+    let real_names_to_update: std::collections::HashSet<&String> = manifest_keys_to_update
         .iter()
-        .map(|k| resolve_real_name(k))
+        .map(|key| &real_names[key])
+        .filter(|name| !all_direct_keys.contains(name.as_str()))
         .collect();
 
-    let mut workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
     let mut catalog_targets = Vec::new();
     // A `catalog:` dep gets the same two rewrites as a plain range, applied
     // to the catalog entry: `--latest` / `<pkg>@latest` re-resolve it at
@@ -776,16 +788,15 @@ async fn run_inner(
             let Some(original_range) = entries.get(key).cloned() else {
                 continue;
             };
-            if !explicit && !original_range.starts_with('^') && !original_range.starts_with('~') {
+            if !explicit && !specifier::follows_updates(&original_range) {
                 continue;
             }
             let Some(source) = super::catalog_entry_source(&cwd, catalog, key) else {
                 continue;
             };
             if explicit {
-                let real_name = real_name_from_spec(key, Some(&original_range));
                 let target = explicit_specs.get(key).map_or("latest", String::as_str);
-                let wanted = specifier::with_range(&original_range, &real_name, target);
+                let wanted = specifier::with_range(&original_range, &real_names[key], target);
                 entries.insert(key.clone(), wanted);
             }
             catalog_targets.push(CatalogUpdateTarget {
@@ -821,7 +832,7 @@ async fn run_inner(
             if !should_rewrite_key(key) {
                 continue;
             }
-            let real_name = resolve_real_name(key);
+            let real_name = &real_names[key];
             let original = all_specifiers.get(key).map(String::as_str).unwrap_or("");
             if aube_util::pkg::is_workspace_spec(original)
                 || aube_util::pkg::is_catalog_spec(original)
@@ -843,11 +854,7 @@ async fn run_inner(
                 .get(key)
                 .map(String::as_str)
                 .unwrap_or("latest");
-            let new_spec = if original.starts_with("npm:") {
-                format!("npm:{real_name}@{target}")
-            } else {
-                target.to_string()
-            };
+            let new_spec = specifier::with_range(original, real_name, target);
             section_mut(&mut m, declarations[key].1).insert(key.clone(), new_spec);
         }
         m
@@ -1090,14 +1097,9 @@ async fn run_inner(
         if overridden.contains(&target.manifest_key) {
             continue;
         }
-        let real_name = real_name_from_spec(&target.manifest_key, Some(&target.original_range));
-        let Some(resolved) = lookup_pkg(
-            &graph,
-            &[resolve_importer.as_str()],
-            &target.manifest_key,
-            &real_name,
-        )
-        .map(|pkg| pkg.version.clone()) else {
+        let Some(resolved) = lookup_pkg(&graph, &[resolve_importer.as_str()], &target.manifest_key)
+            .map(|pkg| pkg.version.clone())
+        else {
             continue;
         };
         let persisted_range = if no_save {
@@ -1105,7 +1107,7 @@ async fn run_inner(
         } else {
             rewrite_specifier(
                 &target.original_range,
-                &real_name,
+                &real_names[&target.manifest_key],
                 &resolved,
                 args.exact,
                 explicit_specs.get(&target.manifest_key),
@@ -1138,24 +1140,17 @@ async fn run_inner(
         eprintln!("Updated {}", path.display());
     }
 
-    // Report what changed. Aliased direct deps (`"alias": "npm:real@x"`)
-    // land in the lockfile graph with `pkg.name == "alias"` and
-    // `pkg.alias_of == Some("real")`, so the version-lookup match has to
-    // accept either the manifest key (the alias) or the real name —
-    // matching only on `real_name` would miss aliased entries.
-    // The freshly resolved `graph` carries exactly one importer, keyed by
-    // whichever frame the resolve ran in — the member's own importer path
-    // when the graph merges into a shared workspace lockfile, else ".".
+    // Report what changed. The freshly resolved `graph` carries exactly one
+    // importer, keyed by whichever frame the resolve ran in — the member's own
+    // importer path when the graph merges into a shared workspace lockfile,
+    // else ".".
     let new_importers: Vec<&str> = vec![resolve_importer.as_str()];
     for manifest_key in &manifest_keys_to_update {
-        let real_name = resolve_real_name(manifest_key);
-
         let old_ver = existing
             .as_ref()
-            .and_then(|g| lookup_pkg(g, &existing_importers, manifest_key, &real_name))
+            .and_then(|g| lookup_pkg(g, &existing_importers, manifest_key))
             .map(|p| p.version.as_str());
-        let new_ver = lookup_pkg(&graph, &new_importers, manifest_key, &real_name)
-            .map(|p| p.version.as_str());
+        let new_ver = lookup_pkg(&graph, &new_importers, manifest_key).map(|p| p.version.as_str());
 
         match (old_ver, new_ver) {
             (Some(old), Some(new)) if old != new => {
@@ -1208,7 +1203,7 @@ async fn run_inner(
             if !explicit && !cosmetic_rewrite_eligible {
                 continue;
             }
-            let real_name = resolve_real_name(key);
+            let real_name = &real_names[key];
             let original = all_specifiers.get(key).cloned().unwrap_or_default();
             if aube_util::pkg::is_workspace_spec(&original)
                 || aube_util::pkg::is_catalog_spec(&original)
@@ -1227,7 +1222,7 @@ async fn run_inner(
             // that literally begin with `^` or `~` — dist-tags
             // (`"latest"`, `"next"`, …), exact pins, raw ranges
             // (`>=1.0`), and anything else are preserved as-is.
-            if !explicit && !specifier::range_of(&original).starts_with(['^', '~']) {
+            if !explicit && !specifier::follows_updates(&original) {
                 continue;
             }
             let named = explicit_specs.get(key);
@@ -1238,12 +1233,12 @@ async fn run_inner(
                 exact_pin |= named.is_some_and(|spec| node_semver::Version::parse(spec).is_err());
                 named.cloned()
             } else {
-                lookup_pkg(&graph, &new_importers, key, &real_name).map(|p| p.version.clone())
+                lookup_pkg(&graph, &new_importers, key).map(|p| p.version.clone())
             };
             let Some(resolved) = resolved else {
                 continue;
             };
-            let new_spec = rewrite_specifier(&original, &real_name, &resolved, exact_pin, named);
+            let new_spec = rewrite_specifier(&original, real_name, &resolved, exact_pin, named);
             // Record the saved range on the importer too, so the lockfile
             // agrees with the manifest it is written beside. Left stale, the
             // chained install reads it as drift and re-resolves the whole
@@ -1497,6 +1492,7 @@ async fn pick_update_interactively(
     keys: &[String],
     manifest: &aube_manifest::PackageJson,
     specifiers: &BTreeMap<String, String>,
+    real_names: &BTreeMap<String, String>,
     existing: Option<&aube_lockfile::LockfileGraph>,
     existing_importers: &[&str],
     preserve_pin: &BTreeSet<String>,
@@ -1556,7 +1552,7 @@ async fn pick_update_interactively(
     };
     let mut set = tokio::task::JoinSet::new();
     for key in &registry_keys {
-        let real_name = real_name_from_spec(key, specifiers.get(key.as_str()));
+        let real_name = real_names[*key].clone();
         let key_owned = (*key).clone();
         let client = client.clone();
         let cache_dir = cache_dir.clone();
@@ -1598,16 +1594,16 @@ async fn pick_update_interactively(
             .get(key.as_str())
             .map(String::as_str)
             .unwrap_or("");
-        let real_name = real_name_from_spec(key, specifiers.get(key.as_str()));
+        let real_name = &real_names[*key];
         let Some(packument) = packuments.get(key.as_str()) else {
             continue;
         };
         let current = existing
-            .and_then(|g| lookup_pkg(g, existing_importers, key, &real_name))
+            .and_then(|g| lookup_pkg(g, existing_importers, key))
             .map(|p| p.version.as_str());
         let wanted_info = super::policy_version_info(
             packument,
-            &real_name,
+            real_name,
             spec,
             minimum_release_age.as_ref(),
             current,
@@ -1619,13 +1615,13 @@ async fn pick_update_interactively(
         // warned on, since only that one predicts plain `update`.
         let (_, wanted_undated) = super::outdated::gated_pick(
             packument,
-            &real_name,
+            real_name,
             spec,
             minimum_release_age.as_ref(),
             None,
         );
         if wanted_undated && warned.insert(real_name.clone()) {
-            super::outdated::warn_undatable(&real_name);
+            super::outdated::warn_undatable(real_name);
         }
         // `--latest` rewrites past the manifest range, so the picker
         // shows the newest policy-eligible release. Without `--latest`
@@ -1633,7 +1629,7 @@ async fn pick_update_interactively(
         let target_info = if latest {
             super::policy_version_info(
                 packument,
-                &real_name,
+                real_name,
                 "latest",
                 minimum_release_age.as_ref(),
                 current,
@@ -1694,7 +1690,7 @@ async fn pick_update_interactively(
 /// warning rather than failing the whole command.
 async fn fetch_packuments(
     registry_keys: &[&String],
-    specifiers: &BTreeMap<String, String>,
+    real_names: &BTreeMap<String, String>,
     cwd: &std::path::Path,
 ) -> miette::Result<HashMap<String, aube_registry::Packument>> {
     let client = std::sync::Arc::new(super::make_client(cwd));
@@ -1707,7 +1703,7 @@ async fn fetch_packuments(
     let full_cache_dir = super::packument_full_cache_dir_for_cwd(cwd);
     let mut set = tokio::task::JoinSet::new();
     for key in registry_keys {
-        let real_name = real_name_from_spec(key, specifiers.get(key.as_str()));
+        let real_name = real_names[*key].clone();
         let key_owned = (*key).clone();
         let client = client.clone();
         let cache_dir = cache_dir.clone();
@@ -1785,6 +1781,7 @@ async fn pick_update_rich(
     keys: &[String],
     manifest: &aube_manifest::PackageJson,
     specifiers: &BTreeMap<String, String>,
+    real_names: &BTreeMap<String, String>,
     explicit_specs: &BTreeMap<String, String>,
     existing: Option<&aube_lockfile::LockfileGraph>,
     existing_importers: &[&str],
@@ -1811,7 +1808,7 @@ async fn pick_update_rich(
         return Ok(RichPick::NothingOutdated);
     }
 
-    let packuments = fetch_packuments(&registry_keys, specifiers, cwd).await?;
+    let packuments = fetch_packuments(&registry_keys, real_names, cwd).await?;
     let gate = super::outdated::age_gate_for(cwd);
     let mut rows = Vec::new();
     let mut warned = std::collections::HashSet::new();
@@ -1819,9 +1816,9 @@ async fn pick_update_rich(
         let Some(packument) = packuments.get(key.as_str()) else {
             continue;
         };
-        let real_name = real_name_from_spec(key, specifiers.get(key.as_str()));
+        let real_name = &real_names[*key];
         let Some(current) = existing
-            .and_then(|g| lookup_pkg(g, existing_importers, key, &real_name))
+            .and_then(|g| lookup_pkg(g, existing_importers, key))
             .map(|p| p.version.clone())
         else {
             continue;
@@ -1851,7 +1848,7 @@ async fn pick_update_rich(
             .map(String::as_str)
             .unwrap_or("");
         let (basis, pinned) = match explicit_specs.get(key.as_str()) {
-            Some(explicit) if !no_save => (alias_range(explicit).to_string(), false),
+            Some(explicit) if !no_save => (specifier::range_of(explicit).to_string(), false),
             _ => picker_range_basis(manifest_spec, !no_save),
         };
         let spec = basis.as_str();
@@ -1869,7 +1866,7 @@ async fn pick_update_rich(
         // policy.
         let (wanted, wanted_undated) = super::outdated::gated_pick(
             packument,
-            &real_name,
+            real_name,
             spec,
             gate.as_ref(),
             super::wanted_version(packument, spec)
@@ -1880,7 +1877,7 @@ async fn pick_update_rich(
         // dependencies up to date.` over a project every install refuses; the
         // picker owes the same, for the same reason.
         if wanted_undated && warned.insert(real_name.clone()) {
-            super::outdated::warn_undatable(&real_name);
+            super::outdated::warn_undatable(real_name);
         }
         // The `latest` cell offers what an install would actually land on, not
         // the raw dist-tag. `build_row` drops a cell at-or-below `current`, but
@@ -1890,7 +1887,7 @@ async fn pick_update_rich(
         // the cell is selected. Same floor as the report's column and the
         // non-interactive guard above.
         let gated_latest =
-            super::outdated::latest_pick(packument, &real_name, gate.as_ref(), &current);
+            super::outdated::latest_pick(packument, real_name, gate.as_ref(), &current);
         let registry_latest = gated_latest.as_deref().filter(|_| !no_save);
         // The displayed spec is always the MANIFEST's (the dim annotation
         // answers "what does package.json say today"), even when an
@@ -1941,10 +1938,6 @@ fn dep_bucket(manifest: &aube_manifest::PackageJson, key: &str) -> &'static str 
     }
 }
 
-fn real_name_from_spec(manifest_key: &str, specifier: Option<&String>) -> String {
-    specifier::real_name(manifest_key, specifier.map_or("", String::as_str)).to_string()
-}
-
 fn catalog_name_from_spec(specifier: &str) -> Option<&str> {
     specifier
         .strip_prefix("catalog:")
@@ -1976,20 +1969,18 @@ fn catalog_name_from_spec(specifier: &str) -> Option<&str> {
 /// `preserve_pin` guard with the wrong "current" version. All supported
 /// lockfile formats (`aube`, `pnpm`, `npm`, `yarn`, `bun`) populate
 /// `importers` from their per-importer direct-dep records, so an
-/// importer-only lookup is sufficient.
+/// importer-only lookup is sufficient. They record an alias under its own key,
+/// and the package it names can be a dependency too, at another version.
 fn lookup_pkg<'a>(
     g: &'a aube_lockfile::LockfileGraph,
     importer_paths: &[&str],
     manifest_key: &str,
-    real_name: &str,
 ) -> Option<&'a aube_lockfile::LockedPackage> {
     for importer in importer_paths {
         let Some(deps) = g.importers.get(*importer) else {
             continue;
         };
-        if let Some(dep) = deps
-            .iter()
-            .find(|d| d.name == manifest_key || d.name == real_name)
+        if let Some(dep) = deps.iter().find(|d| d.name == manifest_key)
             && let Some(pkg) = g.get_package(&dep.dep_path)
         {
             return Some(pkg);
@@ -2878,24 +2869,8 @@ fn looks_like_exact_version(spec: &str) -> bool {
 /// any surrounding whitespace) — suitable for `Version::parse`. It is
 /// NOT a valid round-trip back to the original specifier.
 fn exact_pin_version(spec: &str) -> Option<&str> {
-    let stripped = spec.strip_prefix("npm:").unwrap_or(spec);
-    // Drop the optional `<name>@` prefix on alias forms.
-    let after_name = stripped
-        .rsplit_once('@')
-        .map(|(_, v)| v)
-        .unwrap_or(stripped);
-    let trimmed = after_name.trim_start_matches('=').trim();
+    let trimmed = specifier::range_of(spec).trim_start_matches('=').trim();
     looks_like_exact_version(trimmed).then_some(trimmed)
-}
-
-/// The range half of a specifier: `npm:<real>@<range>` yields `<range>`,
-/// anything else is returned as-is. The resolver's gated pick strips an
-/// alias itself; the ungated `wanted_version` fallback (release-age window
-/// off) parses a bare range and would see the alias as unparseable.
-fn alias_range(spec: &str) -> &str {
-    spec.strip_prefix("npm:")
-        .and_then(|rest| rest.rsplit_once('@').map(|(_, range)| range))
-        .unwrap_or(spec)
 }
 
 /// The range the interactive picker resolves a manifest spec's "latest in
@@ -2912,7 +2887,7 @@ fn alias_range(spec: &str) -> &str {
 fn picker_range_basis(spec: &str, widen: bool) -> (String, bool) {
     match exact_pin_version(spec) {
         Some(pin) if widen && node_semver::Version::parse(pin).is_ok() => (format!("^{pin}"), true),
-        _ => (alias_range(spec).to_string(), false),
+        _ => (specifier::range_of(spec).to_string(), false),
     }
 }
 
@@ -3174,7 +3149,7 @@ mod tests {
             }],
         );
 
-        let pkg = lookup_pkg(&graph, &["."], "jose", "jose")
+        let pkg = lookup_pkg(&graph, &["."], "jose")
             .expect("jose direct dep should resolve via importer edge");
         assert_eq!(pkg.version, "6.2.3");
     }
@@ -3211,7 +3186,7 @@ mod tests {
             }],
         );
 
-        let pkg = lookup_pkg(&graph, &[".", "./pkgs/a"], "foo", "foo")
+        let pkg = lookup_pkg(&graph, &[".", "./pkgs/a"], "foo")
             .expect("foo should resolve via the sub-package importer");
         assert_eq!(pkg.version, "2.0.0");
     }
@@ -3253,7 +3228,7 @@ mod tests {
             }],
         );
 
-        let pkg = lookup_pkg(&graph, &["./packages/foo", "."], "typescript", "typescript")
+        let pkg = lookup_pkg(&graph, &["./packages/foo", "."], "typescript")
             .expect("typescript should resolve via the sub-package importer first");
         assert_eq!(pkg.version, "5.5.0");
     }
@@ -3281,7 +3256,7 @@ mod tests {
         );
 
         // project-2 isn't in importers yet — the helper must say so.
-        assert!(lookup_pkg(&graph, &[".", "project-2"], "foo", "foo").is_none());
+        assert!(lookup_pkg(&graph, &[".", "project-2"], "foo").is_none());
     }
 
     #[test]
