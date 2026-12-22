@@ -1349,6 +1349,37 @@ fn a_root_prune_under_per_project_lockfiles_keeps_the_members_packages() {
     assert_eq!(member.load("consumer"), "consumer provider");
 }
 
+/// A root that has only a `pnpm-workspace.yaml` is in no project's lockfile, but its
+/// `node_modules` holds what the projects hoist there.
+#[test]
+fn a_root_prune_sweeps_a_root_without_a_manifest() {
+    let registry = Registry::start(&["dev@1.0.0", "prod@1.0.0"].map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    let settings = "sharedWorkspaceLockfile=false\npublic-hoist-pattern[]=*\n";
+    project.write(".npmrc", &format!("{npmrc}{settings}"));
+    project.write("pnpm-workspace.yaml", "packages: [packages/*]\n");
+    std::fs::create_dir_all(project.dir.join("packages/app")).unwrap();
+    let manifest = json!({ "name": "app", "version": "1.0.0",
+        "dependencies": { "prod": "1.0.0" }, "devDependencies": { "dev": "1.0.0" } });
+    project.write("packages/app/package.json", &manifest.to_string());
+    let hoisted = || {
+        ["dev", "prod"].map(|name| {
+            let link = project.dir.join("node_modules").join(name);
+            link.symlink_metadata().is_ok()
+        })
+    };
+    project.nub(&["install"]);
+    let locked = |dir: &str| project.dir.join(dir).join("nub.lock").exists();
+    assert_eq!([locked("."), locked("packages/app")], [false, true]);
+    assert_eq!(hoisted(), [true, true]);
+    project.nub(&["prune", "--prod"]);
+    assert_eq!(hoisted(), [false, true]);
+}
+
 /// A lockfile can name an importer anywhere, and `prune` only sweeps the
 /// `node_modules` of the project and its workspace members.
 #[test]
@@ -3671,12 +3702,6 @@ fn commands_write_each_projects_own_lockfile() {
     let table = String::from_utf8_lossy(&outdated.stdout);
     assert!(table.contains("dep      1.0.0    1.0.0   1.1.0"), "{table}");
 
-    // Without a lockfile of its own the root hides no other project's.
-    std::fs::remove_file(project.dir.join("nub.lock")).unwrap();
-    let why = project.nub(&["why", "dep"]);
-    assert!(why.contains("1.1.0"), "{why}");
-    project.write("nub.lock", &before[0]);
-
     // Only `a` has a duplicate, and `b` keeps the version that `a` drops.
     let report = project.nub_fails(&["dedupe", "--check"]);
     let named = ["packages/a:", "packages/b:", ".:"].map(|it| report.lines().any(|l| l == it));
@@ -3909,38 +3934,50 @@ fn a_project_with_its_own_lockfile_finds_peers_in_it_alone() {
         },
     ];
     let registry = Registry::start(&packages);
-    let project = registry.project();
-    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
-    project.write(".npmrc", &format!("{npmrc}sharedWorkspaceLockfile=false\n"));
-    for (dir, name, specs) in [
-        (".", "root", &["backend@2.0.0"][..]),
-        ("alone", "alone", &["wants@1.0.0"]),
-        ("both", "both", &["wants@1.0.0", "backend@2.0.0"]),
+    // An npm lockfile records no peer, so each install works them out again. The root's
+    // names every project too, without its packages.
+    for (manager, file) in [
+        (None, "nub.lock"),
+        (Some("npm@11.0.0"), "package-lock.json"),
     ] {
-        std::fs::create_dir_all(project.dir.join(dir)).unwrap();
-        let mut manifest = json!({ "name": name, "version": "1.0.0", "private": true,
-            "dependencies": ranges(specs) });
-        if dir == "." {
-            manifest["workspaces"] = json!(["alone", "both"]);
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        let settings = "sharedWorkspaceLockfile=false\nnode-linker=isolated\n";
+        project.write(".npmrc", &format!("{npmrc}{settings}"));
+        for (dir, name, specs) in [
+            (".", "root", &["backend@2.0.0"][..]),
+            ("alone", "alone", &["wants@1.0.0"]),
+            ("both", "both", &["wants@1.0.0", "backend@2.0.0"]),
+        ] {
+            std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+            let mut manifest = json!({ "name": name, "version": "1.0.0", "private": true,
+                "dependencies": ranges(specs) });
+            if dir == "." {
+                manifest["workspaces"] = json!(["alone", "both"]);
+            }
+            if let Some(manager) = manager {
+                manifest["packageManager"] = json!(manager);
+            }
+            project.write(&format!("{dir}/package.json"), &manifest.to_string());
         }
-        project.write(&format!("{dir}/package.json"), &manifest.to_string());
+        for install in [&["install"][..], &["install", "--frozen-lockfile"]] {
+            for dir in [".", "alone", "both"] {
+                let _ = std::fs::remove_dir_all(project.dir.join(dir).join("node_modules"));
+            }
+            project.nub(install);
+            for (name, takes_it) in [("alone", false), ("both", true)] {
+                let dir = project.dir.join(name);
+                let lockfile = std::fs::read_to_string(dir.join(file)).unwrap();
+                let recorded = lockfile.contains("wants@1.0.0(backend@2.0.0)");
+                let records_peers = file == "nub.lock";
+                assert_eq!(recorded, takes_it && records_peers, "{name}:\n{lockfile}");
+                let store = std::fs::canonicalize(dir.join("node_modules/wants")).unwrap();
+                let linked = store.to_string_lossy().contains("backend");
+                assert_eq!(linked, takes_it, "{install:?}: {}", store.display());
+            }
+        }
+        project.nub(&["dedupe", "--check"]);
     }
-    project.nub(&["install"]);
-    for (name, takes_it) in [("alone", false), ("both", true)] {
-        let dir = project.dir.join(name);
-        let lockfile = std::fs::read_to_string(dir.join("nub.lock")).unwrap();
-        let recorded = lockfile.contains("wants@1.0.0(backend@2.0.0)");
-        assert_eq!(recorded, takes_it, "{name}:\n{lockfile}");
-        assert_eq!(
-            lockfile.contains("backend@2.0.0"),
-            takes_it,
-            "{name}:\n{lockfile}"
-        );
-        let store = std::fs::canonicalize(dir.join("node_modules/wants")).unwrap();
-        let linked = store.to_string_lossy().contains("backend");
-        assert_eq!(linked, takes_it, "{name}: {}", store.display());
-    }
-    project.nub(&["dedupe", "--check"]);
 }
 
 /// `nub audit --fix=update` changes the lockfile that every project shares for the

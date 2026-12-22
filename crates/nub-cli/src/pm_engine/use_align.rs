@@ -346,7 +346,7 @@ pub(crate) fn convert_lockfile(
     // runs; without it the written snapshots lack peer suffixes and the edges
     // of resolved optional peers.
     let graph = if matches!(to_kind, LockfileKind::Pnpm | LockfileKind::Aube) {
-        aube_resolver::peer_pass_for_import(graph, from_kind, root)
+        aube_resolver::peer_pass_for_import(graph, from_kind, root, false)
             .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&e.to_string())))
             .context("resolving peers for the lockfile conversion")?
     } else {
