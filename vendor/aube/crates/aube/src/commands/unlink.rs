@@ -1,5 +1,5 @@
 use miette::{Context, IntoDiagnostic, miette};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
@@ -41,9 +41,10 @@ pub async fn run(
     let in_workspace = crate::dirs::find_workspace_root(&cwd).is_some();
     if filter.is_empty() || (filter.recursive && !in_workspace) {
         let project = crate::dirs::project_root()?;
+        let root = crate::dirs::find_workspace_root(&project).unwrap_or_else(|| project.clone());
         return match package {
-            Some(name) => unlink_named(&project, name),
-            None => report_unlinked(unlink_all(&project)?),
+            Some(name) => unlink_named(&project, &root, name),
+            None => report_unlinked(unlink_all(&project, &root)?),
         };
     }
 
@@ -54,13 +55,13 @@ pub async fn run(
     let mut unlinked = 0;
     for project in matched {
         unlinked += match package {
-            Some(name) if is_linked(&project.dir, name) => {
-                unlink_named(&project.dir, name)?;
+            Some(name) if is_linked(&project.dir, &root, name) => {
+                unlink_named(&project.dir, &root, name)?;
                 1
             }
             // A selected project that never linked it has nothing to undo.
             Some(_) => 0,
-            None => unlink_all(&project.dir)?,
+            None => unlink_all(&project.dir, &root)?,
         };
     }
     report_unlinked(unlinked)
@@ -80,7 +81,7 @@ fn report_unlinked(unlinked: usize) -> miette::Result<()> {
 }
 
 /// Remove the linked entry `node_modules/<name>`.
-fn unlink_named(project: &Path, name: &str) -> miette::Result<()> {
+fn unlink_named(project: &Path, root: &Path, name: &str) -> miette::Result<()> {
     let _lock = crate::commands::take_project_lock(project)?;
     let nm = super::project_modules_dir(project);
     let link_path = nm.join(name);
@@ -96,20 +97,13 @@ fn unlink_named(project: &Path, name: &str) -> miette::Result<()> {
         ));
     }
 
-    // Skip symlinks pointing into the virtual store — those are regular
-    // install symlinks, not user-created links. Remove via the shared
-    // guard so scope cleanup still runs.
-    //
-    // The message stays neutral about the store's name: it defaults to
-    // `.aube`, but `virtualStoreDir` can move it (the classification
-    // resolves the leaf dynamically for that reason), so naming `.aube`
-    // outright would be wrong for anyone who overrode it.
-    if !remove_if_external_symlink(project, &link_path)? {
+    if !Links::of(project, root).by_hand(&link_path, name)? {
         return Err(miette!(
-            "{name} is not a linked package (points into the virtual store — run `{}` to restore)",
+            "{name} is not a linked package (an install put it there — run `{}` to restore it)",
             aube_util::cmd("install")
         ));
     }
+    super::remove_dir_link(&link_path)?;
     eprintln!("Unlinked {name}");
 
     // Clean up empty scope directory (e.g. node_modules/@scope/)
@@ -125,17 +119,18 @@ fn unlink_named(project: &Path, name: &str) -> miette::Result<()> {
 
 /// Remove every linked entry of the project's node_modules, sparing the links
 /// its install makes. Returns how many went.
-fn unlink_all(project: &Path) -> miette::Result<usize> {
+fn unlink_all(project: &Path, root: &Path) -> miette::Result<usize> {
     let _lock = crate::commands::take_project_lock(project)?;
     let nm = super::project_modules_dir(project);
     if !nm.exists() {
         return Ok(0);
     }
-    let installed = installed_links(project);
+    let links = Links::of(project, root);
     let unlink = |path: &Path, name: &str| -> miette::Result<usize> {
-        if installed.contains(name) || !remove_if_external_symlink(project, path)? {
+        if !links.by_hand(path, name)? {
             return Ok(0);
         }
+        super::remove_dir_link(path)?;
         eprintln!("Unlinked {name}");
         Ok(1)
     };
@@ -173,36 +168,6 @@ fn unlink_all(project: &Path) -> miette::Result<usize> {
     Ok(unlinked)
 }
 
-/// The names an install itself links to a directory: each dependency the
-/// lockfile doesn't take from a registry, and at the workspace root each project
-/// hoisted there. Removing one leaves the project without a dependency it
-/// declares. A registry dependency that is a link was linked by hand.
-fn installed_links(project: &Path) -> HashSet<String> {
-    let root = crate::dirs::find_workspace_root(project).unwrap_or_else(|| project.to_path_buf());
-    let locked = |dir: &Path, importer: &str| -> Option<Vec<String>> {
-        let manifest = super::load_manifest_or_default(dir).ok()?;
-        let graph = super::install::parse_project_lockfile(dir, &manifest).ok()?;
-        let deps = graph.importers.get(importer)?;
-        Some(
-            deps.iter()
-                .filter(|dep| {
-                    let package = graph.packages.get(&dep.dep_path);
-                    package.is_none_or(|package| package.local_source.is_some())
-                })
-                .map(|dep| dep.name.clone())
-                .collect(),
-        )
-    };
-    // The project's own lockfile, or the one the workspace shares.
-    let mut names = locked(project, ".")
-        .or_else(|| locked(&root, &super::workspace_importer_path(&root, project).ok()?))
-        .unwrap_or_default();
-    if root == project {
-        names.extend(super::hoisted_workspace_members(&root));
-    }
-    names.into_iter().collect()
-}
-
 /// `aube unlink --global [<name>]`: remove an entry from the global
 /// link registry. With no name, use the current package.json's
 /// `name` field. Leaves project-level `node_modules` untouched.
@@ -233,106 +198,146 @@ fn unlink_global(explicit_name: Option<&str>) -> miette::Result<()> {
     Ok(())
 }
 
-/// Whether `node_modules/<name>` is a link to outside the virtual store.
-fn is_linked(project: &Path, name: &str) -> bool {
+/// Whether `node_modules/<name>` was linked by hand.
+fn is_linked(project: &Path, root: &Path, name: &str) -> bool {
     let link_path = super::project_modules_dir(project).join(name);
-    matches!(is_external_symlink(project, &link_path), Ok(true))
+    matches!(Links::of(project, root).by_hand(&link_path, name), Ok(true))
 }
 
-/// If `path` is a symlink whose target is outside the virtual store, remove it
-/// and return `true`. Symlinks pointing into the store (regular install symlinks)
-/// are left alone and return `false`.
-fn remove_if_external_symlink(project_dir: &Path, path: &Path) -> miette::Result<bool> {
-    if !is_external_symlink(project_dir, path)? {
-        return Ok(false);
-    }
-    super::remove_dir_link(path)?;
-    Ok(true)
+/// What tells a link made by hand from one an install makes.
+struct Links {
+    /// The virtual stores an install links the project into: its own, and the one
+    /// at the workspace root that every project shares.
+    stores: Vec<PathBuf>,
+    /// The folder of each dependency that an install links to a folder.
+    installed: HashMap<String, PathBuf>,
 }
 
-/// Whether `path` is a symlink whose target is outside the virtual store.
-///
-/// The "internal" test is textual first. With the global virtual store
-/// enabled, `.aube/<dep_path>` is itself a symlink into
-/// `<cacheDir>/virtual-store/<dep>-<hash>`, so canonicalizing the
-/// target escapes the project's virtual store and every ordinary
-/// registry dep would look like a user `aube link`. Comparing the
-/// lex-normalized raw target against the resolved virtual-store dir
-/// keeps a `.aube/<dep>` target internal regardless of where that
-/// entry points. Canonicalization stays as the fallback so a symlinked
-/// project path (macOS `/tmp` → `/private/tmp`) still compares
-/// correctly.
-///
-/// Deliberately no global-virtual-store anchor here: every writer of a
-/// visible `node_modules/<name>` symlink (`link.rs` steps 2/2b, both
-/// hoist passes) targets `.aube/<entry>/node_modules/<name>`, a
-/// workspace sibling, or a `link:` path — never the shared store
-/// directly. A GVS-root check would be dead weight that could only
-/// misfire, hiding a genuine link whose target happens to sit under a
-/// user-configured `globalVirtualStoreDir`.
-fn is_external_symlink(project_dir: &Path, path: &Path) -> miette::Result<bool> {
-    let Ok(meta) = path.symlink_metadata() else {
-        return Ok(false);
-    };
-    if !meta.file_type().is_symlink() {
-        return Ok(false);
+impl Links {
+    /// Of `project`, in the workspace at `root`. A `packages` entry like
+    /// `../sibling` names a project that its own path doesn't lead back from.
+    fn of(project: &Path, root: &Path) -> Self {
+        let mut stores: Vec<PathBuf> = [project, root]
+            .map(super::resolve_virtual_store_dir_for_cwd)
+            .into();
+        stores.dedup();
+        Self {
+            stores,
+            installed: installed_links(project, root),
+        }
     }
 
-    let target = std::fs::read_link(path).into_diagnostic()?;
-
-    // Resolve relative targets against the link's parent
-    let abs_target = if target.is_absolute() {
-        target.clone()
-    } else if let Some(parent) = path.parent() {
-        parent.join(&target)
-    } else {
-        target.clone()
-    };
-
-    let stores = virtual_stores(project_dir);
-
-    // An empty anchor would make `starts_with` true for every target and
-    // turn genuine user links into "internal", so never match on one.
-    let contains =
-        |target: &Path, anchor: &Path| !anchor.as_os_str().is_empty() && target.starts_with(anchor);
-
-    // Textual pass: collapse `.`/`..` without following symlinks, so a
-    // relative `.aube/<dep>/node_modules/<name>` target stays anchored
-    // inside the project's virtual store.
-    let target_lex = aube_linker::normalize_path(&abs_target);
-    if stores
-        .iter()
-        .any(|store| contains(&target_lex, &aube_linker::normalize_path(store)))
-    {
-        return Ok(false);
+    /// Whether `path`, the entry of `name`, is a link that no install made. Removing
+    /// another leaves the project without a dependency it declares.
+    fn by_hand(&self, path: &Path, name: &str) -> miette::Result<bool> {
+        let Ok(meta) = path.symlink_metadata() else {
+            return Ok(false);
+        };
+        if !meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        // A relative target starts at the link's parent.
+        let target = std::fs::read_link(path).into_diagnostic()?;
+        let target = path.parent().map_or(target.clone(), |dir| dir.join(target));
+        let installed = self.installed.get(name);
+        Ok(!installed.is_some_and(|dir| is_same_dir(&target, dir)) && !self.in_store(&target))
     }
 
-    let internal = match std::fs::canonicalize(&abs_target) {
-        // Canonicalize the anchor too, so symlinked project paths
-        // (e.g. macOS `/tmp` → `/private/tmp`) compare correctly.
-        Ok(canonical) => stores.iter().any(|store| {
-            let store = std::fs::canonicalize(store).unwrap_or_else(|_| store.clone());
-            contains(&canonical, &store)
-        }),
-        // Dangling symlink — canonicalize failed. Fall back to a
-        // component-wise check: if any segment of the raw target
-        // matches a virtual store's leaf name, treat it as internal.
-        Err(_) => stores
+    /// Whether `target` is in one of the virtual stores.
+    ///
+    /// The test is textual first. With the global virtual store enabled,
+    /// `.aube/<dep_path>` is itself a symlink into
+    /// `<cacheDir>/virtual-store/<dep>-<hash>`, so canonicalizing the target
+    /// escapes the project's virtual store and every ordinary registry dep would
+    /// look like a user `aube link`. Canonicalization stays as the fallback so a
+    /// symlinked project path (macOS `/tmp` → `/private/tmp`) still compares
+    /// correctly.
+    ///
+    /// Deliberately no global-virtual-store anchor here: every writer of a
+    /// visible `node_modules/<name>` symlink (`link.rs` steps 2/2b, both
+    /// hoist passes) targets `.aube/<entry>/node_modules/<name>`, a
+    /// workspace sibling, or a `link:` path — never the shared store
+    /// directly. A GVS-root check would be dead weight that could only
+    /// misfire, hiding a genuine link whose target happens to sit under a
+    /// user-configured `globalVirtualStoreDir`.
+    fn in_store(&self, target: &Path) -> bool {
+        // An empty anchor would make `starts_with` true for every target and
+        // turn genuine user links into "internal", so never match on one.
+        let contains = |target: &Path, anchor: &Path| {
+            !anchor.as_os_str().is_empty() && target.starts_with(anchor)
+        };
+        let target_lex = aube_linker::normalize_path(target);
+        if self
+            .stores
             .iter()
-            .filter_map(|store| store.file_name())
-            .any(|leaf| target.components().any(|c| c.as_os_str() == leaf)),
-    };
-    Ok(!internal)
+            .any(|store| contains(&target_lex, &aube_linker::normalize_path(store)))
+        {
+            return true;
+        }
+        match std::fs::canonicalize(target) {
+            Ok(canonical) => self.stores.iter().any(|store| {
+                let store = std::fs::canonicalize(store).unwrap_or_else(|_| store.clone());
+                contains(&canonical, &store)
+            }),
+            // A dangling link. If any segment of the raw target matches a virtual
+            // store's leaf name, treat it as internal.
+            Err(_) => self
+                .stores
+                .iter()
+                .filter_map(|store| store.file_name())
+                .any(|leaf| target.components().any(|c| c.as_os_str() == leaf)),
+        }
+    }
 }
 
-/// The virtual stores an install links `project` into: its own, and the one at
-/// the workspace root that every project shares. Honors `virtualStoreDir`.
-fn virtual_stores(project: &Path) -> Vec<PathBuf> {
-    let root = crate::dirs::find_workspace_root(project);
-    let mut stores: Vec<PathBuf> = std::iter::once(project)
-        .chain(root.as_deref())
-        .map(super::resolve_virtual_store_dir_for_cwd)
+fn is_same_dir(a: &Path, b: &Path) -> bool {
+    aube_linker::normalize_path(a) == aube_linker::normalize_path(b)
+        || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The folder of each dependency an install links to one: a workspace project, or
+/// what a `link:` names. At the workspace root that includes the projects hoisted
+/// there.
+fn installed_links(project: &Path, root: &Path) -> HashMap<String, PathBuf> {
+    let members: HashMap<String, PathBuf> = aube_workspace::find_workspace_packages(root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|dir| {
+            let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"));
+            Some((manifest.ok()?.name?, dir))
+        })
         .collect();
-    stores.dedup();
-    stores
+    let locked = |dir: &Path, importer: &str| -> Option<Vec<(String, PathBuf)>> {
+        let manifest = super::load_manifest_or_default(dir).ok()?;
+        let graph = super::install::parse_project_lockfile(dir, &manifest).ok()?;
+        let base = super::install::unshared_lockfile_workspace_root(dir);
+        let base = base.as_deref().unwrap_or(dir);
+        let folder = |dep: &aube_lockfile::DirectDep| match graph.packages.get(&dep.dep_path) {
+            // The resolver leaves a project it linked out of the packages.
+            None => members.get(&dep.name).cloned(),
+            Some(package) => match &package.local_source {
+                Some(aube_lockfile::LocalSource::Link(path)) => Some(base.join(path)),
+                _ => None,
+            },
+        };
+        let deps = graph.importers.get(importer)?.iter();
+        Some(
+            deps.filter_map(|dep| Some((dep.name.clone(), folder(dep)?)))
+                .collect(),
+        )
+    };
+    // The project's own lockfile, or the one the workspace shares.
+    let mut links: HashMap<String, PathBuf> = locked(project, ".")
+        .or_else(|| locked(root, &super::workspace_importer_path(root, project).ok()?))
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    if root == project {
+        for name in super::hoisted_workspace_members(root) {
+            if let Some(dir) = members.get(&name) {
+                links.entry(name).or_insert_with(|| dir.clone());
+            }
+        }
+    }
+    links
 }
