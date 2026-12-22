@@ -1129,3 +1129,40 @@ fn a_pnpm_11_project_takes_no_overrides_from_package_json() {
         }
     }
 }
+
+// vite and nitro keep fixtures in a `node_modules` that is under version
+// control. pnpm leaves them alone; npm clears what it did not install.
+#[test]
+fn an_install_leaves_the_projects_own_files_in_node_modules() {
+    for (pin, stays) in [("pnpm@11.29.1", true), ("npm@11.21.3", false)] {
+        for linker in ["isolated", "hoisted"] {
+            let fixture = Fixture::new();
+            let manifest = |dependencies: &str| {
+                format!(
+                    r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","dependencies":{{{dependencies}}}}}"#
+                )
+            };
+            fixture.write("app/.npmrc", &format!("node-linker={linker}\n"));
+            fixture.write("app/dep/package.json", &local_package("dep", ""));
+            fixture.write("app/node_modules/own/index.js", "");
+            fixture.write("app/node_modules/@acme/own/index.js", "");
+            let own = || {
+                ["own", "@acme/own"].map(|name| {
+                    let file = format!("app/node_modules/{name}/index.js");
+                    fixture.root.join(file).exists()
+                })
+            };
+            let dep = fixture.root.join("app/node_modules/dep");
+
+            fixture.write("app/package.json", &manifest(r#""dep":"file:./dep""#));
+            fixture.succeeds("app", &["install"]);
+            assert!(dep.exists(), "{pin}, {linker}");
+            assert_eq!(own(), [stays; 2], "{pin}, {linker}");
+
+            fixture.write("app/package.json", &manifest(""));
+            fixture.succeeds("app", &["install"]);
+            assert!(!dep.exists(), "{pin}, {linker}");
+            assert_eq!(own(), [stays; 2], "{pin}, {linker}");
+        }
+    }
+}
