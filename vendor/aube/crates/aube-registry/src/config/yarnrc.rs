@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::url::{normalize_registry_url, registry_uri_key};
+use super::util::{read_pem, resolve_config_path};
 
 #[derive(Default)]
 pub(super) struct SplitYarnrcEntries {
@@ -174,14 +175,32 @@ fn load_yarnrc_entries_from_path(path: &Path) -> Vec<(String, String)> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    translate_yarnrc_content(&content)
+    translate_yarnrc_content(&content, path.parent().unwrap_or(Path::new("")))
 }
 
-pub(super) fn translate_yarnrc_content(content: &str) -> Vec<(String, String)> {
-    let Ok(config) = aube_manifest::parse_yaml::<YarnRc>(Path::new(".yarnrc.yml"), content.into())
+/// `dir` is the file's own directory, which Yarn resolves its relative paths
+/// against.
+pub(super) fn translate_yarnrc_content(content: &str, dir: &Path) -> Vec<(String, String)> {
+    let Ok(mut config) =
+        aube_manifest::parse_yaml::<YarnRc>(Path::new(".yarnrc.yml"), content.into())
     else {
         return Vec::new();
     };
+    let paths = [
+        &mut config.https_ca_file_path,
+        &mut config.https_cert_file_path,
+        &mut config.https_key_file_path,
+    ];
+    let per_host = config.network_settings.values_mut().flat_map(|settings| {
+        [
+            &mut settings.https_ca_file_path,
+            &mut settings.https_cert_file_path,
+            &mut settings.https_key_file_path,
+        ]
+    });
+    for path in paths.into_iter().chain(per_host) {
+        *path = path.take().map(|path| resolve_config_path(dir, path));
+    }
     config.into_entries()
 }
 
@@ -545,8 +564,8 @@ impl YarnRc {
         // resolve for a usable identity; if either path is missing or
         // unreadable, neither is emitted (a half-identity is never valid).
         if let (Some(cert), Some(key)) = (
-            read_pem(self.https_cert_file_path.as_deref()),
-            read_pem(self.https_key_file_path.as_deref()),
+            self.https_cert_file_path.as_deref().and_then(read_pem),
+            self.https_key_file_path.as_deref().and_then(read_pem),
         ) {
             push(&mut out, "cert", cert);
             push(&mut out, "key", key);
@@ -587,8 +606,8 @@ impl YarnRc {
             // (PEM loaded from disk). Both must resolve, same as the
             // top-level pair.
             if let (Some(cert), Some(key)) = (
-                read_pem(settings.https_cert_file_path.as_deref()),
-                read_pem(settings.https_key_file_path.as_deref()),
+                settings.https_cert_file_path.as_deref().and_then(read_pem),
+                settings.https_key_file_path.as_deref().and_then(read_pem),
             ) {
                 push(&mut out, format!("//{host_key}/:cert"), cert);
                 push(&mut out, format!("//{host_key}/:key"), key);
@@ -693,35 +712,6 @@ fn parse_yarn_duration_minutes(value: &serde_json::Value) -> Option<u64> {
     }
     // Ceiling to a whole minute (a sub-minute non-zero gate must not become 0).
     Some(minutes.ceil() as u64)
-}
-
-/// Read a PEM file referenced by a Yarn `httpsCertFilePath` /
-/// `httpsKeyFilePath` setting and return its contents as the inline
-/// `cert` / `key` value the registry client consumes. Returns `None`
-/// when the path is absent, empty, or unreadable (a missing client
-/// cert/key file is non-fatal — the install proceeds without an mTLS
-/// identity rather than aborting, matching how the registry client
-/// already tolerates an invalid cert/key pair). A warning is logged so
-/// a misconfigured path is diagnosable.
-fn read_pem(path: Option<&str>) -> Option<String> {
-    let path = path.map(str::trim).filter(|p| !p.is_empty())?;
-    match std::fs::read_to_string(path) {
-        Ok(content) if !content.trim().is_empty() => Some(content),
-        Ok(_) => {
-            tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_INVALID_CLIENT_CERT,
-                "ignoring yarn mTLS cert/key path {path:?}: file is empty"
-            );
-            None
-        }
-        Err(e) => {
-            tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_INVALID_CLIENT_CERT,
-                "ignoring yarn mTLS cert/key path {path:?}: {e}"
-            );
-            None
-        }
-    }
 }
 
 /// True when a Yarn `networkSettings` host key contains a glob

@@ -9,7 +9,7 @@ use super::url::{
     is_public_npmjs_url, lookup_by_uri_prefix, normalize_registry_url, npmrc_uri_key_parts,
     package_scope, registry_uri_key,
 };
-use super::util::{non_empty, pem_value, proxy_url};
+use super::util::{non_empty, pem_value, proxy_url, read_pem};
 
 impl NpmConfig {
     /// Register default scope→registry mappings that aube ships with
@@ -555,26 +555,39 @@ impl NpmConfig {
                             );
                             entry.tls.cafile = Some(PathBuf::from(value));
                         }
-                        "cert" => {
+                        // npm reads only the file spelling, pnpm reads both.
+                        "cert" | "certfile" => {
+                            let pem = if suffix == "cert" {
+                                Some(pem_value(value))
+                            } else {
+                                read_pem(&value)
+                            };
+                            let Some(pem) = pem else { continue };
                             let entry = auth_entry_for_uri(
                                 &mut self.auth_by_uri,
                                 &mut self.scoped_auth_by_uri,
                                 &uri_key,
                                 scope,
                             );
-                            entry.tls.cert = Some(pem_value(value));
+                            entry.tls.cert = Some(pem);
                             if scope.is_none() {
                                 explicit_uri_fields.insert((uri_key, "cert"));
                             }
                         }
-                        "key" => {
+                        "key" | "keyfile" => {
+                            let pem = if suffix == "key" {
+                                Some(pem_value(value))
+                            } else {
+                                read_pem(&value)
+                            };
+                            let Some(pem) = pem else { continue };
                             let entry = auth_entry_for_uri(
                                 &mut self.auth_by_uri,
                                 &mut self.scoped_auth_by_uri,
                                 &uri_key,
                                 scope,
                             );
-                            entry.tls.key = Some(pem_value(value));
+                            entry.tls.key = Some(pem);
                             if scope.is_none() {
                                 explicit_uri_fields.insert((uri_key, "key"));
                             }
@@ -763,7 +776,14 @@ fn auth_entry_contains_env_ref(key: &str, value: &str) -> bool {
     auth_suffix(key).is_some_and(|suffix| {
         matches!(
             suffix,
-            "_authToken" | "_auth" | "username" | "_password" | "cert" | "key"
+            "_authToken"
+                | "_auth"
+                | "username"
+                | "_password"
+                | "cert"
+                | "key"
+                | "certfile"
+                | "keyfile"
         ) && (contains_env_ref(key) || contains_env_ref(value))
     })
 }

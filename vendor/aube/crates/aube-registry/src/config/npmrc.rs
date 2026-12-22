@@ -1,3 +1,4 @@
+use super::util::resolve_config_path;
 use std::path::Path;
 
 /// Parse a trusted .npmrc file into key=value pairs.
@@ -18,6 +19,10 @@ pub(super) fn parse_npmrc_untrusted(path: &Path) -> Result<Vec<(String, String)>
 
 /// Parse a .npmrc file into key=value pairs, decoded as npm decodes them
 /// ([`aube_npmrc::entries`]) and, for a trusted file, with `${VAR}` expanded.
+/// A relative certificate path comes back resolved against the file's own
+/// directory, as pnpm 11 resolves it. npm and pnpm 10 use the working directory,
+/// which finds the same file from the project root and nothing from anywhere
+/// else.
 fn parse_npmrc_inner(
     path: &Path,
     expand_env: bool,
@@ -32,8 +37,26 @@ fn parse_npmrc_inner(
                 (key, value)
             }
         })
+        .map(|(key, value)| {
+            let value = match path.parent() {
+                Some(dir) if names_certificate_file(&key) => resolve_config_path(dir, value),
+                _ => value,
+            };
+            (key, value)
+        })
         .collect();
     Ok(aube_settings::values::fold_npmrc_lists(entries))
+}
+
+/// `cafile`, for every registry, or a per-registry `//host/:cafile`,
+/// `:certfile` or `:keyfile`.
+fn names_certificate_file(key: &str) -> bool {
+    match key.rsplit_once(':') {
+        Some((uri, field)) => {
+            uri.starts_with("//") && matches!(field, "cafile" | "caFile" | "certfile" | "keyfile")
+        }
+        None => matches!(key, "cafile" | "caFile"),
+    }
 }
 
 /// Substitute `${VAR}` references with environment variable values, as the
