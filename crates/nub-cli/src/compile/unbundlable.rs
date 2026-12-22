@@ -629,6 +629,61 @@ pub fn loadable_code(root: &Path) -> Option<Vec<String>> {
     Some(code)
 }
 
+/// The code an import of `subpath` loads that [`loadable_code`] leaves out: the file
+/// itself, which can have no extension, and its neighbours in a directory a dependent
+/// does not usually enter, such as `bin/`. An empty `subpath` is the package's own entry.
+pub fn code_behind(root: &Path, subpath: &str) -> Option<Vec<String>> {
+    let manifest = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_default();
+    let mut targets = Vec::new();
+    let key = if subpath.is_empty() {
+        ".".to_string()
+    } else {
+        format!("./{subpath}")
+    };
+    let exports = manifest.get("exports");
+    let entry = exports.and_then(|exports| exports.get(&key));
+    match entry.or(exports.filter(|_| subpath.is_empty())) {
+        Some(entry) => {
+            let mut stack = vec![entry];
+            while let Some(node) = stack.pop() {
+                match node {
+                    Value::String(target) => targets.push(target.as_str()),
+                    Value::Object(map) => stack.extend(map.values()),
+                    Value::Array(items) => stack.extend(items),
+                    _ => {}
+                }
+            }
+        }
+        None if subpath.is_empty() => targets.extend(manifest["main"].as_str()),
+        None => targets.push(subpath),
+    }
+    let mut code = Vec::new();
+    for target in targets {
+        let target = target.trim_start_matches("./");
+        let file = target.rsplit('/').next().unwrap_or(target);
+        if is_unreached_file(file) || !(is_code(file) || extension(file).is_none()) {
+            continue;
+        }
+        if root.join(target).is_file() {
+            code.push(target.to_string());
+        }
+        let hidden = target
+            .match_indices('/')
+            .map(|(end, _)| &target[..end])
+            .find(|dir| {
+                let name = dir.rsplit('/').next().unwrap_or(dir);
+                UNREACHED_DIRS.iter().any(|d| d.eq_ignore_ascii_case(name))
+            });
+        if let Some(dir) = hidden {
+            collect(root, &root.join(dir), 0, &mut 0, &mut code, &mut None)?;
+        }
+    }
+    Some(code)
+}
+
 /// Walk the package, splitting what it ships into code to scan and the first
 /// asset found. Returns `None` only when the walk was truncated, which makes a
 /// truncated scan report nothing rather than a verdict from partial evidence.
