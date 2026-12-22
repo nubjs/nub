@@ -134,6 +134,7 @@ const graph = {
     [
       ["latest", "ui: workspace:*"], ["^2.0.0", "ui: workspace:*"], ["workspace:*", "ui: 9.0.0"], ["workspace:*", "ui: '-'"],
       ["latest", "app>ui: workspace:*"], ["latest", "other>ui: workspace:*"], ["latest", "ui: link:ui"],
+      ["latest", "ui: workspace:./ui"], ["latest", "ui: workspace:../ui"],
     ].map(([spec, rule]) => [`"ui": "${spec}" where overrides say ${rule}`, linked(spec, `overrides:\n  ${rule}\n`)]),
   ),
   "workspace:^1.0.0 on a sibling with no version": {

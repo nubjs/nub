@@ -2,6 +2,7 @@ use crate::{Error, ResolveTask};
 use aube_lockfile::{GitSource, LocalSource, LockedPackage, git_commits_match, git_remote_urls};
 use aube_registry::client::RegistryClient;
 use aube_util::path::{normalize_dep_path, normalize_lexical};
+use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -86,8 +87,8 @@ impl LocalManifest {
 }
 
 /// An override value as pnpm records it for a dependency of the importer at
-/// `importer_path`. A relative `file:` or `link:` path is written from the
-/// project root in an override, and from the importer in its specifier.
+/// `importer_path`. A relative `file:`, `link:` or `workspace:` path is written
+/// from the project root in an override, and from the importer in its specifier.
 pub(crate) fn importer_specifier(value: &str, importer_path: &str) -> String {
     let relative = |protocol: &str| {
         let path = Path::new(value.strip_prefix(protocol)?);
@@ -99,8 +100,19 @@ pub(crate) fn importer_specifier(value: &str, importer_path: &str) -> String {
         let path = normalize_dep_path(&path.to_string_lossy());
         Some(format!("{protocol}{path}"))
     };
+    let workspace_path = || {
+        matches!(parse_workspace_spec(value), Some(WorkspaceSpec::Path(_)))
+            .then(|| relative("workspace:"))
+            .flatten()
+            // Only a leading `.` makes it a path.
+            .map(|spec| match spec.strip_prefix("workspace:") {
+                Some(path) if !path.starts_with('.') => format!("workspace:./{path}"),
+                _ => spec,
+            })
+    };
     relative("file:")
         .or_else(|| relative("link:"))
+        .or_else(workspace_path)
         .unwrap_or_else(|| value.to_string())
 }
 
@@ -980,6 +992,8 @@ mod source_match_tests {
             ("link:./libs/x", "packages/a", "link:../../libs/x"),
             ("link:../x", "packages/a", "link:../../../x"),
             ("link:./packages/a", "packages/a", "link:."),
+            ("workspace:./ui", "app", "workspace:../ui"),
+            ("workspace:./app/ui", "app", "workspace:./ui"),
             ("file:~/x", "packages/a", "file:~/x"),
             ("^1.0.0", "packages/a", "^1.0.0"),
         ] {

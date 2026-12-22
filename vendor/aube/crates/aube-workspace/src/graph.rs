@@ -167,12 +167,25 @@ fn declared(manifest: &PackageJson, sections: Sections) -> BTreeMap<&str, &str> 
 impl Siblings<'_> {
     /// The project a dependency that `manifest`, in `dir`, declares resolves to.
     fn resolve(&self, dir: &Path, manifest: &PackageJson, name: &str, spec: &str) -> Option<usize> {
-        let from_catalog = self.from_catalog(name, spec);
+        let from_catalog = self.through_catalog(name, spec);
         match self.overridden(dir, manifest, name, spec, from_catalog.unwrap_or(spec)) {
             Some("-") => None,
             Some(value) => {
-                let root = &self.linking.overrides.root;
-                self.target(root, name, self.from_catalog(name, value)?)
+                let Overrides {
+                    selection, root, ..
+                } = &self.linking.overrides;
+                let value = self.through_catalog(name, value)?;
+                if selection.names_the_member(value)
+                    && let Some(member) = self.named(name, "*", true)
+                {
+                    return Some(member);
+                }
+                let start = if selection.starts_at_root(value) {
+                    root
+                } else {
+                    dir
+                };
+                self.target(start, name, value)
             }
             None => self.target(dir, name, from_catalog?),
         }
@@ -206,7 +219,7 @@ impl Siblings<'_> {
     }
 
     /// `spec`, or the catalog entry it refers to.
-    fn from_catalog<'s>(&'s self, name: &str, spec: &'s str) -> Option<&'s str> {
+    fn through_catalog<'s>(&'s self, name: &str, spec: &'s str) -> Option<&'s str> {
         let Some(catalog) = spec.strip_prefix("catalog:") else {
             return Some(spec);
         };
@@ -287,7 +300,7 @@ fn local_path(spec: &str) -> Option<&str> {
     (matches!(spec, "." | "..")
         || spec.starts_with("./")
         || spec.starts_with("../")
-        || Path::new(spec).is_absolute())
+        || Path::new(spec).has_root())
     .then_some(spec)
 }
 

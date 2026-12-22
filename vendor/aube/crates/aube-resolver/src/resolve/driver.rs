@@ -2704,17 +2704,30 @@ impl<'a> ResolveDriver<'a> {
                     Some((_, range)) => range,
                     None => spec,
                 };
+                let spec = if self.resolver.override_selection.names_the_member(&spec)
+                    && self.workspace_packages.contains_key(&task.name)
+                {
+                    "workspace:*".to_string()
+                } else {
+                    spec
+                };
                 tracing::trace!("override: {}@{} -> {}", task.name, task.range, spec);
                 // pnpm records the override-applied specifier for direct
                 // importer dependencies, catalog expansion included.
+                let from_root = self.resolver.override_selection.starts_at_root(&spec);
                 if task.is_root {
-                    task.lockfile_override_specifier =
-                        Some(importer_specifier(&spec, &task.importer));
+                    task.lockfile_override_specifier = Some(if from_root {
+                        importer_specifier(&spec, &task.importer)
+                    } else {
+                        spec.clone()
+                    });
                 }
                 // Overrides are declared at the project root, so a substituted
-                // `link:`/`file:` path is project-root-relative — mark the task so
-                // the local-source branch anchors it correctly.
-                task.range_from_override = is_non_registry_specifier(&spec);
+                // `link:`, `file:` or `workspace:` path is project-root-relative —
+                // mark the task so the local-source branch anchors it correctly.
+                task.range_from_override = from_root
+                    && (is_non_registry_specifier(&spec)
+                        || matches!(parse_workspace_spec(&spec), Some(WorkspaceSpec::Path(_))));
                 task.range = spec;
             }
             None => {
@@ -2885,9 +2898,10 @@ impl<'a> ResolveDriver<'a> {
     /// own manifest, not just the root's). A `workspace:` spec inside a
     /// fetched package is a publish bug — pnpm rewrites the protocol away
     /// on publish — and the path it would produce has no importer to
-    /// anchor against, so those keep failing the way they already did.
+    /// anchor against, so those keep failing the way they already did. The
+    /// path of an override starts at the project root instead.
     fn rewrite_workspace_alias(&self, task: &mut ResolveTask) -> Result<(), Error> {
-        if !task.is_root {
+        if !task.is_root && !task.range_from_override {
             return Ok(());
         }
         let (target, range) = match parse_workspace_spec(&task.range) {
