@@ -1713,22 +1713,26 @@ fn inherited_node_options_preloads_fold_into_the_chainer() {
 }
 
 /// Nub keeps the files it generates for preloads in its cache, so neither a project nor a
-/// cache it cannot write stops a run that plain Node would start.
+/// cache it cannot write stops a run that plain Node would start. From Node 22.15 on, the
+/// `.mjs` entry goes through `--import` and the `.cjs` one through `--require`; before
+/// that both go through `--import`.
 #[test]
 fn preloads_run_where_nub_cannot_write() {
     for state in [
         "a writable cache",
+        "a relative cache",
         "a cache below a file",
         "a cache it may not enter",
     ] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
-        let cache = temp.path().join("cache");
+        let mut cache = temp.path().join("cache");
         std::fs::create_dir_all(&root).unwrap();
         // A file where the directory would go: no user can create one below it, root
         // included, on any platform.
         std::fs::write(root.join("node_modules"), "").unwrap();
         match state {
+            "a relative cache" => cache = "cache".into(),
             "a cache below a file" => std::fs::write(&cache, "").unwrap(),
             #[cfg(unix)]
             "a cache it may not enter" => {
@@ -1741,17 +1745,17 @@ fn preloads_run_where_nub_cannot_write() {
             _ => {}
         }
         std::fs::write(root.join("package.json"), r#"{"name":"readonly"}"#).unwrap();
-        std::fs::write(root.join("nub.jsonc"), r#"{ "preload": ["./config.cjs"] }"#).unwrap();
-        for name in ["config", "ambient"] {
+        std::fs::write(root.join("nub.jsonc"), r#"{ "preload": ["./config.mjs"] }"#).unwrap();
+        for name in ["config.mjs", "ambient.cjs"] {
             std::fs::write(
-                root.join(format!("{name}.cjs")),
-                format!("(globalThis.order ??= []).push({name:?});\n"),
+                root.join(name),
+                format!("(globalThis.ran ??= []).push({name:?});\n"),
             )
             .unwrap();
         }
         std::fs::write(
             root.join("app.ts"),
-            "const order: string[] = (globalThis as any).order;\nconsole.log(order.join());\n",
+            "const ran: string[] = (globalThis as any).ran;\nconsole.log(ran.sort().join());\n",
         )
         .unwrap();
         let output = Command::new(nub_binary())
@@ -1767,7 +1771,7 @@ fn preloads_run_where_nub_cannot_write() {
             .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim_end(),
-            "config,ambient",
+            "ambient.cjs,config.mjs",
             "{state}: stderr={}",
             String::from_utf8_lossy(&output.stderr)
         );

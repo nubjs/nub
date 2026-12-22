@@ -3465,7 +3465,7 @@ pub fn strip_verbatim_path(path: &Path, windows: bool) -> PathBuf {
 /// that into an otherwise-`windows`-parameterized function makes the pair disagree
 /// on a Windows host and silently emit a bare `--import=/proj/pre.cjs`. Matches
 /// `Path::is_absolute` on each platform for the paths that actually reach here.
-fn is_absolute_path(spec: &str, windows: bool) -> bool {
+pub(super) fn is_absolute_path(spec: &str, windows: bool) -> bool {
     if !windows {
         return spec.starts_with('/');
     }

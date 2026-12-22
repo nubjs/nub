@@ -1882,6 +1882,10 @@ fn windows_exe(path: PathBuf) -> PathBuf {
 /// platform-correct per-user store the service account can actually write. A
 /// normal Windows user profile keeps the established `~/.cache/nub` so existing
 /// caches aren't orphaned; an explicit `XDG_CACHE_HOME` still wins everywhere.
+///
+/// Always absolute. A relative `XDG_CACHE_HOME`, as some CI jobs set, counts from the
+/// current directory, but paths below this one reach Node, which reads `--require=.cache/…`
+/// as a package, and children that start in another directory.
 pub fn cache_dir() -> Option<PathBuf> {
     cache_dir_with(
         |name| {
@@ -1893,6 +1897,7 @@ pub fn cache_dir() -> Option<PathBuf> {
             value
         },
         dirs_next::home_dir(),
+        || env::current_dir().ok(),
         cfg!(windows),
     )
 }
@@ -1904,23 +1909,27 @@ pub fn cache_dir() -> Option<PathBuf> {
 fn cache_dir_with(
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
     home: Option<PathBuf>,
+    cwd: impl FnOnce() -> Option<PathBuf>,
     windows: bool,
 ) -> Option<PathBuf> {
     let var = |name: &str| var(name).filter(|v| !v.is_empty());
-    if let Some(xdg) = var("XDG_CACHE_HOME") {
-        return Some(PathBuf::from(xdg).join("nub"));
-    }
-    if windows {
+    let root = if let Some(xdg) = var("XDG_CACHE_HOME") {
+        PathBuf::from(xdg).join("nub")
+    } else if windows {
         windows_cache_dir(
             home,
             var("LOCALAPPDATA").map(PathBuf::from),
             var("SystemRoot")
                 .or_else(|| var("windir"))
                 .map(PathBuf::from),
-        )
+        )?
     } else {
-        home.map(|h| h.join(".cache").join("nub"))
+        home?.join(".cache").join("nub")
+    };
+    if super::spawn::is_absolute_path(&root.to_string_lossy(), windows) {
+        return Some(root);
     }
+    Some(cwd()?.join(root))
 }
 
 /// nub's config root (`$XDG_CONFIG_HOME/nub` or `~/.config/nub`) — the home of
@@ -2676,7 +2685,8 @@ mod tests {
             let env = case["env"].as_object().unwrap();
             let var = |name: &str| env.get(name).map(|v| v.as_str().unwrap().into());
             let home = case["home"].as_str().map(PathBuf::from);
-            let root = cache_dir_with(var, home, windows).map(|p| {
+            let cwd = || case["cwd"].as_str().map(PathBuf::from);
+            let root = cache_dir_with(var, home, cwd, windows).map(|p| {
                 let p = p.to_string_lossy().into_owned();
                 if windows {
                     p.replace('/', "\\")
