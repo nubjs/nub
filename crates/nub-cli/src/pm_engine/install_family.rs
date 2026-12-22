@@ -1285,10 +1285,14 @@ impl ReplacedLockfiles {
         Ok(())
     }
 
+    /// A project that the imported lockfile doesn't know gets its own back.
     fn discard(mut self) {
-        for (_, aside) in std::mem::take(&mut self.0) {
+        for (target, aside) in std::mem::take(&mut self.0) {
             if let Some(aside) = aside {
-                let _ = std::fs::remove_file(aside);
+                let _ = match target.exists() {
+                    true => std::fs::remove_file(aside),
+                    false => std::fs::rename(aside, target),
+                };
             }
         }
     }
