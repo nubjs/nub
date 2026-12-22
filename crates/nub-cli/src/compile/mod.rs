@@ -39,6 +39,7 @@ pub mod bundle;
 mod closure;
 mod code_cache;
 mod external;
+mod http_import;
 mod icu;
 mod inject;
 mod inline;

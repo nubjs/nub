@@ -28,6 +28,12 @@ needsChildProcess = true;
 // #region nub:compile:worker
 needsWorker = true;
 // #endregion
+// Whether the program's static graph imports `node:http` and nothing in the payload reads
+// one of `hideFetchNames`'s names from such an import. Kept or removed like the two above.
+let importsHttp = false;
+// #region nub:compile:http
+importsHttp = true;
+// #endregion
 // Filled in by `nub compile` for a payload that can name Worker, as payload names
 // relative to this file: the generated module that loads the preamble into a
 // worker started on anything but a traced entry, and the traced entries' own
@@ -47,12 +53,13 @@ if (immutableDescriptor && existing !== null && typeof existing === "object") {
     const fields = Reflect.ownKeys(existing);
     validExisting =
       Object.isFrozen(existing) &&
-      fields.length === 5 &&
+      fields.length === 6 &&
       Object.hasOwn(existing, "createRequire") &&
       Object.hasOwn(existing, "getBuiltin") &&
       Object.hasOwn(existing, "requireArg") &&
       Object.hasOwn(existing, "needsChildProcess") &&
       Object.hasOwn(existing, "needsWorker") &&
+      Object.hasOwn(existing, "hideFetchNames") &&
       typeof existing.createRequire === "function" &&
       typeof existing.getBuiltin === "function" &&
       existing.requireArg === requireArg;
@@ -71,6 +78,17 @@ if (!validExisting) {
       ? process.getBuiltinModule.bind(process)
       : earlyRequire;
   const module_ = getBuiltin("node:module");
+  // Only where the program's own graph is what loads next, because the names come back
+  // with the next read of them, whoever makes it. The launcher marks the process it starts,
+  // and with no file to require this script is the program's own start. A worker and a
+  // child that runs another script get neither, and `--import` puts other code in between.
+  const hidesFetchNames =
+    importsHttp &&
+    (requireArg === undefined || process.env.__NUB_COMPILED_SERVE_ENTRY === "1") &&
+    !(needsWorker && !getBuiltin("node:worker_threads").isMainThread) &&
+    !process.execArgv.some((flag) => flag.startsWith("--import")) &&
+    !process.env.NODE_OPTIONS?.includes("--import");
+  if (hidesFetchNames) hideFetchNames();
   const record = Object.freeze({
     createRequire: module_.createRequire,
     getBuiltin,
@@ -81,6 +99,8 @@ if (!validExisting) {
     // the record is what lets one build-time scan drive both.
     needsChildProcess,
     needsWorker,
+    // For the preamble, which makes Node read every name again.
+    hideFetchNames: hidesFetchNames ? hideFetchNames : undefined,
   });
 
   Object.defineProperty(process, key, {
@@ -112,6 +132,24 @@ if (!validExisting) {
         return typeof file === "string" && traced.has(file);
       },
     );
+  }
+}
+
+// An import of a builtin makes Node read every property of it, once, to fill the import's
+// names. Three of `node:http`'s are getters that load Node's whole `fetch` client: 28 ms on
+// a machine where `require("node:http")` takes 3 (nodejs/node#59686). So the next read finds
+// each of them empty, and the getter puts itself back as it is read.
+function hideFetchNames() {
+  const http = process.getBuiltinModule("node:http");
+  for (const name of ["WebSocket", "CloseEvent", "MessageEvent"]) {
+    const own = Object.getOwnPropertyDescriptor(http, name);
+    if (own?.get === undefined || !own.configurable) continue;
+    Object.defineProperty(http, name, {
+      ...own,
+      get() {
+        Object.defineProperty(http, name, own);
+      },
+    });
   }
 }
 

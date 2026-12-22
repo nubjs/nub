@@ -1058,6 +1058,31 @@ fn bundle_once(
     for file in &native_files {
         prelude.note_island_usage(&file.bytes);
     }
+    // An `--external` or a computed `import()` loads code that is not here to read.
+    if opts.eager_startup && opts.external.is_empty() && dynamic_import_sites == 0 {
+        let code: BTreeMap<&str, &[u8]> = files
+            .iter()
+            .map(|file| (file.name.as_str(), file.bytes.as_slice()))
+            .collect();
+        let chunks = output
+            .assets
+            .iter()
+            .filter_map(|asset| match asset {
+                Output::Chunk(c) => Some((
+                    c.filename.as_str(),
+                    super::http_import::Chunk {
+                        code: std::str::from_utf8(code.get(c.filename.as_str())?).ok()?,
+                        imports: c.imports.iter().map(|it| it.as_str()).collect(),
+                    },
+                )),
+                Output::Asset(_) => None,
+            })
+            .collect();
+        let verbatim = native_files.iter().map(|file| file.bytes.as_slice());
+        if super::http_import::can_skip_fetch(&entry, &chunks, verbatim) {
+            prelude.skips_fetch.store(true, AtomicOrdering::Relaxed);
+        }
+    }
 
     Ok(BundleResult {
         entry,
@@ -2500,6 +2525,9 @@ struct CompilePreamble {
     /// because it is read for a different decision — see
     /// [`Self::app_computes_module_specifier`].
     app_computes_module_specifier: AtomicBool,
+    /// Whether the bootstrap keeps the `node:http` import from loading `fetch`. See
+    /// [`super::http_import`].
+    skips_fetch: AtomicBool,
     /// Whether the emitted chunk is shaped for a complete V8 code cache — see
     /// [`finish_eager_startup`]. Decided by the target Node, never by the host.
     eager: bool,
@@ -2695,6 +2723,7 @@ fn strip_unused_bootstrap_regions(
     source: &[u8],
     uses_child_process: bool,
     uses_worker: bool,
+    skips_fetch: bool,
 ) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(source) else {
         return source.to_vec();
@@ -2705,6 +2734,9 @@ fn strip_unused_bootstrap_regions(
     }
     if !uses_worker {
         drop.push("worker");
+    }
+    if !skips_fetch {
+        drop.push("http");
     }
     if drop.is_empty() {
         return source.to_vec();
@@ -2755,6 +2787,7 @@ impl CompilePreamble {
             root_support_files: Vec::new(),
             app_uses_child_process: AtomicBool::new(false),
             app_uses_worker: AtomicBool::new(false),
+            skips_fetch: AtomicBool::new(false),
             app_computes_module_specifier: AtomicBool::new(false),
             eager: false,
             util_rate_facade: true,
@@ -2829,11 +2862,16 @@ impl CompilePreamble {
         })
     }
 
-    /// Read after the graph is walked, like [`Self::root_support_files`]: both
-    /// regions stripped means the bootstrap's preload-time work is gone entirely.
+    /// Read after the graph is walked, like [`Self::root_support_files`]: every
+    /// region stripped means the bootstrap's preload-time work is gone entirely.
     fn bootstrap_optional(&self) -> bool {
-        !self.app_uses_child_process.load(AtomicOrdering::Relaxed)
-            && !self.app_uses_worker.load(AtomicOrdering::Relaxed)
+        ![
+            &self.app_uses_child_process,
+            &self.app_uses_worker,
+            &self.skips_fetch,
+        ]
+        .iter()
+        .any(|used| used.load(AtomicOrdering::Relaxed))
     }
 
     /// Whether any application module could name a builtin this compiler cannot
@@ -2857,9 +2895,10 @@ impl CompilePreamble {
     fn root_support_files(&self) -> impl Iterator<Item = BundledFile> + '_ {
         let uses_child_process = self.app_uses_child_process.load(AtomicOrdering::Relaxed);
         let uses_worker = self.app_uses_worker.load(AtomicOrdering::Relaxed);
+        let skips_fetch = self.skips_fetch.load(AtomicOrdering::Relaxed);
         self.root_support_files.iter().map(move |(name, bytes)| {
             let bytes = if name == nub_core::compile::COMPILE_BOOTSTRAP_NAME {
-                strip_unused_bootstrap_regions(bytes, uses_child_process, uses_worker)
+                strip_unused_bootstrap_regions(bytes, uses_child_process, uses_worker, skips_fetch)
             } else {
                 bytes.clone()
             };
@@ -10528,6 +10567,136 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Node's own `node:http` import, whoever patches the module and whenever, minus the
+    /// load of its `fetch` client.
+    #[test]
+    fn an_import_of_node_http_leaves_out_the_fetch_client_and_changes_nothing_else() {
+        let Some(host) = host_node_version().filter(|version| *version >= EAGER_STARTUP_FROM)
+        else {
+            return;
+        };
+        const PATCH: (&str, &str) = (
+            "patch.cjs",
+            "const http = require('node:http'); http.get = function patched() {};",
+        );
+        const LATER: (&str, &str) = (
+            "later.mjs",
+            "import { get } from 'node:http'; export const name = () => get.name;",
+        );
+        type Files = &'static [(&'static str, &'static str)];
+        let cases: &[(bool, &str, Files)] = &[
+            (
+                true,
+                "import { get, createServer as make } from 'node:http'; console.log(get.name, make.name);",
+                &[],
+            ),
+            (
+                true,
+                "import http, { METHODS } from 'http';
+                 console.log(typeof http.WebSocket, METHODS === http.METHODS, Object.keys(http).join());",
+                &[],
+            ),
+            (
+                true,
+                "import * as http from 'node:http'; import all from 'node:http';
+                 all.get = function patched() {};
+                 console.log(http.STATUS_CODES[404], http.get.name, all.get.name);",
+                &[],
+            ),
+            (
+                true,
+                "import './patch.cjs'; import http, { get } from 'node:http';
+                 const later = await import('./later.mjs');
+                 console.log(get.name, http.get.name, later.name());",
+                &[PATCH, LATER],
+            ),
+            (
+                true,
+                "import http, { get } from 'node:http'; import { syncBuiltinESMExports } from 'node:module';
+                 http.get = function patched() {}; syncBuiltinESMExports();
+                 console.log(get.name, (await import('./later.mjs')).name(), typeof http.CloseEvent);",
+                &[LATER],
+            ),
+            (
+                true,
+                "import { get } from 'node:http'; import { fork } from 'node:child_process';
+                 import { isMainThread } from 'node:worker_threads';
+                 console.log(get.name, typeof fork, isMainThread);",
+                &[],
+            ),
+            (
+                false,
+                "import { WebSocket } from 'node:http'; console.log(typeof WebSocket);",
+                &[],
+            ),
+            (
+                false,
+                "import * as http from 'node:http'; console.log(typeof http[process.argv[9] ?? 'CloseEvent']);",
+                &[],
+            ),
+            (
+                false,
+                "import * as http from 'node:http'; console.log(Object.values(http).includes(undefined));",
+                &[],
+            ),
+            (
+                false,
+                "import { get } from 'node:http';
+                 console.log(get.name, typeof (await import('node:http')).MessageEvent);",
+                &[],
+            ),
+        ];
+        for (hides, body, files) in cases {
+            let dir = fixture_dir("node-http");
+            let report =
+                "console.log(process.moduleLoadList.some((it) => it.includes('undici/undici')));";
+            let entry = dir.join("entry.mjs");
+            std::fs::write(&entry, format!("{report}\n{body}\n")).unwrap();
+            for (name, source) in *files {
+                std::fs::write(dir.join(name), source).unwrap();
+            }
+            let run = |node: &mut std::process::Command| {
+                let run = node
+                    .env_remove("NODE_OPTIONS")
+                    .output()
+                    .expect("spawn node");
+                assert!(run.status.success(), "{body}: {run:?}");
+                let printed = String::from_utf8(run.stdout).unwrap();
+                let (fetch, rest) = printed.split_once('\n').unwrap();
+                (fetch == "true", rest.to_string())
+            };
+            let (fetch_in_source, expected) = run(std::process::Command::new("node").arg(&entry));
+
+            let mut o = opts();
+            o.target_node = Some(host);
+            o.eager_startup = true;
+            let res = bundle(&entry, &o).unwrap();
+            let out = dir.join("out");
+            std::fs::create_dir_all(&out).unwrap();
+            for file in res
+                .files
+                .iter()
+                .chain(&res.root_support_files)
+                .chain(&res.support_files)
+            {
+                std::fs::write(out.join(&file.name), &file.bytes).unwrap();
+            }
+            // As the launcher starts it.
+            let bootstrap = out.join(nub_core::compile::COMPILE_BOOTSTRAP_NAME);
+            let mut node = std::process::Command::new("node");
+            if res.bootstrap_optional {
+                node.env("__NUB_COMPILED_BOOTSTRAP", &bootstrap);
+            } else {
+                node.arg("--require").arg(&bootstrap);
+            }
+            node.env("__NUB_COMPILED_SERVE_ENTRY", "1");
+            let (fetch, printed) = run(node.arg(out.join(&res.entry)));
+            assert_eq!(printed, expected, "{body}");
+            assert_eq!(fetch, fetch_in_source && !hides, "{body}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     /// The shape is off below 24 and on from it. Two different facts decide that
     /// and only the second is the gate: Node persists no code cache at all below
     /// 22.1, and on 22.x it persists one that the shape
@@ -13776,10 +13945,10 @@ after
         );
     }
 
-    /// The preload is dropped only when BOTH regions are: a payload naming either
-    /// builtin still needs the bootstrap to run before the ESM graph.
+    /// The preload is dropped only when EVERY region is: what each does has to run
+    /// before the ESM graph.
     #[test]
-    fn the_bootstrap_is_optional_only_when_the_app_graph_names_neither_builtin() {
+    fn the_bootstrap_is_optional_only_when_it_has_nothing_to_do_before_the_graph() {
         let neither = CompilePreamble::from_source(
             Path::new("/app/entry.ts"),
             PathBuf::from("/nub/runtime"),
@@ -13789,6 +13958,8 @@ after
         // The preamble's own source names every marker and must not count.
         neither.note_app_builtin_usage("/nub/runtime/worker-polyfill.mjs", "class Worker {}");
         assert!(neither.bootstrap_optional());
+        neither.skips_fetch.store(true, AtomicOrdering::Relaxed);
+        assert!(!neither.bootstrap_optional());
 
         let worker = CompilePreamble::from_source(
             Path::new("/app/entry.ts"),
@@ -13856,18 +14027,22 @@ needsChildProcess = true;
 // #region nub:compile:worker
 needsWorker = true;
 // #endregion
+// #region nub:compile:http
+importsHttp = true;
+// #endregion
 after
 ";
         let text = |v: Vec<u8>| String::from_utf8(v).expect("stripper must emit UTF-8");
 
-        let neither = text(strip_unused_bootstrap_regions(src, false, false));
+        let neither = text(strip_unused_bootstrap_regions(src, false, false, false));
         assert!(
             !neither.contains("needsChildProcess = true")
-                && !neither.contains("needsWorker = true"),
+                && !neither.contains("needsWorker = true")
+                && !neither.contains("importsHttp = true"),
             "a payload naming neither builtin must carry neither eager load"
         );
 
-        let both = text(strip_unused_bootstrap_regions(src, true, true));
+        let both = text(strip_unused_bootstrap_regions(src, true, true, true));
         assert_eq!(
             both,
             String::from_utf8(src.to_vec()).unwrap(),
@@ -13875,12 +14050,12 @@ after
         );
 
         // Independence: stripping one region must not disturb the other.
-        let cp_only = text(strip_unused_bootstrap_regions(src, true, false));
+        let cp_only = text(strip_unused_bootstrap_regions(src, true, false, false));
         assert!(
             cp_only.contains("needsChildProcess = true") && !cp_only.contains("needsWorker = true"),
             "child_process usage alone must keep only that region"
         );
-        let worker_only = text(strip_unused_bootstrap_regions(src, false, true));
+        let worker_only = text(strip_unused_bootstrap_regions(src, false, true, false));
         assert!(
             !worker_only.contains("needsChildProcess = true")
                 && worker_only.contains("needsWorker = true"),
