@@ -262,9 +262,10 @@ Hit **every** issue and PR the mechanical union above surfaces — not just the 
 Confirm the automated publish actually landed:
 
 ```bash
-gh api repos/nubjs/nub/releases/latest --jq .tag_name   # MUST print v<ver> — this endpoint IS the
-                                             # upgrade channel (nub upgrade + both installers);
-                                             # anything else means users are served an old release
+curl -sSI https://github.com/nubjs/nub/releases/latest | grep -i '^location'   # MUST end in v<ver>.
+                                             # This redirect IS the upgrade channel (nub upgrade +
+                                             # both installers); anything else means users are
+                                             # served an old release
 npm view @nubjs/nub@<ver> version            # the root package is on the registry
 npm view @nubjs/nub@<ver> dist.tarball        # sanity: published artifact exists
 gh release view v<ver> --json assets --jq '.assets[].name' | sort
@@ -339,6 +340,6 @@ A complete release has the 10 npm packages published (`@nubjs/nub`, `@nubjs/nub-
 | Blog | `site/content/blog/nub-<x>-<y>-<z>.mdx` — back-dated to `publishedAt` (direct to `main`) |
 | Tap | automatic via `bump-homebrew-tap`; verify with `gh api repos/nubjs/homebrew-tap/contents/Formula/nub.rb --jq .content \| base64 -d \| head -5` |
 | Loop | `gh issue comment <n> --body "Fixed in v<ver>: <release URL>"` (every closed issue + merged PR) |
-| Verify | `gh api repos/nubjs/nub/releases/latest --jq .tag_name` (= `v<ver>`) · `npm view @nubjs/nub@<ver> version` · `gh release view v<ver> --json assets` |
+| Verify | `curl -sSI https://github.com/nubjs/nub/releases/latest` (redirects to `v<ver>`) · `npm view @nubjs/nub@<ver> version` · `gh release view v<ver> --json assets` |
 
 Invoked via the Skill tool once a release thread's targeted fixes are all landed on `main` and CI-green.

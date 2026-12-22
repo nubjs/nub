@@ -11,8 +11,9 @@ mod phantom_hook;
 mod tarball;
 
 pub use git::{
-    codeload_cache_integrity, codeload_cache_lookup, extract_codeload_tarball, git_host_in_list,
-    git_ls_first_remote, git_ls_remote, git_resolve_ref, git_shallow_clone, git_url_host,
+    codeload_cache_integrity, codeload_cache_lookup, extract_codeload_tarball, git_clone_remote,
+    git_host_in_list, git_ls_first_remote, git_ls_remote, git_resolve_ref, git_shallow_clone,
+    git_url_host,
 };
 
 #[cfg(test)]
@@ -2356,8 +2357,9 @@ mod tests {
         let (good, sha) = fixture_repo(tmp.path(), "good", None);
         let cache = tmp.path().join("cache");
         let (dir, head) =
-            crate::git::git_shallow_clone_at(&cache, &[stale, good], &sha, false).unwrap();
+            crate::git::git_shallow_clone_at(&cache, &[stale, good.clone()], &sha, false).unwrap();
         assert_eq!(head, sha);
+        assert_eq!(git_clone_remote(&dir), Some(good));
         assert!(dir.starts_with(&cache), "{}", dir.display());
     }
 

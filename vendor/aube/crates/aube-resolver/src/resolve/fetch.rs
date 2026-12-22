@@ -59,6 +59,8 @@ pub(super) type FetchOutcome =
 pub(super) enum FetchKey {
     Full(String),
     Exact(String, String),
+    /// The manifest of one version, from the registry's endpoint for it.
+    Manifest(String, String),
 }
 
 /// Where a landed packument came from. `Primer` carries the seed's
@@ -70,6 +72,7 @@ pub(super) enum FetchSource {
     Primer { sparse: bool },
     Network,
     Exact,
+    Manifest,
 }
 
 /// Top-level TTL gate: while the binary is within the primer's TTL
@@ -116,6 +119,20 @@ impl FetchScheduler {
             .any(|key| matches!(key, FetchKey::Exact(active_name, _) if active_name == name))
     }
 
+    fn inputs(&self, name: &str, force_refresh: bool) -> FetchInputs {
+        FetchInputs {
+            name: name.to_string(),
+            client: self.client.clone(),
+            cache_dir: self.cache_dir.clone(),
+            full_cache_dir: self.full_cache_dir.clone(),
+            primer_covers_cutoff: primer_covers_cutoff(),
+            force_metadata_primer: self.force_metadata_primer,
+            sem: self.sem.clone(),
+            needs_time: self.needs_time,
+            force_refresh,
+        }
+    }
+
     /// Spawn a full fetch for `name` unless one was already scheduled.
     ///
     /// The caller is responsible for the resolver-cache gate — passing
@@ -126,18 +143,7 @@ impl FetchScheduler {
         if !self.active_fetches.insert(key.clone()) {
             return;
         }
-        let primer_covers_cutoff = primer_covers_cutoff();
-        let inputs = FetchInputs {
-            name: name.to_string(),
-            client: self.client.clone(),
-            cache_dir: self.cache_dir.clone(),
-            full_cache_dir: self.full_cache_dir.clone(),
-            primer_covers_cutoff,
-            force_metadata_primer: self.force_metadata_primer,
-            sem: self.sem.clone(),
-            needs_time: self.needs_time,
-            force_refresh,
-        };
+        let inputs = self.inputs(name, force_refresh);
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
             let result = fetch_one_packument(inputs).await;
@@ -154,22 +160,28 @@ impl FetchScheduler {
         if !self.active_fetches.insert(key.clone()) {
             return;
         }
-        let primer_covers_cutoff = primer_covers_cutoff();
-        let inputs = FetchInputs {
-            name: name.to_string(),
-            client: self.client.clone(),
-            cache_dir: self.cache_dir.clone(),
-            full_cache_dir: self.full_cache_dir.clone(),
-            primer_covers_cutoff,
-            force_metadata_primer: self.force_metadata_primer,
-            sem: self.sem.clone(),
-            needs_time: self.needs_time,
-            force_refresh: false,
-        };
+        let inputs = self.inputs(name, false);
         let version = version.to_string();
         let task_key = key.clone();
         let handle = self.in_flight.spawn(async move {
             let result = fetch_exact_optional_packument(inputs, version).await;
+            (task_key, result)
+        });
+        self.task_keys.insert(handle.id(), key);
+    }
+
+    /// Fetch what one version of `name` declares, a few KB where a full document can be
+    /// tens of MB. The primer answers first: a published manifest never changes.
+    pub(super) fn ensure_manifest_fetch(&mut self, name: &str, version: &str) {
+        let key = FetchKey::Manifest(name.to_string(), version.to_string());
+        if !self.active_fetches.insert(key.clone()) {
+            return;
+        }
+        let inputs = self.inputs(name, false);
+        let version = version.to_string();
+        let task_key = key.clone();
+        let handle = self.in_flight.spawn(async move {
+            let result = fetch_manifest(inputs, version).await;
             (task_key, result)
         });
         self.task_keys.insert(handle.id(), key);
@@ -250,6 +262,15 @@ struct FetchInputs {
     force_refresh: bool,
 }
 
+impl FetchInputs {
+    /// Whether the bundled primer may answer for this package.
+    fn uses_primer(&self) -> bool {
+        !self.force_refresh
+            && (self.force_metadata_primer || self.client.uses_default_npm_registry_for(&self.name))
+            && self.primer_covers_cutoff
+    }
+}
+
 /// Body of the per-packument fetch task spawned by the resolver.
 ///
 /// Returns the result source so callers can distinguish incomplete local
@@ -258,16 +279,17 @@ struct FetchInputs {
 /// histories — so the caller knows a range miss must trigger a live registry
 /// refetch before reporting `ERR_AUBE_NO_MATCHING_VERSION`.
 async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> {
+    let use_metadata_primer = inputs.uses_primer();
     let FetchInputs {
         name,
         client,
         cache_dir,
         full_cache_dir,
-        primer_covers_cutoff,
         force_metadata_primer,
         sem,
         needs_time,
         force_refresh,
+        ..
     } = inputs;
     let _diag_span =
         aube_util::diag::Span::new(aube_util::diag::Category::Resolver, "packument_fetch")
@@ -315,9 +337,6 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         );
         return Ok((name, packument, FetchSource::Disk, None));
     }
-    let use_metadata_primer = !force_refresh
-        && (force_metadata_primer || client.uses_default_npm_registry_for(&name))
-        && primer_covers_cutoff;
     if use_metadata_primer
         && !cached.stale
         && let Some(seed) = crate::primer::get(&name)
@@ -440,6 +459,57 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         },
     );
     Ok((name, packument, FetchSource::Network, None))
+}
+
+async fn fetch_manifest(inputs: FetchInputs, version: String) -> Result<FetchResult, Error> {
+    let name = inputs.name.clone();
+    let seeded = inputs
+        .uses_primer()
+        .then(|| crate::primer::get(&name))
+        .flatten()
+        .and_then(|seed| seed.packument().versions.remove(&version));
+    if let Some(manifest) = seeded {
+        return Ok(one_manifest(name, version, manifest));
+    }
+    let permit = inputs.sem.acquire().await;
+    let fetched = inputs
+        .client
+        .fetch_single_version_metadata(&name, &version)
+        .await;
+    match fetched {
+        Ok(manifest) => {
+            permit.record_success();
+            Ok(one_manifest(name, version, manifest))
+        }
+        Err(e) => {
+            if e.is_throttle() {
+                permit.record_throttle();
+            } else {
+                permit.record_cancelled();
+            }
+            // What the lockfile records can stand, so with no network nothing waits
+            // for the retries of the larger request.
+            if e.is_unreachable() {
+                return Err(Error::Registry(name, e.to_string()));
+            }
+            fetch_exact_optional_packument(inputs, version).await
+        }
+    }
+}
+
+fn one_manifest(
+    name: String,
+    version: String,
+    manifest: aube_registry::VersionMetadata,
+) -> FetchResult {
+    let packument = Packument {
+        name: name.clone(),
+        modified: None,
+        versions: [(version, manifest)].into(),
+        dist_tags: Default::default(),
+        time: Default::default(),
+    };
+    (name, packument, FetchSource::Manifest, None)
 }
 
 async fn fetch_exact_optional_packument(

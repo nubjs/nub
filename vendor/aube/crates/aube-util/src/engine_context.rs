@@ -254,6 +254,12 @@ pub struct EngineContext {
     /// package manager names it here.
     pub peer_hoisting: PeerHoisting,
 
+    /// Whether the lockfile takes the SSH address of a hosted Git repository
+    /// that only SSH reached, as pnpm 9 to 11 do. pnpm 12 records the HTTPS one
+    /// for every machine, for a dependency declared by its SSH address too, and
+    /// leaves SSH to Git's `insteadOf`; an embedder mirroring it sets it `false`.
+    pub records_ssh_git_remote: bool,
+
     /// Whether a run that skips the pnpmfile (`ignorePnpmfile`) leaves the
     /// lockfile's recorded `pnpmfileChecksum` standing, as pnpm 11 does. pnpm
     /// 10 compares it against no checksum, so a frozen install fails; an
@@ -588,6 +594,7 @@ impl Default for EngineContext {
             npmrc_settings_allowlist: false,
             npmrc_lossy_env: false,
             peer_hoisting: PeerHoisting::Pnpm11,
+            records_ssh_git_remote: true,
             ignored_pnpmfile_keeps_checksum: true,
             global_pnpmfile_duplicate_hashed: true,
             frozen_accepts_local_drift: false,

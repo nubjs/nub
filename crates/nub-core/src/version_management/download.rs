@@ -65,12 +65,12 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// to. `--retry-max-time` refuses that wait, but curl 8.14 to 8.23 then exit 0
 /// with nothing downloaded.
 pub fn run_curl(curl: &mut Command) -> std::io::Result<ExitStatus> {
-    // A `file://` source is a local copy (the release-asset test seam), not a
-    // download, so only a network URL meets the host guard.
-    if let Some(url) = curl
-        .get_args()
-        .filter_map(|arg| arg.to_str())
-        .find(|arg| arg.starts_with("https://") || arg.starts_with("http://"))
+    // A `file://` source is a local copy (the release-asset test seam), and `--head`
+    // brings back no body, so only a network URL without it meets the host guard.
+    let args = || curl.get_args().filter_map(|arg| arg.to_str());
+    if !args().any(|arg| arg == "--head")
+        && let Some(url) =
+            args().find(|arg| arg.starts_with("https://") || arg.starts_with("http://"))
     {
         nub_host_guard::check_code_fetch("a release asset", url).map_err(std::io::Error::other)?;
     }
