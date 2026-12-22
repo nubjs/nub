@@ -6,6 +6,7 @@
 //! place, leaving every other entry untouched.
 
 use crate::commands::npmrc::{NpmrcEdit, registry_host_key, resolve_registry, user_npmrc_path};
+use aube_registry::config::npmrc_token_key_scope;
 use miette::miette;
 
 #[derive(Debug, usage_rs::Args)]
@@ -35,24 +36,15 @@ pub async fn run(args: LogoutArgs) -> miette::Result<()> {
     }
 
     let mut edit = NpmrcEdit::load(&path)?;
-    let removed_token = match &args.scope {
-        Some(scope) => {
-            let scoped_token_prefix = format!("{host_key}:");
-            edit.remove_matching(|key| {
-                key.strip_prefix(&scoped_token_prefix)
-                    .and_then(|rest| rest.strip_suffix(":_authToken"))
-                    .is_some_and(|stored_scope| stored_scope.eq_ignore_ascii_case(scope))
-            })
-        }
-        None => {
-            let unscoped_token_key = format!("{host_key}:_authToken");
-            let scoped_token_prefix = format!("{host_key}:@");
-            edit.remove_matching(|key| {
-                key == unscoped_token_key.as_str()
-                    || (key.starts_with(&scoped_token_prefix) && key.ends_with(":_authToken"))
-            })
-        }
-    };
+    // Stored keys match the way the config reader files them, so an entry
+    // spelled `//Registry.Example.com/` or `//host:443/` goes too. Without
+    // `--scope`, every token for the registry goes, scoped ones included.
+    let removed_token = edit.remove_matching(|key| {
+        npmrc_token_key_scope(key, &host_key).is_some_and(|stored| match &args.scope {
+            Some(scope) => stored.is_some_and(|stored| stored.eq_ignore_ascii_case(scope)),
+            None => true,
+        })
+    });
     let removed_scope = match &args.scope {
         Some(scope) => edit.remove_matching(|key| {
             key.strip_suffix(":registry")

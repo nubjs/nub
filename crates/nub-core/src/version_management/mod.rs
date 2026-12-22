@@ -312,7 +312,8 @@ impl Drop for FileGuard {
 /// never leaves a half-extracted dir masquerading as a cached version. The
 /// Windows `.zip` needs random access, so it keeps download-then-extract
 /// (still with the overlapped checksum fetch). An already-installed version
-/// short-circuits with no network + no output.
+/// short-circuits with no network + no output. Processes that miss the same
+/// version together share one download (`install_lock`).
 pub(crate) fn provision_node(
     version: &NodeVersion,
     host: &HostTarget,
@@ -1117,6 +1118,15 @@ pub fn provision_node_from(
     if version_dir_has_node(&final_dir) {
         return Ok(final_dir); // cache hit — silent
     }
+    let _turn = crate::install_lock::install_turn(
+        &node_store,
+        &version.to_string(),
+        || version_dir_has_node(&final_dir),
+        || crate::install_lock::say_waiting(&format!("Node.js {version}")),
+    );
+    if version_dir_has_node(&final_dir) {
+        return Ok(final_dir); // installed by the process we waited for
+    }
 
     let art = node_artifact(version, host, mirror_base);
     // Overlapped with the tarball download below; joined at the verify gate. On
@@ -1416,6 +1426,16 @@ mod tests {
         tarball_name: String,
         tarball: Vec<u8>,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        serve_dist_after(std::time::Duration::ZERO, shasums, tarball_name, tarball)
+    }
+
+    /// [`serve_dist`] with every tarball held back for `delay`.
+    fn serve_dist_after(
+        delay: std::time::Duration,
+        shasums: String,
+        tarball_name: String,
+        tarball: Vec<u8>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1438,6 +1458,7 @@ mod tests {
                         ("200 OK", shasums.into_bytes())
                     } else if path.ends_with(&tarball_name) {
                         hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(delay);
                         ("200 OK", tarball)
                     } else {
                         ("404 Not Found", Vec::new())
@@ -1519,6 +1540,35 @@ mod tests {
         // Second call: silent cache hit, no server contact needed.
         let again = provision_node_from(&version, &h, &store, None, &base).expect("cache hit");
         assert_eq!(again, dir);
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// A task runner's first fan-out on a cold cache. The slow tarball keeps the
+    /// first download going while the other calls arrive.
+    #[test]
+    fn concurrent_first_calls_share_one_download() {
+        let h = host(NodeOs::Linux, NodeArch::X64, false);
+        let version = ver("99.99.89");
+        let name = "node-v99.99.89-linux-x64";
+        let (tarball, sha) = node_fixture_tar_xz(name);
+        let (base, hits) = serve_dist_after(
+            std::time::Duration::from_millis(500),
+            format!("{sha}  {name}.tar.xz\n"),
+            format!("{name}.tar.xz"),
+            tarball,
+        );
+        let store = std::env::temp_dir().join(format!("nub-prov-turn-{}", crate::rand_suffix()));
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let dir = provision_node_from(&version, &h, &store, None, &base).unwrap();
+                    assert!(dir.join("bin/node").is_file());
+                });
+            }
+        });
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&store);
     }
 
