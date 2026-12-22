@@ -3881,7 +3881,7 @@ fn prepare_preload_chain(
     // Node what it left is all that runs. The watch path keeps ambient entries on the
     // inherited value, so it has nothing to carry either.
     if (!runtime.folded_requires.is_empty() || !runtime.folded_imports.is_empty())
-        && (fold == FoldInherited::No || !continues_parent_invocation(node))
+        && (fold == FoldInherited::No || !continues_parent_invocation())
     {
         runtime.folded_requires.clear();
         runtime.folded_imports.clear();
@@ -4035,9 +4035,9 @@ fn prepare_preload_chain(
     )
 }
 
-fn continues_parent_invocation(node: &nub_core::node::discovery::ResolvedNode) -> bool {
+fn continues_parent_invocation() -> bool {
     nub_core::node::spawn::current_nub_binary()
-        .is_ok_and(|binary| nub_core::node::spawn::is_reentrant_launch(&binary, &node.version))
+        .is_ok_and(|binary| nub_core::node::spawn::continues_parent_launch(&binary))
 }
 
 /// Write one chainer, or `Ok(None)` when it would be empty.
@@ -7537,8 +7537,13 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
         args,
     );
     node_args.extend(runtime_v8_flags.iter().cloned());
+    // Without an ancestor Nub's preload, as in `spawn_node`: this launch adds its own.
     let sanitized_node_options = node_options.map(|existing| {
-        nub_core::node::flags::strip_unsupported_node_options(existing, &node.version)
+        let existing = match preload_path.as_deref() {
+            Some(own) => nub_core::node::spawn::drop_ancestor_preloads(existing, own),
+            None => existing.to_string(),
+        };
+        nub_core::node::flags::strip_unsupported_node_options(&existing, &node.version)
     });
 
     // In `forwarded_base` / `forwarded_explicit` order (above). `cmd` inherits

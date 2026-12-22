@@ -1313,6 +1313,97 @@ fn cjs_preload_runs_once_after_hooks_on_both_tiers() {
     }
 }
 
+/// A process below another tier's Node loads its own Nub preload alone. The outer
+/// launch's is still in the inherited `NODE_OPTIONS`, and a process that loaded both
+/// died with ERR_REQUIRE_CYCLE_MODULE.
+///
+/// A nested `nub` normally sheds what its parent added, so two routes get there: a bare
+/// `node` that resolves to the other tier (a package with a pin of its own), and a `nub`
+/// whose `__NUB_*` markers a task runner filtered out (Turborepo's strict mode).
+#[test]
+fn a_launch_below_the_other_tier_loads_one_nub_preload() {
+    let (compat, fast) = ((22, 13, 0), (22, 15, 0));
+    let (Some(compat_dir), Some(fast_dir)) = (find_node_bin_dir(compat), find_node_bin_dir(fast))
+    else {
+        eprintln!("skipping: Node 22.13.0 and 22.15.0 are not both installed");
+        return;
+    };
+    let node = |dir: &Path| dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+    let fixture = fixtures_dir().join("tier-switch");
+    let user_preload = format!("--require={}", fixture.join("user-preload.cjs").display());
+    for (outer, inner, version) in [
+        (&fast_dir, &compat_dir, "v22.13.0"),
+        (&compat_dir, &fast_dir, "v22.15.0"),
+    ] {
+        // A file launch and `nub run` each build the child's NODE_OPTIONS themselves.
+        // The outer launch folds the user's preload into its own, so it has to reach a
+        // bare `node` across the switch, once.
+        for (inner_command, node_options, user_preloads) in [
+            ("node report.ts", user_preload.as_str(), 1),
+            ("nub report.ts", "", 0),
+            ("nub run report", "", 0),
+        ] {
+            let output = Command::new(nub_binary())
+                .args(["run", "relay"])
+                .current_dir(&fixture)
+                .env("NODE_EXECUTABLE", node(outer))
+                .env("NODE_OPTIONS", node_options)
+                .env("INNER_NODE", node(inner))
+                .env("INNER_NUB", nub_binary())
+                .env("INNER_COMMAND", inner_command)
+                .output()
+                .expect("failed to spawn nub");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "`{inner_command}` on {version}: stderr={stderr}"
+            );
+            let report = stderr.lines().find(|line| line.starts_with("report:"));
+            assert_eq!(
+                report,
+                Some(
+                    format!("report:{version} nub-preloads=1 user-preloads={user_preloads}")
+                        .as_str()
+                ),
+                "`{inner_command}`: stdout={stdout} stderr={stderr}"
+            );
+        }
+    }
+
+    // `nub watch` puts its own NODE_OPTIONS together, and never exits by itself, so it
+    // gets the outer tier's preload directly.
+    let runtime = nub_core::node::spawn::find_public_preload(&nub_binary()).expect("a runtime");
+    for (inner, inherited) in [
+        (
+            compat,
+            format!("--require={}", runtime.replace(".mjs", ".cjs")),
+        ),
+        (
+            fast,
+            format!(
+                "--import={}",
+                nub_core::node::spawn::file_url_for_path(&runtime)
+            ),
+        ),
+    ] {
+        let (report, stdout) = run_nub_args_until_with_env(
+            inner,
+            "tier-switch",
+            &["watch", "report.ts"],
+            &[("NODE_OPTIONS", &inherited)],
+            "report:",
+            Duration::from_secs(30),
+            |line| line.to_string(),
+        )
+        .expect("both versions were found above");
+        assert!(
+            report.is_some_and(|line| line.contains("nub-preloads=1 user-preloads=0")),
+            "`nub watch` on {inner:?} below {inherited}: stdout={stdout}"
+        );
+    }
+}
+
 /// A configured ESM preload whose top-level `await` crosses an event-loop turn
 /// still finishes before the entry starts, on both tiers.
 ///
