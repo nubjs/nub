@@ -248,8 +248,21 @@ fn open_directory(dir: &Path) -> io::Result<File> {
 #[cfg(unix)]
 fn open_shared(dir: &Path) -> io::Result<File> {
     let handle = open_directory(dir)?;
-    handle.try_lock_shared()?;
+    lock_shared(&handle, dir)?;
     Ok(handle)
+}
+
+#[cfg(unix)]
+fn lock_shared(handle: &File, dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    handle.try_lock_shared()?;
+    // A `clean` may have moved this one away before the lock, and another start may
+    // have put a new one in its place.
+    let (held, found) = (handle.metadata()?, fs::metadata(dir)?);
+    if (held.dev(), held.ino()) != (found.dev(), found.ino()) {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -455,6 +468,18 @@ mod tests {
         drop(second);
         clean(&cache.0, &[], versions);
         assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_replaced_before_the_lock_is_not_the_one_held() {
+        let cache = Cache::new("replaced");
+        let dir = cache.entry("v-replaced", Duration::ZERO);
+        let opened = open_directory(&dir).unwrap();
+        fs::rename(&dir, cache.0.join("aside")).unwrap();
+        assert!(!is_taken(&lock_shared(&opened, &dir).unwrap_err()), "gone");
+        cache.entry("v-replaced", Duration::ZERO);
+        assert!(is_taken(&lock_shared(&opened, &dir).unwrap_err()));
     }
 
     /// A Node that outlived the Nub that started it holds nothing. Windows would move
