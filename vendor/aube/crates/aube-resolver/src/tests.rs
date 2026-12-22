@@ -7144,6 +7144,45 @@ async fn a_local_packages_dependency_on_a_member_lands_on_the_member() {
     );
 }
 
+// `bun install --frozen-lockfile` links the commands the lockfile has, not the
+// ones in the package.
+#[tokio::test]
+async fn a_local_packages_commands_are_recorded() {
+    let project = tempfile::tempdir().unwrap();
+    let mut root = PackageJson::default();
+    for (name, manifest) in [
+        ("one", r#"{"name":"@acme/tool","bin":"cli.js"}"#),
+        ("two", r#"{"name":"two","bin":{"a":"a.js","b":"b.js"}}"#),
+    ] {
+        let vendored = project.path().join(name);
+        std::fs::create_dir_all(&vendored).unwrap();
+        std::fs::write(vendored.join("package.json"), manifest).unwrap();
+        let spec = format!("file:./{name}");
+        root.dependencies.insert(name.to_string(), spec);
+    }
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client).with_project_root(project.path().to_path_buf());
+    let graph = resolver.resolve(&root, None).await.unwrap();
+
+    let commands: BTreeMap<&str, Vec<(&str, &str)>> = graph
+        .packages
+        .values()
+        .map(|pkg| {
+            let bin = pkg.bin.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+            (pkg.name.as_str(), bin.collect())
+        })
+        .collect();
+    assert_eq!(
+        commands,
+        BTreeMap::from([
+            ("one", vec![("tool", "cli.js")]),
+            ("two", vec![("a", "a.js"), ("b", "b.js")]),
+        ])
+    );
+}
+
 // bun and yarn name a workspace member by DIRECTORY (`workspace:<dir>`).
 // A member at a TOP-LEVEL directory yields a tail with no separator, so a
 // lexical path test reads it as a version range, finds it satisfies
