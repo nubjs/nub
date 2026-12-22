@@ -16,6 +16,7 @@
 
 use super::package_query::NamePatterns;
 use super::{DepFilter, make_client, packument_cache_dir, packument_full_cache_dir};
+use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, DirectDep, dep_type_label};
 use aube_registry::Packument;
 use miette::{Context, IntoDiagnostic};
@@ -497,7 +498,9 @@ async fn run_project(
     // The project's own settings over those of its workspace.
     let (ignored, gate) = super::with_settings_ctx(dir, |ctx| {
         (
-            super::update::ignored_update_dependencies_from_ctx(ctx, manifest),
+            PackageNameMatcher::new(super::update::ignored_update_dependencies_from_ctx(
+                ctx, manifest,
+            )),
             super::install::resolve_minimum_release_age(ctx, None),
         )
     });
@@ -505,7 +508,7 @@ async fn run_project(
     let deps = graph.importers.get(&path).map_or(&[][..], Vec::as_slice);
     let deps: Vec<DirectDep> = direct_manifest_deps(deps, manifest)
         .into_iter()
-        .filter(|dep| !ignored.contains(&dep.name))
+        .filter(|dep| !ignored.matches(&dep.name))
         .cloned()
         .collect();
     run_graph(dir, args, graph, &deps, importer, gate.as_ref())

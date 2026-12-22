@@ -2230,11 +2230,11 @@ Rewrites `package.json` specifiers to match the newly resolved versions (the reg
     }
     flag "-P --prod --production" help="Update only production dependencies." conflicts=--dev
     flag "-w --workspace" help="Update dependencies in the current workspace package."
-    flag --depth help="Dependency traversal depth." {
+    flag --depth help="How far below the project to update." {
         long_help #"""
-Dependency traversal depth.
+How far below the project to update.
 
-Parsed for pnpm compatibility but ignored: aube only ever refreshes direct deps (pnpm's `--depth 0` default). Setting the flag emits a one-line warning pointing at `rm aube-lock.yaml && aube install` for the `--depth Infinity` case.
+`0` updates direct dependencies alone, `1` theirs as well, and so on. The default, `Infinity`, updates the whole tree.
 """#
         arg <DEPTH>
     }

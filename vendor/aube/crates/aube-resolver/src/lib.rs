@@ -117,6 +117,11 @@ pub(crate) use aube_util::collections::FxSet as FxHashSet;
 pub type LinkedManifestReader =
     std::sync::Arc<dyn Fn(&std::path::Path) -> Option<aube_manifest::PackageJson> + Send + Sync>;
 
+/// Whether an update may move a dependency off its locked version, given its
+/// name and the `(name, version)` frames above it, outermost first and none for
+/// a direct dependency. See [`Resolver::with_unlocked`].
+pub type Unlocked = std::sync::Arc<dyn Fn(&str, &[(String, String)]) -> bool + Send + Sync>;
+
 /// BFS dependency resolver.
 pub struct Resolver {
     client: Arc<RegistryClient>,
@@ -234,6 +239,8 @@ pub struct Resolver {
     linked_directories: BTreeSet<String>,
     /// See [`Resolver::with_linked_manifest_reader`].
     linked_manifest_reader: Option<LinkedManifestReader>,
+    /// See [`Resolver::with_unlocked`].
+    unlocked: BTreeMap<String, Unlocked>,
     /// Each workspace member's name and directory. An npm root links a
     /// member's name to the member, whatever section declares it and with
     /// whatever specifier. Set by each resolve from its importers and

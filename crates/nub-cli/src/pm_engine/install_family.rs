@@ -66,10 +66,6 @@
 //!   engine entry.) Approximations vs upstream: no project-file lock during
 //!   the write (`take_project_lock` is crate-private; the write itself is
 //!   atomic), and the manifest root is a bounded package.json walk-up.
-//! - **`update --depth` is intercepted** (cleared before dispatch, nub-side
-//!   warning emitted): the engine's own warning names aube and
-//!   `aube-lock.yaml` via a raw `eprintln!` the presentation layer can't
-//!   reach.
 //! - **`dlx` with no command / leading `--help`** renders nub-side help: the
 //!   engine's internal help path prints aube's own CLI help (the trailing
 //!   var-arg swallows `--help` before the parser can settle it).
@@ -720,16 +716,7 @@ fn run_remove(typed: &str, args: &[String]) -> Result<i32> {
 }
 
 fn run_update(typed: &str, args: &[String]) -> Result<i32> {
-    let (globals, mut verb) = parse_or_return!(UpdateCli, typed, args);
-    // Intercept `--depth` (engine parity no-op): the engine's own warning
-    // names aube + aube-lock.yaml via a raw eprintln the rewrite can't
-    // reach. Same semantics, nub's wording.
-    if let Some(depth) = verb.depth.take() {
-        present::warn(&format!(
-            "warn: --depth {depth} is ignored; nub only refreshes direct deps. \
-             For a full refresh, delete the lockfile and run `nub install`."
-        ));
-    }
+    let (globals, verb) = parse_or_return!(UpdateCli, typed, args);
     // Same ordering requirement as `run_install` / `run_add`.
     if verb.pnpmfile.is_some() || verb.global_pnpmfile.is_some() || verb.ignore_pnpmfile.is_some() {
         super::note_explicit_pnpmfile_choice();

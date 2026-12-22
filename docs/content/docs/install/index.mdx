@@ -124,11 +124,14 @@ nub remove -w <pkg>        # remove from the workspace root
 
 ### `nub update`
 
-Re-resolves dependencies within their ranges and raises each `^`/`~` range to the version it resolved. With `--latest`, it rewrites ranges to the newest release. A `catalog:` dependency's range is rewritten in the catalog that defines it, so every project using that entry moves together:
+Re-resolves direct and indirect dependencies within their ranges and raises each direct `^`/`~` range to the version it resolved. With `--latest`, it rewrites ranges to the newest release. A `catalog:` dependency's range is rewritten in the catalog that defines it, so every project using that entry moves together:
 
 ```bash
 nub update                 # up — refresh all deps within range
-nub update <pkg>           # update a single dependency
+nub update --depth 0       # direct dependencies in package.json only
+nub update <pkg>           # update one dependency (direct or indirect)
+nub update '@types/*'      # match packages by glob
+nub update '!webpack'      # update everything except webpack
 nub update <pkg>@<version> # pin one dep, keeping its ^/~ operator
 nub update <pkg>@<tag>     # move one dep to a dist-tag, exact
 nub update -i              # --interactive: pick each package's target

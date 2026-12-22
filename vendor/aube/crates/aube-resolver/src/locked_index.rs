@@ -185,6 +185,11 @@ impl<'a> LockedIndex<'a> {
             .find(|p| version_satisfies(&p.version, range))
     }
 
+    /// Whether the lockfile has `name` at `version`.
+    pub fn holds(&self, name: &str, version: &str) -> bool {
+        self.bucket(name).iter().any(|p| p.version == version)
+    }
+
     /// The specifier behind a hashed local edge (`file+<hash>`, `link+<hash>`),
     /// which is what a reused parent's edge has to be to re-resolve. `None` for
     /// any edge that does not land on a local package.

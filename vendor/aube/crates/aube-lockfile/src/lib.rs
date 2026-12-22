@@ -1600,6 +1600,18 @@ impl LockfileGraph {
             .collect()
     }
 
+    /// Every package reachable from `roots` (dep paths), themselves included.
+    pub fn reached_from<'a>(
+        &'a self,
+        roots: impl IntoIterator<Item = &'a str>,
+    ) -> impl Iterator<Item = &'a LockedPackage> {
+        let reached = self.transitive_closure(roots);
+        self.packages
+            .iter()
+            .filter(move |(dep_path, _)| reached.contains(*dep_path))
+            .map(|(_, pkg)| pkg)
+    }
+
     /// The graph restricted to what some importer reaches. A lockfile can still
     /// carry an entry nothing requests; Yarn 1 and pnpm install none, and the
     /// install drops it through [`Self::retain_reached`], the same walk.

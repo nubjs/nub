@@ -1,15 +1,22 @@
 use super::install;
 use super::specifier;
 use super::update_picker;
+use aube_linker::PackageNameMatcher;
+use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph};
+use aube_manifest::PackageJson;
+use aube_workspace::selector::glob_match;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 struct CatalogUpdateTarget {
     manifest_key: String,
     catalog: String,
     original_range: String,
+    /// The range the command names, where it names one.
+    wanted: Option<String>,
     source: super::CatalogSource,
 }
 
@@ -61,13 +68,10 @@ pub struct UpdateArgs {
     /// Update dependencies in the current workspace package.
     #[usage(short = 'w', long)]
     pub workspace: bool,
-    /// Dependency traversal depth.
+    /// How far below the project to update.
     ///
-    /// Parsed for pnpm compatibility but ignored: aube only ever
-    /// refreshes direct deps (pnpm's `--depth 0` default). Setting
-    /// the flag emits a one-line warning pointing at
-    /// `rm aube-lock.yaml && aube install` for the
-    /// `--depth Infinity` case.
+    /// `0` updates direct dependencies alone, `1` theirs as well, and so
+    /// on. The default, `Infinity`, updates the whole tree.
     #[usage(long)]
     pub depth: Option<String>,
     /// Add a global pnpmfile that runs before the local one.
@@ -163,14 +167,13 @@ pub async fn run(
     args: UpdateArgs,
     filter: aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<Option<i32>> {
-    run_inner(args, filter, true, None).await
+    run_inner(args, filter, None).await
 }
 
 async fn run_inner(
     args: UpdateArgs,
     mut filter: aube_workspace::selector::EffectiveFilter,
-    chain_install: bool,
-    mut recursive_catalog_choices: Option<&mut RecursiveCatalogChoices>,
+    recursive: Option<&mut RecursiveCatalogChoices>,
 ) -> miette::Result<Option<i32>> {
     if args.lockfile_only && args.lockfile.frozen_lockfile {
         return Err(miette::miette!(
@@ -180,18 +183,7 @@ async fn run_inner(
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
-    if let Some(depth) = args.depth.as_deref() {
-        // pnpm's `--depth Infinity` is the only useful value; the
-        // intermediate ones (`--depth 1`, `--depth 2`) have semantics
-        // that even pnpm users get tripped up on. aube only refreshes
-        // direct deps, so the flag is a no-op — warn once with the
-        // workaround for the genuine refresh-transitives case.
-        eprintln!(
-            "warn: --depth {depth} is ignored; aube only refreshes direct deps. \
-             For a full refresh, run `rm aube-lock.yaml && {}`.",
-            aube_util::cmd("install")
-        );
-    }
+    let depth = parse_depth(args.depth.as_deref())?;
     if args.global {
         return run_global(args).await;
     }
@@ -205,48 +197,6 @@ async fn run_inner(
         return run_filtered(args, &filter).await;
     }
     reject_unsupported_pkg_specs(&args.packages)?;
-    // Parse `<pkg>@<spec>` arg syntax into a per-key target spec. A
-    // concrete version or range (`foo@3.0.1`, `foo@~2`) pins the named
-    // entry to that spec (`pnpm update foo@3.0.1`); a dist-tag
-    // (`foo@latest`, `foo@beta`) is the bump-past-range case. Both are
-    // honored by injecting the spec as the resolver range for that key
-    // below. Version/range args and `@latest` then glue the manifest's
-    // existing operator back onto the resolved version — `^3.0.0` +
-    // `foo@3.0.1` yields `^3.0.1`, matching pnpm (the arg's own operator,
-    // if any, is discarded) — while a non-`latest` dist-tag writes an
-    // exact pin (see the rewrite loop). The `latest` dist-tag is just one
-    // possible spec value; the separate `--latest` FLAG (`args.latest`,
-    // whole-project scope) keeps its own `preserve_pin` downgrade guard
-    // below.
-    let mut explicit_specs: BTreeMap<String, String> = BTreeMap::new();
-    let parsed_packages: Vec<String> = args
-        .packages
-        .iter()
-        .map(|raw| {
-            let (name, spec) = split_pkg_arg(raw);
-            // A concrete `<spec>` pins the entry; an empty spec (`foo@`)
-            // is pnpm's bare in-range update, so leave it unmapped and it
-            // flows the same path as bare `foo`.
-            if let Some(s) = spec
-                && !s.is_empty()
-            {
-                explicit_specs.insert(name.to_string(), s.to_string());
-            }
-            name.to_string()
-        })
-        .collect();
-    let packages = &parsed_packages[..];
-    let latest = args.latest;
-    let no_save = args.no_save;
-    // `--latest` flag triggers manifest rewrites for every direct dep; an
-    // explicit `<pkg>@<spec>` triggers it only for that one entry. The
-    // combined per-key predicate (`should_rewrite_key`) and the rewrite
-    // eligibility flags are derived AFTER the interactive picker below, so
-    // a rich-picker "latest" pick can join `explicit_specs` first.
-    // The rich tri-state picker (embedder-gated) replaces both the
-    // pre-selected multiselect and the `--latest` flag's global reach in
-    // interactive mode; see `pick_update_rich`.
-    let rich_picker = args.interactive && aube_util::embedder().rich_update_picker;
     let mut cwd = crate::dirs::project_root()?;
     // `-w/--workspace-root`: act on the workspace root manifest
     // regardless of which sub-package the user ran from. Mirrors
@@ -268,1015 +218,19 @@ async fn run_inner(
             install::run_root_preinstall(scripts, &cwd, args.lockfile_only, "update").await?;
         }
     }
-    let manifest_path = cwd.join("package.json");
-
-    let mut manifest = aube_manifest::PackageJson::from_path(&manifest_path)
+    let manifest = aube_manifest::PackageJson::from_path(&cwd.join("package.json"))
         .map_err(miette::Report::new)
         .wrap_err("failed to read package.json")?;
-    let UpdateSettings {
-        ignored: ignored_updates,
-        rewrites_specifier: rewrites_specifier_setting,
-    } = resolve_update_settings(&cwd, &manifest);
-    // Read the lockfile from the project, or fall back to the shared
-    // workspace-root one when the project doesn't have its own (the
-    // common shape after a fresh `aube install` from the workspace
-    // root). This is what unblocks `aube update -r <indirect>@latest`
-    // — the indirect's snapshot lives in the shared lockfile, not in
-    // each project's directory, and without the fallback the
-    // indirect-arg validation below would reject it.
-    let existing = aube_lockfile::parse_lockfile(&cwd, &manifest)
-        .ok()
-        .or_else(|| {
-            super::find_workspace_root(&cwd)
-                .ok()
-                .filter(|ws| ws.as_path() != cwd.as_path())
-                .and_then(|ws| aube_lockfile::parse_lockfile(&ws, &manifest).ok())
-        });
-    // Importer keys to try when looking up a direct dep in `existing`.
-    // Order matters: try the cwd's own importer first, then fall through
-    // to `"."`.
-    //
-    // In shared-workspace mode, `existing` came from the workspace-root
-    // lockfile and carries BOTH the root's `"."` importer (the root
-    // manifest's own deps) and the sub-package's importer key
-    // (`./packages/foo` etc.) — distinct entries that may share dep
-    // names. Trying `"."` first would cross-resolve any shared name
-    // (e.g. the root and the sub-package both depend on `typescript`)
-    // to the ROOT's locked version, which is wrong for the sub-package
-    // pass and would feed the wrong "current" into the picker, the
-    // post-resolve report, and the `preserve_pin` guard.
-    //
-    // For the standalone-project and workspace-root cases, `cwd_importer`
-    // resolves to `"."` so the second slot is dropped — the lookup is
-    // single-importer and unambiguous.
-    //
-    // For the sub-package-with-its-own-lockfile case (no shared
-    // lockfile), `existing` only has `"."` — `cwd_importer` simply
-    // misses and the fall-through to `"."` returns the right entry.
-    //
-    // `lookup_pkg` walks the list in order and returns `None` when no
-    // candidate importer carries a DirectDep for the key — there is no
-    // name-scan fallback (see the function's doc comment).
-    let cwd_importer = match crate::dirs::find_workspace_root(&cwd) {
-        Some(ws) if ws.as_path() != cwd.as_path() => {
-            super::workspace_importer_path(&ws, &cwd).unwrap_or_else(|_| ".".to_string())
-        }
-        _ => ".".to_string(),
+    let root = match crate::dirs::find_workspace_root(&cwd) {
+        Some(ws) if ws != cwd && resolve_shared_workspace_lockfile(&ws) => ws,
+        _ => cwd.clone(),
     };
-    let existing_importers: Vec<&str> = if cwd_importer == "." {
-        vec!["."]
-    } else {
-        vec![cwd_importer.as_str(), "."]
-    };
-
-    // The directory of the lockfile this update writes, and the project's key in it.
-    let (resolve_root, resolve_importer) = match crate::dirs::find_workspace_root(&cwd) {
-        Some(ws) if ws.as_path() != cwd.as_path() && resolve_shared_workspace_lockfile(&ws) => {
-            // `?`, not `.ok()`: the write side runs this same computation
-            // with `?` after `package.json` has already been rewritten, so
-            // swallowing a failure here only defers the abort to a point
-            // where the manifest is updated and no lockfile was written.
-            let importer = super::workspace_importer_path(&ws, &cwd)?;
-            (ws, importer)
-        }
-        _ => (cwd.clone(), ".".to_string()),
-    };
-    let lockfile_kind = super::lockfile_kind_for_write(&resolve_root)?;
-
-    // A name in several sections counts once, as the declaration whose range the
-    // resolver goes by: that one is read and rewritten.
-    let precedence = aube_lockfile::SectionPrecedence::of(lockfile_kind);
-    let (ws_config, _) = aube_manifest::workspace::load_both(&cwd).unwrap_or_default();
-    let ignored_optional =
-        aube_manifest::effective_ignored_optional_dependencies(&manifest, &ws_config);
-    let declared = |importer: &str, manifest: &aube_manifest::PackageJson| {
-        let precedence = precedence.for_importer(importer);
-        aube_lockfile::declared_dependencies(manifest, &ignored_optional, precedence, |_| false)
-            .map(|(name, range, section)| {
-                let section = aube_lockfile::range_section(manifest, precedence, name, section);
-                (name.clone(), (range.clone(), section))
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    let declarations = declared(&resolve_importer, &manifest);
-    // `--prod`, `--dev` and `--no-optional` say which names to update, by any
-    // section that lists them, as in pnpm.
-    let included = |name: &String| {
-        [
-            (!args.dev, &manifest.dependencies),
-            (!args.prod, &manifest.dev_dependencies),
-            (
-                !args.dev && !args.no_optional,
-                &manifest.optional_dependencies,
-            ),
-        ]
-        .iter()
-        .any(|(included, section)| *included && section.contains_key(name))
-    };
-    // Snapshot of every direct dep as (manifest key, specifier). Owned strings so
-    // we can hold this across mutations of `manifest`.
-    let all_specifiers: BTreeMap<String, String> = declarations
-        .iter()
-        .filter(|(name, _)| included(name))
-        .map(|(name, (range, _))| (name.clone(), range.clone()))
-        .collect();
-    // Set of every direct manifest key, ignoring `--prod`/`--dev`/
-    // `--no-optional` filters. Used below to distinguish "flag-excluded
-    // direct dep" from "truly indirect dep" — without this, a devDep
-    // named under `--prod` would miss `all_specifiers`, fall through to
-    // the indirect-dep branch, pass `in_graph` (the lockfile carries
-    // every dep regardless of bucket), and get silently re-resolved.
-    let all_direct_keys: BTreeSet<&str> = manifest
-        .dependencies
-        .keys()
-        .chain(manifest.dev_dependencies.keys())
-        .chain(manifest.optional_dependencies.keys())
-        .map(String::as_str)
-        .collect();
-
-    // The package each one installs and in what range, by its own spec or its catalog
-    // entry's.
-    let mut workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
-    let (real_names, ranges): (BTreeMap<String, String>, BTreeMap<String, String>) = all_specifiers
-        .iter()
-        .map(|(key, spec)| {
-            let entry = catalog_name_from_spec(spec)
-                .and_then(|catalog| workspace_catalogs.get(catalog)?.get(key));
-            let spec = entry.unwrap_or(spec);
-            let real_name = specifier::real_name(key, spec).to_string();
-            let range = specifier::range_of(spec).to_string();
-            ((key.clone(), real_name), (key.clone(), range))
-        })
-        .unzip();
-
-    // Determine which packages to update.
-    //
-    // Args split into direct (in package.json) vs indirect (only in the
-    // lockfile). pnpm allows `pnpm update <indirect-pkg>` to refresh a
-    // transitive dep without touching package.json — match that. Direct
-    // args land in `manifest_keys_to_update` and drive the rewrite path;
-    // indirect args go into `indirect_arg_names` and are filtered from
-    // the locked snapshot below so the resolver picks them fresh.
-    let update_all = packages.is_empty();
-    let mut indirect_arg_names: BTreeSet<String> = BTreeSet::new();
-    if !update_all {
-        for name in packages {
-            if all_specifiers.contains_key(name.as_str()) {
-                if ignored_updates.contains(name.as_str()) {
-                    return Err(miette!(
-                        "package '{name}' is ignored by update.ignoreDeps \
-                         (or legacy updateConfig.ignoreDependencies)"
-                    ));
-                }
-                continue;
-            }
-            // Direct dep excluded by `--prod`/`--dev`/`--no-optional`.
-            // Match the pre-indirect-support behavior so the flag
-            // mismatch is visible — otherwise the dep would slip into
-            // the indirect path below and silently re-resolve.
-            if all_direct_keys.contains(name.as_str()) {
-                if !declarations.contains_key(name) {
-                    continue; // only declared as an ignored optional dependency
-                }
-                return Err(miette!("package '{name}' is not a dependency"));
-            }
-            // Indirect dep: must exist in this project's own part of the
-            // lockfile graph (either as its own name or as the real-name of
-            // an aliased entry). A shared workspace lockfile also carries
-            // every other member's tree; a name found only there is not a
-            // dependency of this project (nubjs/nub#1001).
-            let in_graph = existing
-                .as_ref()
-                .is_some_and(|g| importer_package_names(g, &cwd_importer).contains(name.as_str()));
-            if !in_graph {
-                let declared_by = existing
-                    .as_ref()
-                    .map(|g| {
-                        importers_declaring(
-                            g,
-                            name,
-                            &cwd_importer,
-                            &crate::dirs::find_workspace_root(&cwd).unwrap_or_else(|| cwd.clone()),
-                        )
-                    })
-                    .unwrap_or_default();
-                if let Some(member) = declared_by.first() {
-                    return Err(miette!(
-                        help = format!(
-                            "run `{prog} --filter {member} update {name}`, or `{prog} update -r {name}` to update it in every project that declares it",
-                            prog = aube_util::prog()
-                        ),
-                        "package '{name}' is not a dependency of this project (declared by {})",
-                        declared_by.join(", ")
-                    ));
-                }
-                return Err(miette!("package '{name}' is not a dependency"));
-            }
-            if ignored_updates.contains(name.as_str()) {
-                return Err(miette!(
-                    "package '{name}' is ignored by update.ignoreDeps \
-                     (or legacy updateConfig.ignoreDependencies)"
-                ));
-            }
-            indirect_arg_names.insert(name.clone());
-        }
+    let update = Update::at(root, &args, depth, args.pnpmfile_flags().anchored(&cwd))?;
+    match update.plan(&cwd, manifest, recursive).await? {
+        Planned::Update(project) => update.apply(vec![*project]).await?,
+        Planned::Nothing => return Ok(None),
+        Planned::Cancelled => return Ok(Some(130)),
     }
-    let mut manifest_keys_to_update: Vec<String> = if update_all {
-        all_specifiers
-            .keys()
-            .filter(|name| !ignored_updates.contains(name.as_str()))
-            .cloned()
-            .collect()
-    } else {
-        packages
-            .iter()
-            .filter(|p| all_specifiers.contains_key(p.as_str()))
-            .filter(|p| {
-                if ignored_updates.contains(p.as_str()) {
-                    tracing::info!(
-                        "skipping {p} (update.ignoreDeps or legacy updateConfig.ignoreDependencies)"
-                    );
-                    false
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect()
-    };
-    // `--latest`: pre-compute the set of direct deps that should NOT be
-    // rewritten because the user is already on a version newer than the
-    // registry's `latest` dist-tag. Mirrors pnpm's regression guard from
-    // #7436 — a user pinned at `"3.0.0-rc.0"` while latest=`2.0.0`
-    // shouldn't be silently downgraded by `update --latest`.
-    //
-    // Two version sources feed this check:
-    //   - The manifest spec (`exact_pin_version`) — picks up exact
-    //     prerelease pins even when no lockfile exists yet.
-    //   - The LOCKED version from `existing` — picks up caret/tilde
-    //     prerelease ranges (e.g. `"^3.0.0-rc.1"`) and dist-tag
-    //     specifiers (`"next"`) that resolved to a version above the
-    //     registry's current `latest`. Discussion #623: caret-prefix
-    //     prereleases were getting downgraded because `exact_pin_version`
-    //     only recognized bare exact pins.
-    //
-    // Only applied to bulk updates (no positional args). When the user
-    // explicitly names a package — `aube update --latest <pkg>` or
-    // `aube update <pkg>@latest` — they're opting in to whatever the
-    // registry's `latest` says, even when that downgrades a prerelease
-    // (matching pnpm's behavior for `pnpm update <pkg>@latest`).
-    //
-    // Computed BEFORE the interactive picker so preserve-pin entries are
-    // hidden from the picker — otherwise the picker would surface a
-    // phantom downgrade row that the post-picker rewrite path then
-    // ignores.
-    //
-    // Skipped in rich-picker mode: the tri-state picker applies the same
-    // downgrade guard per-cell (`update_picker::build_row` drops a `latest`
-    // cell at-or-below `current`), so a "latest" pick can never name a
-    // preserve-pin key and the pre-fetch here would be a redundant network
-    // round.
-    //
-    // NOT gated on `update_all`: `update <pkg> --latest` and `update
-    // <pkg>@latest` reach the same widened range and downgrade identically, so
-    // scoping the guard to whole-project `--latest` left two of the three
-    // latest-targeting paths unprotected.
-    let preserve_pin: BTreeSet<String> = if (latest || !explicit_specs.is_empty()) && !rich_picker {
-        let client = std::sync::Arc::new(super::make_client(&cwd));
-        // The release-age window is checked against per-version publish times,
-        // which the abbreviated packument does not carry — so a project with a
-        // window in effect needs the full document here, exactly as `outdated`
-        // does. `None` means no window and the age arm below is skipped.
-        let age_gate = super::outdated::age_gate_for(&cwd);
-        let full_cache_dir = super::packument_full_cache_dir_for_cwd(&cwd);
-        let mut handles = Vec::new();
-        for key in &manifest_keys_to_update {
-            let original = all_specifiers.get(key).map(String::as_str).unwrap_or("");
-            if keeps_source(original, explicit_specs.contains_key(key)) {
-                continue;
-            }
-            let real_name = real_names[key].clone();
-            // Candidate "current" versions to compare against the registry
-            // `latest`: the manifest pin (if exact) and the locked version
-            // (if any). Either tipping above latest is enough to preserve.
-            let manifest_pin =
-                exact_pin_version(original).and_then(|p| node_semver::Version::parse(p).ok());
-            let locked_pin = existing
-                .as_ref()
-                .and_then(|g| lookup_pkg(g, &existing_importers, key))
-                .and_then(|p| node_semver::Version::parse(&p.version).ok());
-            if manifest_pin.is_none() && locked_pin.is_none() {
-                continue;
-            }
-            // Only a `latest`-derived target belongs in this guard at all. An
-            // explicit `<pkg>@<version>` is a deliberate pin the user typed —
-            // downgrade included — and must resolve as typed.
-            //
-            // This SKIPS the key rather than just gating the age arm: both
-            // guards here are latest-derived, so letting an explicit target
-            // reach the prerelease arm would preserve the pin and silently
-            // ignore the version asked for. Broadening the outer condition to
-            // cover `<pkg>@latest` is what first exposed a key with an
-            // explicit spec to this block.
-            let targets_latest = explicit_specs
-                .get(key)
-                .map_or(latest, |spec| spec == "latest");
-            if !targets_latest {
-                continue;
-            }
-            let key_owned = key.clone();
-            let client = client.clone();
-            let age_gate = age_gate.clone();
-            let full_cache_dir = full_cache_dir.clone();
-            handles.push(tokio::spawn(async move {
-                // A fetch failure here would silently fall through to the
-                // rewrite path and downgrade the prerelease pin — exactly
-                // what this guard is supposed to prevent. Surface the
-                // underlying error via tracing so the user can spot a
-                // transient registry failure that broke the guard, then
-                // continue with the resolver path (which has its own
-                // retry/cache semantics and may still succeed).
-                let want_time = age_gate.is_some();
-                let fetched = if want_time {
-                    client
-                        .fetch_packument_with_time_cached(&real_name, &full_cache_dir)
-                        .await
-                } else {
-                    client.fetch_packument(&real_name).await
-                };
-                let packument = match fetched {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!(
-                            code = aube_codes::warnings::WARN_AUBE_PRERELEASE_CHECK_SKIPPED,
-                            "skipping prerelease-preservation check for {real_name}: {e}"
-                        );
-                        return None;
-                    }
-                };
-                let latest_v = packument.dist_tags.get("latest")?;
-                let Ok(parsed_latest) = node_semver::Version::parse(latest_v) else {
-                    tracing::warn!(
-                        code = aube_codes::warnings::WARN_AUBE_PRERELEASE_CHECK_SKIPPED,
-                        "skipping prerelease-preservation check for {real_name}: \
-                         registry returned non-semver latest dist-tag {latest_v:?}"
-                    );
-                    return None;
-                };
-                let above_latest =
-                    pin_outranks(manifest_pin.as_ref(), locked_pin.as_ref(), &parsed_latest);
-
-                // A blocked `latest` tag widens to `<=<tag>` and the scan walks
-                // DOWNWARD for a release old enough to clear the window (#681).
-                // With a window wider than the installed version's own age that
-                // lands BELOW it, and the rewrite path would then install the
-                // downgrade — silently, and rewriting package.json with it.
-                // Preserve the pin instead, matching what the interactive picker
-                // already does per-cell (`update_picker::build_row` drops a
-                // `latest` cell at-or-below `current`) and what the report now
-                // shows (`outdated::latest_pick`).
-                let gated_below = want_time
-                    && age_gate.as_ref().is_some_and(|g| {
-                        match aube_resolver::pick_version_for_add(
-                            &packument,
-                            &real_name,
-                            "latest",
-                            Some(g),
-                        ) {
-                            aube_resolver::PickResult::Found(m) => {
-                                node_semver::Version::parse(&m.version).is_ok_and(|picked| {
-                                    pin_outranks(
-                                        manifest_pin.as_ref(),
-                                        locked_pin.as_ref(),
-                                        &picked,
-                                    )
-                                })
-                            }
-                            // A refusal installs nothing, so there is no
-                            // downgrade to guard against here.
-                            _ => false,
-                        }
-                    });
-
-                (above_latest || gated_below).then_some(key_owned)
-            }));
-        }
-        let mut set = BTreeSet::new();
-        for h in handles {
-            if let Ok(Some(key)) = h.await {
-                set.insert(key);
-            }
-        }
-        set
-    } else {
-        BTreeSet::new()
-    };
-
-    if args.interactive && !manifest_keys_to_update.is_empty() {
-        if rich_picker {
-            match pick_update_rich(
-                &manifest_keys_to_update,
-                &manifest,
-                &all_specifiers,
-                &real_names,
-                &ranges,
-                &explicit_specs,
-                existing.as_ref(),
-                &existing_importers,
-                &cwd,
-                no_save,
-            )
-            .await?
-            {
-                // Picker cancelled (Ctrl-C / Esc): exit 130 via the return path.
-                RichPick::Cancelled => return Ok(Some(130)),
-                RichPick::NothingOutdated => {
-                    if indirect_arg_names.is_empty() {
-                        eprintln!("All dependencies up to date.");
-                        return Ok(None);
-                    }
-                    // Named indirect deps still update even when no direct dep
-                    // has an offerable row: fall through with an empty direct
-                    // selection, matching the demand path's empty-set return.
-                    manifest_keys_to_update.clear();
-                }
-                RichPick::Selected(sel) => {
-                    if sel.is_empty() && indirect_arg_names.is_empty() {
-                        eprintln!("No packages selected.");
-                        return Ok(None);
-                    }
-                    apply_rich_selection(&sel, &mut manifest_keys_to_update, &mut explicit_specs);
-                }
-            }
-        } else {
-            let mut picker_keys = manifest_keys_to_update.clone();
-            let previously_selected = recursive_catalog_choices
-                .as_deref()
-                .map(|choices| {
-                    apply_previous_catalog_choices(&mut picker_keys, &all_specifiers, choices)
-                })
-                .unwrap_or_default();
-            let selection = if picker_keys.is_empty() {
-                InteractiveSelection {
-                    selected: BTreeSet::new(),
-                    shown: BTreeSet::new(),
-                }
-            } else {
-                match pick_update_interactively(
-                    &picker_keys,
-                    &manifest,
-                    &all_specifiers,
-                    &real_names,
-                    &ranges,
-                    existing.as_ref(),
-                    &existing_importers,
-                    &preserve_pin,
-                    &cwd,
-                    latest,
-                )
-                .await?
-                {
-                    Some(sel) => sel,
-                    // Picker cancelled (Ctrl-C / Esc): exit 130 via the return
-                    // path.
-                    None => return Ok(Some(130)),
-                }
-            };
-            if let Some(choices) = recursive_catalog_choices.as_mut() {
-                record_recursive_catalog_choices(
-                    choices,
-                    &all_specifiers,
-                    &selection.shown,
-                    &selection.selected,
-                );
-            }
-            let selected: BTreeSet<String> = selection
-                .selected
-                .into_iter()
-                .chain(previously_selected)
-                .collect();
-            if selected.is_empty() && indirect_arg_names.is_empty() {
-                eprintln!("No packages selected.");
-                return Ok(None);
-            }
-            manifest_keys_to_update.retain(|key| selected.contains(key));
-        }
-    }
-
-    // Per-key rewrite predicate, derived AFTER the picker so rich-picker
-    // "latest" picks (merged into `explicit_specs` above) participate. In
-    // rich mode the picker's per-row choices are authoritative: the global
-    // `--latest` flag is neutralized so it can't drag an in-range pick past
-    // its manifest range (`-i` and `-i --latest` are the same picker).
-    // Non-interactive and demand-picker paths see identical values to the
-    // pre-picker derivation, so their behavior is unchanged.
-    let latest = latest && !rich_picker;
-    let effective_latest = latest || !explicit_specs.is_empty();
-    let should_rewrite_key = |key: &str| -> bool { latest || explicit_specs.contains_key(key) };
-    // Cosmetic floor-bump: outside `--latest` and `--no-save`, with
-    // `updateRewritesSpecifier=true` (default), `aube update <pkg>` also
-    // tracks the resolved in-range version in `package.json`. Limited to
-    // `^X.Y.Z` / `~X.Y.Z` specs at the rewrite site below; other shapes
-    // (`>=`, `1.x`, exact, dist-tags, git, workspace:) are preserved.
-    // Decided per key, not per run: a bare key keeps its floor-bump beside
-    // an explicit `<pkg>@latest` (or a picker's latest / pinned-range pick)
-    // in the same invocation, exactly as it would have alone.
-    let cosmetic_rewrite_eligible = !latest && rewrites_specifier_setting && !no_save;
-
-    // Another dependency on the package an alias names keeps its version.
-    let real_names_to_update: std::collections::HashSet<&String> = manifest_keys_to_update
-        .iter()
-        .map(|key| &real_names[key])
-        .filter(|name| !all_direct_keys.contains(name.as_str()))
-        .collect();
-
-    let mut catalog_targets = Vec::new();
-    // A `catalog:` dep gets the same two rewrites as a plain range, applied
-    // to the catalog entry: `--latest` / `<pkg>@latest` re-resolve it at
-    // `latest`, and the cosmetic floor-bump tracks the resolved in-range
-    // version for a `^` / `~` entry (pnpm 10 and 11 both bump it).
-    if (effective_latest || cosmetic_rewrite_eligible) && !no_save {
-        for key in &manifest_keys_to_update {
-            let explicit = should_rewrite_key(key);
-            if (!explicit && !cosmetic_rewrite_eligible) || preserve_pin.contains(key) {
-                continue;
-            }
-            let original = all_specifiers.get(key).map(String::as_str).unwrap_or("");
-            let Some(catalog) = catalog_name_from_spec(original) else {
-                continue;
-            };
-            let Some(entries) = workspace_catalogs.get_mut(catalog) else {
-                continue;
-            };
-            let Some(original_range) = entries.get(key).cloned() else {
-                continue;
-            };
-            if !explicit && !specifier::follows_updates(&original_range) {
-                continue;
-            }
-            let Some(source) = super::catalog_entry_source(&cwd, catalog, key) else {
-                continue;
-            };
-            if explicit {
-                let target = explicit_specs.get(key).map_or("latest", String::as_str);
-                let wanted = specifier::with_range(&original_range, &real_names[key], target);
-                entries.insert(key.clone(), wanted);
-            }
-            catalog_targets.push(CatalogUpdateTarget {
-                manifest_key: key.clone(),
-                catalog: catalog.to_string(),
-                original_range,
-                source,
-            });
-        }
-    }
-
-    if update_all {
-        eprintln!("Updating all dependencies...");
-    } else {
-        eprintln!("Updating: {}", parsed_packages.join(", "));
-    }
-
-    // Rewrite each targeted direct-dep specifier on a *clone* of the
-    // manifest handed to the resolver. Mutating the real in-memory
-    // manifest would corrupt `package.json` if any package fails to
-    // resolve — the literal `"latest"` string would stick.
-    // `workspace:` specs are skipped: they refer to local workspace
-    // packages, not registry versions. `preserve_pin` entries (a
-    // manifest pin newer than the dist-tag latest) are also left
-    // untouched so the resolver naturally re-resolves the original
-    // version into the graph and the manifest rewrite path leaves the
-    // pin alone. Both `--latest` (every direct dep) and `<pkg>@latest`
-    // (only the named entries — see `should_rewrite_key`) flow
-    // through this loop.
-    let resolver_manifest = if effective_latest && !no_save {
-        let mut m = manifest.clone();
-        for key in &manifest_keys_to_update {
-            if !should_rewrite_key(key) {
-                continue;
-            }
-            let real_name = &real_names[key];
-            let original = all_specifiers.get(key).map(String::as_str).unwrap_or("");
-            if keeps_source(original, explicit_specs.contains_key(key))
-                || aube_util::pkg::is_catalog_spec(original)
-                || preserve_pin.contains(key)
-            {
-                continue;
-            }
-            // Concrete `<pkg>@<spec>` args inject their own spec as the
-            // resolver range; the `--latest` flag (no per-key spec) and
-            // `<pkg>@latest` inject the `latest` dist-tag.
-            let target = explicit_specs
-                .get(key)
-                .map(String::as_str)
-                .unwrap_or("latest");
-            let new_spec = specifier::with_range(original, real_name, target);
-            section_mut(&mut m, declarations[key].1).insert(key.clone(), new_spec);
-        }
-        m
-    } else {
-        manifest.clone()
-    };
-
-    // Build a filtered lockfile that excludes packages being updated
-    // so the resolver picks the latest matching version instead of the
-    // locked one. Three sets need to come out:
-    //   - `real_names_to_update` — direct deps by their real name.
-    //   - `manifest_keys_to_update` — direct alias entries
-    //     (`"alias": "npm:real@x"`) live in the graph with
-    //     `pkg.name == "alias"`, not the real name; without this check
-    //     the resolver would keep the locked alias version under
-    //     `--latest`.
-    //   - `indirect_arg_names` — transitive deps the user named on the
-    //     command line. We filter both `pkg.name` matches AND
-    //     `pkg.alias_of` matches so an indirect aliased entry
-    //     (`other-alias: npm:dep-of-pkg-with-1-dep@x`) is also dropped.
-    let mut filtered_existing = existing.as_ref().map(|graph| {
-        let mut filtered = graph.clone();
-        let manifest_keys: std::collections::HashSet<&str> =
-            manifest_keys_to_update.iter().map(String::as_str).collect();
-        let indirect_set: std::collections::HashSet<&str> =
-            indirect_arg_names.iter().map(String::as_str).collect();
-        filtered.packages.retain(|_, pkg| {
-            !real_names_to_update.contains(&pkg.name)
-                && !manifest_keys.contains(pkg.name.as_str())
-                && !indirect_set.contains(pkg.name.as_str())
-                && !pkg
-                    .alias_of
-                    .as_deref()
-                    .is_some_and(|a| indirect_set.contains(a))
-        });
-        // Indirect-arg spec forwarding. When the user passes
-        // `<indirect>@<spec>`, dropping the indirect's own snapshot
-        // entry isn't enough on its own — the resolver's lockfile-reuse
-        // path (aube_resolver::resolve.rs:1164) iterates each parent's
-        // locked `dependencies` map and enqueues transitive tasks using
-        // the *locked version* as the range. So a parent locked at
-        // `pkg-with-1-dep@100.0.0` with `dependencies: { dep-of: 100.0.0 }`
-        // still re-resolves dep-of at exactly 100.0.0, even after we
-        // dropped dep-of from `packages`. Rewriting the edge to the
-        // named spec (a `latest` dist-tag or a concrete version/range)
-        // rebroadcasts it, so the transitive task resolves through the
-        // registry packument and picks the requested version. Only
-        // applied for entries the user named with an explicit `@<spec>`;
-        // bare `update <indirect>` keeps the locked edge so we don't
-        // silently bump something the user didn't ask to bump.
-        if !explicit_specs.is_empty() {
-            for parent_pkg in filtered.packages.values_mut() {
-                for indirect_name in &indirect_arg_names {
-                    let Some(target) = explicit_specs.get(indirect_name) else {
-                        continue;
-                    };
-                    if parent_pkg.dependencies.contains_key(indirect_name.as_str()) {
-                        parent_pkg
-                            .dependencies
-                            .insert(indirect_name.clone(), target.clone());
-                    }
-                }
-            }
-        }
-        filtered
-    });
-
-    // Re-resolve the full dependency tree. Wire the pnpmfile in so
-    // `readPackage` mutations apply during update (not just first
-    // install) and `afterAllResolved` gets a chance to rewrite the
-    // graph before we hand it to the lockfile writer; without this,
-    // `aube install` runs in frozen-prefer mode below and never
-    // re-evaluates the hook.
-    let pnpmfile_paths = args.pnpmfile_flags().resolve(&cwd)?.ordered();
-    // No importer list to hand over here — `update` resolves against
-    // the root manifest and the workspace members are only enumerated
-    // below. The ids are consulted only when there is no lockfile at
-    // all, where the empty slice means "the root importer".
-    super::run_pnpmfile_pre_resolution(&pnpmfile_paths, &cwd, existing.as_ref(), &manifest, &[])
-        .await?;
-    let (read_package_host, read_package_forwarders) =
-        match crate::pnpmfile::ReadPackageHostChain::spawn(&pnpmfile_paths, &cwd)
-            .await
-            .wrap_err("failed to start pnpmfile readPackage host")?
-        {
-            Some((h, f)) => (Some(h), f),
-            None => (None, Vec::new()),
-        };
-    let (workspace_package_versions, workspace_member_dirs) = workspace_members(&cwd)?;
-    let mut resolver = super::build_resolver(
-        &cwd,
-        &manifest,
-        workspace_catalogs,
-        args.ignore_scripts,
-        lockfile_kind,
-    )?;
-    if let Some(host) = read_package_host {
-        resolver = resolver
-            .with_read_package_hook(Box::new(host) as Box<dyn aube_resolver::ReadPackageHook>);
-    }
-    // An update resolves ONE importer, so the resolver's own view of the
-    // workspace has to be supplied rather than derived from that single
-    // manifest. Two independent things follow, and conflating them is
-    // what left nubjs/nub#721 half-fixed:
-    //
-    //   - WHICH FRAME the resolve runs in is conditional. A member whose
-    //     graph MERGES into the shared root lockfile must resolve in the
-    //     workspace-root frame, because `LocalSource` paths are stored
-    //     relative to the resolver's project root (see its doc comment)
-    //     and the transplant at `merge_update_graph_into_workspace_lockfile`
-    //     moves entries between frames without translating them. Anchored
-    //     at the member they come out member-relative and the writer
-    //     rebases them a SECOND time against the root-relative importer
-    //     key: `link:../pkg2` declared in `packages/pkg1` was written
-    //     `link:../../../pkg2`, a symlink pointing clean out of the
-    //     workspace, with exit 0. A member carrying its OWN lockfile
-    //     writes at `.` and so must resolve at `.`, keeping its
-    //     `existing` (also keyed `.`) matching.
-    //   - The MEMBER MAP is needed unconditionally. The
-    //     `workspace:<name>@<range>` alias rewrite has to find the target
-    //     member's directory whatever frame we are in, and no frame
-    //     supplies it, because the manifests slice only ever holds the
-    //     one importer being updated. Gating the map on the frame left
-    //     the reported error reproducing in the two configurations that
-    //     stay at `.`: a member under `shared-workspace-lockfile=false`,
-    //     and an alias declared in the workspace ROOT's own manifest.
-    //
-    // So: express the member map in the frame derived above. The paths
-    // must share the frame's base or the alias would link to the wrong
-    // directory — from a non-shared member the target is `../pkg2`, from
-    // the workspace root it is `packages/pkg2`.
-    let mut workspace_member_importers = BTreeMap::new();
-    for (name, dir) in &workspace_member_dirs {
-        workspace_member_importers.insert(
-            name.clone(),
-            super::workspace_importer_path(&resolve_root, dir)?,
-        );
-    }
-    resolver = resolver
-        .with_project_root(resolve_root)
-        .with_workspace_member_importers(workspace_member_importers);
-    let mut resolver_manifests = vec![(resolve_importer.clone(), resolver_manifest)];
-    // A root update carries every other importer over as locked (see
-    // `carry_over_other_importers`), except one whose tree binds a peer to a
-    // package this update unlocked: that binding was decided against the old
-    // version, so the member is resolved again here alongside the root, with
-    // the rest of its tree still locked by `filtered_existing`.
-    //
-    // The unlock is the root's alone. `filtered_existing` drops the updated
-    // names graph-wide (lockfile reuse matches by name, so a locked copy
-    // left in would satisfy the root's own range again), so a direct
-    // dependency of the re-resolved member that pointed at a dropped
-    // snapshot is pinned to its locked version for this resolve, and its
-    // manifest range restored on the importer afterwards.
-    let mut member_pins: Vec<(String, Vec<(String, String)>)> = Vec::new();
-    if resolve_importer == "."
-        && let (Some(existing), Some(filtered)) = (existing.as_ref(), filtered_existing.as_mut())
-    {
-        for importer in unbind_peers_on_unlocked(existing, filtered) {
-            let mut member_manifest =
-                aube_manifest::PackageJson::from_path(&cwd.join(&importer).join("package.json"))
-                    .map_err(miette::Report::new)
-                    .wrap_err_with(|| format!("failed to read {importer}/package.json"))?;
-            let unpinned = member_manifest.clone();
-            let pins = pin_unlocked_direct_deps(
-                existing,
-                filtered,
-                &importer,
-                &mut member_manifest,
-                &declared(&importer, &unpinned),
-                |name, spec| resolver.override_decides(&importer, &unpinned, name, spec),
-            );
-            member_pins.push((importer.clone(), pins));
-            resolver_manifests.push((importer, member_manifest));
-        }
-    }
-    // The ranges the resolver goes by. An importer records one unless an
-    // override replaces it.
-    let handed = declared(&resolve_importer, &resolver_manifests[0].1);
-    // What an override gives a dependency says nothing about the range its
-    // project declares: written there, it could meet another override on the
-    // next install. So the range stays, or becomes the one the command names,
-    // as in pnpm 12.
-    let overridden: BTreeSet<&String> = manifest_keys_to_update
-        .iter()
-        .filter(|key| {
-            handed.get(*key).is_some_and(|(spec, _)| {
-                let (importer, manifest) = &resolver_manifests[0];
-                resolver.override_decides(importer, manifest, key, spec)
-            })
-        })
-        .collect();
-    let mut graph = resolver
-        .resolve_workspace(
-            &resolver_manifests,
-            filtered_existing.as_ref(),
-            &workspace_package_versions,
-        )
-        .await
-        .map_err(miette::Report::new)
-        .wrap_err("failed to resolve dependencies")?;
-    for (importer, pins) in &member_pins {
-        for dep in graph.importers.get_mut(importer).into_iter().flatten() {
-            if let Some((_, spec)) = pins.iter().find(|(name, _)| *name == dep.name) {
-                dep.specifier = Some(spec.clone());
-            }
-        }
-    }
-    let age_gated_updates = if args.interactive {
-        Vec::new()
-    } else {
-        resolver.age_gated_updates(&graph)
-    };
-    drop(resolver);
-    let targeted: BTreeSet<&str> = manifest_keys_to_update.iter().map(String::as_str).collect();
-    let blocked_updates = age_gated_updates
-        .into_iter()
-        .filter(|update| targeted.contains(update.name.as_str()))
-        .map(|update| (update.name, update.version))
-        .collect();
-    super::warn_age_gated_updates(&blocked_updates);
-    // Drain the readPackage stderr forwarders so resolve-time `ctx.log`
-    // records flush to stdout before afterAllResolved emits its own.
-    crate::pnpmfile::ReadPackageHostChain::drain_forwarders(read_package_forwarders).await;
-    crate::pnpmfile::run_after_all_resolved_chain(&pnpmfile_paths, &cwd, &manifest, &mut graph)
-        .await?;
-
-    let mut catalog_updates: BTreeMap<super::CatalogSource, Vec<super::catalogs::CatalogUpdate>> =
-        BTreeMap::new();
-    for target in &catalog_targets {
-        if overridden.contains(&target.manifest_key) {
-            continue;
-        }
-        let Some(resolved) = lookup_pkg(&graph, &[resolve_importer.as_str()], &target.manifest_key)
-            .map(|pkg| pkg.version.clone())
-        else {
-            continue;
-        };
-        let persisted_range = if no_save {
-            target.original_range.clone()
-        } else {
-            rewrite_specifier(
-                &target.original_range,
-                &real_names[&target.manifest_key],
-                &resolved,
-                args.exact,
-                explicit_specs.get(&target.manifest_key),
-            )
-        };
-        if let Some(entry) = graph
-            .catalogs
-            .get_mut(&target.catalog)
-            .and_then(|entries| entries.get_mut(&target.manifest_key))
-        {
-            entry.specifier = persisted_range.clone();
-        }
-        if !no_save && persisted_range != target.original_range {
-            catalog_updates
-                .entry(target.source.clone())
-                .or_default()
-                .push(super::catalogs::CatalogUpdate {
-                    catalog: target.catalog.clone(),
-                    package: target.manifest_key.clone(),
-                    range: persisted_range,
-                });
-        }
-    }
-    for (source, updates) in &catalog_updates {
-        super::catalogs::update_catalog_entries(source, updates)?;
-        let path = match source {
-            super::CatalogSource::WorkspaceYaml(path)
-            | super::CatalogSource::PackageJson { path, .. } => path,
-        };
-        eprintln!("Updated {}", path.display());
-    }
-
-    // Report what changed. The freshly resolved `graph` carries exactly one
-    // importer, keyed by whichever frame the resolve ran in — the member's own
-    // importer path when the graph merges into a shared workspace lockfile,
-    // else ".".
-    let new_importers: Vec<&str> = vec![resolve_importer.as_str()];
-    for manifest_key in &manifest_keys_to_update {
-        let old_ver = existing
-            .as_ref()
-            .and_then(|g| lookup_pkg(g, &existing_importers, manifest_key))
-            .map(|p| p.version.as_str());
-        let new_ver = lookup_pkg(&graph, &new_importers, manifest_key).map(|p| p.version.as_str());
-
-        match (old_ver, new_ver) {
-            (Some(old), Some(new)) if old != new => {
-                eprintln!("  {manifest_key}: {old} -> {new}");
-            }
-            (Some(ver), Some(_)) => {
-                // A concrete `<pkg>@<version>` pin that resolved to the
-                // version already installed isn't "already latest" — say
-                // so precisely; the `--latest`/`@latest`/bare paths keep
-                // their original wording.
-                if explicit_specs
-                    .get(manifest_key)
-                    .is_some_and(|s| s != "latest")
-                {
-                    eprintln!("  {manifest_key}: {ver} (already at target)");
-                } else {
-                    eprintln!("  {manifest_key}: {ver} (already latest)");
-                }
-            }
-            (None, Some(new)) => {
-                eprintln!("  {manifest_key}: (new) {new}");
-            }
-            (Some(old), None) => {
-                eprintln!("  {manifest_key}: {old} -> (removed from graph)");
-            }
-            (None, None) => {}
-        }
-    }
-
-    eprintln!("Resolved {} packages", graph.packages.len());
-
-    // Rewrite each targeted direct dep in the real `package.json` to
-    // pin the resolved version, preserving the user's existing prefix
-    // (`^`/`~`/exact) and any `npm:` alias. `--latest` covers every
-    // direct dep; `<pkg>@latest` covers only the named entry — both
-    // flow through `should_rewrite_key`. Skip `workspace:` specs
-    // (sibling packages) and skip deps that resolved to the same spec
-    // they already had, so an idempotent rewrite doesn't churn the
-    // manifest for no reason.
-    //
-    // `--no-save` short-circuits the manifest rewrite. The resolver kept
-    // the original range authoritative, so the refreshed lockfile cannot
-    // contradict the unchanged `package.json` specifier.
-    if no_save && (effective_latest || rewrites_specifier_setting) {
-        eprintln!("Skipping package.json update (--no-save)");
-    } else if effective_latest || cosmetic_rewrite_eligible {
-        let mut wrote_any = false;
-        for key in &manifest_keys_to_update {
-            let explicit = should_rewrite_key(key);
-            if !explicit && !cosmetic_rewrite_eligible {
-                continue;
-            }
-            let real_name = &real_names[key];
-            let original = all_specifiers.get(key).cloned().unwrap_or_default();
-            if keeps_source(&original, explicit_specs.contains_key(key))
-                || aube_util::pkg::is_catalog_spec(&original)
-            {
-                continue;
-            }
-            // Cosmetic floor-bump (no `--latest`) only rewrites specs
-            // that literally begin with `^` or `~` — dist-tags
-            // (`"latest"`, `"next"`, …), exact pins, raw ranges
-            // (`>=1.0`), and anything else are preserved as-is.
-            if !explicit && !specifier::follows_updates(&original) {
-                continue;
-            }
-            let named = explicit_specs.get(key);
-            let mut exact_pin = args.exact;
-            let resolved = if overridden.contains(key) {
-                let named = named.filter(|spec| aube_semver::parse_range(spec).is_ok());
-                // A range is written as the command gives it.
-                exact_pin |= named.is_some_and(|spec| node_semver::Version::parse(spec).is_err());
-                named.cloned()
-            } else {
-                lookup_pkg(&graph, &new_importers, key).map(|p| p.version.clone())
-            };
-            let Some(resolved) = resolved else {
-                continue;
-            };
-            let new_spec = rewrite_specifier(&original, real_name, &resolved, exact_pin, named);
-            // Record the saved range on the importer too, so the lockfile
-            // agrees with the manifest it is written beside. Left stale, the
-            // chained install reads it as drift and re-resolves the whole
-            // workspace, which can move another importer's copy of the same
-            // package (nubjs/nub#1001).
-            for dep in graph
-                .importers
-                .get_mut(resolve_importer.as_str())
-                .into_iter()
-                .flatten()
-                .filter(|dep| {
-                    dep.name == *key
-                        && !overridden.contains(key)
-                        && dep.specifier.as_ref() == handed.get(key).map(|(spec, _)| spec)
-                })
-            {
-                dep.specifier = Some(new_spec.clone());
-            }
-            if new_spec == original {
-                continue;
-            }
-            section_mut(&mut manifest, declarations[key].1).insert(key.clone(), new_spec);
-            wrote_any = true;
-        }
-        if wrote_any {
-            super::write_manifest_dep_sections(&manifest_path, &manifest)?;
-            eprintln!("Updated package.json");
-        }
-    }
-
-    install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, &args.pnpmfile_flags()).await?;
-    write_update_lockfile(
-        &cwd,
-        &graph,
-        &manifest,
-        &resolve_importer,
-        &args.pnpmfile_flags().anchored(&cwd),
-    )
-    .await?;
 
     // Propagate `--ignore-pnpmfile` / `--pnpmfile` / `--global-pnpmfile`
     // into the chained install. Frozen-prefer normally short-circuits to
@@ -1284,27 +238,1240 @@ async fn run_inner(
     // sync (drift, manual edits, future chained calls) the install would
     // re-resolve and re-attach the pnpmfile hook — silently overriding
     // the flags the user passed to `aube update`.
-    if chain_install {
-        let mut chained = chained_install_options(&args);
-        // `preResolution` already ran above, before this command's own
-        // resolve. pnpm fires it once per install operation, so letting the
-        // chained install fire it again would run the user's hook twice for
-        // one `aube update`.
-        chained.pre_resolution_hook_already_ran = true;
-        if runs_project_lifecycle(&args) {
-            // The updated project plus the workspace root, whose hooks
-            // pnpm runs for any install in the workspace.
-            let workspace_root =
-                crate::dirs::find_workspace_root(&cwd).unwrap_or_else(|| cwd.clone());
-            let project = super::workspace_importer_path(&workspace_root, &cwd)?;
-            chained.skip_root_lifecycle = false;
-            chained.root_preinstall_already_ran = true;
-            chained.lifecycle_importers = Some(BTreeSet::from([".".to_string(), project]));
-        }
-        install::run_with_project_lock(chained, &lock).await?;
+    let mut chained = chained_install_options(&args);
+    // `preResolution` already ran above, before this command's own
+    // resolve. pnpm fires it once per install operation, so letting the
+    // chained install fire it again would run the user's hook twice for
+    // one `aube update`.
+    chained.pre_resolution_hook_already_ran = true;
+    if runs_project_lifecycle(&args) {
+        // The updated project plus the workspace root, whose hooks
+        // pnpm runs for any install in the workspace.
+        let workspace_root = crate::dirs::find_workspace_root(&cwd).unwrap_or_else(|| cwd.clone());
+        let project = super::workspace_importer_path(&workspace_root, &cwd)?;
+        chained.skip_root_lifecycle = false;
+        chained.root_preinstall_already_ran = true;
+        chained.lifecycle_importers = Some(BTreeSet::from([".".to_string(), project]));
     }
+    install::run_with_project_lock(chained, &lock).await?;
 
     Ok(None)
+}
+
+/// One run of the command. The projects it updates share a lockfile, so they
+/// resolve together, by the settings, overrides, catalogs and hooks of the
+/// directory that lockfile is in.
+struct Update<'a> {
+    args: &'a UpdateArgs,
+    depth: usize,
+    /// The workspace root, or a project with a lockfile of its own.
+    root: PathBuf,
+    /// The manifest at `root`.
+    manifest: PackageJson,
+    pnpmfile: crate::pnpmfile::PnpmfileFlags,
+    lockfile: Option<LockfileGraph>,
+    catalogs: super::CatalogMap,
+    ignored_optional: BTreeSet<String>,
+    /// The format of the lockfile this run writes.
+    lockfile_kind: aube_lockfile::LockfileKind,
+}
+
+enum Planned {
+    Update(Box<ProjectUpdate>),
+    /// Nothing here to update. Said already, unless the names are another
+    /// project's.
+    Nothing,
+    /// The picker was cancelled (Ctrl-C / Esc), which is exit code 130.
+    Cancelled,
+}
+
+/// What one project updates.
+struct ProjectUpdate {
+    dir: PathBuf,
+    /// Its key in the lockfile: its path from [`Update::root`].
+    importer: String,
+    manifest: PackageJson,
+    /// `manifest` with the ranges the command names. The real one is written
+    /// once everything resolved.
+    asks: PackageJson,
+    /// Each direct dependency's range and the section it is read from.
+    declarations: Declarations,
+    /// The direct dependencies the flags include, with what each asks for.
+    specifiers: BTreeMap<String, String>,
+    /// The package each of those installs, by its own spec or its catalog entry's.
+    real_names: BTreeMap<String, String>,
+    /// The direct dependencies to update, and the indirect ones, by name.
+    keys: Vec<String>,
+    indirect: BTreeSet<String>,
+    /// The project's own peers to update, which keep the ranges it gives them.
+    peers: BTreeSet<String>,
+    /// What the command asks for by `<name>@<spec>`, or a picker's choice.
+    explicit_specs: BTreeMap<String, String>,
+    latest: bool,
+    /// Whether a `^` or `~` range follows the version it resolved to.
+    follows: bool,
+    catalog_targets: Vec<CatalogUpdateTarget>,
+    unlocked: aube_resolver::Unlocked,
+}
+
+type Declarations = BTreeMap<String, (String, DepType)>;
+
+impl ProjectUpdate {
+    /// Whether the command names a new range for `key`.
+    fn renames_range(&self, key: &str) -> bool {
+        self.latest || self.explicit_specs.contains_key(key)
+    }
+}
+
+impl<'a> Update<'a> {
+    fn at(
+        root: PathBuf,
+        args: &'a UpdateArgs,
+        depth: usize,
+        pnpmfile: crate::pnpmfile::PnpmfileFlags,
+    ) -> miette::Result<Self> {
+        let manifest = super::load_manifest_or_default(&root)?;
+        let (workspace, _) = aube_manifest::workspace::load_both(&root).unwrap_or_default();
+        let lockfile = match aube_lockfile::parse_lockfile(&root, &manifest) {
+            Ok(graph) => Some(graph),
+            // Written again without them, it would drop the other projects.
+            Err(e)
+                if is_workspace_root(&root) && !matches!(e, aube_lockfile::Error::NotFound(_)) =>
+            {
+                return Err(miette::Report::new(e)).wrap_err("failed to parse workspace lockfile");
+            }
+            Err(_) => None,
+        };
+        Ok(Update {
+            args,
+            depth,
+            pnpmfile,
+            lockfile,
+            catalogs: super::load_workspace_catalogs(&root)?,
+            ignored_optional: aube_manifest::effective_ignored_optional_dependencies(
+                &manifest, &workspace,
+            ),
+            lockfile_kind: super::lockfile_kind_for_write(&root)?,
+            manifest,
+            root,
+        })
+    }
+
+    /// A name in several sections counts once, as the declaration whose range the
+    /// resolver goes by: that one is read and rewritten.
+    fn declared(&self, importer: &str, manifest: &PackageJson) -> Declarations {
+        let precedence =
+            aube_lockfile::SectionPrecedence::of(self.lockfile_kind).for_importer(importer);
+        aube_lockfile::declared_dependencies(manifest, &self.ignored_optional, precedence, |_| {
+            false
+        })
+        .map(|(name, range, section)| {
+            let section = aube_lockfile::range_section(manifest, precedence, name, section);
+            (name.clone(), (range.clone(), section))
+        })
+        .collect()
+    }
+
+    /// Works out what the project in `dir` updates. In a `recursive` run each
+    /// project takes the names it has and leaves the rest to the others.
+    async fn plan(
+        &self,
+        dir: &Path,
+        manifest: PackageJson,
+        mut recursive: Option<&mut RecursiveCatalogChoices>,
+    ) -> miette::Result<Planned> {
+        let args = self.args;
+        let existing = self.lockfile.as_ref();
+        let importer = super::workspace_importer_path(&self.root, dir)?;
+        let UpdateSettings {
+            ignored: ignored_updates,
+            rewrites_specifier,
+        } = resolve_update_settings(dir, &manifest);
+        // The rich tri-state picker (embedder-gated) replaces both the
+        // pre-selected multiselect and the `--latest` flag's global reach in
+        // interactive mode; see `pick_update_rich`.
+        let rich_picker = args.interactive && aube_util::embedder().rich_update_picker;
+        let declarations = self.declared(&importer, &manifest);
+        // `--prod`, `--dev` and `--no-optional` say which names to update, by any
+        // section that lists them, as in pnpm.
+        let included = |name: &String| {
+            [
+                (!args.dev, &manifest.dependencies),
+                (!args.prod, &manifest.dev_dependencies),
+                (
+                    !args.dev && !args.no_optional,
+                    &manifest.optional_dependencies,
+                ),
+            ]
+            .iter()
+            .any(|(included, section)| *included && section.contains_key(name))
+        };
+        let all_specifiers: BTreeMap<String, String> = declarations
+            .iter()
+            .filter(|(name, _)| included(name))
+            .map(|(name, (range, _))| (name.clone(), range.clone()))
+            .collect();
+        // Set of every direct manifest key, ignoring `--prod`/`--dev`/
+        // `--no-optional` filters. Used below to distinguish "flag-excluded
+        // direct dep" from "truly indirect dep" — without this, a devDep
+        // named under `--prod` would miss `all_specifiers`, fall through to
+        // the indirect-dep branch, pass `in_graph` (the lockfile carries
+        // every dep regardless of bucket), and get silently re-resolved.
+        let all_direct_keys: BTreeSet<&str> = manifest
+            .dependencies
+            .keys()
+            .chain(manifest.dev_dependencies.keys())
+            .chain(manifest.optional_dependencies.keys())
+            .map(String::as_str)
+            .collect();
+
+        // The peers this project declares in no other section and had installed for
+        // it. An update moves them too, and leaves their ranges alone.
+        let installed = existing.and_then(|graph| graph.importers.get(&importer));
+        let own_peers: BTreeSet<&str> = installed
+            .into_iter()
+            .flatten()
+            .map(|dep| dep.name.as_str())
+            .filter(|name| {
+                manifest.peer_dependencies.contains_key(*name) && !all_direct_keys.contains(name)
+            })
+            .collect();
+
+        // What this project's own part of the lockfile holds. A shared workspace
+        // lockfile also carries every other member's tree; a name found only there
+        // is not a dependency of this project (nubjs/nub#1001).
+        let own_names = match existing {
+            Some(graph) if !args.packages.is_empty() => importer_package_names(graph, &importer),
+            _ => BTreeSet::new(),
+        };
+        let names: Vec<String> = args
+            .packages
+            .iter()
+            .filter(|raw| {
+                let name = split_pkg_arg(raw).0;
+                recursive.is_none()
+                    || is_pattern(name)
+                    || all_specifiers.contains_key(name)
+                    || ((self.depth > 0 || own_peers.contains(name))
+                        && own_names.contains(name)
+                        && !all_direct_keys.contains(name))
+            })
+            .cloned()
+            .collect();
+
+        // Parse `<pkg>@<spec>` arg syntax into a per-key target spec. A
+        // concrete version or range (`foo@3.0.1`, `foo@~2`) pins the named
+        // entry to that spec (`pnpm update foo@3.0.1`); a dist-tag
+        // (`foo@latest`, `foo@beta`) is the bump-past-range case. Both are
+        // honored by injecting the spec as the resolver range for that key
+        // below. Version/range args and `@latest` then glue the manifest's
+        // existing operator back onto the resolved version — `^3.0.0` +
+        // `foo@3.0.1` yields `^3.0.1`, matching pnpm (the arg's own operator,
+        // if any, is discarded) — while a non-`latest` dist-tag writes an
+        // exact pin (see the rewrite loop). The `latest` dist-tag is just one
+        // possible spec value; the separate `--latest` FLAG (`args.latest`,
+        // whole-project scope) keeps its own `preserve_pin` downgrade guard
+        // below.
+        let mut explicit_specs: BTreeMap<String, String> = BTreeMap::new();
+        let requested = expand_patterns(
+            &names,
+            &all_specifiers.keys().map(String::as_str).collect(),
+            &own_names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !all_direct_keys.contains(name))
+                .collect(),
+            &ignored_updates,
+        );
+        if requested.is_empty() && !args.packages.is_empty() {
+            if recursive.is_some() {
+                return Ok(Planned::Nothing);
+            }
+            return Err(miette!(
+                "no dependency matches {}",
+                args.packages.join(", ")
+            ));
+        }
+        let packages: Vec<String> = requested
+            .iter()
+            .map(|raw| {
+                let (name, spec) = split_pkg_arg(raw);
+                // A concrete `<spec>` pins the entry; an empty spec (`foo@`)
+                // is pnpm's bare in-range update, so leave it unmapped and it
+                // flows the same path as bare `foo`.
+                if let Some(s) = spec
+                    && !s.is_empty()
+                {
+                    explicit_specs.insert(name.to_string(), s.to_string());
+                }
+                name.to_string()
+            })
+            .collect();
+        let packages = &packages[..];
+
+        // The package each one installs and in what range, by its own spec or its catalog
+        // entry's.
+        let (real_names, ranges): (BTreeMap<String, String>, BTreeMap<String, String>) =
+            all_specifiers
+                .iter()
+                .map(|(key, spec)| {
+                    let entry = catalog_name_from_spec(spec)
+                        .and_then(|catalog| self.catalogs.get(catalog)?.get(key));
+                    let spec = entry.unwrap_or(spec);
+                    let real_name = specifier::real_name(key, spec).to_string();
+                    let range = specifier::range_of(spec).to_string();
+                    ((key.clone(), real_name), (key.clone(), range))
+                })
+                .unzip();
+
+        // Determine which packages to update.
+        //
+        // Args split into direct (in package.json) vs indirect (only in the
+        // lockfile). pnpm allows `pnpm update <indirect-pkg>` to refresh a
+        // transitive dep without touching package.json — match that. Direct
+        // args land in `manifest_keys_to_update` and drive the rewrite path;
+        // indirect args go into `indirect_arg_names`.
+        let update_all = packages.is_empty();
+        let mut indirect_arg_names: BTreeSet<String> = BTreeSet::new();
+        if !update_all {
+            for name in packages {
+                if all_specifiers.contains_key(name.as_str()) {
+                    if ignored_updates.matches(name) {
+                        return Err(miette!(
+                            "package '{name}' is ignored by update.ignoreDeps \
+                             (or legacy updateConfig.ignoreDependencies)"
+                        ));
+                    }
+                    continue;
+                }
+                // Direct dep excluded by `--prod`/`--dev`/`--no-optional`.
+                // Match the pre-indirect-support behavior so the flag
+                // mismatch is visible — otherwise the dep would slip into
+                // the indirect path below and silently re-resolve.
+                if all_direct_keys.contains(name.as_str()) {
+                    if !declarations.contains_key(name) {
+                        continue; // only declared as an ignored optional dependency
+                    }
+                    return Err(miette!("package '{name}' is not a dependency"));
+                }
+                // Indirect dep: in this project's lockfile, by its own name or as
+                // the real name of an aliased entry.
+                if (self.depth == 0 && !own_peers.contains(name.as_str()))
+                    || !own_names.contains(name.as_str())
+                {
+                    let declared_by = existing
+                        .map(|g| importers_declaring(g, name, &importer, &self.root))
+                        .unwrap_or_default();
+                    if let Some(member) = declared_by.first() {
+                        return Err(miette!(
+                            help = format!(
+                                "run `{prog} --filter {member} update {name}`, or `{prog} update -r {name}` to update it in every project that declares it",
+                                prog = aube_util::prog()
+                            ),
+                            "package '{name}' is not a dependency of this project (declared by {})",
+                            declared_by.join(", ")
+                        ));
+                    }
+                    return Err(miette!("package '{name}' is not a dependency"));
+                }
+                if ignored_updates.matches(name) {
+                    return Err(miette!(
+                        "package '{name}' is ignored by update.ignoreDeps \
+                         (or legacy updateConfig.ignoreDependencies)"
+                    ));
+                }
+                indirect_arg_names.insert(name.clone());
+            }
+        }
+        let mut manifest_keys_to_update: Vec<String> = if update_all {
+            all_specifiers
+                .keys()
+                .filter(|name| !ignored_updates.matches(name))
+                .cloned()
+                .collect()
+        } else {
+            packages
+                .iter()
+                .filter(|p| all_specifiers.contains_key(p.as_str()))
+                .filter(|p| {
+                    if ignored_updates.matches(p) {
+                        tracing::info!(
+                            "skipping {p} (update.ignoreDeps or legacy updateConfig.ignoreDependencies)"
+                        );
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .cloned()
+                .collect()
+        };
+        // `--latest`: pre-compute the set of direct deps that should NOT be
+        // rewritten because the user is already on a version newer than the
+        // registry's `latest` dist-tag. Mirrors pnpm's regression guard from
+        // #7436 — a user pinned at `"3.0.0-rc.0"` while latest=`2.0.0`
+        // shouldn't be silently downgraded by `update --latest`.
+        //
+        // Two version sources feed this check:
+        //   - The manifest spec (`exact_pin_version`) — picks up exact
+        //     prerelease pins even when no lockfile exists yet.
+        //   - The LOCKED version from `existing` — picks up caret/tilde
+        //     prerelease ranges (e.g. `"^3.0.0-rc.1"`) and dist-tag
+        //     specifiers (`"next"`) that resolved to a version above the
+        //     registry's current `latest`. Discussion #623: caret-prefix
+        //     prereleases were getting downgraded because `exact_pin_version`
+        //     only recognized bare exact pins.
+        //
+        // Only applied to bulk updates (no positional args). When the user
+        // explicitly names a package — `aube update --latest <pkg>` or
+        // `aube update <pkg>@latest` — they're opting in to whatever the
+        // registry's `latest` says, even when that downgrades a prerelease
+        // (matching pnpm's behavior for `pnpm update <pkg>@latest`).
+        //
+        // Computed BEFORE the interactive picker so preserve-pin entries are
+        // hidden from the picker — otherwise the picker would surface a
+        // phantom downgrade row that the post-picker rewrite path then
+        // ignores.
+        //
+        // Skipped in rich-picker mode: the tri-state picker applies the same
+        // downgrade guard per-cell (`update_picker::build_row` drops a `latest`
+        // cell at-or-below `current`), so a "latest" pick can never name a
+        // preserve-pin key and the pre-fetch here would be a redundant network
+        // round.
+        //
+        // NOT gated on `update_all`: `update <pkg> --latest` and `update
+        // <pkg>@latest` reach the same widened range and downgrade identically, so
+        // scoping the guard to whole-project `--latest` left two of the three
+        // latest-targeting paths unprotected.
+        let preserve_pin: BTreeSet<String> = if (args.latest || !explicit_specs.is_empty())
+            && !rich_picker
+        {
+            let client = std::sync::Arc::new(super::make_client(&self.root));
+            // The release-age window is checked against per-version publish times,
+            // which the abbreviated packument does not carry — so a project with a
+            // window in effect needs the full document here, exactly as `outdated`
+            // does. `None` means no window and the age arm below is skipped.
+            let age_gate = super::outdated::age_gate_for(&self.root);
+            let full_cache_dir = super::packument_full_cache_dir_for_cwd(&self.root);
+            let mut handles = Vec::new();
+            for key in &manifest_keys_to_update {
+                let original = all_specifiers.get(key).map(String::as_str).unwrap_or("");
+                if keeps_source(original, explicit_specs.contains_key(key)) {
+                    continue;
+                }
+                let real_name = real_names[key].clone();
+                // Candidate "current" versions to compare against the registry
+                // `latest`: the manifest pin (if exact) and the locked version
+                // (if any). Either tipping above latest is enough to preserve.
+                let manifest_pin =
+                    exact_pin_version(original).and_then(|p| node_semver::Version::parse(p).ok());
+                let locked_pin = existing
+                    .and_then(|g| lookup_pkg(g, &importer, key))
+                    .and_then(|p| node_semver::Version::parse(&p.version).ok());
+                if manifest_pin.is_none() && locked_pin.is_none() {
+                    continue;
+                }
+                // Only a `latest`-derived target belongs in this guard at all. An
+                // explicit `<pkg>@<version>` is a deliberate pin the user typed —
+                // downgrade included — and must resolve as typed.
+                //
+                // This SKIPS the key rather than just gating the age arm: both
+                // guards here are latest-derived, so letting an explicit target
+                // reach the prerelease arm would preserve the pin and silently
+                // ignore the version asked for. Broadening the outer condition to
+                // cover `<pkg>@latest` is what first exposed a key with an
+                // explicit spec to this block.
+                let targets_latest = explicit_specs
+                    .get(key)
+                    .map_or(args.latest, |spec| spec == "latest");
+                if !targets_latest {
+                    continue;
+                }
+                let key_owned = key.clone();
+                let client = client.clone();
+                let age_gate = age_gate.clone();
+                let full_cache_dir = full_cache_dir.clone();
+                handles.push(tokio::spawn(async move {
+                    // A fetch failure here would silently fall through to the
+                    // rewrite path and downgrade the prerelease pin — exactly
+                    // what this guard is supposed to prevent. Surface the
+                    // underlying error via tracing so the user can spot a
+                    // transient registry failure that broke the guard, then
+                    // continue with the resolver path (which has its own
+                    // retry/cache semantics and may still succeed).
+                    let want_time = age_gate.is_some();
+                    let fetched = if want_time {
+                        client
+                            .fetch_packument_with_time_cached(&real_name, &full_cache_dir)
+                            .await
+                    } else {
+                        client.fetch_packument(&real_name).await
+                    };
+                    let packument = match fetched {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::warn!(
+                                code = aube_codes::warnings::WARN_AUBE_PRERELEASE_CHECK_SKIPPED,
+                                "skipping prerelease-preservation check for {real_name}: {e}"
+                            );
+                            return None;
+                        }
+                    };
+                    let latest_v = packument.dist_tags.get("latest")?;
+                    let Ok(parsed_latest) = node_semver::Version::parse(latest_v) else {
+                        tracing::warn!(
+                            code = aube_codes::warnings::WARN_AUBE_PRERELEASE_CHECK_SKIPPED,
+                            "skipping prerelease-preservation check for {real_name}: \
+                             registry returned non-semver latest dist-tag {latest_v:?}"
+                        );
+                        return None;
+                    };
+                    let above_latest =
+                        pin_outranks(manifest_pin.as_ref(), locked_pin.as_ref(), &parsed_latest);
+
+                    // A blocked `latest` tag widens to `<=<tag>` and the scan walks
+                    // DOWNWARD for a release old enough to clear the window (#681).
+                    // With a window wider than the installed version's own age that
+                    // lands BELOW it, and the rewrite path would then install the
+                    // downgrade — silently, and rewriting package.json with it.
+                    // Preserve the pin instead, matching what the interactive picker
+                    // already does per-cell (`update_picker::build_row` drops a
+                    // `latest` cell at-or-below `current`) and what the report now
+                    // shows (`outdated::latest_pick`).
+                    let gated_below = want_time
+                        && age_gate.as_ref().is_some_and(|g| {
+                            match aube_resolver::pick_version_for_add(
+                                &packument,
+                                &real_name,
+                                "latest",
+                                Some(g),
+                            ) {
+                                aube_resolver::PickResult::Found(m) => {
+                                    node_semver::Version::parse(&m.version).is_ok_and(|picked| {
+                                        pin_outranks(
+                                            manifest_pin.as_ref(),
+                                            locked_pin.as_ref(),
+                                            &picked,
+                                        )
+                                    })
+                                }
+                                // A refusal installs nothing, so there is no
+                                // downgrade to guard against here.
+                                _ => false,
+                            }
+                        });
+
+                    (above_latest || gated_below).then_some(key_owned)
+                }));
+            }
+            let mut set = BTreeSet::new();
+            for h in handles {
+                if let Ok(Some(key)) = h.await {
+                    set.insert(key);
+                }
+            }
+            set
+        } else {
+            BTreeSet::new()
+        };
+
+        if args.interactive && !manifest_keys_to_update.is_empty() {
+            if rich_picker {
+                match pick_update_rich(
+                    &manifest_keys_to_update,
+                    &manifest,
+                    &all_specifiers,
+                    &real_names,
+                    &ranges,
+                    &explicit_specs,
+                    existing,
+                    &importer,
+                    &self.root,
+                    args.no_save,
+                )
+                .await?
+                {
+                    RichPick::Cancelled => return Ok(Planned::Cancelled),
+                    RichPick::NothingOutdated => {
+                        if indirect_arg_names.is_empty() {
+                            eprintln!("All dependencies up to date.");
+                            return Ok(Planned::Nothing);
+                        }
+                        // Named indirect deps still update even when no direct dep
+                        // has an offerable row: fall through with an empty direct
+                        // selection, matching the demand path's empty-set return.
+                        manifest_keys_to_update.clear();
+                    }
+                    RichPick::Selected(sel) => {
+                        if sel.is_empty() && indirect_arg_names.is_empty() {
+                            eprintln!("No packages selected.");
+                            return Ok(Planned::Nothing);
+                        }
+                        apply_rich_selection(
+                            &sel,
+                            &mut manifest_keys_to_update,
+                            &mut explicit_specs,
+                        );
+                    }
+                }
+            } else {
+                let mut picker_keys = manifest_keys_to_update.clone();
+                let previously_selected = recursive
+                    .as_deref()
+                    .map(|choices| {
+                        apply_previous_catalog_choices(&mut picker_keys, &all_specifiers, choices)
+                    })
+                    .unwrap_or_default();
+                let selection = if picker_keys.is_empty() {
+                    InteractiveSelection {
+                        selected: BTreeSet::new(),
+                        shown: BTreeSet::new(),
+                    }
+                } else {
+                    match pick_update_interactively(
+                        &picker_keys,
+                        &manifest,
+                        &all_specifiers,
+                        &real_names,
+                        &ranges,
+                        existing,
+                        &importer,
+                        &preserve_pin,
+                        &self.root,
+                        args.latest,
+                    )
+                    .await?
+                    {
+                        Some(sel) => sel,
+                        None => return Ok(Planned::Cancelled),
+                    }
+                };
+                if let Some(choices) = recursive.as_mut() {
+                    record_recursive_catalog_choices(
+                        choices,
+                        &all_specifiers,
+                        &selection.shown,
+                        &selection.selected,
+                    );
+                }
+                let selected: BTreeSet<String> = selection
+                    .selected
+                    .into_iter()
+                    .chain(previously_selected)
+                    .collect();
+                if selected.is_empty() && indirect_arg_names.is_empty() {
+                    eprintln!("No packages selected.");
+                    return Ok(Planned::Nothing);
+                }
+                manifest_keys_to_update.retain(|key| selected.contains(key));
+            }
+        }
+
+        // Derived after the picker, whose choices count as named specs. In the rich
+        // one they are all that counts: `-i` and `-i --latest` are the same picker,
+        // and the flag must not drag an in-range pick past its range.
+        let latest = args.latest && !rich_picker;
+        let names_ranges = latest || !explicit_specs.is_empty();
+        let renames_range = |key: &str| latest || explicit_specs.contains_key(key);
+        // Outside `--latest` and `--no-save`, a `^` or `~` range also follows the
+        // version it resolved to. Per key: a bare one does beside `<pkg>@latest`.
+        let follows = !latest && rewrites_specifier && !args.no_save;
+
+        // Another dependency on the package an alias names keeps its version.
+        let real_names_to_update: BTreeSet<&str> = manifest_keys_to_update
+            .iter()
+            .map(|key| (key, real_names[key].as_str()))
+            .filter(|(key, name)| key == name || !all_direct_keys.contains(name))
+            .map(|(_, name)| name)
+            .collect();
+
+        let mut catalog_targets = Vec::new();
+        // A `catalog:` dep gets the same two rewrites as a plain range, applied
+        // to the catalog entry: `--latest` / `<pkg>@latest` re-resolve it at
+        // `latest`, and the cosmetic floor-bump tracks the resolved in-range
+        // version for a `^` / `~` entry (pnpm 10 and 11 both bump it).
+        if (names_ranges || follows) && !args.no_save {
+            for key in &manifest_keys_to_update {
+                let explicit = renames_range(key);
+                if (!explicit && !follows) || preserve_pin.contains(key) {
+                    continue;
+                }
+                let original = all_specifiers.get(key).map(String::as_str).unwrap_or("");
+                let Some(catalog) = catalog_name_from_spec(original) else {
+                    continue;
+                };
+                let Some(original_range) = self
+                    .catalogs
+                    .get(catalog)
+                    .and_then(|entries| entries.get(key))
+                    .cloned()
+                else {
+                    continue;
+                };
+                if !explicit && !specifier::follows_updates(&original_range) {
+                    continue;
+                }
+                let Some(source) = super::catalog_entry_source(&self.root, catalog, key) else {
+                    continue;
+                };
+                let wanted = explicit.then(|| {
+                    let target = explicit_specs.get(key).map_or("latest", String::as_str);
+                    specifier::with_range(&original_range, &real_names[key], target)
+                });
+                catalog_targets.push(CatalogUpdateTarget {
+                    manifest_key: key.clone(),
+                    catalog: catalog.to_string(),
+                    original_range,
+                    wanted,
+                    source,
+                });
+            }
+        }
+
+        // The manifest the resolver gets. `workspace:` specs are skipped: they
+        // refer to local packages, not registry versions. `preserve_pin` entries
+        // (a manifest pin newer than the dist-tag latest) stay too, so the
+        // resolver comes back to the original version and the pin is left alone.
+        let mut asks = manifest.clone();
+        if names_ranges && !args.no_save {
+            for key in &manifest_keys_to_update {
+                if !renames_range(key) {
+                    continue;
+                }
+                let real_name = &real_names[key];
+                let original = all_specifiers.get(key).map(String::as_str).unwrap_or("");
+                if keeps_source(original, explicit_specs.contains_key(key))
+                    || aube_util::pkg::is_catalog_spec(original)
+                    || preserve_pin.contains(key)
+                {
+                    continue;
+                }
+                // Concrete `<pkg>@<spec>` args inject their own spec as the
+                // resolver range; the `--latest` flag (no per-key spec) and
+                // `<pkg>@latest` inject the `latest` dist-tag.
+                let target = explicit_specs
+                    .get(key)
+                    .map(String::as_str)
+                    .unwrap_or("latest");
+                let new_spec = specifier::with_range(original, real_name, target);
+                section_mut(&mut asks, declarations[key].1).insert(key.clone(), new_spec);
+            }
+        }
+
+        let peers: BTreeSet<String> = own_peers
+            .into_iter()
+            .filter(|name| {
+                if update_all {
+                    !args.interactive && !args.dev && !ignored_updates.matches(name)
+                } else {
+                    indirect_arg_names.contains(*name) && !explicit_specs.contains_key(*name)
+                }
+            })
+            .map(str::to_string)
+            .collect();
+        // Which part of the project's tree may leave its locked versions, by
+        // pnpm's rule. A dependency being updated moves wherever the tree has it.
+        // With `--latest`, or when nothing is named, so does everything below it,
+        // as far down as `--depth` says. The rest keeps what the lockfile holds,
+        // the other projects of a workspace included.
+        let direct: BTreeSet<String> = manifest_keys_to_update
+            .iter()
+            .chain(&peers)
+            .cloned()
+            .collect();
+        let unlocked: aube_resolver::Unlocked = {
+            let frame = |pkg: &LockedPackage| (pkg.name.clone(), pkg.version.clone());
+            let locked = existing
+                .into_iter()
+                .flat_map(|graph| graph.packages.values());
+            let named: BTreeSet<String> = locked
+                .clone()
+                .filter(|pkg| {
+                    let name = pkg.registry_name();
+                    real_names_to_update.contains(name)
+                        || indirect_arg_names.contains(name)
+                        || indirect_arg_names.contains(&pkg.name)
+                })
+                .map(|pkg| pkg.name.clone())
+                .collect();
+            // `apply` settles `<indirect>@<spec>` in the lockfile it resolves from.
+            let settled: BTreeSet<String> = explicit_specs
+                .keys()
+                .filter(|name| indirect_arg_names.contains(*name))
+                .cloned()
+                .collect();
+            // The locked packages whose dependencies stay: all but the updated
+            // trees. A package an updated tree newly moves to can be one of these,
+            // when another project has it locked, so the way down counts as well.
+            let whole_trees = latest || (update_all && !args.interactive);
+            let mut kept: BTreeSet<(String, String)> = locked.map(frame).collect();
+            if whole_trees {
+                for pkg in existing.into_iter().flat_map(|graph| {
+                    importer_packages(graph, &importer, |dep| direct.contains(dep))
+                }) {
+                    kept.remove(&frame(pkg));
+                }
+            }
+            let (depth, ignored) = (self.depth, ignored_updates);
+            std::sync::Arc::new(move |name, above| match above.last() {
+                None => direct.contains(name),
+                Some(_) if ignored.matches(name) || settled.contains(name) => false,
+                Some(parent) => {
+                    named.contains(name)
+                        || (whole_trees
+                            && above.len() <= depth
+                            && (direct.contains(&above[0].0) || !kept.contains(parent)))
+                }
+            })
+        };
+        Ok(Planned::Update(Box::new(ProjectUpdate {
+            dir: dir.to_path_buf(),
+            importer,
+            manifest,
+            asks,
+            declarations,
+            specifiers: all_specifiers,
+            real_names,
+            keys: manifest_keys_to_update,
+            indirect: indirect_arg_names,
+            peers,
+            explicit_specs,
+            latest,
+            follows,
+            catalog_targets,
+            unlocked,
+        })))
+    }
+
+    /// Resolves the projects and writes what came out: each `package.json`, the
+    /// catalogs and the lockfile. The caller installs it.
+    async fn apply(&self, mut projects: Vec<ProjectUpdate>) -> miette::Result<()> {
+        let args = self.args;
+        if args.packages.is_empty() {
+            eprintln!("Updating all dependencies...");
+        } else {
+            let names = args.packages.iter().map(|arg| split_pkg_arg(arg).0);
+            eprintln!("Updating: {}", names.collect::<Vec<_>>().join(", "));
+        }
+
+        let mut catalogs = self.catalogs.clone();
+        for target in projects.iter().flat_map(|project| &project.catalog_targets) {
+            if let Some(wanted) = &target.wanted
+                && let Some(entries) = catalogs.get_mut(&target.catalog)
+            {
+                entries.insert(target.manifest_key.clone(), wanted.clone());
+            }
+        }
+
+        // `<indirect>@<spec>` gives the edges to that package its spec, and leaves
+        // its locked copies out of the lockfile the resolver reuses.
+        let mut reused = self.lockfile.clone();
+        for (name, target) in projects.iter().flat_map(|project| {
+            let specs = project.explicit_specs.iter();
+            specs.filter(|(name, _)| project.indirect.contains(*name))
+        }) {
+            let Some(reused) = &mut reused else { break };
+            reused
+                .packages
+                .retain(|_, pkg| pkg.name != *name && pkg.alias_of.as_ref() != Some(name));
+            for parent in reused.packages.values_mut() {
+                if let Some(edge) = parent.dependencies.get_mut(name) {
+                    edge.clone_from(target);
+                }
+            }
+        }
+
+        // Wire the pnpmfile in so `readPackage` applies during an update too, and
+        // `afterAllResolved` gets to rewrite the graph before it is written: the
+        // install that follows finds the lockfile fresh and runs neither.
+        let pnpmfile_paths = self.pnpmfile.resolve(&self.root)?.ordered();
+        // The importer ids count only when there is no lockfile at all, where an
+        // empty list means the root.
+        super::run_pnpmfile_pre_resolution(
+            &pnpmfile_paths,
+            &self.root,
+            self.lockfile.as_ref(),
+            &self.manifest,
+            &[],
+        )
+        .await?;
+        let (read_package_host, read_package_forwarders) =
+            match crate::pnpmfile::ReadPackageHostChain::spawn(&pnpmfile_paths, &self.root)
+                .await
+                .wrap_err("failed to start pnpmfile readPackage host")?
+            {
+                Some((h, f)) => (Some(h), f),
+                None => (None, Vec::new()),
+            };
+        let mut resolver = super::build_resolver(
+            &self.root,
+            &self.manifest,
+            catalogs,
+            args.ignore_scripts,
+            self.lockfile_kind,
+        )?;
+        if let Some(host) = read_package_host {
+            resolver = resolver
+                .with_read_package_hook(Box::new(host) as Box<dyn aube_resolver::ReadPackageHook>);
+        }
+        // A project with a lockfile of its own needs the members too: a
+        // `workspace:<name>@<range>` alias is rewritten to its target's directory
+        // (nubjs/nub#721).
+        let (workspace_versions, workspace_dirs) = workspace_members(&self.root)?;
+        let mut member_importers = BTreeMap::new();
+        for (name, dir) in &workspace_dirs {
+            let importer = super::workspace_importer_path(&self.root, dir)?;
+            member_importers.insert(name.clone(), importer);
+        }
+        resolver = resolver
+            .with_project_root(self.root.clone())
+            .with_workspace_member_importers(member_importers);
+
+        let mut manifests: Vec<(String, PackageJson)> = Vec::new();
+        for project in &projects {
+            resolver = resolver.with_unlocked(project.importer.clone(), project.unlocked.clone());
+            manifests.push((project.importer.clone(), project.asks.clone()));
+        }
+        // Every other importer is carried over as locked (see
+        // `carry_over_other_importers`), but for two kinds, which resolve here
+        // with the rest of their trees still locked.
+        //
+        // One binds a peer to a dependency of the root that moves: that was
+        // decided against the old version. `<indirect>@<spec>` is out of `reused`
+        // graph-wide, so a direct dependency such a project has on it is pinned to
+        // its locked version for this resolve, and its range restored afterwards.
+        let mut member_pins: Vec<(String, Vec<(String, String)>)> = Vec::new();
+        let root_project = projects.iter().find(|project| project.importer == ".");
+        if let (Some(root), Some(locked), Some(reused)) =
+            (root_project, &self.lockfile, &mut reused)
+        {
+            let moving: BTreeSet<&str> = locked
+                .importers
+                .get(".")
+                .into_iter()
+                .flatten()
+                .filter(|dep| (root.unlocked)(&dep.name, &[]))
+                .map(|dep| dep.dep_path.as_str())
+                .collect();
+            for importer in unbind_peers_on_unlocked(locked, reused, &moving) {
+                if manifests.iter().any(|(updated, _)| *updated == importer) {
+                    continue;
+                }
+                let mut manifest = self.manifest_of(&importer)?;
+                let unpinned = manifest.clone();
+                let pins = pin_unlocked_direct_deps(
+                    locked,
+                    reused,
+                    &importer,
+                    &mut manifest,
+                    &self.declared(&importer, &unpinned),
+                    |name, spec| resolver.override_decides(&importer, &unpinned, name, spec),
+                );
+                member_pins.push((importer.clone(), pins));
+                manifests.push((importer, manifest));
+            }
+        }
+        // The other asks for a catalog entry that changes, and moves with it.
+        let changing: BTreeSet<(&str, &str)> = projects
+            .iter()
+            .flat_map(|project| &project.catalog_targets)
+            .map(|target| (target.catalog.as_str(), target.manifest_key.as_str()))
+            .collect();
+        for (importer, deps) in self.lockfile.iter().flat_map(|locked| &locked.importers) {
+            let moving: BTreeSet<String> = deps
+                .iter()
+                .filter(|dep| {
+                    let spec = dep.specifier.as_deref();
+                    spec.and_then(catalog_name_from_spec)
+                        .is_some_and(|catalog| changing.contains(&(catalog, dep.name.as_str())))
+                })
+                .map(|dep| dep.name.clone())
+                .collect();
+            if moving.is_empty() || projects.iter().any(|project| project.importer == *importer) {
+                continue;
+            }
+            if !manifests.iter().any(|(known, _)| known == importer) {
+                manifests.push((importer.clone(), self.manifest_of(importer)?));
+            }
+            let direct = move |name: &str, above: &[_]| above.is_empty() && moving.contains(name);
+            resolver = resolver.with_unlocked(importer.clone(), std::sync::Arc::new(direct));
+        }
+
+        // What an override gives a dependency says nothing about the range its
+        // project declares: written there, it could meet another override on the
+        // next install. So the range stays, or becomes the one the command names,
+        // as in pnpm 12.
+        let overridden: Vec<BTreeSet<String>> = projects
+            .iter()
+            .map(|project| {
+                let asks = self.declared(&project.importer, &project.asks);
+                let decided = |key: &&String| {
+                    asks.get(*key).is_some_and(|(spec, _)| {
+                        resolver.override_decides(&project.importer, &project.asks, key, spec)
+                    })
+                };
+                project.keys.iter().filter(decided).cloned().collect()
+            })
+            .collect();
+        let mut graph = resolver
+            .resolve_workspace(&manifests, reused.as_ref(), &workspace_versions)
+            .await
+            .map_err(miette::Report::new)
+            .wrap_err("failed to resolve dependencies")?;
+        for (importer, pins) in &member_pins {
+            for dep in graph.importers.get_mut(importer).into_iter().flatten() {
+                if let Some((_, spec)) = pins.iter().find(|(name, _)| *name == dep.name) {
+                    dep.specifier = Some(spec.clone());
+                }
+            }
+        }
+        if !args.interactive {
+            let targeted: BTreeSet<&String> =
+                projects.iter().flat_map(|project| &project.keys).collect();
+            let blocked_updates = resolver
+                .age_gated_updates(&graph)
+                .into_iter()
+                .filter(|update| targeted.contains(&update.name))
+                .map(|update| (update.name, update.version))
+                .collect();
+            super::warn_age_gated_updates(&blocked_updates);
+        }
+        drop(resolver);
+        // Drain the readPackage stderr forwarders so resolve-time `ctx.log`
+        // records flush to stdout before afterAllResolved emits its own.
+        crate::pnpmfile::ReadPackageHostChain::drain_forwarders(read_package_forwarders).await;
+        crate::pnpmfile::run_after_all_resolved_chain(
+            &pnpmfile_paths,
+            &self.root,
+            &self.manifest,
+            &mut graph,
+        )
+        .await?;
+        if is_workspace_root(&self.root) {
+            install::link_projects_of_update(&self.root, &mut graph)?;
+            if let Some(locked) = self.lockfile.clone() {
+                graph = carry_over_other_importers(graph, locked);
+            }
+        }
+        // The last thing that can refuse the result, so nothing is written yet.
+        crate::patches::record_patches_on_graph(&self.root, &mut graph)?;
+
+        self.write_catalogs(&projects, &overridden, &mut graph)?;
+        for project in &projects {
+            if projects.len() > 1 {
+                eprintln!(
+                    "{}:",
+                    project.manifest.name.as_ref().unwrap_or(&project.importer)
+                );
+            }
+            self.report(project, &graph);
+        }
+        eprintln!("Resolved {} packages", graph.packages.len());
+        if args.no_save {
+            // The resolver kept the declared ranges, so the refreshed lockfile
+            // agrees with the unchanged manifests.
+            eprintln!("Skipping package.json update (--no-save)");
+        } else {
+            let several = projects.len() > 1;
+            for (project, overridden) in projects.iter_mut().zip(&overridden) {
+                if self.write_manifest(project, overridden, &mut graph)? {
+                    match project.importer.as_str() {
+                        importer if several && importer != "." => {
+                            eprintln!("Updated {importer}/package.json");
+                        }
+                        _ => eprintln!("Updated package.json"),
+                    }
+                }
+            }
+        }
+
+        let manifest = projects
+            .iter()
+            .find(|project| project.importer == ".")
+            .map_or(&self.manifest, |project| &project.manifest);
+        install::finalize_lockfile_graph(&self.root, &mut graph, manifest, &self.pnpmfile).await?;
+        super::write_and_log_lockfile(&self.root, &graph, manifest)?;
+        Ok(())
+    }
+
+    fn manifest_of(&self, importer: &str) -> miette::Result<PackageJson> {
+        PackageJson::from_path(&self.root.join(importer).join("package.json"))
+            .map_err(miette::Report::new)
+            .wrap_err_with(|| format!("failed to read {importer}/package.json"))
+    }
+
+    /// Gives each catalog entry that was updated its new range, in its file and in
+    /// `graph`.
+    fn write_catalogs(
+        &self,
+        projects: &[ProjectUpdate],
+        overridden: &[BTreeSet<String>],
+        graph: &mut LockfileGraph,
+    ) -> miette::Result<()> {
+        let mut updates: BTreeMap<super::CatalogSource, Vec<super::catalogs::CatalogUpdate>> =
+            BTreeMap::new();
+        let mut done = BTreeSet::new();
+        for (project, overridden) in projects.iter().zip(overridden) {
+            for target in &project.catalog_targets {
+                let key = &target.manifest_key;
+                if overridden.contains(key) || done.contains(&(&target.catalog, key)) {
+                    continue;
+                }
+                let Some(resolved) = installed_version(graph, &project.importer, key) else {
+                    continue;
+                };
+                let range = rewrite_specifier(
+                    &target.original_range,
+                    &project.real_names[key],
+                    resolved,
+                    self.args.exact,
+                    project.explicit_specs.get(key),
+                );
+                done.insert((&target.catalog, key));
+                if let Some(entry) = graph
+                    .catalogs
+                    .get_mut(&target.catalog)
+                    .and_then(|entries| entries.get_mut(key))
+                {
+                    entry.specifier = range.clone();
+                }
+                if range != target.original_range {
+                    let of_source = updates.entry(target.source.clone()).or_default();
+                    of_source.push(super::catalogs::CatalogUpdate {
+                        catalog: target.catalog.clone(),
+                        package: key.clone(),
+                        range,
+                    });
+                }
+            }
+        }
+        for (source, updates) in &updates {
+            super::catalogs::update_catalog_entries(source, updates)?;
+            let path = match source {
+                super::CatalogSource::WorkspaceYaml(path)
+                | super::CatalogSource::PackageJson { path, .. } => path,
+            };
+            eprintln!("Updated {}", path.display());
+        }
+        Ok(())
+    }
+
+    /// Prints what the update did to each dependency of `project`.
+    fn report(&self, project: &ProjectUpdate, graph: &LockfileGraph) {
+        let importer = &project.importer;
+        // A concrete `<pkg>@<version>` that resolved to the version already
+        // installed isn't "already latest".
+        let named = |name: &str| {
+            let spec = project.explicit_specs.get(name);
+            spec.is_some_and(|spec| spec != "latest")
+        };
+        let version = |graph, name| installed_version(graph, importer, name);
+        let peers = project.peers.difference(&project.indirect);
+        for name in project.keys.iter().chain(peers) {
+            let old = self.lockfile.as_ref().and_then(|g| version(g, name));
+            match (old, version(graph, name)) {
+                (Some(old), Some(new)) if old != new => eprintln!("  {name}: {old} -> {new}"),
+                (Some(ver), Some(_)) if named(name) => {
+                    eprintln!("  {name}: {ver} (already at target)");
+                }
+                (Some(ver), Some(_)) => eprintln!("  {name}: {ver} (already latest)"),
+                (None, Some(new)) => eprintln!("  {name}: (new) {new}"),
+                (Some(old), None) => eprintln!("  {name}: {old} -> (removed from graph)"),
+                (None, None) => {}
+            }
+        }
+        if project.indirect.is_empty() {
+            return;
+        }
+        let old = importer_versions(self.lockfile.as_ref().unwrap_or(graph), importer);
+        let new = importer_versions(graph, importer);
+        let all = |versions: &BTreeMap<&str, BTreeSet<&str>>, name: &str| {
+            let of_name = versions.get(name).into_iter().flatten().copied();
+            of_name.collect::<Vec<_>>().join(", ")
+        };
+        for name in &project.indirect {
+            let (old, new) = (all(&old, name), all(&new, name));
+            if new.is_empty() {
+                eprintln!("  {name}: {old} -> (removed from graph)");
+            } else if old != new {
+                eprintln!("  {name}: {old} -> {new}");
+            } else if named(name) {
+                eprintln!("  {name}: {new} (already at target)");
+            } else if self.args.packages.contains(name) {
+                eprintln!("  {name}: {new} (already latest)");
+            }
+        }
+    }
+
+    /// Saves the ranges `project` updated in its `package.json`, keeping the
+    /// operator (`^`, `~`, none) and any `npm:` alias, and records them in `graph`.
+    /// Returns whether the file changed.
+    fn write_manifest(
+        &self,
+        project: &mut ProjectUpdate,
+        overridden: &BTreeSet<String>,
+        graph: &mut LockfileGraph,
+    ) -> miette::Result<bool> {
+        let asks = self.declared(&project.importer, &project.asks);
+        let mut changed = false;
+        for key in &project.keys {
+            let original = &project.specifiers[key];
+            // The operator is what a range follows by. Dist-tags, exact pins and
+            // raw ranges (`>=1.0`) stay as they are.
+            if !project.renames_range(key)
+                && !(project.follows && specifier::follows_updates(original))
+            {
+                continue;
+            }
+            let named = project.explicit_specs.get(key);
+            if keeps_source(original, named.is_some()) || aube_util::pkg::is_catalog_spec(original)
+            {
+                continue;
+            }
+            let mut exact_pin = self.args.exact;
+            let resolved = if overridden.contains(key) {
+                let named = named.filter(|spec| aube_semver::parse_range(spec).is_ok());
+                // A range is written as the command gives it.
+                exact_pin |= named.is_some_and(|spec| node_semver::Version::parse(spec).is_err());
+                named.cloned()
+            } else {
+                installed_version(graph, &project.importer, key).map(str::to_string)
+            };
+            let Some(resolved) = resolved else {
+                continue;
+            };
+            let real_name = &project.real_names[key];
+            let new_spec = rewrite_specifier(original, real_name, &resolved, exact_pin, named);
+            // Record the saved range on the importer too, so the lockfile agrees
+            // with the manifest it is written beside. Left stale, the install that
+            // follows reads it as drift and re-resolves the whole workspace, which
+            // can move another importer's copy of the same package
+            // (nubjs/nub#1001).
+            for dep in graph
+                .importers
+                .get_mut(&project.importer)
+                .into_iter()
+                .flatten()
+                .filter(|dep| {
+                    dep.name == *key
+                        && !overridden.contains(key)
+                        && dep.specifier.as_ref() == asks.get(key).map(|(spec, _)| spec)
+                })
+            {
+                dep.specifier = Some(new_spec.clone());
+            }
+            if new_spec != *original {
+                section_mut(&mut project.manifest, project.declarations[key].1)
+                    .insert(key.clone(), new_spec);
+                changed = true;
+            }
+        }
+        if changed {
+            let path = project.dir.join("package.json");
+            super::write_manifest_dep_sections(&path, &project.manifest)?;
+        }
+        Ok(changed)
+    }
 }
 
 async fn run_global(args: UpdateArgs) -> miette::Result<Option<i32>> {
@@ -1498,7 +1665,7 @@ async fn pick_update_interactively(
     real_names: &BTreeMap<String, String>,
     ranges: &BTreeMap<String, String>,
     existing: Option<&aube_lockfile::LockfileGraph>,
-    existing_importers: &[&str],
+    importer: &str,
     preserve_pin: &BTreeSet<String>,
     cwd: &std::path::Path,
     latest: bool,
@@ -1599,7 +1766,7 @@ async fn pick_update_interactively(
             continue;
         };
         let current = existing
-            .and_then(|g| lookup_pkg(g, existing_importers, key))
+            .and_then(|g| lookup_pkg(g, importer, key))
             .map(|p| p.version.as_str());
         let wanted_info = super::policy_version_info(
             packument,
@@ -1785,7 +1952,7 @@ async fn pick_update_rich(
     ranges: &BTreeMap<String, String>,
     explicit_specs: &BTreeMap<String, String>,
     existing: Option<&aube_lockfile::LockfileGraph>,
-    existing_importers: &[&str],
+    importer: &str,
     cwd: &std::path::Path,
     no_save: bool,
 ) -> miette::Result<RichPick> {
@@ -1818,7 +1985,7 @@ async fn pick_update_rich(
         };
         let real_name = &real_names[*key];
         let Some(current) = existing
-            .and_then(|g| lookup_pkg(g, existing_importers, key))
+            .and_then(|g| lookup_pkg(g, importer, key))
             .map(|p| p.version.clone())
         else {
             continue;
@@ -1942,53 +2109,48 @@ pub(crate) fn catalog_name_from_spec(specifier: &str) -> Option<&str> {
         .map(|name| if name.is_empty() { "default" } else { name })
 }
 
-/// Look up the LockedPackage for a direct dep of the current importer.
-///
-/// Walks `importer_paths` in order and returns the first match found via
-/// the importer's `DirectDep` edge — using `dep_path` for an exact lookup
-/// rather than name-matching across `g.packages`. This matters when the
-/// same package name appears multiple times in the lockfile (e.g. a
-/// `catalog:` dep at one version plus the same name pulled in transitively
-/// at an older version): a name-only `g.packages.values().find(...)` walks
-/// the BTreeMap in `dep_path` lex order and returns whichever version
-/// happens to come first, mis-reporting the user's "current" version and
-/// driving phantom upgrade offers in `--interactive`. Discussion #623.
-///
-/// `importer_paths` should list the candidate importer keys to try — `"."`
-/// first (standalone or workspace-root cwd), then the cwd's path relative
-/// to the workspace root (sub-package under a shared lockfile).
-///
-/// Returns `None` when no candidate importer carries a `DirectDep` for
-/// the requested key. Deliberately does NOT fall back to a name scan
-/// across `g.packages`: in a `update -r` fanout the lockfile read between
-/// per-project iterations contains the previously-processed project's
-/// importer entries but not yet the current one, and a name scan would
-/// return some other importer's snapshot of the same name and trip the
-/// `preserve_pin` guard with the wrong "current" version. All supported
-/// lockfile formats (`aube`, `pnpm`, `npm`, `yarn`, `bun`) populate
-/// `importers` from their per-importer direct-dep records, so an
-/// importer-only lookup is sufficient. They record an alias under its own key,
-/// and the package it names can be a dependency too, at another version.
+/// The locked package behind a direct dependency of `importer`, by its own edge.
+/// The name alone doesn't tell: a lockfile can hold several versions of it, one an
+/// importer's `catalog:` entry and another some package's (discussion #623).
 fn lookup_pkg<'a>(
-    g: &'a aube_lockfile::LockfileGraph,
-    importer_paths: &[&str],
+    g: &'a LockfileGraph,
+    importer: &str,
     manifest_key: &str,
-) -> Option<&'a aube_lockfile::LockedPackage> {
-    for importer in importer_paths {
-        let Some(deps) = g.importers.get(*importer) else {
-            continue;
-        };
-        if let Some(dep) = deps.iter().find(|d| d.name == manifest_key)
-            && let Some(pkg) = g.get_package(&dep.dep_path)
-        {
-            return Some(pkg);
+) -> Option<&'a LockedPackage> {
+    let deps = g.importers.get(importer)?;
+    let dep = deps.iter().find(|dep| dep.name == manifest_key)?;
+    g.get_package(&dep.dep_path)
+}
+
+/// The version of a direct dependency that an update can move, which a project of
+/// the workspace doesn't have.
+fn installed_version<'a>(graph: &'a LockfileGraph, importer: &str, name: &str) -> Option<&'a str> {
+    let pkg = lookup_pkg(graph, importer, name)?;
+    let linked = matches!(pkg.local_source, Some(LocalSource::Link(_)));
+    (!linked).then_some(&pkg.version)
+}
+
+/// The versions of each name (and aliased real name) `importer` reaches.
+fn importer_versions<'a>(
+    graph: &'a LockfileGraph,
+    importer: &str,
+) -> BTreeMap<&'a str, BTreeSet<&'a str>> {
+    let mut versions: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for pkg in importer_packages(graph, importer, |_| true) {
+        for name in std::iter::once(&pkg.name).chain(&pkg.alias_of) {
+            let of_name = versions.entry(name.as_str()).or_default();
+            of_name.insert(pkg.version.as_str());
         }
     }
-    None
+    versions
+}
+
+fn is_workspace_root(dir: &Path) -> bool {
+    crate::dirs::find_workspace_root(dir).is_some_and(|root| root == dir)
 }
 
 struct UpdateSettings {
-    ignored: BTreeSet<String>,
+    ignored: PackageNameMatcher,
     rewrites_specifier: bool,
 }
 
@@ -1997,7 +2159,7 @@ fn resolve_update_settings(
     manifest: &aube_manifest::PackageJson,
 ) -> UpdateSettings {
     super::with_settings_ctx(cwd, |ctx| UpdateSettings {
-        ignored: ignored_update_dependencies_from_ctx(ctx, manifest),
+        ignored: PackageNameMatcher::new(ignored_update_dependencies_from_ctx(ctx, manifest)),
         rewrites_specifier: aube_settings::resolved::update_rewrites_specifier(ctx),
     })
 }
@@ -2022,11 +2184,23 @@ pub(super) fn ignored_update_dependencies_from_ctx(
     ignored
 }
 
+/// How many levels below the project an update reaches.
+fn parse_depth(depth: Option<&str>) -> miette::Result<usize> {
+    match depth {
+        None => Ok(usize::MAX),
+        Some(depth) if depth.eq_ignore_ascii_case("infinity") => Ok(usize::MAX),
+        Some(depth) => depth
+            .parse()
+            .map_err(|_| miette!("--depth takes a number or `Infinity`, not `{depth}`")),
+    }
+}
+
 async fn run_filtered(
     mut args: UpdateArgs,
     filter: &aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<Option<i32>> {
     reject_unsupported_pkg_specs(&args.packages)?;
+    let depth = parse_depth(args.depth.as_deref())?;
     let cwd = crate::dirs::cwd()?;
     let (root, matched) = super::select_workspace_packages(&cwd, filter, "update")?;
     if matched.is_empty() {
@@ -2039,198 +2213,77 @@ async fn run_filtered(
         install::run_root_preinstall(scripts, &root, args.lockfile_only, "update").await?;
     }
     args.dev_preinstall_already_run = true;
-    let shared_workspace_lockfile = resolve_shared_workspace_lockfile(&root);
-    let root_manifest = if shared_workspace_lockfile {
-        Some(super::load_manifest_or_default(&root)?)
-    } else {
-        None
-    };
     let mut lifecycle_importers = BTreeSet::from([".".to_string()]);
     for pkg in &matched {
         lifecycle_importers.insert(super::workspace_importer_path(&root, &pkg.dir)?);
     }
     let mut exit_code = None;
-    let mut completed_update = false;
     let result = async {
-        let mut catalog_choices = RecursiveCatalogChoices::new();
-        let mut ignored_builds = None;
+        let mut choices = RecursiveCatalogChoices::new();
+        if !resolve_shared_workspace_lockfile(&root) {
+            // Each project has a lockfile, and so an install, of its own.
+            let mut args = args.clone();
+            args.workspace = false;
+            let mut ignored_builds = None;
+            for pkg in matched {
+                super::retarget_cwd(&pkg.dir)?;
+                let filter = aube_workspace::selector::EffectiveFilter::default();
+                exit_code = install::defer_ignored_builds(
+                    Box::pin(run_inner(args.clone(), filter, Some(&mut choices))).await,
+                    &mut ignored_builds,
+                )?
+                .flatten();
+                if exit_code.is_some() {
+                    break;
+                }
+            }
+            return ignored_builds.map_or(Ok(()), Err);
+        }
+
+        super::retarget_cwd(&root)?;
+        let lock = super::take_install_project_lock(&root)?;
+        let pnpmfile = args.pnpmfile_flags().anchored(&root);
+        let update = Update::at(root, &args, depth, pnpmfile)?;
+        let mut projects = Vec::new();
         for pkg in matched {
-            let root_graph = if let Some(root_manifest) = root_manifest.as_ref() {
-                Some(read_workspace_lockfile(&root, root_manifest)?)
-            } else {
-                None
-            };
-            super::retarget_cwd(&pkg.dir)?;
-            // pnpm's recursive update silently skips packages that aren't
-            // declared in a given project's manifest — only updates the
-            // ones that match. Without this the fanout hard-errors on the
-            // first project that's missing one of the named deps. Compute
-            // the per-project arg list by filtering against the project's
-            // direct deps, then skip the project entirely if nothing
-            // matched (no work to do, no noise).
-            let mut per_pkg = args.clone();
-            // The top-level `run` already emitted any `--depth` warning;
-            // clear it on the per-pkg clone so the recursive call doesn't
-            // re-warn once per matched workspace package.
-            per_pkg.depth = None;
-            // `-w` retargets cwd at the workspace root inside `run`. Each
-            // per-package iteration here already retargets via
-            // `retarget_cwd(&pkg.dir)`; if the flag survived the clone,
-            // the inner `run` would re-retarget every iteration to the
-            // workspace root and lock/rewrite the root manifest for every
-            // package, leaving the per-package merge step with nothing to
-            // pick up. `-r` plus `-w` is documented as a no-op precisely
-            // because `-r` already includes the root in its sweep.
-            per_pkg.workspace = false;
-            if !args.packages.is_empty() {
-                let manifest_path = pkg.dir.join("package.json");
-                let project_manifest = aube_manifest::PackageJson::from_path(&manifest_path)
-                    .map_err(miette::Report::new)
-                    .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
-                // Mirror the bucket filter from `run` so the declared set
-                // ignores entries the inner update would skip — without
-                // this an arg that's only a devDep under `--prod` survives
-                // the filter here and then hard-errors inside `run` with
-                // 'package X is not a dependency'.
-                let include_prod = !args.dev;
-                let include_dev = !args.prod;
-                let include_optional = !args.no_optional && !args.dev;
-                let declared: BTreeSet<String> = project_manifest
-                    .dependencies
-                    .keys()
-                    .filter(|_| include_prod)
-                    .chain(
-                        project_manifest
-                            .dev_dependencies
-                            .keys()
-                            .filter(|_| include_dev),
-                    )
-                    .chain(
-                        project_manifest
-                            .optional_dependencies
-                            .keys()
-                            .filter(|_| include_optional),
-                    )
-                    .cloned()
-                    .collect();
-                // Same set ignoring flag filters. Used to distinguish
-                // "flag-excluded direct dep" from "truly indirect dep"
-                // before the lockfile fallback below — a devDep named
-                // under `--prod` is in the lockfile too, so without
-                // this guard it would get rescued by
-                // `project_lockfile_names` and pushed into the inner
-                // `run` as if it were transitive.
-                let all_declared: BTreeSet<String> = project_manifest
-                    .dependencies
-                    .keys()
-                    .chain(project_manifest.dev_dependencies.keys())
-                    .chain(project_manifest.optional_dependencies.keys())
-                    .cloned()
-                    .collect();
-                // Pull in indirect-dep names from the project's lockfile
-                // too — without this, `aube update -r <indirect>@latest`
-                // is silently dropped from every project (the indirect
-                // isn't in `declared`, the per-project filter empties
-                // `per_pkg.packages`, and the inner `run` is never
-                // invoked). Prefer the project's own per-project
-                // lockfile; fall back to the shared workspace-root
-                // lockfile (the one `aube install` writes) when there
-                // isn't one yet.
-                // Only the project's own importer counts: the shared
-                // lockfile also holds every other member's tree.
-                let project_importer = super::workspace_importer_path(&root, &pkg.dir)
-                    .unwrap_or_else(|_| ".".to_string());
-                let project_lockfile_names: BTreeSet<String> =
-                    aube_lockfile::parse_lockfile(&pkg.dir, &project_manifest)
-                        .ok()
-                        .or_else(|| {
-                            super::find_workspace_root(&pkg.dir).ok().and_then(|ws| {
-                                aube_lockfile::parse_lockfile(&ws, &project_manifest).ok()
-                            })
-                        })
-                        .map(|g| importer_package_names(&g, &project_importer))
-                        .unwrap_or_default();
-                // Compare each arg's bare name (stripping any
-                // `@<spec>` suffix) against the project's declared deps
-                // and lockfile names, but pass the original raw arg into
-                // the inner `run` call so it re-parses `<pkg>@latest`
-                // consistently.
-                per_pkg.packages = args
-                    .packages
-                    .iter()
-                    .filter(|raw| {
-                        let name = split_pkg_arg(raw).0;
-                        if declared.contains(name) {
-                            return true;
-                        }
-                        // Flag-excluded direct dep — drop instead of
-                        // letting `project_lockfile_names` rescue it as
-                        // a fake indirect. Mirrors pnpm's silent skip
-                        // for `-r --prod <devdep>`.
-                        if all_declared.contains(name) {
-                            return false;
-                        }
-                        project_lockfile_names.contains(name)
-                    })
-                    .cloned()
-                    .collect();
-                if per_pkg.packages.is_empty() {
-                    continue;
-                }
-            }
-            exit_code = install::defer_ignored_builds(
-                Box::pin(run_inner(
-                    per_pkg,
-                    aube_workspace::selector::EffectiveFilter::default(),
-                    !shared_workspace_lockfile,
-                    args.interactive.then_some(&mut catalog_choices),
-                ))
-                .await,
-                &mut ignored_builds,
-            )?
-            .flatten();
-            if exit_code.is_some() {
-                break;
-            }
-            if let (Some(root_manifest), Some(root_graph)) = (root_manifest.as_ref(), root_graph) {
-                merge_filtered_update_lockfile(
-                    &root,
-                    &pkg.dir,
-                    &pkg.manifest,
-                    root_manifest,
-                    root_graph,
-                    &args.pnpmfile_flags().anchored(&pkg.dir),
-                )
-                .await?;
-            }
-            completed_update = true;
-        }
-        // A later picker cancellation does not roll back importer updates the
-        // user already confirmed, so materialize those completed updates before
-        // returning 130. Cancellation remains the command's exit status even if
-        // this best-effort install fails, but keep that failure visible.
-        if shared_workspace_lockfile && completed_update {
-            super::retarget_cwd(&root)?;
-            let lock = super::take_install_project_lock(&root)?;
-            let mut chained = chained_install_options(&args);
-            if runs_project_lifecycle(&args) {
-                chained.skip_root_lifecycle = false;
-                chained.root_preinstall_already_ran = true;
-                chained.lifecycle_importers = Some(lifecycle_importers);
-            }
-            if let Err(error) = install::run_with_project_lock(chained, &lock).await {
-                if exit_code == Some(130) {
-                    tracing::error!(
-                        code = aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED,
-                        %error,
-                        "deferred install failed while finalizing updates before cancellation"
-                    );
-                } else {
-                    return Err(error);
+            match update
+                .plan(&pkg.dir, pkg.manifest, Some(&mut choices))
+                .await?
+            {
+                Planned::Update(project) => projects.push(*project),
+                Planned::Nothing => {}
+                // What was picked for the projects before this one still counts.
+                Planned::Cancelled => {
+                    exit_code = Some(130);
+                    break;
                 }
             }
         }
-        ignored_builds.map_or(Ok(()), Err)
+        if projects.is_empty() {
+            return Ok(());
+        }
+        update.apply(projects).await?;
+
+        let mut chained = chained_install_options(&args);
+        // `apply` ran it: once per update, as in pnpm.
+        chained.pre_resolution_hook_already_ran = true;
+        if runs_project_lifecycle(&args) {
+            chained.skip_root_lifecycle = false;
+            chained.root_preinstall_already_ran = true;
+            chained.lifecycle_importers = Some(lifecycle_importers);
+        }
+        match install::run_with_project_lock(chained, &lock).await {
+            // Cancelling stays the command's exit code.
+            Err(error) if exit_code == Some(130) => {
+                tracing::error!(
+                    code = aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED,
+                    %error,
+                    "install failed while finalizing updates before cancellation"
+                );
+                Ok(())
+            }
+            installed => installed,
+        }
     }
     .await;
     super::finish_filtered_workspace(&cwd, result)?;
@@ -2303,179 +2356,13 @@ fn resolve_shared_workspace_lockfile(cwd: &std::path::Path) -> bool {
     super::with_settings_ctx(cwd, aube_settings::resolved::shared_workspace_lockfile)
 }
 
-async fn merge_filtered_update_lockfile(
-    workspace_root: &std::path::Path,
-    pkg_dir: &std::path::Path,
-    pkg_manifest: &aube_manifest::PackageJson,
-    root_manifest: &aube_manifest::PackageJson,
-    root_graph: aube_lockfile::LockfileGraph,
-    pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
-) -> miette::Result<()> {
-    let importer_path = super::workspace_importer_path(workspace_root, pkg_dir)?;
-    let remove_pkg_lockfile = importer_path != ".";
-    // The nested per-package update wrote its transient lockfile in
-    // the same resolved format its own write path used — the
-    // `package.json`-declared package manager's on a fresh package
-    // dir, else the fresh-project fallback (`defaultLockfileFormat`;
-    // aube-lock.yaml unless overridden).
-    let pkg_kind = super::lockfile_kind_for_write(pkg_dir)?;
-    let pkg_lockfile = pkg_dir.join(pkg_kind.filename());
-    if !pkg_lockfile.exists() {
-        return Ok(());
-    }
-
-    let pkg_graph = aube_lockfile::parse_lockfile(pkg_dir, pkg_manifest)
-        .map_err(miette::Report::new)
-        .wrap_err_with(|| format!("failed to parse {}", pkg_lockfile.display()))?;
-    merge_update_graph_into_workspace_lockfile(
-        workspace_root,
-        pkg_dir,
-        root_manifest,
-        root_graph,
-        pkg_graph,
-        // Parsed back off the package's OWN lockfile, which is a
-        // standalone project lockfile — its sole importer is ".".
-        ".",
-        pnpmfile_flags,
-    )
-    .await?;
-    if remove_pkg_lockfile {
-        std::fs::remove_file(&pkg_lockfile)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to remove {}", pkg_lockfile.display()))?;
-    }
-    Ok(())
-}
-
-async fn write_update_lockfile(
-    cwd: &std::path::Path,
-    graph: &aube_lockfile::LockfileGraph,
-    manifest: &aube_manifest::PackageJson,
-    source_importer: &str,
-    pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
-) -> miette::Result<()> {
-    let Some(workspace_root) = crate::dirs::find_workspace_root(cwd) else {
-        super::write_and_log_lockfile(cwd, graph, manifest)?;
-        return Ok(());
-    };
-    if !resolve_shared_workspace_lockfile(&workspace_root) {
-        super::write_and_log_lockfile(cwd, graph, manifest)?;
-        return Ok(());
-    }
-    if workspace_root == cwd {
-        // The root update resolved only the root importer. Writing that graph
-        // as the whole shared lockfile dropped every member, and the chained
-        // install then re-resolved them from scratch, bumping packages nobody
-        // named (nubjs/nub#1001). Carry the other importers over as locked.
-        let previous = read_workspace_lockfile(&workspace_root, manifest)?;
-        let mut graph = graph.clone();
-        install::link_projects_of_update(cwd, &mut graph)?;
-        let merged = carry_over_other_importers(graph, previous, source_importer);
-        super::write_and_log_lockfile(cwd, &merged, manifest)?;
-        return Ok(());
-    }
-
-    let root_manifest = super::load_manifest_or_default(&workspace_root)?;
-    let root_graph = read_workspace_lockfile(&workspace_root, &root_manifest)?;
-    let mut graph = graph.clone();
-    install::link_projects_of_update(&workspace_root, &mut graph)?;
-    merge_update_graph_into_workspace_lockfile(
-        &workspace_root,
-        cwd,
-        &root_manifest,
-        root_graph,
-        graph,
-        source_importer,
-        pnpmfile_flags,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn merge_update_graph_into_workspace_lockfile(
-    workspace_root: &std::path::Path,
-    pkg_dir: &std::path::Path,
-    root_manifest: &aube_manifest::PackageJson,
-    mut root_graph: aube_lockfile::LockfileGraph,
-    mut pkg_graph: aube_lockfile::LockfileGraph,
-    source_importer: &str,
-    pnpmfile_flags: &crate::pnpmfile::PnpmfileFlags,
-) -> miette::Result<()> {
-    let importer_path = super::workspace_importer_path(workspace_root, pkg_dir)?;
-    // `source_importer` is the key the member's graph carries, which
-    // depends on the frame it was produced in: the member's own importer
-    // path for an in-memory graph resolved in the workspace-root frame,
-    // "." for one parsed back off a per-package lockfile on disk. Both
-    // land under `importer_path` here.
-    let pkg_deps = pkg_graph.importers.remove(source_importer).ok_or_else(|| {
-        miette!(
-            "workspace update for {} resolved without a `{source_importer}` importer",
-            pkg_dir.display()
-        )
-    })?;
-    let pkg_skipped_optional = pkg_graph
-        .skipped_optional_dependencies
-        .remove(source_importer);
-
-    root_graph.importers.insert(importer_path.clone(), pkg_deps);
-    if let Some(skipped) = pkg_skipped_optional {
-        root_graph
-            .skipped_optional_dependencies
-            .insert(importer_path.clone(), skipped);
-    } else {
-        root_graph
-            .skipped_optional_dependencies
-            .remove(&importer_path);
-    }
-    if let Some(extra) = pkg_graph.workspace_extra_fields.remove(source_importer) {
-        root_graph
-            .workspace_extra_fields
-            .insert(importer_path, extra);
-    } else {
-        root_graph.workspace_extra_fields.remove(&importer_path);
-    }
-    root_graph.packages.extend(pkg_graph.packages);
-    root_graph.times.extend(pkg_graph.times);
-    for (catalog, entries) in pkg_graph.catalogs {
-        root_graph
-            .catalogs
-            .entry(catalog)
-            .or_default()
-            .extend(entries);
-    }
-    root_graph
-        .patched_dependencies
-        .extend(pkg_graph.patched_dependencies);
-    root_graph.extra_fields.extend(pkg_graph.extra_fields);
-
-    let mut root_graph = root_graph.filter_deps(|_| true);
-    retain_package_times(&mut root_graph);
-    // Stamp the *root* lockfile against the workspace-root config
-    // (its package extensions + pnpmfile), matching what an install
-    // from the root would write — otherwise the shared lockfile loses
-    // the checksums on every `aube update` in a member package. Honor the
-    // same pnpmfile flags the member resolve used so the root stamp can't
-    // re-add a pnpmfileChecksum the user opted out of (or stamp the wrong
-    // hook).
-    install::finalize_lockfile_graph(
-        workspace_root,
-        &mut root_graph,
-        root_manifest,
-        pnpmfile_flags,
-    )
-    .await?;
-    super::write_and_log_lockfile(workspace_root, &root_graph, root_manifest)?;
-    Ok(())
-}
-
-/// `updated` (one importer's fresh resolve, with its own top-level metadata)
-/// plus every other importer of `previous` with the packages it locks. A
+/// `updated` (the resolve of the projects an update covers, with its own top-level
+/// metadata) plus every other importer of `previous` with the packages it locks. A
 /// package the update re-resolved wins over the previous entry at the same
 /// key; whatever no importer reaches any more is dropped.
 fn carry_over_other_importers(
     mut updated: aube_lockfile::LockfileGraph,
     previous: aube_lockfile::LockfileGraph,
-    updated_importer: &str,
 ) -> aube_lockfile::LockfileGraph {
     let aube_lockfile::LockfileGraph {
         importers,
@@ -2487,7 +2374,7 @@ fn carry_over_other_importers(
         ..
     } = previous;
     for (key, deps) in importers {
-        if key == updated_importer || updated.importers.contains_key(&key) {
+        if updated.importers.contains_key(&key) {
             continue;
         }
         if let Some(skipped) = skipped_optional_dependencies.get(&key) {
@@ -2533,29 +2420,81 @@ fn retain_package_times(graph: &mut aube_lockfile::LockfileGraph) {
     graph.times.retain(|spec, _| live_specs.contains(spec));
 }
 
-/// Names (and aliased real names) of every package reachable from
-/// `importer`, falling back to `.` when the graph has no such importer (a
-/// member's own lockfile keys its single importer `.`).
-fn importer_package_names(
-    graph: &aube_lockfile::LockfileGraph,
-    importer: &str,
-) -> BTreeSet<String> {
-    let key = if graph.importers.contains_key(importer) {
-        importer
-    } else {
-        "."
-    };
-    let mut own = graph.clone();
-    own.importers.retain(|k, _| k == key);
-    own.filter_deps(|_| true)
-        .packages
-        .into_values()
-        .flat_map(|p| std::iter::once(p.name).chain(p.alias_of))
+/// Names (and aliased real names) of the [`importer_packages`].
+fn importer_package_names(graph: &LockfileGraph, importer: &str) -> BTreeSet<String> {
+    importer_packages(graph, importer, |_| true)
+        .flat_map(|p| std::iter::once(&p.name).chain(&p.alias_of).cloned())
         .collect()
 }
 
+/// Every package reachable from the dependencies of `importer` that `direct`
+/// takes.
+fn importer_packages<'a>(
+    graph: &'a LockfileGraph,
+    importer: &str,
+    direct: impl Fn(&str) -> bool,
+) -> impl Iterator<Item = &'a LockedPackage> {
+    let deps = graph.importers.get(importer).into_iter().flatten();
+    let roots: Vec<&str> = deps
+        .filter(|dep| direct(&dep.name))
+        .map(|dep| dep.dep_path.as_str())
+        .collect();
+    graph.reached_from(roots)
+}
+
+/// Whether an argument names packages by pattern, as pnpm reads one.
+fn is_pattern(name: &str) -> bool {
+    name.starts_with('!') || name.contains(['*', '?'])
+}
+
+/// The arguments with each pattern replaced by what it matches: of the `direct`
+/// dependencies and, where it asks for no version, of the `indirect` ones. They
+/// are read in order, as in pnpm: a `!` pattern takes back what an earlier one
+/// matched, and with nothing to take back it leaves everything else.
+fn expand_patterns(
+    args: &[String],
+    direct: &BTreeSet<&str>,
+    indirect: &BTreeSet<&str>,
+    ignored: &PackageNameMatcher,
+) -> Vec<String> {
+    let args: Vec<_> = args.iter().map(|arg| split_pkg_arg(arg)).collect();
+    let named = |(name, spec): (&str, Option<&str>)| match spec {
+        Some(spec) => format!("{name}@{spec}"),
+        None => name.to_string(),
+    };
+    if !args.iter().any(|(name, _)| is_pattern(name)) {
+        return args.into_iter().map(named).collect();
+    }
+    let all = args.iter().all(|(name, _)| name.starts_with('!'));
+    let matched = |candidate: &str| {
+        args.iter()
+            .fold(all.then_some(None), |found, (name, spec)| {
+                match name.strip_prefix('!') {
+                    Some(name) if glob_match(name, candidate) => None,
+                    None if found.is_none() && glob_match(name, candidate) => Some(*spec),
+                    _ => found,
+                }
+            })
+    };
+    let mut expanded: Vec<String> = args
+        .iter()
+        .filter(|(name, _)| !is_pattern(name) && !direct.contains(name) && !indirect.contains(name))
+        .copied()
+        .map(named)
+        .collect();
+    for &name in direct.iter().chain(indirect) {
+        if !ignored.matches(name)
+            && let Some(spec) = matched(name)
+            && (spec.is_none() || direct.contains(name))
+        {
+            expanded.push(named((name, spec)));
+        }
+    }
+    expanded
+}
+
 /// Drop, from `filtered`, every locked peer edge that points at a package the
-/// update unlocked (present in `existing`, absent from `filtered`), so the
+/// update moves (in `moving`, or absent from `filtered`), so the
 /// resolver binds that peer afresh instead of re-locking the old version
 /// through the edge; the package holding the peer keeps its own version.
 /// Returns the importers other than `.` whose tree held such an edge: they
@@ -2564,11 +2503,14 @@ fn importer_package_names(
 fn unbind_peers_on_unlocked(
     existing: &aube_lockfile::LockfileGraph,
     filtered: &mut aube_lockfile::LockfileGraph,
+    moving: &BTreeSet<&str>,
 ) -> Vec<String> {
     let unlocked: BTreeSet<String> = existing
         .packages
         .keys()
-        .filter(|dep_path| !filtered.packages.contains_key(*dep_path))
+        .filter(|dep_path| {
+            moving.contains(dep_path.as_str()) || !filtered.packages.contains_key(*dep_path)
+        })
         .cloned()
         .collect();
     if unlocked.is_empty() {
@@ -2604,12 +2546,8 @@ fn unbind_peers_on_unlocked(
         .keys()
         .filter(|key| key.as_str() != ".")
         .filter(|key| {
-            let mut own = existing.clone();
-            own.importers.retain(|k, _| k == *key);
-            own.filter_deps(|_| true)
-                .packages
-                .keys()
-                .any(|dep_path| stale_dep_paths.contains(dep_path))
+            importer_packages(existing, key, |_| true)
+                .any(|pkg| stale_dep_paths.contains(&pkg.dep_path))
         })
         .cloned()
         .collect()
@@ -2625,7 +2563,7 @@ fn pin_unlocked_direct_deps(
     filtered: &aube_lockfile::LockfileGraph,
     importer: &str,
     manifest: &mut aube_manifest::PackageJson,
-    declarations: &BTreeMap<String, (String, aube_lockfile::DepType)>,
+    declarations: &Declarations,
     overridden: impl Fn(&str, &str) -> bool,
 ) -> Vec<(String, String)> {
     let mut pins = Vec::new();
@@ -2681,22 +2619,12 @@ fn importers_declaring(
         .collect()
 }
 
-fn read_workspace_lockfile(
-    workspace_root: &std::path::Path,
-    root_manifest: &aube_manifest::PackageJson,
-) -> miette::Result<aube_lockfile::LockfileGraph> {
-    match aube_lockfile::parse_lockfile(workspace_root, root_manifest) {
-        Ok(graph) => Ok(graph),
-        Err(aube_lockfile::Error::NotFound(_)) => Ok(aube_lockfile::LockfileGraph::default()),
-        Err(e) => Err(miette::Report::new(e)).wrap_err("failed to parse workspace lockfile"),
-    }
-}
-
 /// Split a `<pkg>@<spec>` arg into a bare name and an optional spec.
 /// Scope-aware: `@scope/foo@latest` → (`@scope/foo`, `Some("latest")`).
 /// Bare names (`foo`, `@scope/foo`) yield `None`.
 fn split_pkg_arg(arg: &str) -> (&str, Option<&str>) {
-    let search_start = if arg.starts_with('@') { 1 } else { 0 };
+    let scope = usize::from(arg.starts_with('!'));
+    let search_start = scope + usize::from(arg[scope..].starts_with('@'));
     match arg[search_start..].find('@') {
         Some(rel) => {
             let at = search_start + rel;
@@ -3122,97 +3050,15 @@ mod tests {
             }],
         );
 
-        let pkg = lookup_pkg(&graph, &["."], "jose")
+        let pkg = lookup_pkg(&graph, ".", "jose")
             .expect("jose direct dep should resolve via importer edge");
         assert_eq!(pkg.version, "6.2.3");
     }
 
     #[test]
-    fn lookup_pkg_walks_workspace_importer_after_root() {
-        // Sub-package under a shared workspace lockfile: the loaded graph
-        // has importers ".", "./pkgs/a", "./pkgs/b". The cwd's importer
-        // is "./pkgs/a"; "." carries an unrelated dep so the helper must
-        // skip past it without false-matching by name.
-        let mut graph = aube_lockfile::LockfileGraph::default();
-        graph
-            .packages
-            .insert("foo@1.0.0".to_string(), locked("foo", "1.0.0"));
-        graph
-            .packages
-            .insert("foo@2.0.0".to_string(), locked("foo", "2.0.0"));
-        graph.importers.insert(
-            ".".to_string(),
-            vec![aube_lockfile::DirectDep {
-                name: "bar".to_string(),
-                dep_path: "bar@1.0.0".to_string(),
-                dep_type: aube_lockfile::DepType::Production,
-                specifier: Some("^1.0.0".to_string()),
-            }],
-        );
-        graph.importers.insert(
-            "./pkgs/a".to_string(),
-            vec![aube_lockfile::DirectDep {
-                name: "foo".to_string(),
-                dep_path: "foo@2.0.0".to_string(),
-                dep_type: aube_lockfile::DepType::Production,
-                specifier: Some("^2.0.0".to_string()),
-            }],
-        );
-
-        let pkg = lookup_pkg(&graph, &[".", "./pkgs/a"], "foo")
-            .expect("foo should resolve via the sub-package importer");
-        assert_eq!(pkg.version, "2.0.0");
-    }
-
-    #[test]
-    fn lookup_pkg_prefers_first_importer_when_both_carry_the_same_name() {
-        // Shared-workspace lockfile case: the root manifest and the
-        // sub-package both depend on `typescript` at different versions.
-        // The lockfile records each under its own importer key. Looking
-        // up `typescript` for the sub-package must return the
-        // sub-package's locked version — `existing_importers` is built
-        // as `[cwd_importer, "."]` so the sub-package's entry is tried
-        // first; this test pins that contract on the helper.
-        let mut graph = aube_lockfile::LockfileGraph::default();
-        graph.packages.insert(
-            "typescript@5.0.0".to_string(),
-            locked("typescript", "5.0.0"),
-        );
-        graph.packages.insert(
-            "typescript@5.5.0".to_string(),
-            locked("typescript", "5.5.0"),
-        );
-        graph.importers.insert(
-            ".".to_string(),
-            vec![aube_lockfile::DirectDep {
-                name: "typescript".to_string(),
-                dep_path: "typescript@5.0.0".to_string(),
-                dep_type: aube_lockfile::DepType::Dev,
-                specifier: Some("^5.0.0".to_string()),
-            }],
-        );
-        graph.importers.insert(
-            "./packages/foo".to_string(),
-            vec![aube_lockfile::DirectDep {
-                name: "typescript".to_string(),
-                dep_path: "typescript@5.5.0".to_string(),
-                dep_type: aube_lockfile::DepType::Dev,
-                specifier: Some("^5.5.0".to_string()),
-            }],
-        );
-
-        let pkg = lookup_pkg(&graph, &["./packages/foo", "."], "typescript")
-            .expect("typescript should resolve via the sub-package importer first");
-        assert_eq!(pkg.version, "5.5.0");
-    }
-
-    #[test]
     fn lookup_pkg_returns_none_when_no_importer_carries_the_dep() {
-        // Mid-`update -r` lockfile read scenario: the workspace lockfile
-        // already lists project-1's importer (with `foo@3.0.0-rc.0`) but
-        // not yet project-2's. Looking up `foo` for project-2's importer
-        // must return None — falling back to a name scan across `packages`
-        // would return project-1's snapshot and trip the prerelease-pin
+        // A project added since the last install. A name scan across `packages`
+        // would return another project's snapshot and trip the prerelease-pin
         // guard against the wrong "current" version.
         let mut graph = aube_lockfile::LockfileGraph::default();
         graph
@@ -3228,8 +3074,7 @@ mod tests {
             }],
         );
 
-        // project-2 isn't in importers yet — the helper must say so.
-        assert!(lookup_pkg(&graph, &[".", "project-2"], "foo").is_none());
+        assert!(lookup_pkg(&graph, "project-2", "foo").is_none());
     }
 
     #[test]

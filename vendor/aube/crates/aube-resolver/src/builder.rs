@@ -1,7 +1,7 @@
 use crate::FxHashMap;
 use crate::{
     DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, ReadPackageHook, ResolutionMode,
-    ResolvedPackage, Resolver, SupportedArchitectures, override_rule,
+    ResolvedPackage, Resolver, SupportedArchitectures, Unlocked, override_rule,
 };
 use aube_registry::client::RegistryClient;
 use aube_util::PeerHoisting;
@@ -60,6 +60,7 @@ impl Resolver {
             section_precedence: aube_lockfile::SectionPrecedence::default(),
             linked_directories: BTreeSet::new(),
             linked_manifest_reader: None,
+            unlocked: BTreeMap::new(),
             workspace_members: BTreeMap::new(),
             vulnerable_ranges: BTreeMap::new(),
             git_shallow_hosts: Vec::new(),
@@ -127,6 +128,7 @@ impl Resolver {
                 section_precedence: aube_lockfile::SectionPrecedence::default(),
                 linked_directories: BTreeSet::new(),
                 linked_manifest_reader: None,
+                unlocked: BTreeMap::new(),
                 workspace_members: BTreeMap::new(),
                 vulnerable_ranges: BTreeMap::new(),
                 git_shallow_hosts: Vec::new(),
@@ -571,6 +573,14 @@ impl Resolver {
     /// can record the manifests the resolve was made from.
     pub fn with_linked_manifest_reader(mut self, read: LinkedManifestReader) -> Self {
         self.linked_manifest_reader = Some(read);
+        self
+    }
+
+    /// Let the dependencies `unlocked` accepts leave their locked version, in the
+    /// tree of `importer` alone. Each then resolves from the range its dependent
+    /// declares, as if the existing lockfile did not hold it.
+    pub fn with_unlocked(mut self, importer: String, unlocked: Unlocked) -> Self {
+        self.unlocked.insert(importer, unlocked);
         self
     }
 
