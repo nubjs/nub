@@ -235,9 +235,10 @@ pub struct EngineContext {
     /// Refusing it is the default.
     pub frozen_accepts_local_drift: bool,
 
-    /// The ways the project's pnpm may select among the overrides that match
-    /// one dependency, which decide the specifier its lockfile records. All of
-    /// them when no version is known, as any pnpm may have written the lockfile.
+    /// The ways the project's package manager may select among the overrides
+    /// that match one dependency, which decide the specifier its lockfile
+    /// records. Every pnpm's when no version is known, as any may have written
+    /// the lockfile. Resolution applies the first.
     pub override_selections: &'static [crate::overrides::OverrideSelection],
 
     /// Whether a list setting's plain `key=value` line in a `.npmrc` file is

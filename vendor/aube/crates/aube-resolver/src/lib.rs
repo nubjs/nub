@@ -86,7 +86,6 @@ use local_source::{dep_path_for, should_block_exotic_subdep};
 #[cfg(test)]
 use package_ext::{
     apply_package_extensions, apply_package_extensions_to_deps, package_selector_matches,
-    pick_override_spec,
 };
 #[cfg(test)]
 use peer_context::{
@@ -157,6 +156,8 @@ pub struct Resolver {
     /// Unparseable selector keys are dropped at compile time so the
     /// matcher never has to think about them.
     override_rules: Vec<override_rule::OverrideRule>,
+    /// Which of `override_rules` applies when several match a dependency.
+    override_selection: override_rule::OverrideSelection,
     /// Names listed in the root manifest's `pnpm.ignoredOptionalDependencies`.
     /// Any optional dep (root or transitive) whose name is in this set is
     /// dropped before enqueueing — the resolver never fetches or locks it.
@@ -361,6 +362,11 @@ pub(crate) struct ResolveTask {
     /// signal the local-source resolver would re-anchor `link:./libs/x`
     /// against the importer or parent dir and walk to a phantom path.
     pub(crate) range_from_override: bool,
+    /// Overrides have had their one say on this dependency. They apply to the
+    /// range a package declares, never to the value one wrote, so a task that is
+    /// parked and comes back, or a lockfile edge that already holds that value,
+    /// is not matched again.
+    pub(crate) override_decided: bool,
 }
 
 impl ResolveTask {
@@ -397,6 +403,7 @@ impl ResolveTask {
             real_name: None,
             ancestors: Arc::from([]),
             range_from_override: false,
+            override_decided: false,
         }
     }
 
@@ -423,6 +430,7 @@ impl ResolveTask {
             real_name: None,
             ancestors,
             range_from_override: false,
+            override_decided: false,
         }
     }
 }

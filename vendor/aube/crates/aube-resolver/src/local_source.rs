@@ -1,7 +1,7 @@
 use crate::{Error, ResolveTask};
 use aube_lockfile::{GitSource, LocalSource, LockedPackage, git_commits_match, parse_hosted_git};
 use aube_registry::client::RegistryClient;
-use aube_util::path::normalize_lexical;
+use aube_util::path::{normalize_dep_path, normalize_lexical};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -83,6 +83,25 @@ impl LocalManifest {
             .map(Self::from_package_json)
             .map_err(|e| e.to_string())
     }
+}
+
+/// An override value as pnpm records it for a dependency of the importer at
+/// `importer_path`. A relative `file:` or `link:` path is written from the
+/// project root in an override, and from the importer in its specifier.
+pub(crate) fn importer_specifier(value: &str, importer_path: &str) -> String {
+    let relative = |protocol: &str| {
+        let path = Path::new(value.strip_prefix(protocol)?);
+        if path.is_absolute() || path.starts_with("~") {
+            return None;
+        }
+        let importer = normalize_lexical(Path::new(importer_path));
+        let path = pathdiff::diff_paths(normalize_lexical(path), importer)?;
+        let path = normalize_dep_path(&path.to_string_lossy());
+        Some(format!("{protocol}{path}"))
+    };
+    relative("file:")
+        .or_else(|| relative("link:"))
+        .unwrap_or_else(|| value.to_string())
 }
 
 /// Rewrite a `LocalSource` whose path is relative to `importer_root`
@@ -870,6 +889,24 @@ pub(crate) async fn probe_remote_tarball_manifest(
 #[cfg(test)]
 mod source_match_tests {
     use super::*;
+
+    #[test]
+    fn a_local_override_is_recorded_from_its_importer() {
+        for (value, importer, recorded) in [
+            ("file:./bare", ".", "file:bare"),
+            ("link:./libs/x", "packages/a", "link:../../libs/x"),
+            ("link:../x", "packages/a", "link:../../../x"),
+            ("link:./packages/a", "packages/a", "link:."),
+            ("file:~/x", "packages/a", "file:~/x"),
+            ("^1.0.0", "packages/a", "^1.0.0"),
+        ] {
+            assert_eq!(importer_specifier(value, importer), recorded);
+            assert!(
+                aube_util::overrides::records_override(recorded, value, importer),
+                "{value} from {importer}"
+            );
+        }
+    }
 
     #[test]
     fn a_held_source_matches_only_the_declaration_it_came_from() {

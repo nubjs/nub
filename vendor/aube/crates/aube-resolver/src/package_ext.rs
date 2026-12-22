@@ -1,7 +1,6 @@
 use crate::semver_util::{normalize_range, version_satisfies};
 use crate::{FxHashMap, PackageExtension};
 use aube_lockfile::LockfileGraph;
-pub(crate) use aube_util::overrides::{pick_catalog_override_spec, pick_override_spec};
 use std::collections::BTreeMap;
 
 pub(crate) fn apply_package_extensions(

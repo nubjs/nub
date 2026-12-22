@@ -155,51 +155,100 @@ fn frozen_follows_the_pinned_pnpm_version() {
 }
 
 #[test]
-fn frozen_accepts_the_override_the_pinned_pnpm_selects() {
+fn an_install_and_the_frozen_check_take_the_override_the_pinned_pnpm_selects() {
     let bare = ("dep", "file:./bare");
     let ranged = ("dep@^1", "file:./ranged");
-    // Nub and every pnpm take the range-keyed override, but for pnpm through
-    // 11.28.12 when the bare one is declared last.
+    // Every pnpm takes the range-keyed override, but for pnpm through 11.28.12
+    // when the bare one is declared last.
     for (pin, bare_last_wins) in [("pnpm@11.28.12", true), ("pnpm@11.28.13", false)] {
         for [first, last] in [[bare, ranged], [ranged, bare]] {
-            for (_, locked) in [bare, ranged] {
-                let fixture = Fixture::new();
-                fixture.write(
-                    "app/package.json",
-                    &format!(
-                        r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","dependencies":{{"dep":"^1.0.0"}}}}"#
-                    ),
-                );
-                let overrides = [first, last]
-                    .map(|(key, value)| format!("  {key}: {value}\n"))
-                    .concat();
-                fixture.write(
-                    "app/pnpm-workspace.yaml",
-                    &format!("packages: []\noverrides:\n{overrides}"),
-                );
-                fixture.write("app/bare/package.json", &local_package("dep", ""));
-                fixture.write("app/ranged/package.json", &local_package("dep", ""));
-                // pnpm records `file:./bare` as `file:bare`.
-                let dir = locked.trim_start_matches("file:./");
-                fixture.write(
-                    "app/pnpm-lock.yaml",
-                    &format!(
-                        "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
-                         excludeLinksFromLockfile: false\n\noverrides:\n{overrides}\nimporters:\n\n  \
-                         .:\n    dependencies:\n      dep:\n        specifier: file:{dir}\n        \
-                         version: file:{dir}\n\npackages:\n\n  dep@file:{dir}:\n    \
-                         resolution: {{directory: {dir}, type: directory}}\n\nsnapshots:\n\n  \
-                         dep@file:{dir}: {{}}\n"
-                    ),
-                );
-                if locked == ranged.1 || bare_last_wins && last == bare {
-                    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
-                } else {
-                    fixture.frozen_refuses();
-                }
+            let fixture = Fixture::new();
+            fixture.write(
+                "app/package.json",
+                &format!(
+                    r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","dependencies":{{"dep":"^1.0.0"}}}}"#
+                ),
+            );
+            let overrides = [first, last]
+                .map(|(key, value)| format!("  {key}: {value}\n"))
+                .concat();
+            fixture.write(
+                "app/pnpm-workspace.yaml",
+                &format!("packages: []\noverrides:\n{overrides}"),
+            );
+            fixture.write("app/bare/package.json", &local_package("dep", ""));
+            fixture.write("app/ranged/package.json", &local_package("dep", ""));
+
+            fixture.succeeds("app", &["install"]);
+            let lock = fixture.read("app/pnpm-lock.yaml");
+            let [picked, other] = if bare_last_wins && last == bare {
+                [bare, ranged]
+            } else {
+                [ranged, bare]
             }
+            // pnpm records `file:./bare` as `file:bare`.
+            .map(|(_, value)| format!("specifier: {}\n", value.replace("./", "")));
+            assert!(
+                lock.contains(&picked) && lock.contains(&format!("overrides:\n{overrides}")),
+                "{pin}, {first:?} then {last:?}:\n{lock}"
+            );
+            fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+            fixture.write("app/pnpm-lock.yaml", &lock.replace(&picked, &other));
+            fixture.frozen_refuses();
         }
     }
+}
+
+// npm takes the first override declared, Bun a range-keyed one ahead of a bare one.
+#[test]
+fn an_install_takes_the_override_the_projects_package_manager_selects() {
+    for (pin, picked) in [("npm@11.5.0", "bare"), ("bun@1.3.0", "ranged")] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "app/package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","dependencies":{{"dep":"^1.0.0"}},"overrides":{{"dep":"file:./bare","dep@^1":"file:./ranged"}}}}"#
+            ),
+        );
+        for dir in ["bare", "ranged"] {
+            fixture.write(
+                &format!("app/{dir}/package.json"),
+                &local_package("dep", ""),
+            );
+            fixture.write(&format!("app/{dir}/which"), dir);
+        }
+
+        fixture.succeeds("app", &["install"]);
+        assert_eq!(fixture.read("app/node_modules/dep/which"), picked, "{pin}");
+    }
+}
+
+#[test]
+fn a_lockfile_that_keeps_an_overridden_catalog_reference_is_out_of_date() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","packageManager":"pnpm@11.29.1","dependencies":{"dep":"catalog:"}}"#,
+    );
+    fixture.write(
+        "app/pnpm-workspace.yaml",
+        "packages: []\ncatalog:\n  dep: ^1.0.0\noverrides:\n  dep@^1: file:./ranged\n",
+    );
+    fixture.write("app/ranged/package.json", &local_package("dep", ""));
+
+    fixture.succeeds("app", &["install"]);
+    let lock = fixture.read("app/pnpm-lock.yaml");
+    let overridden = "specifier: file:ranged\n";
+    assert!(lock.contains(overridden), "{lock}");
+    // pnpm through 11.28.11 leaves the reference, so a lockfile from before the
+    // project moved to 11.29 still has it.
+    fixture.write(
+        "app/pnpm-lock.yaml",
+        &lock.replace(overridden, "specifier: 'catalog:'\n"),
+    );
+    fixture.frozen_refuses();
+    fixture.succeeds("app", &["install"]);
+    assert_eq!(fixture.read("app/pnpm-lock.yaml"), lock);
 }
 
 #[test]

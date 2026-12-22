@@ -1341,6 +1341,7 @@ pub(crate) fn configure_resolver(
         .with_force_metadata_primer(force_metadata_primer)
         .with_supported_architectures(supported_architectures)
         .with_overrides(effective_overrides)
+        .with_override_selection(aube_util::engine_context().override_selections[0])
         .with_ignored_optional_dependencies(ignored_optional)
         .with_resolution_mode(resolution_mode)
         .with_minimum_release_age(minimum_release_age)
