@@ -274,6 +274,10 @@
       `${JSON.stringify(workerNames)}, ${JSON.stringify(scope)});\n`;
     const bootstrapFor = (name) =>
       installer() +
+      // Node publishes the CommonJS wrapper's names as globals for eval source, which
+      // this is and the worker's own file is not.
+      `for (const name of ["exports", "require", "module", "__filename", "__dirname"]) ` +
+      `delete globalThis[name];\n` +
       // The entry failing to LOAD is reported the same way a throw inside it is:
       // rethrown out of the microtask queue, so it becomes this thread's uncaught
       // exception and the parent's `error` event. An unhandled rejection would
