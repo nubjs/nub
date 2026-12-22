@@ -1,5 +1,6 @@
 use crate::{
-    DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, SectionPrecedence, dep_type_label,
+    DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, Projects, SectionPrecedence,
+    dep_type_label,
 };
 use aube_util::overrides::{Above, Blocks, OverrideMap};
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,17 +90,13 @@ impl LockfileGraph {
     /// `package.json` in its directory, the way a workspace member is
     /// compared against its own. No workspace lists these, so
     /// [`check_drift_workspace`](Self::check_drift_workspace) never reaches
-    /// them. Overrides are the root's, as for a member, and `manifests` are the
-    /// workspace's, whose links carry nested ones here. Each manifest is read
-    /// with `read`, which lets an install record what it compared.
+    /// them. Overrides are the root's, as for a member.
     pub fn check_file_link_drift(
         &self,
-        project_root: &std::path::Path,
+        projects: Projects<'_>,
         root_manifest: &aube_manifest::PackageJson,
-        manifests: &[(String, aube_manifest::PackageJson)],
         workspace_overrides: &OverrideMap,
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
-        read: &(dyn Fn(&std::path::Path) -> Option<aube_manifest::PackageJson> + Sync),
     ) -> DriftStatus {
         let file_links = self.file_link_importers();
         if file_links.is_empty() {
@@ -112,7 +109,8 @@ impl LockfileGraph {
         root_manifest.resolve_override_refs(&mut effective);
         let mut linked = Vec::with_capacity(file_links.len());
         for importer in file_links {
-            let Some(manifest) = read(&project_root.join(importer).join("package.json")) else {
+            let path = projects.root.join(importer).join("package.json");
+            let Some(manifest) = (projects.read)(&path) else {
                 return DriftStatus::Stale {
                     reason: format!("{importer}/package.json can no longer be read"),
                 };
@@ -123,8 +121,7 @@ impl LockfileGraph {
             blocks: crate::project_blocks(
                 &aube_util::overrides::compile(&effective),
                 aube_util::engine_context().override_selections[0],
-                manifests,
-                &linked,
+                projects,
             ),
             ..Default::default()
         };
@@ -233,7 +230,7 @@ impl LockfileGraph {
         is_workspace_install: bool,
     ) -> DriftStatus {
         self.check_drift_workspace_with_options(
-            manifests,
+            Projects::unlinked(manifests),
             workspace_overrides,
             workspace_ignored_optional,
             workspace_catalogs,
@@ -244,7 +241,7 @@ impl LockfileGraph {
 
     pub fn check_drift_workspace_for_kind(
         &self,
-        manifests: &[(String, aube_manifest::PackageJson)],
+        projects: Projects<'_>,
         workspace_overrides: &OverrideMap,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
@@ -252,7 +249,7 @@ impl LockfileGraph {
         kind: LockfileKind,
     ) -> DriftStatus {
         self.check_drift_workspace_with_options(
-            manifests,
+            projects,
             workspace_overrides,
             workspace_ignored_optional,
             workspace_catalogs,
@@ -289,13 +286,14 @@ impl LockfileGraph {
 
     fn check_drift_workspace_with_options(
         &self,
-        manifests: &[(String, aube_manifest::PackageJson)],
+        projects: Projects<'_>,
         workspace_overrides: &OverrideMap,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         is_workspace_install: bool,
         kind: Option<LockfileKind>,
     ) -> DriftStatus {
+        let manifests = projects.manifests;
         // Override drift is checked once at the workspace level, against
         // the root manifest. Workspace-package manifests may declare
         // their own `overrides` blocks but pnpm only honors the root's,
@@ -330,8 +328,7 @@ impl LockfileGraph {
             blocks: crate::project_blocks(
                 &aube_util::overrides::compile(&effective_overrides),
                 aube_util::engine_context().override_selections[0],
-                manifests,
-                &[],
+                projects,
             ),
         };
         for (importer_path, manifest) in manifests {
@@ -2612,7 +2609,7 @@ mod drift_tests {
                 .overrides
                 .insert("outer>**>semver".into(), "7.6.0".into());
             let status = graph.check_drift_workspace_for_kind(
-                &manifests,
+                Projects::unlinked(&manifests),
                 &graph.overrides.clone(),
                 &[],
                 &BTreeMap::new(),
@@ -3308,7 +3305,7 @@ mod drift_tests {
             };
             into.insert("foo".into(), spec.into());
             graph.check_drift_workspace_for_kind(
-                &[(".".to_string(), manifest)],
+                Projects::unlinked(&[(".".to_string(), manifest)]),
                 &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
@@ -3367,7 +3364,7 @@ mod drift_tests {
         manifest.dev_dependencies.insert("foo".into(), "^1".into());
         let check = |manifests: &[(String, PackageJson)]| {
             graph.check_drift_workspace_for_kind(
-                manifests,
+                Projects::unlinked(manifests),
                 &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
@@ -3387,10 +3384,10 @@ mod drift_tests {
         graph.importers.insert("packages/foo".into(), Vec::new());
         assert_eq!(
             graph.check_drift_workspace_for_kind(
-                &[
+                Projects::unlinked(&[
                     (".".to_string(), manifest),
                     ("packages/foo".to_string(), member)
-                ],
+                ]),
                 &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),

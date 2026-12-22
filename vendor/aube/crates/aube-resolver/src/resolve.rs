@@ -13,7 +13,7 @@ use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_registry::VersionMetadata;
 use aube_util::overrides::{Above, Blocks, OverrideMap, OverrideSelection};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 impl Resolver {
@@ -64,17 +64,11 @@ impl Resolver {
             .collect();
         let with_linked;
         let manifests = if self.npm_links {
-            let from_disk = |path: &std::path::Path| PackageJson::from_path(path).ok();
-            let read: &(dyn Fn(&std::path::Path) -> Option<PackageJson> + Sync) =
-                match self.linked_manifest_reader.as_deref() {
-                    Some(read) => read,
-                    None => &from_disk,
-                };
             let found = crate::npm_linked_directories(
                 &self.project_root,
                 manifests,
                 &self.workspace_members,
-                read,
+                self.linked_manifest_reader(),
             );
             self.linked_directories = found.links;
             if found.importers.is_empty() {
@@ -167,23 +161,41 @@ impl Resolver {
             .is_some()
     }
 
-    /// The nested overrides in force in each workspace project. An update hands
-    /// over the projects it resolves, so the rest of the workspace is read.
-    fn project_blocks(&self, manifests: &[(String, PackageJson)]) -> BTreeMap<String, Blocks> {
+    fn linked_manifest_reader(&self) -> &(dyn Fn(&Path) -> Option<PackageJson> + Sync) {
+        self.linked_manifest_reader
+            .as_deref()
+            .unwrap_or(&|path| PackageJson::from_path(path).ok())
+    }
+
+    /// The nested overrides in force in each of `projects`, a linked directory
+    /// among them. An update hands over the projects it resolves, so the rest of
+    /// the workspace is read.
+    fn project_blocks(&self, projects: &[(String, PackageJson)]) -> BTreeMap<String, Blocks> {
         if self.override_rules.iter().all(|rule| rule.block.is_empty()) {
             return BTreeMap::new();
         }
-        let others = self
-            .workspace_member_importers
-            .values()
-            .filter(|path| !manifests.iter().any(|(known, _)| known == *path))
-            .filter_map(|path| {
-                let manifest = self.project_root.join(path).join("package.json");
-                Some((path.clone(), PackageJson::from_path(&manifest).ok()?))
-            });
-        let all: Vec<_> = manifests.iter().cloned().chain(others).collect();
-        // A directory outside the workspace resolves as a package.
-        aube_lockfile::project_blocks(&self.override_rules, self.override_selection, &all, &[])
+        let members: BTreeSet<&String> = self.workspace_members.values().collect();
+        // A linked directory is no member, which a range could stand for.
+        let mut manifests: Vec<_> = projects
+            .iter()
+            .filter(|(path, _)| !self.linked_directories.contains(path) || members.contains(path))
+            .cloned()
+            .collect();
+        for path in self.workspace_member_importers.values() {
+            if manifests.iter().any(|(known, _)| known == path) {
+                continue;
+            }
+            let manifest = self.project_root.join(path).join("package.json");
+            if let Ok(manifest) = PackageJson::from_path(&manifest) {
+                manifests.push((path.clone(), manifest));
+            }
+        }
+        let projects = aube_lockfile::Projects {
+            root: &self.project_root,
+            manifests: &manifests,
+            read: self.linked_manifest_reader(),
+        };
+        aube_lockfile::project_blocks(&self.override_rules, self.override_selection, projects)
     }
 
     /// The overrides a lockfile records: pnpm stores catalog-expanded values in

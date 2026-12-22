@@ -3,7 +3,7 @@ use super::source::local_git_source_from_resolved;
 use super::*;
 use crate::{
     DepType, DirectDep, DriftStatus, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
-    LockfileKind,
+    LockfileKind, Projects,
 };
 use aube_util::overrides::OverrideMap;
 use std::collections::BTreeMap;
@@ -15,6 +15,17 @@ use std::path::{Path, PathBuf};
 /// `super::read::parse` with an explicit manifest. A local item beats
 /// the `use super::*` glob import, so this requires no churn at the 30+
 /// existing call sites.
+fn on_disk<'a>(
+    root: &'a Path,
+    manifests: &'a [(String, aube_manifest::PackageJson)],
+) -> Projects<'a> {
+    Projects {
+        root,
+        manifests,
+        read: &from_disk,
+    }
+}
+
 fn from_disk(path: &Path) -> Option<aube_manifest::PackageJson> {
     aube_manifest::PackageJson::from_path(path).ok()
 }
@@ -4844,12 +4855,10 @@ fn test_parse_npm_file_directories_inside_the_project_are_importers() {
     );
     assert_eq!(
         graph.check_file_link_drift(
-            root,
+            on_disk(root, &[]),
             &manifest,
-            &[],
             &no_overrides,
             &Default::default(),
-            &from_disk
         ),
         DriftStatus::Fresh
     );
@@ -4861,12 +4870,10 @@ fn test_parse_npm_file_directories_inside_the_project_are_importers() {
     assert!(
         matches!(
             graph.check_file_link_drift(
-                root,
+                on_disk(root, &[]),
                 &manifest,
-                &[],
                 &no_overrides,
                 &Default::default(),
-                &from_disk
             ),
             DriftStatus::Stale { .. }
         ),
@@ -4908,12 +4915,10 @@ fn a_nested_override_explains_what_a_file_directory_holds() {
         super::read::parse(&path, &app)
             .unwrap()
             .check_file_link_drift(
-                root,
+                on_disk(root, std::slice::from_ref(&outer)),
                 &app,
-                std::slice::from_ref(&outer),
                 &OverrideMap::new(),
                 &Default::default(),
-                &from_disk,
             )
     };
     assert_eq!(drift("outer"), DriftStatus::Fresh);
@@ -4967,12 +4972,10 @@ fn test_write_byte_identical_to_native_npm_with_file_directory_flags() {
     let graph = super::read::parse(&path, &manifest).unwrap();
     assert_eq!(
         graph.check_file_link_drift(
-            path.parent().unwrap(),
+            on_disk(path.parent().unwrap(), &[]),
             &manifest,
-            &[],
             &OverrideMap::new(),
             &Default::default(),
-            &from_disk,
         ),
         DriftStatus::Fresh,
         "an optional peer npm records only under peerDependenciesMeta is no drift"
@@ -5110,7 +5113,7 @@ fn test_npm_workspace_root_gaining_its_first_dependency_is_drift() {
     };
     let drift = |root: &str| {
         graph.check_drift_workspace_for_kind(
-            &members(root),
+            Projects::unlinked(&members(root)),
             &OverrideMap::new(),
             &[],
             &Default::default(),

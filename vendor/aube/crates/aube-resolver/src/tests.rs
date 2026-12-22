@@ -8117,6 +8117,30 @@ async fn an_override_nested_under_a_project_reaches_through_the_links_below_it()
     }
 }
 
+// A directory npm links is no member: a range on its name takes the release, so
+// only its path carries an override to it.
+#[tokio::test]
+async fn an_override_nested_under_a_project_reaches_a_linked_directory_by_path() {
+    let root = tempfile::tempdir().unwrap();
+    let json = r#"{"name":"shared","version":"1.0.0","dependencies":{"leaf":"^1.0.0"}}"#;
+    std::fs::create_dir(root.path().join("shared")).unwrap();
+    std::fs::write(root.path().join("shared/package.json"), json).unwrap();
+    for (dependency, want) in [
+        ("shared@file:../../shared", "leaf@2.0.0"),
+        ("shared@^1.0.0", "leaf@1.0.0"),
+    ] {
+        let resolver = resolver_towards_leaf(&[("outer>**>leaf", "2.0.0")])
+            .with_project_root(root.path().to_path_buf())
+            .with_npm_links(true);
+        let projects = [
+            ("app", &["shared@file:./shared"][..]),
+            ("outer", &[dependency]),
+        ];
+        let graph = resolve_projects(resolver, &projects, None).await;
+        assert_eq!(graph.importers["shared"][0].dep_path, want, "{dependency}");
+    }
+}
+
 // A package can enter or leave a nested override's block with the overrides as
 // they were, and the lockfile keeps the version it had on the other side.
 #[tokio::test]

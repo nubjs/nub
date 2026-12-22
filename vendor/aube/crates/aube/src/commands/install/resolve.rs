@@ -218,7 +218,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
             Ok((g, k))
                 if matches!(
                     g.check_drift_workspace_for_kind(
-                        manifests,
+                        local_project.projects(),
                         &ws_config.overrides,
                         &ws_config.ignored_optional_dependencies,
                         workspace_catalogs,
@@ -577,9 +577,19 @@ pub(super) struct LocalDriftProject<'a> {
     pub ws_config: &'a aube_manifest::workspace::WorkspaceConfig,
     /// The extensions the resolver applies to each local package's manifest.
     pub package_extensions: &'a [aube_resolver::PackageExtension],
-    /// Reads the `package.json` of each directory an npm lockfile links, so the
+    /// Reads the `package.json` of each directory the projects link, so the
     /// install can record what it compared.
     pub read_manifest: &'a (dyn Fn(&Path) -> Option<aube_manifest::PackageJson> + Sync),
+}
+
+impl<'a> LocalDriftProject<'a> {
+    fn projects(&self) -> aube_lockfile::Projects<'a> {
+        aube_lockfile::Projects {
+            root: self.cwd,
+            manifests: self.manifests,
+            read: self.read_manifest,
+        }
+    }
 }
 
 /// Drift between a local package on disk and its locked entry. The importer
@@ -607,7 +617,7 @@ fn local_package_drift(
         manifests,
         ws_config,
         package_extensions,
-        read_manifest,
+        ..
     } = *project;
     let npm = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
     if !npm
@@ -628,12 +638,10 @@ fn local_package_drift(
     }
     if npm
         && let stale @ DriftStatus::Stale { .. } = graph.check_file_link_drift(
-            cwd,
+            project.projects(),
             manifest,
-            manifests,
             &ws_config.overrides,
             &Default::default(),
-            read_manifest,
         )
     {
         return stale;
@@ -809,7 +817,7 @@ pub(super) fn select_lockfile_result(
                     ));
                 }
                 if let DriftStatus::Stale { reason } = graph.check_drift_workspace_for_kind(
-                    manifests,
+                    local_project.projects(),
                     &ws_config.overrides,
                     &ws_config.ignored_optional_dependencies,
                     workspace_catalogs,
@@ -884,7 +892,7 @@ pub(super) fn select_lockfile_result(
                         Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf())))
                     } else {
                         let drift = match graph.check_drift_workspace_for_kind(
-                            manifests,
+                            local_project.projects(),
                             &ws_config.overrides,
                             &ws_config.ignored_optional_dependencies,
                             workspace_catalogs,

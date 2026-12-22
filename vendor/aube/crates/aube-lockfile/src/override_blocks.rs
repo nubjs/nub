@@ -2,9 +2,10 @@
 use crate::{LocalSource, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
-use aube_util::path::normalize_dep_path;
+use aube_util::path::{normalize_dep_path, normalize_lexical};
 use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, split_name_spec};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::Path;
 
 impl LockfileGraph {
     /// What the lockfile holds below a package or project called `name`, itself
@@ -50,19 +51,43 @@ pub fn without_peers(dep_path: &str) -> &str {
     dep_path.split('(').next().unwrap_or(dep_path)
 }
 
-/// The nested overrides in force in each project of `manifests`, by importer
-/// path. Every member is a dependency of the workspace, and may be one of other
-/// members, whose own then reach it. A directory of `linked` is no member, and
-/// only a link to it reaches it. The root project is no one's.
+/// A workspace's projects, by importer path, and how to reach the other
+/// directories they link to.
+#[derive(Clone, Copy)]
+pub struct Projects<'a> {
+    pub root: &'a Path,
+    pub manifests: &'a [(String, PackageJson)],
+    /// Reads a `package.json`, so an install can record what it compared.
+    pub read: &'a (dyn Fn(&Path) -> Option<PackageJson> + Sync),
+}
+
+impl<'a> Projects<'a> {
+    /// Projects that link to no directory.
+    pub fn unlinked(manifests: &'a [(String, PackageJson)]) -> Self {
+        Self {
+            root: Path::new(""),
+            manifests,
+            read: &|_| None,
+        }
+    }
+}
+
+/// The nested overrides in force in each of `projects`, by importer path. Every
+/// member is a dependency of the workspace, and may be one of other members,
+/// whose own then reach it. A directory that is no member carries them on to the
+/// projects it links. The root project is no one's.
 pub fn project_blocks(
     rules: &[OverrideRule],
     selection: OverrideSelection,
-    manifests: &[(String, PackageJson)],
-    linked: &[(String, PackageJson)],
+    projects: Projects<'_>,
 ) -> BTreeMap<String, Blocks> {
     if rules.iter().all(|rule| rule.block.is_empty()) {
         return BTreeMap::new();
     }
+    let linked = linked_directories(projects);
+    let Projects {
+        root, manifests, ..
+    } = projects;
     let members: BTreeMap<&str, (&str, &PackageJson)> = manifests
         .iter()
         .filter(|(path, _)| path != ".")
@@ -70,7 +95,7 @@ pub fn project_blocks(
         .collect();
     let projects: BTreeMap<&str, &PackageJson> = manifests
         .iter()
-        .chain(linked)
+        .chain(&linked)
         .map(|(path, manifest)| (path.as_str(), manifest))
         .collect();
     let mut blocks: BTreeMap<String, Blocks> = members
@@ -89,13 +114,9 @@ pub fn project_blocks(
     while let Some(project) = changed.pop() {
         let above = blocks.get(project).cloned().unwrap_or_default();
         let manifest = projects[project];
-        for (name, declared) in manifest
-            .dependencies
-            .iter()
-            .chain(&manifest.dev_dependencies)
-            .chain(&manifest.optional_dependencies)
-        {
-            let target = match (directory(project, declared), parse_workspace_spec(declared)) {
+        for (name, declared) in dependencies(manifest) {
+            let dir = directory(root, project, declared);
+            let target = match (dir, parse_workspace_spec(declared)) {
                 (Some(dir), _) => projects
                     .get_key_value(dir.as_str())
                     .map(|(path, manifest)| (*path, *manifest)),
@@ -128,8 +149,48 @@ pub fn project_blocks(
     blocks
 }
 
-/// The directory `spec` names in place of a package, from the workspace root.
-fn directory(project: &str, spec: &str) -> Option<String> {
+/// The directories `projects` link to that are none of them, and those that they
+/// link to in turn, by path as from [`directory`].
+fn linked_directories(projects: Projects<'_>) -> Vec<(String, PackageJson)> {
+    let Projects {
+        root,
+        manifests,
+        read,
+    } = projects;
+    let links = |project: &str, manifest: &PackageJson| -> Vec<String> {
+        dependencies(manifest)
+            .filter_map(|(_, spec)| directory(root, project, spec))
+            .collect()
+    };
+    let mut seen: BTreeSet<String> = manifests.iter().map(|(path, _)| path.clone()).collect();
+    let mut queue: Vec<String> = manifests
+        .iter()
+        .flat_map(|(path, manifest)| links(path, manifest))
+        .collect();
+    let mut linked = Vec::new();
+    while let Some(path) = queue.pop() {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if let Some(manifest) = read(&root.join(&path).join("package.json")) {
+            queue.extend(links(&path, &manifest));
+            linked.push((path, manifest));
+        }
+    }
+    linked
+}
+
+fn dependencies(manifest: &PackageJson) -> impl Iterator<Item = (&String, &String)> {
+    manifest
+        .dependencies
+        .iter()
+        .chain(&manifest.dev_dependencies)
+        .chain(&manifest.optional_dependencies)
+}
+
+/// The directory `spec` names in place of a package: from the workspace root, or
+/// in full where it lies outside.
+fn directory(root: &Path, project: &str, spec: &str) -> Option<String> {
     let path = match parse_workspace_spec(spec) {
         Some(WorkspaceSpec::Path(path)) => path,
         _ => ["link:", "portal:", "file:"]
@@ -137,7 +198,9 @@ fn directory(project: &str, spec: &str) -> Option<String> {
             .find_map(|protocol| spec.strip_prefix(protocol))
             .or_else(|| spec.starts_with('.').then_some(spec))?,
     };
-    Some(normalize_dep_path(&format!("{project}/{path}")))
+    let path = normalize_lexical(&root.join(project).join(path));
+    let path = path.strip_prefix(normalize_lexical(root)).unwrap_or(&path);
+    Some(normalize_dep_path(&path.to_string_lossy()))
 }
 
 /// The range `spec` declares. An alias goes by its own, whatever it names, as in
@@ -194,11 +257,23 @@ mod tests {
             project("aliased", &[("inner", "npm:inner@^1.0.0")]),
             project("renamed", &[("other", "workspace:inner@*")]),
             project("beside", &[("other", "link:../inner")]),
+            project("through", &[("folder", "file:../folder")]),
+            project("in_full", &[("folder", "file:/work/folder")]),
         ];
+        // No project of the workspace, but on the way to one.
+        let read = |path: &Path| {
+            let (_, folder) = project("folder", &[("inner", "file:../inner")]);
+            (path == Path::new("/work/folder/package.json")).then_some(folder)
+        };
         let holds_in = |keys: &[(&str, &str)]| -> Vec<&str> {
             let raw = keys.iter().map(|(k, v)| (k.to_string(), v.to_string()));
             let rules = compile(&raw.collect());
-            let blocks = project_blocks(&rules, OverrideSelection::NPM, &manifests, &[]);
+            let projects = Projects {
+                root: Path::new("/work"),
+                manifests: &manifests,
+                read: &read,
+            };
+            let blocks = project_blocks(&rules, OverrideSelection::NPM, projects);
             let applies = |path: &str| {
                 let above = Above {
                     parents: &[],
@@ -217,7 +292,7 @@ mod tests {
         assert_eq!(holds_in(&[("middle@2>**>leaf", "2")]), [""; 0]);
         assert_eq!(holds_in(&[("released>**>leaf", "2")]), ["released"]);
         assert_eq!(holds_in(&[("apart>**>leaf", "2")]), ["apart"]);
-        for parent in ["aliased", "renamed", "beside"] {
+        for parent in ["aliased", "renamed", "beside", "through", "in_full"] {
             let key = format!("{parent}>**>leaf");
             assert_eq!(holds_in(&[(&key, "2")]), [&linked[..], &[parent]].concat());
         }
