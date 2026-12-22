@@ -10,6 +10,7 @@
 //! project manifest names, as pnpm's does.
 
 use super::{install, member_manifests};
+use aube_lockfile::LocalSource;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -221,7 +222,6 @@ fn diff_graphs(
         .filter_map(git_source)
         .collect();
     let serialized_keys = |pkgs: &BTreeMap<String, aube_lockfile::LockedPackage>| {
-        use aube_lockfile::LocalSource;
         pkgs.iter()
             .filter(|(_, pkg)| {
                 !matches!(
@@ -293,6 +293,8 @@ fn git_source(pkg: &aube_lockfile::LockedPackage) -> Option<aube_lockfile::GitSo
 /// keeps elsewhere, which adds and removes no package; pnpm's check diffs every
 /// importer's and every snapshot's dependencies, and Yarn's every descriptor, so
 /// both report it. Only registry targets count, and only an edge both graphs hold.
+/// A direct dependency can also move between a workspace project, shown as `link`,
+/// and a published copy the graph has for another package.
 fn moved_bindings(
     existing: Option<(&aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
     new: &aube_lockfile::LockfileGraph,
@@ -310,10 +312,16 @@ fn moved_bindings(
                 .filter(|pkg| pkg.local_source.is_none())
                 .map(|pkg| pkg.version.clone())
         };
+        // A project has no package, or a `link:` one.
+        let is_link = |dep_path: &str| {
+            let package = graph.packages.get(dep_path);
+            package.is_none_or(|pkg| matches!(pkg.local_source, Some(LocalSource::Link(_))))
+        };
         let mut bindings: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for (importer, deps) in &graph.importers {
             for dep in deps {
-                if let Some(version) = version_of(&dep.dep_path) {
+                let link = || is_link(&dep.dep_path).then(|| "link".to_string());
+                if let Some(version) = version_of(&dep.dep_path).or_else(link) {
                     bindings
                         .entry((importer.clone(), dep.name.clone()))
                         .or_default()
@@ -525,9 +533,12 @@ snapshots:
     #[test]
     fn a_moved_range_counts_where_the_formats_dedupe_moves_it() {
         let bound = |root: &str| {
+            let mut project = pkg("picocolors@link+0", "picocolors", "1.2.0", None);
+            project.local_source = Some(LocalSource::Link("packages/picocolors".into()));
             let mut g = graph(vec![
                 pkg("picocolors@1.0.0", "picocolors", "1.0.0", None),
                 pkg("picocolors@1.1.1", "picocolors", "1.1.1", None),
+                project,
             ]);
             for (importer, dep_path) in [
                 (".", root),
@@ -557,6 +568,20 @@ snapshots:
             );
         }
         assert!(moved_bindings(Some((&parsed, LockfileKind::Npm)), &fresh).is_empty());
+
+        // The project as a lockfile's reader and as a fresh resolve have it.
+        let (linked, project) = (bound("picocolors@link+0"), bound("picocolors@1.2.0"));
+        for (old, new, moved) in [
+            (&linked, &project, None),
+            (&linked, &fresh, Some("link → 1.1.1")),
+            (&fresh, &project, Some("1.1.1 → link")),
+        ] {
+            let moved = moved.map(|moved| format!(".: picocolors {moved}"));
+            assert_eq!(
+                moved_bindings(Some((old, LockfileKind::Pnpm)), new),
+                Vec::from_iter(moved)
+            );
+        }
     }
 
     /// The shape the reader must never hand back: a lingering canonical
