@@ -3768,3 +3768,71 @@ fn a_plain_range_on_the_root_installs_the_published_package() {
         assert!(!published(&project, ""), "{args:?}");
     }
 }
+
+// The lockfile then holds the published `core` beside the project, under one
+// name and version.
+#[test]
+fn a_project_stays_linked_when_its_version_is_published() {
+    let mut packages =
+        ["core@1.1.0", "plugin@1.0.0", "flawed@1.0.0", "flawed@1.1.0"].map(|spec| Package {
+            spec,
+            ..Default::default()
+        });
+    packages[1].dependencies = &["core@1.1.0"];
+    packages[2].vulnerable = "<1.1.0";
+    let registry = Registry::start(&packages);
+    for (package_manager, range) in [("nub@1.0.0", "workspace:*"), ("npm@11.0.0", "^1.0.0")] {
+        let project = registry.project();
+        let write = |dir: &str, deps: Value| {
+            let name = Path::new(dir)
+                .file_name()
+                .map_or("root".into(), |it| it.to_string_lossy());
+            let mut manifest = json!({ "name": name, "version": "1.1.0", "dependencies": deps });
+            if dir.is_empty() {
+                manifest["packageManager"] = package_manager.into();
+                manifest["workspaces"] = json!(["packages/*"]);
+            }
+            std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+            let file = Path::new(dir).join("package.json");
+            project.write(file.to_str().unwrap(), &manifest.to_string());
+        };
+        write("", json!({ "core": range, "flawed": "1.0.0" }));
+        write("packages/app", json!({ "core": range }));
+        write("packages/core", json!({}));
+        write("packages/site", json!({ "plugin": "1.0.0" }));
+
+        project.nub(&["install"]);
+        let local = std::fs::canonicalize(project.dir.join("packages/core")).unwrap();
+        let kind = if range == "^1.0.0" {
+            "package-lock.json"
+        } else {
+            "nub.lock"
+        };
+        let lockfile = || std::fs::read_to_string(project.dir.join(kind)).unwrap();
+        let installed = lockfile();
+        for (dir, args) in [
+            ("packages/app", &["update"][..]),
+            ("", &["update"]),
+            ("", &["audit", "--fix=update"]),
+            ("", &["install", "--frozen-lockfile"]),
+        ] {
+            let (cwd, home) = (project.dir.join(dir), project.home.clone());
+            Project { dir: cwd, home }.nub(args);
+            for dir in ["packages/app", ""] {
+                let core = project.dir.join(dir).join("node_modules/core");
+                assert_eq!(
+                    std::fs::canonicalize(core).unwrap(),
+                    local,
+                    "{package_manager}: {dir:?} after {args:?}"
+                );
+            }
+            if !dir.is_empty() {
+                assert_eq!(
+                    lockfile(),
+                    installed,
+                    "{package_manager}: {args:?} in {dir:?}"
+                );
+            }
+        }
+    }
+}
