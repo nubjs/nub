@@ -1524,7 +1524,7 @@ async fn run_inner(
     // unavailable must not leave state that lets the next (online) install
     // report "already up to date" without it.
     let mut offline_skipped_optional = false;
-    let mut skipped_engines = std::collections::BTreeSet::new();
+    let mut optional_engines = BTreeMap::new();
     let advisory_vetting_owed = crate::state::read_state_advisory_vetting_owed(&cwd);
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok((mut graph, kind)) => {
@@ -1605,7 +1605,7 @@ async fn run_inner(
                 // cross-platform lockfile installable.
                 let mut resolve_graph = |graph| {
                     resolve::resolve_lockfile_graph(graph, kind, &cwd, &settings_ctx, |graph| {
-                        skipped_engines =
+                        optional_engines =
                             aube_resolver::platform::filter_graph(graph, &optional_filter);
                     })
                 };
@@ -3045,7 +3045,7 @@ async fn run_inner(
             // The filter the GVS prewarm applied to its graph clone, so the
             // prewarm and link phases hash and materialize the identical
             // host-only graph.
-            skipped_engines = aube_resolver::platform::filter_graph(&mut graph, &optional_filter);
+            optional_engines = aube_resolver::platform::filter_graph(&mut graph, &optional_filter);
 
             // Reconcile the progress denominator and the running
             // estimated-download total. The streaming pass bumped
@@ -3466,7 +3466,9 @@ async fn run_inner(
             &relinked_importers,
         ),
         local_drift_accepted,
-        skipped_engines,
+        optional_engines: (optional_filter.node_version.is_some()
+            || !write_kind.skips_optional_by_engine())
+        .then_some(optional_engines),
         // A check that could not run, over picks no vetting was inherited for.
         advisory_vetting_owed: osv_verdict == AdvisoryVerdict::Owed && !lockfile_vetted,
         dep_selection: opts.dep_selection,

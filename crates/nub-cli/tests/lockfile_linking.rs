@@ -1641,7 +1641,8 @@ fn a_binding_in_both_dependency_maps_with_no_matching_version_is_skipped() {
 
 /// npm and pnpm leave out an optional package whose `engines.node` the running
 /// Node doesn't meet, `engine-strict` or not, and lock it all the same. Bun
-/// installs it. `node-version` stands in for the running Node.
+/// installs it. A pinned Node that isn't downloaded answers for the running one,
+/// so only its version changes between installs, and not its major.
 #[test]
 fn an_optional_dependency_waits_for_a_node_it_runs_on() {
     let registry = Registry::start(&[
@@ -1664,8 +1665,13 @@ fn an_optional_dependency_waits_for_a_node_it_runs_on() {
             ..Default::default()
         },
     ]);
-    let project = |manager: Option<&str>| {
+    let project = |manager: Option<&str>, strict: bool| {
         let project = registry.project();
+        let url = &registry.url;
+        project.write(
+            ".npmrc",
+            &format!("registry={url}\nfetch-retries=0\nengine-strict={strict}\n"),
+        );
         let mut manifest = json!({
             "name": "app", "version": "1.0.0", "private": true,
             "dependencies": { "tool": "1.0.0" },
@@ -1677,14 +1683,19 @@ fn an_optional_dependency_waits_for_a_node_it_runs_on() {
         project.write("package.json", &manifest.to_string());
         project
     };
-    let run_on = |project: &Project, node: &str, strict: bool| {
-        let url = &registry.url;
-        project.write(
-            ".npmrc",
-            &format!(
-                "registry={url}\nfetch-retries=0\nengine-strict={strict}\nnode-version={node}\n"
-            ),
-        );
+    let run_on = |project: &Project, node: &str| project.write(".node-version", node);
+    // What an install by a Nub without this rule left behind.
+    let forget_engines = |project: &Project| {
+        let states = ["node_modules/.nub-state", "node_modules/.store/.nub-state"];
+        let state = states.iter().find(|state| project.dir.join(state).is_dir());
+        for file in ["state.json", "fresh.json"] {
+            let file = format!("{}/{file}", state.expect("an install state"));
+            let text = std::fs::read_to_string(project.dir.join(&file)).unwrap();
+            let mut state: Value = serde_json::from_str(&text).unwrap();
+            let recorded = state.as_object_mut().unwrap().remove("optional_engines");
+            assert_eq!(recorded, Some(json!({ ">=30.2.0": true })), "{file}");
+            project.write(&file, &state.to_string());
+        }
     };
 
     for (manager, lockfile) in [
@@ -1694,14 +1705,14 @@ fn an_optional_dependency_waits_for_a_node_it_runs_on() {
     ] {
         for shared_store in [false, true] {
             let context = format!("{lockfile}, shared store {shared_store}");
-            let project = project(manager);
+            let project = project(manager, true);
             let nub = |args: &[&str]| match shared_store {
                 true => project.nub_shared_store(args),
                 false => drop(project.nub(args)),
             };
             let binding = project.dir.join("node_modules/binding");
 
-            run_on(&project, "30.1.0", true);
+            run_on(&project, "30.1.0");
             nub(&["install"]);
             assert_eq!(project.load("tool"), "no binding", "{context}");
             assert!(!binding.exists(), "{context}");
@@ -1715,20 +1726,26 @@ fn an_optional_dependency_waits_for_a_node_it_runs_on() {
             nub(&["install", "--frozen-lockfile"]);
             assert_eq!(project.load("tool"), "no binding", "{context}, frozen");
 
-            // Nothing in the project changes with the Node but what fits it.
-            run_on(&project, "30.2.0", true);
-            nub(&["install"]);
-            assert_eq!(
-                project.load("tool"),
-                "binding leaf",
-                "{context}, on a newer Node"
-            );
-            assert!(binding.exists(), "{context}, on a newer Node");
+            for older_state in [false, true] {
+                run_on(&project, "30.2.0");
+                nub(&["install"]);
+                let context = format!("{context}, older state {older_state}");
+                assert_eq!(project.load("tool"), "binding leaf", "{context}");
+                assert!(binding.exists(), "{context}");
+
+                run_on(&project, "30.1.0");
+                if older_state {
+                    forget_engines(&project);
+                }
+                nub(&["install"]);
+                assert_eq!(project.load("tool"), "no binding", "{context}");
+                assert!(!binding.exists(), "{context}");
+            }
         }
     }
 
-    let project = project(Some("bun@1.2.0"));
-    run_on(&project, "30.1.0", false);
+    let project = project(Some("bun@1.2.0"), false);
+    run_on(&project, "30.1.0");
     project.nub(&["install"]);
     assert_eq!(project.load("tool"), "binding leaf", "bun.lock");
 }
@@ -1867,6 +1884,41 @@ fn installs_that_need_the_same_build_run_it_once() {
         assert!(project.dir.join("node_modules/addon/built").exists());
     }
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "start end ");
+}
+
+/// pnpm 12's `write: false` reads the cache and leaves nothing in it.
+#[test]
+fn a_side_effects_cache_that_is_not_written_saves_no_build() {
+    for (saves, yaml) in [
+        (true, "sideEffectsCache: true\n"),
+        (false, "sideEffectsCache:\n  read: true\n  write: false\n"),
+    ] {
+        let registry = Registry::start(&[Package {
+            spec: "addon@1.0.0",
+            postinstall: "require('fs').appendFileSync(process.env.BUILDS, 'built ');",
+            ..Default::default()
+        }]);
+        let log = registry.root.join("builds.log");
+        let project = registry.project();
+        project.write("package.json", APP_WITH_ADDON);
+        project.write(
+            "pnpm-workspace.yaml",
+            &format!("allowBuilds:\n  addon: true\n{yaml}"),
+        );
+        for _ in 0..2 {
+            let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
+            let install = project
+                .command(&["install"])
+                .env("CI", "true")
+                .env("BUILDS", &log)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&install.stderr);
+            assert!(install.status.success(), "{stderr}");
+        }
+        let builds = if saves { "built " } else { "built built " };
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), builds, "{yaml}");
+    }
 }
 
 /// Install scripts that download a file skip the download when the file exists,

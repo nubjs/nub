@@ -454,8 +454,15 @@ pub(super) fn resolve_side_effects_cache(ctx: &aube_settings::ResolveCtx<'_>) ->
     aube_settings::resolved::side_effects_cache(ctx)
 }
 
-pub(super) fn resolve_side_effects_cache_readonly(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    aube_settings::resolved::side_effects_cache_readonly(ctx)
+/// Resolve `sideEffectsCacheReadonly`, which pnpm 12 also spells
+/// `sideEffectsCache: { write: false }`.
+pub(crate) fn resolve_side_effects_cache_readonly(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    let write = ctx
+        .workspace_yaml
+        .get("sideEffectsCache")
+        .and_then(|cache| cache.get("write"))
+        .and_then(yaml_serde::Value::as_bool);
+    write == Some(false) || aube_settings::resolved::side_effects_cache_readonly(ctx)
 }
 
 /// Resolve `strictPeerDependencies` from `.npmrc` / workspace yaml.

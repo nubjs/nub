@@ -24,7 +24,7 @@ impl ToolRange {
     /// spells out.
     pub fn parse(spec: &str) -> Option<Self> {
         let text = aube_semver::js_trim(spec);
-        let range = aube_semver::Range::parse(&commas_to_spaces(text)?)?;
+        let range = aube_semver::Range::parse(&aube_semver::commas_to_spaces(text)?)?;
         Some(Self {
             text: text.to_string(),
             range,
@@ -40,7 +40,7 @@ impl ToolRange {
     /// The range in npm's grammar, for writing back to `package.json`.
     pub(crate) fn npm_text(&self) -> String {
         // `parse` accepted this text, so its commas translate.
-        commas_to_spaces(&self.text).unwrap_or_else(|| self.text.clone())
+        aube_semver::commas_to_spaces(&self.text).unwrap_or_else(|| self.text.clone())
     }
 
     /// The lowest version the range admits, or `None` when it sets no lower
@@ -63,7 +63,7 @@ impl fmt::Display for ToolRange {
 /// and pnpm check it: unlike when a version is being picked, a prerelease
 /// counts, so `>=20` admits a `27.0.0-nightly` build.
 pub(crate) fn engines_admit(spec: &str, version: &semver::Version) -> bool {
-    commas_to_spaces(spec)
+    aube_semver::commas_to_spaces(spec)
         .and_then(|spec| aube_semver::Range::parse_for_engines(&spec))
         .is_some_and(|range| range.satisfies(&npm_version(version)))
 }
@@ -75,47 +75,6 @@ fn npm_version(version: &semver::Version) -> aube_semver::Version {
         version.patch,
         version.pre.as_str(),
     )
-}
-
-/// Rewrites the alternatives of `spec` that join their comparators with commas,
-/// which only Cargo's grammar does, into npm's grammar. The comma becomes a
-/// space, and a version with no operator gains the caret Cargo gives it, since
-/// npm would read `24.0.0` as exactly that version. `None` for an alternative
-/// that is neither grammar.
-fn commas_to_spaces(spec: &str) -> Option<String> {
-    if !spec.contains(',') {
-        return Some(spec.to_string());
-    }
-    let alternatives: Option<Vec<String>> = spec
-        .split("||")
-        .map(|alternative| {
-            let words: Vec<&str> = alternative.split_whitespace().collect();
-            if !alternative.contains(',') {
-                return Some(words.join(" "));
-            }
-            words
-                .concat()
-                .split(',')
-                .map(|comparator| {
-                    let version = comparator.trim_start_matches(['>', '<', '=', '^', '~']);
-                    let numbers = version.split(['-', '+']).next().unwrap_or(version);
-                    if numbers.is_empty() {
-                        return None;
-                    }
-                    // A wildcard (`24.22.x`, `*`) means the same bare in both.
-                    let wildcard = numbers.split('.').any(|n| matches!(n, "*" | "x" | "X"));
-                    let caret = if version.len() == comparator.len() && !wildcard {
-                        "^"
-                    } else {
-                        ""
-                    };
-                    Some(format!("{caret}{comparator}"))
-                })
-                .collect::<Option<Vec<_>>>()
-                .map(|comparators| comparators.join(" "))
-        })
-        .collect();
-    Some(alternatives?.join(" || "))
 }
 
 #[cfg(test)]

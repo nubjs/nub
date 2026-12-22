@@ -258,17 +258,19 @@ impl OptionalFilter {
         libc: &[String],
         engines: &BTreeMap<String, String>,
     ) -> bool {
-        is_supported(os, cpu, libc, &self.supported) && self.unmet_node_range(engines).is_none()
+        is_supported(os, cpu, libc, &self.supported)
+            && self.node_answer(engines).is_none_or(|(_, met)| met)
     }
 
     fn fits_package(&self, pkg: &LockedPackage) -> bool {
         self.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines)
     }
 
-    fn unmet_node_range<'a>(&self, engines: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    /// The Node range a package asks for, and whether the Node here meets it.
+    fn node_answer<'a>(&self, engines: &'a BTreeMap<String, String>) -> Option<(&'a str, bool)> {
         let range = engines.get("node")?;
         let node = self.node_version.as_deref()?;
-        (!aube_semver::meets_engine(node, range)).then_some(range)
+        Some((range, aube_semver::meets_engine(node, range)))
     }
 }
 
@@ -279,9 +281,10 @@ impl OptionalFilter {
 /// requires it, and every link to it then stays, as in pnpm 11 and 12. npm
 /// would sooner drop the whole optional branch the requirement sits in.
 ///
-/// Returns the `engines.node` ranges that kept a package out: under a Node one
-/// of them admits, the install is no longer complete.
-pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTreeSet<String> {
+/// Returns every `engines.node` range an optional dependency was checked
+/// against, and whether the Node met it. A Node that answers one of them
+/// differently installs another tree.
+pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTreeMap<String, bool> {
     // A bundled dependency ships inside its parent's tarball with its whole
     // closure, so it is never fetched or linked on its own. npm's lockfile
     // lists that closure with live edges all the same, and following them
@@ -298,7 +301,7 @@ pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTree
     }
 
     let installed = installed_packages(graph, filter);
-    let mut unmet = BTreeSet::new();
+    let mut answers = BTreeMap::new();
     let mut leaves_out = |name: &str, key: &str| {
         if filter.ignored.contains(name) {
             return true;
@@ -306,13 +309,12 @@ pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTree
         let Some(pkg) = graph.packages.get(key) else {
             return false;
         };
-        if installed.contains(key) {
-            return false;
+        if is_supported(&pkg.os, &pkg.cpu, &pkg.libc, &filter.supported)
+            && let Some((range, met)) = filter.node_answer(&pkg.engines)
+        {
+            answers.insert(range.to_string(), met);
         }
-        if is_supported(&pkg.os, &pkg.cpu, &pkg.libc, &filter.supported) {
-            unmet.extend(filter.unmet_node_range(&pkg.engines).map(str::to_string));
-        }
-        true
+        !installed.contains(key)
     };
     for deps in graph.importers.values_mut() {
         deps.retain(|dep| {
@@ -337,7 +339,7 @@ pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTree
     }
 
     graph.retain_reached();
-    unmet
+    answers
 }
 
 /// Every package reached from an importer, where an optional edge reaches only
@@ -1206,7 +1208,7 @@ snapshots:
                 node_version: Some("26.8.1".to_string()),
                 ..Default::default()
             };
-            let skipped = filter_graph(&mut graph, &filter);
+            let answers = filter_graph(&mut graph, &filter);
             let names: Vec<&str> = graph.packages.values().map(|p| p.name.as_str()).collect();
             assert_eq!(
                 names, installed,
@@ -1230,13 +1232,11 @@ snapshots:
                 everything.packages.contains_key(&format!("{name}@1.0.0"))
                     && !installed.contains(&name)
             };
-            let ranges = [("old", "<10"), ("garbage", "not a range")];
-            let expected: BTreeSet<String> = ranges
-                .iter()
-                .filter(|(name, _)| left_out(name))
-                .map(|(_, range)| range.to_string())
-                .collect();
-            assert_eq!(skipped, expected, "ranges that kept a package out");
+            for (name, range) in [("old", "<10"), ("garbage", "not a range")] {
+                if left_out(name) {
+                    assert_eq!(answers.get(range), Some(&false), "{name} was left out");
+                }
+            }
 
             // Without a Node to check against, only the platform decides.
             let mut unchecked = everything.clone();

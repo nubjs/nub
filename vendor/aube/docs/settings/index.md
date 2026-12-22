@@ -2341,6 +2341,8 @@ Only read from the side-effects cache; don't write.
 
 When true, aube may restore allowlisted dependency build output from the
 side-effects cache but will not write new cache entries after scripts run.
+pnpm 12 also spells it `sideEffectsCache: { write: false }` in
+`pnpm-workspace.yaml`.
 
 ### `jailBuilds` {#setting-jailbuilds}
 

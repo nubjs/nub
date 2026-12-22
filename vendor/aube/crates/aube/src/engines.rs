@@ -168,19 +168,20 @@ fn probe_node_version(program: &std::path::Path) -> Option<String> {
     probed
 }
 
-/// Check a single field in an `engines` map. Returns the declared range
-/// on mismatch, `None` when the field is absent or satisfied.
+/// Check a single field in a project's own `engines` map. Returns the declared
+/// range on mismatch, `None` when the field is absent or satisfied.
+///
+/// A comma range (`>=22, <25`) counts here, because the project's Node may have
+/// been picked by it. npm rejects one, so a dependency's is still a mismatch.
 fn check_engine_field(
     engines: &BTreeMap<String, String>,
     field: &str,
     current_version: &str,
 ) -> Option<String> {
     let range = engines.get(field)?;
-    if aube_semver::meets_engine(current_version, range) {
-        None
-    } else {
-        Some(range.clone())
-    }
+    let met = aube_semver::commas_to_spaces(range)
+        .is_some_and(|range| aube_semver::meets_engine(current_version, &range));
+    (!met).then(|| range.clone())
 }
 
 /// Check the `node` and `aube` engine fields on a single manifest,
@@ -541,6 +542,16 @@ mod tests {
         assert_eq!(v[0].engine, Engine::Aube);
         assert_eq!(v[0].declared, ">=99999");
         assert_eq!(v[0].current, aube_version());
+    }
+
+    #[test]
+    fn check_root_reads_a_comma_range_as_the_project_pin_does() {
+        let mut m = empty_manifest();
+        m.engines.insert("node".into(), ">=22, <25".into());
+        assert!(check_root(&m, Some("24.1.0")).is_empty());
+        let v = check_root(&m, Some("25.0.0"));
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].declared, ">=22, <25");
     }
 
     #[test]

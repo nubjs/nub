@@ -392,6 +392,47 @@ pub fn meets_engine(version: &str, range: &str) -> bool {
     range.is_empty() || Range::parse_for_engines(range).is_some_and(|r| r.satisfies(&version))
 }
 
+/// Rewrites the alternatives of `spec` that join their comparators with commas,
+/// which only Cargo's grammar does, into npm's grammar. The comma becomes a
+/// space, and a version with no operator gains the caret Cargo gives it, since
+/// npm would read `24.0.0` as exactly that version. `None` for an alternative
+/// that is neither grammar.
+pub fn commas_to_spaces(spec: &str) -> Option<String> {
+    if !spec.contains(',') {
+        return Some(spec.to_string());
+    }
+    let alternatives: Option<Vec<String>> = spec
+        .split("||")
+        .map(|alternative| {
+            let words: Vec<&str> = alternative.split_whitespace().collect();
+            if !alternative.contains(',') {
+                return Some(words.join(" "));
+            }
+            words
+                .concat()
+                .split(',')
+                .map(|comparator| {
+                    let version = comparator.trim_start_matches(['>', '<', '=', '^', '~']);
+                    let numbers = version.split(['-', '+']).next().unwrap_or(version);
+                    if numbers.is_empty() {
+                        return None;
+                    }
+                    // A wildcard (`24.22.x`, `*`) means the same bare in both.
+                    let wildcard = numbers.split('.').any(|n| matches!(n, "*" | "x" | "X"));
+                    let caret = if version.len() == comparator.len() && !wildcard {
+                        "^"
+                    } else {
+                        ""
+                    };
+                    Some(format!("{caret}{comparator}"))
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|comparators| comparators.join(" "))
+        })
+        .collect();
+    Some(alternatives?.join(" || "))
+}
+
 fn format_set(set: &[Comparator]) -> String {
     set.iter()
         .map(|c| c.to_string())
