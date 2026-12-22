@@ -780,18 +780,16 @@ pub(crate) fn append_npmrc(
     Ok((appended, skipped))
 }
 
-/// Parse `<root>/pnpm-workspace.yaml` into a JSON object, when present.
-/// Non-mapping yaml (empty file, a bare scalar) reads as an empty mapping.
+/// The settings of `<root>/pnpm-workspace.yaml` as a JSON object, when present.
+/// An empty file reads as an empty mapping.
 pub(crate) fn read_workspace_yaml(root: &Path) -> Result<Option<Map<String, Value>>> {
     let path = root.join("pnpm-workspace.yaml");
     if !path.is_file() {
         return Ok(None);
     }
-    let content =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&content)
-        .map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
-    let json = serde_json::to_value(yaml)
+    let settings =
+        aube_manifest::workspace::read_workspace_yaml(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let json = serde_json::to_value(settings)
         .map_err(|e| anyhow::anyhow!("converting {}: {e}", path.display()))?;
     Ok(Some(json.as_object().cloned().unwrap_or_default()))
 }

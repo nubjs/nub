@@ -290,6 +290,11 @@ pub struct EngineContext {
     /// leaves SSH to Git's `insteadOf`; an embedder mirroring it sets it `false`.
     pub records_ssh_git_remote: bool,
 
+    /// Whether a workspace yaml may keep settings in other files (`include`)
+    /// and in the shapes pnpm 12 added (`permissions`, `catalog.entries`). pnpm
+    /// 11 reads neither, and an embedder mirroring one sets it `false`.
+    pub read_pnpm_12_settings: bool,
+
     /// Whether a run that skips the pnpmfile (`ignorePnpmfile`) leaves the
     /// lockfile's recorded `pnpmfileChecksum` standing, as pnpm 11 does. pnpm
     /// 10 compares it against no checksum, so a frozen install fails; an
@@ -669,6 +674,7 @@ impl Default for EngineContext {
             peer_hoisting: PeerHoisting::Pnpm11,
             takes_deprecated_latest: false,
             records_ssh_git_remote: true,
+            read_pnpm_12_settings: true,
             ignored_pnpmfile_keeps_checksum: true,
             global_pnpmfile_duplicate_hashed: true,
             list_covers_workspace: true,

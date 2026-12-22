@@ -3473,6 +3473,9 @@ async fn run_inner(
     for w in &policy_warnings {
         control::output(InstallOutputLevel::Warning, None, w.to_string());
     }
+    for w in aube_manifest::workspace::unenforced_settings(settings_ctx.workspace_yaml) {
+        control::output(InstallOutputLevel::Warning, None, w);
+    }
     for w in &jail_policy_warnings {
         control::output(InstallOutputLevel::Warning, None, w.to_string());
     }

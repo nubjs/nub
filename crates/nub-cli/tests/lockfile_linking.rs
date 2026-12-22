@@ -1988,6 +1988,110 @@ fn an_install_records_what_a_bun_project_trusts_now() {
     }
 }
 
+/// pnpm 12 lets a project keep settings in other files, and nest some of them
+/// one level down. An install reads both, sees them change, and `add` writes to
+/// the file and the place the catalog is in.
+#[test]
+fn a_pnpm_12_project_keeps_its_settings_where_pnpm_12_lets_it() {
+    let tool = |spec, source| Package {
+        spec,
+        dependencies: &["leaf@1.0.0"],
+        source,
+        ..Default::default()
+    };
+    let leaf = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        tool(
+            "tool@1.0.0",
+            "module.exports = `tool 1 ${require('leaf')}`;",
+        ),
+        tool(
+            "tool@2.0.0",
+            "module.exports = `tool 2 ${require('leaf')}`;",
+        ),
+        leaf("leaf@1.0.0", "module.exports = 'leaf 1';"),
+        leaf("leaf@2.0.0", "module.exports = 'leaf 2';"),
+        leaf("extra@1.0.0", ""),
+    ]);
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true, "packageManager": "pnpm@12.30.1",
+        "dependencies": { "tool": "catalog:" },
+    });
+    project.write("package.json", &manifest.to_string());
+    project.write(
+        "pnpm-workspace.yaml",
+        "include:\n  ./conf/versions.yaml: [catalog, catalog.unused, overrides]\n",
+    );
+    std::fs::create_dir(project.dir.join("conf")).unwrap();
+    let versions = |tool: &str| {
+        format!(
+            "overrides:\n  rules:\n    leaf: 2.0.0\ncatalog:\n  unused: ignore\n  entries:\n    tool: {tool}\n"
+        )
+    };
+    project.write("conf/versions.yaml", &versions("1.0.0"));
+    project.nub(&["install"]);
+    assert_eq!(project.load("tool"), "tool 1 leaf 2");
+
+    project.write("conf/versions.yaml", &versions("2.0.0"));
+    let stderr = project.nub_fails(&["install", "--frozen-lockfile"]);
+    assert!(stderr.contains("ERR_NUB_OUTDATED_LOCKFILE"), "{stderr}");
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(project.load("tool"), "tool 2 leaf 2");
+
+    project.nub(&["add", "--save-catalog", "extra@1.0.0"]);
+    let written = std::fs::read_to_string(project.dir.join("conf/versions.yaml")).unwrap();
+    assert!(
+        written.starts_with(&versions("2.0.0")) && written.contains("\n    extra: "),
+        "{written}"
+    );
+}
+
+/// `permissions` outranks `allowBuilds` in pnpm 12, and pnpm 11 ignores it, so
+/// a project gets the builds its own pnpm would run.
+#[test]
+fn permissions_decide_a_build_where_the_pinned_pnpm_reads_them() {
+    let registry = Registry::start(&[Package {
+        spec: "addon@1.0.0",
+        builds: true,
+        ..Default::default()
+    }]);
+    for (pin, allowed, permitted, builds) in [
+        ("pnpm@12.30.1", None, true, true),
+        ("pnpm@12.30.1", Some(true), false, false),
+        ("pnpm@11.29.1", None, true, false),
+        ("pnpm@11.29.1", Some(true), false, true),
+    ] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0", "private": true, "packageManager": pin,
+                "dependencies": { "addon": "1.0.0" },
+            })
+            .to_string(),
+        );
+        let allowed = allowed.map(|allow| format!("allowBuilds:\n  addon: {allow}\n"));
+        project.write(
+            "pnpm-workspace.yaml",
+            &format!(
+                "strictDepBuilds: false\n{}permissions:\n  addon:\n    build: {permitted}\n",
+                allowed.as_deref().unwrap_or_default()
+            ),
+        );
+        project.nub(&["install"]);
+        assert_eq!(
+            project.dir.join("node_modules/addon/built").exists(),
+            builds,
+            "{pin}, allowBuilds {allowed:?}, permissions {permitted}"
+        );
+    }
+}
+
 const APP_WITH_ADDON: &str = r#"{
     "name": "app", "version": "1.0.0", "private": true,
     "dependencies": { "addon": "1.0.0" }, "allowScripts": { "addon": true }

@@ -6,6 +6,7 @@
 //! workspace-level mutation should land in `package.json` or the
 //! workspace yaml).
 
+use super::document::Document;
 use crate::UpdateConfig;
 use aube_util::PnpmSettings;
 use serde::Deserialize;
@@ -32,16 +33,35 @@ pub fn workspace_yaml_names() -> Vec<&'static str> {
     names
 }
 
-fn find_and_read(project_dir: &Path) -> Result<Option<(PathBuf, String)>, crate::Error> {
-    for name in workspace_yaml_names().iter().copied() {
-        let path = project_dir.join(name);
-        if path.exists() {
-            let content =
-                std::fs::read_to_string(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
-            return Ok(Some((path, content)));
-        }
-    }
-    Ok(None)
+/// The workspace yaml's path, its settings as YAML text, and the files it
+/// includes.
+fn find_and_read(
+    project_dir: &Path,
+) -> Result<Option<(PathBuf, String, Vec<Stamp>)>, crate::Error> {
+    let Some(path) = workspace_yaml_existing(project_dir) else {
+        return Ok(None);
+    };
+    let content = std::fs::read_to_string(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
+    let Some(document) = Document::in_new_shapes(&path, &content)? else {
+        return Ok(Some((path, content, Vec::new())));
+    };
+    let settings = yaml_serde::to_string(&document.settings()?)
+        .map_err(|e| crate::Error::YamlParse(path.clone(), e.to_string()))?;
+    let included = document.included().cloned().collect();
+    Ok(Some((path, settings, included)))
+}
+
+/// The settings of the workspace yaml at `path`, empty when there is none.
+pub fn read_workspace_yaml(path: &Path) -> Result<yaml_serde::Mapping, crate::Error> {
+    Document::read(path)?.settings()
+}
+
+/// The files the workspace yaml of `project_dir` includes. One that can't be
+/// read is left to the caller that loads the settings.
+pub fn included_files(project_dir: &Path) -> Vec<PathBuf> {
+    let found = find_and_read(project_dir).ok().flatten();
+    let included = found.map(|(_, _, included)| included).unwrap_or_default();
+    included.into_iter().map(|(path, ..)| path).collect()
 }
 
 /// Extra privileges granted to one package pattern under `jailBuilds`.
@@ -783,17 +803,7 @@ impl WorkspaceConfig {
     /// resolution, catalog cleanup, jail-builds, and write-target
     /// picking all hit this 4-8× per command with the same cwd.
     pub fn load(project_dir: &Path) -> Result<Self, crate::Error> {
-        TYPED_CACHE.get_or_read(project_dir, || Self::load_uncached(project_dir))
-    }
-
-    fn load_uncached(project_dir: &Path) -> Result<Self, crate::Error> {
-        let Some((path, content)) = find_and_read(project_dir)? else {
-            return Ok(Self::default());
-        };
-        if content.trim().is_empty() {
-            return Ok(Self::default());
-        }
-        parse(project_dir, &path, content)
+        TYPED_CACHE.get_or_read(project_dir)
     }
 }
 
@@ -835,55 +845,76 @@ fn parse<T: serde::de::DeserializeOwned>(
 }
 
 /// What was read from each project's workspace yaml, for as long as that file
-/// and `package.json` stay as they were. A command can write either after a
-/// setting was looked up (`nub pm use` creates the yaml), so an answer that
-/// outlived the files would hide the members and catalogs just written.
-struct FileCache<T>(LazyLock<Mutex<FileCacheEntries<T>>>);
+/// and `package.json` stay as they were, and the files the yaml includes. A
+/// command can write any of them after a setting was looked up (`nub pm use`
+/// creates the yaml), so an answer that outlived the files would hide the
+/// members and catalogs just written.
+struct FileCache<T>(LazyLock<Mutex<HashMap<PathBuf, Cached<T>>>>);
 
-type FileCacheEntries<T> = HashMap<PathBuf, ([Option<Stamp>; 2], T)>;
+#[derive(Clone)]
+struct Cached<T> {
+    files: [Option<Stamp>; 2],
+    included: Vec<Stamp>,
+    value: T,
+}
 
-/// Which file answered, its size and its last write; `None` for no file.
-type Stamp = (PathBuf, u64, Option<SystemTime>);
+/// Which file answered, its size and its last write.
+pub(super) type Stamp = (PathBuf, u64, Option<SystemTime>);
 
 static TYPED_CACHE: FileCache<WorkspaceConfig> = FileCache::new();
 static RAW_CACHE: FileCache<BTreeMap<String, yaml_serde::Value>> = FileCache::new();
 
+/// Of the workspace yaml and `package.json`; `None` for no file.
 fn stamps(project_dir: &Path) -> [Option<Stamp>; 2] {
-    let stamp = |name: &&str| {
-        let path = project_dir.join(name);
-        let meta = std::fs::metadata(&path).ok()?;
-        Some((path, meta.len(), meta.modified().ok()))
-    };
-    let yaml = workspace_yaml_names().iter().find_map(stamp);
-    [yaml, stamp(&"package.json")]
+    let stamp = |name: &str| stamp_file(&project_dir.join(name));
+    let yaml = workspace_yaml_names().iter().find_map(|name| stamp(name));
+    [yaml, stamp("package.json")]
 }
 
-impl<T: Clone> FileCache<T> {
+pub(super) fn stamp_file(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((path.to_path_buf(), meta.len(), meta.modified().ok()))
+}
+
+impl<T: Clone + Default + serde::de::DeserializeOwned> FileCache<T> {
     const fn new() -> Self {
         Self(LazyLock::new(Default::default))
     }
 
-    fn get_or_read(
-        &self,
-        project_dir: &Path,
-        read: impl FnOnce() -> Result<T, crate::Error>,
-    ) -> Result<T, crate::Error> {
+    fn get_or_read(&self, project_dir: &Path) -> Result<T, crate::Error> {
         // Taken before the read, so a write in between is seen next time.
-        let now = stamps(project_dir);
+        let files = stamps(project_dir);
         if let Ok(cache) = self.0.lock()
-            && let Some((then, value)) = cache.get(project_dir)
-            && *then == now
+            && let Some(cached) = cache.get(project_dir)
+            && cached.files == files
+            && (cached.included.iter()).all(|then| stamp_file(&then.0).as_ref() == Some(then))
         {
-            return Ok(value.clone());
+            return Ok(cached.value.clone());
         }
-        let value = read()?;
-        self.insert(project_dir, now, value.clone());
+        let (value, included) = match find_and_read(project_dir)? {
+            Some((path, content, included)) if !content.trim().is_empty() => {
+                (parse(project_dir, &path, content)?, included)
+            }
+            _ => (T::default(), Vec::new()),
+        };
+        self.insert(project_dir, files, included, &value);
         Ok(value)
     }
 
-    fn insert(&self, project_dir: &Path, stamps: [Option<Stamp>; 2], value: T) {
+    fn insert(
+        &self,
+        project_dir: &Path,
+        files: [Option<Stamp>; 2],
+        included: Vec<Stamp>,
+        value: &T,
+    ) {
         if let Ok(mut cache) = self.0.lock() {
-            cache.insert(project_dir.to_path_buf(), (stamps, value));
+            let cached = Cached {
+                files,
+                included,
+                value: value.clone(),
+            };
+            cache.insert(project_dir.to_path_buf(), cached);
         }
     }
 
@@ -914,17 +945,9 @@ pub(super) fn invalidate_cache(project_dir: &Path) {
 /// Memoized, because settings lookups all along a command ask for the same
 /// directory; [`load_both`] fills the same cache.
 pub fn load_raw(project_dir: &Path) -> Result<BTreeMap<String, yaml_serde::Value>, crate::Error> {
-    RAW_CACHE.get_or_read(project_dir, || {
-        let Some((path, content)) = find_and_read(project_dir)? else {
-            return Ok(BTreeMap::new());
-        };
-        if content.trim().is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let mut raw = parse(project_dir, &path, content)?;
-        resolve_script_shell(&mut raw, project_dir);
-        Ok(raw)
-    })
+    let mut raw = RAW_CACHE.get_or_read(project_dir)?;
+    resolve_script_shell(&mut raw, project_dir);
+    Ok(raw)
 }
 
 fn resolve_script_shell(raw: &mut BTreeMap<String, yaml_serde::Value>, dir: &Path) {
@@ -975,21 +998,19 @@ pub fn load_both(
     project_dir: &Path,
 ) -> Result<(WorkspaceConfig, BTreeMap<String, yaml_serde::Value>), crate::Error> {
     let now = stamps(project_dir);
-    let Some((path, content)) = find_and_read(project_dir)? else {
-        RAW_CACHE.insert(project_dir, now, BTreeMap::new());
+    let Some((path, content, included)) =
+        find_and_read(project_dir)?.filter(|(_, content, _)| !content.trim().is_empty())
+    else {
+        RAW_CACHE.insert(project_dir, now, Vec::new(), &BTreeMap::new());
         return Ok((WorkspaceConfig::default(), BTreeMap::new()));
     };
-    if content.trim().is_empty() {
-        RAW_CACHE.insert(project_dir, now, BTreeMap::new());
-        return Ok((WorkspaceConfig::default(), BTreeMap::new()));
-    }
     let value: yaml_serde::Value = parse(project_dir, &path, content.clone())?;
     let typed: WorkspaceConfig = yaml_serde::from_value(value.clone())
         .map_err(|e| crate::Error::parse_yaml_err(&path, content.clone(), &e))?;
     let mut raw: BTreeMap<String, yaml_serde::Value> = yaml_serde::from_value(value)
         .map_err(|e| crate::Error::parse_yaml_err(&path, content, &e))?;
     resolve_script_shell(&mut raw, project_dir);
-    RAW_CACHE.insert(project_dir, now, raw.clone());
+    RAW_CACHE.insert(project_dir, now, included, &raw);
     Ok((typed, raw))
 }
 

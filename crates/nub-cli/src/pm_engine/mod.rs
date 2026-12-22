@@ -2766,6 +2766,13 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     } else {
         PnpmSettings::ManifestFirst
     };
+    // A pin no pnpm 12 meets. Reading its settings there would run builds that
+    // the project's pnpm skips.
+    let read_pnpm_12_settings = !pnpm_version.as_deref().is_some_and(|version| {
+        let pin = aube_semver::Range::parse(version);
+        let pnpm_12 = aube_semver::Range::parse(">=12.0.0-0").expect("a valid range");
+        pin.is_some_and(|pin| !pin.intersects(&pnpm_12))
+    });
     // Only a pnpm project's lockfile can hold an older pnpm's selection.
     let override_selections: &'static [OverrideSelection] = match &surface {
         ConfigSurface::PnpmOrFresh => pnpm_version
@@ -2824,6 +2831,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.peer_hoisting = peer_hoisting;
         c.takes_deprecated_latest = takes_deprecated_latest;
         c.records_ssh_git_remote = !pnpm_12_or_newer;
+        c.read_pnpm_12_settings = read_pnpm_12_settings;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
         c.list_covers_workspace = !pnpm_10_or_older;
