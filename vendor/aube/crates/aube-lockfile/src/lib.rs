@@ -153,17 +153,18 @@ pub struct LockfileGraph {
     /// parser is responsible for deduping if the source lockfile
     /// carried a duplicate.
     pub trusted_dependencies: Vec<String>,
-    /// Pinned runtimes (pnpm 10.14+ `devEngines.runtime` recording),
-    /// keyed by runtime name (`node`). pnpm models a pinned runtime as
-    /// a synthetic importer dep whose specifier/version carry a
-    /// `runtime:` prefix plus a `packages:` entry keyed
+    /// Pinned runtimes (pnpm 10.14+ `devEngines.runtime` recording): the
+    /// importer that declares them, then the runtime's name (`node`), as
+    /// each project of a workspace may pin its own. pnpm models a pinned
+    /// runtime as a synthetic importer dep whose specifier/version carry
+    /// a `runtime:` prefix plus a `packages:` entry keyed
     /// `<name>@runtime:<version>` holding a `variations` resolution
     /// with one downloadable artifact per platform. aube lifts that
     /// encoding into this typed map on parse and re-emits the pnpm
     /// shape on write (aube-lock.yaml and pnpm-lock.yaml share the
     /// writer). Foreign formats (npm/yarn/bun) have no runtime shape:
     /// their parsers leave this empty and their writers skip it.
-    pub runtimes: BTreeMap<String, RuntimePin>,
+    pub runtimes: BTreeMap<String, BTreeMap<String, RuntimePin>>,
     /// Top-level lockfile fields that aren't explicitly modeled on
     /// `LockfileGraph`. Populated by per-format parsers on best-effort
     /// basis so the writer can re-emit blocks a future lockfile
@@ -172,8 +173,8 @@ pub struct LockfileGraph {
     /// parser/writer is responsible for emitting values in its
     /// format's native serialization.
     pub extra_fields: BTreeMap<String, serde_json::Value>,
-    /// Per-workspace-importer extras keyed by importer path (`""` for
-    /// root in bun, `"."` for others). Stores anything in the
+    /// Per-workspace-importer extras keyed by importer path (`"."` for
+    /// the root). Stores anything in the
     /// workspace entry the typed model doesn't capture so a parse/
     /// write cycle doesn't drop fields the user (or bun) wrote there.
     pub workspace_extra_fields: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
@@ -1536,8 +1537,8 @@ impl LockfileGraph {
             patched_dependencies: self.patched_dependencies.clone(),
             patched_dependency_hashes: self.patched_dependency_hashes.clone(),
             trusted_dependencies: self.trusted_dependencies.clone(),
-            // Runtime pins are graph-wide resolution intent, same as
-            // overrides/catalogs — structural filters carry them.
+            // A runtime pin is its project's intent, same as overrides and
+            // catalogs are the workspace's: structural filters carry them.
             runtimes: self.runtimes.clone(),
             extra_fields: self.extra_fields.clone(),
             workspace_extra_fields: self.workspace_extra_fields.clone(),
@@ -1584,6 +1585,9 @@ impl LockfileGraph {
             skipped_optional_dependencies.insert(".".to_string(), skipped.clone());
         }
 
+        let own_runtimes = self.runtimes.get(importer_path).cloned();
+        let runtimes = own_runtimes.map(|pins| (".".to_string(), pins));
+
         let mut importers = BTreeMap::new();
         importers.insert(".".to_string(), kept);
 
@@ -1605,10 +1609,23 @@ impl LockfileGraph {
             patched_dependencies: self.patched_dependencies.clone(),
             patched_dependency_hashes: self.patched_dependency_hashes.clone(),
             trusted_dependencies: self.trusted_dependencies.clone(),
-            runtimes: self.runtimes.clone(),
+            runtimes: runtimes.into_iter().collect(),
             extra_fields: self.extra_fields.clone(),
             workspace_extra_fields: self.workspace_extra_fields.clone(),
         })
+    }
+
+    /// Move everything recorded for the importer `from` to the key `to`.
+    /// False, and nothing moved, when there is no such importer.
+    pub fn rename_importer(&mut self, from: &str, to: &str) -> bool {
+        fn rename<T>(map: &mut BTreeMap<String, T>, from: &str, to: &str) -> bool {
+            let found = map.remove(from);
+            found.map(|v| map.insert(to.to_string(), v)).is_some()
+        }
+        rename(&mut self.runtimes, from, to);
+        rename(&mut self.skipped_optional_dependencies, from, to);
+        rename(&mut self.workspace_extra_fields, from, to);
+        rename(&mut self.importers, from, to)
     }
 
     /// Pass the path of every path-based local package (`file:`, `link:`,
@@ -1753,14 +1770,19 @@ impl LockfileGraph {
         // re-resolved graph that hasn't re-pinned yet inherits the
         // prior pin. The install driver overwrites it when the
         // devEngines range drifted.
-        if self.runtimes.is_empty() {
-            self.runtimes = prior.runtimes.clone();
+        for (importer, pins) in &prior.runtimes {
+            if self.importers.contains_key(importer) && !self.runtimes.contains_key(importer) {
+                self.runtimes.insert(importer.clone(), pins.clone());
+            }
         }
         if self.extra_fields.is_empty() {
             self.extra_fields = prior.extra_fields.clone();
         }
-        if self.workspace_extra_fields.is_empty() {
-            self.workspace_extra_fields = prior.workspace_extra_fields.clone();
+        for (importer, extra) in &prior.workspace_extra_fields {
+            let own = &mut self.workspace_extra_fields;
+            if self.importers.contains_key(importer) && !own.contains_key(importer) {
+                own.insert(importer.clone(), extra.clone());
+            }
         }
     }
 }

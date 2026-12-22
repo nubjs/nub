@@ -381,6 +381,13 @@ JSON
 			"bytesUpperBound": 0,
 			"deferredEntries": 0,
 			"skippedNoProjects": false
+		} and
+		([.mutationRoots[].kind] | index("sideEffectsCache") != null) and
+		([.actions[].kind] | index("pruneSideEffectsCacheEntries") != null) and
+		.sideEffectsCache == {
+			"entries": 0,
+			"bytesUpperBound": 0,
+			"heldEntries": 0
 		}
 	' >/dev/null
 	assert_file_exists "$legacy/legacy@1.0.0.json"

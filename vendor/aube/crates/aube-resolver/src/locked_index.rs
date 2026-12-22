@@ -72,6 +72,15 @@ impl<'a> LockedIndex<'a> {
             .unwrap_or(&[])
     }
 
+    /// Every variant of `pkg` the lockfile holds, itself included: the same
+    /// version bound to different peers.
+    pub fn variants(&self, pkg: &LockedPackage) -> impl Iterator<Item = &'a LockedPackage> {
+        self.bucket(&pkg.name)
+            .iter()
+            .copied()
+            .filter(move |p| p.version == pkg.version && p.registry_name() == pkg.registry_name())
+    }
+
     /// First locked package whose name matches and whose version both
     /// satisfies `range` and is not vulnerable. The vulnerability check
     /// is part of the predicate, so a vulnerable match is *skipped* and

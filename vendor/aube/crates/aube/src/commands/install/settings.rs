@@ -547,7 +547,7 @@ pub(crate) fn resolve_dependency_policy(
             // Bundled extensions are embedder-supplied data, not user config.
             // A malformed entry should warn and be skipped, not abort the install
             // with an error naming a selector the user never wrote.
-            extensions.extend(parse_bundled_package_extensions(bundled));
+            extensions.extend(parse_bundled_package_extensions(bundled().clone()));
         }
     }
     policy.package_extensions = extensions;

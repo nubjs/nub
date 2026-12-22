@@ -249,28 +249,28 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     // (`node: {specifier: runtime:^24.4.0, version: runtime:24.4.1}`).
     // Those are not packages — route them into `graph.runtimes`
     // instead of `DirectDep`s so the resolver/linker never tries to
-    // fetch `node` from the npm registry. Map: runtime name →
-    // (specifier, exact version, came from devDependencies). First
-    // importer to declare a runtime wins (pnpm only writes it on the
-    // importer whose manifest declares devEngines — the root).
-    let mut runtime_imports: BTreeMap<String, (String, String, bool)> = BTreeMap::new();
-    let mut record_runtime = |name: &str, info: &RawDepSpec, dep_type: DepType| -> bool {
-        let Some(version) = info.version.strip_prefix("runtime:") else {
-            return false;
+    // fetch `node` from the npm registry. The artifacts are filled in
+    // from the packages section below.
+    let mut runtimes: BTreeMap<String, BTreeMap<String, RuntimePin>> = BTreeMap::new();
+    let mut record_runtime =
+        |importer: &str, name: &str, info: &RawDepSpec, dep_type: DepType| -> bool {
+            let Some(version) = info.version.strip_prefix("runtime:") else {
+                return false;
+            };
+            let specifier = info
+                .specifier
+                .strip_prefix("runtime:")
+                .unwrap_or(&info.specifier);
+            let pin = RuntimePin {
+                specifier: specifier.to_string(),
+                version: version.to_string(),
+                dev: matches!(dep_type, DepType::Dev),
+                ..Default::default()
+            };
+            let own = runtimes.entry(importer.to_string()).or_default();
+            own.insert(name.to_string(), pin);
+            true
         };
-        let specifier = info
-            .specifier
-            .strip_prefix("runtime:")
-            .unwrap_or(&info.specifier);
-        runtime_imports.entry(name.to_string()).or_insert_with(|| {
-            (
-                specifier.to_string(),
-                version.to_string(),
-                matches!(dep_type, DepType::Dev),
-            )
-        });
-        true
-    };
 
     let mut push_direct = |deps: &mut Vec<DirectDep>,
                            alias_remaps: &mut Vec<(String, String, String, String)>,
@@ -408,7 +408,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 ));
                 alias_dep_path
             } else {
-                version_to_dep_path(name, &info.version)
+                // Nub through 0.11.5 kept the name of a dependency aliased to
+                // itself (`version: foo@1.0.0`), which pnpm leaves out.
+                version_to_dep_path(name, dep_path_tail(&info.version, name))
             };
             deps.push(DirectDep {
                 name: name.to_string(),
@@ -446,7 +448,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
 
         if let Some(ref d) = importer.dependencies {
             for (name, info) in d {
-                if record_runtime(name, info, DepType::Production) {
+                if record_runtime(importer_path, name, info, DepType::Production) {
                     continue;
                 }
                 push_direct(
@@ -461,7 +463,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         }
         if let Some(ref d) = importer.dev_dependencies {
             for (name, info) in d {
-                if record_runtime(name, info, DepType::Dev) {
+                if record_runtime(importer_path, name, info, DepType::Dev) {
                     continue;
                 }
                 push_direct(
@@ -476,7 +478,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         }
         if let Some(ref d) = importer.optional_dependencies {
             for (name, info) in d {
-                if record_runtime(name, info, DepType::Optional) {
+                if record_runtime(importer_path, name, info, DepType::Optional) {
                     continue;
                 }
                 push_direct(
@@ -865,7 +867,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         // — ordinary pnpm lockfiles never carry it, so this stays
         // `None` on pnpm-authored input and round-trips the resolver-
         // emitted value for aliased packages.
-        let alias_of = pkg_info.and_then(|p| p.alias_of.clone());
+        let alias_of = pkg_info
+            .and_then(|p| p.alias_of.clone())
+            .filter(|real| *real != name);
 
         // Reclassify transitive URL-keyed entries — github forks,
         // pkg.pr.new, `file:` targets — so they round-trip with the
@@ -1429,35 +1433,23 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         }
     }
 
-    // Lift the synthetic runtime importer deps recorded above into
-    // typed pins, pulling the per-platform artifact list out of the
-    // matching `<name>@runtime:<version>` packages entry. A missing or
+    // Pull each pin's per-platform artifact list out of the matching
+    // `<name>@runtime:<version>` packages entry. A missing or
     // variant-less packages entry still yields a pin (version intent
     // survives); installs on platforms not covered by the variant list
     // re-resolve against live SHASUMS.
-    let mut runtimes = BTreeMap::new();
-    for (name, (specifier, version, dev)) in runtime_imports {
-        let pkg_info = raw.packages.get(&format!("{name}@runtime:{version}"));
-        let variants = pkg_info
+    for (name, pin) in runtimes.values_mut().flatten() {
+        let pkg_info = raw.packages.get(&format!("{name}@runtime:{}", pin.version));
+        pin.has_bin = pkg_info.is_none_or(|p| p.has_bin);
+        pin.variants = pkg_info
             .and_then(|p| p.resolution.as_ref())
             .and_then(|r| r.variants.as_ref())
             .map(|vs| {
                 vs.iter()
-                    .map(|v| convert_runtime_variant(&name, v))
+                    .map(|v| convert_runtime_variant(name, v))
                     .collect()
             })
             .unwrap_or_default();
-        let has_bin = pkg_info.map(|p| p.has_bin).unwrap_or(true);
-        runtimes.insert(
-            name,
-            RuntimePin {
-                specifier,
-                version,
-                dev,
-                has_bin,
-                variants,
-            },
-        );
     }
 
     Ok(LockfileGraph {

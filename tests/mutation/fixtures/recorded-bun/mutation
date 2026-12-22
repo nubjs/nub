@@ -1,0 +1,8 @@
+# Everything Bun records beside the packages: `trustedDependencies` and
+# `configVersion`, which Nub only carries over, and the settings it works out again.
+keep: install
+keep: install --no-frozen-lockfile
+keep: install --lockfile-only --no-frozen-lockfile
+keep: update
+keep: dedupe
+remove: ms

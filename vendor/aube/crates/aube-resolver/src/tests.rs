@@ -4930,7 +4930,7 @@ fn hoist_auto_installed_peers_hoists_unmet_peers_to_importer() {
         packages,
         ..Default::default()
     };
-    let (hoisted, _) = hoist_auto_installed_peers(graph);
+    let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
     let root = hoisted.importers.get(".").unwrap();
 
     // Sorted by name → [consumer, react].
@@ -4977,7 +4977,7 @@ fn hoist_auto_installed_peers_preserves_requirer_dep_type() {
             packages,
             ..Default::default()
         };
-        let (hoisted, _) = hoist_auto_installed_peers(graph);
+        let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
         let root = hoisted.importers.get(".").unwrap();
         let react = root.iter().find(|dep| dep.name == "react").unwrap();
         assert_eq!(react.dep_type, dep_type);
@@ -5036,7 +5036,7 @@ fn hoist_auto_installed_peers_promotes_shared_peer_dep_type() {
             packages,
             ..Default::default()
         };
-        let (hoisted, _) = hoist_auto_installed_peers(graph);
+        let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
         let root = hoisted.importers.get(".").unwrap();
         let react = root.iter().find(|dep| dep.name == "react").unwrap();
         assert_eq!(react.dep_type, expected);
@@ -5078,7 +5078,7 @@ fn hoist_auto_installed_peers_does_not_hoist_transitive_peers_to_importer() {
         packages,
         ..Default::default()
     };
-    let (hoisted, _) = hoist_auto_installed_peers(graph);
+    let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
     let root = hoisted.importers.get(".").unwrap();
 
     assert_eq!(root.len(), 1);
@@ -5121,7 +5121,7 @@ fn hoist_auto_installed_peers_does_not_hoist_auto_peer_peers_to_importer() {
         packages,
         ..Default::default()
     };
-    let (hoisted, _) = hoist_auto_installed_peers(graph);
+    let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
     let root = hoisted.importers.get(".").unwrap();
 
     assert_eq!(root.len(), 2);
@@ -5186,7 +5186,7 @@ fn hoist_auto_installed_peers_skips_optional_peers() {
         packages,
         ..Default::default()
     };
-    let (hoisted, _) = hoist_auto_installed_peers(graph);
+    let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
     let root = hoisted.importers.get(".").unwrap();
 
     // The required peer `webpack` hoists; the optional peer
@@ -5239,7 +5239,7 @@ fn hoist_auto_installed_peers_leaves_already_satisfied_peers_alone() {
         packages,
         ..Default::default()
     };
-    let (hoisted, _) = hoist_auto_installed_peers(graph);
+    let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
     let root = hoisted.importers.get(".").unwrap();
 
     // Still just the two original entries — no extra react snuck in.
@@ -5286,7 +5286,8 @@ fn remove_auto_installed_peers_restores_manifest_shaped_importers() {
         packages,
         ..Default::default()
     };
-    let (mut hoisted, auto_installed) = hoist_auto_installed_peers(graph);
+    let (mut hoisted, auto_installed) =
+        hoist_auto_installed_peers(graph, &PeerContextOptions::default());
 
     // The hoist reports exactly what it added: react into ".".
     assert_eq!(auto_installed.len(), 1, "expected one importer touched");
@@ -7483,6 +7484,29 @@ async fn fresh_resolve_preserves_npm_alias_as_folder_name() {
     assert_eq!(root.len(), 1);
     assert_eq!(root[0].name, "odd-alias");
     assert_eq!(root[0].dep_path, "odd-alias@3.0.1");
+}
+
+// `"is-odd": "npm:is-odd@…"` names the package its key already does.
+#[tokio::test]
+async fn an_alias_to_its_own_name_is_a_plain_dependency() {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client);
+    let is_odd = make_packument("is-odd", &["3.0.1"], "3.0.1");
+    resolver.cache.insert("is-odd".to_string(), is_odd);
+    let mut manifest = PackageJson::default();
+    let spec = "npm:is-odd@^3.0.0";
+    manifest
+        .dependencies
+        .insert("is-odd".to_string(), spec.to_string());
+
+    let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+    assert_eq!(graph.packages["is-odd@3.0.1"].alias_of, None);
+    let direct = &graph.importers["."][0];
+    assert_eq!(direct.dep_path, "is-odd@3.0.1");
+    assert_eq!(direct.specifier.as_deref(), Some(spec));
 }
 
 // Catalog expansion happens before npm alias parsing. A versionless
@@ -9730,9 +9754,9 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
         mk_locked("tools", "1.0.0", &[("typescript", "5.9.3")], &[]),
         mk_locked("typescript", "5.9.3", &[], &[]),
     ];
-    let keys = |hoist_meta_only_peers: bool| {
+    let keys = |hoisting: PeerHoisting| {
         let options = PeerContextOptions {
-            hoist_meta_only_peers,
+            hoisting,
             ..PeerContextOptions::default()
         };
         let graph = root_graph(
@@ -9743,12 +9767,12 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
         let out = apply_peer_contexts(graph, &options).expect("should converge");
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
-    let pnpm11 = keys(true);
+    let pnpm11 = keys(PeerHoisting::Pnpm11);
     assert!(
         pnpm11.contains("debug@4.4.3(supports-color@7.2.0)"),
         "{pnpm11:#?}"
     );
-    let pnpm10 = keys(false);
+    let pnpm10 = keys(PeerHoisting::Pnpm10);
     assert!(pnpm10.contains("debug@4.4.3"), "{pnpm10:#?}");
     assert!(
         pnpm10.contains("lint@1.0.0(typescript@5.9.3)"),
@@ -9781,9 +9805,9 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
         ),
         mk_locked("supports-color", "8.1.1", &[], &[]),
     ];
-    let keys = |hoist_meta_only_peers: bool| {
+    let keys = |hoisting: PeerHoisting| {
         let options = PeerContextOptions {
-            hoist_meta_only_peers,
+            hoisting,
             ..PeerContextOptions::default()
         };
         let graph = root_graph(packages.clone(), &[("debug", "4.4.3"), ("mocha", "10.2.0")]);
@@ -9791,13 +9815,13 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
         let out = apply_peer_contexts(graph, &options).expect("should converge");
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
-    let pnpm10 = keys(false);
+    let pnpm10 = keys(PeerHoisting::Pnpm10);
     assert!(pnpm10.contains("debug@4.4.3"), "{pnpm10:#?}");
     assert!(
         pnpm10.contains("debug@4.3.4(supports-color@8.1.1)"),
         "{pnpm10:#?}"
     );
-    let pnpm11 = keys(true);
+    let pnpm11 = keys(PeerHoisting::Pnpm11);
     assert!(
         pnpm11.contains("debug@4.4.3(supports-color@8.1.1)"),
         "{pnpm11:#?}"
@@ -9845,7 +9869,7 @@ async fn a_meta_only_peer_read_back_from_a_lockfile_stays_unsupplied_for_pnpm_10
         let client = Arc::new(aube_registry::client::RegistryClient::new(
             "http://127.0.0.1:0",
         ));
-        let mut resolver = Resolver::new(client).with_hoist_meta_only_peers(false);
+        let mut resolver = Resolver::new(client).with_peer_hoisting(PeerHoisting::Pnpm10);
         for packument in &packuments {
             resolver
                 .cache
@@ -9973,7 +9997,7 @@ async fn reuse_reads_meta_only_peers_from_the_manifest_a_fresh_resolve_sees() {
         |deps: &[&str], debug: aube_registry::Packument, existing: Option<LockfileGraph>| {
             let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
             let mut resolver = Resolver::new(client)
-                .with_hoist_meta_only_peers(false)
+                .with_peer_hoisting(PeerHoisting::Pnpm10)
                 .with_read_package_hook(Box::new(DropDebugPeer));
             for packument in others.iter().cloned().chain([debug]) {
                 resolver.cache.insert(packument.name.clone(), packument);
@@ -10082,7 +10106,7 @@ async fn reuse_reads_a_cached_packument_without_the_registry_under_prefer_offlin
         let client =
             Arc::new(aube_registry::client::RegistryClient::new(&registry).with_network_mode(mode));
         let mut resolver = Resolver::new(client)
-            .with_hoist_meta_only_peers(false)
+            .with_peer_hoisting(PeerHoisting::Pnpm10)
             .with_packument_cache(cache.path().join("abbreviated"))
             .with_packument_full_cache(cache.path().join("full"));
         let mut manifest = PackageJson::default();

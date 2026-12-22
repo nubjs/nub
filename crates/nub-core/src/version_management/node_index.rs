@@ -301,6 +301,53 @@ pub(crate) fn resolve_range(
         .max()
 }
 
+/// The release Nub takes where the version is its to choose.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Choice {
+    pub(crate) version: NodeVersion,
+    /// A newer release that this machine can't start, and the library it needs.
+    passed_over: Option<(NodeVersion, &'static str)>,
+}
+
+impl Choice {
+    /// Continues the source on the `Using` line, empty when nothing was passed over.
+    pub(crate) fn note(&self) -> String {
+        self.passed_over
+            .as_ref()
+            .map(|(newer, library)| {
+                let name = library.split(".so").next().unwrap_or(library);
+                format!("; {newer} needs {name}, which is not installed")
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// What `resolve` picks from the releases that start here. `lacked` names the library a
+/// release needs and this machine doesn't have. When that is all of them the newest one
+/// is as good a choice as any, and starting it explains itself.
+pub(crate) fn newest_that_starts(
+    index: &[IndexEntry],
+    lacked: impl Fn(&NodeVersion) -> Option<&'static str>,
+    resolve: impl Fn(&[IndexEntry]) -> Option<NodeVersion>,
+) -> Option<Choice> {
+    let newest = resolve(index)?;
+    let library = lacked(&newest);
+    let older = library.and_then(|_| {
+        let starts = |entry: &&IndexEntry| lacked(&entry.version).is_none();
+        resolve(&index.iter().filter(starts).cloned().collect::<Vec<_>>())
+    });
+    Some(match (older, library) {
+        (Some(version), Some(library)) => Choice {
+            version,
+            passed_over: Some((newest, library)),
+        },
+        _ => Choice {
+            version: newest,
+            passed_over: None,
+        },
+    })
+}
+
 /// The oldest indexed release satisfying a parsed range. This is intentionally
 /// separate from [`resolve_range`]: normal pin resolution selects newest, while
 /// a smol launcher needs a real, conservative floor.
@@ -455,6 +502,48 @@ mod tests {
         assert_eq!(resolve_spec("22.13.99", &index), None);
         // Nonexistent major → None.
         assert_eq!(resolve_spec("99", &index), None);
+    }
+
+    #[test]
+    fn a_free_choice_passes_over_releases_that_cannot_start_here() {
+        let index = parse_index(
+            r#"[
+                {"version":"v26.15.1","lts":"Lithium"},
+                {"version":"v25.0.0","lts":false},
+                {"version":"v24.24.0","lts":"Krypton"},
+                {"version":"v22.15.0","lts":"Jod"}
+            ]"#,
+        )
+        .unwrap();
+        let without = |v: &NodeVersion| (v.0.major >= 25).then_some("libatomic.so.1");
+        let latest = |index: &[IndexEntry]| resolve_spec("latest", index);
+        let choose = |range: &str, lacked: &dyn Fn(&NodeVersion) -> Option<&'static str>| {
+            let range = [range.parse().unwrap()];
+            let choice = newest_that_starts(&index, lacked, |index| resolve_range(&range, index));
+            choice.map(|choice| (choice.version.to_string(), choice.note()))
+        };
+
+        let choice = newest_that_starts(&index, without, latest).unwrap();
+        assert_eq!(choice.version, NodeVersion::new(24, 24, 0));
+        assert_eq!(
+            choice.note(),
+            "; 26.15.1 needs libatomic, which is not installed"
+        );
+        let choice = newest_that_starts(&index, |_| None, latest).unwrap();
+        assert_eq!(choice.version, NodeVersion::new(26, 15, 1));
+        assert_eq!(choice.note(), "");
+
+        assert_eq!(
+            choose(">=22", &without).unwrap().0,
+            "24.24.0",
+            "a range leaves the version to Nub too"
+        );
+        assert_eq!(
+            choose(">=25", &without),
+            Some(("26.15.1".into(), String::new())),
+            "none of them starts, so the newest one says why"
+        );
+        assert_eq!(choose(">=27", &without), None);
     }
 
     #[test]

@@ -454,7 +454,7 @@ pub(crate) fn git_shallow_clone_at(
         && out.status.success()
     {
         let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if git_commit_matches(&head, commit) {
+        if names_commit(&target, commit, &head) {
             return Ok((target, head));
         }
     }
@@ -515,6 +515,18 @@ pub(crate) fn git_shallow_clone_at(
                 .is_ok();
             if !shallow_ok {
                 run_in(&scratch, &["fetch", "-q", "--", "origin"])?;
+                // A tag on a commit no branch reaches, where release tags
+                // often sit, arrives only with `--tags`, which also brings
+                // every other tag's history, so it is fetched only when the
+                // branches lacked `commit`. Forced, because an earlier remote
+                // may have left its own tag of the same name.
+                let wanted = format!("{commit}^{{commit}}");
+                if run_in(&scratch, &["cat-file", "-e", &wanted]).is_err() {
+                    run_in(
+                        &scratch,
+                        &["fetch", "-q", "--tags", "--force", "--", "origin"],
+                    )?;
+                }
             }
             // Checked out per remote: a full fetch can succeed from a
             // remote that lacks `commit` (a mirror an `insteadOf` rule
@@ -545,7 +557,7 @@ pub(crate) fn git_shallow_clone_at(
             )));
         }
         let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !git_commit_matches(&actual, commit) {
+        if !names_commit(&scratch, commit, &actual) {
             return Err(Error::Git(format!(
                 "git clone HEAD {actual} does not match requested commit {commit}"
             )));
@@ -580,7 +592,7 @@ pub(crate) fn git_shallow_clone_at(
                 && out.status.success()
             {
                 let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if git_commit_matches(&head, commit) {
+                if names_commit(&target, commit, &head) {
                     let _ = std::fs::remove_dir_all(&scratch);
                     return Ok((
                         canonicalize_clone_dir(&target, commit, &head, &cache_key),
@@ -618,7 +630,9 @@ fn canonicalize_clone_dir(
     head_sha: &str,
     cache_key: &dyn Fn(&str) -> (String, String),
 ) -> PathBuf {
-    if commit.eq_ignore_ascii_case(head_sha) {
+    // Only an abbreviation re-keys. A full id that differs from HEAD names an
+    // annotated tag, and keeps its own key so the next lookup by it hits.
+    if commit.len() >= head_sha.len() || !git_commit_matches(head_sha, commit) {
         return target.to_path_buf();
     }
     let parent = match target.parent() {
@@ -1018,6 +1032,26 @@ pub(crate) fn extract_codeload_tarball_at(
             Ok((target, head_sha))
         }
     }
+}
+
+/// Whether `head`, checked out at `dir`, is the commit `requested` names: the
+/// commit itself, an abbreviation of it, or, for a full object id, an
+/// annotated tag object pointing at it. Yarn Berry pins a git dependency on an
+/// annotated tag by the tag object's id, and checking that id out lands on the
+/// tagged commit. Anything but a full id, which is as long as `head`, is held
+/// to a prefix match: `rev-parse` reads other hex strings as ref names first.
+pub(crate) fn names_commit(dir: &Path, requested: &str, head: &str) -> bool {
+    git_commit_matches(head, requested)
+        || (requested.len() == head.len()
+            && requested.bytes().all(|b| b.is_ascii_hexdigit())
+            && git_command()
+                .args(["rev-parse", "--verify", "--quiet"])
+                .arg(format!("{requested}^{{commit}}"))
+                .current_dir(dir)
+                .output()
+                .is_ok_and(|out| {
+                    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == head
+                }))
 }
 
 pub(crate) fn git_commit_matches(actual: &str, requested: &str) -> bool {

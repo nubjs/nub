@@ -70,6 +70,7 @@ pub mod sbom;
 pub mod search;
 pub mod security_scanner;
 pub mod set_script;
+mod specifier;
 pub mod sponsors;
 pub mod store;
 pub mod token;
@@ -134,9 +135,7 @@ pub(crate) use catalog_discovery::{
     load_workspace_catalogs,
 };
 pub(crate) use dep_filter::DepFilter;
-pub(crate) use fs_helpers::{
-    format_virtual_store_display_prefix, is_link_or_junction_metadata, remove_existing, symlink_dir,
-};
+pub(crate) use fs_helpers::{format_virtual_store_display_prefix, remove_existing, symlink_dir};
 pub(crate) use manifest_io::{
     load_manifest, load_manifest_or_default, read_manifest, update_manifest_json_object,
     write_manifest_dep_sections, write_manifest_json,
@@ -153,10 +152,10 @@ pub(crate) use script_settings::{
 };
 pub(crate) use settings_context::{
     FileSources, GlobalOutputFlags, build_resolver, chained_frozen_mode, default_lockfile_kind,
-    default_lockfile_kind_for_cwd, ensure_registry_auth_for_package, expand_setting_path,
-    global_frozen_override, global_output_flags, global_virtual_store_dir,
-    global_virtual_store_dir_with_ctx, global_virtual_store_flags, has_embedder_store_override,
-    load_npm_config, lockfile_kind_for_write_with_ctx, make_client, metadata_cache_anchor,
+    ensure_registry_auth_for_package, expand_setting_path, global_frozen_override,
+    global_output_flags, global_virtual_store_dir, global_virtual_store_dir_with_ctx,
+    global_virtual_store_flags, has_embedder_store_override, load_npm_config,
+    lockfile_kind_for_write, lockfile_kind_for_write_with_ctx, make_client, metadata_cache_anchor,
     open_store, open_store_for_maintenance, open_store_for_maintenance_with_ctx,
     open_store_with_ctx, packument_cache_dir, packument_cache_dir_for_cwd,
     packument_full_cache_dir, packument_full_cache_dir_for_cwd, project_modules_dir,
@@ -179,6 +178,6 @@ pub use workspace_helpers::empty_selection_noop;
 pub(crate) use workspace_helpers::{
     NoMatchReport, collect_dep_closure, dep_closure_from, find_workspace_root,
     finish_filtered_workspace, load_graph, no_projects_matched,
-    prepare_resolved_graph_for_lockfile_write, retarget_cwd, select_projects,
+    prepare_resolved_graph_for_lockfile_write, record_tarball_urls, retarget_cwd, select_projects,
     select_workspace_packages, workspace_importer_path, write_and_log_lockfile,
 };

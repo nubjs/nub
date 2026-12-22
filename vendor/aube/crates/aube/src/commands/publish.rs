@@ -28,7 +28,9 @@
 //! "already published" error, leaving the registry itself to decide
 //! whether a republish is allowed.
 
-use crate::commands::pack::{BuiltArchive, build_archive_with_package_json, tarball_filename};
+use crate::commands::pack::{
+    BuiltArchive, Purpose, build_archive_with_package_json, tarball_filename,
+};
 use crate::commands::{LifecycleScripts, encode_package_name, ensure_registry_auth_for_package};
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
@@ -868,6 +870,7 @@ fn build_archive_for_publish(pkg_dir: &Path) -> miette::Result<(BuiltArchive, Pa
         let mut archive = build_archive_with_package_json(
             pkg_dir,
             Some(serde_json::to_vec_pretty(&manifest_json).into_diagnostic()?),
+            Purpose::Publish,
         )?;
         archive.name = name;
         archive.filename = tarball_filename(&archive.name, &archive.version);
@@ -881,7 +884,8 @@ fn build_archive_for_publish(pkg_dir: &Path) -> miette::Result<(BuiltArchive, Pa
     let mut package_json = serde_json::to_vec_pretty(&manifest_json).into_diagnostic()?;
     package_json.push(b'\n');
 
-    let mut archive = build_archive_with_package_json(pkg_dir, Some(package_json))?;
+    let mut archive =
+        build_archive_with_package_json(pkg_dir, Some(package_json), Purpose::Publish)?;
     archive.name = name;
     normalize_archive_for_publish(&mut archive);
     Ok((archive, rewritten_manifest))
