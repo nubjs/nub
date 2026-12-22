@@ -511,7 +511,7 @@ mod tests {
         let without = |v: &NodeVersion| (v.0.major >= 25).then_some("libatomic.so.1");
         let latest = |index: &[IndexEntry]| resolve_spec("latest", index);
         let choose = |range: &str, lacked: &dyn Fn(&NodeVersion) -> Option<&'static str>| {
-            let range = [range.parse().unwrap()];
+            let range = ToolRange::parse(range).unwrap();
             let choice = newest_that_starts(&index, lacked, |index| resolve_range(&range, index));
             choice.map(|choice| (choice.version.to_string(), choice.note()))
         };
