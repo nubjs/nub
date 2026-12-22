@@ -2,7 +2,8 @@
 "use strict";
 // Entry point for the `nub` command. The package manager links its on-PATH `nub` to
 // this Node launcher (a symlink on npm/bun/yarn, an sh cmd-shim on pnpm). On its first
-// POSIX call, launch.js self-heals that on-PATH entry into a tiny sh trampoline → the
-// native binary, so later calls skip Node entirely (see launch.js). On Windows there
-// is no such fast path and this Node launcher runs on every call.
+// POSIX call, launch.js rewrites pnpm's cmd-shim, or under npm/bun/yarn this file
+// itself, into a tiny sh trampoline → the native binary, so later calls skip Node
+// entirely (see launch.js). On Windows there is no such fast path and this Node
+// launcher runs on every call.
 require("./launch.js")();
