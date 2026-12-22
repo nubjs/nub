@@ -701,8 +701,10 @@ async fn write_fix_lockfile_update(
     widen_vulnerable_direct_pins(&mut resolver_manifest, graph, &vulnerable_ranges);
 
     let workspace_catalogs = super::load_workspace_catalogs(cwd)?;
-    let mut resolver = super::build_resolver(cwd, &resolver_manifest, workspace_catalogs, None)?
-        .with_vulnerable_ranges(vulnerable_ranges.clone());
+    let kind = super::lockfile_kind_for_write(cwd)?;
+    let mut resolver =
+        super::build_resolver(cwd, &resolver_manifest, workspace_catalogs, None, kind)?
+            .with_vulnerable_ranges(vulnerable_ranges.clone());
     let mut new_graph = resolver
         .resolve(&resolver_manifest, Some(graph))
         .await
