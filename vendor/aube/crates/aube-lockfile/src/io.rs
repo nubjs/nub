@@ -376,7 +376,8 @@ fn write_lockfile_with(
         settle_runtime_pins(graph.to_mut(), project_dir, manifest);
     }
     if kind == LockfileKind::Bun {
-        settle_trusted_dependencies(graph.to_mut(), project_dir, manifest);
+        let trusted = trusted_now(&graph, project_dir, manifest);
+        graph.to_mut().trusted_dependencies = trusted;
     }
     let graph = &*graph;
 
@@ -457,14 +458,14 @@ fn manifest_of<'a>(
     }
 }
 
-/// Make `trustedDependencies` what Bun records: the installed packages that some
+/// The `trustedDependencies` Bun records: the installed packages that some
 /// project's `package.json` trusts. Kept from the file it replaces, a name the
 /// project took back would stay for good.
-fn settle_trusted_dependencies(
-    graph: &mut LockfileGraph,
+fn trusted_now(
+    graph: &LockfileGraph,
     project_dir: &Path,
     manifest: &aube_manifest::PackageJson,
-) {
+) -> Option<Vec<String>> {
     // Bun goes by a registry package's own name, and by the alias of any other.
     let packages = graph.packages.values();
     let mut installed: BTreeSet<String> = packages
@@ -477,22 +478,47 @@ fn settle_trusted_dependencies(
     for importer in graph.importers.keys() {
         // What a project missing here trusts is known from the file alone.
         let Some(own) = manifest_of(importer, project_dir, manifest) else {
-            return;
+            return graph.trusted_dependencies.clone();
         };
         if let Some(names) = own.declared_trust() {
             declared.get_or_insert_default().extend(names);
         }
         installed.extend(own.name.clone().filter(|_| importer != "."));
     }
-    let recorded = graph.trusted_dependencies.take().unwrap_or_default();
-    graph.trusted_dependencies = declared.and_then(|mut names| {
-        let trusts_nothing = names.is_empty();
-        names.retain(|name| installed.contains(name));
-        // Bun's order is its hash table's, so the file's is kept.
-        let mut list: Vec<String> = recorded.into_iter().filter(|it| names.remove(it)).collect();
-        list.extend(names);
-        (trusts_nothing || !list.is_empty()).then_some(list)
-    });
+    let mut names = declared?;
+    let trusts_nothing = names.is_empty();
+    names.retain(|name| installed.contains(name));
+    // Bun's order is its hash table's, so the file's is kept.
+    let recorded = graph.trusted_dependencies.iter().flatten();
+    let mut list: Vec<String> = recorded.filter(|it| names.remove(*it)).cloned().collect();
+    list.extend(names);
+    (trusts_nothing || !list.is_empty()).then_some(list)
+}
+
+/// Whether the `bun.lock` that `graph` was read from lists what its projects trust
+/// now. No frozen install compares the two.
+pub fn records_trusted_dependencies(
+    graph: &LockfileGraph,
+    project_dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+) -> bool {
+    graph.trusted_dependencies == trusted_now(graph, project_dir, manifest)
+}
+
+/// Record the projects' `trustedDependencies` in a `bun.lock` that is up to date
+/// otherwise, as `bun install` does. Bun goes by it where the project that trusts
+/// something is missing from disk.
+pub fn sync_trusted_dependencies(
+    project_dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<(), Error> {
+    let kind = LockfileKind::Bun;
+    let path = project_dir.join(kind.filename());
+    let graph = parse_one(&path, kind, manifest, ParseOptions::default())?;
+    if !records_trusted_dependencies(&graph, project_dir, manifest) {
+        write_lockfile_as(project_dir, &graph, manifest, kind)?;
+    }
+    Ok(())
 }
 
 /// Leave of the runtime pins `graph` carries the ones their project still asks
@@ -630,9 +656,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 owned.collect()
             };
             *overrides == b.overrides
-                // Older releases of Bun leave an empty list out.
-                && trusted_dependencies.as_deref().unwrap_or_default()
-                    == b.trusted_dependencies.as_deref().unwrap_or_default()
+                && *trusted_dependencies == b.trusted_dependencies
                 && *patched_dependencies == b.patched_dependencies
                 && ranges(a) == ranges(b)
         }
@@ -1517,8 +1541,7 @@ mod tests {
                 Some(&[]),
             ),
             (None, None, Some(&["ms", "is-odd"]), None),
-            // An empty list alone is no reason to write a file without one.
-            (Some(serde_json::json!([])), None, None, None),
+            (Some(serde_json::json!([])), None, None, Some(&[])),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let ranges = [("ms", "*"), ("odd", "npm:is-odd@*")];

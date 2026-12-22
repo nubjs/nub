@@ -212,7 +212,8 @@ pub struct InstallState {
     #[serde(default)]
     pub workspace_selection_recorded: bool,
     /// The install took a `--frozen-lockfile` that a plain install would update
-    /// for a local package. The next one must not warm-skip, so that it does.
+    /// for a local package or a Bun project's `trustedDependencies`. The next one
+    /// must not warm-skip, so that it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_drift_accepted: bool,
     /// The checksum each `file:` tarball was installed at, keyed like
@@ -814,7 +815,7 @@ fn check_needs_install_compute(
 
     // Only the install path: the tree is what a frozen install was asked for.
     if cli_flags.is_some() && state.local_drift_accepted {
-        return Some("the lockfile is behind a local dependency".into());
+        return Some("a frozen install accepted a lockfile this one updates".into());
     }
 
     // Only the install path holds a `--filter` install to its selection.

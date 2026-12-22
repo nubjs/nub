@@ -95,6 +95,38 @@ pub(crate) async fn sync_package_manager_pin(
     }
 }
 
+/// Whether a project of a `bun.lock` trusts a package, or did when it was written.
+fn bun_project_trusts(
+    kind: aube_lockfile::LockfileKind,
+    graph: &aube_lockfile::LockfileGraph,
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> bool {
+    let trusts = |(_, own): &(String, aube_manifest::PackageJson)| own.declared_trust().is_some();
+    kind == aube_lockfile::LockfileKind::Bun
+        && (graph.trusted_dependencies.is_some() || manifests.iter().any(trusts))
+}
+
+/// Record in a lockfile that is up to date otherwise what its package manager takes
+/// from `package.json` on every install: the pinned pnpm, or what a Bun project
+/// trusts.
+async fn sync_with_manifests(
+    lockfile_dir: &std::path::Path,
+    kind: aube_lockfile::LockfileKind,
+    graph: &aube_lockfile::LockfileGraph,
+    manifests: &[(String, aube_manifest::PackageJson)],
+    manifest: &aube_manifest::PackageJson,
+    network_mode: aube_registry::NetworkMode,
+) -> miette::Result<()> {
+    if kind == aube_lockfile::LockfileKind::Pnpm {
+        sync_package_manager_pin(lockfile_dir, network_mode).await;
+    } else if bun_project_trusts(kind, graph, manifests) {
+        aube_lockfile::sync_trusted_dependencies(lockfile_dir, manifest)
+            .into_diagnostic()
+            .wrap_err("failed to write lockfile")?;
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_active_lockfile_dir(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
@@ -3554,10 +3586,17 @@ async fn run_inner(
     }
     if lockfile_enabled
         && !matches!(mode, FrozenMode::Frozen)
-        && matches!(write_kind, aube_lockfile::LockfileKind::Pnpm)
         && (shared_workspace_lockfile || !has_workspace)
     {
-        sync_package_manager_pin(&lockfile_dir, opts.network_mode).await;
+        sync_with_manifests(
+            &lockfile_dir,
+            write_kind,
+            &graph,
+            &manifests,
+            &manifest,
+            opts.network_mode,
+        )
+        .await?;
     }
     for linked in graph.file_link_importers() {
         let path = cwd.join(linked).join("package.json");
