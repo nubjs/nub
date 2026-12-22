@@ -3538,12 +3538,10 @@ fn unlink_undoes_only_the_filtered_projects_links() {
     assert!(!link(&a, "b").exists());
 
     // A project beside the workspace root shares its store as well.
-    let settings = r#"["packages/*", "../beside"]"#;
     let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
-    project.write(
-        "package.json",
-        &manifest.replace(r#"["packages/*"]"#, settings),
-    );
+    let mut manifest: Value = serde_json::from_str(&manifest).unwrap();
+    manifest["workspaces"] = json!(["packages/*", "../beside"]);
+    project.write("package.json", &manifest.to_string());
     let beside = Project {
         dir: project.dir.with_file_name("beside"),
         home: project.home.clone(),
@@ -3875,6 +3873,57 @@ fn a_project_reviews_and_reruns_the_builds_of_its_lockfile() {
         let kept = |name: &str| built(name).with_file_name("package.json").exists();
         assert_eq!(["a", "b"].map(kept), [true, true], "shared={shared}");
     }
+}
+
+/// A project with a lockfile of its own takes a peer from its own packages alone, as
+/// with pnpm, and never from another project or the workspace root.
+#[test]
+fn a_project_with_its_own_lockfile_finds_peers_in_it_alone() {
+    let packages = [
+        Package {
+            spec: "backend@2.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "wants@1.0.0",
+            peers: &["backend@2.0.0"],
+            meta_peers: &["backend"],
+            ..Default::default()
+        },
+    ];
+    let registry = Registry::start(&packages);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}sharedWorkspaceLockfile=false\n"));
+    for (dir, name, specs) in [
+        (".", "root", &["backend@2.0.0"][..]),
+        ("alone", "alone", &["wants@1.0.0"]),
+        ("both", "both", &["wants@1.0.0", "backend@2.0.0"]),
+    ] {
+        std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        let mut manifest = json!({ "name": name, "version": "1.0.0", "private": true,
+            "dependencies": ranges(specs) });
+        if dir == "." {
+            manifest["workspaces"] = json!(["alone", "both"]);
+        }
+        project.write(&format!("{dir}/package.json"), &manifest.to_string());
+    }
+    project.nub(&["install"]);
+    for (name, takes_it) in [("alone", false), ("both", true)] {
+        let dir = project.dir.join(name);
+        let lockfile = std::fs::read_to_string(dir.join("nub.lock")).unwrap();
+        let recorded = lockfile.contains("wants@1.0.0(backend@2.0.0)");
+        assert_eq!(recorded, takes_it, "{name}:\n{lockfile}");
+        assert_eq!(
+            lockfile.contains("backend@2.0.0"),
+            takes_it,
+            "{name}:\n{lockfile}"
+        );
+        let store = std::fs::canonicalize(dir.join("node_modules/wants")).unwrap();
+        let linked = store.to_string_lossy().contains("backend");
+        assert_eq!(linked, takes_it, "{name}: {}", store.display());
+    }
+    project.nub(&["dedupe", "--check"]);
 }
 
 /// `nub audit --fix=update` changes the lockfile that every project shares for the

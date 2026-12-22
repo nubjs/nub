@@ -764,6 +764,21 @@ fn reachable<'g>(graph: &'g LockfileGraph, roots: &[DirectDep]) -> Vec<&'g Locke
     packages
 }
 
+/// `graph` as one graph per importer, each with the packages that importer reaches.
+/// A package's key names the peers it bound, so what the peer passes make of these
+/// goes back into one graph.
+pub(crate) fn split_by_importer(graph: &LockfileGraph) -> Vec<LockfileGraph> {
+    let alone = |(importer, deps): (&String, &Vec<DirectDep>)| LockfileGraph {
+        importers: BTreeMap::from([(importer.clone(), deps.clone())]),
+        packages: reachable(graph, deps)
+            .into_iter()
+            .map(|pkg| (pkg.dep_path.clone(), pkg.clone()))
+            .collect(),
+        ..Default::default()
+    };
+    graph.importers.iter().map(alone).collect()
+}
+
 /// Strip the importer entries [`hoist_auto_installed_peers`] synthesized,
 /// once the peer-context and graph-filter passes that needed them have
 /// run.

@@ -554,6 +554,7 @@ fn is_listed(
 }
 
 /// Default tree output, pnpm-style.
+#[allow(clippy::too_many_arguments)]
 fn render_default(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
