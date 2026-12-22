@@ -283,9 +283,13 @@ fn merge_into(dst: &mut LockfileGraph, src: LockfileGraph, report: &mut MergeRep
             }
         }
     }
-    for (name, incoming) in src.runtimes {
+    let runtimes = src.runtimes.into_iter().flat_map(|(importer, pins)| {
+        let named = move |(name, pin)| (importer.clone(), name, pin);
+        pins.into_iter().map(named)
+    });
+    for (importer, name, incoming) in runtimes {
         use std::collections::btree_map::Entry;
-        match dst.runtimes.entry(name) {
+        match dst.runtimes.entry(importer).or_default().entry(name) {
             Entry::Vacant(slot) => {
                 slot.insert(incoming);
             }

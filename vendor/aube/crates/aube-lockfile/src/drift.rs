@@ -378,16 +378,11 @@ impl LockfileGraph {
         // lockfile's resolved range and reports false drift.
         manifest.resolve_override_refs(&mut effective);
         let locked = resolve_catalog_refs_in_overrides(&self.overrides, workspace_catalogs);
-        overrides_drift_reason(&locked, &effective)
-            .or_else(|| {
-                let mut effective_ignored = manifest.pnpm_ignored_optional_dependencies();
-                effective_ignored.extend(workspace_ignored_optional.iter().cloned());
-                ignored_optional_drift_reason(
-                    &self.ignored_optional_dependencies,
-                    &effective_ignored,
-                )
-            })
-            .or_else(|| runtime_drift_reason(&self.runtimes, manifest))
+        overrides_drift_reason(&locked, &effective).or_else(|| {
+            let mut effective_ignored = manifest.pnpm_ignored_optional_dependencies();
+            effective_ignored.extend(workspace_ignored_optional.iter().cloned());
+            ignored_optional_drift_reason(&self.ignored_optional_dependencies, &effective_ignored)
+        })
     }
 
     /// Compare this lockfile's recorded patch config against the
@@ -701,11 +696,11 @@ impl LockfileGraph {
         DriftStatus::Fresh
     }
 
-    /// Compare the runtime pins this lockfile records against `manifest`'s
-    /// `devEngines.runtime`. A pin belongs to one project, so a per-project
-    /// lockfile answers to its own manifest rather than the root's.
+    /// Compare the runtime pins a per-project lockfile records against that
+    /// project's own `manifest`.
     pub fn check_runtimes_drift(&self, manifest: &aube_manifest::PackageJson) -> DriftStatus {
-        match runtime_drift_reason(&self.runtimes, manifest) {
+        let own = self.runtimes.get(".");
+        match own.and_then(|pins| runtime_drift_reason(pins, manifest)) {
             Some(reason) => DriftStatus::Stale { reason },
             None => DriftStatus::Fresh,
         }
@@ -791,6 +786,14 @@ impl LockfileGraph {
         } else {
             format!("{importer_path}: ")
         };
+
+        if let Some(pins) = self.runtimes.get(importer_path)
+            && let Some(reason) = runtime_drift_reason(pins, manifest)
+        {
+            return DriftStatus::Stale {
+                reason: format!("{label}{reason}"),
+            };
+        }
 
         let importer_deps: &[DirectDep] = self
             .importers
@@ -1398,11 +1401,11 @@ fn ignored_optional_drift_reason(
 }
 
 /// Compare recorded runtime pins against the manifest's
-/// `devEngines.runtime` declarations.
+/// `devEngines.runtime` and `engines.runtime` declarations.
 ///
 /// Only an *existing* pin can drift here: the requested range changed,
-/// or the manifest dropped the devEngines entry the pin came from. The
-/// inverse case — devEngines present but no pin recorded yet — is
+/// or the manifest dropped the entry the pin came from. The
+/// inverse case — an entry present but no pin recorded yet — is
 /// deliberately not drift, because formats that can't record runtime
 /// pins (npm/yarn/bun) would read as permanently stale. The install
 /// driver adds the missing pin on formats that support it.
@@ -1411,14 +1414,11 @@ fn runtime_drift_reason(
     manifest: &aube_manifest::PackageJson,
 ) -> Option<String> {
     for (name, pin) in runtimes {
-        let entry = manifest
-            .dev_engines
-            .as_ref()
-            .and_then(|d| d.runtime.iter().find(|r| r.name == *name));
-        match entry {
+        let field = if pin.dev { "devEngines" } else { "engines" };
+        match manifest.runtime(name, pin.dev) {
             None => {
                 return Some(format!(
-                    "devEngines.runtime: manifest no longer pins {name} (lockfile records {})",
+                    "{field}.runtime: manifest no longer pins {name} (lockfile records {})",
                     pin.version
                 ));
             }
@@ -1431,7 +1431,7 @@ fn runtime_drift_reason(
                 None => {}
                 Some(range) if range != pin.specifier => {
                     return Some(format!(
-                        "devEngines.runtime: {name} changed ({} → {range})",
+                        "{field}.runtime: {name} changed ({} → {range})",
                         pin.specifier
                     ));
                 }
@@ -1527,7 +1527,7 @@ mod drift_tests {
             optional_dependencies: BTreeMap::new(),
             update_config: None,
             scripts: BTreeMap::new(),
-            engines: BTreeMap::new(),
+            engines: Default::default(),
             dev_engines: None,
             workspaces: None,
             bundled_dependencies: None,

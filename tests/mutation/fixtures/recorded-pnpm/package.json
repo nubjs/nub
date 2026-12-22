@@ -1,0 +1,19 @@
+{
+  "name": "recorded-pnpm",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "is-odd": "catalog:",
+    "react-dom": "18.2.0"
+  },
+  "optionalDependencies": {
+    "fsevents": "2.3.3"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "22.19.0",
+      "onFail": "download"
+    }
+  }
+}

@@ -6,11 +6,9 @@ use std::collections::BTreeMap;
 pub(super) struct RawBunLockfile {
     #[serde(rename = "lockfileVersion")]
     pub(super) lockfile_version: u32,
-    /// bun 1.2+ emits a `configVersion:` field alongside
-    /// `lockfileVersion:`. Default to `1` for older lockfiles that
-    /// predate it so a v1.1 file round-trips without the field
-    /// suddenly appearing.
-    #[serde(default = "default_config_version", rename = "configVersion")]
+    /// Bun takes a lockfile without one for 0 and records that. Reading it as 1
+    /// would switch a workspace to Bun's isolated linker.
+    #[serde(default, rename = "configVersion")]
     pub(super) config_version: u32,
     #[serde(default)]
     pub(super) workspaces: BTreeMap<String, RawBunWorkspace>,
@@ -40,10 +38,6 @@ pub(super) struct RawBunLockfile {
     /// without getting silently stripped.
     #[serde(flatten)]
     pub(super) extra: BTreeMap<String, serde_json::Value>,
-}
-
-fn default_config_version() -> u32 {
-    1
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
