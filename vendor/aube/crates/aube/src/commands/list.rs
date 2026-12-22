@@ -13,6 +13,7 @@ use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::package_query::{NamePatterns, PackageQuery, Search};
+use aube_workspace::selector::EffectiveFilter;
 
 pub const AFTER_LONG_HELP: &str = "\
 Examples:
@@ -53,6 +54,9 @@ Examples:
 
   # Show what leads to a package
   $ aube list accepts --depth 1
+
+  # In a workspace, the root lists every project. Show the root's own packages
+  $ aube list --filter .
 ";
 
 #[derive(Debug, usage_rs::Args)]
@@ -79,7 +83,7 @@ pub struct ListArgs {
     /// `--depth=Infinity` is accepted for pnpm/npm compat.
     /// `--depth=-1` (pnpm spelling) lists project headers only —
     /// no direct or transitive deps.
-    #[usage(long, default = "0")]
+    #[usage(long, default = "0", allow_negative_numbers)]
     pub depth: Depth,
 
     /// Output format: one of `default`, `json`, or `parseable`
@@ -185,10 +189,7 @@ pub enum ListFormat {
     Parseable,
 }
 
-pub async fn run(
-    args: ListArgs,
-    filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+pub async fn run(args: ListArgs, filter: EffectiveFilter) -> miette::Result<()> {
     let _ = args.lockfile_only;
 
     if args.global {
@@ -213,10 +214,8 @@ pub async fn run(
         args.format
     };
 
-    // Run inside a workspace member, a plain `list` lists that member, as
-    // pnpm does, out of the workspace lockfile at the root.
-    let filter = if filter.is_empty() && invoked_in_member(&cwd)? {
-        aube_workspace::selector::EffectiveFilter::from_filters(["."])
+    let filter = if filter.is_empty() {
+        default_filter(&cwd)?
     } else {
         filter
     };
@@ -238,10 +237,12 @@ pub async fn run(
                 cwd.display()
             ));
         }
-        let selected = super::select_projects(&cwd, &workspace_pkgs, &filter, "list")?;
+        let mut selected = super::select_projects(&cwd, &workspace_pkgs, &filter, "list")?;
         if selected.is_empty() {
             return super::no_projects_matched(&cwd, &filter, super::NoMatchReport::Quiet);
         }
+        // By folder, as pnpm lists them, which puts the root first.
+        selected.sort_by(|a, b| a.dir.cmp(&b.dir));
         Some(selected)
     } else {
         None
@@ -324,18 +325,31 @@ pub async fn run(
 
 use super::DepFilter;
 
-/// Whether the command was invoked inside a workspace member of the
-/// workspace rooted at `workspace_root`, the nearest `package.json` at or
-/// above the cwd being one of its members.
-fn invoked_in_member(workspace_root: &std::path::Path) -> miette::Result<bool> {
-    let Some(project) = crate::dirs::find_project_root(&crate::dirs::cwd()?) else {
-        return Ok(false);
-    };
-    if project == workspace_root || !project.starts_with(workspace_root) {
-        return Ok(false);
-    }
-    Ok(aube_workspace::find_workspace_packages(workspace_root)
-        .is_ok_and(|members| members.contains(&project)))
+/// What a `list` with no selector covers, as in pnpm: the project it runs in, or at
+/// the root of a workspace every project. pnpm 10 lists the root alone there.
+fn default_filter(workspace_root: &std::path::Path) -> miette::Result<EffectiveFilter> {
+    let project = crate::dirs::find_project_root(&crate::dirs::cwd()?)
+        .filter(|project| project.starts_with(workspace_root));
+    let members = aube_workspace::find_workspace_packages(workspace_root).unwrap_or_default();
+    Ok(match project {
+        Some(project) if project != workspace_root => {
+            if members.contains(&project) {
+                EffectiveFilter::from_filters(["."])
+            } else {
+                EffectiveFilter::default()
+            }
+        }
+        // A root that is its own only member is one project.
+        _ if members.iter().any(|member| member != workspace_root)
+            && aube_util::engine_context().list_covers_workspace =>
+        {
+            EffectiveFilter {
+                recursive: true,
+                ..EffectiveFilter::from_filters(["*"])
+            }
+        }
+        _ => EffectiveFilter::default(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

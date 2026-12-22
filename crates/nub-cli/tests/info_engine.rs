@@ -299,6 +299,93 @@ snapshots:
     }
 }
 
+/// At the root of a workspace `list` covers every project, as in pnpm 11 and 12. A
+/// pin on pnpm 10 or older keeps that pnpm's listing of the root alone.
+#[test]
+fn list_covers_every_project_at_a_workspace_root() {
+    let dir = pm_tmpdir("list-root");
+    std::fs::write(
+        dir.join("pnpm-workspace.yaml"),
+        "packages: ['packages/*']\n",
+    )
+    .unwrap();
+    for name in ["a", "b"] {
+        let project = dir.join("packages").join(name);
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        let manifest = format!(r#"{{"name":"{name}","version":"1.0.0"}}"#);
+        std::fs::write(project.join("package.json"), manifest).unwrap();
+    }
+    std::fs::create_dir(dir.join("docs")).unwrap();
+    std::fs::write(
+        dir.join("pnpm-lock.yaml"),
+        r#"lockfileVersion: '9.0'
+
+importers:
+
+  .: {}
+
+  packages/a: {}
+
+  packages/b:
+    dependencies:
+      num:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+
+  num@1.0.0:
+    resolution: {integrity: sha512-aaaa}
+
+snapshots:
+
+  num@1.0.0: {}
+"#,
+    )
+    .unwrap();
+
+    let names = |from: &str, args: &[&str]| {
+        let args = [&["list", "--json", "--depth", "-1"], args].concat();
+        let (stdout, stderr, code) = run_nub(&dir.join(from), &args);
+        assert_eq!(code, 0, "nub {args:?} in {from:?}: {stderr}");
+        let projects: Vec<serde_json::Value> = serde_json::from_str(&stdout).unwrap();
+        let names = projects.iter().map(|project| project["name"].as_str());
+        names
+            .map(|name| name.unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    for (pin, at_the_root) in [
+        ("", &["root", "a", "b"][..]),
+        (r#","packageManager":"pnpm@12.30.1""#, &["root", "a", "b"]),
+        (r#","packageManager":"pnpm@11.0.0""#, &["root", "a", "b"]),
+        (r#","packageManager":"pnpm@10.34.0""#, &["root"]),
+        (r#","packageManager":"pnpm@9.15.0""#, &["root"]),
+    ] {
+        let manifest = format!(r#"{{"name":"root","version":"1.0.0"{pin}}}"#);
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+        for from in ["", "docs"] {
+            assert_eq!(names(from, &[]), at_the_root, "{pin} in {from:?}");
+        }
+        for from in ["packages/a", "packages/a/src"] {
+            assert_eq!(names(from, &[]), ["a"], "{pin} in {from:?}");
+        }
+        assert_eq!(names("", &["-r"]), ["root", "a", "b"], "{pin}");
+        assert_eq!(names("", &["--filter", "."]), ["root"], "{pin}");
+    }
+
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"root","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let (stdout, _, _) = run_nub(&dir, &["list", "num"]);
+    let header = stdout.lines().next().unwrap_or_default();
+    assert!(
+        header.starts_with("b@1.0.0 ") && stdout.contains("num 1.0.0"),
+        "only `b` has the package: {stdout}"
+    );
+}
+
 /// The no-lockfile pre-flight: the engine's own handling of this case is a
 /// direct branded eprintln, so nub short-circuits it — same message shape,
 /// nub spelling, exit 0 (matching the engine's exit behavior).
