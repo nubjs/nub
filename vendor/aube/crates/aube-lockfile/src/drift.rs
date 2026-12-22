@@ -961,6 +961,10 @@ impl LockfileGraph {
             }
             match lockfile_specs.get(name.as_str()) {
                 None => {
+                    // An override of `-` removes the dependency.
+                    if overridden.flatten().any(|value| value == "-") {
+                        continue;
+                    }
                     // A *missing* optional dep is only "fresh" if the
                     // previous resolve recorded it as intentionally
                     // skipped (platform mismatch or
@@ -2519,6 +2523,22 @@ mod drift_tests {
             drift(&catalog[1..], "catalog:", "catalog:", &catalogs),
             DriftStatus::Fresh
         );
+    }
+
+    #[test]
+    fn a_dependency_an_override_removes_is_not_missing() {
+        for (key, removes) in [("test>semver", true), ("semver@^6", false)] {
+            let mut graph = make_graph(&[]);
+            graph.overrides.insert(key.into(), "-".into());
+            let status = graph.check_drift_for_kind(
+                &make_manifest(&[("semver", "^7.0.0")]),
+                &graph.overrides.clone(),
+                &[],
+                &BTreeMap::new(),
+                LockfileKind::Pnpm,
+            );
+            assert_eq!(status == DriftStatus::Fresh, removes, "{key}: {status:?}");
+        }
     }
 
     #[test]

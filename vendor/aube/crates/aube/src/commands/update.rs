@@ -1046,9 +1046,31 @@ async fn run_inner(
     crate::pnpmfile::run_after_all_resolved_chain(&pnpmfile_paths, &cwd, &manifest, &mut graph)
         .await?;
 
+    // An importer records the range the resolver was handed, unless an override
+    // replaced it. What such a dependency resolved to says nothing about the
+    // range its project declares, which stays, as in pnpm from 11 on: rewritten,
+    // it could meet another override on the next install.
+    let resolved_with = |key: &str| {
+        let m = &resolver_manifests[0].1;
+        m.dependencies
+            .get(key)
+            .or_else(|| m.dev_dependencies.get(key))
+            .or_else(|| m.optional_dependencies.get(key))
+    };
+    let overridden: BTreeSet<&String> = manifest_keys_to_update
+        .iter()
+        .filter(|key| {
+            let mut rows = graph.importers.get(&resolve_importer).into_iter().flatten();
+            !rows.any(|dep| dep.name == **key && dep.specifier.as_ref() == resolved_with(key))
+        })
+        .collect();
+
     let mut catalog_updates: BTreeMap<super::CatalogSource, Vec<super::catalogs::CatalogUpdate>> =
         BTreeMap::new();
     for target in &catalog_targets {
+        if overridden.contains(&target.manifest_key) {
+            continue;
+        }
         let real_name = resolve_real_name(&target.manifest_key);
         let Some(resolved) = lookup_pkg(
             &graph,
@@ -1158,7 +1180,7 @@ async fn run_inner(
         let mut wrote_any = false;
         for key in &manifest_keys_to_update {
             let explicit = should_rewrite_key(key);
-            if !explicit && !cosmetic_rewrite_eligible {
+            if (!explicit && !cosmetic_rewrite_eligible) || overridden.contains(key) {
                 continue;
             }
             let real_name = resolve_real_name(key);
@@ -1217,22 +1239,13 @@ async fn run_inner(
             // agrees with the manifest it is written beside. Left stale, the
             // chained install reads it as drift and re-resolves the whole
             // workspace, which can move another importer's copy of the same
-            // package (nubjs/nub#1001). Only where the importer holds the
-            // range the resolver was handed: anything else is an override's.
-            let resolved_with = {
-                let m = &resolver_manifests[0].1;
-                m.dependencies
-                    .get(key)
-                    .or_else(|| m.dev_dependencies.get(key))
-                    .or_else(|| m.optional_dependencies.get(key))
-                    .cloned()
-            };
+            // package (nubjs/nub#1001).
             for dep in graph
                 .importers
                 .get_mut(resolve_importer.as_str())
                 .into_iter()
                 .flatten()
-                .filter(|dep| dep.name == *key && dep.specifier == resolved_with)
+                .filter(|dep| dep.name == *key && dep.specifier.as_ref() == resolved_with(key))
             {
                 dep.specifier = Some(new_spec.clone());
             }

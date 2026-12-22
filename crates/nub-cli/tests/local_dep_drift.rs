@@ -202,13 +202,18 @@ fn an_install_and_the_frozen_check_take_the_override_the_pinned_pnpm_selects() {
 // npm takes the first override declared, Bun a range-keyed one ahead of a bare one.
 #[test]
 fn an_install_takes_the_override_the_projects_package_manager_selects() {
-    for (pin, picked) in [("npm@11.5.0", "bare"), ("bun@1.3.0", "ranged")] {
+    for (pin, picked) in [("npm@11.5.0", "bare"), ("bun@1.5.0", "ranged")] {
         let fixture = Fixture::new();
         fixture.write(
             "app/package.json",
             &format!(
-                r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","dependencies":{{"dep":"^1.0.0"}},"overrides":{{"dep":"file:./bare","dep@^1":"file:./ranged"}}}}"#
+                r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","workspaces":["packages/*"],"overrides":{{"dep":"file:./bare","dep@^1":"file:./ranged"}}}}"#
             ),
+        );
+        // npm refuses to override a dependency of the root project itself.
+        fixture.write(
+            "app/packages/a/package.json",
+            &local_package("a", r#""dep":"^1.0.0""#),
         );
         for dir in ["bare", "ranged"] {
             fixture.write(
@@ -219,8 +224,47 @@ fn an_install_takes_the_override_the_projects_package_manager_selects() {
         }
 
         fixture.succeeds("app", &["install"]);
-        assert_eq!(fixture.read("app/node_modules/dep/which"), picked, "{pin}");
+        let installed = ["app/packages/a", "app"]
+            .map(|dir| format!("{dir}/node_modules/dep/which"))
+            .into_iter()
+            .find(|path| fixture.root.join(path).exists());
+        assert_eq!(fixture.read(&installed.expect(pin)), picked, "{pin}");
     }
+}
+
+// `^2.0.0`, the range the first override's package would give, meets the second.
+#[test]
+fn an_update_leaves_the_range_of_a_dependency_an_override_decides() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"^1.0.0"},"overrides":{"dep@^1":"file:./two","dep@^2":"file:./three"}}"#,
+    );
+    for (dir, version) in [("two", "2.0.0"), ("three", "3.0.0")] {
+        fixture.write(
+            &format!("app/{dir}/package.json"),
+            &local_package("dep", "").replace("1.0.0", version),
+        );
+    }
+    fixture.succeeds("app", &["install"]);
+    let manifest = fixture.read("app/package.json");
+    let lock = fixture.read("app/nub.lock");
+    assert!(lock.contains("specifier: file:two\n"), "{lock}");
+
+    fixture.succeeds("app", &["update", "dep"]);
+    assert_eq!(fixture.read("app/package.json"), manifest);
+    assert_eq!(fixture.read("app/nub.lock"), lock);
+}
+
+#[test]
+fn a_frozen_install_accepts_a_lockfile_without_the_dependency_an_override_removes() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"^1.0.0"},"overrides":{"app>dep":"-"}}"#,
+    );
+    fixture.succeeds("app", &["install"]);
+    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
 }
 
 #[test]
