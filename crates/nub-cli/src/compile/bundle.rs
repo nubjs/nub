@@ -66,6 +66,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
+use super::program_path::{ProgramPath, Role, Roles};
 use super::{loaders, metafile, native, native_layout};
 
 /// Where the source map goes. `Linked` and `External` both emit a real `.map`;
@@ -402,7 +403,7 @@ fn bundle_inner(
 
     let mut options = BundlerOptions {
         input: Some(vec![InputItem {
-            name: Some(stem),
+            name: Some(stem.clone()),
             // A virtual root statically imports the compile prelude before the
             // program.  Putting the import into the authored file would turn a
             // CommonJS entry into an ESM-classified module before Rolldown has
@@ -605,6 +606,12 @@ fn bundle_inner(
         // of the flag obvious rather than order-dependent.
         Arc::new(loaders::DataPlugin::new(&loader_plan)) as SharedPluginable,
         Arc::clone(&new_urls) as SharedPluginable,
+        // Before the two that rewrite `import.meta` for other reasons: it wraps the
+        // expression, and they go on to rewrite what is inside.
+        Arc::new(ProgramPath {
+            roles: Arc::clone(&prelude),
+            started: format!("{stem}.mjs"),
+        }) as SharedPluginable,
         Arc::clone(&prelude) as SharedPluginable,
         Arc::new(CjsPathGlobals {
             mirror: opts.module_mirror.clone(),
@@ -1428,7 +1435,7 @@ impl<'a> oxc_ast_visit::Visit<'a> for MetaDirnameScan<'_> {
 
 /// Applying from the highest offset down keeps every lower offset valid, so no
 /// insertion has to be rebased against the ones before it.
-fn apply_source_inserts(source: &str, mut inserts: Vec<SourceEdit>) -> String {
+pub(super) fn apply_source_inserts(source: &str, mut inserts: Vec<SourceEdit>) -> String {
     // Descending, and STABLE, which is load-bearing where two edits share an offset.
     // A module whose very first token is `import.meta.dirname` gets both a rewrite
     // of that expression at 0 and the `import` declaration spliced at 0, and only
@@ -1448,14 +1455,14 @@ fn apply_source_inserts(source: &str, mut inserts: Vec<SourceEdit>) -> String {
 /// property access cannot be shadowed by a declaration, so it is the one global
 /// here that has to be overwritten rather than declared around.
 #[derive(Debug)]
-struct SourceEdit {
-    at: usize,
-    replacing: usize,
-    text: String,
+pub(super) struct SourceEdit {
+    pub(super) at: usize,
+    pub(super) replacing: usize,
+    pub(super) text: String,
 }
 
 impl SourceEdit {
-    fn insert(at: usize, text: String) -> Self {
+    pub(super) fn insert(at: usize, text: String) -> Self {
         Self {
             at,
             replacing: 0,
@@ -1697,7 +1704,7 @@ fn cjs_path_globals_edit(
 /// `"use strict"; …__dirname…` all on one line would otherwise reference the
 /// binding above its own declaration. The leading `;` makes the splice correct
 /// whether or not the directive's own span already covered its semicolon.
-fn splice_point(program: &Program<'_>, source: &str) -> usize {
+pub(super) fn splice_point(program: &Program<'_>, source: &str) -> usize {
     if let Some(last) = program.directives.last() {
         return last.span.end as usize;
     }
@@ -1808,7 +1815,7 @@ fn compile_commonjs_require_intro() -> String {
         "{COMPILE_COMMONJS_REQUIRE_MARKER}\n\
          {loader}.resolve = (id, options) => __nubRequire().resolve(id, options);\n\
          Object.defineProperty({loader}, \"cache\", {{ get: () => __nubRequire().cache }});\n\
-         Object.defineProperty({loader}, \"main\", {{ get: () => __nubRequire().main }});\n\
+         Object.defineProperty({loader}, \"main\", {{ get: () => process.mainModule }});\n\
          Object.defineProperty({loader}, \"extensions\", {{ get: () => __nubRequire().extensions }});\n"
     )
 }
@@ -2729,6 +2736,23 @@ impl CompilePreamble {
     }
 }
 
+impl Roles for CompilePreamble {
+    fn role(&self, id: &str) -> Role {
+        let path = Path::new(clean_url(id));
+        let entry = self
+            .roots
+            .lock()
+            .is_ok_and(|roots| roots.get(COMPILE_ROOT_ID).is_some_and(|it| it == path));
+        if entry {
+            Role::Entry
+        } else if self.is_root_source(id) || path.starts_with(&self.runtime_dir) {
+            Role::Exempt
+        } else {
+            Role::Module
+        }
+    }
+}
+
 /// Drop a Windows verbatim (`\\?\`) prefix. Pure over `windows` so both branches
 /// test on any host.
 pub fn strip_verbatim_prefix(path: PathBuf, windows: bool) -> PathBuf {
@@ -3028,6 +3052,9 @@ impl Plugin for CompilePreamble {
         let rewritten = if root {
             let path = clean_url(args.id);
             let checked = rewrite_main_checks(path, args.code, true, tsconfig);
+            let checked =
+                name_the_main_module(path, checked.as_deref().unwrap_or(args.code), tsconfig)
+                    .or(checked);
             let code = checked.as_deref().unwrap_or(args.code);
             // The load hook settles a root it read itself, but not one another plugin
             // loaded, and the rewrite can erase the only `module` a root names.
@@ -3410,6 +3437,49 @@ fn rewrite_main_checks(
     String::from_utf8(output).ok()
 }
 
+/// Makes a CommonJS root the process's main module, as Node does with the file it starts.
+///
+/// [`rewrite_main_checks`] answers `require.main === module`. The other ways to ask
+/// (`require.main.filename`, `module.id === "."`, `process.mainModule`), and a dependency
+/// that looks the program up, read the module object, and the bundler's wrapper gives a
+/// root a bare one that nothing calls main.
+fn name_the_main_module(path: &str, source: &str, tsconfig: Option<&Path>) -> Option<String> {
+    use oxc_allocator::Allocator;
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    let allocator = Allocator::default();
+    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    if parsed.panicked {
+        return None;
+    }
+    let syntax = ModuleSyntax::of(&parsed.program);
+    if !node_classifies_as_commonjs(path, syntax)
+        && (syntax.export || !emits_commonjs(path, &parsed.program, tsconfig))
+    {
+        return None;
+    }
+    let semantic = oxc_semantic::SemanticBuilder::new()
+        .build(&parsed.program)
+        .semantic;
+    let scoping = semantic.scoping();
+    if ["module", "process", "Object", "__filename"]
+        .into_iter()
+        .any(|name| scoping.get_root_binding(name.into()).is_some())
+    {
+        return None;
+    }
+    Some(apply_source_inserts(
+        source,
+        vec![SourceEdit::insert(
+            splice_point(&parsed.program, source),
+            ";process.mainModule = Object.assign(module, { id: \".\", filename: __filename });"
+                .into(),
+        )],
+    ))
+}
+
 /// Settles a file's module kind where Rolldown's rule and Node's disagree.
 ///
 /// Rolldown goes by keywords first (`ast_scanner`): an `export` makes a file an ES
@@ -3603,7 +3673,7 @@ fn is_unbound_global(
 }
 
 /// Node's module kind for a file: its extension, then its package, then its syntax.
-fn node_classifies_as_commonjs(path: &str, syntax: ModuleSyntax) -> bool {
+pub(super) fn node_classifies_as_commonjs(path: &str, syntax: ModuleSyntax) -> bool {
     match Path::new(path).extension().and_then(|ext| ext.to_str()) {
         Some("cjs" | "cts") => true,
         Some("mjs" | "mts") => false,
@@ -9002,6 +9072,11 @@ mod tests {
         {
             std::fs::write(out.join(&file.name), &file.bytes).unwrap();
         }
+        for (name, bytes) in
+            super::super::external::worker_wrappers(&res.worker_roots, false, "").unwrap()
+        {
+            std::fs::write(out.join(name), bytes).unwrap();
+        }
         let run = std::process::Command::new("node")
             .arg(out.join(&res.entry))
             .env(
@@ -9064,6 +9139,127 @@ mod tests {
                 prints,
                 "{entry}"
             );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The entry of a compiled program is the program, whichever way it asks, and no other
+    /// module is. In a single executable `argv[1]` is the executable; extracted, it is the
+    /// entry's chunk, which holds the other modules too.
+    #[test]
+    fn only_the_entry_is_the_program_however_it_asks() {
+        let imports = "import { fileURLToPath, pathToFileURL } from 'node:url';\n\
+                       import { realpathSync } from 'node:fs';\n";
+        let is_main = "const isMain = (at) => fileURLToPath(at) === process.argv[1];";
+        let checks = [
+            "import.meta.url === pathToFileURL(process.argv[1]).href",
+            "fileURLToPath(import.meta.url) === realpathSync(process.argv[1])",
+            "import.meta.filename === process.argv[1]",
+            "import.meta.url === `file://${process.argv[1]}`",
+            "new URL(import.meta.url).pathname === process.argv[1]",
+            "(({ url }) => url === pathToFileURL(process.argv[1]).href)(import.meta)",
+            "import.meta.main && import.meta.filename === process.argv[1]",
+            "isMain(import.meta.url)",
+        ];
+        let dir = std::fs::canonicalize(fixture_dir("program-path")).unwrap();
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        let ask = |mark: &str| -> String {
+            let asked: Vec<_> = checks
+                .iter()
+                .map(|check| format!("console.log('{mark}', {check});"))
+                .collect();
+            format!("{imports}{is_main}\n{}\n", asked.join("\n"))
+        };
+        std::fs::write(dir.join("lib/esm.mjs"), ask("esm")).unwrap();
+        let cjs = "console.log('cjs', __filename === process.argv[1]);\n";
+        std::fs::write(dir.join("lib/cjs.cjs"), cjs).unwrap();
+        std::fs::write(
+            dir.join("main.mjs"),
+            format!(
+                "import './lib/esm.mjs';\nimport './lib/cjs.cjs';\n{}",
+                ask("main")
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cli.cjs"),
+            format!(
+                "{}console.log('main', require.main.filename === __filename);\n",
+                cjs.replace("cjs", "main")
+            ),
+        )
+        .unwrap();
+        // A CommonJS program has a module object to ask instead.
+        std::fs::write(
+            dir.join("lib/tool.cjs"),
+            "console.log('cjs', require.main === module);\n\
+             console.log('cjs', module.id === '.');\n\
+             module.exports = require.main;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tool.cjs"),
+            "'use strict';\n\
+             console.log('main', require.main === module);\n\
+             console.log('main', require.main && require.main.filename === __filename);\n\
+             console.log('main', module.id === '.');\n\
+             console.log('main', process.mainModule === module);\n\
+             console.log('main', require('./lib/tool.cjs') === module);\n",
+        )
+        .unwrap();
+        // A worker that imports the entry moves it out of the chunk that is started.
+        std::fs::write(
+            dir.join("shared.mjs"),
+            "import { Worker } from 'node:worker_threads';\n\
+             const program = import.meta.filename === process.argv[1];\n\
+             if (program) new Worker(new URL('./uses.mjs', import.meta.url));\n\
+             console.log(program ? 'main' : 'worker', program);\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("uses.mjs"), "import './shared.mjs';\n").unwrap();
+        let mut o = opts();
+        o.target_node = host_node_version();
+        for entry in ["main.mjs", "cli.cjs", "tool.cjs", "shared.mjs"] {
+            let out = dir.join("out");
+            let extracted = run_bundled(&dir.join(entry), &out, &o);
+            let bundled = bundle(&dir.join(entry), &o).unwrap();
+            // A program the scan can't read whole keeps every part of the bootstrap, and may
+            // lose the shape that unpacks nothing.
+            assert_eq!(bundled.bootstrap_optional, entry != "shared.mjs", "{entry}");
+            // As the single executable's loader starts the entry.
+            let single = std::process::Command::new("node")
+                .args([
+                    "-e",
+                    "process.argv.splice(1, 1, process.execPath); import(process.env.ENTRY)",
+                    "unused",
+                ])
+                .env(
+                    "ENTRY",
+                    format!("file://{}", out.join(bundled.entry).display()),
+                )
+                .env(
+                    "__NUB_COMPILED_BOOTSTRAP",
+                    out.join(nub_core::compile::COMPILE_BOOTSTRAP_NAME),
+                )
+                .output()
+                .unwrap();
+            let single = String::from_utf8(single.stdout).unwrap();
+            for (shape, printed) in [("extracted", extracted), ("single executable", single)] {
+                assert!(printed.contains("main true"), "{entry}, {shape}: {printed}");
+                assert_eq!(
+                    printed.contains("worker false"),
+                    entry == "shared.mjs",
+                    "{entry}, {shape}: {printed}"
+                );
+                for line in printed.lines() {
+                    assert_eq!(
+                        line.ends_with("true"),
+                        line.starts_with("main"),
+                        "{entry}, {shape}: {printed}"
+                    );
+                }
+            }
         }
         let _ = std::fs::remove_dir_all(dir);
     }

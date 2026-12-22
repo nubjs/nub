@@ -143,12 +143,14 @@ For a launcher artifact that process is the launcher's own after `exec` on Unix,
 | --- | --- | --- |
 | `process.execPath` | outer compiled executable | the artifact, natively |
 | `process.argv[0]` | outer compiled executable | the artifact, natively |
-| `process.argv[1]` | extracted bundled entry | the artifact, as Node sets it |
+| `process.argv[1]` | extracted bundled entry | the artifact |
 | `process.argv0` | underlying Node argv0 | the artifact as invoked |
 | initial `process.title` | underlying Node process title | the artifact as invoked |
 | `process.execArgv` | actual underlying Node CLI flags | the blob's `execArgv` |
 
-In a launcher artifact the compile preamble rewrites `process.execPath` and `process.argv[0]`, while `process.argv0` and the initial process title retain Node's native values. A single-executable artifact needs no rewrite: Node's native values already name the artifact, because it is the Node. Directly spawning `process.execPath` runs the compiled application again either way.
+A module that asks whether it is the program compares its own location with `process.argv[1]`, and bundling would answer wrongly in both containers: a chunk of a single-executable artifact is at a virtual path, and an extracted entry's chunk holds other modules too. So where a module can make that comparison, the entry reports the program's path as its `import.meta.url`, `import.meta.filename` or `__filename`, and another module in the program's own chunk reports a file of its own name beside it. An `import.meta.url` that a file is resolved against, `import.meta.dirname` and `__dirname` keep the chunk's place. `require.main === module` and `import.meta.main` are answered at build time. A CommonJS entry is also `process.mainModule`, with the `id` and `filename` Node gives it, for a program or a dependency that reads `require.main`.
+
+In a launcher artifact the compile preamble rewrites `process.execPath` and `process.argv[0]`, while `process.argv0` and the initial process title retain Node's native values. A single-executable artifact needs no rewrite of those: Node's native values already name the artifact, because it is the Node. Node leaves `process.argv[1]` as the command was typed, so the loader makes it the artifact's path. Directly spawning `process.execPath` runs the compiled application again either way.
 
 The `process.execArgv` array truthfully exposes the flags passed to the underlying Node, including the version-dependent flags and, when it is preloaded, the private bootstrap. It is runtime plumbing rather than a stable API. Combining the outer `process.execPath` with those underlying Node flags is not a plain-Node re-execution recipe; a caller that needs plain Node must discover and pass a Node executable.
 
