@@ -5307,6 +5307,7 @@ fn run_file_in_dir(args: &[String], compat_mode: bool, cwd: &Path, exec_ua: bool
         env_vars: &env_vars,
         pnp: pnp_ctx.as_ref().map(|c| c.pnp_cjs.as_path()),
         cwd,
+        hands_over: NODE_HIJACK.load(Ordering::Relaxed),
         runtime_node_options: &runtime_node_options,
         runtime_v8_flags: &runtime_v8_flags,
     };
@@ -7357,7 +7358,7 @@ fn spawn_script_prefixed(
         exec.script_shell,
     )?;
 
-    nub_core::node::spawn::group_on_spawn(&mut command);
+    nub_core::node::spawn::group_on_spawn(&mut command, Reach::Tree);
 
     // `--reporter=ndjson`: every output site emits a JSON object on stdout instead
     // of the prefixed human line. The package `name` is the manifest name (falling

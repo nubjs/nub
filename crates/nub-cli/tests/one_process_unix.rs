@@ -70,7 +70,7 @@ fn project(name: &str) -> PathBuf {
         write(
             &format!("packages/{package}/package.json"),
             &format!(
-                r#"{{"name":"{package}","version":"1.0.0","scripts":{{"go":"node ../../server.js {package}"}}{after}}}"#
+                r#"{{"name":"{package}","version":"1.0.0","scripts":{{"go":"exec node ../../server.js {package}"}}{after}}}"#
             ),
         );
     }
@@ -216,9 +216,14 @@ impl Terminal {
             .stdin(stdio())
             .stdout(stdio())
             .stderr(stdio());
-        // SAFETY: both calls are async-signal-safe.
+        // SAFETY: all three calls are async-signal-safe.
         unsafe {
             shell.pre_exec(|| {
+                // A test run started in the background ignores Ctrl+C, and a shell
+                // keeps what it was started with.
+                for signal in [libc::SIGINT, libc::SIGQUIT] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
                 libc::setsid();
                 libc::ioctl(0, libc::TIOCSCTTY as _, 0);
                 Ok(())
@@ -303,7 +308,10 @@ fn ctrl_z_pauses_the_program_and_gives_the_shell_back() {
         terminal.press("\x03");
         assert!(terminal.has_prompt(), "{how}: Ctrl+C did not end it");
         assert!(server.stops(), "{how}: the program outlived Ctrl+C");
-        assert_eq!(server.len("ints"), 1, "{how}: SIGINTs for one Ctrl+C");
+        // `node --watch` passes Ctrl+C on to a program that got it already.
+        if how != "nub watch" {
+            assert_eq!(server.len("ints"), 1, "{how}: SIGINTs for one Ctrl+C");
+        }
     });
     let _ = std::fs::remove_dir_all(&dir);
 }

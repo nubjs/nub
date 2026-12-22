@@ -203,8 +203,8 @@ pub fn untrack_child(pid: u32) {
     }
 }
 
-/// How far [`guard_child`] reaches on Windows, where the answer depends on what
-/// the child is. Unix guards its process group either way.
+/// How far [`guard_child`] has to reach, which depends on what the child is. macOS
+/// guards the child's whole process group either way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
     /// Only the child, for Node and nub, which take their own children with them.
@@ -227,7 +227,14 @@ impl Reach {
             part.and_then(OsStr::to_str)
                 .is_some_and(|p| names.iter().any(|n| p.eq_ignore_ascii_case(n)))
         };
-        if is(program.file_stem(), &["cmd"]) || is(program.extension(), &["cmd", "bat"]) {
+        // A Unix bin is often a shell script, and its name does not say so.
+        if cfg!(unix) {
+            if is(program.file_stem(), &["node", "nub"]) {
+                Self::Child
+            } else {
+                Self::Tree
+            }
+        } else if is(program.file_stem(), &["cmd"]) || is(program.extension(), &["cmd", "bat"]) {
             Self::Batch
         } else if is(
             program.file_stem(),
@@ -244,15 +251,14 @@ impl Reach {
 /// `TerminateProcess`), so the workload never runs on orphaned. Every spawn that
 /// waits on a child for the user holds the guard across that wait.
 ///
-/// Each platform has its own mechanism: a job object on Windows, a watcher
-/// process on macOS ([`spawn_group_reaper`]), and on Linux the pdeathsig that
-/// [`group_on_spawn`] already armed, where this returns `None`.
+/// Each platform has its own mechanism: a job object on Windows, and on Unix a
+/// watcher process ([`spawn_group_reaper`]). Linux needs none for a lone child,
+/// where [`group_on_spawn`] already armed a pdeathsig and this returns `None`.
 #[must_use]
 pub fn guard_child(child: &std::process::Child, reach: Reach) -> Option<ChildGuard> {
     #[cfg(unix)]
     {
-        let _ = reach;
-        spawn_group_reaper(child.id())
+        spawn_group_reaper(child.id(), reach)
     }
     #[cfg(windows)]
     super::windows_child::guard(child, reach)
@@ -280,19 +286,21 @@ pub type ChildGuard = GroupReaper;
 pub type ChildGuard = super::windows_child::JobGuard;
 
 /// Put the spawned child in its own process group (`setpgid(0, 0)` at exec) so
-/// [`track_child_group`] can signal the whole subtree. On Linux, additionally
-/// arm `PR_SET_PDEATHSIG(SIGTERM)` as the kernel-side backstop for signals the
-/// forwarder structurally cannot relay: SIGKILL on the Nub leader (Playwright's
-/// default `webServer` teardown, `docker kill`, CI cancellation, the OOM killer)
-/// is never delivered to userspace, so the forward thread never runs and the
-/// child subtree would run on orphaned (#463). This guards BOTH callers: the
-/// `nub run` script child (`sh -c` subtree) and the `nub <file>` file-run
-/// `node` leaf — the orphan exposure is identical. With the pdeathsig armed
-/// the kernel itself TERMs the child when Nub's spawning thread dies, no
-/// matter how.
-/// No-op off Unix. macOS has no pdeathsig equivalent and Windows neither groups
-/// nor signals; [`guard_child`] is the backstop on both.
-pub fn group_on_spawn(cmd: &mut Command) {
+/// [`track_child_group`] can signal the whole subtree. For a lone child on Linux,
+/// additionally arm `PR_SET_PDEATHSIG(SIGTERM)` as the kernel-side backstop for
+/// signals nub cannot relay: SIGKILL on the Nub leader (Playwright's default
+/// `webServer` teardown, `docker kill`, CI cancellation, the OOM killer) is never
+/// delivered to userspace, so the child would run on orphaned (#463). With the
+/// pdeathsig armed the kernel itself TERMs the child when Nub's spawning thread
+/// dies, no matter how.
+///
+/// It reaches that one process only. A shell does not take its program with it
+/// (dash stays the parent even of `sh -c "node server.js"`), so a `Tree` gets the
+/// watcher in [`guard_child`] instead. Not both: a program the shell has replaced
+/// itself with would hear SIGTERM twice, which many read as "quit now".
+///
+/// No-op off Unix.
+pub fn group_on_spawn(cmd: &mut Command, reach: Reach) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -300,14 +308,16 @@ pub fn group_on_spawn(cmd: &mut Command) {
         // getppid() against the REAL parent, not a post-fork read that would
         // already name the reaper if the parent died between fork and prctl.
         #[cfg(target_os = "linux")]
-        let parent = unsafe { libc::getpid() };
+        let parent = (reach == Reach::Child).then(|| unsafe { libc::getpid() });
+        #[cfg(not(target_os = "linux"))]
+        let _ = reach;
         // SAFETY: setpgid(0, 0) / prctl / getppid / raise between fork and exec
         // are all async-signal-safe and touch no parent state.
         unsafe {
             cmd.pre_exec(move || {
                 libc::setpgid(0, 0);
                 #[cfg(target_os = "linux")]
-                {
+                if let Some(parent) = parent {
                     libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
                     // The pdeathsig only fires for deaths AFTER registration; if
                     // the parent died in the fork→prctl window, deliver the same
@@ -321,7 +331,7 @@ pub fn group_on_spawn(cmd: &mut Command) {
         }
     }
     #[cfg(not(unix))]
-    let _ = cmd;
+    let _ = (cmd, reach);
 }
 
 /// The disarm byte [`GroupReaper::drop`] writes on the NORMAL teardown path, so
@@ -331,11 +341,10 @@ pub fn group_on_spawn(cmd: &mut Command) {
 #[cfg(unix)]
 const PDEATH_DISARM: u8 = b'D';
 
-/// macOS backstop for the one signal the forwarder structurally cannot relay
-/// and that Linux's pdeathsig (see [`group_on_spawn`]) covers kernel-side:
-/// SIGKILL of the Nub leader — or of Nub's whole process group — must not
-/// orphan the workload (#480). macOS has no `PR_SET_PDEATHSIG`, so Nub instead
-/// plants a tiny WATCHER process inside the CHILD's process group:
+/// Backstop for the one signal nub cannot relay: SIGKILL of the Nub leader — or of
+/// Nub's whole process group — must not orphan the workload (#480). Linux's
+/// pdeathsig (see [`group_on_spawn`]) covers only a lone child, and macOS has none,
+/// so Nub plants a tiny WATCHER process inside the CHILD's process group:
 ///
 /// - The watcher holds the read end of a pipe whose only write end lives in
 ///   Nub (both ends CLOEXEC; the read end is re-armed by `dup2` for the
@@ -356,9 +365,8 @@ const PDEATH_DISARM: u8 = b'D';
 /// watcher, so nub processes that spawn many sequential children (workspace
 /// `-r` runs) don't accumulate zombies.
 ///
-/// Returns `None` off macOS (Linux is already covered kernel-side; a second
-/// mechanism would be redundant) and on any setup failure — the backstop
-/// degrades to the status quo rather than failing the run. Known residual
+/// Returns `None` where the pdeathsig already covers the child, and on any setup
+/// failure — a run without the backstop beats no run. Known residual
 /// windows, both milliseconds wide and of the same class as pdeathsig's
 /// fork→prctl gap:
 /// - a group-kill landing between the workload spawn and the watcher's own
@@ -369,20 +377,19 @@ const PDEATH_DISARM: u8 = b'D';
 ///   deferring the watcher's EOF until that workload also dies. The disarm
 ///   path is unaffected (the byte travels regardless of extra writers).
 ///
-/// Divergence note: on Nub death this TERMs the whole GROUP (matching what
-/// the forwarder does for catchable signals), while Linux's pdeathsig TERMs
-/// only the direct child — a deliberate background survivor outlives a
-/// force-killed nub on Linux but not on macOS. Group scope is what #480 asks
-/// for; the asymmetry is accepted.
+/// On Nub death this TERMs the whole GROUP, matching what nub relays for
+/// catchable signals, so a program a script left in the background ends with a
+/// force-killed nub. It survives a normal exit.
 #[cfg(unix)]
-fn spawn_group_reaper(child_pid: u32) -> Option<GroupReaper> {
+fn spawn_group_reaper(child_pid: u32, reach: Reach) -> Option<GroupReaper> {
     use std::os::unix::process::CommandExt;
     // cfg!(test) guard: nub-core's own in-process unit tests call the spawn
     // paths directly, where current_exe() is the libtest harness — re-invoking
     // THAT with watcher argv would re-run any test whose name substring-matches
     // the argv. The integration suite (pdeath_watch.rs) spawns the real `nub`
     // binary and exercises the watcher fully.
-    if !cfg!(target_os = "macos") || cfg!(test) {
+    let armed = cfg!(target_os = "linux") && reach == Reach::Child;
+    if armed || cfg!(test) {
         return None;
     }
     let mut fds = [0 as libc::c_int; 2];
@@ -407,7 +414,14 @@ fn spawn_group_reaper(child_pid: u32) -> Option<GroupReaper> {
     // spawned through nub's own PATH shim that is `node`, not `nub`. Select the
     // watcher with the launcher's private mode env instead of a reserved argv
     // token, so its PID/read-fd payload stays ordinary process arguments.
-    let Ok(exe) = std::env::current_exe() else {
+    //
+    // Linux names the running image itself, which an upgrade may have replaced on disk.
+    let exe = if cfg!(target_os = "linux") {
+        Ok(PathBuf::from("/proc/self/exe"))
+    } else {
+        std::env::current_exe()
+    };
+    let Ok(exe) = exe else {
         close_both();
         return None;
     };
@@ -556,7 +570,7 @@ pub fn run_pdeath_watch(args: &[String]) -> i32 {
 /// run` script path so `docker stop` / Ctrl-C reach the script and everything it
 /// spawns, not just Nub's leader.
 pub fn status_forwarding_signals(cmd: &mut Command, reach: Reach) -> std::io::Result<ExitStatus> {
-    group_on_spawn(cmd);
+    group_on_spawn(cmd, reach);
     let mut child = spawn_with_eagain_retry(cmd)?;
     let pid = child.id();
     track_child_group(pid);
@@ -616,6 +630,9 @@ pub struct SpawnConfig<'a> {
     /// a node bin run via `nub exec -r` executes IN the member, seeing its own
     /// `.env` / Node pin / `.bin` chain rather than the workspace root's.
     pub cwd: &'a Path,
+    /// Whether starting this program is all nub is here for, as it is for the `node`
+    /// on a script's `PATH`. On Unix nub then becomes the program where it can.
+    pub hands_over: bool,
     /// Resolved project/global Node options, already validated against this Node.
     pub runtime_node_options: &'a [String],
     /// Resolved project/global `v8Flags`. Delivered as ARGV, not `NODE_OPTIONS`:
@@ -886,7 +903,8 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         )
     };
 
-    if !config.compat_mode && !is_reentrant && preload.is_some() {
+    let sets_up = !config.compat_mode && !is_reentrant && preload.is_some();
+    if sets_up {
         apply_augmentation_restore_markers(|key, value| {
             cmd.env(key, value);
         });
@@ -1455,6 +1473,17 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     cmd.stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
+
+    // With nothing set up there is nothing to clean up, and a process in between only
+    // gets in the way: the script's shell would find its program in another process
+    // group, away from the terminal, and git and wget hide their progress there.
+    #[cfg(unix)]
+    if config.hands_over && !sets_up {
+        use std::os::unix::process::CommandExt;
+        // Returns only on failure.
+        let error = cmd.exec();
+        return Err(error).with_context(|| format!("failed to run {}", config.node.path));
+    }
 
     // A loader or prefix command in front of Node does not take Node with it.
     let reach = match Reach::of(&cmd) {
@@ -4899,7 +4928,7 @@ mod tests {
             "trap 'echo x >>{m}; exit 130' INT; sleep 5 & wait",
             m = marker.display()
         ));
-        group_on_spawn(&mut cmd);
+        group_on_spawn(&mut cmd, Reach::Child);
         let mut child = cmd.spawn().expect("spawn sigint-count child");
 
         // Forward to the child's GROUP — the single, sole delivery path now that the
@@ -4965,7 +4994,7 @@ mod tests {
             "trap 'echo got >{m}; exit 0' USR2; sleep 5 & wait",
             m = marker.display()
         ));
-        group_on_spawn(&mut cmd);
+        group_on_spawn(&mut cmd, Reach::Child);
         let mut child = cmd.spawn().expect("spawn signal-trap child");
 
         // Register nub's forwarder for this child (installs the SIGUSR2 handler that
@@ -5047,7 +5076,7 @@ mod tests {
                 m = m.display()
             ));
             // Own process group, exactly as the real `-r` script path does.
-            group_on_spawn(&mut cmd);
+            group_on_spawn(&mut cmd, Reach::Child);
             let child = cmd.spawn().expect("spawn fan-out child");
             track_child_group(child.id());
             children.push(child);
