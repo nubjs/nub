@@ -3921,7 +3921,28 @@ fn test_write_classic_lists_what_yarn_looks_up() {
         integrity: String::new(),
         git_hosted: false,
     });
-    let leaf_range = BTreeMap::from([("leaf".to_string(), "^1.0.0".to_string())]);
+    let repo = |commit: &str| {
+        let source = LocalSource::Git(crate::GitSource {
+            url: "https://git.example.com/repo".to_string(),
+            committish: Some("main".to_string()),
+            resolved: commit.repeat(40),
+            integrity: None,
+            subpath: None,
+        });
+        LockedPackage {
+            dep_path: source.dep_path("repo"),
+            local_source: Some(source),
+            ..locked("repo", "1.0.0")
+        }
+    };
+    let repo_edge = |commit: &str| repo(commit).dep_path["repo@".len()..].to_string();
+    let declared = BTreeMap::from([
+        ("leaf".to_string(), "^1.0.0".to_string()),
+        (
+            "repo".to_string(),
+            "git+https://git.example.com/repo#main".to_string(),
+        ),
+    ]);
     let packages = [
         locked("dup", "1.1.0"),
         LockedPackage {
@@ -3937,17 +3958,23 @@ fn test_write_classic_lists_what_yarn_looks_up() {
             dependencies: BTreeMap::from([
                 ("alias".to_string(), "1.0.0".to_string()),
                 ("leaf".to_string(), "1.0.0".to_string()),
+                ("repo".to_string(), repo_edge("1")),
             ]),
-            declared_dependencies: leaf_range.clone(),
+            declared_dependencies: declared.clone(),
             ..locked("parent", "1.0.0")
         },
         LockedPackage {
-            dependencies: BTreeMap::from([("leaf".to_string(), "1.1.0".to_string())]),
-            declared_dependencies: leaf_range,
+            dependencies: BTreeMap::from([
+                ("leaf".to_string(), "1.1.0".to_string()),
+                ("repo".to_string(), repo_edge("2")),
+            ]),
+            declared_dependencies: declared,
             ..locked("second", "1.0.0")
         },
         locked("leaf", "1.0.0"),
         locked("leaf", "1.1.0"),
+        repo("1"),
+        repo("2"),
         LockedPackage {
             local_source: Some(archive),
             ..locked("archive", url)
@@ -4008,12 +4035,24 @@ parent@^1.0.0:
   dependencies:
     alias "npm:real@1.0.0"
     leaf "^1.0.0"
+    repo "git+https://git.example.com/repo#main"
+
+"repo@git+https://git.example.com/repo#<2>":
+  version "1.0.0"
+  resolved "git+https://git.example.com/repo#<2>"
+
+"repo@git+https://git.example.com/repo#main":
+  version "1.0.0"
+  resolved "git+https://git.example.com/repo#<1>"
 
 second@^1.0.0:
   version "1.0.0"
   dependencies:
     leaf "1.1.0"
-"#;
+    repo "git+https://git.example.com/repo#<2>"
+"#
+    .replace("<1>", &"1".repeat(40))
+    .replace("<2>", &"2".repeat(40));
     assert_eq!(entries, expected);
 }
 

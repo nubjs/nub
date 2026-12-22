@@ -1311,6 +1311,7 @@ async fn fill_declared_ranges(
         .collect();
     if !unread.is_empty() {
         tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
             "could not read what {} packages declare, so the converted lockfile lists the exact \
              versions they got, their peers included: {}",
             unread.len(),
@@ -1359,6 +1360,7 @@ async fn fill_integrity_from_registry(
         .collect();
     if !unpinned.is_empty() {
         tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
             "no integrity found for {} packages, so the converted lockfile has none for them: {}",
             unpinned.len(),
             first_few(&unpinned),

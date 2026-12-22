@@ -825,9 +825,13 @@ impl LockedPackage {
     }
 
     /// The range that asks for this very package under [`Self::name`]. An alias names its
-    /// package, since a tool would look the version up under the alias.
+    /// package, since a tool would look the version up under the alias. A repository says
+    /// it is one, since yarn v1 takes an address without `.git` for an archive.
     pub fn exact_range(&self) -> String {
         match (&self.local_source, &self.alias_of) {
+            (Some(source @ LocalSource::Git(git)), _) if git.url.starts_with("http") => {
+                format!("git+{}", source.specifier())
+            }
             (Some(source), _) => source.specifier(),
             (None, Some(real)) => format!("npm:{real}@{}", self.version),
             (None, None) => self.version.clone(),

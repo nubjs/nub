@@ -4117,7 +4117,7 @@ mod unasked_version_tests {
             local_source: source.cloned(),
             ..Default::default()
         };
-        let url = format!("https://github.com/acme/leaf.git#{}", "a".repeat(40));
+        let url = format!("git+https://github.com/acme/leaf.git#{}", "a".repeat(40));
         let project = LocalSource::Link("packages/leaf".into());
         let folder = LocalSource::Link("vendor/leaf".into());
         for (range, locked, expected) in [
