@@ -431,15 +431,24 @@ fn a_runtime_pnpm_recorded_stays_until_its_project_changes_it() {
         assert_eq!(recorded(), both, "{changed:?}");
     }
 
-    // The same version under the range the root names now, and none for `a`.
+    // The same version under the range the root names now, then none for `a`.
     let range = with_node(">=NODE");
     let version = with_node(r#""version":"NODE""#);
     let next = root.replace(&version, &format!(r#""version":"{range}""#));
-    fixture.write("app/package.json", &next);
-    fixture.write("app/packages/a/package.json", &local_package("a", ""));
-    fixture.frozen_refuses();
-    fixture.succeeds("app", &["install"]);
-    assert_eq!(recorded(), [range]);
+    let without = local_package("a", "");
+    for (file, manifest, left) in [
+        (
+            "app/package.json",
+            next,
+            vec![range.clone(), with_node("^NODE")],
+        ),
+        ("app/packages/a/package.json", without, vec![range]),
+    ] {
+        fixture.write(file, &manifest);
+        fixture.frozen_refuses();
+        fixture.succeeds("app", &["install"]);
+        assert_eq!(recorded(), left, "{file}");
+    }
     fixture.succeeds("app", &["install", "--frozen-lockfile"]);
 }
 

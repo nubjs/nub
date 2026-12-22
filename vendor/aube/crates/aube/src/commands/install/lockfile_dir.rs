@@ -117,7 +117,10 @@ pub(super) fn write_lockfile_dir_remapped(
 
 #[cfg(test)]
 mod tests {
-    use super::lockfile_graph_for_write;
+    use super::{
+        lockfile_graph_for_write, parse_lockfile_dir_remapped_with_kind_and_options,
+        write_lockfile_dir_remapped,
+    };
     use std::borrow::Cow;
 
     /// The resolver keeps publish times in `graph.times` whenever
@@ -146,5 +149,36 @@ mod tests {
         let kept = lockfile_graph_for_write(&graph, true);
         assert_eq!(kept.times.len(), 1);
         assert!(matches!(kept, Cow::Borrowed(_)));
+    }
+
+    /// pnpm records a runtime under the project that asks for it, which a lockfile
+    /// kept in another directory keys by its path.
+    #[test]
+    fn a_runtime_pin_moves_with_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        let manifest = r#"{"name":"app","devEngines":{"runtime":{"name":"node","version":"24.4.0","onFail":"download"}}}"#;
+        std::fs::write(app.join("package.json"), manifest).unwrap();
+        let manifest = serde_json::from_str(manifest).unwrap();
+        let path = dir.path().join("pnpm-lock.yaml");
+        let pin = "specifier: runtime:24.4.0\n        version: runtime:24.4.0\n";
+        let lockfile = format!(
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  app:\n    devDependencies:\n      node:\n        {pin}"
+        );
+        std::fs::write(&path, lockfile).unwrap();
+
+        let options = aube_lockfile::ParseOptions::default();
+        let (graph, kind) = parse_lockfile_dir_remapped_with_kind_and_options(
+            dir.path(),
+            "app",
+            &manifest,
+            options,
+        )
+        .unwrap();
+        assert!(graph.runtimes.keys().eq(["."]), "{:?}", graph.runtimes);
+        write_lockfile_dir_remapped(dir.path(), "app", &graph, &manifest, kind, true).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains(pin), "{written}");
     }
 }

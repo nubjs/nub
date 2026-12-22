@@ -508,46 +508,8 @@ fn lockfile_write_is_noop(
     // (the engine taint it would gate is computed with `engine: None`),
     // so a trivial policy is correct here.
     let no_build = |_: &LockedPackage| false;
-    // Fold each graph's OWN patch config into its identity so a newly
-    // patched graph never hashes equal to the unpatched lockfile already
-    // on disk. Without this the guard suppresses the very write that
-    // would record `patchedDependencies` + `(patch_hash=…)`, leaving
-    // real pnpm to reject the frozen install (ERR_PNPM_LOCKFILE_CONFIG_MISMATCH)
-    // and aube itself to frozen-fail its own lock (patch drift). Each
-    // closure reads from its source graph's `patched_dependency_hashes`
-    // (selector `name@version` → sha256 hex), matching how the link /
-    // materialize paths derive their patch fingerprints.
-    // The declared keys carried into `patched_dependency_hashes` may be
-    // ranges / `*` / bare names (and an npm-aliased package matches under
-    // the registry name it shadows), so each graph is folded through
-    // `resolve_patched_by_version` — the one rule the linker, writer, and
-    // drift check share — rather than a direct `name@version` lookup or a
-    // second copy of the matching logic here. The result is keyed by
-    // `spec_key()`, which is exactly what the hasher hands the closure.
-    // An unresolvable set (invalid range, or a per-package conflict)
-    // means the graph is unwritable as-is — return `false` (treat as NOT
-    // equivalent) so the caller proceeds to the real write, which
-    // surfaces the branded error rather than silently suppressing it.
-    let Ok(graph_patches) = crate::patch_groups::resolve_patched_by_version(
-        &graph.patched_dependency_hashes,
-        &graph.packages,
-    ) else {
-        return false;
-    };
-    let Ok(existing_patches) = crate::patch_groups::resolve_patched_by_version(
-        &existing.patched_dependency_hashes,
-        &existing.packages,
-    ) else {
-        return false;
-    };
-    let graph_patch = |name: &str, version: &str| -> Option<String> {
-        graph_patches.get(&format!("{name}@{version}")).cloned()
-    };
-    let existing_patch = |name: &str, version: &str| -> Option<String> {
-        existing_patches.get(&format!("{name}@{version}")).cloned()
-    };
-    crate::graph_hash::graph_identity_hash_with_patches(graph, &no_build, &graph_patch)
-        == crate::graph_hash::graph_identity_hash_with_patches(existing, &no_build, &existing_patch)
+    crate::graph_hash::graph_identity_hash(graph, &no_build)
+        == crate::graph_hash::graph_identity_hash(existing, &no_build)
 }
 
 /// Whether `a` and `b` record the same config in a `kind` lockfile.
@@ -1348,6 +1310,40 @@ mod tests {
                     assert!(!noop(after), "{kind:?}, change {index}");
                 }
             }
+        }
+        // `bun.lock` holds a patch's path and not its hash.
+        let mut patched = without.clone();
+        patched.packages.insert(
+            "foo@1.0.0".into(),
+            LockedPackage {
+                name: "foo".into(),
+                version: "1.0.0".into(),
+                dep_path: "foo@1.0.0".into(),
+                ..LockedPackage::default()
+            },
+        );
+        let own = patched.importers.get_mut(".").unwrap();
+        own.push(DirectDep {
+            name: "foo".into(),
+            dep_path: "foo@1.0.0".into(),
+            dep_type: DepType::Production,
+            specifier: Some("^1.0.0".into()),
+        });
+        patch_file(&mut patched);
+        let hashes = &mut patched.patched_dependency_hashes;
+        hashes.insert("foo@1.0.0".into(), "a".repeat(64));
+        let depends = serde_json::json!({"name": "p", "dependencies": {"foo": "^1.0.0"}});
+        let depends: aube_manifest::PackageJson = serde_json::from_value(depends).unwrap();
+        for (kind, same) in [(LockfileKind::Bun, true), (LockfileKind::Pnpm, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = super::rewrite_lockfile_as(dir.path(), &patched, &depends, kind).unwrap();
+            let existing = parsed(&path, kind);
+            assert!(super::lockfile_write_is_noop(&existing, kind, &patched));
+            let mut edited = patched.clone();
+            let hashes = &mut edited.patched_dependency_hashes;
+            hashes.insert("foo@1.0.0".into(), "b".repeat(64));
+            let noop = super::lockfile_write_is_noop(&existing, kind, &edited);
+            assert_eq!(noop, same, "{kind:?} with another patch in the same file");
         }
         // npm's format records none of it, so the file is left alone.
         let dir = tempfile::tempdir().unwrap();

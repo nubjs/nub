@@ -567,9 +567,9 @@ pub fn write(
         .map(|(segs, entry)| (segs.join("/"), entry))
         .collect();
 
-    // Echo back the parsed `configVersion` (default 1 for older v1.1
-    // lockfiles that predate the field) so a bun-bumped value round-
-    // trips instead of silently downgrading on re-emit.
+    // Echo back the parsed `configVersion` so a bun-bumped value round-
+    // trips instead of silently downgrading on re-emit. A lockfile written
+    // for the first time gets Bun's current one.
     let config_version = graph.bun_config_version.unwrap_or(1);
 
     // Collect top-level blocks bun understands natively. Overrides /
@@ -781,6 +781,14 @@ fn format_bun_lockfile(
                     }
                 }
                 out.push_str("  },\n");
+            }
+            // Bun writes this list a name per line.
+            serde_json::Value::Array(names) if k == "trustedDependencies" && !names.is_empty() => {
+                out.push_str(&format!("  {key_str}: [\n"));
+                for name in names {
+                    out.push_str(&format!("    {},\n", inline_json(name, 0)));
+                }
+                out.push_str("  ],\n");
             }
             serde_json::Value::Object(map) if !map.is_empty() => {
                 out.push_str(&format!("  {key_str}: {{\n"));
