@@ -1,5 +1,5 @@
 //! Where npm's nested overrides reach into a workspace.
-use crate::{LocalSource, LockfileGraph};
+use crate::{LocalSource, LockfileGraph, SectionPrecedence, declared_dependencies};
 use aube_manifest::PackageJson;
 use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
 use aube_util::path::{normalize_dep_path, normalize_lexical};
@@ -80,11 +80,12 @@ pub fn project_blocks(
     rules: &[OverrideRule],
     selection: OverrideSelection,
     projects: Projects<'_>,
+    precedence: SectionPrecedence,
 ) -> BTreeMap<String, Blocks> {
     if rules.iter().all(|rule| rule.block.is_empty()) {
         return BTreeMap::new();
     }
-    let linked = linked_directories(projects);
+    let linked = linked_directories(projects, precedence);
     let Projects {
         root, manifests, ..
     } = projects;
@@ -114,7 +115,7 @@ pub fn project_blocks(
     while let Some(project) = changed.pop() {
         let above = blocks.get(project).cloned().unwrap_or_default();
         let manifest = projects[project];
-        for (name, declared) in dependencies(manifest) {
+        for (name, declared) in dependencies(manifest, precedence) {
             let dir = directory(root, project, declared);
             let target = match (dir, parse_workspace_spec(declared)) {
                 (Some(dir), _) => projects
@@ -151,14 +152,17 @@ pub fn project_blocks(
 
 /// The directories inside the workspace that `projects` link to and that are none of
 /// them, and those that they link to in turn, by path as from [`directory`].
-fn linked_directories(projects: Projects<'_>) -> Vec<(String, PackageJson)> {
+fn linked_directories(
+    projects: Projects<'_>,
+    precedence: SectionPrecedence,
+) -> Vec<(String, PackageJson)> {
     let Projects {
         root,
         manifests,
         read,
     } = projects;
     let links = |project: &str, manifest: &PackageJson| -> Vec<String> {
-        dependencies(manifest)
+        dependencies(manifest, precedence)
             .filter_map(|(_, spec)| directory(root, project, spec))
             .collect()
     };
@@ -181,12 +185,14 @@ fn linked_directories(projects: Projects<'_>) -> Vec<(String, PackageJson)> {
     linked
 }
 
-fn dependencies(manifest: &PackageJson) -> impl Iterator<Item = (&String, &String)> {
-    manifest
-        .dependencies
-        .iter()
-        .chain(&manifest.dev_dependencies)
-        .chain(&manifest.optional_dependencies)
+/// What `manifest` declares, a name in several sections once.
+fn dependencies(
+    manifest: &PackageJson,
+    precedence: SectionPrecedence,
+) -> impl Iterator<Item = (&String, &String)> {
+    static IGNORED: BTreeSet<String> = BTreeSet::new();
+    declared_dependencies(manifest, &IGNORED, precedence, |_| false)
+        .map(|(name, spec, _)| (name, spec))
 }
 
 /// The directory `spec` names in place of a package: from the workspace root, or
@@ -249,7 +255,11 @@ mod tests {
             };
             (name.to_string(), manifest)
         };
+        let (path, mut twice) = project("twice", &[("inner", "file:../inner")]);
+        let optional = ("inner".to_string(), "file:../gone".to_string());
+        twice.optional_dependencies.extend([optional]);
         let manifests = [
+            (path, twice),
             project("outer", &[("middle", "workspace:*")]),
             project("middle", &[("inner", "^1.0.0"), ("released", "^2.0.0")]),
             project("inner", &[("outer", "1.0.0")]),
@@ -275,7 +285,12 @@ mod tests {
                 manifests: &manifests,
                 read: &read,
             };
-            let blocks = project_blocks(&rules, OverrideSelection::NPM, projects);
+            let blocks = project_blocks(
+                &rules,
+                OverrideSelection::NPM,
+                projects,
+                SectionPrecedence::Npm,
+            );
             let applies = |path: &str| {
                 let above = Above {
                     parents: &[],
@@ -295,6 +310,7 @@ mod tests {
         assert_eq!(holds_in(&[("released>**>leaf", "2")]), ["released"]);
         assert_eq!(holds_in(&[("apart>**>leaf", "2")]), ["apart"]);
         assert_eq!(holds_in(&[("beyond>**>leaf", "2")]), ["beyond"]);
+        assert_eq!(holds_in(&[("twice>**>leaf", "2")]), ["twice"]);
         for parent in ["aliased", "renamed", "beside", "through", "in_full"] {
             let key = format!("{parent}>**>leaf");
             assert_eq!(holds_in(&[(&key, "2")]), [&linked[..], &[parent]].concat());

@@ -195,7 +195,12 @@ impl Resolver {
             manifests: &manifests,
             read: self.linked_manifest_reader(),
         };
-        aube_lockfile::project_blocks(&self.override_rules, self.override_selection, projects)
+        aube_lockfile::project_blocks(
+            &self.override_rules,
+            self.override_selection,
+            projects,
+            self.section_precedence,
+        )
     }
 
     /// The overrides a lockfile records: pnpm stores catalog-expanded values in

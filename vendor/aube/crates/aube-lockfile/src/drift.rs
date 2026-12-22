@@ -122,6 +122,7 @@ impl LockfileGraph {
                 &aube_util::overrides::compile(&effective),
                 aube_util::engine_context().override_selections[0],
                 projects,
+                SectionPrecedence::Npm,
             ),
             ..Default::default()
         };
@@ -329,6 +330,7 @@ impl LockfileGraph {
                 &aube_util::overrides::compile(&effective_overrides),
                 aube_util::engine_context().override_selections[0],
                 projects,
+                kind.map(SectionPrecedence::of).unwrap_or_default(),
             ),
         };
         for (importer_path, manifest) in manifests {
