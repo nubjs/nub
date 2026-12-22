@@ -2149,6 +2149,11 @@ button.dk-pages-item {
   transition: transform 140ms ease, opacity 120ms ease;
 }
 
+/* Beside a chip the chevron takes no free space of its own, so the chip stays flush against it. */
+.dk-pages-item[data-dk-expandable]:has(> .dk-pages-chip)::after {
+  margin-inline-start: 0.125rem;
+}
+
 .dk-pages-item[data-dk-expandable]:hover::after,
 .dk-pages-item[data-dk-expandable][aria-current='page']::after,
 .dk-pages-item[data-dk-expanded]::after {
@@ -2207,6 +2212,10 @@ button.dk-pages-item {
   cursor: pointer;
 }
 
+.dk-pages-menu > svg {
+  flex: none;
+}
+
 .dk-pages-menu > span {
   overflow: hidden;
   white-space: nowrap;
@@ -2219,11 +2228,17 @@ button.dk-pages-item {
   }
 }
 
-/* A page with no headings has no strip of its own, so the button is the whole strip. */
+/* A page with no headings has no strip of its own, so the button is the whole strip.
+   When the TOC popover strip is present, its own bottom border spans the full row, so suppress
+   the menu button's bottom border color to avoid doubling the hairline. */
 @media (max-width: 63.99rem) {
   #nd-docs-layout[data-dk-pages]:not(:has([data-toc-popover])) .dk-pages-menu {
     width: 100%;
     border-inline-end: 0;
+  }
+
+  #nd-docs-layout[data-dk-pages]:has([data-toc-popover]) .dk-pages-menu {
+    border-block-end-color: transparent;
   }
 
   #nd-docs-layout[data-dk-pages] [data-toc-popover-trigger] {
@@ -3116,7 +3131,7 @@ html:has(.dk-search[open]) {
 
   #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc .overflow-auto a {
     font-size: 0.8125rem;
-    line-height: 1.38;
+    line-height: 1.125rem;
   }
 
   #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-page {
@@ -3190,7 +3205,7 @@ html:has(.dk-search[open]) {
 
   #nd-docs-layout[data-dk-pages] #nd-toc .overflow-auto a {
     font-size: 0.8125rem;
-    line-height: 1.38;
+    line-height: 1.125rem;
   }
 }
 

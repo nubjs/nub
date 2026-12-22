@@ -1,7 +1,7 @@
 {
   "from": "/Users/colin/Documents/darjeeling",
-  "commit": "5825726",
-  "source": "6ff6bb9e86ae0c2caccbd45d965da1999b7ac808fb9824aa504f430810748cf2",
+  "commit": "5961234",
+  "source": "4079295ee91483f21b9c63157b088ef6431e3b1de1701d09d888b98475c965b0",
   "files": {
     ".gitignore": "1d50fec85be0c6747c1286692aad64c8ddcc9e74e8368d7f5989cfa49d47359c",
     "LICENSE": "c4a29d986bb728a959358e18d51de924920ef876b7c91f471fe0efbf6ae76ad4",
@@ -194,7 +194,7 @@
     "dist/site.js": "29303944728db27f30d2921748a1230cfc1983201e63ce701739834915e53905",
     "dist/source.d.ts": "6c426efaf20685c4bbbaad188e9cfe9752b4544bec859c1385be66289e15312d",
     "dist/source.js": "a3cc2f2ddb5d365e72ee85afa4ae9710974c331c87e20d0ec186f33fbff6073a",
-    "dist/style.css": "4327ac4c17d74825a615462ec5b7344c18afcbea662695ef9935cf366c8d55a9",
+    "dist/style.css": "37bcb7c0cadef1ff8ee340d35a0397be0d335a742cad66b817c1d24f8bda2b04",
     "dist/twoslash.css": "ab8d298a702c1ba76bbfb6089e7a1abc021614c28a45efabd2d5c3f9a94d71cb",
     "dist/typography.d.ts": "e9cfea8ec302a89c59dd7e5ffb59f246520c9f73e18b6ffe3cc7d1c766fa18e8",
     "dist/typography.js": "a2828de3963db4e5bf0b7f8267c55a01966014d17d99006ebba277fefa610208",
