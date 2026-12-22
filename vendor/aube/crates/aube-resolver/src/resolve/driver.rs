@@ -3289,7 +3289,7 @@ impl<'a> ResolveDriver<'a> {
             && locked_pkg.local_source.is_none()
             && !locked_pkg.in_bundle
         {
-            task.range = version;
+            task.look_up_locked(locked_pkg);
             return Ok(false);
         }
         let dep_path = dep_path_for(&task.name, &version);
@@ -3304,7 +3304,7 @@ impl<'a> ResolveDriver<'a> {
         let Some(edges) = self.reused_edges(locked_pkg, above) else {
             // Only the packument has the ranges behind these edges. Go back to
             // it, keeping this version.
-            task.range = version;
+            task.look_up_locked(locked_pkg);
             return Ok(false);
         };
 

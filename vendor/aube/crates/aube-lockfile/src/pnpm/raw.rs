@@ -136,8 +136,11 @@ pub(super) fn parse_raw_lockfile_serde(
         }
     }
     match (best, first_err) {
-        (Some((_, raw)), _) => Ok(raw),
-        (None, Some(e)) => Err(e),
+        // Also when an earlier document parsed: pnpm 11+ leads with an env
+        // document, and taking that one for the project's would drop every
+        // dependency of a project document Git left conflicted.
+        (_, Some(e)) => Err(e),
+        (Some((_, raw)), None) => Ok(raw),
         // No documents at all — defer to the single-doc parser so the
         // error surface matches what callers saw before.
         (None, None) => yaml_serde::from_str(content),

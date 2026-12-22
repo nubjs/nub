@@ -453,6 +453,8 @@ pub(super) struct SelectLockfileInput<'a> {
     pub ws_config: &'a aube_manifest::workspace::WorkspaceConfig,
     pub workspace_catalogs: &'a crate::commands::CatalogMap,
     pub is_workspace_project: bool,
+    /// The format a project without a lockfile gets.
+    pub write_kind: LockfileKind,
     pub lockfile_pre_parse: Option<&'a (LockfileGraph, LockfileKind)>,
     /// See [`PreParsedLockfile::conflicted`].
     pub lockfile_conflicted: bool,
@@ -847,6 +849,7 @@ fn select_lockfile(
         ws_config,
         workspace_catalogs,
         is_workspace_project,
+        write_kind,
         lockfile_pre_parse,
         lockfile_conflicted,
         revalidate_release_policy,
@@ -885,28 +888,29 @@ fn select_lockfile(
         }
         FrozenMode::Frozen => {
             // Use the lockfile, but error out on any drift across all workspace importers.
-            let parsed = match parse_lockfile_dir_remapped_with_kind_and_options(
+            let mut parsed = parse_lockfile_dir_remapped_with_kind_and_options(
                 lockfile_dir,
                 lockfile_importer_key,
                 manifest,
                 parse_options,
-            ) {
-                Ok((mut graph, kind)) => {
-                    if member_lockfiles
-                        && let Some(reason) = super::workspace::merge_member_lockfile_graphs(
-                            cwd, &mut graph, manifests,
-                        )
-                    {
-                        return Err(miette!(
-                            code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
-                            "lockfile is out of date: {reason}\n\
-                             help: run without --frozen-lockfile to update the lockfile"
-                        ));
-                    }
-                    Ok((graph, kind))
+            );
+            if member_lockfiles && matches!(parsed, Ok(_) | Err(aube_lockfile::Error::NotFound(_)))
+            {
+                let (folded, mismatch) = super::workspace::fold_member_lockfiles(
+                    parsed.ok(),
+                    write_kind,
+                    cwd,
+                    manifests,
+                );
+                if let Some(reason) = mismatch {
+                    return Err(miette!(
+                        code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+                        "lockfile is out of date: {reason}\n\
+                         help: run without --frozen-lockfile to update the lockfile"
+                    ));
                 }
-                Err(e) => Err(e),
-            };
+                parsed = folded.ok_or_else(|| aube_lockfile::Error::NotFound(cwd.to_path_buf()));
+            }
             if let Ok((ref graph, kind)) = parsed {
                 if let DriftStatus::Stale { reason } =
                     graph.check_catalogs_drift(workspace_catalogs)

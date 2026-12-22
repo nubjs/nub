@@ -401,6 +401,16 @@ impl ResolveTask {
         self.real_name.clone().filter(|real| *real != self.name)
     }
 
+    /// Sends the task to the registry for the version `locked` has. An edge
+    /// reused from a lockfile carries only the alias, and the real name stands
+    /// in the package entry.
+    fn look_up_locked(&mut self, locked: &aube_lockfile::LockedPackage) {
+        self.range = locked.version.clone();
+        if locked.alias_of.is_some() {
+            self.real_name = locked.alias_of.clone();
+        }
+    }
+
     fn lockfile_specifier(&self) -> Option<String> {
         self.lockfile_override_specifier
             .clone()

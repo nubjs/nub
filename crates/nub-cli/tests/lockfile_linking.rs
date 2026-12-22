@@ -44,7 +44,8 @@ struct Package {
 }
 
 fn split(spec: &str) -> (&str, &str) {
-    spec.rsplit_once('@').unwrap()
+    let at = spec.find("@npm:").or_else(|| spec.rfind('@')).unwrap();
+    (&spec[..at], &spec[at + 1..])
 }
 
 fn ranges(specs: &[&str]) -> Map<String, Value> {
@@ -2940,19 +2941,25 @@ fn a_conflicted_lockfile_keeps_what_both_sides_lock() {
         let (_, ours) = registry.locked_behind(file, manager, &["direct", "left"]);
         let (project, theirs) = registry.locked_behind(file, manager, &["direct", "right"]);
         project.depend(manager, &["direct", "left", "right"]);
-        project.write(
-            file,
-            &format!("<<<<<<< HEAD\n{ours}=======\n{theirs}>>>>>>> theirs\n"),
-        );
-        project.nub(&["install", "--prefer-frozen-lockfile"]);
-        for (name, loaded) in [
-            ("direct", "1.0.0,1.0.0"),
-            ("left", "1.0.0"),
-            ("right", "1.0.0"),
-        ] {
-            assert_eq!(project.load(name), loaded, "{file}: {name}");
+        let conflict = format!("<<<<<<< HEAD\n{ours}=======\n{theirs}>>>>>>> theirs\n");
+        // pnpm 11 and later lead with a document of their own, which stays whole.
+        let led = (file == "pnpm-lock.yaml").then(|| {
+            let env = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    packageManagerDependencies: {}\n";
+            format!("---\n{env}\n---\n{conflict}")
+        });
+        for conflicted in [conflict].into_iter().chain(led) {
+            project.write(file, &conflicted);
+            project.nub(&["install", "--prefer-frozen-lockfile"]);
+            for (name, loaded) in [
+                ("direct", "1.0.0,1.0.0"),
+                ("left", "1.0.0"),
+                ("right", "1.0.0"),
+            ] {
+                assert_eq!(project.load(name), loaded, "{file}: {name}");
+            }
+            assert!(!project.read(file).contains("<<<<<<<"), "{file}");
+            project.nub(&["install", "--frozen-lockfile"]);
         }
-        project.nub(&["install", "--frozen-lockfile"]);
     }
 }
 
@@ -2960,7 +2967,27 @@ fn a_conflicted_lockfile_keeps_what_both_sides_lock() {
 /// which is what the message about such an entry says these flags do.
 #[test]
 fn a_missing_integrity_is_filled_in_at_the_locked_version() {
-    let registry = two_releases_of_each();
+    let user = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        user(
+            "direct@1.0.0",
+            &["deep@^1.0.0"],
+            "module.exports = require('deep')",
+        ),
+        // The registry has no `renamed`.
+        user(
+            "alias@1.0.0",
+            &["renamed@npm:deep@^1.0.0"],
+            "module.exports = require('renamed')",
+        ),
+        user("deep@1.0.0", &[], "module.exports = '1.0.0'"),
+        user("deep@1.1.0", &[], "module.exports = '1.1.0'"),
+    ]);
     let integrity = &registry.integrity["deep@1.0.0"];
     for (file, entry) in [
         ("nub.lock", format!("integrity: {integrity}")),
@@ -2971,17 +2998,54 @@ fn a_missing_integrity_is_filled_in_at_the_locked_version() {
         ),
     ] {
         let manager = FORMATS.iter().find(|(name, _)| *name == file).unwrap().1;
-        let (project, lockfile) = registry.locked_behind(file, manager, &["direct"]);
-        assert!(lockfile.contains(&entry), "{file}:\n{lockfile}");
-        let without = match file {
-            "package-lock.json" => "\"license\": \"MIT\"".to_string(),
-            _ => format!("tarball: {}deep/-/deep-1.0.0.tgz", registry.url),
-        };
-        project.write(file, &lockfile.replace(&entry, &without));
-        project.nub(&["install", "--no-frozen-lockfile"]);
-        assert_eq!(project.load("direct"), "1.0.0,1.0.0", "{file}");
-        assert!(project.read(file).contains(&entry), "{file}");
+        for user in ["direct", "alias"] {
+            let (project, lockfile) = registry.locked_behind(file, manager, &[user]);
+            assert!(lockfile.contains(&entry), "{file}:\n{lockfile}");
+            let without = match file {
+                "package-lock.json" => "\"license\": \"MIT\"".to_string(),
+                _ => format!("tarball: {}deep/-/deep-1.0.0.tgz", registry.url),
+            };
+            project.write(file, &lockfile.replace(&entry, &without));
+            project.nub(&["install", "--no-frozen-lockfile"]);
+            assert_eq!(project.load(user), "1.0.0", "{file} {user}");
+            assert!(project.read(file).contains(&entry), "{file} {user}");
+        }
     }
+}
+
+/// With a lockfile per project, a root that is no project has none, and its
+/// members keep theirs.
+#[test]
+fn members_of_a_root_without_a_manifest_keep_their_locked_versions() {
+    let registry = two_releases_of_each();
+    let file = "pnpm-lock.yaml";
+    let (locked, lockfile) = registry.locked_behind(file, "pnpm@10.34.9", &["direct"]);
+    let project = registry.project();
+    let settings = "packages: [\"packages/*\"]\nsharedWorkspaceLockfile: false\n";
+    project.write("pnpm-workspace.yaml", settings);
+    std::fs::create_dir_all(project.dir.join("packages/app")).unwrap();
+    project.write("packages/app/package.json", &locked.read("package.json"));
+    project.write("packages/app/pnpm-lock.yaml", &lockfile);
+    project.write(
+        "packages/app/index.js",
+        "module.exports = require('direct');",
+    );
+    for flag in [
+        "--no-frozen-lockfile",
+        "--prefer-frozen-lockfile",
+        "--frozen-lockfile",
+    ] {
+        project.nub(&["install", flag]);
+        assert_eq!(project.load("./packages/app"), "1.0.0,1.0.0", "{flag}");
+        assert_eq!(
+            project.read("packages/app/pnpm-lock.yaml"),
+            lockfile,
+            "{flag}"
+        );
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    }
+    std::fs::remove_file(project.dir.join("packages/app/pnpm-lock.yaml")).unwrap();
+    project.nub_fails(&["install", "--frozen-lockfile"]);
 }
 
 /// `dedupe --check` passes on a lockfile the package manager just wrote, as its

@@ -169,7 +169,7 @@ use startup::{
 };
 use summary::print_already_up_to_date;
 use workspace::{
-    discover_workspace_plan, filter_graph_to_importers, merge_member_lockfile_graphs,
+    discover_workspace_plan, filter_graph_to_importers, fold_member_lockfiles,
     per_project_write_selection, project_hook_importers, workspace_selection_importers,
     write_per_project_lockfiles,
 };
@@ -1190,13 +1190,12 @@ async fn run_inner(
     // every member manifest, so each install re-resolved the members from
     // scratch and dropped their locked versions.
     let member_lockfiles = !shared_workspace_lockfile && has_workspace;
-    let lockfile_pre_parse = lockfile_pre_parse.map(|(mut graph, kind)| {
-        if member_lockfiles {
-            // A member left out for a config mismatch keeps the graph stale.
-            let _ = merge_member_lockfile_graphs(&cwd, &mut graph, &manifests);
-        }
-        (graph, kind)
-    });
+    let lockfile_pre_parse = if member_lockfiles && reads_lockfile {
+        // A member left out for a config mismatch keeps the graph stale.
+        fold_member_lockfiles(lockfile_pre_parse, write_kind, &cwd, &manifests).0
+    } else {
+        lockfile_pre_parse
+    };
     // An embedder may require active release-age policy to be re-applied when
     // this install has already missed the unchanged-tree fast path. Prefer mode
     // then takes a fresh-metadata resolver path; explicit Frozen remains
@@ -1321,6 +1320,7 @@ async fn run_inner(
                 ws_config: &ws_config_shared,
                 workspace_catalogs: &workspace_catalogs,
                 is_workspace_project,
+                write_kind,
                 lockfile_pre_parse: lockfile_pre_parse.as_ref(),
                 lockfile_conflicted,
                 revalidate_release_policy,
@@ -1590,6 +1590,7 @@ async fn run_inner(
         ws_config: &ws_config_shared,
         workspace_catalogs: &workspace_catalogs,
         is_workspace_project,
+        write_kind,
         lockfile_pre_parse: lockfile_pre_parse.as_ref(),
         lockfile_conflicted,
         revalidate_release_policy,
