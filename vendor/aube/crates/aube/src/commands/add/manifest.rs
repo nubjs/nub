@@ -1,5 +1,5 @@
 use super::AddArgs;
-use super::spec::{ParsedPkgSpec, parse_pkg_spec};
+use super::spec::{ParsedPkgSpec, parse_pkg_spec, parse_pkg_spec_with};
 use crate::commands::catalogs::{
     CatalogRewrite, CatalogUpsert, decide_add_rewrite, range_compatible,
 };
@@ -278,10 +278,13 @@ pub(super) async fn update_manifest_for_add(
     // Parse all specs and fetch packuments concurrently.
     let client =
         std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(opts.network_mode));
+    let lockfile_kind =
+        crate::commands::lockfile_kind_for_write(&crate::commands::lockfile_project_dir(cwd))?;
+    let links_directories = crate::commands::install::links_bare_directories(Some(lockfile_kind));
     let mut parsed: Vec<_> = packages
         .iter()
         .map(|s| {
-            let mut spec = parse_pkg_spec(s)?;
+            let mut spec = parse_pkg_spec_with(s, links_directories)?;
             // Replace the implicit default tag with the configured one
             // so that `aube add lodash` respects `tag=next` in .npmrc.
             // Only applies when the user didn't write an explicit version

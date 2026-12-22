@@ -71,6 +71,17 @@ pub fn is_path_spec(spec: &str) -> bool {
     }
 }
 
+/// The protocol a bare path stands for. A tarball is always `file:`. A directory
+/// is `link:` to pnpm, which `links_directories` says, and `file:` to npm, Yarn
+/// and Bun.
+pub fn path_protocol(path: &str, links_directories: bool) -> &'static str {
+    if links_directories && !is_tarball_name(path) {
+        "link:"
+    } else {
+        "file:"
+    }
+}
+
 pub fn is_tarball_name(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     [".tgz", ".tar.gz", ".tar"]

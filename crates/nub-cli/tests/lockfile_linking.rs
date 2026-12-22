@@ -2234,6 +2234,7 @@ fn a_bare_path_is_installed_from_disk() {
             ("deep", "vendor/deep/lib"),
             ("packed", "packed"),
             ("protocol", "protocol"),
+            ("home", "../home/lib"),
         ] {
             let source = project.dir.join(dir);
             std::fs::create_dir_all(&source).unwrap();
@@ -2253,6 +2254,7 @@ fn a_bare_path_is_installed_from_disk() {
             ("deep", "vendor/deep/lib"),
             ("packed", "packed.tgz"),
             ("protocol", "file:./protocol"),
+            ("home", "~/lib"),
         ];
         let mut manifest = json!({
             "name": "app", "version": "1.0.0", "private": true,
@@ -2278,6 +2280,7 @@ fn a_bare_path_is_installed_from_disk() {
         installed("install");
         let locked = read(file);
         assert!(locked.contains(lib), "{file}:\n{locked}");
+        assert!(locked.contains("../home/lib"), "{file}:\n{locked}");
         for command in [
             &["install", "--frozen-lockfile"][..],
             &["add", "other"],
@@ -2287,6 +2290,12 @@ fn a_bare_path_is_installed_from_disk() {
             project.nub(command);
             installed(&command.join(" "));
         }
+        // `add` saves a folder as the project's package manager reads one.
+        project.nub(&["add", "added@vendor/deep/lib"]);
+        let declared: Value = serde_json::from_str(&read("package.json")).unwrap();
+        let protocol = if lib == "link:" { lib } else { "file:" };
+        let saved = format!("{protocol}vendor/deep/lib");
+        assert_eq!(declared["dependencies"]["added"], saved, "{file}");
         let outdated = project.run(&["outdated"]);
         let stderr = String::from_utf8_lossy(&outdated.stderr);
         assert!(!stderr.contains("not found"), "{file}: {stderr}");

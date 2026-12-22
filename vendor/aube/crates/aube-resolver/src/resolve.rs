@@ -107,8 +107,7 @@ impl Resolver {
         if !aube_util::pkg::is_path_spec(&spec) || aube_lockfile::parse_git_spec(&spec).is_some() {
             return spec;
         }
-        let link = self.linked_paths && !aube_util::pkg::is_tarball_name(&spec);
-        format!("{}:{spec}", if link { "link" } else { "file" })
+        aube_util::pkg::path_protocol(&spec, self.linked_paths).to_string() + &spec
     }
 
     /// Is `(name, range)` safe to speculatively prefetch against the

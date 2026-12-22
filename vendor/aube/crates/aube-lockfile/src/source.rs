@@ -389,7 +389,11 @@ impl LocalSource {
             let r = spec.strip_prefix("exec:")?;
             return Some(LocalSource::Exec(PathBuf::from(r)));
         };
-        let rel = PathBuf::from(rest);
+        let mut rel = aube_util::path::expand_home(rest)?;
+        // npm and pnpm record a path under the home directory from the project.
+        if rest.starts_with('~') && rel.is_absolute() && project_root.is_absolute() {
+            rel = pathdiff::diff_paths(&rel, project_root).unwrap_or(rel);
+        }
         let abs = project_root.join(&rel);
         if kind == "link" {
             return Some(LocalSource::Link(rel));

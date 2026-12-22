@@ -11,6 +11,13 @@ pub(crate) fn links_file_directories(kind: Option<LockfileKind>) -> bool {
     matches!(kind, Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap))
 }
 
+/// Whether the package manager of `kind` reads a directory given as a bare path
+/// as `link:`, as pnpm does, and not as `file:`.
+pub(crate) fn links_bare_directories(kind: Option<LockfileKind>) -> bool {
+    use LockfileKind::{Bun, Npm, NpmShrinkwrap, Yarn, YarnBerry};
+    !matches!(kind, Some(Npm | NpmShrinkwrap | Yarn | YarnBerry | Bun))
+}
+
 /// Curated manifest repairs shipped by Yarn and pnpm for standalone aube.
 ///
 /// Keep these out of `packageExtensionsChecksum`: updates to bundled
@@ -1506,16 +1513,7 @@ pub(crate) fn configure_resolver(
         .with_dependency_policy(dependency_policy)
         .with_git_shallow_hosts(git_shallow_hosts)
         .with_npm_links(links_file_directories(target_lockfile_kind))
-        .with_linked_paths(!matches!(
-            target_lockfile_kind,
-            Some(
-                LockfileKind::Npm
-                    | LockfileKind::NpmShrinkwrap
-                    | LockfileKind::Yarn
-                    | LockfileKind::YarnBerry
-                    | LockfileKind::Bun
-            )
-        ))
+        .with_linked_paths(links_bare_directories(target_lockfile_kind))
         .with_highest_locked_version(
             target_lockfile_kind
                 .is_some_and(aube_lockfile::LockfileKind::reuses_highest_locked_version),

@@ -67,7 +67,19 @@ pub(super) struct ParsedPkgSpec {
 ///   manifest key derived from the path basename (alias overrides)
 /// - `my-alias@file:./pkg`, `my-alias@link:../sibling` → local with
 ///   alias: manifest key is `my-alias`, spec written verbatim
+///
+/// [`parse_pkg_spec_with`] for a caller that does not save the spec, or whose
+/// package manager links directories.
 pub(super) fn parse_pkg_spec(spec: &str) -> miette::Result<ParsedPkgSpec> {
+    parse_pkg_spec_with(spec, true)
+}
+
+/// Parse `spec`, reading a bare path as [`aube_util::pkg::path_protocol`] does
+/// under `links_directories`.
+pub(super) fn parse_pkg_spec_with(
+    spec: &str,
+    links_directories: bool,
+) -> miette::Result<ParsedPkgSpec> {
     // Git specs route through their own branch — packument fetch is
     // skipped and the verbatim spec is written to `package.json`.
     // Try the full string first so explicit URL forms shadow the
@@ -89,7 +101,7 @@ pub(super) fn parse_pkg_spec(spec: &str) -> miette::Result<ParsedPkgSpec> {
             return parse_git_pkg_spec(rest, Some(alias.to_string()));
         }
         if is_local_path_spec(rest) {
-            return parse_local_pkg_spec(rest, Some(alias.to_string()));
+            return parse_local_pkg_spec(rest, Some(alias.to_string()), links_directories);
         }
     }
     // Local path specs use the same skip-packument routing. The alias goes
@@ -97,10 +109,10 @@ pub(super) fn parse_pkg_spec(spec: &str) -> miette::Result<ParsedPkgSpec> {
     if let Some((alias, rest)) = split_local_alias(spec)
         && is_local_path_spec(rest)
     {
-        return parse_local_pkg_spec(rest, Some(alias.to_string()));
+        return parse_local_pkg_spec(rest, Some(alias.to_string()), links_directories);
     }
     if is_local_path_spec(spec) {
-        return parse_local_pkg_spec(spec, None);
+        return parse_local_pkg_spec(spec, None, links_directories);
     }
 
     // Handle full alias form: alias@jsr:@scope/name[@range]
@@ -177,39 +189,29 @@ fn is_local_path_spec(spec: &str) -> bool {
 }
 
 /// Expand a leading `~/` (or `~\`) to the user's home directory.
-/// Returns the input unchanged when there's no tilde. Used at parse
-/// time so the verbatim spec written to the manifest is something the
-/// resolver (which has no tilde-expansion of its own) can actually
-/// open. Errors when `$HOME` is unavailable rather than letting the
-/// literal `~` leak into a `cwd`-joined path the resolver can't make
-/// sense of.
+/// Returns the input unchanged when there's no tilde. Errors when
+/// `$HOME` is unavailable rather than letting the literal `~` leak into
+/// a `cwd`-joined path.
 fn expand_tilde(s: &str) -> miette::Result<String> {
-    let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) else {
-        return Ok(s.to_string());
-    };
-    let home = aube_util::env::home_dir().ok_or_else(|| {
+    let path = aube_util::path::expand_home(s).ok_or_else(|| {
         miette!(
             "cannot expand `~/` in `{s}` — $HOME is not set; \
              pass an absolute path or set $HOME"
         )
     })?;
-    Ok(home.join(rest).to_string_lossy().into_owned())
+    Ok(path.to_string_lossy().into_owned())
 }
 
 /// Normalize a bare local-path spec into its `file:` / `link:` form
-/// (pnpm parity: directories default to `link:`, tarballs to `file:`).
+/// (see [`aube_util::pkg::path_protocol`]).
 /// Returns the input unchanged when it already carries an explicit
 /// protocol prefix.
-fn prefix_bare_local_path(spec: &str) -> miette::Result<String> {
+fn prefix_bare_local_path(spec: &str, links_directories: bool) -> miette::Result<String> {
     if spec.starts_with("file:") || spec.starts_with("link:") {
         return Ok(spec.to_string());
     }
     let expanded = expand_tilde(spec)?;
-    let prefix = if aube_util::pkg::is_tarball_name(&expanded) {
-        "file:"
-    } else {
-        "link:"
-    };
+    let prefix = aube_util::pkg::path_protocol(&expanded, links_directories);
     Ok(format!("{prefix}{expanded}"))
 }
 
@@ -299,11 +301,13 @@ fn parse_git_pkg_spec(verbatim: &str, alias: Option<String>) -> miette::Result<P
 /// user typed.
 ///
 /// Bare paths (`./foo`, `/abs/foo`, `~/foo`) are normalized into their
-/// `file:` / `link:` form before being stored — pnpm parity for
-/// `aube add /path/to/lib`. `~/` is expanded eagerly because the
-/// resolver has no tilde handling.
-fn parse_local_pkg_spec(input: &str, alias: Option<String>) -> miette::Result<ParsedPkgSpec> {
-    let verbatim = prefix_bare_local_path(input)?;
+/// `file:` / `link:` form before being stored, with `~/` expanded.
+fn parse_local_pkg_spec(
+    input: &str,
+    alias: Option<String>,
+    links_directories: bool,
+) -> miette::Result<ParsedPkgSpec> {
+    let verbatim = prefix_bare_local_path(input, links_directories)?;
     let path = verbatim
         .strip_prefix("file:")
         .or_else(|| verbatim.strip_prefix("link:"))
@@ -810,8 +814,7 @@ mod tests {
 
     #[test]
     fn test_parse_pkg_spec_bare_tilde_path_expands() {
-        // Resolver has no tilde handling, so the verbatim spec stored
-        // in the manifest must already be absolute. The exact home
+        // The spec stored in the manifest is absolute. The exact home
         // path differs by platform (`/home/…` on Linux,
         // `C:\Users\…` on Windows), and `Path::join` mixes separators
         // (`C:\Users\runneradmin\proj/lib`) — only what matters for
