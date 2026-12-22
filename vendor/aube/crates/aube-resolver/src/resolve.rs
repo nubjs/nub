@@ -254,7 +254,7 @@ impl Resolver {
             dedupe_peers: self.dedupe_peers,
             resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
             peers_suffix_max_length: self.peers_suffix_max_length,
-            pnpm_11_peer_hoisting: self.pnpm_11_peer_hoisting,
+            hoisting: self.peer_hoisting,
         };
 
         // Second pass: temporarily hoist every auto-installed peer to its

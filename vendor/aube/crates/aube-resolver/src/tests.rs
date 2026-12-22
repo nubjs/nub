@@ -9404,9 +9404,9 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
         mk_locked("tools", "1.0.0", &[("typescript", "5.9.3")], &[]),
         mk_locked("typescript", "5.9.3", &[], &[]),
     ];
-    let keys = |pnpm_11_peer_hoisting: bool| {
+    let keys = |hoisting: PeerHoisting| {
         let options = PeerContextOptions {
-            pnpm_11_peer_hoisting,
+            hoisting,
             ..PeerContextOptions::default()
         };
         let graph = root_graph(
@@ -9417,12 +9417,12 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
         let out = apply_peer_contexts(graph, &options).expect("should converge");
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
-    let pnpm11 = keys(true);
+    let pnpm11 = keys(PeerHoisting::Pnpm11);
     assert!(
         pnpm11.contains("debug@4.4.3(supports-color@7.2.0)"),
         "{pnpm11:#?}"
     );
-    let pnpm10 = keys(false);
+    let pnpm10 = keys(PeerHoisting::Pnpm10);
     assert!(pnpm10.contains("debug@4.4.3"), "{pnpm10:#?}");
     assert!(
         pnpm10.contains("lint@1.0.0(typescript@5.9.3)"),
@@ -9455,9 +9455,9 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
         ),
         mk_locked("supports-color", "8.1.1", &[], &[]),
     ];
-    let keys = |pnpm_11_peer_hoisting: bool| {
+    let keys = |hoisting: PeerHoisting| {
         let options = PeerContextOptions {
-            pnpm_11_peer_hoisting,
+            hoisting,
             ..PeerContextOptions::default()
         };
         let graph = root_graph(packages.clone(), &[("debug", "4.4.3"), ("mocha", "10.2.0")]);
@@ -9465,13 +9465,13 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
         let out = apply_peer_contexts(graph, &options).expect("should converge");
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
-    let pnpm10 = keys(false);
+    let pnpm10 = keys(PeerHoisting::Pnpm10);
     assert!(pnpm10.contains("debug@4.4.3"), "{pnpm10:#?}");
     assert!(
         pnpm10.contains("debug@4.3.4(supports-color@8.1.1)"),
         "{pnpm10:#?}"
     );
-    let pnpm11 = keys(true);
+    let pnpm11 = keys(PeerHoisting::Pnpm11);
     assert!(
         pnpm11.contains("debug@4.4.3(supports-color@8.1.1)"),
         "{pnpm11:#?}"
@@ -9519,7 +9519,7 @@ async fn a_meta_only_peer_read_back_from_a_lockfile_stays_unsupplied_for_pnpm_10
         let client = Arc::new(aube_registry::client::RegistryClient::new(
             "http://127.0.0.1:0",
         ));
-        let mut resolver = Resolver::new(client).with_pnpm_11_peer_hoisting(false);
+        let mut resolver = Resolver::new(client).with_peer_hoisting(PeerHoisting::Pnpm10);
         for packument in &packuments {
             resolver
                 .cache
@@ -9647,7 +9647,7 @@ async fn reuse_reads_meta_only_peers_from_the_manifest_a_fresh_resolve_sees() {
         |deps: &[&str], debug: aube_registry::Packument, existing: Option<LockfileGraph>| {
             let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
             let mut resolver = Resolver::new(client)
-                .with_pnpm_11_peer_hoisting(false)
+                .with_peer_hoisting(PeerHoisting::Pnpm10)
                 .with_read_package_hook(Box::new(DropDebugPeer));
             for packument in others.iter().cloned().chain([debug]) {
                 resolver.cache.insert(packument.name.clone(), packument);
@@ -9756,7 +9756,7 @@ async fn reuse_reads_a_cached_packument_without_the_registry_under_prefer_offlin
         let client =
             Arc::new(aube_registry::client::RegistryClient::new(&registry).with_network_mode(mode));
         let mut resolver = Resolver::new(client)
-            .with_pnpm_11_peer_hoisting(false)
+            .with_peer_hoisting(PeerHoisting::Pnpm10)
             .with_packument_cache(cache.path().join("abbreviated"))
             .with_packument_full_cache(cache.path().join("full"));
         let mut manifest = PackageJson::default();

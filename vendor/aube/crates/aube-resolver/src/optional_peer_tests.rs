@@ -625,7 +625,7 @@ async fn a_relock_drops_a_database_peer_an_older_release_recorded_as_a_peer() {
     // With the entry gone too, only the manifest can tell.
     let undeclared = pkg("types", "1.0.0", &[], &[]);
     let graph = relock(
-        &mut resolver([undeclared, typescript()]).with_pnpm_11_peer_hoisting(false),
+        &mut resolver([undeclared, typescript()]).with_peer_hoisting(PeerHoisting::Pnpm10),
         deps,
         Some(locked.clone()),
     )
@@ -1008,46 +1008,100 @@ async fn a_relock_moves_a_peer_with_the_dependency_that_provides_it() {
     }
 }
 
-/// pnpm hoists a missing optional peer before the root's own version can stand in
-/// for it, so one out of range is left for a graph with nothing in range. pnpm 11
-/// hoists the root's when it is in range, and pnpm 10 the highest there is.
+/// The root's version of a member's missing peer, when it is out of range or a
+/// higher one is in range too. pnpm hoists an optional peer before the root's can
+/// stand in for it, unless pnpm 11 finds that one in range. npm keeps every peer in
+/// range where it can, and Bun binds the root's version whatever its range.
 #[tokio::test]
-async fn the_roots_version_is_an_optional_peers_last_resort_unless_in_range() {
+async fn whether_the_roots_version_provides_an_optional_peer_depends_on_the_rules() {
+    let (pnpm_11, pnpm_10) = (PeerHoisting::Pnpm11, PeerHoisting::Pnpm10);
+    let (npm, bun) = (PeerHoisting::Npm, PeerHoisting::Bun);
     let beside_tsx: &[(&str, &str)] = &[("tsx", "4.0.0"), ("vite", "8.0.0")];
     let alone: &[(&str, &str)] = &[("vite", "8.0.0")];
-    for (pnpm_11, root, member, bound) in [
-        (true, "0.25.0", beside_tsx, "vite@8.0.0(esbuild@0.28.0)"),
-        (false, "0.25.0", beside_tsx, "vite@8.0.0(esbuild@0.28.0)"),
-        (true, "0.25.0", alone, "vite@8.0.0(esbuild@0.25.0)"),
-        (false, "0.25.0", alone, "vite@8.0.0(esbuild@0.25.0)"),
-        (true, "0.27.0", beside_tsx, "vite@8.0.0(esbuild@0.27.0)"),
-        (false, "0.27.0", beside_tsx, "vite@8.0.0(esbuild@0.28.0)"),
+    for (rules, root, member, esbuild) in [
+        (pnpm_11, "0.25.0", beside_tsx, "0.28.0"),
+        (pnpm_10, "0.25.0", beside_tsx, "0.28.0"),
+        (npm, "0.25.0", beside_tsx, "0.28.0"),
+        (bun, "0.25.0", beside_tsx, "0.25.0"),
+        (pnpm_11, "0.25.0", alone, "0.25.0"),
+        (pnpm_10, "0.25.0", alone, "0.25.0"),
+        (pnpm_11, "0.27.0", beside_tsx, "0.27.0"),
+        (pnpm_10, "0.27.0", beside_tsx, "0.28.0"),
+        (npm, "0.27.0", beside_tsx, "0.27.0"),
     ] {
-        let mut resolver = vite_and_esbuild().with_pnpm_11_peer_hoisting(pnpm_11);
-        let root: &[(&str, &str)] = &[("esbuild", root)];
-        let graph = members(&mut resolver, &[(".", root), ("packages/b", member)]).await;
+        let mut resolver = vite_and_esbuild().with_peer_hoisting(rules);
+        let deps: &[(&str, &str)] = &[("esbuild", root)];
+        let graph = members(&mut resolver, &[(".", deps), ("packages/b", member)]).await;
 
-        assert_eq!(copies(&graph, "vite"), [bound]);
+        let bound = format!("vite@8.0.0(esbuild@{esbuild})");
+        assert_eq!(copies(&graph, "vite"), [bound], "{rules:?}, root {root}");
     }
 }
 
 /// A required one takes the root's version first, in range or not, with or without
-/// a lockfile (`workspaceRootDeps` in pnpm's `hoistPeers`).
+/// a lockfile (`workspaceRootDeps` in pnpm's `hoistPeers`). npm keeps it in range.
 #[tokio::test]
 async fn the_roots_version_comes_first_for_a_members_required_peer() {
-    let mut resolver = vite_and_esbuild();
-    let vite = required_peer("vite", "esbuild", "^0.27.0 || ^0.28.0");
-    resolver.cache.insert("vite".to_string(), vite);
     let deps: &[(&str, &[(&str, &str)])] = &[
         (".", &[("esbuild", "0.25.0")]),
         ("packages/b", &[("tsx", "4.0.0"), ("vite", "1.0.0")]),
     ];
+    for (rules, bound) in [
+        (PeerHoisting::Pnpm11, "vite@1.0.0(esbuild@0.25.0)"),
+        (PeerHoisting::Pnpm10, "vite@1.0.0(esbuild@0.25.0)"),
+        (PeerHoisting::Bun, "vite@1.0.0(esbuild@0.25.0)"),
+        (PeerHoisting::Npm, "vite@1.0.0(esbuild@0.28.0)"),
+    ] {
+        let mut resolver = vite_and_esbuild().with_peer_hoisting(rules);
+        let vite = required_peer("vite", "esbuild", "^0.27.0 || ^0.28.0");
+        resolver.cache.insert("vite".to_string(), vite);
 
-    let locked = members(&mut resolver, deps).await;
-    let graph = relock(&mut resolver, deps, Some(locked.clone())).await;
+        let locked = members(&mut resolver, deps).await;
+        let graph = relock(&mut resolver, deps, Some(locked.clone())).await;
 
-    for graph in [locked, graph] {
-        assert_eq!(copies(&graph, "vite"), ["vite@1.0.0(esbuild@0.25.0)"]);
+        for graph in [locked, graph] {
+            assert_eq!(copies(&graph, "vite"), [bound], "{rules:?}");
+        }
+    }
+}
+
+/// The root's version is hoisted into the member that misses it, so it is the
+/// provider there for an optional peer it is out of range for as well.
+#[tokio::test]
+async fn an_optional_peer_takes_the_version_a_required_one_brought_from_the_root() {
+    let packuments = [
+        pkg(
+            "plugin",
+            "1.0.0",
+            &[("backend", "^1.0.0")],
+            &[("client", "1.0.0")],
+        ),
+        (
+            "client".to_string(),
+            required_peer("client", "backend", "^2.0.0"),
+        ),
+        (
+            "backend".to_string(),
+            make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0"),
+        ),
+    ];
+    for rules in [PeerHoisting::Pnpm11, PeerHoisting::Pnpm10] {
+        let mut resolver = resolver(packuments.clone()).with_peer_hoisting(rules);
+        let graph = members(
+            &mut resolver,
+            &[
+                (".", &[("backend", "2.0.0")]),
+                ("packages/a", &[("backend", "1.0.0")]),
+                ("packages/b", &[("plugin", "1.0.0")]),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            direct(&graph, "packages/b", "plugin"),
+            Some("plugin@1.0.0(backend@2.0.0)"),
+            "{rules:?}"
+        );
     }
 }
 
@@ -1123,13 +1177,14 @@ async fn a_relock_can_bind_a_version_only_the_lockfile_holds() {
     let before: &[(&str, &str)] = &[("tsx", "4.0.0"), ("vite", "8.0.0")];
     let beside_jiti: &[(&str, &str)] = &[("jiti", "1.0.0"), ("vite", "8.0.0")];
     let alone: &[(&str, &str)] = &[("vite", "8.0.0")];
-    for (pnpm_11, after, bound) in [
-        (true, beside_jiti, "vite@8.0.0(esbuild@0.27.0)"),
-        (false, beside_jiti, "vite@8.0.0(esbuild@0.28.0)"),
-        (true, alone, "vite@8.0.0(esbuild@0.28.0)"),
-        (false, alone, "vite@8.0.0(esbuild@0.28.0)"),
+    let (pnpm_11, pnpm_10) = (PeerHoisting::Pnpm11, PeerHoisting::Pnpm10);
+    for (rules, after, bound) in [
+        (pnpm_11, beside_jiti, "vite@8.0.0(esbuild@0.27.0)"),
+        (pnpm_10, beside_jiti, "vite@8.0.0(esbuild@0.28.0)"),
+        (pnpm_11, alone, "vite@8.0.0(esbuild@0.28.0)"),
+        (pnpm_10, alone, "vite@8.0.0(esbuild@0.28.0)"),
     ] {
-        let mut resolver = vite_and_esbuild().with_pnpm_11_peer_hoisting(pnpm_11);
+        let mut resolver = vite_and_esbuild().with_peer_hoisting(rules);
         resolver.cache.insert(name.clone(), jiti.clone());
         let members_before = [("packages/a", a), ("packages/b", before)];
         let locked = members(&mut resolver, &members_before).await;
@@ -1138,6 +1193,35 @@ async fn a_relock_can_bind_a_version_only_the_lockfile_holds() {
         let graph = relock(&mut resolver, &members_after, Some(locked)).await;
 
         assert_eq!(direct(&graph, "packages/b", "vite"), Some(bound));
+    }
+}
+
+/// Neither locked version has a provider left, so each member takes the highest its
+/// own range accepts, whichever member settles first.
+#[tokio::test]
+async fn a_version_taken_from_the_lockfile_for_one_member_does_not_decide_for_another() {
+    for (first, second) in [("any", "old"), ("old", "any")] {
+        let mut resolver = resolver([
+            pkg("any", "1.0.0", &[("backend", "*")], &[]),
+            pkg("old", "1.0.0", &[("backend", "^1.0.0")], &[]),
+            (
+                "backend".to_string(),
+                make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0"),
+            ),
+        ]);
+        let both = |backend| [("any", "1.0.0"), ("backend", backend), ("old", "1.0.0")];
+        let (on_1, on_2) = (both("1.0.0"), both("2.0.0"));
+        let before = [("packages/c", &on_1[..]), ("packages/d", &on_2[..])];
+        let locked = members(&mut resolver, &before).await;
+
+        let after: &[(&str, &[(&str, &str)])] = &[
+            ("packages/a", &[(first, "1.0.0")]),
+            ("packages/b", &[(second, "1.0.0")]),
+        ];
+        let graph = relock(&mut resolver, after, Some(locked)).await;
+
+        assert_eq!(copies(&graph, "any"), ["any@1.0.0(backend@2.0.0)"]);
+        assert_eq!(copies(&graph, "old"), ["old@1.0.0(backend@1.0.0)"]);
     }
 }
 
@@ -1159,8 +1243,11 @@ async fn a_relock_binds_one_version_for_every_range_a_member_declares() {
     let without: &[(&str, &str)] = &[("any", "1.0.0"), ("old", "1.0.0")];
     let on_1: &[(&str, &str)] = &[("any", "1.0.0"), ("backend", "1.0.0"), ("old", "1.0.0")];
     let on_2: &[(&str, &str)] = &[("any", "1.0.0"), ("backend", "2.0.0")];
-    for (pnpm_11, version) in [(true, "1.0.0"), (false, "2.0.0")] {
-        let mut resolver = resolver(packuments.clone()).with_pnpm_11_peer_hoisting(pnpm_11);
+    for (rules, version) in [
+        (PeerHoisting::Pnpm11, "1.0.0"),
+        (PeerHoisting::Pnpm10, "2.0.0"),
+    ] {
+        let mut resolver = resolver(packuments.clone()).with_peer_hoisting(rules);
         let before = [("packages/b", on_2), ("packages/c", on_1)];
         let locked = members(&mut resolver, &before).await;
 
@@ -1193,8 +1280,11 @@ async fn a_relock_binds_a_meta_only_peer_from_the_path_alone() {
             &[("color", "8.0.0"), ("debug", "4.0.0")],
         ),
     ];
-    for (pnpm_11, bound) in [(false, "debug@4.0.0"), (true, "debug@4.0.0(color@8.0.0)")] {
-        let mut resolver = resolver(packuments.clone()).with_pnpm_11_peer_hoisting(pnpm_11);
+    for (rules, bound, colors) in [
+        (PeerHoisting::Pnpm10, "debug@4.0.0", 0),
+        (PeerHoisting::Pnpm11, "debug@4.0.0(color@8.0.0)", 1),
+    ] {
+        let mut resolver = resolver(packuments.clone()).with_peer_hoisting(rules);
         let before: &[(&str, &str)] = &[("core", "1.0.0"), ("debug", "4.0.0")];
         let locked = members(&mut resolver, &[("packages/a", before)]).await;
         assert_eq!(copies(&locked, "debug"), ["debug@4.0.0(color@8.0.0)"]);
@@ -1203,7 +1293,7 @@ async fn a_relock_binds_a_meta_only_peer_from_the_path_alone() {
         let graph = relock(&mut resolver, &[("packages/a", after)], Some(locked)).await;
 
         assert_eq!(copies(&graph, "debug"), [bound]);
-        assert_eq!(copies(&graph, "color").len(), usize::from(pnpm_11));
+        assert_eq!(copies(&graph, "color").len(), colors);
     }
 }
 
@@ -1234,6 +1324,40 @@ async fn a_relock_keeps_a_dependency_that_is_also_an_optional_peer() {
     let graph = relock(&mut resolver, deps, Some(locked)).await;
 
     assert_eq!(copies(&graph, "host"), bound);
+}
+
+/// The peer's range takes only the version another member has. pnpm 11 keeps the
+/// dependency, and pnpm 10 takes the peer in its place.
+#[tokio::test]
+async fn a_relock_keeps_a_dependency_an_optional_peer_of_the_same_name_would_replace() {
+    let packuments = [
+        pkg(
+            "host",
+            "1.0.0",
+            &[("backend", "^2.0.0")],
+            &[("backend", "^1.0.0")],
+        ),
+        (
+            "backend".to_string(),
+            make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0"),
+        ),
+    ];
+    let deps: &[(&str, &[(&str, &str)])] = &[
+        ("packages/a", &[("host", "1.0.0")]),
+        ("packages/b", &[("backend", "2.0.0")]),
+    ];
+    for (rules, bound) in [
+        (PeerHoisting::Pnpm11, "host@1.0.0(backend@1.0.0)"),
+        (PeerHoisting::Pnpm10, "host@1.0.0(backend@2.0.0)"),
+    ] {
+        let mut resolver = resolver(packuments.clone()).with_peer_hoisting(rules);
+        let locked = members(&mut resolver, deps).await;
+        assert_eq!(copies(&locked, "host"), ["host@1.0.0(backend@1.0.0)"]);
+
+        let graph = relock(&mut resolver, deps, Some(locked)).await;
+
+        assert_eq!(copies(&graph, "host"), [bound], "{rules:?}");
+    }
 }
 
 fn required_peer(name: &str, peer: &str, range: &str) -> Packument {

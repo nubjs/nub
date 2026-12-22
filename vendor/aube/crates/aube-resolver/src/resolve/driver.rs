@@ -41,6 +41,7 @@ use crate::{
 };
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
+use aube_util::PeerHoisting;
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
 use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, strip_alias_prefix};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -258,6 +259,9 @@ pub(crate) struct ResolveDriver<'a> {
     deferred_peers: Vec<RecordedPeer>,
     /// The versions importers depend on directly, by name, for [`Self::deferred_peers`].
     importer_versions: Option<FxHashMap<String, Vec<String>>>,
+    /// The versions [`Self::deferred_peers`] took from the lockfile because nothing
+    /// resolved was in range, by name.
+    lockfile_only_versions: FxHashMap<String, FxHashSet<String>>,
 
     /// ISO-8601 UTC cutoff string used by the version picker. Seeded
     /// from `minimum_release_age` for supply-chain mitigation;
@@ -456,6 +460,7 @@ impl<'a> ResolveDriver<'a> {
             deferred_database_edges: Vec::new(),
             deferred_peers: Vec::new(),
             importer_versions: None,
+            lockfile_only_versions: FxHashMap::default(),
             published_by,
             time_cutoff: None,
             age_gate_cutoff,
@@ -3194,7 +3199,7 @@ impl<'a> ResolveDriver<'a> {
             let mut meta_only_peers = locked_pkg.meta_only_peers.clone();
             let mut undeclared: Vec<String> = Vec::new();
             let in_doubt = |(peer, range): (&String, &String)| {
-                (range == "*" && !self.resolver.pnpm_11_peer_hoisting)
+                (range == "*" && self.resolver.peer_hoisting == PeerHoisting::Pnpm10)
                     || crate::package_ext::is_database_peer(
                         &self.resolver.dependency_policy.package_extensions,
                         locked_pkg.registry_name(),
@@ -3300,8 +3305,8 @@ impl<'a> ResolveDriver<'a> {
                 if let Some(binding) = reused.peer
                     && let Some(range) = peer_dependencies.get(dep_name)
                 {
-                    let path_only =
-                        !self.resolver.pnpm_11_peer_hoisting && meta_only_peers.contains(dep_name);
+                    let path_only = self.resolver.peer_hoisting == PeerHoisting::Pnpm10
+                        && meta_only_peers.contains(dep_name);
                     self.deferred_peers.push(RecordedPeer {
                         edge,
                         range: range.clone(),
@@ -3446,7 +3451,7 @@ impl<'a> ResolveDriver<'a> {
     /// Queue what is left of a recorded peer for the peer pass to bind.
     async fn settle_recorded_peer(&mut self, peer: RecordedPeer) -> Result<(), Error> {
         let RecordedPeer {
-            mut edge,
+            edge,
             range,
             binding,
         } = peer;
@@ -3473,15 +3478,33 @@ impl<'a> ResolveDriver<'a> {
             // from 11 on only when none it resolved is in range. With no parent, one
             // that nothing hoists is unreachable and goes with the peer pass.
             RecordedBinding::Replace(version) => {
-                let held = self.resolver.pnpm_11_peer_hoisting
-                    && self
-                        .resolved_versions
-                        .get(&edge.name)
-                        .is_some_and(|held| held.iter().any(|v| version_satisfies(v, &range)));
-                if !held {
-                    edge.parent = None;
-                    edge.range = version;
+                if self.resolver.peer_hoisting == PeerHoisting::Pnpm10 {
+                    self.queue_detached(edge, version);
+                    return Ok(());
+                }
+                // A dependency the package declares under the same name outranks the
+                // optional peer. An edge recorded as optional is only ever the peer.
+                if edge.dep_type != DepType::Optional
+                    && self.parent_names_optional_peer(&edge)
+                    && self.parent_declares(&edge).await?
+                {
                     self.queue.push_back(edge);
+                    return Ok(());
+                }
+                // Versions queued here don't count, or the order members settle in
+                // would pick the version (`lockfileOnlyVersions` in pnpm).
+                let resolved = self.resolved_versions.get(&edge.name);
+                let from_lockfile = self.lockfile_only_versions.get(&edge.name);
+                let held = resolved.into_iter().flatten().any(|v| {
+                    version_satisfies(v, &range)
+                        && !from_lockfile.is_some_and(|versions| versions.contains(v))
+                });
+                if !held {
+                    self.lockfile_only_versions
+                        .entry(edge.name.clone())
+                        .or_default()
+                        .insert(version.clone());
+                    self.queue_detached(edge, version);
                 }
             }
             // Nothing in range can stand in for a dependency the package declares
@@ -3493,6 +3516,19 @@ impl<'a> ResolveDriver<'a> {
             }
         }
         Ok(())
+    }
+
+    fn queue_detached(&mut self, mut edge: ResolveTask, version: String) {
+        edge.parent = None;
+        edge.range = version;
+        self.queue.push_back(edge);
+    }
+
+    fn parent_names_optional_peer(&self, edge: &ResolveTask) -> bool {
+        edge.parent
+            .as_ref()
+            .and_then(|parent| self.resolved.get(parent))
+            .is_some_and(|parent| peer_is_optional(parent, &edge.name))
     }
 
     fn importer_versions(&mut self) -> &FxHashMap<String, Vec<String>> {

@@ -1513,7 +1513,7 @@ pub(super) fn resolve_lockfile_graph(
             settings_ctx,
         ),
         peers_suffix_max_length: super::settings::resolve_peers_suffix_max_length(settings_ctx),
-        pnpm_11_peer_hoisting: aube_util::engine_context().pnpm_11_peer_hoisting,
+        hoisting: aube_util::engine_context().peer_hoisting,
     };
     let start = std::time::Instant::now();
     let graph = aube_resolver::resolve_lockfile_peers(

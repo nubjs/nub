@@ -100,6 +100,7 @@ use types::format_iso8601_utc;
 use aube_lockfile::DepType;
 use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
+use aube_util::PeerHoisting;
 use aube_util::overrides::OverrideMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -275,10 +276,11 @@ pub struct Resolver {
     /// full `(react@18.2.0)` form. Shorter dep_paths at the cost of
     /// peer-name fidelity in the snapshot. Defaults to false.
     dedupe_peers: bool,
-    /// See [`PeerContextOptions::pnpm_11_peer_hoisting`]. With it off, a
-    /// lockfile package that may hold such a peer also goes back to its
-    /// packument, since a lockfile records one like a declared `*` peer.
-    pnpm_11_peer_hoisting: bool,
+    /// See [`PeerContextOptions::hoisting`]. Under [`PeerHoisting::Pnpm10`], a
+    /// lockfile package that may hold a peer named only in `peerDependenciesMeta`
+    /// also goes back to its packument, since a lockfile records one like a
+    /// declared `*` peer.
+    peer_hoisting: PeerHoisting,
     /// pnpm's `resolve-peers-from-workspace-root`. When true (pnpm's
     /// default), an importer's unresolved peer can be satisfied by a
     /// dependency declared in the root importer's `package.json`, even
