@@ -740,6 +740,23 @@ impl PackageJson {
         out
     }
 
+    /// The top-level `catalog` and `catalogs`, which bun reads as the ones of
+    /// `workspaces` where that has neither. No other package manager does.
+    pub fn top_level_catalogs(&self) -> Option<Workspaces> {
+        let in_workspaces = match self.workspaces.as_ref()? {
+            Workspaces::Object {
+                catalog, catalogs, ..
+            } => catalog.is_some() || catalogs.is_some(),
+            Workspaces::String(_) | Workspaces::Array(_) => false,
+        };
+        if in_workspaces {
+            return None;
+        }
+        let field = |key: &str| Some((key.to_string(), self.extra.get(key)?.clone()));
+        let fields = ["catalog", "catalogs"].into_iter().filter_map(field);
+        serde_json::from_value(serde_json::Value::Object(fields.collect())).ok()
+    }
+
     /// Extract `pnpm.catalog` / `aube.catalog` — a default catalog
     /// defined inline in package.json under the `pnpm`/`aube` object.
     /// pnpm itself reads catalogs only from `pnpm-workspace.yaml`, but
@@ -2861,6 +2878,30 @@ ignoredOptionalDependencies:
         assert_eq!(default.get("vite").unwrap(), "^5.0.0");
         let legacy = cats.get("legacy").expect("legacy catalog preserved");
         assert_eq!(legacy.get("webpack").unwrap(), "^4.0.0");
+    }
+
+    // As bun reads them: beside a `workspaces` that has neither field.
+    #[test]
+    fn top_level_catalogs_stand_in_for_the_ones_workspaces_lacks() {
+        let fields = r#""catalog": {"a": "^1.0.0"}, "catalogs": {"old": {"a": "^0.9.0"}}"#;
+        for (workspaces, read) in [
+            (r#""workspaces": ["packages/*"],"#, true),
+            (r#""workspaces": {"packages": ["packages/*"]},"#, true),
+            (r#""workspaces": {"packages": [], "catalogs": {}},"#, false),
+            ("", false),
+        ] {
+            let catalogs = parse(&format!("{{{workspaces} {fields}}}")).top_level_catalogs();
+            assert_eq!(catalogs.is_some(), read, "{workspaces}");
+            if let Some(catalogs) = catalogs {
+                assert_eq!(catalogs.catalog()["a"], "^1.0.0", "{workspaces}");
+                assert_eq!(catalogs.catalogs()["old"]["a"], "^0.9.0", "{workspaces}");
+            }
+        }
+        assert!(
+            parse(r#"{"workspaces": ["a"]}"#)
+                .top_level_catalogs()
+                .is_none()
+        );
     }
 
     #[test]
