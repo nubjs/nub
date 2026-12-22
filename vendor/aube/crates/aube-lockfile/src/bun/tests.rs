@@ -1766,6 +1766,27 @@ fn test_roundtrip_top_level_metadata() {
     assert_eq!(reparsed.catalogs["default"]["react"].specifier, "^18.2.0");
 }
 
+#[test]
+fn overrides_are_written_in_name_order() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+  "lockfileVersion": 1,
+  "workspaces": { "": { "name": "root" } },
+  "overrides": { "semver": "7.7.0", "lodash": "4.17.21" },
+  "packages": {}
+}"#;
+    std::fs::write(file.path(), content).unwrap();
+    let graph = parse(file.path()).unwrap();
+    let manifest = aube_manifest::PackageJson {
+        name: Some("root".to_string()),
+        ..Default::default()
+    };
+    write(file.path(), &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(file.path()).unwrap();
+    let sorted = "\"overrides\": {\n    \"lodash\": \"4.17.21\",\n    \"semver\": \"7.7.0\",\n  },";
+    assert!(written.contains(sorted), "{written}");
+}
+
 /// Non-registry specifier classes (github:, file:, link:, https:,
 /// workspace:) must parse into `LocalSource` rather than fall
 /// through as registry pins. The installer routes by
