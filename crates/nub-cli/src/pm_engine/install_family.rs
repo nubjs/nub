@@ -813,7 +813,9 @@ fn run_prune(typed: &str, args: &[String]) -> Result<i32> {
     // reprint is suppressed too; the guard drops before `finish`.
     let result = with_output(&globals.output, || {
         let (result, captured) = super::with_fd_captured(2, || {
-            session.runtime.block_on(aube::commands::prune::run(verb))
+            session
+                .runtime
+                .block_on(aube::commands::prune::run(verb, globals.effective_filter()))
         });
         eprint!(
             "{}",
@@ -856,7 +858,10 @@ fn run_unlink(typed: &str, args: &[String]) -> Result<i32> {
     // `--silent` the output guard redirects stderr, suppressing the reprint.
     let result = with_output(&globals.output, || {
         let (result, captured) = super::with_fd_captured(2, || {
-            session.runtime.block_on(aube::commands::unlink::run(verb))
+            session.runtime.block_on(aube::commands::unlink::run(
+                verb,
+                globals.effective_filter(),
+            ))
         });
         eprint!("{}", present::rewrite(&captured));
         result
