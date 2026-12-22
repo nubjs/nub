@@ -1434,14 +1434,22 @@ fn folded_preloads_survive_an_environment_without_nubs_variables() {
                 .lines()
                 .filter(|line| line.starts_with("report "))
                 .collect();
-            let expected: Vec<String> = ["node", "nub", "nub-run", "execPath"]
-                .iter()
-                .map(|label| format!("report {label} v{maj}.{min}.{pat} config,{ambient} single"))
+            let expected: Vec<String> = [
+                ("node", "config,", "single"),
+                ("nub", "config,", "single"),
+                ("nub-run", "config,", "single"),
+                ("execPath", "config,", "single"),
+                // A package with a `nub.jsonc` of its own gets that one's preloads.
+                ("member", "member,", "single"),
                 // `--node` turns off what Nub adds, `nub.jsonc` preloads included.
-                .chain([format!(
-                    "report compat v{maj}.{min}.{pat} {ambient} vanilla"
-                )])
-                .collect();
+                ("compat", "", "vanilla"),
+                ("compat-run", "", "vanilla"),
+            ]
+            .iter()
+            .map(|(label, config, options)| {
+                format!("report {label} v{maj}.{min}.{pat} {config}{ambient} {options}")
+            })
+            .collect();
             assert_eq!(
                 reports,
                 expected,

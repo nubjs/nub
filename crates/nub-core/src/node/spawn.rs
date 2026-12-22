@@ -3146,6 +3146,10 @@ fn restore_compat_environment(cmd: &mut Command) {
 /// augmentation. Call this for a fresh nested Nub-family user invocation, never
 /// for the `node` PATH shim (which continues the parent's logical invocation).
 ///
+/// A task runner that passes on only the variables it knows drops that capture and keeps
+/// `NODE_OPTIONS`, so what an ancestor's preloads left there goes here too. Every command
+/// then starts from the user's value, whichever way it hands `NODE_OPTIONS` on.
+///
 /// # Safety
 ///
 /// Process-environment mutation is safe only before any other thread can read
@@ -3162,6 +3166,28 @@ pub unsafe fn restore_fresh_invocation_environment() {
                 unsafe { env::remove_var(name) };
             }
         }
+    }
+
+    // Finding the preload can extract the runtime, so only for a value that may name it.
+    let Some(inherited) = env::var("NODE_OPTIONS")
+        .ok()
+        .filter(|value| value.contains("preload"))
+    else {
+        return;
+    };
+    let Some(own) = current_nub_binary()
+        .ok()
+        .and_then(|binary| find_preload(&binary))
+    else {
+        return;
+    };
+    let options = without_ancestor_preloads(&inherited, &own);
+    if options.is_empty() {
+        // SAFETY: upheld by this function's caller.
+        unsafe { env::remove_var("NODE_OPTIONS") };
+    } else if options != inherited {
+        // SAFETY: upheld by this function's caller.
+        unsafe { env::set_var("NODE_OPTIONS", options) };
     }
 }
 
@@ -3787,12 +3813,12 @@ fn folded_options(value: &str) -> Option<Vec<String>> {
 /// that is about to add its own: without that Nub's preload and threadpool sidecar, and
 /// with each preload it folded away back as a flag.
 ///
-/// A nested `nub` normally sheds what its parent added
-/// ([`restore_fresh_invocation_environment`]), unless a task runner filtered its markers
-/// out. A bare `node` on the other tier never does: [`is_reentrant`] looks only for the
-/// token this launch would add. One process must not load both tiers' preloads:
-/// `preload.cjs` leaves a lazy `Worker` getter that `preload.mjs`'s polyfill trips over
-/// while it is itself loading (ERR_REQUIRE_CYCLE_MODULE, exit 1).
+/// A nested `nub` does this before anything else
+/// ([`restore_fresh_invocation_environment`]). A bare `node` on the other tier needs it
+/// at its launch, where [`is_reentrant`] looks only for the token this launch would add.
+/// One process must not load both tiers' preloads: `preload.cjs` leaves a lazy `Worker`
+/// getter that `preload.mjs`'s polyfill trips over while it is itself loading
+/// (ERR_REQUIRE_CYCLE_MODULE, exit 1).
 ///
 /// What it takes out does not come back, so this is stricter than
 /// [`is_nub_preload_entry`]: a plain `runtime` directory counts only when it is

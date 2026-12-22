@@ -1,0 +1,7 @@
+{
+  "name": "member",
+  "private": true,
+  "scripts": {
+    "report": "\"$npm_node_execpath\" ../report.ts"
+  }
+}

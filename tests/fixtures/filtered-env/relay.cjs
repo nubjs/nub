@@ -9,10 +9,12 @@ for (const [label, command, ...args] of [
   ["nub", env.NUB, "report.ts"],
   ["nub-run", env.NUB, "run", "report"],
   ["execPath", process.execPath, "report.ts"],
+  ["member", env.NUB, "run", "report"],
   ["compat", env.NUB, "--node", "plain.cjs"],
+  ["compat-run", env.NUB, "run", "--node", "plain"],
 ]) {
   const { status } = spawnSync(command, args, {
-    cwd: __dirname,
+    cwd: label === "member" ? `${__dirname}/member` : __dirname,
     stdio: "inherit",
     env: { ...env, LABEL: label },
   });
