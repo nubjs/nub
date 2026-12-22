@@ -1734,33 +1734,69 @@ fn test_parse_reads_each_local_path_from_the_base_bun_wrote_it_against() {
     assert_eq!(source("root-tar"), tar("../out/root-tar-1.0.0.tgz"));
 }
 
-/// Each of two projects keeps its own archive where both spell one path.
+/// bun spells an archive as the project that declares it, so two can be spelled alike.
+/// Each stays its own package, and rewriting the lockfile changes no spelling.
 #[test]
-fn test_parse_keeps_two_archives_spelled_alike_apart() {
-    let tmp = tempfile::NamedTempFile::new().unwrap();
-    let content = r#"{
-  "lockfileVersion": 1,
-  "workspaces": {
-    "": { "name": "root" },
-    "apps/a": { "name": "a", "dependencies": { "foo": "file:./foo.tgz" } },
-    "apps/b": { "name": "b", "dependencies": { "foo": "file:./foo.tgz" } }
-  },
-  "packages": {
-    "a": ["a@workspace:apps/a"],
-    "b": ["b@workspace:apps/b"],
-    "foo": ["foo@./foo.tgz", {}],
-    "b/foo": ["foo@./foo.tgz", {}]
-  }
-}"#;
-    std::fs::write(tmp.path(), content).unwrap();
-    let graph = parse(tmp.path()).unwrap();
-    for project in ["apps/a", "apps/b"] {
-        let foo = &graph.packages[&graph.importers[project][0].dep_path];
+fn test_roundtrip_keeps_each_projects_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifests = [
+        (
+            ".",
+            r#"{ "name": "root", "dependencies": { "own": "file:./own.tgz" } }"#,
+        ),
+        (
+            "apps/a",
+            r#"{ "name": "a", "dependencies": { "foo": "file:./foo.tgz", "bar": "file:../../bar.tgz" } }"#,
+        ),
+        (
+            "apps/b",
+            r#"{ "name": "b", "dependencies": { "foo": "file:./foo.tgz" } }"#,
+        ),
+    ];
+    for (project, manifest) in manifests {
+        std::fs::create_dir_all(dir.path().join(project)).unwrap();
+        std::fs::write(dir.path().join(project).join("package.json"), manifest).unwrap();
+    }
+    let packages = serde_json::json!({
+        "a": ["a@workspace:apps/a"],
+        "b": ["b@workspace:apps/b"],
+        "bar": ["bar@../../bar.tgz", {}],
+        "foo": ["foo@./foo.tgz", {}],
+        "own": ["own@./own.tgz", {}],
+        "b/foo": ["foo@./foo.tgz", {}],
+    });
+    let workspaces = manifests.map(|(project, manifest)| {
+        let path = project.trim_start_matches('.').to_string();
+        (path, serde_json::from_str(manifest).unwrap())
+    });
+    let lockfile = serde_json::json!({
+        "lockfileVersion": 1,
+        "workspaces": serde_json::Map::from_iter(workspaces),
+        "packages": packages,
+    });
+    let path = dir.path().join("bun.lock");
+    std::fs::write(&path, lockfile.to_string()).unwrap();
+
+    let graph = parse(&path).unwrap();
+    for (project, dep, archive) in [
+        (".", "own", "./own.tgz"),
+        ("apps/a", "bar", "bar.tgz"),
+        ("apps/a", "foo", "apps/a/foo.tgz"),
+        ("apps/b", "foo", "apps/b/foo.tgz"),
+    ] {
+        let mut deps = graph.importers[project].iter();
+        let dep = deps.find(|d| d.name == dep).unwrap();
         assert_eq!(
-            foo.local_source,
-            Some(LocalSource::Tarball(Path::new(project).join("foo.tgz")))
+            graph.packages[&dep.dep_path].local_source,
+            Some(LocalSource::Tarball(PathBuf::from(archive)))
         );
     }
+
+    let manifest = aube_manifest::PackageJson::from_path(&dir.path().join("package.json")).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    let written = strip_jsonc(&std::fs::read_to_string(&path).unwrap());
+    let written: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(written["packages"], packages);
 }
 
 /// Two manifests spelling one path can mean different archives. bun installs
