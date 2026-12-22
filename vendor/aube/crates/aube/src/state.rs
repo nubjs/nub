@@ -544,7 +544,7 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// Raised when a change to how a lockfile is read links a different tree from
 /// the same bytes. [`required_links_revision`] then says which formats it
 /// changed, and their installed trees are linked again.
-const LINKS_REVISION: u32 = 2;
+const LINKS_REVISION: u32 = 3;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
 /// lockfile's, `None` when only the members have lockfiles.
@@ -562,7 +562,12 @@ fn links_outdated(
     }
     // 2: a package in the shared store is linked to the optional peers it
     // declares that the lockfile leaves unresolved.
-    revision < 2 && installed_in_shared_store(project_dir)
+    if revision < 2 && installed_in_shared_store(project_dir) {
+        return true;
+    }
+    // 3: a workspace's bun.lock was written with one version of each package
+    // for all its projects, and the next install writes it again.
+    revision < 3 && kind == Some(aube_lockfile::LockfileKind::Bun)
 }
 
 /// Whether the installed packages live in the shared store, read from the
@@ -3279,9 +3284,10 @@ mod tests {
     }
 
     /// A tree linked before the peer pass from a format without peer contexts
-    /// must be linked again, and one in the shared store before the optional
-    /// peer fallback, with or without a root lockfile; a project-local tree
-    /// from a format that records peer contexts must not be.
+    /// must be linked again, one in the shared store before the optional
+    /// peer fallback, with or without a root lockfile, and one from a bun.lock
+    /// that had no version of a project's own; a project-local tree from a
+    /// format that records peer contexts must not be.
     #[cfg(unix)]
     #[test]
     fn a_tree_from_before_the_links_revision_is_outdated() {
@@ -3324,8 +3330,13 @@ mod tests {
             Some("the members' lockfiles")
         );
 
-        layout.links_revision = LINKS_REVISION;
+        // Revision 3 changed only what is installed from a bun.lock.
+        layout.links_revision = 2;
+        assert!(outdated(Some(LockfileKind::Bun), &layout));
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+
+        layout.links_revision = LINKS_REVISION;
+        assert!(!outdated(Some(LockfileKind::Bun), &layout));
     }
 
     /// If the link symlink itself is gone (not merely its target), the

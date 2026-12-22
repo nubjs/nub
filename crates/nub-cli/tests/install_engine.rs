@@ -3529,7 +3529,7 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
                 .flatten()
             {
                 if let Ok(text) = std::fs::read_to_string(entry.path())
-                    && text.contains(r#""links_revision":2"#)
+                    && text.contains(r#""links_revision":3"#)
                 {
                     files.push((entry.path(), text));
                 }
@@ -3542,7 +3542,7 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
             "{kind:?}: the state must record the revision"
         );
         for (path, text) in states {
-            std::fs::write(path, text.replace(r#""links_revision":2,"#, "")).unwrap();
+            std::fs::write(path, text.replace(r#""links_revision":3,"#, "")).unwrap();
         }
         assert!(revised().is_empty(), "{kind:?}: the revision must be gone");
 

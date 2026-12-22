@@ -52,7 +52,7 @@ NUB="$(cd "$(dirname "$NUB")" && pwd)/$(basename "$NUB")"
 
 NUB_VERSION="$("$NUB" --version 2>/dev/null || echo '?')"
 
-ALL_FIXTURES=(simple peers empty-root-importer)
+ALL_FIXTURES=(simple peers empty-root-importer workspace-versions)
 FIXTURES=("$@")
 [ ${#FIXTURES[@]} -gt 0 ] || FIXTURES=("${ALL_FIXTURES[@]}")
 
@@ -129,6 +129,7 @@ assert_node_modules() {
       failed=1
     fi
   done <<< "$deps"
+  node "$HERE/../lib/declared-versions.mjs" "$proj" >>"$log" 2>&1 || failed=1
   return $failed
 }
 

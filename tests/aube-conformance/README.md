@@ -17,6 +17,7 @@ Every nub invocation's captured output is additionally swept for the string `aub
 | --- | --- | --- |
 | `simple` | plain registry deps, direct + transitive overlap (`debug` → `ms`) | `install` |
 | `workspace` | 3-member workspace, `workspace:*` and `workspace:^` protocol, scoped member names, both `pnpm-workspace.yaml` and the `workspaces` field | `install` |
+| `workspace-versions` | three projects that each want another major of `semver`, two of them another `ms` the root lacks; every project must load its own after the real PM installs (`tests/lib/declared-versions.mjs`) | `install` |
 | `peer-heavy` | the blocker's exact repro — clean project, `nub add react-dom@18.3.1 chokidar@3.6.0`, plus `react-redux` for `@types/react`-style *optional* peers (`peerDependenciesMeta`) | `add` |
 | `overrides` | npm-style top-level `overrides` + `pnpm.overrides` pinning a transitive (`supports-color`) outside its requested range | `install` |
 | `platform-optional` | platform-conditional optionals: `esbuild`'s per-platform optional deps + direct `fsevents` (darwin-only) | `install` |
