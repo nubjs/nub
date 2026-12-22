@@ -102,21 +102,48 @@ async fn fixture() -> Fixture {
             0,
         ),
     );
-    for (name, fields) in [
+    // Two packages named `mid`. Both have `needs-a`, but only one its `peer-a`,
+    // and a `peer-u` that is not on the registry.
+    routes.insert(
+        "/peer-u.tgz".to_string(),
+        tgz(
+            serde_json::json!({ "name": "peer-u", "version": "1.0.0" }),
+            0,
+        ),
+    );
+    let peer = r#""peerDependencies": { "peer-a": "^1.0.0" }"#;
+    for (file, name, fields) in [
+        ("needs-a", "needs-a", peer.to_string()),
+        ("also-needs-a", "also-needs-a", peer.to_string()),
+        ("needs-u", "needs-u", peer.replace("peer-a", "peer-u")),
         (
-            "needs-a",
-            r#""peerDependencies": { "peer-a": "^1.0.0" }"#.to_string(),
+            "mid-with-a",
+            "mid",
+            format!(
+                r#""dependencies": {{ "peer-a": "{base}/peer-a.tgz", "needs-a": "{base}/needs-a.tgz", "peer-u": "{base}/peer-u.tgz", "needs-u": "{base}/needs-u.tgz" }}"#
+            ),
         ),
         (
-            "holds-a",
+            "mid-without-a",
+            "mid",
             format!(
-                r#""dependencies": {{ "peer-a": "{base}/peer-a.tgz", "needs-a": "{base}/needs-a.tgz" }}"#
+                r#""dependencies": {{ "needs-a": "{base}/needs-a.tgz", "also-needs-a": "{base}/also-needs-a.tgz" }}"#
             ),
+        ),
+        (
+            "left",
+            "left",
+            format!(r#""dependencies": {{ "mid": "{base}/mid-with-a.tgz" }}"#),
+        ),
+        (
+            "right",
+            "right",
+            format!(r#""dependencies": {{ "mid": "{base}/mid-without-a.tgz" }}"#),
         ),
     ] {
         let manifest = format!(r#"{{ "name": "{name}", "version": "1.0.0", {fields} }}"#);
         let manifest = serde_json::from_str(&manifest).unwrap();
-        routes.insert(format!("/{name}.tgz"), tgz(manifest, 0));
+        routes.insert(format!("/{file}.tgz"), tgz(manifest, 0));
     }
     routes.insert(
         "/peer-a".to_string(),
@@ -298,21 +325,36 @@ async fn portable_lockfile_records_other_platform_url_optionals_with_integrity()
     fx.server.abort();
 }
 
-/// The copy of a peer that the package's own parent takes from a URL is the one it
-/// gets, not the registry's, which `parent` brings in here.
+/// The copy of a peer that a package's own parent takes from a URL is the one it
+/// gets below that parent, and only there: another parent of the same name and
+/// version leaves it the registry's.
 #[tokio::test]
 async fn a_peer_the_parent_takes_from_a_url_is_provided() {
     let fx = fixture().await;
-    let graph = resolve_all(&fx, false, &["holds-a", "parent"]).await;
+    let graph = resolve_all(&fx, false, &["left", "right"]).await;
 
-    let peer_of = |name: &str| {
-        let edge = &package(&graph, name).unwrap().dependencies["peer-a"];
-        let key = graph.edge_target("peer-a", edge).unwrap();
-        graph.packages[&key].local_source.as_ref()
+    let below = |project: &str, name: &str, peer: &str| {
+        let mid = &package(&graph, project).unwrap().dependencies["mid"];
+        let mid = &graph.packages[&graph.edge_target("mid", mid).unwrap()];
+        let needs = graph.edge_target(name, &mid.dependencies[name]).unwrap();
+        let tail = &graph.packages[&needs].dependencies[peer];
+        let provider = &graph.packages[&graph.edge_target(peer, tail).unwrap()];
+        provider.local_source.is_some()
     };
-    assert!(peer_of("holds-a").is_some());
-    assert_eq!(peer_of("needs-a"), peer_of("holds-a"));
-    assert_eq!(peer_of("parent"), None);
+    assert!(below("left", "needs-a", "peer-a"));
+    assert!(below("left", "needs-u", "peer-u"));
+    assert!(!below("right", "needs-a", "peer-a"));
+    assert!(!below("right", "also-needs-a", "peer-a"));
+
+    // Nub's lockfile leaves the version of such a package out.
+    assert_eq!(crate::detect_unmet_peers(&graph), []);
+    let mut graph = graph;
+    for pkg in graph.packages.values_mut() {
+        if pkg.local_source.is_some() {
+            pkg.version = "0.0.0".to_string();
+        }
+    }
+    assert_eq!(crate::detect_unmet_peers(&graph), []);
     fx.server.abort();
 }
 

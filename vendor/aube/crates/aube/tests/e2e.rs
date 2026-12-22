@@ -2323,7 +2323,7 @@ fn a_git_package_under_another_is_found_and_stays_linked() {
         ] {
             manifest(more);
             let _ = fs::remove_dir_all(&modules);
-            run(&["install"]);
+            run(&["install", "--prefer-frozen-lockfile"]);
             assert!(sbx.project.join(lockfile).exists());
             let beside_mid = |package: &std::path::Path, name: &str| {
                 let modules = fs::canonicalize(package).unwrap();
