@@ -240,8 +240,8 @@ pub fn provision_pm_announced(
     let _turn = crate::install_lock::install_turn(
         &pm_store,
         &dist.version,
-        &format!("{pm} {}", dist.version),
         || bin.is_file(),
+        || crate::install_lock::say_waiting(&format!("{pm} {}", dist.version)),
     );
     if bin.is_file() {
         return Ok(ProvisionedPm {
@@ -1333,7 +1333,7 @@ mod tests {
         }
         let store = std::env::temp_dir().join(format!("nub-pm-turn-{}", crate::rand_suffix()));
         let pm_store = store.join("pm").join("pnpm");
-        let turn = crate::install_lock::install_turn(&pm_store, "9.9.9", "pnpm 9.9.9", || false);
+        let turn = crate::install_lock::install_turn(&pm_store, "9.9.9", || false, || {});
         assert!(turn.is_some());
         // This registry's 9.9.9 tarball is not installable, so a call that
         // downloads instead of waiting fails.

@@ -3,7 +3,8 @@
 //! Nub provisions a Node or a package manager the first time a command needs it,
 //! so a task runner's first fan-out on a cold cache starts many processes that all
 //! miss the same version at once. Without this lock each one downloads its own copy
-//! and all but one are thrown away.
+//! and all but one are thrown away. Everything that downloads into a version store
+//! takes its turn here, the launcher in a compiled `--smol` app included.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
@@ -18,7 +19,8 @@ const POLL: Duration = Duration::from_millis(50);
 /// Wait for this process's turn to install `version` into `store`, and return the
 /// lock to hold until the version is in place. The caller has to look for the
 /// version again afterwards, because the process it waited for has usually
-/// installed it.
+/// installed it. `on_wait` runs once, before a wait that may take as long as a
+/// download.
 ///
 /// The lock only saves work. The staging directory and the final rename are what
 /// make concurrent installs safe, so `None` means go ahead without it: the
@@ -29,11 +31,11 @@ const POLL: Duration = Duration::from_millis(50);
 ///
 /// The lock file stays in the store. Deleting it would let one process lock the
 /// deleted file while the next locks a new one.
-pub(crate) fn install_turn(
+pub fn install_turn(
     store: &Path,
     version: &str,
-    what: &str,
     installed: impl Fn() -> bool,
+    on_wait: impl FnOnce(),
 ) -> Option<File> {
     std::fs::create_dir_all(store).ok()?;
     let lock = OpenOptions::new()
@@ -48,7 +50,7 @@ pub(crate) fn install_turn(
         Err(TryLockError::WouldBlock) => {}
     }
 
-    eprintln!("Waiting for another Nub process to install {what}...");
+    on_wait();
     let started = Instant::now();
     while !installed()
         && started.elapsed() < WAIT_LIMIT
@@ -57,6 +59,10 @@ pub(crate) fn install_turn(
         std::thread::sleep(POLL);
     }
     None
+}
+
+pub(crate) fn say_waiting(what: &str) {
+    eprintln!("Waiting for another Nub process to install {what}...");
 }
 
 #[cfg(test)]
@@ -70,22 +76,15 @@ mod tests {
     #[test]
     fn a_failed_install_releases_everyone_waiting_for_it() {
         let store = std::env::temp_dir().join(format!("nub-install-turn-{}", crate::rand_suffix()));
-        let turn = install_turn(&store, "1.2.3", "Node.js 1.2.3", || false);
+        let turn = install_turn(&store, "1.2.3", || false, || {});
         assert!(turn.is_some(), "the first process gets the lock");
 
-        // `installed` is only consulted by a process that is waiting.
         let (waiting, is_waiting) = mpsc::channel();
         let queue: Vec<_> = (0..3)
             .map(|_| {
                 let (store, waiting) = (store.clone(), waiting.clone());
                 std::thread::spawn(move || {
-                    let announced = std::cell::Cell::new(false);
-                    install_turn(&store, "1.2.3", "Node.js 1.2.3", || {
-                        if !announced.replace(true) {
-                            waiting.send(()).unwrap();
-                        }
-                        false
-                    })
+                    install_turn(&store, "1.2.3", || false, || waiting.send(()).unwrap())
                 })
             })
             .collect();

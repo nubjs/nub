@@ -1121,8 +1121,8 @@ pub fn provision_node_from(
     let _turn = crate::install_lock::install_turn(
         &node_store,
         &version.to_string(),
-        &format!("Node.js {version}"),
         || version_dir_has_node(&final_dir),
+        || crate::install_lock::say_waiting(&format!("Node.js {version}")),
     );
     if version_dir_has_node(&final_dir) {
         return Ok(final_dir); // installed by the process we waited for
