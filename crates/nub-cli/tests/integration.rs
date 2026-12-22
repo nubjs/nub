@@ -7452,6 +7452,19 @@ fn typeless_package_ts_with_esm_syntax_loads_as_esm() {
 }
 
 #[test]
+fn typeless_package_ts_with_only_a_type_import_and_await_loads_as_esm() {
+    // Node drops the `import type` and then finds a top-level `await`, which CommonJS
+    // can't express. Nub took the erased import as its answer and compiled the file as
+    // CommonJS, which failed on the `await`.
+    let (stdout, stderr, code) = run_nub("module-format", "notype/await.ts");
+    assert_eq!(code, 0, "a top-level await makes the file ESM: {stderr}");
+    assert!(
+        stdout.contains("value=7 typeof require=undefined"),
+        "detected as ESM: {stdout}"
+    );
+}
+
+#[test]
 fn worker_transpiles_ts_entry() {
     // A `Worker(new URL("./worker.ts", ...))` inherits nub's augmentation via the
     // inherited NODE_OPTIONS preload, so the worker thread transpiles its own .ts

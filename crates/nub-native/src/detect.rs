@@ -6,8 +6,8 @@
 //!   1. **Module format** — does an ambiguous-extension file (`.ts`/`.tsx`/`.jsx`
 //!      with no `package.json` `type`) carry VALUE-level ESM syntax? This mirrors
 //!      Node's `--experimental-detect-module`: type-only `import`/`export` are
-//!      erased by the transpiler and must NOT count; a value import/export, a bare
-//!      `import "x"`, `import.meta`, or top-level `await` all force `module`.
+//!      erased by the transpiler and must NOT count. The rule is
+//!      `nub_phantom_core::module_syntax`.
 //!   2. **Stage-3 decorators** — does the source contain `@decorator` syntax?
 //!      oxc passes Stage-3 decorators through verbatim (errors: []), so the JS
 //!      surfaces a clean diagnostic instead of a bare V8 `SyntaxError`. Only asked
@@ -18,13 +18,13 @@
 //! so the addon is self-contained and the `oxc-parser` npm package is gone.
 
 use napi_derive::napi;
+use nub_phantom_core::module_syntax::ModuleSyntax;
 
 use oxc::{
     allocator::Allocator,
     ast::ast::{
         ArrowFunctionExpression, AwaitExpression, ForOfStatement, Function, ImportDeclaration,
-        ImportDeclarationSpecifier, MetaProperty, RegExpFlags, Statement, VariableDeclaration,
-        VariableDeclarationKind,
+        MetaProperty, RegExpFlags, VariableDeclaration, VariableDeclarationKind,
     },
     ast_visit::Visit,
     parser::Parser,
@@ -37,9 +37,7 @@ use oxc_napi::get_source_type;
 #[napi(object)]
 pub struct ModuleInfo {
     /// True when the source carries VALUE-level ESM syntax (the module-format
-    /// signal). Equivalent to the old JS `hasEsmSyntax` over the parsed module
-    /// record: a non-type import/export, a bare `import "x"`, `import.meta`, or a
-    /// top-level `await` (the `hasModuleSyntax`-with-no-import/export/meta case).
+    /// signal): `nub_phantom_core::module_syntax`.
     pub has_value_esm_syntax: bool,
 
     /// True when the source contains `@decorator` syntax anywhere (class or class
@@ -115,11 +113,7 @@ pub fn detect_module_info(
         };
     }
 
-    let has_value_esm_syntax = has_value_esm(
-        &ret.program.body,
-        ret.module_record.has_module_syntax,
-        !ret.module_record.import_metas.is_empty(),
-    );
+    let has_value_esm_syntax = ModuleSyntax::of(&ret.program).is_esm();
 
     // ONE AST walk computes both the decorator guard and the skip-gate verdict —
     // the visitor already traverses the whole tree, so folding the using/v-flag
@@ -137,85 +131,6 @@ pub fn detect_module_info(
         has_decorators: finder.decorators,
         transformable_syntax: finder.transformable,
         blocks_commonjs: finder.blocks_commonjs,
-    }
-}
-
-/// Does the statement list carry value-level ESM syntax? Reproduces the JS
-/// `hasEsmSyntax` decision over oxc's parse result:
-///   * a value (non-`type`) `import`/`export` declaration, or a bare `import "x"`
-///     (no specifiers), or `import.meta`, → true;
-///   * otherwise, `has_module_syntax` set with NO import/export/meta is the
-///     top-level-await case → true.
-fn has_value_esm(body: &[Statement<'_>], has_module_syntax: bool, has_import_meta: bool) -> bool {
-    // `import.meta` anywhere forces module format (the JS `mod.importMetas.length
-    // > 0` rule), regardless of imports/exports.
-    if has_import_meta {
-        return true;
-    }
-
-    let mut saw_import_export = false;
-
-    for stmt in body {
-        match stmt {
-            Statement::ImportDeclaration(decl) => {
-                saw_import_export = true;
-                // `import type ...` is erased; it does not force module format.
-                if decl.import_kind.is_type() {
-                    continue;
-                }
-                // A bare `import "x"` (no specifiers) is a value import. Otherwise
-                // it's a value import iff at least one specifier is non-type.
-                match &decl.specifiers {
-                    None => return true,
-                    Some(specs) => {
-                        if specs.iter().any(|s| !specifier_is_type(s)) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            Statement::ExportNamedDeclaration(decl) => {
-                saw_import_export = true;
-                if decl.export_kind.is_type() {
-                    continue;
-                }
-                // `export const x = ...` (a declaration) or any non-type specifier
-                // is a value export.
-                if decl.declaration.is_some()
-                    || decl.specifiers.iter().any(|s| !s.export_kind.is_type())
-                {
-                    return true;
-                }
-                // A lone bare `export {}` (no declaration, no specifiers): value
-                // export per the old JS `entries.length === 0` rule. It has to be
-                // decided here, because `saw_import_export` keeps the
-                // top-level-await fallthrough below from seeing it.
-                if decl.specifiers.is_empty() {
-                    return true;
-                }
-            }
-            Statement::ExportDefaultDeclaration(_) => return true,
-            Statement::ExportAllDeclaration(decl) => {
-                saw_import_export = true;
-                if !decl.export_kind.is_type() {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Top-level await: `has_module_syntax` is set with no static import/export/meta
-    // (import.meta already returned above). This is the JS TLA branch.
-    has_module_syntax && !saw_import_export
-}
-
-fn specifier_is_type(spec: &ImportDeclarationSpecifier<'_>) -> bool {
-    use ImportDeclarationSpecifier as S;
-    match spec {
-        S::ImportSpecifier(s) => s.import_kind.is_type(),
-        // default and namespace specifiers are always value bindings
-        S::ImportDefaultSpecifier(_) | S::ImportNamespaceSpecifier(_) => false,
     }
 }
 

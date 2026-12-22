@@ -150,6 +150,8 @@ nub-cache-key = { path = "../nub-cache-key" }
 # The YAML/TOML/JSON5/JSONC parsers, shared with nub-cli so a data import cannot
 # mean one thing at run time and another when compiled.
 nub-data-formats = { path = "../nub-data-formats" }
+# What syntax makes a file an ES module. Its oxc crates are the ones the umbrella pulls in.
+nub-phantom-core = { path = "../nub-phantom-core" }
 # tsconfig discovery / parse / `extends` / `paths` (the get-tsconfig@4.14.0 port),
 # moved OUT of this crate so the CLI can read the same tsconfig before it spawns Node
 # and turn `compilerOptions.customConditions` into `--conditions=`. `src/tsconfig.rs`
