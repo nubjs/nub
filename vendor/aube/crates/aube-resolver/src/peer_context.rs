@@ -843,6 +843,16 @@ pub fn apply_peer_contexts(
     canonical: LockfileGraph,
     options: &PeerContextOptions,
 ) -> Result<LockfileGraph, crate::Error> {
+    // This pass joins `name@tail` by hand. That is the key, for a git or tarball
+    // package too: the resolver and the npm, yarn and bun readers store what
+    // follows the name in it. Only the pnpm reader stores a URL, and its graph
+    // has its peer contexts already.
+    debug_assert!(canonical.packages.values().all(|pkg| {
+        pkg.dependencies.iter().all(|(name, tail)| {
+            let key = canonical.edge_target(name, tail);
+            key.is_none_or(|key| key == format!("{name}@{tail}"))
+        })
+    }));
     let mut current = canonical;
     let mut converged = false;
     // Hash both keys and dependency tails. A peer-context iteration can
