@@ -339,8 +339,8 @@ pub(crate) fn convert_lockfile(
         .map_err(|e| anyhow::anyhow!("{e}"))
         .context("reading package.json for the lockfile conversion")?;
     let mut graph = parse_source_graph(from, from_kind, &manifest)?;
-    super::backfill_imported_graph(&mut graph, from_kind, root)?;
     let to_kind = target_kind(target);
+    super::backfill_imported_graph(&mut graph, from_kind, to_kind, root)?;
     // A pnpm-format lockfile is read back as already peer-resolved, so an npm,
     // yarn or bun source (no peer contexts recorded) gets the pass `nub import`
     // runs; without it the written snapshots lack peer suffixes and the edges

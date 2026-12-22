@@ -533,22 +533,15 @@ bar@^2.0.0:
     let out = tempfile::NamedTempFile::new().unwrap();
     write_classic(out.path(), &graph, &manifest).unwrap();
 
-    // Re-parse the output. The manifest is the same — direct-dep
-    // resolution requires a spec key of `foo@^1.0.0`, but the
-    // writer emits `"foo@1.2.3"`. So direct-dep lookup will
-    // miss; we only assert the packages/transitives round-trip.
-    let reparsed_manifest = make_manifest(&[], &[]);
-    let reparsed = parse(out.path(), &reparsed_manifest).unwrap();
-
+    let reparsed = parse(out.path(), &manifest).unwrap();
+    assert_eq!(reparsed.importers["."][0].dep_path, "foo@1.2.3");
     assert!(reparsed.packages.contains_key("foo@1.2.3"));
     assert!(reparsed.packages.contains_key("bar@2.5.0"));
     assert_eq!(
         reparsed.packages["foo@1.2.3"].integrity.as_deref(),
         Some("sha512-foo")
     );
-    // foo's transitive dep on bar must still resolve: the writer
-    // emits `bar "2.5.0"` under foo's dependencies, and reparse
-    // finds the block keyed `"bar@2.5.0"` via spec_to_dep_path.
+    // foo asks for `bar "^2.0.0"`, which bar's entry answers.
     assert_eq!(
         reparsed.packages["foo@1.2.3"]
             .dependencies
@@ -617,7 +610,7 @@ rolldown@1.2.12:
     let written = std::fs::read_to_string(out.path()).unwrap();
     let block = written
         .split("\n\n")
-        .find(|b| b.starts_with("\"rolldown@1.2.12\""))
+        .find(|b| b.contains("\nrolldown@1.2.12:") || b.starts_with("rolldown@1.2.12:"))
         .unwrap();
     assert!(
         block.contains(
@@ -3448,7 +3441,7 @@ fn test_write_classic_git_dep_uses_declared_descriptor_and_codeload_resolved() {
     let written = std::fs::read_to_string(out.path()).unwrap();
 
     assert!(
-        written.contains("\"ms@vercel/ms#4ff48cec\":\n"),
+        written.contains("ms@vercel/ms#4ff48cec:\n"),
         "git block must be keyed by the declared descriptor:\n{written}"
     );
     assert!(

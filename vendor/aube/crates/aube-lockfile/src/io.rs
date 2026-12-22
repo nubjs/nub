@@ -171,6 +171,20 @@ impl LockfileKind {
         }
     }
 
+    /// Whether an entry has to say where its archive is. Yarn 1 takes one that
+    /// doesn't for no entry at all, and picks a version afresh.
+    pub fn requires_tarball_url(self) -> bool {
+        match self {
+            LockfileKind::Yarn => true,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => false,
+        }
+    }
+
     /// Whether the format records the integrity of a package's tarball. Yarn
     /// 2+ records a checksum of the zip it repacks the tarball into, which
     /// says nothing about the tarball.

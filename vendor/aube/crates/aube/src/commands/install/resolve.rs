@@ -1190,10 +1190,10 @@ pub async fn fill_yarn_classic_holes(
     Ok(as_locked)
 }
 
-/// Fill in what a lockfile being converted doesn't record and the one it
-/// becomes does: the same fields, and the tarballs' integrity. A conversion
-/// downloads no packages, so it asks the registry about every one that isn't
-/// on disk, as Bun does after migrating a yarn or pnpm lockfile
+/// Fill in what a lockfile of `kind` doesn't record and the `target` it is being
+/// converted to does: the same fields, the tarballs' integrity, and where they
+/// are. A conversion downloads no packages, so it asks the registry about every
+/// one that isn't on disk, as Bun does after migrating a yarn or pnpm lockfile
 /// (`fetch_necessary_package_metadata_after_yarn_or_pnpm_migration`).
 ///
 /// A lockfile that lacks an entry it needs is refused, since written out in
@@ -1202,6 +1202,7 @@ pub async fn fill_yarn_classic_holes(
 pub async fn backfill_imported_graph(
     graph: &mut LockfileGraph,
     kind: LockfileKind,
+    target: LockfileKind,
     project_dir: &Path,
 ) -> miette::Result<()> {
     if kind == LockfileKind::Yarn {
@@ -1215,9 +1216,6 @@ pub async fn backfill_imported_graph(
     if let DriftStatus::Stale { reason } = graph.check_required_entries(kind) {
         return Err(miette!("{} is broken: {reason}", kind.filename()));
     }
-    if kind.records_package_metadata() && kind.records_integrity() {
-        return Ok(());
-    }
     let client = crate::commands::make_client(project_dir);
     let packument_cache_dir = crate::commands::packument_cache_dir_for_cwd(project_dir);
     if !kind.records_package_metadata() {
@@ -1227,6 +1225,9 @@ pub async fn backfill_imported_graph(
     }
     if !kind.records_integrity() {
         fill_integrity_from_registry(graph, &client, &packument_cache_dir).await;
+    }
+    if target.requires_tarball_url() {
+        crate::commands::record_tarball_urls(&client, graph);
     }
     Ok(())
 }

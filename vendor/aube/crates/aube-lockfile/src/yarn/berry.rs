@@ -1316,14 +1316,6 @@ pub fn write_berry(
     // range find a matching header.
     let mut extra_specs: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
     let mut patch_specs: BTreeMap<String, String> = BTreeMap::new();
-    let manifest_ranges: Vec<(String, String)> = manifest
-        .dependencies
-        .iter()
-        .chain(manifest.dev_dependencies.iter())
-        .chain(manifest.optional_dependencies.iter())
-        .chain(manifest.peer_dependencies.iter())
-        .map(|(n, r)| (n.clone(), r.clone()))
-        .collect();
     let format_berry_spec = |dep_name: &str, range: &str| {
         if range_has_protocol(range) {
             format!("{dep_name}@{range}")
@@ -1342,14 +1334,11 @@ pub fn write_berry(
             None => key,
         }
     };
-    for dep in graph.importers.get(".").into_iter().flatten() {
+    for (dep, range) in super::declared_by_importers(graph, manifest) {
         let canonical_key = block_key(crate::npm::canonical_key_from_dep_path(&dep.dep_path));
         if !canonical.contains_key(&canonical_key) {
             continue;
         }
-        let Some((_, range)) = manifest_ranges.iter().find(|(n, _)| n == &dep.name) else {
-            continue;
-        };
         let manifest_spec = format_berry_spec(&dep.name, range);
         let pkg = canonical.get(&canonical_key).copied().unwrap();
         if patch_spec_matches(&manifest_spec, pkg, &resolved_patched) {
