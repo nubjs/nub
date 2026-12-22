@@ -66,6 +66,7 @@ impl Resolver {
             dedupe_peers: false,
             peer_hoisting: aube_util::engine_context().peer_hoisting,
             resolve_peers_from_workspace_root: true,
+            lockfile_per_project: false,
             registry_supports_time_field: false,
             force_metadata_primer: false,
             packument_network_concurrency: None,
@@ -127,6 +128,7 @@ impl Resolver {
                 dedupe_peers: false,
                 peer_hoisting: aube_util::engine_context().peer_hoisting,
                 resolve_peers_from_workspace_root: true,
+                lockfile_per_project: false,
                 registry_supports_time_field: false,
                 force_metadata_primer: false,
                 packument_network_concurrency: None,
@@ -249,6 +251,12 @@ impl Resolver {
     /// from `.npmrc` / `pnpm-workspace.yaml` via the install command.
     pub fn with_resolve_peers_from_workspace_root(mut self, value: bool) -> Self {
         self.resolve_peers_from_workspace_root = value;
+        self
+    }
+
+    /// Whether each project has a lockfile of its own.
+    pub fn with_lockfile_per_project(mut self, value: bool) -> Self {
+        self.lockfile_per_project = value;
         self
     }
 
