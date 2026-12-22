@@ -110,6 +110,11 @@ pub fn set_global_loglevel_str(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the output options ahead of the command ask for silence.
+pub fn global_is_silent() -> bool {
+    matches!(proc_reporter(), Some(Reporter::Silent))
+}
+
 fn proc_reporter() -> Option<Reporter> {
     u8_to_reporter(PROC_REPORTER.load(Ordering::Relaxed))
 }

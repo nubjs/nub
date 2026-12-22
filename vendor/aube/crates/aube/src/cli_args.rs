@@ -70,7 +70,7 @@ pub struct NetworkArgs {
     /// Overrides `fetchRetries` / `fetch-retries` from `.npmrc` /
     /// `aube-workspace.yaml` when set. Pair with `--fetch-timeout` to
     /// fail fast in scripted test runs.
-    #[usage(long, value_name = "N")]
+    #[usage(long, value_name = "N", global)]
     pub fetch_retries: Option<u64>,
 
     /// Exponential backoff factor between retry attempts.
@@ -78,21 +78,21 @@ pub struct NetworkArgs {
     /// Overrides `fetchRetryFactor` / `fetch-retry-factor` from
     /// `.npmrc` / `aube-workspace.yaml` when set. Integer-only;
     /// fractional values like `1.5` are rejected.
-    #[usage(long, value_name = "N")]
+    #[usage(long, value_name = "N", global)]
     pub fetch_retry_factor: Option<u64>,
 
     /// Upper bound (ms) on the computed retry backoff.
     ///
     /// Overrides `fetchRetryMaxtimeout` / `fetch-retry-maxtimeout` from
     /// `.npmrc` / `aube-workspace.yaml` when set.
-    #[usage(long, value_name = "MS")]
+    #[usage(long, value_name = "MS", global)]
     pub fetch_retry_maxtimeout: Option<u64>,
 
     /// Lower bound (ms) on the computed retry backoff.
     ///
     /// Overrides `fetchRetryMintimeout` / `fetch-retry-mintimeout` from
     /// `.npmrc` / `aube-workspace.yaml` when set.
-    #[usage(long, value_name = "MS")]
+    #[usage(long, value_name = "MS", global)]
     pub fetch_retry_mintimeout: Option<u64>,
 
     /// Per-request HTTP timeout in milliseconds.
@@ -100,14 +100,14 @@ pub struct NetworkArgs {
     /// Overrides `fetchTimeout` / `fetch-timeout` from `.npmrc` /
     /// `aube-workspace.yaml` when set. Covers the whole request
     /// (headers and body together).
-    #[usage(long, value_name = "MS")]
+    #[usage(long, value_name = "MS", global)]
     pub fetch_timeout: Option<u64>,
 
     /// Override the default registry URL for this invocation.
     ///
     /// Use this npm registry URL for package metadata, tarballs,
     /// audit requests, dist-tags, and registry writes.
-    #[usage(long, value_name = "URL")]
+    #[usage(long, value_name = "URL", global)]
     pub registry: Option<String>,
 }
 

@@ -413,6 +413,34 @@ mod tests {
             .map(|s| s.name)
     }
 
+    /// pnpm reads an option of a command group on either side of the
+    /// subcommand. The parser does only when the option is `global`, or when
+    /// the subcommands that take it declare it too, as those of `config` do.
+    #[test]
+    fn a_command_groups_options_parse_after_its_subcommand() {
+        let mut groups = 0;
+        for (root, path) in commands() {
+            // The top-level tree is dispatched by hand, not as a group.
+            if root.subcommands.is_empty() || !path.is_empty() {
+                continue;
+            }
+            groups += 1;
+            for flag in root.flags {
+                let redeclared = root
+                    .subcommands
+                    .iter()
+                    .any(|sub| sub.flags.iter().any(|f| f.longs == flag.longs));
+                assert!(
+                    flag.global || redeclared,
+                    "nub {} <subcommand> --{} is refused",
+                    root.name,
+                    flag.longs[0]
+                );
+            }
+        }
+        assert!(groups >= 4, "saw {groups} command groups");
+    }
+
     #[test]
     fn every_switch_takes_pnpms_value_grammar() {
         // The settings Nub reads, not every one the engine declares.

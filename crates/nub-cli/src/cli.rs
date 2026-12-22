@@ -2132,9 +2132,30 @@ fn is_normalizable_leading_flag_verb(verb: &str) -> bool {
 /// subcommand-first order (`run -r build`, `install -r`, `list -r`). Anything
 /// else — a Node flag, a file,
 /// `nub <file>`, eval — leaves the args untouched, so file/passthrough/eval
-/// dispatch is unaffected. Returns `None` when no normalization applies. Keep the
-/// flag lists in sync with the `Run` subcommand's `#[arg]` set.
+/// dispatch is unaffected. Returns `None` when no normalization applies. The
+/// lists hold every option of `run`, which
+/// `every_run_option_goes_ahead_of_the_command` enforces, and those of `dlx`.
 fn normalize_leading_run_flags(args: &[String]) -> Option<Vec<String>> {
+    // Options the scan in [`run_nub`] reads ahead of any command. They stay
+    // there, in between the ones that move.
+    const OWN_BOOL_FLAGS: &[&str] = &[
+        "-s",
+        "--silent",
+        "--verbose",
+        "--show-warnings",
+        "--color",
+        "--no-color",
+        "--no-check",
+        "--no-install",
+        "--no-env-file",
+    ];
+    const OWN_VALUE_FLAGS: &[&str] = &[
+        "--cwd",
+        "--reporter",
+        "--loglevel",
+        "--env-file",
+        "--env-file-if-exists",
+    ];
     const BOOL_FLAGS: &[&str] = &[
         "-r",
         "--recursive",
@@ -2155,6 +2176,9 @@ fn normalize_leading_run_flags(args: &[String]) -> Option<Vec<String>> {
         "--reporter-hide-prefix",
         "--if-present",
         "--node",
+        "-c",
+        "--shell-mode",
+        "--allow-build", // takes its value after `=` alone
     ];
     const VALUE_FLAGS: &[&str] = &[
         "-F",
@@ -2164,50 +2188,57 @@ fn normalize_leading_run_flags(args: &[String]) -> Option<Vec<String>> {
         "--script-shell",
         "--resume-from",
         "--workspace-concurrency",
+        "--package",
     ];
     let mut i = 0;
+    let mut own: Vec<String> = Vec::new();
     let mut leading: Vec<String> = Vec::new();
-    // pnpm's `-C <dir>` / `--dir <dir>` before the verb is Nub's global
-    // `--cwd`, which every verb honors; after the verb it means that verb's
-    // own `--dir`, which not every verb has.
-    let mut dir: Option<String> = None;
+    let mut has_dir = false;
     while i < args.len() {
-        let bare = args[i].split('=').next().unwrap_or("");
+        let (bare, inline_value) = match args[i].split_once('=') {
+            Some((bare, value)) => (bare, Some(value)),
+            None => (args[i].as_str(), None),
+        };
+        // pnpm's `-C <dir>` / `--dir <dir>` before the verb is Nub's global
+        // `--cwd`, which every verb honors; after the verb it means that verb's
+        // own `--dir`, which not every verb has.
         if bare == "-C" || bare == "--dir" {
-            if let Some((_, value)) = args[i].split_once('=') {
-                dir = Some(value.to_string());
-                i += 1;
-            } else if let Some(value) = args.get(i + 1) {
-                dir = Some(value.clone());
-                i += 2;
-            } else {
+            let Some(dir) = inline_value.or_else(|| args.get(i + 1).map(String::as_str)) else {
                 break;
-            }
+            };
+            own.extend(["--cwd".to_string(), dir.to_string()]);
+            has_dir = true;
+            i += if inline_value.is_some() { 1 } else { 2 };
+            continue;
+        }
+        let (into, takes_value) = if OWN_BOOL_FLAGS.contains(&bare) {
+            (&mut own, false)
+        } else if OWN_VALUE_FLAGS.contains(&bare) {
+            (&mut own, true)
         } else if BOOL_FLAGS.contains(&bare) {
-            leading.push(args[i].clone());
-            i += 1;
+            (&mut leading, false)
         } else if VALUE_FLAGS.contains(&bare) {
-            let has_inline_value = args[i].contains('=');
-            leading.push(args[i].clone());
-            i += 1;
-            if !has_inline_value && i < args.len() {
-                leading.push(args[i].clone()); // the space-separated value
-                i += 1;
-            }
+            (&mut leading, true)
         } else {
             break; // not a run-flag — stop scanning
-        }
+        };
+        // The flag, and its space-separated value if it has one.
+        let end = args.len().min(
+            i + if takes_value && inline_value.is_none() {
+                2
+            } else {
+                1
+            },
+        );
+        into.extend_from_slice(&args[i..end]);
+        i = end;
     }
-    if (!leading.is_empty() || dir.is_some())
+    if (!leading.is_empty() || has_dir)
         && args
             .get(i)
             .is_some_and(|v| is_normalizable_leading_flag_verb(v))
     {
-        let mut out = Vec::with_capacity(args.len() + 1);
-        if let Some(dir) = dir {
-            out.push("--cwd".to_string());
-            out.push(dir);
-        }
+        let mut out = own;
         out.push(args[i].clone()); // subcommand first
         out.extend(leading); // then the moved run-flags
         out.extend(args[i + 1..].iter().cloned()); // then the subcommand's argv
@@ -2277,28 +2308,46 @@ fn run_nub() -> Result<i32> {
             i += 1;
             continue;
         }
+        // Nub's own switches take `=true` and `=false` here as they do after
+        // the command (see `switches`), and the last spelling decides.
+        let (switch, on) = match arg.split_once('=') {
+            Some((name, "true")) => (name, true),
+            Some((name, "false")) => (name, false),
+            _ => (arg.as_str(), true),
+        };
+        let slot = match switch {
+            "--version" | "-v" | "-V" => Some(&mut version),
+            "--watch" => Some(&mut watch),
+            "--node" => Some(&mut compat),
+            // The pre-run dependency-freshness opt-out on the top-level file
+            // runner (`nub --no-check foo.ts`). Consumed here so it never reaches
+            // Node as an unknown flag; after the entry point it forwards to the
+            // script (the three-position rule). `--no-install` is the alias.
+            "--no-check" | "--no-install" => Some(&mut no_check),
+            "--silent" | "-s" => Some(&mut silent),
+            // `--verbose` is the user-facing spelling; `--show-warnings` is its
+            // legacy twin. Both raise nub's diagnostic verbosity (e.g. the full
+            // transport-error chain behind the one-line offline message).
+            "--verbose" | "--show-warnings" => Some(&mut show_warnings),
+            // `--no-env-file` suppresses ALL env-file loading (auto-discovery +
+            // any explicit `--env-file`). Consumed here so it never reaches Node
+            // (which has no such flag); after the entrypoint it forwards to the
+            // script (the three-position rule). Wins over `--env-file` regardless
+            // of order — the two flags may both appear, this decides at scan end.
+            "--no-env-file" => Some(&mut no_env_file),
+            _ => None,
+        };
+        if let Some(slot) = slot {
+            *slot = on;
+            i += 1;
+            continue;
+        }
         match arg.as_str() {
-            "--version" | "-v" | "-V" => version = true,
             "-h" => show_help = true,
             "--help" => {
                 show_help = true;
                 help_verbose = true;
             }
-            "--watch" => watch = true,
-            "--node" => compat = true,
-            // The pre-run dependency-freshness opt-out on the top-level file
-            // runner (`nub --no-check foo.ts`). Consumed here so it never reaches
-            // Node as an unknown flag; after the entry point it forwards to the
-            // script (the three-position rule). `--no-install` is the alias.
-            "--no-check" | "--no-install" => {
-                no_check = true;
-                crate::verify_deps::disable();
-            }
-            "--silent" | "-s" => silent = true,
-            // `--verbose` is the user-facing spelling; `--show-warnings` is its
-            // legacy twin. Both raise nub's diagnostic verbosity (e.g. the full
-            // transport-error chain behind the one-line offline message).
-            "--verbose" | "--show-warnings" => show_warnings = true,
             "--cwd" => {
                 i += 1;
                 if i < raw_args.len() {
@@ -2355,12 +2404,6 @@ fn run_nub() -> Result<i32> {
             s if s.starts_with("--loglevel=") => {
                 loglevel_val = Some(s["--loglevel=".len()..].to_string());
             }
-            // `--no-env-file` suppresses ALL env-file loading (auto-discovery +
-            // any explicit `--env-file`). Consumed here so it never reaches Node
-            // (which has no such flag); after the entrypoint it forwards to the
-            // script (the three-position rule). Wins over `--env-file` regardless
-            // of order — the two flags may both appear, this decides at scan end.
-            "--no-env-file" => no_env_file = true,
             s if s == "--env-file"
                 || s.starts_with("--env-file=")
                 || s == "--env-file-if-exists"
@@ -2541,6 +2584,9 @@ fn run_nub() -> Result<i32> {
     let _ = ENV_FILE_PRESENT.set(env_file_present);
     // Record `--no-env-file` so every env-file consumer loads nothing.
     let _ = NO_ENV_FILE.set(no_env_file);
+    if no_check {
+        crate::verify_deps::disable();
+    }
 
     SHOW_WARNINGS.store(show_warnings, Ordering::Relaxed);
     SILENT.store(silent, Ordering::Relaxed);
@@ -2550,10 +2596,9 @@ fn run_nub() -> Result<i32> {
 
     // Record the pre-verb PM output flags as process defaults so a PM verb
     // dispatched below (`nub --silent install`, `nub --reporter=silent add foo`)
-    // honors them — the per-verb flag still wins. A `run`/file-run path
-    // simply doesn't read these defaults (run carries its own `--reporter`), so
-    // they're inert there. Invalid `--reporter`/`--loglevel` values get the same
-    // clean usage error the parser gives for the per-verb form.
+    // honors them — the per-verb flag still wins. `run` reads only a silent
+    // reporter from them, and a file run nothing. Invalid `--reporter`/`--loglevel`
+    // values get the same clean usage error the parser gives for the per-verb form.
     if silent {
         crate::pm_engine::output::set_global_silent();
     }
@@ -3140,9 +3185,12 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 Some(ReporterMode::Silent) => SILENT.store(true, Ordering::Relaxed),
                 Some(ReporterMode::Ndjson) => REPORTER_NDJSON.store(true, Ordering::Relaxed),
                 // No explicit `--reporter` flag: honor `npm_config_reporter=silent`
-                // from the environment (pnpm parity — suppresses the run preamble).
+                // from the environment, and `--reporter=silent` ahead of the command
+                // (pnpm parity — suppresses the run preamble).
                 Some(ReporterMode::Default) | None => {
-                    if npm_config_reporter_is_silent() {
+                    if npm_config_reporter_is_silent()
+                        || (reporter.is_none() && crate::pm_engine::output::global_is_silent())
+                    {
                         SILENT.store(true, Ordering::Relaxed);
                     }
                 }
@@ -13359,6 +13407,27 @@ mod tests {
             norm(&["--reporter-hide-prefix", "run", "build"]),
             Some(v(&["run", "--reporter-hide-prefix", "build"]))
         );
+        // Options Nub reads ahead of any command stay there, wherever they sit
+        // among the ones that move.
+        assert_eq!(
+            norm(&["-s", "--filter", "a", "--color=always", "run", "build"]),
+            Some(v(&[
+                "-s",
+                "--color=always",
+                "run",
+                "--filter",
+                "a",
+                "build"
+            ]))
+        );
+        assert_eq!(
+            norm(&["-C", "a", "--loglevel", "error", "run", "build"]),
+            Some(v(&["--cwd", "a", "--loglevel", "error", "run", "build"]))
+        );
+        assert_eq!(
+            norm(&["--package", "a", "--package=b", "-c", "dlx", "a | b"]),
+            Some(v(&["dlx", "--package", "a", "--package=b", "-c", "a | b"]))
+        );
 
         // Left untouched (None):
         assert_eq!(norm(&["run", "-r", "build"]), None); // already canonical
@@ -13366,6 +13435,26 @@ mod tests {
         assert_eq!(norm(&["-r", "app.ts"]), None); // run-flag but no run/exec follows
         assert_eq!(norm(&["app.ts"]), None); // bare file
         assert_eq!(norm(&["-e", "code"]), None); // eval
+        assert_eq!(norm(&["--silent", "run", "build"]), None); // read by the scan
+        assert_eq!(norm(&["--silent", "-r", "app.ts"]), None);
+    }
+
+    #[test]
+    fn every_run_option_goes_ahead_of_the_command() {
+        let root = Cli::command();
+        let run = root.subcommands.iter().find(|c| c.name == "run").unwrap();
+        let globals = root.flags.iter().filter(|f| f.global);
+        for flag in run.flags.iter().chain(globals) {
+            for long in flag.longs {
+                let mut args = vec![format!("--{long}")];
+                if flag.takes_value && !flag.require_equals {
+                    args.push("1".to_string());
+                }
+                args.extend(["-r", "run", "build"].map(String::from));
+                let moved = normalize_leading_run_flags(&args);
+                assert!(moved.is_some(), "nub {} reaches Node", args.join(" "));
+            }
+        }
     }
 
     #[test]

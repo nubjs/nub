@@ -1154,6 +1154,19 @@ fn pkg_and_set_script_edit_the_manifest_in_place() {
     let (stdout, _, code) = ctx.run(&["pkg", "get", "scripts.test"]);
     assert_eq!((stdout.trim(), code), ("vitest", 0));
 
+    // An option after the fields is an option, not one more field.
+    let (_, stderr, code) = ctx.run(&["pkg", "set", "private=true", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let (stdout, _, _) = ctx.run(&["pkg", "get", "private"]);
+    assert_eq!(stdout.trim(), "true");
+    let (stdout, _, _) = ctx.run(&["pkg", "get", "name", "--json"]);
+    assert_eq!(stdout.trim(), "\"pmfam-fixture\"");
+    let sub = ctx.project.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("package.json"), r#"{"name":"inner"}"#).unwrap();
+    let (stdout, _, _) = ctx.run(&["pkg", "get", "name", "-C", "sub"]);
+    assert_eq!(stdout.trim(), "inner");
+
     // set-script is the scripts-map sugar.
     let (_, _, code) = ctx.run(&["set-script", "build", "tsc", "-p", "."]);
     assert_eq!(code, 0);

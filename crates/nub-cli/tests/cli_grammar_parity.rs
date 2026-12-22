@@ -316,6 +316,10 @@ fn leading_global_flags_before_info_verb_reach_engine() {
         (&["-r", "ls"], "pnpm -r ls (alias)"),
         (&["--filter", "a", "list"], "pnpm --filter <x> list"),
         (&["-F", "a", "why", "a"], "pnpm -F <x> why <pkg>"),
+        (
+            &["--silent", "--filter", "a", "--color=never", "list"],
+            "pnpm --silent --filter <x> --color=never list",
+        ),
         (&["-r", "why", "a"], "pnpm -r why <pkg>"),
         (&["-r", "outdated"], "pnpm -r outdated"),
         (&["-r", "licenses"], "pnpm -r licenses"),

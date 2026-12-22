@@ -10500,6 +10500,24 @@ fn single_package_run_echoes_command_to_stderr_unless_silent() {
         "the script must still run under --silent"
     );
 
+    // Ahead of the command a switch takes a value too, and the last one decides.
+    for (switches, silent) in [
+        (&["--silent=false"][..], false),
+        (&["-s", "--silent=false"], false),
+        (&["--silent=false", "-s=true"], true),
+        (&["--reporter=silent"], true),
+    ] {
+        let out = Command::new(nub_binary())
+            .args(switches)
+            .args(["run", "greet"])
+            .current_dir(&fixture)
+            .output()
+            .expect("failed to spawn nub");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{switches:?}: {stderr}");
+        assert_eq!(!stderr.contains("$ echo"), silent, "{switches:?}: {stderr}");
+    }
+
     // #146: forwarded CLI args appear in the echoed preamble, spliced + escaped
     // exactly as executed, so the displayed command matches the effective one. A
     // metachar arg is shell-quoted in the echo (and reaches the script as one
