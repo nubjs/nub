@@ -138,7 +138,7 @@ pub(crate) use fs_helpers::{
     format_virtual_store_display_prefix, is_link_or_junction_metadata, remove_existing, symlink_dir,
 };
 pub(crate) use manifest_io::{
-    load_manifest, load_manifest_or_default, update_manifest_json_object,
+    load_manifest, load_manifest_or_default, read_manifest, update_manifest_json_object,
     write_manifest_dep_sections, write_manifest_json,
 };
 pub(crate) use package_spec::{
@@ -147,7 +147,10 @@ pub(crate) use package_spec::{
 };
 pub(crate) use project_lock::take_install_project_lock;
 pub(crate) use project_lock::take_project_lock;
-pub(crate) use script_settings::{configure_script_settings, configure_script_settings_for_cwd};
+pub use script_settings::ignore_scripts_flag;
+pub(crate) use script_settings::{
+    LifecycleScripts, configure_script_settings, configure_script_settings_for_cwd,
+};
 pub(crate) use settings_context::{
     FileSources, GlobalOutputFlags, build_resolver, chained_frozen_mode, default_lockfile_kind,
     default_lockfile_kind_for_cwd, ensure_registry_auth_for_package, expand_setting_path,

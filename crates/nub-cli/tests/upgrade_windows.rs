@@ -163,6 +163,76 @@ fn selfowned_upgrade_swaps_the_running_exe_via_the_rename_dance() {
     }
 }
 
+/// Another process holding the live `nub.exe` without delete sharing (an
+/// antivirus or indexer scanning a freshly written binary) fails every rename of
+/// it with a sharing violation until it lets go. The swap waits that out instead
+/// of failing the upgrade, as the rename-dance test above once did on CI (#1248).
+#[test]
+fn selfowned_upgrade_waits_out_a_transient_lock_on_the_running_exe() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    const FILE_SHARE_READ: u32 = 0x1;
+
+    let root = tmp("lock");
+    let release_root = tmp("lock-rel");
+    make_fake_release(&release_root);
+    let install = make_selfowned_install(&root);
+    let bin = install.join("bin");
+
+    // Read sharing only: the exe still starts, but no rename of it can succeed
+    // until this handle closes.
+    let scanner = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(bin.join("nub.exe"))
+        .unwrap();
+    let mut child = Command::new(bin.join("nub.exe"))
+        .args(["upgrade", "--version", FAKE_VERSION])
+        .env("NUB_RELEASE_BASE_URL", file_url(&release_root))
+        .current_dir(&root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // The upgrade renames the extracted binary to `nub.exe.ready` in its staging
+    // dir just before the live exe moves aside, so from then on it can only be
+    // waiting on this handle.
+    let ready = || {
+        std::fs::read_dir(&install).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".nub-upgrade-")
+                && entry.path().join("staged").join("nub.exe.ready").exists()
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready() && child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the upgrade never reached the swap"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let blocked = child.try_wait().unwrap().is_none();
+    drop(scanner);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "upgrade failed while another process briefly held nub.exe\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        blocked,
+        "the upgrade finished while nub.exe was still held, so the swap never met the lock"
+    );
+    assert_eq!(std::fs::read(bin.join("nub.exe")).unwrap(), NEW_BYTES);
+}
+
 #[test]
 fn selfowned_upgrade_rejects_a_tampered_archive_and_leaves_the_install_untouched() {
     let root = tmp("tamper");

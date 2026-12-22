@@ -43,10 +43,12 @@ pub use engine_context::{
     CliSupportedArchitectures, EngineContext, ScriptShell, WorkspaceNpmrc, engine_context,
     set_engine_context, update_engine_context,
 };
+pub mod overrides;
 pub mod path;
 pub mod pkg;
 pub mod snapshot;
 pub mod terminal;
+pub mod tree_lock;
 pub mod url;
 
 use serde::{Deserialize, Deserializer};

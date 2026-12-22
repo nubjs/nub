@@ -105,7 +105,54 @@ impl<'a> LockedIndex<'a> {
         exact_identity: bool,
         vulnerable_ranges: &BTreeMap<String, Vec<String>>,
     ) -> Option<&'a LockedPackage> {
-        self.bucket(name).iter().copied().find(|p| {
+        self.satisfying(
+            name,
+            range,
+            registry_name,
+            exact_identity,
+            vulnerable_ranges,
+        )
+        .next()
+    }
+
+    /// The highest version among [`Self::find_satisfying`]'s candidates, and
+    /// the first in dep-path order among its peer variants.
+    pub fn find_highest_satisfying(
+        &self,
+        name: &str,
+        range: &str,
+        registry_name: &str,
+        exact_identity: bool,
+        vulnerable_ranges: &BTreeMap<String, Vec<String>>,
+    ) -> Option<&'a LockedPackage> {
+        self.satisfying(
+            name,
+            range,
+            registry_name,
+            exact_identity,
+            vulnerable_ranges,
+        )
+        .reduce(|best, p| {
+            let higher = match (
+                node_semver::Version::parse(&p.version),
+                node_semver::Version::parse(&best.version),
+            ) {
+                (Ok(p), Ok(best)) => p > best,
+                _ => p.version > best.version,
+            };
+            if higher { p } else { best }
+        })
+    }
+
+    fn satisfying<'s>(
+        &'s self,
+        name: &'s str,
+        range: &'s str,
+        registry_name: &'s str,
+        exact_identity: bool,
+        vulnerable_ranges: &'s BTreeMap<String, Vec<String>>,
+    ) -> impl Iterator<Item = &'a LockedPackage> + 's {
+        self.bucket(name).iter().copied().filter(move |p| {
             !p.in_bundle
                 && p.local_source.is_none()
                 && (!exact_identity || p.registry_name() == registry_name)
@@ -328,6 +375,31 @@ mod tests {
                 .map(|p| p.version.as_str()),
             Some("1.0.0"),
         );
+    }
+
+    /// Dep-path order puts `7.10.0` and `7.3.8` ahead of `7.5.1`, so only a
+    /// version comparison picks `7.10.0`; a vulnerable higher version is
+    /// passed over as it is for the first match.
+    #[test]
+    fn the_highest_satisfying_version_wins_over_dep_path_order() {
+        let graph = LockfileGraph {
+            packages: BTreeMap::from([
+                ("sv@7.10.0".to_string(), locked("sv", "7.10.0")),
+                ("sv@7.3.8".to_string(), locked("sv", "7.3.8")),
+                ("sv@7.5.1".to_string(), locked("sv", "7.5.1")),
+                ("sv@8.0.0".to_string(), locked("sv", "8.0.0")),
+            ]),
+            ..Default::default()
+        };
+        let index = LockedIndex::new(Some(&graph));
+        let highest = |vuln: &BTreeMap<String, Vec<String>>| {
+            index
+                .find_highest_satisfying("sv", "^7.0.0", "sv", false, vuln)
+                .map(|p| p.version.as_str())
+        };
+        assert_eq!(highest(&BTreeMap::new()), Some("7.10.0"));
+        let vuln = BTreeMap::from([("sv".to_string(), vec!["7.10.0".to_string()])]);
+        assert_eq!(highest(&vuln), Some("7.5.1"));
     }
 
     #[test]

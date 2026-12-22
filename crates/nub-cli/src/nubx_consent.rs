@@ -233,7 +233,7 @@ fn write_ledger(path: &std::path::Path, ledger: &BTreeMap<String, Entry>) -> std
     }
     let body = serde_json::to_vec_pretty(ledger)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    let tmp = path.with_extension(format!("json.tmp-{}", nub_core::rand_suffix()));
     std::fs::write(&tmp, &body)?;
     std::fs::rename(&tmp, path)
 }

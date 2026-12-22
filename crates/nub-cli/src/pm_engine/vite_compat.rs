@@ -364,14 +364,14 @@ fn patch_one(file: &Path) {
 /// Replace `file`'s contents WITHOUT truncating its (possibly CAS-hardlinked)
 /// inode: write a temp sibling in the same directory, then atomically rename it
 /// over `file`. Same-dir keeps the rename on one filesystem (atomic); the temp
-/// name is process- + path-unique. Best-effort — a failure cleans up the temp
+/// name is unique per call. Best-effort — a failure cleans up the temp
 /// and leaves the original untouched.
 fn write_breaking_hardlink(file: &Path, bytes: &[u8]) {
     let Some(dir) = file.parent() else {
         return;
     };
     let stem = file.file_name().and_then(|n| n.to_str()).unwrap_or("chunk");
-    let tmp = dir.join(format!(".{stem}.nub-{}.tmp", std::process::id()));
+    let tmp = dir.join(format!(".{stem}.nub-{}.tmp", nub_core::rand_suffix()));
     if std::fs::write(&tmp, bytes).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return;

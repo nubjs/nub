@@ -270,7 +270,7 @@ pub struct WorkspaceConfig {
     // -- Dependency Resolution --
     /// Override any dependency in the dependency graph.
     #[serde(default)]
-    pub overrides: BTreeMap<String, String>,
+    pub overrides: aube_util::overrides::OverrideMap,
 
     /// `name@version` → patch-file-path map. pnpm v10 moved this out
     /// of `package.json`'s `pnpm.patchedDependencies` so users can
@@ -308,12 +308,15 @@ pub struct WorkspaceConfig {
     #[serde(default, rename = "ignoredOptionalDependencies")]
     pub ignored_optional_dependencies: Vec<String>,
 
-    /// Override for the pnpmfile path. pnpm lets users point at a
-    /// non-default location; aube's default is `cwd/.pnpmfile.mjs`
-    /// when present, otherwise `cwd/.pnpmfile.cjs`.
-    /// Relative paths resolve against the workspace root.
-    #[serde(default, rename = "pnpmfilePath")]
-    pub pnpmfile_path: Option<String>,
+    /// The `pnpmfile`, `globalPnpmfile` and `ignorePnpmfile` settings, read
+    /// through `aube_settings::resolved`; typed here only so
+    /// `meta::workspace_yaml_keys_...` sees the keys as real fields.
+    #[serde(default)]
+    pub pnpmfile: Option<yaml_serde::Value>,
+    #[serde(default)]
+    pub global_pnpmfile: Option<String>,
+    #[serde(default)]
+    pub ignore_pnpmfile: Option<bool>,
 
     /// Extend package metadata during resolution.
     #[serde(default)]

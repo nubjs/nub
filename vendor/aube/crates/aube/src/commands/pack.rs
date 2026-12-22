@@ -22,6 +22,7 @@
 //! them out of `node_modules`. Users who want it shipped can list it in
 //! the `files` field.
 
+use super::LifecycleScripts;
 use aube_manifest::PackageJson;
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -39,8 +40,8 @@ pub struct PackArgs {
     #[usage(long)]
     pub dry_run: bool,
     /// Skip `prepack` / `prepare` / `postpack` lifecycle scripts.
-    #[usage(long)]
-    pub ignore_scripts: bool,
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_scripts: Option<bool>,
     /// Print the result as a JSON object
     #[usage(long)]
     pub json: bool,
@@ -69,9 +70,10 @@ pub async fn run(args: PackArgs) -> miette::Result<()> {
     let invocation_cwd = crate::dirs::cwd()?;
     let project_root = crate::dirs::project_root()?;
 
-    run_pack_lifecycle_pre(&project_root, args.ignore_scripts).await?;
+    let scripts = LifecycleScripts::for_cwd(&project_root, args.ignore_scripts);
+    run_pack_lifecycle_pre(scripts, &project_root).await?;
     let archive = build_pack_archive(&project_root)?;
-    run_pack_lifecycle_post(&project_root, args.ignore_scripts).await?;
+    run_pack_lifecycle_post(scripts, &project_root).await?;
 
     let dest_dir = args
         .pack_destination
@@ -131,35 +133,35 @@ pub async fn run(args: PackArgs) -> miette::Result<()> {
 }
 
 /// Run `prepack` then `prepare` against the root manifest, in npm's
-/// documented order. No-op under `--ignore-scripts`, and silently
+/// documented order. No-op when scripts are ignored, and silently
 /// skips scripts that aren't defined. Shared with `aube publish` so
 /// the two commands can't drift on the pack-time lifecycle. The
 /// manifest is read once here so callers that chain multiple hooks
 /// don't re-parse `package.json` on every call.
 pub(crate) async fn run_pack_lifecycle_pre(
+    scripts: LifecycleScripts,
     project_root: &Path,
-    ignore_scripts: bool,
 ) -> miette::Result<()> {
-    if ignore_scripts {
+    if scripts.ignored() {
         return Ok(());
     }
     let manifest = read_root_manifest(project_root)?;
-    run_root_lifecycle_script(project_root, &manifest, "prepack").await?;
-    run_root_lifecycle_script(project_root, &manifest, "prepare").await?;
+    run_root_lifecycle_script(scripts, project_root, &manifest, "prepack").await?;
+    run_root_lifecycle_script(scripts, project_root, &manifest, "prepare").await?;
     Ok(())
 }
 
-/// Run `postpack` against the root manifest. No-op under
-/// `--ignore-scripts`. Symmetric with [`run_pack_lifecycle_pre`].
+/// Run `postpack` against the root manifest. No-op when scripts are
+/// ignored. Symmetric with [`run_pack_lifecycle_pre`].
 pub(crate) async fn run_pack_lifecycle_post(
+    scripts: LifecycleScripts,
     project_root: &Path,
-    ignore_scripts: bool,
 ) -> miette::Result<()> {
-    if ignore_scripts {
+    if scripts.ignored() {
         return Ok(());
     }
     let manifest = read_root_manifest(project_root)?;
-    run_root_lifecycle_script(project_root, &manifest, "postpack").await?;
+    run_root_lifecycle_script(scripts, project_root, &manifest, "postpack").await?;
     Ok(())
 }
 
@@ -179,11 +181,12 @@ pub(crate) fn read_root_manifest(project_root: &Path) -> miette::Result<PackageJ
 /// config before we spawn. The manifest is passed in so callers that
 /// chain multiple hooks can share a single parse.
 pub(crate) async fn run_root_lifecycle_script(
+    scripts: LifecycleScripts,
     project_root: &Path,
     manifest: &PackageJson,
     script_name: &str,
 ) -> miette::Result<()> {
-    if !manifest.scripts.contains_key(script_name) {
+    if scripts.ignored() || !manifest.scripts.contains_key(script_name) {
         return Ok(());
     }
     super::configure_script_settings_for_cwd(project_root, Some("pack"))?;

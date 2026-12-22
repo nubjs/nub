@@ -10,6 +10,20 @@ pub(crate) fn load_manifest(manifest_path: &Path) -> miette::Result<aube_manifes
         .wrap_err("failed to read package.json")
 }
 
+/// [`load_manifest`], with what the install records about the bytes it parsed.
+pub(crate) fn read_manifest(
+    manifest_path: &Path,
+) -> Result<(aube_manifest::PackageJson, crate::state::ManifestRead), aube_manifest::Error> {
+    let io = |e| aube_manifest::Error::Io(manifest_path.to_path_buf(), e);
+    let (bytes, read) = crate::state::ManifestRead::read(manifest_path).map_err(io)?;
+    let content = String::from_utf8(bytes)
+        .map_err(|e| io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+    Ok((
+        aube_manifest::PackageJson::parse(manifest_path, content)?,
+        read,
+    ))
+}
+
 /// Load `<root>/package.json` when it exists, else return a default
 /// (empty) manifest. Used by workspace-scoped commands that accept
 /// yaml-only coordinator roots (`pnpm-workspace.yaml` only, no root

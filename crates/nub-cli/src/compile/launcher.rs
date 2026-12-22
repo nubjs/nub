@@ -181,12 +181,12 @@ fn fetch(target: &TargetPlatform, sources: &Sources) -> Result<PathBuf> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
 
     super::note(&format!("Fetching the {} launcher …", target.triple()));
-    // PID-scoped, so two concurrent compiles for the same triple cannot write
+    // Unique, so two concurrent compiles for the same triple cannot write
     // each other's bytes mid-download. They still race on the commit below.
     let staged = dir.join(format!(
         "{}.{}.part",
         asset_name(target),
-        std::process::id()
+        nub_core::rand_suffix()
     ));
     let _guard = FileGuard(staged.clone());
 
@@ -292,7 +292,7 @@ fn entry_matches_digest(entry: &Path, expected: &str) -> bool {
 /// tolerant of losing that race for the same reason the entry's commit is.
 fn commit_sidecar(dir: &Path, dest: &Path, hex: &str, target: &TargetPlatform) -> Result<()> {
     let name = asset_name(target);
-    let staged = dir.join(format!("{name}.{}.sha256.part", std::process::id()));
+    let staged = dir.join(format!("{name}.{}.sha256.part", nub_core::rand_suffix()));
     let _guard = FileGuard(staged.clone());
     let contents = format!("{hex}  {name}\n");
     fs::write(&staged, &contents).with_context(|| format!("writing {}", staged.display()))?;

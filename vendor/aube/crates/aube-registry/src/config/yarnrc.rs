@@ -150,7 +150,7 @@ pub(super) fn yarn_env_entries_from(env: &[(String, String)]) -> Vec<(String, St
 }
 
 pub(super) fn yarn_env_entries_from_std() -> Vec<(String, String)> {
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    let env = aube_util::env::utf8_vars();
     yarn_env_entries_from(&env)
 }
 

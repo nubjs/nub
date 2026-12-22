@@ -4,6 +4,7 @@ pub mod workspace;
 pub use dev_engines::{DevEngineDependency, DevEngines, OnFail, dev_engines_tolerant};
 pub use workspace::{JailBuildPermission, WorkspaceConfig};
 
+use aube_util::overrides::OverrideMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -324,7 +325,7 @@ impl BundledDependencies {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Workspaces {
     /// Bare single-pattern form. npm accepts
@@ -335,12 +336,11 @@ pub enum Workspaces {
     String(String),
     Array(Vec<String>),
     Object {
-        // `packages` stays required (no `#[serde(default)]`) so that a
-        // typo like `"pacakges"` fails deserialization instead of
-        // silently producing an empty vec. Bun's object form always
-        // includes `packages`, so this doesn't lock out the catalog use
-        // case.
-        packages: Vec<String>,
+        // Absent in a Yarn 1 member that sets only `nohoist`. An object
+        // naming none of the four keys is refused (see `Deserialize`), so a
+        // typo like `"pacakges"` still fails instead of meaning no packages.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        packages: Option<Vec<String>>,
         // The three optional fields below are PRESENCE-AWARE — `Option`
         // around an already-emptiable collection — because npm copies a
         // manifest's `workspaces` verbatim into `packages[""]` of
@@ -370,12 +370,58 @@ pub enum Workspaces {
     },
 }
 
+impl<'de> Deserialize<'de> for Workspaces {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Shape {
+            String(String),
+            Array(Vec<String>),
+            Object {
+                #[serde(default)]
+                packages: Option<Vec<String>>,
+                #[serde(default)]
+                nohoist: Option<Vec<String>>,
+                #[serde(default)]
+                catalog: Option<BTreeMap<String, String>>,
+                #[serde(default)]
+                catalogs: Option<BTreeMap<String, BTreeMap<String, String>>>,
+            },
+        }
+        Ok(match Shape::deserialize(deserializer)? {
+            Shape::String(s) => Workspaces::String(s),
+            Shape::Array(v) => Workspaces::Array(v),
+            Shape::Object {
+                packages: None,
+                nohoist: None,
+                catalog: None,
+                catalogs: None,
+            } => {
+                return Err(serde::de::Error::custom(
+                    "`workspaces` names none of `packages`, `nohoist`, `catalog` or `catalogs`",
+                ));
+            }
+            Shape::Object {
+                packages,
+                nohoist,
+                catalog,
+                catalogs,
+            } => Workspaces::Object {
+                packages,
+                nohoist,
+                catalog,
+                catalogs,
+            },
+        })
+    }
+}
+
 impl Workspaces {
     pub fn patterns(&self) -> &[String] {
         match self {
             Workspaces::String(s) => std::slice::from_ref(s),
             Workspaces::Array(v) => v,
-            Workspaces::Object { packages, .. } => packages,
+            Workspaces::Object { packages, .. } => packages.as_deref().unwrap_or_default(),
         }
     }
 
@@ -929,20 +975,19 @@ impl PackageJson {
     /// round-trip as their raw selector strings: bare name (`foo`),
     /// parent-chain (`parent>foo`), version-suffixed (`foo@<2`,
     /// `parent@1>foo`), and yarn wildcards (`**/foo`, `parent/foo`).
-    /// Structural validation lives in `aube_resolver::override_rule`;
+    /// Structural validation lives in `aube_util::overrides`;
     /// this layer just filters out malformed keys and non-string
     /// values. Workspace-level overrides from `pnpm-workspace.yaml`
     /// are merged on top of this map by the caller.
-    pub fn overrides_map(&self) -> BTreeMap<String, String> {
+    pub fn overrides_map(&self) -> OverrideMap {
         // Embedder seam: when a tool has computed a scoped override source
         // (e.g. only the active PM's native field), use it verbatim and skip
         // the per-source walk below. Default `None` ⇒ upstream behavior.
         if let Some(scoped) = aube_util::engine_context().embedder_overrides {
             return scoped;
         }
-        let mut out: BTreeMap<String, String> = BTreeMap::new();
-        let insert = |out: &mut BTreeMap<String, String>,
-                      obj: &serde_json::Map<String, serde_json::Value>| {
+        let mut out = OverrideMap::new();
+        let insert = |out: &mut OverrideMap, obj: &serde_json::Map<String, serde_json::Value>| {
             for (k, v) in obj {
                 match v {
                     // Short-hand form: `"selector": "spec"`. The key is a
@@ -1007,7 +1052,7 @@ impl PackageJson {
     /// removed from the map; their raw selector keys are returned so the
     /// caller can surface a diagnostic. Non-`$` values pass through
     /// unchanged.
-    pub fn resolve_override_refs(&self, overrides: &mut BTreeMap<String, String>) -> Vec<String> {
+    pub fn resolve_override_refs(&self, overrides: &mut OverrideMap) -> Vec<String> {
         let mut unresolved = Vec::new();
         overrides.retain(|key, value| {
             let Some(name) = value.strip_prefix('$') else {
@@ -1254,7 +1299,7 @@ fn is_valid_selector_key(k: &str) -> bool {
 fn flatten_nested_overrides(
     chain: &str,
     nested: &serde_json::Map<String, serde_json::Value>,
-    out: &mut BTreeMap<String, String>,
+    out: &mut OverrideMap,
 ) {
     if chain.is_empty() {
         return;
@@ -1386,6 +1431,9 @@ pub enum Error {
     #[error("failed to parse {0}: {1}")]
     #[diagnostic(code(ERR_AUBE_MANIFEST_YAML_PARSE))]
     YamlParse(std::path::PathBuf, String),
+    #[error("failed to update {0}: {1}")]
+    #[diagnostic(code(ERR_AUBE_MANIFEST_YAML_PARSE))]
+    YamlEdit(std::path::PathBuf, String),
 }
 
 /// JSON parse failure with enough info for `miette`'s `fancy` handler to
@@ -2126,18 +2174,20 @@ mod tests {
     }
 
     #[test]
-    fn overrides_map_merges_disjoint_keys() {
+    fn overrides_map_merges_disjoint_keys_in_declaration_order() {
         let p = parse(
             r#"{
-                "resolutions": {"a": "1"},
-                "pnpm": {"overrides": {"b": "2"}},
-                "overrides": {"c": "3"}
+                "resolutions": {"z": "1", "a": "1"},
+                "pnpm": {"overrides": {"y": "2"}},
+                "overrides": {"x": {"b": "3"}, "z": "3", "c": "3"}
             }"#,
         );
         let m = p.overrides_map();
-        assert_eq!(m.get("a").unwrap(), "1");
-        assert_eq!(m.get("b").unwrap(), "2");
-        assert_eq!(m.get("c").unwrap(), "3");
+        let entries: Vec<_> = m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            entries,
+            [("z", "3"), ("a", "1"), ("y", "2"), ("x>b", "3"), ("c", "3")]
+        );
     }
 
     #[test]

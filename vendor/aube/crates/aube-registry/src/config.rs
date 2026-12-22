@@ -17,7 +17,6 @@ pub use load::{
     SplitNpmrcEntries, env_config_entries, load_npmrc_entries, load_npmrc_entries_split,
     load_project_npmrc_entries, load_user_npmrc_entries, user_npmrc_path,
 };
-pub use npmrc::strip_matched_quotes;
 pub use types::{AuthConfig, NpmConfig, TlsConfig};
 pub use url::{normalize_registry_url_pub, registry_uri_key_pub};
 
@@ -33,7 +32,7 @@ use load::{
     test_local_app_data, test_pnpm_global_auth_ini_path, userconfig_override_from_env,
 };
 #[cfg(test)]
-use npmrc::{parse_npmrc, parse_npmrc_untrusted, substitute_env};
+use npmrc::{parse_npmrc, parse_npmrc_untrusted, substitute_env, substitute_env_as};
 #[cfg(test)]
 use token::sanitize_token_helper;
 #[cfg(test)]

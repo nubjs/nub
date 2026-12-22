@@ -369,9 +369,10 @@ pub fn find_bin(name: &str, cwd: &Path) -> Option<PathBuf> {
 /// Read a single `key = value` setting from `.npmrc` — the project-scope files
 /// ([`crate::workspace::npmrc::project_npmrc_paths`]: the workspace root's, and
 /// per incumbent the invoking member's on top), then the user `~/.npmrc` —
-/// returning the most specific file's value with surrounding quotes stripped.
-/// Within one file the last assignment of a repeated key wins, as in npm.
-/// `script-shell`, `ignore-scripts` and `node-mirror:release` read through it.
+/// returning the most specific file's value, decoded as npm decodes it
+/// ([`aube_npmrc::entries`]). Within one file the last assignment of a
+/// repeated key wins, as in npm. `script-shell`, `ignore-scripts` and
+/// `node-mirror:release` read through it.
 pub(crate) fn npmrc_value(project_root: &Path, key: &str) -> Option<String> {
     let mut candidates = crate::workspace::npmrc::project_npmrc_paths(project_root);
     candidates.reverse();
@@ -379,12 +380,12 @@ pub(crate) fn npmrc_value(project_root: &Path, key: &str) -> Option<String> {
 
     for path in &candidates {
         if let Ok(content) = fs::read_to_string(path) {
-            let value = content.lines().rev().find_map(|line| {
-                let (k, value) = line.trim().split_once('=')?;
-                (k.trim() == key).then(|| value.trim().trim_matches('"').trim_matches('\''))
-            });
+            let value = aube_npmrc::entries(&content)
+                .into_iter()
+                .rfind(|(k, _)| k == key)
+                .map(|(_, value)| value);
             if let Some(value) = value.filter(|value| !value.is_empty()) {
-                return Some(value.to_string());
+                return Some(value);
             }
         }
     }
@@ -535,7 +536,7 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         fs::write(
             tmp.join(".npmrc"),
-            "registry=https://first.test/\nregistry=https://example.test/\nscript-shell = \"/bin/dash\"\n",
+            "registry=https://first.test/\nregistry=https://example.test/ # mirror\nscript-shell = \"/bin/dash\"\n",
         )
         .unwrap();
 

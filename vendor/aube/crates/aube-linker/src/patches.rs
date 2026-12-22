@@ -84,8 +84,32 @@ pub(crate) fn reconcile_patched_entries(
 ) -> BTreeMap<String, String> {
     let prev = read_applied_patches(nm_dir);
     let curr = current_patch_hashes(patches);
+    if prev != curr {
+        // A link that is cut short records nothing at its end. The hash that
+        // matches no patch makes the next one rewrite what this one changed.
+        let unsettled = prev
+            .keys()
+            .chain(curr.keys())
+            .map(|key| {
+                let settled = curr.get(key).filter(|hash| prev.get(key) == Some(hash));
+                (key.clone(), settled.cloned().unwrap_or_default())
+            })
+            .collect();
+        record_applied_patches(nm_dir, &unsettled);
+    }
     wipe_changed_patched_entries(aube_dir, graph, &prev, &curr, max_length);
     curr
+}
+
+/// [`write_applied_patches`], for a link that goes on when it fails.
+pub(crate) fn record_applied_patches(nm_dir: &Path, map: &BTreeMap<String, String>) {
+    if let Err(e) = write_applied_patches(nm_dir, map) {
+        let sidecar = applied_patches_sidecar_name();
+        tracing::error!(
+            code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
+            "failed to write {sidecar}: {e}. next install may miss stale patched entries"
+        );
+    }
 }
 
 /// Write the applied-patch sidecar.
@@ -98,10 +122,7 @@ pub(crate) fn reconcile_patched_entries(
 /// wipe_changed_patched_entries did not know which entries to
 /// re-link. Install reported success while node_modules had stale
 /// patched content on disk. Return Result, caller logs loudly.
-pub(crate) fn write_applied_patches(
-    nm_dir: &Path,
-    map: &BTreeMap<String, String>,
-) -> std::io::Result<()> {
+fn write_applied_patches(nm_dir: &Path, map: &BTreeMap<String, String>) -> std::io::Result<()> {
     let path = nm_dir.join(applied_patches_sidecar_name());
     // No patches applied ⇒ no sidecar: an empty `{}` manifest carries no
     // information (a missing file already reads back as the empty map in

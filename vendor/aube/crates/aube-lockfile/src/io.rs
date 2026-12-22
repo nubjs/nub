@@ -64,6 +64,21 @@ impl LockfileKind {
         }
     }
 
+    /// Whether a project's own required peers are among its dependencies when
+    /// `auto-install-peers` is on, as pnpm, npm 7+ and Bun install them. Yarn
+    /// installs none, so a yarn.lock never lists them. Exhaustive, so a new
+    /// kind has to answer.
+    pub fn records_importer_peers(self) -> bool {
+        match self {
+            LockfileKind::Yarn | LockfileKind::YarnBerry => false,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Bun => true,
+        }
+    }
+
     /// Whether the format records which copy of each peer every package was
     /// resolved against. A graph read from any other format needs the
     /// peer-context pass before it is linked or written as one that does.
@@ -94,6 +109,68 @@ impl LockfileKind {
         }
     }
 
+    /// Whether the format's own tool binds a range its lockfile does not hold
+    /// yet to the highest locked version that satisfies it, rather than asking
+    /// the registry. pnpm takes it from the versions the lockfile prefers, and
+    /// Bun does too. npm reuses only the copy a package would find on its
+    /// `node_modules` path, and Yarn resolves a new range from the registry.
+    /// The lockfile named for the embedder is pnpm's format and goes as pnpm's.
+    pub fn reuses_highest_locked_version(self) -> bool {
+        match self {
+            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun => true,
+            LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry => false,
+        }
+    }
+
+    /// Whether the format's dedupe moves each range to the highest version the
+    /// lockfile holds that satisfies it, as Yarn's does. pnpm's weighs the
+    /// versions project manifests name above the rest, so a range there dedupes
+    /// onto one of those, and the lockfile named for the embedder goes as pnpm's.
+    pub fn dedupes_to_highest_version(self) -> bool {
+        match self {
+            LockfileKind::Yarn | LockfileKind::YarnBerry => true,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Bun => false,
+        }
+    }
+
+    /// Whether the format's dedupe moves a direct dependency to another version
+    /// even when no package drops out, so a check reports the move alone.
+    /// pnpm's and Yarn's do. npm's moves one only to drop a copy. Bun has none,
+    /// and its lockfile and the one named for the embedder go as pnpm's.
+    pub fn dedupe_reports_moved_dependencies(self) -> bool {
+        match self {
+            LockfileKind::Npm | LockfileKind::NpmShrinkwrap => false,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => true,
+        }
+    }
+
+    /// Whether the format's own tool writes the lockfile in place when a rename
+    /// cannot replace it: one bind-mounted into a container (EBUSY), or held
+    /// open on Windows without delete sharing. npm and Yarn write every file in
+    /// place; pnpm and Bun stop with the rename's error, leaving the lockfile
+    /// and `package.json` as they were. The lockfile named for the embedder is
+    /// pnpm's format and goes as pnpm's does.
+    pub fn written_in_place_when_rename_refused(self) -> bool {
+        match self {
+            LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry => true,
+            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun => false,
+        }
+    }
+
     /// Whether the format records the integrity of a package's tarball. Yarn
     /// 2+ records a checksum of the zip it repacks the tarball into, which
     /// says nothing about the tarball.
@@ -110,14 +187,24 @@ impl LockfileKind {
     }
 }
 
-/// Atomic lockfile write. Tempfile in the same dir, fsync, rename
-/// over the target. Every format writer goes through this so a
-/// crash or Ctrl+C mid-write cannot leave a truncated lockfile on
-/// disk. Rename is atomic on POSIX, on Windows MoveFileEx gives
-/// the same guarantee post Win10. Caller passes the serialized
-/// bytes already formatted, this just handles the IO layer.
-pub(crate) fn atomic_write_lockfile(path: &Path, body: &[u8]) -> Result<(), Error> {
-    aube_util::fs_atomic::atomic_write(path, body).map_err(|e| Error::Io(path.to_path_buf(), e))
+/// Atomic lockfile write. Tempfile in the same dir, rename over the
+/// target. Every format writer goes through this so a crash or Ctrl+C
+/// mid-write cannot leave a truncated lockfile on disk. Rename is
+/// atomic on POSIX, on Windows MoveFileEx gives the same guarantee
+/// post Win10. A lockfile the rename cannot replace is written in
+/// place or refused as `format`'s own tool does, see
+/// [`LockfileKind::written_in_place_when_rename_refused`].
+pub(crate) fn atomic_write_lockfile(
+    path: &Path,
+    body: &[u8],
+    format: LockfileKind,
+) -> Result<(), Error> {
+    let written = if format.written_in_place_when_rename_refused() {
+        aube_util::fs_atomic::atomic_write(path, body)
+    } else {
+        aube_util::fs_atomic::atomic_write_or_fail(path, body)
+    };
+    written.map_err(|e| Error::Io(path.to_path_buf(), e))
 }
 
 /// Write a lockfile to the given project directory using aube's default
@@ -343,6 +430,12 @@ fn lockfile_write_is_noop(
     if aube_util::engine_context().enforce_package_extensions_checksum
         && graph.package_extensions_checksum != existing.package_extensions_checksum
     {
+        return false;
+    }
+    // Likewise a changed `pnpmfileChecksum`: an edited hook that resolves to
+    // the same graph still has to be recorded, or pnpm and our own frozen
+    // install refuse the lockfile. Only a pnpm-lock carries it.
+    if graph.pnpmfile_checksum != existing.pnpmfile_checksum {
         return false;
     }
     // The `catalogs` block is recorded config too, and the identity hash
@@ -1084,6 +1177,36 @@ mod tests {
         ) {
             let dep_path = source.dep_path(&name);
             prop_assert!(!dep_path_has_registry_version(&dep_path, &name));
+        }
+    }
+
+    /// Windows refuses a rename over a lockfile another process holds open
+    /// without delete sharing. npm writes `package-lock.json` in place then;
+    /// pnpm stops with the error and leaves `pnpm-lock.yaml` as it was.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_lockfile_is_written_in_place_only_by_a_format_whose_tool_does() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = aube_manifest::PackageJson::default();
+        let graph = crate::LockfileGraph::default();
+        for (kind, in_place) in [
+            (crate::LockfileKind::Npm, true),
+            (crate::LockfileKind::Pnpm, false),
+        ] {
+            let path = dir.path().join(kind.filename());
+            std::fs::write(&path, "before").unwrap();
+            let _held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&path)
+                .unwrap();
+            let written = super::rewrite_lockfile_as(dir.path(), &graph, &manifest, kind);
+            let after = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(written.is_ok(), in_place, "{kind:?}: {written:?}");
+            assert_eq!(after != "before", in_place, "{kind:?}: {after}");
         }
     }
 }
