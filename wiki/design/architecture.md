@@ -39,6 +39,8 @@ Below a feature's floor no band matches and Nub does nothing — the feature is 
 
 Banding is exact because it has to be. Injecting an experimental flag on a version that does not have it is a hard startup abort, not a warning. Several rows carry two disjoint bands where a backport reached one release line and not another; `node:sqlite` is the clearest case, having been unflagged, re-flagged, and unflagged again. ShadowRealm is never injected at all, because the flag crashes embedded Node through a snapshot hash mismatch. That hazard generalizes, and it is why no version-gated flag rides `NODE_OPTIONS`. That string is inherited by every process below, including an embedded Node booting from a V8 snapshot, and the set Nub builds is matched to the version of the Node it resolved — so a descendant running an older Node meets a flag it cannot parse and aborts at startup. Every injected flag travels on argv instead, reaching the process Nub spawns and nothing beneath it; a child `node` gets its own copy by re-entering Nub through the PATH shim. What stays in `NODE_OPTIONS` is the preload, which every Node accepts, and flags whose floor sits at or below Nub's own support floor.
 
+Nub's runtime runs inside the process a coverage report measures, and needs no flag to stay out of that report. Each runtime file ends with a `//# sourceURL=nub-runtime/…` comment. V8 reports a script under that name when it has one, and Node's test runner lists only scripts whose name is a `file:` URL. That holds however the process was started, on every supported Node. An exclusion glob did not: it switched off Node's default exclusion of test files, and reached only launches Nub made itself.
+
 Native Web Workers are opt-in with Node's `--experimental-web-worker` flag (26.9+), and on by default in Node 28 nightlies. The runtime and compiled preamble preserve an existing constructor. The worker shim recognizes `DedicatedWorkerGlobalScope` and leaves its native event handlers and descriptors intact; ordinary `node:worker_threads` still receive the fallback scope. Native workers read Blob URLs directly, so the main preload skips the fallback Blob source capture when a Worker already exists. Node reads and evaluates a native worker's entry directly, without consulting module hooks, so Nub transpiles only what that entry imports.
 
 The flag-injection logic in [[crates/nub-core/src/node/flags.rs#compute_inject_flags]] reads the table in [[crates/nub-core/src/node/feature_matrix.rs#FEATURES]] rather than keeping its own copy, so a version-gated claim traces to a row. A band that runs to infinity would eventually inject a flag the running Node has dropped, so both unflag shapes are checked against the real binary before injection, by different probes. The ordinary set is filtered against the list Node reports as accepted in `NODE_OPTIONS` — a cheap read that stays a valid existence check even though the flags themselves travel on argv. The argv-only and runtime sets cannot use that list, since a flag Node refuses there is absent from it by construction, so each is checked by spawning the binary with it once and caching the verdict. A flag the binary no longer takes is dropped rather than aborting it at startup. Surveys behind the bands: [[research/node-experimental-flag-lifecycle]], [[research/node-flag-arity]].
@@ -64,6 +66,8 @@ The 23.x exclusion is not a special case, it is the tier definition applied corr
 
 Using `--require` on the fast tier is a correctness mechanism, not an optimization. An `--import` preload forces eager ESM loader initialization, which routes even a CommonJS entry point through the async module job and breaks `executionAsyncId`, sync exception origin, `require.main.id` and `module.parent`. Coverage and composition behavior of the hooks API is measured in [[research/registerhooks-coverage-matrix]].
 
+A process loads one Nub preload. `NODE_OPTIONS` is inherited, so a `node` that resolves to the other tier, through a nested pin for example, finds the outer launch's preload already there. [[crates/nub-core/src/node/spawn.rs#without_ancestor_preloads]] removes it before the launch adds its own. A nested `nub` command removes it before anything else, so each of its launches starts from the user's value. Two preloads can't share a process: the fast tier's lazy `Worker` getter, read while the compat tier's eager polyfill is still loading, ends the process with `ERR_REQUIRE_CYCLE_MODULE`.
+
 The standalone runner also accepts `--import @nubjs/runner`. Its own preload is excluded from foreign-loader detection, while additional loader flags and runtime hook registrations retain the composition guards. Earlier foreign `--require` preloads conservatively disable the CommonJS cache repair because they may register hooks before detection starts. When it is the only loader, imported CommonJS dependencies retain their `require.cache`, `require.extensions` and `require.resolve.paths` APIs.
 
 ## TypeScript and resolution
@@ -84,9 +88,31 @@ Real toolchains shell out. If augmentation stopped at the first process, TypeScr
 
 So Nub writes a private `node` into a temporary directory named with [[crates/nub-core/src/node/spawn.rs#PATH_SHIM_PREFIX]] and puts it first on `PATH` for the subtree it started. A child that spawns `node` lands back in Nub and gets the same treatment. The directory is per-invocation, owner-only, reclaimed on exit, and swept by a background reaper for runs that were killed. The argv contract that shim honors is in [[research/node-flag-hijack-compat]]; the general technique is surveyed in [[research/node-impersonation]].
 
+A preload the user put in `NODE_OPTIONS`, a monitoring agent for example, rides along the same way. Nub folds it into a file of its own, because a consumer that re-parses the variable keeps one `--require` and one `--import` ([[research/preload-ecosystem]]). `NODE_OPTIONS` stays the only carrier: the token that was Nub's preload names a launch file, [[crates/nub-core/src/node/spawn.rs#launch_file_stem]], which loads the preload and then the user's, and which records the options it replaced so the next launch can fold them again. A task runner that passes on `NODE_OPTIONS` and drops the variables it does not know, as Turborepo's strict mode does, therefore keeps both. A child that clears or replaces `NODE_OPTIONS` loses both, as it would under plain Node. The files live in Nub's cache, so a read-only checkout works and `npm ci` cannot delete one a running process still needs.
+
 The persistent shim installed by `nub node shim` is the opposite: it runs the resolved Node unaugmented. Version management is its job. A globally augmenting `node` would load environment files and inject globals into every Node process on the machine.
 
 For interactive Unix children, [[crates/nub-core/src/node/spawn.rs#foreground_child]] hands the terminal to the child's process group, then sends `SIGCONT`: a child that reads before the parent runs can already be stopped by `SIGTTIN`. The PTY regression test waits for that stop before handing over the terminal, and checks both the stopped negative control and a successful read. The guard restores the parent's foreground group when the child exits.
+
+## Process lifetime
+
+Nub stays alive as the parent of the program it runs, so the two processes have to end like one. Each platform needs its own mechanism for that.
+
+[[crates/nub-core/src/node/spawn.rs#guard_child]] covers the parent being killed outright. It is one call on every platform, so no caller can guard one and forget another.
+
+| | Signals and Ctrl+C | Parent killed outright |
+|---|---|---|
+| Linux | Nub forwards them to the child's process group | `PR_SET_PDEATHSIG` on the child |
+| macOS | Nub forwards them to the child's process group | A watcher process that ends the group when a pipe closes |
+| Windows | The console delivers them to both processes, and Nub waits | A job object that ends its processes when Nub's handle closes |
+
+The two Windows columns depend on each other. The job ends the child the moment Nub dies, so Nub must not die of a Ctrl+C the child is still handling. While a child runs, [[crates/nub-core/src/node/windows_child.rs#track]] leaves the event to the child and exits with its status. Nub then starts nothing else, so an interrupted `nub -r run` stops there.
+
+How far the job reaches depends on the child. Node already puts its own children in such a job, so killing it is enough, and a daemon it started `detached` survives as it would under plain Node. A shell takes nothing down with it, so there the job holds everything beneath the shell. On a normal exit Nub releases the job first, and a program the script left in the background keeps running.
+
+A batch file is the one child Nub does not wait out. After Ctrl+C `cmd` asks whether to terminate the job and holds the terminal, so once the program it ran has gone, Nub ends `cmd` as well.
+
+The same rule holds for the wrappers in front of Nub on Windows. The `nubx.exe` stub holds `nub.exe` in a job of its own, and the npm launcher outlives Ctrl+C without passing it on, because Node's `kill` on Windows ends the target at once.
 
 ## Turning it off
 
@@ -144,6 +170,6 @@ Three Cargo workspaces, and the splits are structural rather than organizational
 | Native addon | The transpiler and parsers, as a cdylib | The panic strategy is profile-global, and a library loaded into the user's Node must unwind rather than abort |
 | Package manager | The install engine, vendored | Its own workspace root |
 
-The JavaScript runtime — preloads, hooks, polyfills, worker shims — is compressed into the binary at build time and inflated once into a per-user cache directory, verified against digests baked into the executable. Extraction publishes by rename, so a concurrent reader sees a complete directory or none.
+The JavaScript runtime — preloads, hooks, polyfills, worker shims — is compressed into the binary at build time and inflated once into a per-user cache directory, verified against digests baked into the executable. Extraction publishes by rename, so a concurrent reader sees a complete directory or none. The directory of a version that is no longer used is [[compile-architecture#When unpacked files are removed|removed later]], but not while a process of that version runs.
 
 The full transformer links into the addon only. The CLI binary carries a parser subset and never the transformer.

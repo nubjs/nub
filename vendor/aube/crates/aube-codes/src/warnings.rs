@@ -149,6 +149,9 @@ pub const WARN_AUBE_SECURITY_SCANNER_FINDING: &str = "WARN_AUBE_SECURITY_SCANNER
 pub const WARN_AUBE_RUNTIME_MISE_FALLBACK: &str = "WARN_AUBE_RUNTIME_MISE_FALLBACK";
 #[rustfmt::skip] pub const WARN_AUBE_RUNTIME_PIN_NOT_RECORDED: &str = "WARN_AUBE_RUNTIME_PIN_NOT_RECORDED";
 
+// ── pack / publish ──────────────────────────────────────────────────
+#[rustfmt::skip] pub const WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED: &str = "WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED";
+
 /// Stable category labels that group codes in the generated docs.
 /// Public so the docs generator can iterate them deterministically.
 pub mod category {
@@ -170,6 +173,7 @@ pub mod category {
     pub const LINKER: &str = "Linker";
     pub const NODE_RUNTIME: &str = "Node runtime";
     pub const GLOBAL_INSTALLS: &str = "Global installs";
+    pub const PACK_PUBLISH: &str = "Pack / publish";
 }
 
 /// Registry of every warning code with its category and description.
@@ -779,6 +783,13 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_RUNTIME_PIN_NOT_RECORDED,
         category: category::NODE_RUNTIME,
         description: "`devEngines.runtime` resolved to an exact Node.js version but the project's lockfile format (npm/yarn/bun) has no runtime entry shape, so the pin wasn't recorded. Subsequent runs re-resolve the range.",
+        exit_code: None,
+    },
+    // Pack / publish
+    CodeMeta {
+        name: WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED,
+        category: category::PACK_PUBLISH,
+        description: "`bundleDependencies` names packages that are not installed. The tarball is written without them.",
         exit_code: None,
     },
 ];

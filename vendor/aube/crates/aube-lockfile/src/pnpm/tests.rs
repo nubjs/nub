@@ -5174,6 +5174,56 @@ snapshots:
     );
 }
 
+// What Nub 0.11.5 wrote for `"foo": "npm:foo@^1"`. Read as an alias, it named a
+// `foo@foo@1.0.0` no package had, and an install left `foo` out in silence.
+#[test]
+fn parse_reads_a_dependency_aliased_to_its_own_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(
+        &path,
+        r#"
+lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      '@acme/ui':
+        specifier: npm:@acme/ui@^1.0.0
+        version: '@acme/ui@1.0.0(react@18.2.0)'
+      react:
+        specifier: 18.2.0
+        version: 18.2.0
+
+packages:
+  '@acme/ui@1.0.0':
+    resolution: {integrity: sha512-fake}
+  react@18.2.0:
+    resolution: {integrity: sha512-fake}
+  tiny@2.0.0:
+    resolution: {integrity: sha512-fake}
+
+snapshots:
+  '@acme/ui@1.0.0(react@18.2.0)':
+    dependencies:
+      react: 18.2.0
+      tiny: tiny@2.0.0
+  react@18.2.0: {}
+  tiny@2.0.0: {}
+"#,
+    )
+    .unwrap();
+
+    let graph = parse(&path).unwrap();
+
+    let direct = &graph.importers["."][0];
+    assert_eq!(direct.dep_path, "@acme/ui@1.0.0(react@18.2.0)");
+    let ui = &graph.packages[&direct.dep_path];
+    assert_eq!(ui.alias_of, None);
+    assert_eq!(ui.dependencies["tiny"], "2.0.0");
+    assert!(graph.packages.contains_key("tiny@2.0.0"));
+}
+
 #[test]
 fn parse_handles_npm_alias_for_transitive_deps_with_peer_suffix() {
     // Aliased transitive whose alias target carries a peer

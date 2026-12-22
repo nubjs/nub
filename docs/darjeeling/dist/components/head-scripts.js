@@ -51,10 +51,8 @@ export const TABS_PREPAINT_SCRIPT = `(() => { try {
     rules.push(
       g + ' > [role=tabpanel] { display: none !important }',
       g + ' > ' + panel + ' { display: block !important }',
-      g + ' > [role=tablist] > [role=tab] { color: var(--color-fd-muted-foreground) !important; border-color: transparent !important }',
-      g + ' > [role=tablist] > [role=tab] > div { background: transparent !important }',
-      g + ' > ' + trigger + ' { color: var(--color-fd-primary) !important; border-color: var(--color-fd-primary) !important }',
-      g + ' > ' + trigger + ' > div { background: var(--color-fd-primary) !important }',
+      g + ' > [role=tablist] > [role=tab] { color: var(--color-fd-muted-foreground) !important; background: transparent !important }',
+      g + ' > ' + trigger + ' { color: var(--color-fd-primary) !important; background: var(--dk-switch-on) !important }',
     );
     // A <VariantSwitch> has no panels: its saved choice is the trigger drawn as chosen.
     const chosen = '[role=tab][id$=' + q('-trigger-' + value) + ']';

@@ -994,10 +994,8 @@ fn read_snapshot(path: &Path) -> Option<PersistedSnapshot> {
  */
 pub fn default_persistent_state_path() -> Option<PathBuf> {
     let ns = crate::embedder().cache_namespace;
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join(ns).join("adaptive-state.json"));
+    if let Some(xdg) = crate::env::xdg_cache_home() {
+        return Some(xdg.join(ns).join("adaptive-state.json"));
     }
     if cfg!(windows) {
         std::env::var("LOCALAPPDATA")

@@ -63,9 +63,9 @@ function fixture({ latest = false, corruptLatest = false, crlfLocks = false } = 
   write(root, "crates/nub-core/Cargo.toml", '[package]\nversion = "0.0.0"\n');
   // Each out-of-workspace lock records the version of a crate stamped above —
   // the launcher's records nub-core, the addon's records itself, and phantom's
-  // records BOTH root-workspace path deps it pulls in. A second [[package]]
-  // block is present so the test would catch a stamp that rewrote every version
-  // line in the file rather than the one entry it names.
+  // records nub-phantom-scan. A second [[package]] block is present so the test
+  // would catch a stamp that rewrote every version line in the file rather than
+  // the one entry it names.
   write(
     root,
     "crates/nub-launcher/Cargo.lock",
@@ -79,11 +79,7 @@ function fixture({ latest = false, corruptLatest = false, crlfLocks = false } = 
   write(
     root,
     "crates/nub-phantom/Cargo.lock",
-    lock(
-      '[[package]]\nname = "anyhow"\nversion = "1.0.0"\n\n' +
-        '[[package]]\nname = "nub-phantom-core"\nversion = "0.0.0"\n\n' +
-        '[[package]]\nname = "nub-phantom-scan"\nversion = "0.0.0"\n',
-    ),
+    lock('[[package]]\nname = "anyhow"\nversion = "1.0.0"\n\n[[package]]\nname = "nub-phantom-scan"\nversion = "0.0.0"\n'),
   );
   if (latest) {
     write(root, "site/public/schema/latest.json", JSON.stringify({ $id: "https://nubjs.com/schema/latest.json", title: "Nub config" }) + "\n");
@@ -156,10 +152,6 @@ void test("stamps CRLF lockfiles, as a Windows runner checks them out", () => {
     for (const [lock, crate] of [
       ["crates/nub-launcher/Cargo.lock", "nub-core"],
       ["crates/nub-native/Cargo.lock", "nub-native"],
-      // Two rows for one file, because that lock carries two stamped entries:
-      // stamping only one of them leaves it exactly as unsatisfiable as
-      // stamping neither, and a single row could not tell those apart.
-      ["crates/nub-phantom/Cargo.lock", "nub-phantom-core"],
       ["crates/nub-phantom/Cargo.lock", "nub-phantom-scan"],
     ]) {
       const content = readFileSync(join(root, lock), "utf8");

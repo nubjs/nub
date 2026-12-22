@@ -8,6 +8,7 @@ use std::process::Command;
 use camino::Utf8PathBuf;
 use thiserror::Error;
 
+use super::startup;
 use super::version::{NodeVersion, VersionPin};
 
 /// A resolved Node binary: its path on disk and its parsed version.
@@ -53,13 +54,14 @@ pub enum DiscoveryError {
         shell_version: Option<String>,
     },
 
-    /// No pin, no `node` on PATH, and no supported Node in nub's store: the one
-    /// state a read-only lookup cannot answer, since a run downloads the latest
-    /// release here ([`discover_or_provision_node`]).
+    /// No pin, no `node` on PATH, and no Node in nub's store that is supported and
+    /// starts here: the one state a read-only lookup cannot answer, since a run
+    /// downloads a release here ([`discover_or_provision_node`]).
     #[error(
-        "no Node found (no pin, no node on PATH, none in nub's cache)\n\
-         \x20\x20Install latest: nub node install latest (running a file downloads it)\n\
-         \x20\x20Pin a version:  nub node pin <version>"
+        "no Node found (no pin, no node on PATH, none in nub's cache that can run here)\n\
+         \x20\x20Install latest: nub node install {} (running a file downloads it)\n\
+         \x20\x20Pin a version:  nub node pin <version>",
+        startup::unpinned_spec()
     )]
     NoNodeOnPath,
 
@@ -103,6 +105,14 @@ pub enum DiscoveryError {
 
     #[error("failed to detect Node version: {0}")]
     VersionDetection(String),
+
+    /// The system's loader refused to start this Node, for want of a library in most
+    /// cases. `node` is how to refer to it: its version and pin, or its path.
+    #[error("ERR_NUB_NODE_CANNOT_START: {}", format_cannot_start(.node, .failure))]
+    CannotStart {
+        node: String,
+        failure: startup::StartFailure,
+    },
 
     /// A pinned version wasn't on PATH / in nub's store / in nvm, and the
     /// download+install from nodejs.org failed. Names the version + pin source +
@@ -175,6 +185,19 @@ pub enum DiscoveryError {
     /// candidate; an explicit binary turns this into [`Self::NodeExecutableIsNub`].
     #[error("`{candidate}` starts nub again instead of running Node")]
     ReentersNub { candidate: String },
+}
+
+fn format_cannot_start(node: &str, failure: &startup::StartFailure) -> String {
+    let mut text = format!("{node} {}", failure.reason());
+    if let Some(remedy) = failure.remedy() {
+        text.push_str(&format!("\n\x20\x20{remedy}"));
+    }
+    if let Some(line) = failure.other_line() {
+        text.push_str(&format!(
+            "\n\x20\x20Or use Node {line}, which does not need it: nub node pin {line}"
+        ));
+    }
+    text
 }
 
 /// Format the `NodeExecutableCommandFailed` text. The tool's own stderr is the
@@ -275,6 +298,9 @@ fn format_unsupported(version: &NodeVersion, pin_source: Option<&str>) -> String
 /// 3. If pinned: PATH node satisfies → nub's own download store
 ///    (`~/.cache/nub/node/<version>/`) → nvm scan → error.
 ///
+/// A Node this machine can't start ([`startup`]) is passed over where Nub chooses
+/// the version, and is an error where the pin names it.
+///
 /// This is everything a run resolves except the download, which is all
 /// [`discover_or_provision_node`] adds. Every caller that must not download —
 /// `nub node which`, `nub run`'s `npm_node_execpath`, the install's lifecycle
@@ -308,7 +334,7 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
         // quietly running a cached Node in its place.
         None => match shell_path_node(None) {
             Err(DiscoveryError::NoNodeOnPath) => {
-                highest_store_node().ok_or(DiscoveryError::NoNodeOnPath)
+                highest_store_node(starts).ok_or(DiscoveryError::NoNodeOnPath)
             }
             resolved => resolved,
         },
@@ -322,12 +348,7 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
                     return Ok(node);
                 }
                 // PATH node doesn't satisfy — try nub's own download store, then nvm.
-                if let Some(mut node) = nub_store_node(&parsed_pin) {
-                    node.pin_source = Some(pin_source.clone());
-                    return Ok(node);
-                }
-                if let Some(mut node) = scan_nvm(&parsed_pin) {
-                    node.pin_source = Some(pin_source);
+                if let Some(node) = installed_node(&parsed_pin, &pin_source)? {
                     return Ok(node);
                 }
                 return Err(DiscoveryError::PinnedNotFound {
@@ -336,12 +357,7 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
                 });
             }
             // No usable node on PATH — try nub's own store, then nvm.
-            if let Some(mut node) = nub_store_node(&parsed_pin) {
-                node.pin_source = Some(pin_source.clone());
-                return Ok(node);
-            }
-            if let Some(mut node) = scan_nvm(&parsed_pin) {
-                node.pin_source = Some(pin_source);
+            if let Some(node) = installed_node(&parsed_pin, &pin_source)? {
                 return Ok(node);
             }
             match path_node {
@@ -390,7 +406,7 @@ pub fn discover_node_cached(cwd: &Path) -> Option<ResolvedNode> {
         // The store step mirrors `discover_node`; a store version is free to read.
         None => match which_node() {
             Ok(node_path) => path_node_cached(node_path, None),
-            Err(DiscoveryError::NoNodeOnPath) => highest_store_node(),
+            Err(DiscoveryError::NoNodeOnPath) => highest_store_node(may_start),
             Err(_) => None,
         },
         Some((pin_str, parsed_pin, pin_source)) => {
@@ -402,15 +418,13 @@ pub fn discover_node_cached(cwd: &Path) -> Option<ResolvedNode> {
                 }
             }
             // Store / nvm: version is the directory name, free to read.
-            if let Some(mut node) = nub_store_node(&parsed_pin) {
-                node.pin_source = Some(pin_source.clone());
-                return Some(node);
-            }
-            if let Some(mut node) = scan_nvm(&parsed_pin) {
-                node.pin_source = Some(pin_source);
-                return Some(node);
-            }
-            None
+            let keep = |candidate: &Candidate| !is_range(&parsed_pin) || may_start(candidate);
+            nub_store_node(&parsed_pin, keep)
+                .or_else(|| scan_nvm(&parsed_pin, keep))
+                .map(|node| ResolvedNode {
+                    pin_source: Some(pin_source),
+                    ..node
+                })
         }
     }
 }
@@ -484,6 +498,7 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
 
     // Resolve to a concrete version. Exact is already concrete; everything else
     // resolves against the (cached) dist index.
+    let mut resolved_from = pin_source.clone();
     let concrete = match &pin {
         VersionPin::Exact(version) => version.clone(),
         _ => {
@@ -492,10 +507,17 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
                 .map_err(|e| fail(format!("could not fetch the Node release index: {e:#}")))?;
             match &pin {
                 // A devEngines.runtime / engines.node semver range resolves to
-                // the newest published version satisfying it
+                // the newest published version satisfying it that starts here
                 // (node-version-management.md §Resolution order).
                 VersionPin::Range(alternatives) => {
-                    crate::version_management::node_index::resolve_range(alternatives, &index)
+                    use crate::version_management::node_index;
+                    let resolve = |index: &[_]| node_index::resolve_range(alternatives, index);
+                    let choice =
+                        node_index::newest_that_starts(&index, startup::lacked_library, resolve);
+                    choice.map(|choice| {
+                        resolved_from.push_str(&choice.note());
+                        choice.version
+                    })
                 }
                 _ => crate::version_management::node_index::resolve_spec(&raw, &index),
             }
@@ -506,9 +528,9 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
     // The resolved concrete may already be on PATH or in nub's store (e.g. an
     // alias that resolved to the active version) — use it without downloading.
     let concrete_pin = VersionPin::Exact(concrete.clone());
-    if let Some(mut node) = nub_store_node(&concrete_pin) {
+    if let Some(mut node) = nub_store_node(&concrete_pin, |_| true) {
         node.pin_source = Some(pin_source);
-        return Ok(node);
+        return started(node);
     }
     if let Ok(node) = shell_path_node(Some(pin_source.clone())) {
         if node.version == concrete {
@@ -518,13 +540,17 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
 
     // Download + install it. Provenance names the pin source; the resolved
     // version is on the same `Using` line, so the raw pin text isn't repeated.
-    let version_dir =
-        crate::version_management::provision_node(&concrete, &host, &store_root, Some(&pin_source))
-            .map_err(|e| fail(format!("{e:#}")))?;
+    let version_dir = crate::version_management::provision_node(
+        &concrete,
+        &host,
+        &store_root,
+        Some(&resolved_from),
+    )
+    .map_err(|e| fail(format!("{e:#}")))?;
     let bin = store_node_binary(&version_dir).ok_or_else(|| {
         fail("installed, but no node binary was found in the extracted tree".to_string())
     })?;
-    Ok(ResolvedNode {
+    started(ResolvedNode {
         path: bin,
         version: concrete,
         pin_source: Some(pin_source),
@@ -535,7 +561,8 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
 /// Provision a Node when the project has NO pin, NO node is on PATH, and nub's
 /// store is empty — the fresh-machine case (#294). A warm store never gets here:
 /// [`discover_node`] already took its newest version, silently, as a pinned
-/// store hit is. Downloads `latest` from nodejs.org — the same on-demand fetch
+/// store hit is. Downloads `latest`, or the newest release that starts on this machine
+/// ([`startup::lacked_library`]), from nodejs.org — the same on-demand fetch
 /// the pinned path uses (announced by [`provision_node`]'s Using / Installing
 /// lines, so the multi-hundred-MB download is never a silent hang).
 ///
@@ -554,21 +581,52 @@ fn provision_unpinned_node() -> Result<ResolvedNode, DiscoveryError> {
     let mirror = crate::version_management::resolve_mirror_base(&host);
     let index = crate::version_management::node_index::load_index(&store_root, &mirror)
         .map_err(|e| fail(format!("could not fetch the Node release index: {e:#}")))?;
-    let concrete = crate::version_management::node_index::resolve_spec("latest", &index)
+    use crate::version_management::node_index;
+    let latest = |index: &[_]| node_index::resolve_spec("latest", index);
+    let choice = node_index::newest_that_starts(&index, startup::lacked_library, latest)
         .ok_or_else(|| fail("no published Node version to resolve `latest` to".to_string()))?;
+    let resolved_from = format!("latest{}", choice.note());
+    let concrete = choice.version;
 
-    let version_dir =
-        crate::version_management::provision_node(&concrete, &host, &store_root, Some("latest"))
-            .map_err(|e| fail(format!("{e:#}")))?;
+    let version_dir = crate::version_management::provision_node(
+        &concrete,
+        &host,
+        &store_root,
+        Some(&resolved_from),
+    )
+    .map_err(|e| fail(format!("{e:#}")))?;
     let bin = store_node_binary(&version_dir).ok_or_else(|| {
         fail("installed, but no node binary was found in the extracted tree".to_string())
     })?;
-    Ok(ResolvedNode {
+    started(ResolvedNode {
         path: bin,
         version: concrete,
         pin_source: None,
         cache_fallback: true,
     })
+}
+
+/// Refuse a Node from nub's store that can't start here, with what to do about it.
+fn started(node: ResolvedNode) -> Result<ResolvedNode, DiscoveryError> {
+    let bin = node.path.as_std_path();
+    let version = &node.version;
+    match startup::start_failure(bin, version, store_dir_of(bin)) {
+        None => Ok(node),
+        Some(failure) => Err(DiscoveryError::CannotStart {
+            node: match &node.pin_source {
+                Some(source) => format!("Node {version} (pinned via {source})"),
+                None => format!("Node {version}"),
+            },
+            failure,
+        }),
+    }
+}
+
+/// What [`started`] says about the `version` at `bin` in nub's store, for a command that
+/// doesn't run it.
+pub(crate) fn why_it_cannot_start(version: &NodeVersion, bin: &Path) -> Option<String> {
+    let failure = startup::start_failure(bin, version, store_dir_of(bin))?;
+    Some(format_cannot_start(&format!("Node {version}"), &failure))
 }
 
 /// The highest SUPPORTED version in nub's store, ignoring any pin (`*` satisfies
@@ -577,12 +635,17 @@ fn provision_unpinned_node() -> Result<ResolvedNode, DiscoveryError> {
 /// an unpinned run falls through to downloading `latest` instead of dead-ending on
 /// `Unsupported`. The filter runs before selection: the 19.x / 20.0–20.5 gap sorts
 /// above a usable 18.19, so the highest cached version is not always a supported one.
+/// `can_start` rejects one this machine can't start, for the same reason: a store that
+/// holds only such a version is as good as empty.
 /// Parameterized over `store` for testability; `highest_store_node` is the wrapper.
-fn highest_store_node_in(store: &Path) -> Option<ResolvedNode> {
-    nub_store_node_where(
+fn highest_store_node_in(
+    store: &Path,
+    can_start: impl Fn(&Candidate) -> bool,
+) -> Option<ResolvedNode> {
+    nub_store_node_in(
         store,
         &VersionPin::Range(vec![semver::VersionReq::STAR]),
-        NodeVersion::is_supported,
+        |candidate| candidate.version.is_supported() && can_start(candidate),
     )
     .map(|node| ResolvedNode {
         cache_fallback: true,
@@ -590,8 +653,54 @@ fn highest_store_node_in(store: &Path) -> Option<ResolvedNode> {
     })
 }
 
-fn highest_store_node() -> Option<ResolvedNode> {
-    highest_store_node_in(&cache_dir()?.join("node"))
+fn highest_store_node(can_start: impl Fn(&Candidate) -> bool) -> Option<ResolvedNode> {
+    highest_store_node_in(&cache_dir()?.join("node"), can_start)
+}
+
+/// An installed Node that a pin matches, before one is chosen.
+struct Candidate {
+    version: NodeVersion,
+    path: Utf8PathBuf,
+}
+
+/// Whether the candidate starts here, by starting it if that is not known yet.
+fn starts(candidate: &Candidate) -> bool {
+    let bin = candidate.path.as_std_path();
+    startup::start_failure(bin, &candidate.version, store_dir_of(bin)).is_none()
+}
+
+/// [`starts`] as far as it can be told without starting anything.
+fn may_start(candidate: &Candidate) -> bool {
+    startup::lacked_library(&candidate.version).is_none()
+}
+
+/// The directory of nub's store that holds `bin`, or `None` for another manager's tree.
+fn store_dir_of(bin: &Path) -> Option<&Path> {
+    let store = cache_dir()?.join("node");
+    bin.ancestors().find(|dir| dir.parent() == Some(&store))
+}
+
+/// Whether the pin leaves the version to Nub. A major or an alias names a release line,
+/// and the user who wrote it gets that line or an error.
+fn is_range(pin: &VersionPin) -> bool {
+    matches!(pin, VersionPin::Range(_))
+}
+
+/// The newest Node in nub's store, else in nvm's, that satisfies the pin.
+fn installed_node(
+    pin: &VersionPin,
+    pin_source: &str,
+) -> Result<Option<ResolvedNode>, DiscoveryError> {
+    let keep = |candidate: &Candidate| !is_range(pin) || starts(candidate);
+    nub_store_node(pin, keep)
+        .or_else(|| scan_nvm(pin, keep))
+        .map(|node| {
+            started(ResolvedNode {
+                pin_source: Some(pin_source.to_string()),
+                ..node
+            })
+        })
+        .transpose()
 }
 
 /// Enforce the hard floor: Node 18.19.0. Below that, Nub cannot
@@ -1472,6 +1581,13 @@ fn probe_version_flag(node_path: &Path) -> Result<NodeVersion, DiscoveryError> {
                 candidate: node_path.display().to_string(),
             });
         }
+        if let Some(failure) = startup::StartFailure::read(&String::from_utf8_lossy(&output.stderr))
+        {
+            return Err(DiscoveryError::CannotStart {
+                node: format!("`{}`", node_path.display()),
+                failure,
+            });
+        }
         return Err(DiscoveryError::VersionDetection(format!(
             "{node_path:?} --version exited with {}",
             output.status
@@ -1882,8 +1998,12 @@ fn windows_exe(path: PathBuf) -> PathBuf {
 /// platform-correct per-user store the service account can actually write. A
 /// normal Windows user profile keeps the established `~/.cache/nub` so existing
 /// caches aren't orphaned; an explicit `XDG_CACHE_HOME` still wins everywhere.
+///
+/// Spelled as Node's `path.resolve` spells it. Paths below this one reach Node, which
+/// reads `--require=.cache/…` as a package and shortens a `..` in a URL before it looks
+/// for a symlink, and children that start in another directory.
 pub fn cache_dir() -> Option<PathBuf> {
-    cache_dir_with(
+    let root = cache_dir_with(
         |name| {
             let value = env::var_os(name).filter(|v| !v.is_empty());
             #[cfg(windows)]
@@ -1894,7 +2014,22 @@ pub fn cache_dir() -> Option<PathBuf> {
         },
         dirs_next::home_dir(),
         cfg!(windows),
-    )
+    )?;
+    resolve_like_node(&root).ok()
+}
+
+/// `path.resolve(path)`: absolute, with each `..` taking the name before it, whatever that
+/// name links to. Windows already drops them in the system call behind `absolute`.
+fn resolve_like_node(path: &Path) -> std::io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        if part == std::path::Component::ParentDir {
+            resolved.pop();
+        } else {
+            resolved.push(part);
+        }
+    }
+    Ok(resolved)
 }
 
 /// [`cache_dir`]'s rule with its inputs passed in. runtime/cache-root.cjs is its
@@ -2412,42 +2547,9 @@ fn update_flag_entry_in(
 }
 
 /// Scan the nvm install directory for a version matching the pin.
-fn scan_nvm(pin: &VersionPin) -> Option<ResolvedNode> {
-    let nvm_dir = nvm_dir()?;
-    let versions_dir = nvm_dir.join("versions").join("node");
-
-    let entries = fs::read_dir(&versions_dir).ok()?;
-    let mut candidates: Vec<(NodeVersion, PathBuf)> = entries
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            let name_str = name.to_str()?;
-            let version = name_str.parse::<NodeVersion>().ok()?;
-            let bin = entry.path().join("bin").join("node");
-            if bin.is_file() {
-                Some((version, bin))
-            } else {
-                None
-            }
-        })
-        .filter(|(v, _)| v.satisfies(pin))
-        .collect();
-
-    // Pick the highest matching version.
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.0.clone()));
-
-    candidates.into_iter().next().and_then(|(version, path)| {
-        let utf8_path = Utf8PathBuf::try_from(path).ok()?;
-        Some(ResolvedNode {
-            path: utf8_path,
-            version,
-            // Caller (`discover_node`) overwrites this with the pin
-            // filename when it had one; left `None` here so this
-            // helper stays usable in isolation.
-            pin_source: None,
-            cache_fallback: false,
-        })
-    })
+fn scan_nvm(pin: &VersionPin, keep: impl Fn(&Candidate) -> bool) -> Option<ResolvedNode> {
+    let versions_dir = nvm_dir()?.join("versions").join("node");
+    newest_installed(&versions_dir, pin, keep)
 }
 
 /// The `node` binary inside one of nub's stock-dist version directories:
@@ -2507,35 +2609,38 @@ fn concretize_alias_in(pin: VersionPin, raw: &str, cache_root: &Path, mirror: &s
 /// On a hit the spawn is silent (no notice). Returns the highest cached version
 /// satisfying the pin. Parameterized over `store` so it's testable without
 /// mutating the process env (XDG_CACHE_HOME); `nub_store_node` is the wrapper.
-fn nub_store_node_in(store: &Path, pin: &VersionPin) -> Option<ResolvedNode> {
-    nub_store_node_where(store, pin, |_| true)
-}
-
-/// [`nub_store_node_in`], keeping only versions `keep` accepts BEFORE the highest
-/// is chosen — a filter applied after selection would discard a usable lower
-/// version whenever the highest one is rejected.
-fn nub_store_node_where(
+fn nub_store_node_in(
     store: &Path,
     pin: &VersionPin,
-    keep: impl Fn(&NodeVersion) -> bool,
+    keep: impl Fn(&Candidate) -> bool,
 ) -> Option<ResolvedNode> {
-    let mut candidates: Vec<(NodeVersion, Utf8PathBuf)> = fs::read_dir(store)
+    newest_installed(store, pin, keep)
+}
+
+/// The highest version in `versions_dir` that satisfies the pin and that `keep`
+/// accepts, asked highest first. A filter applied after selection would discard a
+/// usable lower version whenever the highest one is rejected.
+fn newest_installed(
+    versions_dir: &Path,
+    pin: &VersionPin,
+    keep: impl Fn(&Candidate) -> bool,
+) -> Option<ResolvedNode> {
+    let mut candidates: Vec<Candidate> = fs::read_dir(versions_dir)
         .ok()?
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let version = entry.file_name().to_str()?.parse::<NodeVersion>().ok()?;
-            let bin = store_node_binary(&entry.path())?;
-            Some((version, bin))
+            let path = store_node_binary(&entry.path())?;
+            Some(Candidate { version, path })
         })
-        .filter(|(v, _)| v.satisfies(pin) && keep(v))
+        .filter(|candidate| candidate.version.satisfies(pin))
         .collect();
 
-    // Highest matching version wins (mirrors scan_nvm).
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.0.clone()));
+    candidates.sort_by(|a, b| b.version.cmp(&a.version));
     candidates
         .into_iter()
-        .next()
-        .map(|(version, path)| ResolvedNode {
+        .find(|candidate| keep(candidate))
+        .map(|Candidate { version, path }| ResolvedNode {
             path,
             version,
             // Caller overwrites with the pin filename; left None for isolation.
@@ -2545,8 +2650,8 @@ fn nub_store_node_where(
 }
 
 /// `nub_store_node_in` against nub's real store at `~/.cache/nub/node/`.
-fn nub_store_node(pin: &VersionPin) -> Option<ResolvedNode> {
-    nub_store_node_in(&cache_dir()?.join("node"), pin)
+fn nub_store_node(pin: &VersionPin, keep: impl Fn(&Candidate) -> bool) -> Option<ResolvedNode> {
+    nub_store_node_in(&cache_dir()?.join("node"), pin, keep)
 }
 
 /// Resolve the nvm install directory.
@@ -2605,7 +2710,7 @@ mod tests {
         fs::write(store.join("22.12.0").join("bin").join("node"), b"").unwrap();
         let lts = concretize_alias_in(alias("lts/*"), "lts/*", &root, mirror);
         assert_eq!(
-            nub_store_node_in(&store, &lts).map(|n| n.version),
+            nub_store_node_in(&store, &lts, |_| true).map(|n| n.version),
             Some(NodeVersion::new(22, 12, 0))
         );
         // Up to 0.9.3 `nub node install` cached the index under the store dir;
@@ -2685,6 +2790,29 @@ mod tests {
                 }
             });
             assert_eq!(root.as_deref(), case["root"].as_str(), "{case}");
+        }
+    }
+
+    /// What the root is resolved against is the host's, so each platform checks its own.
+    #[test]
+    fn a_relative_cache_root_resolves_as_the_shared_vectors_say() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("cache_root_vectors.json")).unwrap();
+        let cwd = env::current_dir().unwrap();
+        let cwd = cwd.to_str().unwrap();
+        let platform = if cfg!(windows) { "win32" } else { "posix" };
+        for case in vectors["resolved"].as_array().unwrap() {
+            if case["platform"] != platform {
+                continue;
+            }
+            // `{drive}` is `C:`; only the Windows cases name it.
+            let fill = |key: &str| {
+                let text = case[key].as_str().unwrap();
+                text.replace("{cwd}", cwd).replace("{drive}", &cwd[..2])
+            };
+            let var = |name: &str| (name == "XDG_CACHE_HOME").then(|| fill(name).into());
+            let root = resolve_like_node(&cache_dir_with(var, None, cfg!(windows)).unwrap());
+            assert_eq!(root.unwrap(), Path::new(&fill("root")), "{case}");
         }
     }
 
@@ -3658,20 +3786,23 @@ mod tests {
             std::fs::write(bin.join("node"), "").unwrap();
         }
         // Exact pin → that exact cached version.
-        let exact = nub_store_node_in(&store, &"22.13.0".parse::<VersionPin>().unwrap())
+        let exact = nub_store_node_in(&store, &"22.13.0".parse::<VersionPin>().unwrap(), |_| true)
             .expect("cached 22.13.0");
         assert_eq!(exact.version, NodeVersion::new(22, 13, 0));
         assert!(exact.path.as_str().contains("22.13.0"));
         // Range pin (major 22) → highest matching cached version.
-        let major =
-            nub_store_node_in(&store, &"22".parse::<VersionPin>().unwrap()).expect("a cached 22.x");
+        let major = nub_store_node_in(&store, &"22".parse::<VersionPin>().unwrap(), |_| true)
+            .expect("a cached 22.x");
         assert_eq!(
             major.version,
             NodeVersion::new(22, 15, 0),
             "highest matching wins"
         );
         // Not cached → None (falls through to nvm / download).
-        assert!(nub_store_node_in(&store, &"18.19.0".parse::<VersionPin>().unwrap()).is_none());
+        assert!(
+            nub_store_node_in(&store, &"18.19.0".parse::<VersionPin>().unwrap(), |_| true)
+                .is_none()
+        );
         let _ = std::fs::remove_dir_all(&store);
     }
 
@@ -3691,7 +3822,7 @@ mod tests {
         let store = resolution_tmpdir("store-any");
         seed(&store, &["18.19.0", "22.15.0", "20.11.0"]);
         assert_eq!(
-            highest_store_node_in(&store)
+            highest_store_node_in(&store, |_| true)
                 .expect("a cached version")
                 .version,
             NodeVersion::new(22, 15, 0),
@@ -3705,7 +3836,7 @@ mod tests {
         let old = resolution_tmpdir("store-old");
         seed(&old, &["16.20.0", "17.0.0"]);
         assert!(
-            highest_store_node_in(&old).is_none(),
+            highest_store_node_in(&old, |_| true).is_none(),
             "sub-floor-only store → None → caller downloads `latest`"
         );
         let _ = std::fs::remove_dir_all(&old);
@@ -3715,16 +3846,26 @@ mod tests {
         let gap = resolution_tmpdir("store-gap");
         seed(&gap, &["18.19.0", "19.8.1", "20.5.1"]);
         assert_eq!(
-            highest_store_node_in(&gap)
+            highest_store_node_in(&gap, |_| true)
                 .expect("the supported 18.19 under the gap")
                 .version,
             NodeVersion::new(18, 19, 0),
         );
         let _ = std::fs::remove_dir_all(&gap);
 
+        // So must a Node this machine can't start. When there is no other, a run
+        // downloads one that starts, as it does for a sub-floor store.
+        let unstartable = resolution_tmpdir("store-unstartable");
+        seed(&unstartable, &["22.15.0", "24.24.0", "26.15.1"]);
+        let below = |major| move |c: &Candidate| c.version.0.major < major;
+        let chosen = |major| highest_store_node_in(&unstartable, below(major)).map(|n| n.version);
+        assert_eq!(chosen(25), Some(NodeVersion::new(24, 24, 0)));
+        assert_eq!(chosen(20), None);
+        let _ = std::fs::remove_dir_all(&unstartable);
+
         let empty = resolution_tmpdir("store-empty");
         assert!(
-            highest_store_node_in(&empty).is_none(),
+            highest_store_node_in(&empty, |_| true).is_none(),
             "empty store → None → caller downloads `latest`"
         );
         let _ = std::fs::remove_dir_all(&empty);
@@ -3878,8 +4019,9 @@ mod tests {
         // `nub node install` errors with no pin (#294), so it is never offered
         // without a version.
         let msg = DiscoveryError::NoNodeOnPath.to_string();
+        let install = format!("nub node install {}", startup::unpinned_spec());
         assert!(
-            msg.contains("nub node install latest") && msg.contains("nub node pin <version>"),
+            msg.contains(&install) && msg.contains("nub node pin <version>"),
             "{msg}"
         );
         assert!(

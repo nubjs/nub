@@ -228,6 +228,7 @@ The binary carries its own Node, but Node and native addons link a few system li
 | target | typically needed |
 | --- | --- |
 | Debian, Ubuntu | `libatomic1` |
+| Fedora, RHEL, Amazon Linux | `libatomic` |
 | Alpine | `libgcc`, `libstdc++` |
 
 When Node itself cannot start for this reason, Nub names the missing library and the package that provides it rather than passing the loader's message through. An addon that fails the same way is reported by Node, which names the library but not the package to install — the failure happens inside a process Nub has already handed control to.

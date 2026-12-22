@@ -77,8 +77,9 @@ export function pageList(data) {
 export function DocsPage({ data, ...props }) {
     return useMemo(() => _jsx(PageContent, { data: data, ...props }), [data]);
 }
-function PageContent({ data, collection = 'docs', components, title, before, footer, ...props }) {
+function PageContent({ data, collection = 'docs', components, title, before, footer, nav, editUrl, variadic, stars, ...props }) {
     const files = use(loadPage(data.path, collection));
     const json = collection === 'docs' && !data.slug ? structuredData(site, data.description) : undefined;
-    return (_jsx(DocsShell, { ...props, tree: data.tree, title: title ?? data.title, toc: files.flatMap((file) => file.toc).filter((item) => item.depth <= 3), github: site.repo, before: _jsxs(_Fragment, { children: [json ? _jsx("script", { type: "application/ld+json", dangerouslySetInnerHTML: { __html: json } }) : null, before] }), footer: footer ?? site.footer, children: files.map((file, i) => (_jsx(file.default, { components: components }, i))) }));
+    const resolvedEditUrl = editUrl ?? (site.editBase ? `${site.editBase.replace(/\/$/, '')}/${data.path}` : undefined);
+    return (_jsx(DocsShell, { ...props, tree: data.tree, title: title ?? data.title, toc: files.flatMap((file) => file.toc).filter((item) => item.depth <= 3), github: site.repo, nav: nav ?? site.nav, editUrl: resolvedEditUrl, variadic: variadic ?? site.variadic, stars: stars ?? data.stars, before: _jsxs(_Fragment, { children: [json ? _jsx("script", { type: "application/ld+json", dangerouslySetInnerHTML: { __html: json } }) : null, before] }), footer: footer ?? site.footer, children: files.map((file, i) => (_jsx(file.default, { components: components }, i))) }));
 }

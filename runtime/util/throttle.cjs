@@ -340,3 +340,4 @@ function throttle(fn, limit, interval, options = kEmptyObject) {
 }
 
 module.exports = throttle;
+//# sourceURL=nub-runtime/util/throttle.cjs
