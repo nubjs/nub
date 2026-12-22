@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use anyhow::{Context, Result, bail};
 
+use crate::leading::{OwnOption, command_table};
+use crate::switches::option_width;
+
 /// Stable, branded error codes for nub-cli's own (non-engine) failure paths.
 /// The engine's `ERR_AUBE_*` codes are rewritten to `ERR_NUB_*` at presentation
 /// (see `pm_engine::present`); these are nub's native equivalents, embedded
@@ -1938,7 +1941,7 @@ struct ScriptExecOpts<'a> {
 
 /// Known subcommand names the parser should handle. `install`/`i`/`ci` route
 /// to the embedded aube install engine (src/pm_engine/).
-const SUBCOMMANDS: &[&str] = &[
+pub(crate) const SUBCOMMANDS: &[&str] = &[
     "run",
     "watch",
     "exec",
@@ -1957,6 +1960,9 @@ const SUBCOMMANDS: &[&str] = &[
     #[cfg(feature = "compile")]
     "compile",
 ];
+
+/// The subcommands that match their own words by hand, with no option table.
+pub(crate) const GROUPS: &[&str] = &["node", "pm", "agent", "global"];
 
 /// `pnpm install <pkg>` (and the `i` alias) is the add-to-dependencies form —
 /// pnpm routes `install` with a package positional (or `-g`) through its `add`
@@ -1998,42 +2004,13 @@ fn install_to_add_args(rest: &[String]) -> Option<Vec<String>> {
     let mut saw_separator_at: Option<usize> = None;
     let mut route_to_add = false;
     {
-        // Value-taking flags whose argument must NOT be mistaken for a package
-        // positional during the route decision. (pnpm `-w` is a boolean
-        // `--workspace-root`, NOT a value flag — it is deliberately absent.)
-        const VALUE_FLAGS: &[&str] = &[
-            "-F",
-            "--filter",
-            "--filter-prod",
-            "-C",
-            "--dir",
-            "--registry",
-            "--node-linker",
-            // Output-control flags: their space-separated value would otherwise
-            // be read as a package positional and trigger a wrong route to `add`.
-            // (`--loglevel silent` is the canonical misroute case.) The native
-            // install variant accepts them via the flattened `OutputFlags`;
-            // listing them here prevents the space-separated value from looking
-            // like a pkg.
-            "--loglevel",
-            "--reporter",
-            // Same shape: `nub install --minimum-release-age 0` would otherwise
-            // read `0` as a package and route the whole command to `add`.
-            "--minimum-release-age",
-            "--minimum-release-age-exclude",
-            // Platform selection, same shape: `nub install --os linux` would
-            // otherwise read `linux` as a package spec and route the whole
-            // command to `add`. The `--os=linux` form never had the problem,
-            // which is what makes omitting these easy to ship unnoticed.
-            "--os",
-            "--cpu",
-            "--libc",
-            // Same shape again: `nub install --pnpmfile hooks.cjs` would read
-            // the path as a package spec. Caught by `cli_grammar_parity` the
-            // day these two landed, exactly as the note above predicts.
-            "--pnpmfile",
-            "--global-pnpmfile",
-        ];
+        // The option tables of both commands say which words are option values,
+        // so `--loglevel silent` or `--os linux` names no package.
+        let flags: Vec<_> = ["install", "add"]
+            .into_iter()
+            .filter_map(command_table)
+            .flat_map(|command| command.flags.iter().copied())
+            .collect();
         let mut i = 0;
         while i < body.len() {
             let arg = &body[i];
@@ -2044,15 +2021,9 @@ fn install_to_add_args(rest: &[String]) -> Option<Vec<String>> {
             if matches!(arg.as_str(), "-g" | "--global") {
                 route_to_add = true;
             }
-            let bare = arg.split('=').next().unwrap_or("");
-            if !arg.starts_with('-') {
-                // A bare token in operand position is a package spec.
-                route_to_add = true;
-            } else if VALUE_FLAGS.contains(&bare) && !arg.contains('=') {
-                // Skip the separate value so it isn't read as a positional.
-                i += 1;
-            }
-            i += 1;
+            // A bare token in operand position is a package spec.
+            route_to_add |= !arg.starts_with('-');
+            i += option_width(&flags, arg).unwrap_or(1);
         }
     }
     if !route_to_add {
@@ -2099,159 +2070,10 @@ const PM_VERBS: &[&str] = &[
     "migrate",
 ];
 
-/// Whether a leading flag-run may be reordered to sit *after* `verb`. pnpm
-/// accepts `pnpm -r <verb>` / `pnpm --filter <x> <verb>` for every workspace-
-/// aware verb — not just `run`/`exec`, but the install family (`install`/`ci`/
-/// `add`/…) AND the read-only info family (`list`/`ls`/`why`/`outdated`/
-/// `licenses`/`audit`/…). A leading run-flag before one of these must reorder
-/// into canonical subcommand-first order; otherwise the verb token falls
-/// through to the Node-passthrough/file-runner path and Node fails on, e.g.,
-/// `--require list` (`Cannot find module 'list'`) or `node: bad option:
-/// --filter`, falsely reporting success.
-///
-/// The recognized set is exactly the PM verbs nub can dispatch — the same
-/// authority the bareword arm consults (`SUBCOMMANDS` + the engine verb
-/// registry). Tying the two together is what keeps them from drifting: a verb
-/// nub dispatches in first position must also be reorderable behind a leading
-/// workspace flag, or the two surfaces disagree (the install family worked only
-/// because it was hand-listed here; the info family crashed purely because it
-/// was absent). Verbs that don't actually accept `-r`/`--filter` are still safe
-/// to reorder — the parser (or the engine) rejects the unsupported flag downstream
-/// with a proper non-zero error, exactly as pnpm does.
-fn is_normalizable_leading_flag_verb(verb: &str) -> bool {
-    SUBCOMMANDS.contains(&verb) || crate::pm_engine::lookup_verb(verb).is_some()
-}
-
-/// Accept pnpm's flag-before-subcommand order. pnpm takes `pnpm -r run build` AND
-/// `pnpm run -r build`; nub's pre-parse otherwise only recognizes a subcommand in
-/// first position, so a leading run-flag (`-r`, `--filter`, …) falls through to
-/// the Node-passthrough path and Node fails on `--require run` (`Cannot find
-/// module 'run'`). If the args begin with a run of the `run`/`exec` flags
-/// (consuming the value of value-taking ones) immediately followed by a verb
-/// [`is_normalizable_leading_flag_verb`] recognizes, reorder into canonical
-/// subcommand-first order (`run -r build`, `install -r`, `list -r`). Anything
-/// else — a Node flag, a file,
-/// `nub <file>`, eval — leaves the args untouched, so file/passthrough/eval
-/// dispatch is unaffected. Returns `None` when no normalization applies. The
-/// lists hold every option of `run`, which
-/// `every_run_option_goes_ahead_of_the_command` enforces, and those of `dlx`.
-fn normalize_leading_run_flags(args: &[String]) -> Option<Vec<String>> {
-    // Options the scan in [`run_nub`] reads ahead of any command. They stay
-    // there, in between the ones that move.
-    const OWN_BOOL_FLAGS: &[&str] = &[
-        "-s",
-        "--silent",
-        "--verbose",
-        "--show-warnings",
-        "--color",
-        "--no-color",
-        "--no-check",
-        "--no-install",
-        "--no-env-file",
-    ];
-    const OWN_VALUE_FLAGS: &[&str] = &[
-        "--cwd",
-        "--reporter",
-        "--loglevel",
-        "--env-file",
-        "--env-file-if-exists",
-    ];
-    const BOOL_FLAGS: &[&str] = &[
-        "-r",
-        "--recursive",
-        "--workspaces",
-        "-w",
-        "--workspace-root",
-        "--include-workspace-root",
-        "--fail-if-no-match",
-        "--ignore-scripts",
-        "--aggregate-output",
-        "--parallel",
-        "--bail",
-        "--no-bail",
-        "--reverse",
-        "--no-sort",
-        "--sequential",
-        "--stream",
-        "--reporter-hide-prefix",
-        "--if-present",
-        "--node",
-        "-c",
-        "--shell-mode",
-        "--allow-build", // takes its value after `=` alone
-    ];
-    const VALUE_FLAGS: &[&str] = &[
-        "-F",
-        "--filter",
-        "--filter-prod",
-        "--workspace",
-        "--script-shell",
-        "--resume-from",
-        "--workspace-concurrency",
-        "--package",
-    ];
-    let mut i = 0;
-    let mut own: Vec<String> = Vec::new();
-    let mut leading: Vec<String> = Vec::new();
-    let mut has_dir = false;
-    while i < args.len() {
-        let (bare, inline_value) = match args[i].split_once('=') {
-            Some((bare, value)) => (bare, Some(value)),
-            None => (args[i].as_str(), None),
-        };
-        // pnpm's `-C <dir>` / `--dir <dir>` before the verb is Nub's global
-        // `--cwd`, which every verb honors; after the verb it means that verb's
-        // own `--dir`, which not every verb has.
-        if bare == "-C" || bare == "--dir" {
-            let Some(dir) = inline_value.or_else(|| args.get(i + 1).map(String::as_str)) else {
-                break;
-            };
-            own.extend(["--cwd".to_string(), dir.to_string()]);
-            has_dir = true;
-            i += if inline_value.is_some() { 1 } else { 2 };
-            continue;
-        }
-        let (into, takes_value) = if OWN_BOOL_FLAGS.contains(&bare) {
-            (&mut own, false)
-        } else if OWN_VALUE_FLAGS.contains(&bare) {
-            (&mut own, true)
-        } else if BOOL_FLAGS.contains(&bare) {
-            (&mut leading, false)
-        } else if VALUE_FLAGS.contains(&bare) {
-            (&mut leading, true)
-        } else {
-            break; // not a run-flag — stop scanning
-        };
-        // The flag, and its space-separated value if it has one.
-        let end = args.len().min(
-            i + if takes_value && inline_value.is_none() {
-                2
-            } else {
-                1
-            },
-        );
-        into.extend_from_slice(&args[i..end]);
-        i = end;
-    }
-    if (!leading.is_empty() || has_dir)
-        && args
-            .get(i)
-            .is_some_and(|v| is_normalizable_leading_flag_verb(v))
-    {
-        let mut out = own;
-        out.push(args[i].clone()); // subcommand first
-        out.extend(leading); // then the moved run-flags
-        out.extend(args[i + 1..].iter().cloned()); // then the subcommand's argv
-        Some(out)
-    } else {
-        None
-    }
-}
-
 fn run_nub() -> Result<i32> {
     let raw_args: Vec<String> = env::args().skip(1).collect();
-    // Accept pnpm's `nub -r run build` order (run-flags before the subcommand).
-    let raw_args = normalize_leading_run_flags(&raw_args).unwrap_or(raw_args);
+    // Accept pnpm's `nub -r run build` order (options before the command).
+    let raw_args = crate::leading::command_first(&raw_args).unwrap_or(raw_args);
 
     // Pre-parse: extract nub-owned flags before the parser sees them.
     // Everything the parser doesn't own passes through to Node verbatim.
@@ -2308,66 +2130,43 @@ fn run_nub() -> Result<i32> {
             i += 1;
             continue;
         }
-        // Nub's own switches take `=true` and `=false` here as they do after
-        // the command (see `switches`), and the last spelling decides.
-        let (switch, on) = match arg.split_once('=') {
-            Some((name, "true")) => (name, true),
-            Some((name, "false")) => (name, false),
-            _ => (arg.as_str(), true),
-        };
-        let slot = match switch {
-            "--version" | "-v" | "-V" => Some(&mut version),
-            "--watch" => Some(&mut watch),
-            "--node" => Some(&mut compat),
-            // The pre-run dependency-freshness opt-out on the top-level file
-            // runner (`nub --no-check foo.ts`). Consumed here so it never reaches
-            // Node as an unknown flag; after the entry point it forwards to the
-            // script (the three-position rule). `--no-install` is the alias.
-            "--no-check" | "--no-install" => Some(&mut no_check),
-            "--silent" | "-s" => Some(&mut silent),
-            // `--verbose` is the user-facing spelling; `--show-warnings` is its
-            // legacy twin. Both raise nub's diagnostic verbosity (e.g. the full
-            // transport-error chain behind the one-line offline message).
-            "--verbose" | "--show-warnings" => Some(&mut show_warnings),
-            // `--no-env-file` suppresses ALL env-file loading (auto-discovery +
-            // any explicit `--env-file`). Consumed here so it never reaches Node
-            // (which has no such flag); after the entrypoint it forwards to the
-            // script (the three-position rule). Wins over `--env-file` regardless
-            // of order — the two flags may both appear, this decides at scan end.
-            "--no-env-file" => Some(&mut no_env_file),
-            _ => None,
-        };
-        if let Some(slot) = slot {
-            *slot = on;
-            i += 1;
-            continue;
-        }
-        match arg.as_str() {
-            "-h" => show_help = true,
-            "--help" => {
-                show_help = true;
-                help_verbose = true;
-            }
-            "--cwd" => {
+        if let Some((option, value)) = OwnOption::read(arg) {
+            // The value is attached after `=`, or the next word.
+            let value = if value.is_none() && option.takes_next_word() {
                 i += 1;
-                if i < raw_args.len() {
-                    cwd = Some(PathBuf::from(&raw_args[i]));
+                raw_args.get(i).map(String::as_str)
+            } else {
+                value
+            };
+            // For a switch, whose last spelling decides.
+            let on = value != Some("false");
+            match option {
+                OwnOption::Version => version = on,
+                OwnOption::Watch => watch = on,
+                OwnOption::Node => compat = on,
+                // The pre-run dependency-freshness opt-out on the top-level file
+                // runner (`nub --no-check foo.ts`). Consumed here so it never
+                // reaches Node as an unknown flag; after the entry point it
+                // forwards to the script (the three-position rule).
+                OwnOption::NoCheck => no_check = on,
+                OwnOption::Silent => silent = on,
+                // Raises nub's diagnostic verbosity (e.g. the full
+                // transport-error chain behind the one-line offline message).
+                OwnOption::Verbose => show_warnings = on,
+                // Suppresses ALL env-file loading (auto-discovery + any explicit
+                // `--env-file`), whatever the order: this decides at scan end.
+                OwnOption::NoEnvFile => no_env_file = on,
+                OwnOption::Help => show_help = true,
+                OwnOption::LongHelp => {
+                    show_help = true;
+                    help_verbose = true;
                 }
-            }
-            s if s.starts_with("--cwd=") => {
-                cwd = Some(PathBuf::from(&s["--cwd=".len()..]));
-            }
-            // `--color` (bare = always), `--color=<when>`, `--no-color`: consumed
-            // here so they never reach Node as unknown flags, and RECORDED so the
-            // choice actually takes effect. Dropping the value on the floor left
-            // `--color=always` a documented no-op (#685): it is listed in
-            // `nub --help`, and the only test covering it drove the parser directly, which
-            // never sees these tokens because this scan strips them first.
-            s if s == "--color" || s.starts_with("--color=") || s == "--no-color" => {
-                color_when = Some(if s == "--no-color" {
-                    ColorWhen::Never
-                } else {
-                    match s.split_once('=').map(|(_, v)| v) {
+                OwnOption::Cwd => cwd = value.map(PathBuf::from).or(cwd),
+                // RECORDED, not only consumed: dropping the value on the floor
+                // left `--color=always` a documented no-op (#685).
+                OwnOption::NoColor => color_when = Some(ColorWhen::Never),
+                OwnOption::Color => {
+                    color_when = Some(match value {
                         // Bare `--color` means always, matching the parser's
                         // `default_missing` for the same flag.
                         None | Some("always") => ColorWhen::Always,
@@ -2377,168 +2176,131 @@ fn run_nub() -> Result<i32> {
                         // command is even known and has no error channel, and the
                         // post-verb spelling still gets the parser's value validation.
                         _ => ColorWhen::Auto,
-                    }
-                });
-            }
-            // Pre-verb PM output flags. `--reporter`/`--loglevel` only appear
-            // here BEFORE a subcommand (after the verb they belong to the
-            // verb's own parser surface and never reach this scan). Captured, not
-            // forwarded to Node; recorded as process defaults below. The value
-            // is validated where it's recorded (clean usage error on a bad
-            // spelling) — a separate concern from grabbing the token here.
-            "--reporter" => {
-                i += 1;
-                if i < raw_args.len() {
-                    reporter_val = Some(raw_args[i].clone());
+                    });
                 }
-            }
-            s if s.starts_with("--reporter=") => {
-                reporter_val = Some(s["--reporter=".len()..].to_string());
-            }
-            "--loglevel" => {
-                i += 1;
-                if i < raw_args.len() {
-                    loglevel_val = Some(raw_args[i].clone());
-                }
-            }
-            s if s.starts_with("--loglevel=") => {
-                loglevel_val = Some(s["--loglevel=".len()..].to_string());
-            }
-            s if s == "--env-file"
-                || s.starts_with("--env-file=")
-                || s == "--env-file-if-exists"
-                || s.starts_with("--env-file-if-exists=") =>
-            {
-                // `--env-file-if-exists` mirrors Node v22: load the file if present,
-                // skip SILENTLY when it is absent — vs `--env-file`, which errors on
-                // a missing file. Everything else is identical: same last-writer
-                // merge, and the flag's presence opts the
-                // run out of eager `.env*` auto-discovery either way (even when the
-                // if-exists target turns out to be absent — the user named explicit
-                // file(s), so guessing is off).
-                let if_exists = s.starts_with("--env-file-if-exists");
-                let prefix = if if_exists {
-                    "--env-file-if-exists="
-                } else {
-                    "--env-file="
-                };
-                env_file_present = true;
-                let file_path = if let Some(v) = s.strip_prefix(prefix) {
-                    v.to_string()
-                } else {
-                    i += 1;
-                    if i < raw_args.len() {
-                        raw_args[i].clone()
-                    } else {
-                        String::new()
-                    }
-                };
-                if !file_path.is_empty() {
-                    let path = std::path::Path::new(&file_path);
-                    // Absolutize against the CURRENT cwd — the directory
-                    // read_env_file resolves the relative path from right below
-                    // (this scan runs before any `--cwd` chdir) — so the watch
-                    // path's forwarding names the same file the parse read.
-                    let abs_path = if path.is_absolute() {
-                        Some(path.to_path_buf())
-                    } else {
-                        env::current_dir().ok().map(|d| d.join(path))
-                    };
-                    // `--env-file-if-exists`: a non-existent file is a silent no-op
-                    // (Node's whole reason for the flag). A file that DOES exist but
-                    // can't be read still surfaces the error, matching Node — only
-                    // the missing-file case is suppressed.
-                    if if_exists && !path.exists() {
-                        // Silent no-op for values — but still retained for watch
-                        // forwarding: Node's own `--env-file-if-exists` no-ops on
-                        // an absent file too, and a restarted child picks the file
-                        // up if it appears later (parity).
-                        if let Some(abs) = abs_path {
-                            env_file_paths.push((abs, if_exists));
+                // Pre-verb PM output flags, recorded as process defaults below,
+                // where the value is validated (clean usage error on a bad
+                // spelling). After the verb they belong to its own parser.
+                OwnOption::Reporter => reporter_val = value.map(str::to_string).or(reporter_val),
+                OwnOption::LogLevel => loglevel_val = value.map(str::to_string).or(loglevel_val),
+                OwnOption::EnvFile | OwnOption::EnvFileIfExists => {
+                    // `--env-file-if-exists` mirrors Node v22: load the file if present,
+                    // skip SILENTLY when it is absent — vs `--env-file`, which errors on
+                    // a missing file. Everything else is identical: same last-writer
+                    // merge, and the flag's presence opts the
+                    // run out of eager `.env*` auto-discovery either way (even when the
+                    // if-exists target turns out to be absent — the user named explicit
+                    // file(s), so guessing is off).
+                    let if_exists = option == OwnOption::EnvFileIfExists;
+                    env_file_present = true;
+                    let file_path = value.unwrap_or_default();
+                    if !file_path.is_empty() {
+                        let path = std::path::Path::new(file_path);
+                        // Absolutize against the CURRENT cwd — the directory
+                        // read_env_file resolves the relative path from right below
+                        // (this scan runs before any `--cwd` chdir) — so the watch
+                        // path's forwarding names the same file the parse read.
+                        let abs_path = if path.is_absolute() {
+                            Some(path.to_path_buf())
+                        } else {
+                            env::current_dir().ok().map(|d| d.join(path))
+                        };
+                        // `--env-file-if-exists`: a non-existent file is a silent no-op
+                        // (Node's whole reason for the flag). A file that DOES exist but
+                        // can't be read still surfaces the error, matching Node — only
+                        // the missing-file case is suppressed.
+                        if if_exists && !path.exists() {
+                            // Silent no-op for values — but still retained for watch
+                            // forwarding: Node's own `--env-file-if-exists` no-ops on
+                            // an absent file too, and a restarted child picks the file
+                            // up if it appears later (parity).
+                            if let Some(abs) = abs_path {
+                                env_file_paths.push((abs, if_exists));
+                            }
+                        } else if let Some(content) =
+                            // read_env_file refuses non-regular files (e.g. /dev/zero) and
+                            // oversized files, so a hostile --env-file can't hang or OOM.
+                            nub_core::workspace::env::read_env_file(path)
+                        {
+                            if let Some(abs) = abs_path {
+                                env_file_paths.push((abs, if_exists));
+                            }
+                            // Route through parse_env so the explicit --env-file flag
+                            // strips backtick-quoted values like Node's parser, matching
+                            // the .env auto-load path.
+                            for (k, v) in nub_core::workspace::env::parse_env(&content) {
+                                // Last-writer-wins across multiple `--env-file` flags,
+                                // matching Node: "subsequent files override pre-existing
+                                // variables defined in previous files" (doc/api/cli.md).
+                                // Shell env still wins over all of them — enforced later
+                                // in `overlay_env_file_vars` (skips keys already set).
+                                env_file_vars.insert(k, v);
+                            }
+                        } else {
+                            // Warn-and-continue (softer than Node's hard error) — and do
+                            // NOT retain the path: forwarding an unreadable file would
+                            // turn the warning into a per-restart child error under watch.
+                            eprintln!("nub: cannot read env file: {file_path}");
                         }
-                    } else if let Some(content) =
-                        // read_env_file refuses non-regular files (e.g. /dev/zero) and
-                        // oversized files, so a hostile --env-file can't hang or OOM.
-                        nub_core::workspace::env::read_env_file(path)
-                    {
-                        if let Some(abs) = abs_path {
-                            env_file_paths.push((abs, if_exists));
-                        }
-                        // Route through parse_env so the explicit --env-file flag
-                        // strips backtick-quoted values like Node's parser, matching
-                        // the .env auto-load path.
-                        for (k, v) in nub_core::workspace::env::parse_env(&content) {
-                            // Last-writer-wins across multiple `--env-file` flags,
-                            // matching Node: "subsequent files override pre-existing
-                            // variables defined in previous files" (doc/api/cli.md).
-                            // Shell env still wins over all of them — enforced later
-                            // in `overlay_env_file_vars` (skips keys already set).
-                            env_file_vars.insert(k, v);
-                        }
-                    } else {
-                        // Warn-and-continue (softer than Node's hard error) — and do
-                        // NOT retain the path: forwarding an unreadable file would
-                        // turn the warning into a per-restart child error under watch.
-                        eprintln!("nub: cannot read env file: {file_path}");
                     }
                 }
-            }
-            "-e" | "--eval" | "-p" | "--print" => {
-                // Pass eval flags THROUGH to Node verbatim — `nub -e '<code>'`
-                // becomes `node -e '<code>'`. This is what preserves Node's
-                // `[eval]` process identity byte-for-byte: `process.argv` has no
-                // script path, `process.argv[1]` is `undefined`, `require.main`
-                // is `undefined`, `__filename`/`module.id` are `[eval]`,
-                // `__dirname` is `.`, and Error stack frames read `at [eval]:…`.
-                //
-                // The previous implementation wrote the code to a temp `.ts` file
-                // and ran THAT file so the preload hooks could transpile
-                // non-erasable TS (enums, namespaces, parameter properties). But
-                // running a real file leaked the tempfile path into every one of
-                // those identity surfaces (a clear violation of the "drop-in
-                // `node`" contract) AND broke `--input-type=module -e` entirely
-                // (a real file can't carry `--input-type`, so Node threw
-                // ERR_INPUT_TYPE_NOT_ALLOWED). Node's own `-e` does strip-only TS
-                // — erasable type syntax works, non-erasable does not — and the
-                // `-`/stdin path already behaves the same way, so passing through
-                // is consistent with both Node and nub's other eval surface.
-                //
-                // Augmentation (fetch, the version-gated globals, env loading)
-                // rides on the `--import` preload + injected NODE_OPTIONS, NOT on
-                // the tempfile, so it is unaffected by this change. Forward the
-                // flag, its code argument (if any), and the remaining argv. With
-                // no code argument the bare flag still goes through so Node
-                // produces its native behavior (`-e`/`--eval` → exit 9 "requires
-                // an argument"; `-p`/`--print` reads from stdin).
-                rest.push(arg.clone());
-                if i + 1 < raw_args.len() {
-                    rest.extend(raw_args[i + 1..].iter().cloned());
-                }
-                break;
-            }
-            _ => {
-                // Check if this is the first positional and matches a subcommand
-                // (nub-native, a verb registered to the embedded PM engine, or
-                // the engine's hidden node-gyp re-entry verb — its lazy shims
-                // re-invoke current_exe() with it mid-lifecycle-script). The
-                // parent-death watcher's verb is handled in `run()`, above
-                // argv0 dispatch, so it never reaches here.
-                if rest.is_empty()
-                    && !arg.starts_with('-')
-                    && (SUBCOMMANDS.contains(&arg.as_str())
-                        || arg == "__node-gyp-bootstrap"
-                        || crate::pm_engine::lookup_verb(arg).is_some())
-                {
-                    subcommand_found = true;
-                }
-                rest.push(arg.clone());
-                // Once we've seen a subcommand or a non-flag positional,
-                // grab everything remaining.
-                if !subcommand_found && !arg.starts_with('-') {
-                    rest.extend(raw_args[i + 1..].iter().cloned());
+                OwnOption::Eval => {
+                    // Pass eval flags THROUGH to Node verbatim — `nub -e '<code>'`
+                    // becomes `node -e '<code>'`. This is what preserves Node's
+                    // `[eval]` process identity byte-for-byte: `process.argv` has no
+                    // script path, `process.argv[1]` is `undefined`, `require.main`
+                    // is `undefined`, `__filename`/`module.id` are `[eval]`,
+                    // `__dirname` is `.`, and Error stack frames read `at [eval]:…`.
+                    //
+                    // The previous implementation wrote the code to a temp `.ts` file
+                    // and ran THAT file so the preload hooks could transpile
+                    // non-erasable TS (enums, namespaces, parameter properties). But
+                    // running a real file leaked the tempfile path into every one of
+                    // those identity surfaces (a clear violation of the "drop-in
+                    // `node`" contract) AND broke `--input-type=module -e` entirely
+                    // (a real file can't carry `--input-type`, so Node threw
+                    // ERR_INPUT_TYPE_NOT_ALLOWED). Node's own `-e` does strip-only TS
+                    // — erasable type syntax works, non-erasable does not — and the
+                    // `-`/stdin path already behaves the same way, so passing through
+                    // is consistent with both Node and nub's other eval surface.
+                    //
+                    // Augmentation (fetch, the version-gated globals, env loading)
+                    // rides on the `--import` preload + injected NODE_OPTIONS, NOT on
+                    // the tempfile, so it is unaffected by this change. Forward the
+                    // flag, its code argument (if any), and the remaining argv. With
+                    // no code argument the bare flag still goes through so Node
+                    // produces its native behavior (`-e`/`--eval` → exit 9 "requires
+                    // an argument"; `-p`/`--print` reads from stdin).
+                    rest.push(arg.clone());
+                    if i + 1 < raw_args.len() {
+                        rest.extend(raw_args[i + 1..].iter().cloned());
+                    }
                     break;
                 }
             }
+            i += 1;
+            continue;
+        }
+        // Check if this is the first positional and matches a subcommand
+        // (nub-native, a verb registered to the embedded PM engine, or
+        // the engine's hidden node-gyp re-entry verb — its lazy shims
+        // re-invoke current_exe() with it mid-lifecycle-script). The
+        // parent-death watcher's verb is handled in `run()`, above
+        // argv0 dispatch, so it never reaches here.
+        if rest.is_empty()
+            && !arg.starts_with('-')
+            && (SUBCOMMANDS.contains(&arg.as_str())
+                || arg == "__node-gyp-bootstrap"
+                || crate::pm_engine::lookup_verb(arg).is_some())
+        {
+            subcommand_found = true;
+        }
+        rest.push(arg.clone());
+        // Once we've seen a subcommand or a non-flag positional,
+        // grab everything remaining.
+        if !subcommand_found && !arg.starts_with('-') {
+            rest.extend(raw_args[i + 1..].iter().cloned());
+            break;
         }
         i += 1;
     }
@@ -2809,78 +2571,6 @@ fn run_nub() -> Result<i32> {
     }
 }
 
-/// Value-consuming Nub flags per subcommand: the long/short forms that take a
-/// separate-token value (`--filter @org/api`, `--cwd /tmp`). Used by
-/// [`split_subcommand_argv`] to find where the subcommand's *positional*
-/// (script/bin/file) sits, so a value like `build` in `run --filter build dev`
-/// is recognized as the filter's value, not the script. Flags that only take an
-/// attached value (`--color=never`, via `require_equals`) are NOT listed here —
-/// they never swallow the next token. Globals (`--cwd`) appear under every
-/// subcommand because the parser accepts them anywhere before the positional.
-///
-/// Every separate-token value flag on `run` is listed here. The run-flag set
-/// adds `--workspace <name>`, `--resume-from <pkg>`, `--script-shell <path>`,
-/// `--filter-prod <sel>` and the `-F` short for `--filter` — each takes a
-/// following token, so each must appear below or the positional split would
-/// mis-bind its value as the script name (`nub run --workspace foo build` ⇒ member `foo`, script `build`,
-/// not script `foo`).
-fn value_consuming_flags(subcommand: &str) -> &'static [&'static str] {
-    match subcommand {
-        "run" => &[
-            "--filter",
-            "-F",
-            "--filter-prod",
-            "--workspace",
-            "--resume-from",
-            "--script-shell",
-            "--reporter",
-            "--cwd",
-            "--workspace-concurrency",
-        ],
-        // Exec's workspace value-flags must be listed so `nubx --filter @org/api
-        // tsc` binds `@org/api` to the filter, not the bin positional. (Exec's
-        // workspace scope is exactly -r/--filter/--parallel; --workspace and
-        // --workspace-concurrency take a following token like their `run` twins.)
-        "exec" => &[
-            "--filter",
-            "-F",
-            "--filter-prod",
-            "--workspace",
-            "--workspace-concurrency",
-            "--cwd",
-        ],
-        // nubx carries exec's workspace value-flags PLUS npx's `-p`/`--package`
-        // (repeatable, takes the package spec as a following token). They must be
-        // listed so `nubx -p left-pad cowsay` binds `left-pad` to the package, not
-        // the bin positional.
-        // The age-gate value flags take a following token, so `nubx
-        // --minimum-release-age 1d cowsay` must bind `1d` to the flag rather
-        // than read it as the bin. Both age-gate flags are value-taking; there
-        // is no boolean sibling, since nub ships no strictness flag.
-        "nubx" => &[
-            "--filter",
-            "-F",
-            "--filter-prod",
-            "--workspace",
-            "--workspace-concurrency",
-            "--package",
-            "-p",
-            "--cwd",
-            "--minimum-release-age",
-            "--minimum-release-age-exclude",
-            // Platform selection is value-taking too, and the sibling list in
-            // `install_to_add_args` needed the same three. `nubx --os linux -p
-            // left-pad pad` would otherwise split at `linux`, pushing `-p
-            // left-pad` into the forwarded suffix instead of binding it.
-            "--os",
-            "--cpu",
-            "--libc",
-        ],
-        "watch" => &["--cwd"],
-        _ => &[],
-    }
-}
-
 /// Split a subcommand's argv into the parseable *prefix* (subcommand name +
 /// position-1/2 Nub flags + the positional) and the *verbatim suffix* (position 3
 /// — everything after the positional, forwarded to the script/bin unchanged).
@@ -2895,14 +2585,16 @@ fn value_consuming_flags(subcommand: &str) -> &'static [&'static str] {
 /// generalized to all three forwarding subcommands.
 ///
 /// The positional is the first token after the subcommand that is neither a
-/// flag (`-…`) nor the value of a preceding value-consuming flag. `--` (the
+/// flag (`-…`) nor the value of one, which the subcommand's option table and the
+/// global options decide (`run --filter build dev` runs `dev`). `--` (the
 /// explicit separator) forces it: the token after `--` is the positional. If no
 /// positional is present (`nub run`, `nub exec --help` with no bin), the suffix
 /// is empty and the prefix is the whole input — the parser then handles the help /
 /// no-script cases as before.
 fn split_subcommand_argv(rest: Vec<String>) -> (Vec<String>, Vec<String>) {
-    let subcommand = rest[0].as_str();
-    let value_flags = value_consuming_flags(subcommand);
+    let globals = Cli::command().flags.iter().filter(|flag| flag.global);
+    let own = command_table(&rest[0]).map_or(&[][..], |command| command.flags);
+    let flags: Vec<_> = own.iter().chain(globals).copied().collect();
 
     let mut i = 1; // skip the subcommand name itself
     while i < rest.len() {
@@ -2921,13 +2613,7 @@ fn split_subcommand_argv(rest: Vec<String>) -> (Vec<String>, Vec<String>) {
             return (rest, Vec::new());
         }
         if arg.starts_with('-') {
-            // A flag. If it consumes a separate-token value, skip that value too
-            // so we don't mistake it for the positional.
-            if value_flags.contains(&arg.as_str()) {
-                i += 2;
-            } else {
-                i += 1;
-            }
+            i += option_width(&flags, arg).unwrap_or(1);
             continue;
         }
         // First bare token after the subcommand = the positional. It TERMINATES
@@ -2997,6 +2683,17 @@ const FORWARDING_SUBCOMMANDS: &[&str] = &["run", "exec", "watch", "nubx"];
 /// positional-forwarding semantics and go straight to the parser.
 fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
     let subcommand = rest[0].clone();
+
+    // No group has an option of its own, only some of their subcommands do. One
+    // written before the group (`nub --bogus pm which`) lands here too.
+    if GROUPS.contains(&subcommand.as_str())
+        && !group_help_requested(&rest[1..])
+        && let Some(option) = rest.get(1).filter(|word| word.starts_with('-'))
+    {
+        let message = format!("unexpected argument '{option}' found");
+        eprintln!("{}", crate::switches::usage_error(&message));
+        return Ok(2);
+    }
 
     // `node` is a non-forwarding command group with bespoke bare-usage + invalid-
     // positional messages (spec: internal/commands/node-versions.md). Handle it with a
@@ -9928,7 +9625,7 @@ const CLAP_HELP_COMMANDS: &[&str] = &[
 /// of exiting silently — the routing inconsistency the help-router fix addresses.
 fn is_help_routable(word: &str) -> bool {
     CLAP_HELP_COMMANDS.contains(&word)
-        || matches!(word, "node" | "pm" | "agent" | "global")
+        || GROUPS.contains(&word)
         || crate::pm_engine::lookup_verb(word).is_some()
 }
 
@@ -13372,92 +13069,6 @@ mod tests {
     }
 
     #[test]
-    fn flag_before_subcommand_normalizes_to_canonical_order() {
-        // pnpm's `nub -r run build` order reorders to nub's `run -r build`;
-        // value-taking flags carry their value; Node flags / files / eval / the
-        // already-canonical order are left untouched (None).
-        fn norm(a: &[&str]) -> Option<Vec<String>> {
-            normalize_leading_run_flags(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
-        }
-        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
-
-        assert_eq!(
-            norm(&["-r", "run", "build"]),
-            Some(v(&["run", "-r", "build"]))
-        );
-        assert_eq!(
-            norm(&["--filter", "foo", "run", "build"]),
-            Some(v(&["run", "--filter", "foo", "build"]))
-        );
-        assert_eq!(
-            norm(&["--filter=foo", "run", "build"]),
-            Some(v(&["run", "--filter=foo", "build"]))
-        );
-        assert_eq!(
-            norm(&["-r", "-F", "x", "exec", "tsc"]),
-            Some(v(&["exec", "-r", "-F", "x", "tsc"]))
-        );
-        // Every `run` flag reorders, not only the scheduling ones: a flag missing
-        // from the list reached Node as `node: bad option`.
-        assert_eq!(
-            norm(&["--if-present", "run", "build"]),
-            Some(v(&["run", "--if-present", "build"]))
-        );
-        assert_eq!(
-            norm(&["--reporter-hide-prefix", "run", "build"]),
-            Some(v(&["run", "--reporter-hide-prefix", "build"]))
-        );
-        // Options Nub reads ahead of any command stay there, wherever they sit
-        // among the ones that move.
-        assert_eq!(
-            norm(&["-s", "--filter", "a", "--color=always", "run", "build"]),
-            Some(v(&[
-                "-s",
-                "--color=always",
-                "run",
-                "--filter",
-                "a",
-                "build"
-            ]))
-        );
-        assert_eq!(
-            norm(&["-C", "a", "--loglevel", "error", "run", "build"]),
-            Some(v(&["--cwd", "a", "--loglevel", "error", "run", "build"]))
-        );
-        assert_eq!(
-            norm(&["--package", "a", "--package=b", "-c", "dlx", "a | b"]),
-            Some(v(&["dlx", "--package", "a", "--package=b", "-c", "a | b"]))
-        );
-
-        // Left untouched (None):
-        assert_eq!(norm(&["run", "-r", "build"]), None); // already canonical
-        assert_eq!(norm(&["--inspect", "run", "build"]), None); // Node flag, not a run-flag
-        assert_eq!(norm(&["-r", "app.ts"]), None); // run-flag but no run/exec follows
-        assert_eq!(norm(&["app.ts"]), None); // bare file
-        assert_eq!(norm(&["-e", "code"]), None); // eval
-        assert_eq!(norm(&["--silent", "run", "build"]), None); // read by the scan
-        assert_eq!(norm(&["--silent", "-r", "app.ts"]), None);
-    }
-
-    #[test]
-    fn every_run_option_goes_ahead_of_the_command() {
-        let root = Cli::command();
-        let run = root.subcommands.iter().find(|c| c.name == "run").unwrap();
-        let globals = root.flags.iter().filter(|f| f.global);
-        for flag in run.flags.iter().chain(globals) {
-            for long in flag.longs {
-                let mut args = vec![format!("--{long}")];
-                if flag.takes_value && !flag.require_equals {
-                    args.push("1".to_string());
-                }
-                args.extend(["-r", "run", "build"].map(String::from));
-                let moved = normalize_leading_run_flags(&args);
-                assert!(moved.is_some(), "nub {} reaches Node", args.join(" "));
-            }
-        }
-    }
-
-    #[test]
     fn subcommand_run_parses() {
         let cli = parse(&["nub", "run", "dev"]).unwrap();
         assert!(
@@ -13780,35 +13391,9 @@ mod tests {
     }
 
     #[test]
-    fn run_value_consuming_flags_lists_every_separate_token_value_flag() {
-        // The positional-split (`split_subcommand_argv`) relies on this list to
-        // know which flags swallow a following token. Every separate-token value
-        // flag on `run` (`--workspace <name>`, `--resume-from <pkg>`,
-        // `--script-shell <path>`, `-F <selector>`, plus filter/cwd/concurrency)
-        // MUST appear, or its value mis-binds as the script positional. This test
-        // is the regression guard for that coupling: it fails loudly if a new
-        // value flag is added to `Command::Run` without registering it here.
-        let flags = value_consuming_flags("run");
-        for required in [
-            "--filter",
-            "-F",
-            "--workspace",
-            "--resume-from",
-            "--script-shell",
-            "--workspace-concurrency",
-        ] {
-            assert!(
-                flags.contains(&required),
-                "{required} missing from value_consuming_flags(\"run\")"
-            );
-        }
-    }
-
-    #[test]
     fn run_workspace_value_does_not_bind_as_script_via_positional_split() {
-        // End-to-end of the coupling: with `--workspace` registered as value-
-        // consuming, the split must treat `foo` as the flag's value and `build`
-        // as the positional/script — not `foo` as the script. Verified through
+        // `foo` is the value of `--workspace` and `build` the script — not `foo`
+        // as the script. Verified through
         // the same split path the dispatcher uses.
         let rest = vec![
             "run".into(),
@@ -16102,11 +15687,8 @@ mod tests {
         assert_eq!(args, vec!["--help".to_string()], "post-bin args forward");
     }
 
-    /// `value_consuming_flags("nubx")` and `install_to_add_args`'s `VALUE_FLAGS`
-    /// are two hand-maintained lists carrying the same contract, so a flag added
-    /// to one is easy to forget in the other. The miss is silent in the worst
-    /// way here: `nubx --os linux cowsay` alone comes out right, and only a
-    /// SECOND nubx-owned flag after the value exposes the bad split.
+    /// `nubx --os linux cowsay` alone comes out right even when the split takes
+    /// `linux` for the bin. Only a SECOND nubx-owned flag after the value shows it.
     #[test]
     fn nubx_platform_flag_values_do_not_steal_the_positional() {
         for flag in ["--os", "--cpu", "--libc"] {

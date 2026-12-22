@@ -219,6 +219,32 @@ fn spelling<'w>(flags: &[Switch], word: &'w str) -> Option<Spelled<'w>> {
     })
 }
 
+/// How many words the option `word` spans: two when the next one is its value.
+/// `None` when `flags` has no such option.
+pub(crate) fn option_width(flags: &[Switch], word: &str) -> Option<usize> {
+    let width = |flag: Switch, attached: bool| {
+        1 + usize::from(flag.takes_value && !flag.require_equals && !attached)
+    };
+    if let Some(body) = word.strip_prefix("--") {
+        let name = body.split('=').next()?;
+        return match flags.iter().find(|f| f.longs.contains(&name)) {
+            Some(flag) => Some(width(flag, body.contains('='))),
+            None => spelling(flags, word).map(|_| 1),
+        };
+    }
+    // Short options share a word up to the first that takes a value, which the
+    // rest of the word is.
+    let letters = word.strip_prefix('-')?.as_bytes();
+    for (i, letter) in letters.iter().enumerate() {
+        let flag = flags.iter().find(|f| f.shorts.contains(letter))?;
+        let rest = &letters[i + 1..];
+        if flag.takes_value || rest.is_empty() || rest[0] == b'=' {
+            return Some(width(flag, !rest.is_empty()));
+        }
+    }
+    None
+}
+
 /// `-xyz` spelled `-x -y -z`, when every letter is a switch in scope.
 fn switch_cluster(flags: &[Switch], word: &str) -> Option<Vec<String>> {
     let letters = word.strip_prefix('-')?.as_bytes();

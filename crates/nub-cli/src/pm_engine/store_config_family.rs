@@ -187,6 +187,12 @@ impl CacheCli {
     }
 }
 
+/// The table of top-level `get` and `set`, which [`run_config`] parses as the
+/// `config` subcommand of that name.
+pub(super) fn config_shorthand(name: &str) -> &'static usage_rs::Command<'static> {
+    crate::leading::subcommand(ConfigCli::command(), name).expect("a subcommand of config")
+}
+
 /// Parse + dispatch the three config spellings. Top-level `get`/`set` are
 /// aube's hidden shorthands for `config get` / `config set`; the
 /// subcommand name is spliced into the argv so all three flow through one

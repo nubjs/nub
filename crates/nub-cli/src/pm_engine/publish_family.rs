@@ -179,7 +179,7 @@ macro_rules! verb_cli {
             name_spec = $spec,
             unknown_flags = "error"
         )]
-        struct $name { $($body)* }
+        pub(super) struct $name { $($body)* }
 
         impl $name {
             /// Parse this verb's argv under the display name `bin`.

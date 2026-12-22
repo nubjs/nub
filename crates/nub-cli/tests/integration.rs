@@ -11908,8 +11908,7 @@ fn run_resume_from_keeps_co_wave_peers_on_a_diamond() {
 /// pnpm's `--workspace-root`). It desugars to a name filter. The load-bearing
 /// part is the value-consuming coupling: `--workspace @mono/utils build` must
 /// bind `@mono/utils` as the member and `build` as the script — NOT mis-bind
-/// `@mono/utils` as the script name (which the positional-split would do if the
-/// flag were missing from `value_consuming_flags`).
+/// `@mono/utils` as the script name.
 #[test]
 fn run_workspace_selects_member_and_does_not_steal_the_script_positional() {
     let (stdout, stderr, code) = run_in("monorepo-deps", &["--workspace", "@mono/utils", "build"]);
