@@ -2517,6 +2517,8 @@ function installCompiledChildProcess() {
   // continue to defer child_process until CommonJS user code requires it.
   try {
     wrapChildProcessCompileCache(getBuiltin("node:child_process"));
+    // The call below reads every name of an imported `node:http` again.
+    compileBootstrap?.hideFetchNames?.();
     module_.syncBuiltinESMExports();
   } catch {}
 }
