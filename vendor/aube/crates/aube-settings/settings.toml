@@ -2754,6 +2754,9 @@ examples = []
 description = "Resolve `aube add <name>` against local workspace siblings before falling back to the registry."
 type = '"false" | "true" | "deep"'
 default = "\"false\""
+# Unset, an install links a project to a plain range that its version meets. An
+# explicit `false` has to be told from that.
+explicitAccessor = true
 docs = """
 When `true` or `"deep"`, `aube add <name>` checks the workspace for
 a package whose `name` matches the spec before falling back to the registry.

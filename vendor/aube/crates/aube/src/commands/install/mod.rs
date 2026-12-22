@@ -885,6 +885,7 @@ async fn run_inner(
     let strict_store_integrity_setting = settings::resolve_strict_store_integrity(&settings_ctx);
     let lockfile_parse_options = aube_lockfile::ParseOptions {
         strict_store_integrity: strict_store_integrity_setting,
+        plain_range_links: settings::plain_range_links(&settings_ctx),
     };
     // An embedding host (mise, or a wrapper) can describe how Node is
     // invoked for lifecycle scripts. Seed it into the scoped runtime slot

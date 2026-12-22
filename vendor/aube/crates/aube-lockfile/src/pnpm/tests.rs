@@ -5778,6 +5778,7 @@ snapshots:
         &path,
         ParseOptions {
             strict_store_integrity: false,
+            ..Default::default()
         },
     )
     .unwrap();
