@@ -405,8 +405,8 @@ async fn run_inner(
             // mismatch is visible — otherwise the dep would slip into
             // the indirect path below and silently re-resolve.
             if all_direct_keys.contains(name.as_str()) {
-                if ignored_optional.contains(name) {
-                    continue;
+                if !declarations.contains_key(name) {
+                    continue; // only declared as an ignored optional dependency
                 }
                 return Err(miette!("package '{name}' is not a dependency"));
             }
@@ -2844,9 +2844,7 @@ fn rewrite_specifier(
     let operator = match specifier::operator(range) {
         _ if exact => "",
         Some(operator) => operator,
-        None if !range.is_empty() && specifier::admits(range, version) => {
-            return original.to_string();
-        }
+        None if specifier::admits(range, version) => return original.to_string(),
         None if names_version => "",
         None => "^",
     };

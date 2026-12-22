@@ -708,6 +708,12 @@ EOF
 	run aube update nonexistent-pkg
 	assert_failure
 	assert_output --partial "not a dependency"
+
+	# So does a name the flags leave out, unless it is an optional one that is ignored.
+	printf 'packages: []\nignoredOptionalDependencies: [is-odd]\n' >pnpm-workspace.yaml
+	run aube update --dev is-odd
+	assert_failure
+	assert_output --partial "not a dependency"
 }
 
 @test "aube update: preserves package.json specifiers" {
@@ -774,10 +780,9 @@ EOF
 	run aube update --lockfile-only --latest is-odd
 	assert_success
 
-	# package.json gets the manifest rewrite (--latest flag).
-	run grep '"is-odd"' package.json
+	# The declared range admits the new version, so package.json keeps it.
+	run grep '"is-odd": ">=0.1.0"' package.json
 	assert_success
-	refute_output --partial '>=0.1.0'
 
 	# Lockfile is fresh, but no node_modules.
 	run grep 'is-odd@3' aube-lock.yaml
