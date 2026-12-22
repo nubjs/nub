@@ -49,7 +49,7 @@ pub async fn run(args: ApproveBuildsArgs) -> miette::Result<()> {
         return run_global(args);
     }
 
-    let cwd = super::lockfile_project_dir(&crate::dirs::project_root()?);
+    let cwd = super::lockfile_project_dir(&crate::dirs::project_or_workspace_root()?);
     // The lock covers only the config write. It is dropped before the
     // build step: rebuild does not take the project lock, and holding a
     // write lock across arbitrarily long lifecycle scripts would block

@@ -290,7 +290,7 @@ pub async fn run(
         return run_global(args).await;
     }
 
-    let mut cwd = crate::dirs::project_root()?;
+    let mut cwd = crate::dirs::project_or_workspace_root()?;
     if !filter.is_empty() {
         // Discussion #602: include the workspace root in `outdated -r`
         // by default. pnpm parity here is strict (root is opt-in via
@@ -314,7 +314,7 @@ pub async fn run(
     // like `aube outdated || exit 1` behave the same. The code is
     // returned for the binary's single `std::process::exit` rather than
     // exited in place, keeping the command embed-safe.
-    let manifest = super::load_manifest(&cwd.join("package.json"))?;
+    let manifest = super::load_manifest_or_default(&cwd)?;
     require_matches(&args, declared_names(&manifest, &args))?;
     match run_project(&cwd, &manifest, args, None, &mut HashMap::new()).await? {
         Some(true) => Ok(Some(1)),

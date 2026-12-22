@@ -3697,6 +3697,22 @@ fn a_project_reviews_and_reruns_the_builds_of_its_lockfile() {
         }
         member.nub(&["rebuild"]);
         assert_eq!(["a", "b"].map(|name| built(name).exists()), [true, false]);
+
+        // With a `pnpm-workspace.yaml` a root needs no `package.json`.
+        std::fs::remove_file(project.dir.join("package.json")).unwrap();
+        for command in [
+            "approve-builds --all",
+            "deprecations",
+            "fetch",
+            "ignored-builds",
+            "licenses",
+            "outdated -r",
+            "peers check",
+            "prune",
+            "rebuild",
+        ] {
+            project.nub(&command.split(' ').collect::<Vec<_>>());
+        }
     }
 }
 

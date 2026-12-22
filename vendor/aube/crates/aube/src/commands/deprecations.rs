@@ -48,7 +48,7 @@ struct JsonEntry {
 pub async fn run(args: DeprecationsArgs) -> miette::Result<Option<i32>> {
     args.network.install_overrides();
     // The whole lockfile is checked, whichever of its projects this runs in.
-    let cwd = super::lockfile_project_dir(&crate::dirs::project_root()?);
+    let cwd = super::lockfile_project_dir(&crate::dirs::project_or_workspace_root()?);
 
     let manifest = super::load_manifest_or_default(&cwd)?;
 
