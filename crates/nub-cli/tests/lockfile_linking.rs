@@ -3827,10 +3827,9 @@ fn import_writes_each_projects_own_lockfile() {
 
     // No project's lockfile is overwritten unasked, or lost to an import that fails.
     project.write("packages/b/pnpm-lock.yaml", "kept");
-    let refused = project.nub_fails(&["import"]);
-    let existing = Path::new("packages/b/pnpm-lock.yaml").display().to_string();
+    let refused = project.nub_fails(&["import"]).replace('\\', "/");
     assert!(
-        refused.contains(&existing) && refused.contains("--force"),
+        refused.contains("packages/b/pnpm-lock.yaml") && refused.contains("--force"),
         "{refused}"
     );
     project.write("package-lock.json", "{");
