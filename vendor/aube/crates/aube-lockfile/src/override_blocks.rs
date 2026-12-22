@@ -1,8 +1,8 @@
 //! Where npm's nested overrides reach into a workspace.
-use crate::LockfileGraph;
+use crate::{LocalSource, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
-use aube_util::pkg::{split_name_spec, strip_alias_prefix, workspace_alias_target};
+use aube_util::pkg::{split_name_spec, workspace_alias_target};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 impl LockfileGraph {
@@ -25,12 +25,15 @@ impl LockfileGraph {
             let direct = direct.flatten().map(|dep| dep.dep_path.as_str());
             let below = self.transitive_closure(named.iter().copied().chain(direct));
             let known = projects.len();
-            let linked = below.iter().map(|dep_path| split_name_spec(dep_path).0);
-            projects.extend(
-                linked
-                    .filter_map(|name| members.get(name))
-                    .map(String::as_str),
-            );
+            // A link is to a directory, whatever name the dependency goes by.
+            let member = |dep_path: &String| {
+                let package = self.packages.get(dep_path);
+                match package.and_then(|package| package.local_source.as_ref()) {
+                    Some(link @ LocalSource::Link(_)) => paths.get(&link.path_posix()).copied(),
+                    _ => members.get(split_name_spec(dep_path).0),
+                }
+            };
+            projects.extend(below.iter().filter_map(member).map(String::as_str));
             if projects.len() == known {
                 return below
                     .iter()
@@ -92,10 +95,11 @@ pub fn project_blocks(
                 blocks: &above,
             };
             // `workspace:*` and a path say nothing to match a key's range by.
-            let version = member.version.as_ref().unwrap_or(declared);
+            let declared = range_of(declared);
+            let version = member.version.as_deref().unwrap_or(declared);
             let range = aube_semver::parse_range(declared).map_or(version, |_| declared);
             let (picked, reached) = selection.enter(rules, name, range, range, above);
-            if !links(picked.unwrap_or(declared), member) {
+            if !links(picked.map_or(declared, range_of), member) {
                 continue;
             }
             let known = &blocks[*path];
@@ -109,11 +113,16 @@ pub fn project_blocks(
     blocks
 }
 
+/// The range `spec` declares. An alias goes by its own, whatever it names, as in
+/// npm, and one without a version takes the newest release.
+fn range_of(spec: &str) -> &str {
+    let alias = spec.strip_prefix("npm:").map(split_name_spec);
+    alias.map_or(spec, |(_, range)| range.unwrap_or("latest"))
+}
+
 /// Whether a dependency on a member's name is the member rather than a release:
-/// a range its version is in, or its directory. A tag is neither. An alias goes by
-/// its own range, whatever it names, as in npm.
+/// a range its version is in, or its directory. A tag is neither.
 fn links(spec: &str, member: &PackageJson) -> bool {
-    let spec = strip_alias_prefix(spec);
     let version = member.version.as_deref().unwrap_or_default();
     let accepts = |range: aube_semver::Range| {
         node_semver::Version::parse(version).is_ok_and(|version| range.satisfies_node(&version))
@@ -154,8 +163,8 @@ mod tests {
             project("middle", &[("inner", "^1.0.0"), ("released", "^2.0.0")]),
             project("inner", &[("outer", "1.0.0")]),
             project("released", &[]),
-            project("apart", &[("inner", "latest"), ("outer", "npm:leaf@2")]),
-            project("aliased", &[("inner", "npm:inner@1.0.0")]),
+            project("apart", &[("inner", "npm:inner"), ("outer", "latest")]),
+            project("aliased", &[("inner", "npm:inner@^1.0.0")]),
             project("renamed", &[("other", "workspace:inner@*")]),
         ];
         let holds_in = |keys: &[(&str, &str)]| -> Vec<&str> {
@@ -187,5 +196,7 @@ mod tests {
         // An override that sends a dependency elsewhere takes the link away.
         let replaced = [("outer>**>leaf", "2"), ("outer>**>inner", "3")];
         assert_eq!(holds_in(&replaced), ["outer", "middle"]);
+        let replaced = [("aliased>**>leaf", "2"), ("aliased>**>inner@1.1.0", "3")];
+        assert_eq!(holds_in(&replaced), ["aliased"]);
     }
 }

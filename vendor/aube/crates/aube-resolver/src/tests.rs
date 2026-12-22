@@ -8110,6 +8110,7 @@ async fn an_override_nested_under_a_package_follows_what_it_comes_to_reach() {
     let app = ("app", none);
     for (parent, dependency, value, pinned) in [
         ("outer", "inner@workspace:*", "2.0.0", &["2.0.0"][..]),
+        ("outer", "other@workspace:inner@*", "2.0.0", &["2.0.0"]),
         ("parent", "parent", "2.0.0", &["2.0.0"]),
         ("parent", "parent", "-", &[]),
     ] {
