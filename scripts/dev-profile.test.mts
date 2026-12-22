@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replaceAll("\r\n", "\n");
 
 // Cargo has no pattern for "path dependencies", so the root Cargo.toml lists the engine's crates by
 // name. One left out builds optimized: nothing fails, and each edit below it just takes longer.
