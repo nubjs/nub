@@ -7,12 +7,14 @@
 //! The baseline test proves the field shapes the resolved graph end-to-end
 //! against the offline Verdaccio test registry.
 //!
-//! Tests self-skip when `NUB_TEST_REGISTRY` is unset — run via
-//! `source tests/registry/start.bash` then
+//! Run via `source tests/registry/start.bash` then
 //! `cargo test -p nub-cli --test package_extensions`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod registry;
+use registry::{apply_test_registry, registry_or_skip};
 
 fn nub_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nub"))
@@ -29,15 +31,6 @@ fn pm_tmpdir(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-/// The Verdaccio offline test registry URL (set by `tests/registry/start.bash`
-/// via the `NUB_TEST_REGISTRY` env var). When set, tests run against the
-/// pre-seeded offline registry instead of registry.npmjs.org.
-fn test_registry() -> Option<String> {
-    std::env::var("NUB_TEST_REGISTRY")
-        .ok()
-        .filter(|s| !s.is_empty())
 }
 
 /// Offline guard for the `#[ignore]` network tests: true when the registry
@@ -70,26 +63,7 @@ fn run_install_in_store(dir: &Path, store: &Path, cache: &Path, args: &[&str]) -
         // force the default Fix mode regardless of the host CI env. is_ci()
         // checks var presence, not value, so the var must be removed entirely.
         .env_remove("CI");
-    if let Some(registry) = test_registry() {
-        // Merge the registry line into any existing .npmrc rather than
-        // overwriting it: a test may pre-write other settings that must
-        // survive alongside the registry redirect.
-        let npmrc = dir.join(".npmrc");
-        let existing = std::fs::read_to_string(&npmrc).unwrap_or_default();
-        if !existing
-            .lines()
-            .any(|l| l.trim_start().starts_with("registry="))
-        {
-            let prefix = if existing.is_empty() || existing.ends_with('\n') {
-                ""
-            } else {
-                "\n"
-            };
-            std::fs::write(&npmrc, format!("{existing}{prefix}registry={registry}\n")).unwrap();
-        }
-        cmd.env("NO_PROXY", "localhost,127.0.0.1")
-            .env("no_proxy", "localhost,127.0.0.1");
-    }
+    apply_test_registry(&mut cmd, dir);
     let out = cmd.output().expect("failed to spawn nub");
     (
         String::from_utf8_lossy(&out.stderr).to_string(),
@@ -114,8 +88,7 @@ fn store_has(dir: &Path, name: &str) -> bool {
 /// and nothing else (no extension has injected a transitive yet).
 #[test]
 fn top_level_install_shapes_graph_under_nub_identity() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let dir = pm_tmpdir("shape");
@@ -145,8 +118,7 @@ fn top_level_install_shapes_graph_under_nub_identity() {
 /// dep lands on re-install against the same store.
 #[test]
 fn package_extensions_edit_invalidates_freshness() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let dir = pm_tmpdir("ext");

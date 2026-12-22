@@ -747,16 +747,18 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
 /// through here).
 ///
 /// Reads `.npmrc` + workspace yaml once via `with_settings_ctx`,
-/// detects the existing lockfile kind so the platform-widening
-/// behaves identically to the install that wrote that lockfile, and
-/// passes `minimum_release_age_override = None` since these commands
+/// and passes `minimum_release_age_override = None` since these commands
 /// don't expose `--minimum-release-age` today. `ignore_scripts` is the
 /// command's `--ignore-scripts`: resolving an `exec:` dependency runs it.
+/// `target_lockfile_kind` is the format of the lockfile the command writes, by
+/// which it resolves as the install that wrote that lockfile did. A workspace
+/// member's can be in the workspace root, so `cwd` does not say.
 pub(crate) fn build_resolver(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     catalogs: CatalogMap,
     ignore_scripts: Option<bool>,
+    target_lockfile_kind: aube_lockfile::LockfileKind,
 ) -> miette::Result<aube_resolver::Resolver> {
     let (ws_config, raw_workspace) = aube_manifest::workspace::load_both(cwd).unwrap_or_default();
     let files = FileSources::load(cwd);
@@ -765,16 +767,6 @@ pub(crate) fn build_resolver(
         .into_iter()
         .collect();
     let ctx = files.ctx(&raw_workspace, env, &cli);
-    // `aube update` and friends always rewrite a lockfile, so pick a
-    // target kind. Resolve the project's format (existing lockfile,
-    // or the `package.json`-declared package manager's format on a
-    // fresh project) to match install's cross-platform widening rules
-    // — a project on `pnpm-lock.yaml` keeps pnpm's host-only optional
-    // set, `aube-lock.yaml` gets the wide aube default. Errors when
-    // the declaration contradicts the on-disk lockfiles or several
-    // tools' lockfiles coexist undeclared.
-    let target_lockfile_kind =
-        Some(resolve_lockfile_kind_for_write(cwd)?.unwrap_or_else(|| default_lockfile_kind(&ctx)));
     // `add`/`update`/`dedupe`/`audit` route `<alias>:<spec>` deps the same as
     // install; empty under any non-pnpm posture.
     let named_registries = super::discover_named_registries(cwd);
@@ -789,7 +781,7 @@ pub(crate) fn build_resolver(
             workspace_catalogs: &catalogs,
             named_registries: &named_registries,
             minimum_release_age_override: None,
-            target_lockfile_kind,
+            target_lockfile_kind: Some(target_lockfile_kind),
             dependency_policy,
             // Update / add / dedupe / audit deliberately skip the
             // full-packument disk cache install populates: the cache's
