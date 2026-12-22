@@ -304,6 +304,15 @@ impl Terminal {
         self.press(&format!("echo prompt-$(({} + 1000))\n", self.asked));
         self.shows(&format!("prompt-{}", self.asked + 1000))
     }
+
+    /// Whether the shell has put a job in front of itself. Until then a key is the shell's,
+    /// and a job that ran in the background all along does not show when that is.
+    fn is_lent(&self) -> bool {
+        let shell = self.shell.id() as libc::pid_t;
+        // SAFETY: a plain call on a live fd.
+        let front = || unsafe { libc::tcgetpgrp(self.keyboard.as_raw_fd()) };
+        within(PATIENCE, || front() != shell)
+    }
 }
 
 impl Drop for Terminal {
@@ -338,9 +347,14 @@ fn ctrl_z_pauses_the_program_and_gives_the_shell_back() {
             assert!(terminal.has_prompt(), "{how}: bg took the terminal");
 
             terminal.press("fg\n");
+            assert!(terminal.is_lent(), "{how}: fg left the shell in front");
             assert!(server.runs(), "{how}: fg stopped the program");
             terminal.press("\x1a");
-            assert!(terminal.has_prompt(), "{how}: Ctrl+Z only worked once");
+            assert!(
+                terminal.has_prompt(),
+                "{how}: Ctrl+Z only worked once: {}",
+                terminal.screen()
+            );
             // News of a stopped program may still be waiting for nub when it wakes up.
             terminal.press("kill -CHLD %1\nfg\n");
             assert!(
@@ -462,6 +476,59 @@ fn keys_reach_everything_running_together() {
                     let _ = std::fs::remove_file(server.0.with_extension(file));
                 }
             }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A script that starts something with `&` ends right away, and nub reads the output of
+/// what it started for as long as that runs. The script counts for nothing by then, also
+/// when it had the terminal last.
+#[test]
+fn keys_work_after_one_program_has_left_another_running() {
+    let dir = project("behind");
+    for reads in [false, true] {
+        let first = if reads { "read line </dev/tty; " } else { "" };
+        // The shell has `sleep` ignore Ctrl+C.
+        let script = format!("{first}sleep 60 & echo >../../ended-{reads}");
+        let manifest = format!(r#"{{"name":"left","scripts":{{"go":"{script}"}}}}"#);
+        std::fs::write(dir.join("packages/left/package.json"), manifest).unwrap();
+        let how = format!("the script read the terminal: {reads}");
+        let server = Server::new(&dir, "right");
+        let mut terminal = Terminal::open(&dir);
+        terminal.press("./nub run -r --parallel go\n");
+        assert!(server.runs(), "{how}: {}", terminal.screen());
+        if reads {
+            terminal.press("\n");
+        }
+        let ended = within(PATIENCE, || dir.join(format!("ended-{reads}")).exists());
+        assert!(ended, "{how}: {}", terminal.screen());
+
+        terminal.press("\x1a");
+        assert!(
+            terminal.has_prompt(),
+            "{how}: Ctrl+Z left the terminal frozen: {}",
+            terminal.screen()
+        );
+        assert!(server.is_still(), "{how}: Ctrl+Z did not pause the other");
+        terminal.press("fg\n");
+        assert!(server.runs(), "{how}: fg did not resume the other");
+
+        let pid = std::fs::read_to_string(server.0.with_extension("pid")).unwrap();
+        let pid: i32 = pid.parse().unwrap();
+        terminal.press("\x03");
+        // SAFETY: signal 0 only asks whether nub has reaped it.
+        let reaped = within(PATIENCE, || unsafe { libc::kill(pid, 0) } != 0);
+        assert!(reaped, "{how}: the other outlived Ctrl+C");
+        assert_eq!(server.len("ints"), 1, "{how}: SIGINTs for the other");
+        terminal.press("\x03");
+        assert!(
+            terminal.has_prompt(),
+            "{how}: Ctrl+C did not end the wait: {}",
+            terminal.screen()
+        );
+        for file in ["pid", "ticks", "ints"] {
+            let _ = std::fs::remove_file(server.0.with_extension(file));
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -595,32 +662,107 @@ fn stopping_nub_stops_the_program() {
 }
 
 /// Nub has the signal to itself then: the script is over, and what it left in the
-/// background keeps nub reading its output.
+/// background keeps nub reading its output, for good if that ignores the signal. It is
+/// not Ctrl+C here, which a test run started in the background ignores as well.
 #[test]
 fn a_signal_after_a_program_has_ended_ends_the_run() {
     let dir = project("ended");
     for (package, script, after) in [
-        ("left", "sleep 60 & echo >../../began", ""),
-        // Reached by a run that lost the signal.
-        ("right", "exec sleep 60", r#","dependencies":{"left":"*"}"#),
+        (
+            "left",
+            "(trap '' USR1; exec sleep 60) & echo >../../$ROW",
+            "",
+        ),
+        (
+            "right",
+            "echo >../../$ROW.next; exec sleep 60",
+            r#","dependencies":{"left":"*"}"#,
+        ),
     ] {
         let manifest = format!(r#"{{"name":"{package}","scripts":{{"go":"{script}"}}{after}}}"#);
         let file = dir.join(format!("packages/{package}/package.json"));
         std::fs::write(file, manifest).unwrap();
     }
-    let mut nub = command("./nub", &dir)
-        .args(["run", "-r", "go"])
-        .spawn()
+    for (signal, row) in [(libc::SIGTERM, "SIGTERM"), (libc::SIGUSR1, "SIGUSR1")] {
+        let mut nub = command("./nub", &dir)
+            .args(["run", "-r", "go"])
+            .env("ROW", row)
+            .spawn()
+            .unwrap();
+        let began = within(PATIENCE, || dir.join(row).exists());
+        assert!(began, "{row}: never started");
+        std::thread::sleep(Duration::from_millis(200));
+        // SAFETY: a child this test has not reaped.
+        unsafe { libc::kill(nub.id() as i32, signal) };
+        let ended = within(PATIENCE, || nub.try_wait().unwrap().is_some());
+        // Does nothing to one that ended.
+        let _ = nub.kill();
+        assert!(ended, "{row}: the run waited for the background program");
+        let next = dir.join(format!("{row}.next"));
+        assert!(!next.exists(), "{row}: the next script started");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same as a container's first process, which the kernel does not let die of a signal
+/// of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_signal_ends_the_run_of_a_containers_first_process() {
+    let dir = project("first");
+    for (package, script, after) in [
+        ("left", "(sleep 0.3; kill -TERM 1) & echo >../../began", ""),
+        (
+            "right",
+            "echo >../../next",
+            r#","dependencies":{"left":"*"}"#,
+        ),
+    ] {
+        let manifest = format!(r#"{{"name":"{package}","scripts":{{"go":"{script}"}}{after}}}"#);
+        let file = dir.join(format!("packages/{package}/package.json"));
+        std::fs::write(file, manifest).unwrap();
+    }
+    // SAFETY: neither can fail.
+    let (user, group) = unsafe { (libc::getuid(), libc::getgid()) };
+    let as_first = [
+        "unshare --user --map-root-user --pid --fork --mount-proc".to_string(),
+        format!(
+            "sudo -n --preserve-env unshare --pid --fork --mount-proc \
+             setpriv --reuid={user} --regid={group} --clear-groups"
+        ),
+    ];
+    let start = |prefix: &str| {
+        let mut words = prefix.split_whitespace();
+        let mut first = command(words.next().unwrap(), &dir);
+        first.args(words).arg("env");
+        // sudo has a search path and a home of its own.
+        let home = command("", &dir);
+        let home = home.get_envs().filter_map(|(k, v)| Some((k, v?)));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for (name, value) in home.chain([("PATH".as_ref(), path.as_os_str())]) {
+            let mut pair = name.to_os_string();
+            pair.push("=");
+            pair.push(value);
+            first.arg(pair);
+        }
+        first
+    };
+    let works = |prefix: &&String| {
+        let output = start(prefix).arg("true").output();
+        output.is_ok_and(|o| o.status.success())
+    };
+    let Some(prefix) = as_first.iter().find(works) else {
+        assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "no way in CI");
+        return eprintln!("skipped: no pid namespace on this host");
+    };
+    let output = start(prefix)
+        .args(["./nub", "run", "-r", "go"])
+        .output()
         .unwrap();
-    let began = within(PATIENCE, || dir.join("began").exists());
-    assert!(began, "never started");
-    std::thread::sleep(Duration::from_millis(200));
-    // SAFETY: a child this test has not reaped.
-    unsafe { libc::kill(nub.id() as i32, libc::SIGTERM) };
-    let ended = within(PATIENCE, || nub.try_wait().unwrap().is_some());
-    // Does nothing to one that ended.
-    let _ = nub.kill();
-    assert!(ended, "the run went on after SIGTERM");
+    let shown = String::from_utf8_lossy(&output.stderr);
+    assert!(dir.join("began").exists(), "never started: {shown}");
+    assert!(!dir.join("next").exists(), "the next script started");
+    assert_eq!(output.status.code(), Some(128 + libc::SIGTERM), "{shown}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -8,7 +8,7 @@
 //!
 //! - **Signals** are relayed to each child's group.
 //! - **The terminal** goes to a child as it starts if nub is the whole job, and
-//!   otherwise when the child reaches for it. It comes back when that child exits
+//!   otherwise when the child reaches for it. It comes back when that child ends
 //!   or stops.
 //! - **Keys** (Ctrl+C, Ctrl+\, Ctrl+Z) reach only the group that has the terminal.
 //!   When that is a child's, nub passes them to its other children and to its own
@@ -36,22 +36,24 @@
 //! | 5 | | listens | runs |
 //! | 6 | sends it what it noted, relays | listens | runs |
 //! | 7 | gives it the terminal | listens | runs |
-//! | 8 | reaps it | listens | has ended |
-//! | 9 | dismisses the watcher | reports, exits | |
-//! | 10 | takes the terminal back | | |
+//! | 8 | | listens | has ended, may leave others running |
+//! | 9 | gets the last reports, takes the terminal back | reports, listens | |
+//! | 10 | reads the last output, reaps the program | listens | |
+//! | 11 | dismisses the watcher | exits | |
 //!
 //! **A key** in 1 to 5 reaches the program in 6, once, because nothing else in nub's
 //! group acts on it. In 6 nub relays it. From 7 on the watcher hears it with the program,
-//! and nub passes it on to the others. In 8 and 9 there is no program to hear it, and nub
-//! acts on it in 10 if its own group got it. Before 1 and after 10 it acts on nub. Two
-//! keys are lost, as they are in a shell: one the kernel sends to a program that is
-//! already exiting, and one for a group that is still in front with its program gone.
+//! and nub passes it on to the others. From 8 on there is no program to hear it, and nub
+//! acts on it: in 11, or after a second, because what the program left running can keep 10
+//! from ending. Before 1 and after 11 it acts on nub at once. Two keys are lost, as they are
+//! in a shell: one the kernel sends to a program that is already exiting, and one typed in
+//! 8, for a group that is still in front.
 //!
 //! **A `kill -9`** of nub closes its end of the watcher's channel. In 2 the watcher
 //! exits. In 3 and 4 the program holds a copy of that end until it runs, so the watcher
 //! gets as far as 5 and ends the program there. If the kill was for nub's whole group and
-//! took the watcher too, the program finds out in 4 and does not run. From 9 on, what is
-//! left in the group is what the program meant to leave.
+//! took the watcher too, the program finds out in 4 and does not run. Until 11 it ends what
+//! the program left running too, and from then on that is what the program meant to leave.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -110,10 +112,19 @@ struct Job {
 struct Child {
     /// The child's process group, which is also its pid.
     group: pid_t,
-    /// The signal it is stopped by.
-    stopped: Option<c_int>,
+    state: State,
     /// `None` if it could not start: a run without it beats no run.
     watcher: Option<Watcher>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Running,
+    /// By this signal.
+    Stopped(c_int),
+    /// Between steps 8 and 11. What it left running is still sent every signal, and holds
+    /// up nothing else.
+    Ended,
 }
 
 /// A panic elsewhere cannot leave this state broken, and giving up on it would leave
@@ -167,21 +178,15 @@ pub(super) fn untrack(pid: u32, status: Option<&ExitStatus>) {
     let mut job = job();
     // Kept when a program next to it ends well afterwards.
     job.interrupted |= status.and_then(ExitStatusExt::signal) == Some(SIGINT);
+    // This can be ahead of its SIGCHLD.
+    job.note_ended();
     let group = pid as pid_t;
     if let Some(at) = job.children.iter().rposition(|c| c.group == group) {
-        // Before the terminal comes back, because on macOS the watcher has to see its
-        // group in front to report the Ctrl+C that ended the child.
         let watcher = job.children.remove(at).watcher;
         for signal in watcher.map(Watcher::dismiss).unwrap_or_default() {
             job.pass_on(signal, group);
         }
     }
-    if job.holder == Some(group) {
-        job.take_terminal_back();
-        job.holder = None;
-    }
-    // A child that ignored Ctrl+Z and ran on must not stop nub by finishing.
-    job.stopping = false;
     job.settle();
     job.act_on_unheard();
 }
@@ -203,7 +208,9 @@ pub(super) fn offer_terminal(pid: u32) {
         return;
     }
     let mut job = job();
-    if job.children.len() == 1
+    // Once it has ended, nothing takes the terminal back from it.
+    if let [child] = &job.children[..]
+        && child.state != State::Ended
         && let Some(tty) = Tty::open()
         && tty.foreground() == own_group()
     {
@@ -273,7 +280,7 @@ impl Job {
             }
             self.children.push(Child {
                 group,
-                stopped: None,
+                state: State::Running,
                 watcher,
             });
         } else if let Some(watcher) = watcher {
@@ -295,23 +302,41 @@ impl Job {
     }
 
     /// Keep a signal that no program is there to act on, or the run would go on as if it
-    /// had never come. To ask before it is sent, because it may end the program. If the last
-    /// one has just ended, [`untrack`] acts on it, once whatever that left behind is done
-    /// with nub's pipes.
+    /// had never come. To ask before it is sent, because it may end the program.
     fn check_heard(&mut self, signal: c_int) {
-        let heard = self.children.iter().any(|c| is_running(c.group));
-        if !heard && !matches!(signal, SIGCONT | SIGWINCH) {
-            self.unheard = Some(signal);
+        self.note_ended();
+        let heard = self.children.iter().any(|c| c.state != State::Ended);
+        // [`Job::settle`] sees to a stop of what the last program left running.
+        let stop = signal == SIGTSTP && !self.children.is_empty();
+        if heard || stop || matches!(signal, SIGCONT | SIGWINCH) {
+            return;
         }
+        self.unheard = Some(signal);
+        if self.children.is_empty() {
+            return;
+        }
+        // [`untrack`] acts on it once the last output of a program that has ended is
+        // through. What that program left running can hold nub's pipes for good, though: a
+        // shell has what it starts with `&` ignore Ctrl+C.
+        let _ = std::thread::Builder::new().spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            job().act_on_unheard();
+        });
     }
 
-    /// Do what `signal` does to a program that nub is not running anything for.
+    /// Do what the signal does to a program that nub is not running anything for.
     fn act_on_unheard(&mut self) {
-        if let Some(signal) = self.unheard.take() {
-            // SAFETY: a plain signal call.
-            with_action(signal, initial_action(signal), || unsafe {
-                libc::raise(signal);
-            });
+        let Some(signal) = self.unheard.take() else {
+            return;
+        };
+        let action = initial_action(signal);
+        // SAFETY: a plain signal call.
+        with_action(signal, action, || unsafe {
+            libc::raise(signal);
+        });
+        // A container's first process is still here, because no signal of its own ends it.
+        if action == libc::SIG_DFL && signal != SIGTSTP {
+            std::process::exit(128 + signal);
         }
     }
 
@@ -342,7 +367,7 @@ impl Job {
                     }
                 }
                 self.relay(signal, None);
-                if signal == SIGTSTP {
+                if signal == SIGTSTP && initial_action(signal) == libc::SIG_DFL {
                     self.stopping = true;
                     self.settle();
                 }
@@ -352,12 +377,15 @@ impl Job {
 
     /// Find out what happened to the children since the last look, and act on it.
     fn look(&mut self) {
+        self.note_ended();
         let mut keys = Vec::new();
         for child in &mut self.children {
-            if let Some(stopped) = stop_or_continue(child.group) {
-                child.stopped = stopped;
+            if child.state != State::Ended
+                && let Some(state) = stop_or_continue(child.group)
+            {
+                child.state = state;
                 // Some full-screen programs answer Ctrl+Z with a SIGSTOP.
-                if matches!(stopped, Some(SIGTSTP | SIGSTOP))
+                if matches!(state, State::Stopped(SIGTSTP | SIGSTOP))
                     && !self.stopping
                     && Tty::open().is_some_and(|tty| tty.foreground() == child.group)
                 {
@@ -371,6 +399,30 @@ impl Job {
             self.pass_on(signal, group);
         }
         self.settle();
+    }
+
+    /// Step 9, for every program that has ended.
+    fn note_ended(&mut self) {
+        for at in 0..self.children.len() {
+            let child = &mut self.children[at];
+            if child.state == State::Ended || is_running(child.group) {
+                continue;
+            }
+            child.state = State::Ended;
+            // One that ignored Ctrl+Z and ran on must not stop nub by finishing.
+            self.stopping = false;
+            let group = child.group;
+            if self.holder == Some(group) {
+                // First, because on macOS the watcher has to see its group in front to
+                // report the Ctrl+C that ended the program.
+                let reports = child.watcher.as_ref().map(Watcher::last_reports);
+                for signal in reports.unwrap_or_default() {
+                    self.pass_on(signal, group);
+                }
+                self.take_terminal_back();
+                self.holder = None;
+            }
+        }
     }
 
     /// Give the rest of the job a signal that only the child in `group` got.
@@ -387,7 +439,8 @@ impl Job {
     /// Act on what is stopped: give a child the terminal it reached for, or stop
     /// with the children.
     fn settle(&mut self) {
-        let nothing = !self.stopping && self.children.iter().all(|c| c.stopped.is_none());
+        let is_stopped = |c: &Child| matches!(c.state, State::Stopped(_));
+        let nothing = !self.stopping && !self.children.iter().any(is_stopped);
         // A stop waits for the program on its way, which ends its launch with another look.
         if nothing || self.launching > 0 {
             return;
@@ -398,11 +451,13 @@ impl Job {
         let ours = foreground == Some(own_group())
             || self.children.iter().any(|c| Some(c.group) == foreground);
 
-        let reaching = |c: &&Child| matches!(c.stopped, Some(SIGTTIN | SIGTTOU));
+        let reaching = self.children.iter().find_map(|c| match c.state {
+            State::Stopped(signal @ (SIGTTIN | SIGTTOU)) => Some((c.group, signal)),
+            _ => None,
+        });
         if !self.stopping
-            && let Some(child) = self.children.iter().find(reaching)
+            && let Some((group, signal)) = reaching
         {
-            let (group, signal) = (child.group, child.stopped.unwrap_or(SIGTTIN));
             if foreground == Some(own_group()) || foreground == Some(group) {
                 if let Some(tty) = &tty {
                     self.give(tty, group);
@@ -420,7 +475,8 @@ impl Job {
         }
 
         // Without a terminal, a child someone stopped by its pid is theirs to resume.
-        if self.children.iter().all(|c| c.stopped.is_some()) && (ours || self.stopping) {
+        let runs = self.children.iter().any(|c| c.state == State::Running);
+        if !runs && (ours || self.stopping) {
             self.stop_with_children(SIGTSTP);
         }
     }
@@ -450,7 +506,9 @@ impl Job {
             tty.set_foreground(group);
         }
         for child in &mut self.children {
-            child.stopped = None;
+            if child.state != State::Ended {
+                child.state = State::Running;
+            }
         }
         self.relay(SIGCONT, None);
     }
@@ -475,9 +533,8 @@ impl Job {
     }
 }
 
-/// `Some(None)` for a child that continued, `None` for no news. An exit is left for
-/// the thread waiting on the child.
-fn stop_or_continue(pid: pid_t) -> Option<Option<c_int>> {
+/// `None` for no news. An exit is left for the thread waiting on the child.
+fn stop_or_continue(pid: pid_t) -> Option<State> {
     // SAFETY: a zeroed siginfo_t is valid, and stays zeroed when there is no news.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
@@ -487,7 +544,10 @@ fn stop_or_continue(pid: pid_t) -> Option<Option<c_int>> {
         {
             return None;
         }
-        Some((info.si_code == libc::CLD_STOPPED).then(|| info.si_status()))
+        Some(match info.si_code {
+            libc::CLD_STOPPED => State::Stopped(info.si_status()),
+            _ => State::Running,
+        })
     }
 }
 
@@ -497,7 +557,12 @@ fn is_running(pid: pid_t) -> bool {
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
         let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) == 0 && info.si_pid() == 0
+        // macOS answers with a stop too, which this leaves for `stop_or_continue`.
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) == 0
+            && !matches!(
+                info.si_code,
+                libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+            )
     }
 }
 
@@ -619,12 +684,19 @@ impl Tty {
 /// It is a bare fork, because running nub again for this cost 3 ms, half of a short
 /// `nub run`.
 pub(super) struct Watcher {
-    /// The program writes its group to it and reads that the watcher is ready. Then nub
-    /// reads the signals it reports, and writes that it can go. However nub dies, it sees
-    /// this end close.
+    /// The program writes its group to it and reads that the watcher is [`READY`]. Then nub
+    /// reads the signals it reports, and writes [`REPORT`] or [`LEAVE`]. However nub dies,
+    /// the watcher sees this end close.
     channel: UnixStream,
     pid: pid_t,
 }
+
+/// It listens, and has reported everything up to now.
+const READY: u8 = 0;
+/// Be ready once more.
+const REPORT: u8 = 0;
+/// The program is done, and what it meant to keep running stays.
+const LEAVE: u8 = 1;
 
 impl Watcher {
     fn start() -> Option<Self> {
@@ -646,18 +718,33 @@ impl Watcher {
         signals[..count].iter().map(|&s| s.into()).collect()
     }
 
-    /// Stand down once the child is done, leaving alone what the program meant to keep
-    /// running. It reports what its group got up to now first.
-    pub(super) fn dismiss(mut self) -> Vec<c_int> {
-        let _ = self.channel.write_all(&[1]);
+    /// [`Watcher::reports`], with any its group got up to now that is still on its way.
+    fn last_reports(&self) -> Vec<c_int> {
+        self.tell(REPORT);
+        let mut channel = &self.channel;
+        let _ = channel.set_nonblocking(false);
+        let (mut signals, mut next) = (Vec::new(), [READY]);
+        while channel.read_exact(&mut next).is_ok() && next[0] != READY {
+            signals.push(next[0].into());
+        }
+        let _ = channel.set_nonblocking(true);
+        signals
+    }
+
+    /// End the watcher. It reports what its group got up to now first.
+    fn dismiss(self) -> Vec<c_int> {
+        self.tell(LEAVE);
         // SAFETY: a child of nub's that nothing else waits for, so it cannot linger as a
         // zombie under a run with many packages.
-        unsafe {
-            // Something may have stopped the whole group.
-            libc::kill(self.pid, SIGCONT);
-            while libc::waitpid(self.pid, std::ptr::null_mut(), 0) < 0 && interrupted() {}
-        }
+        while unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) } < 0 && interrupted() {}
         self.reports()
+    }
+
+    fn tell(&self, what: u8) {
+        let _ = (&self.channel).write_all(&[what]);
+        // Something may have stopped the whole group.
+        // SAFETY: a child of nub's, which only `dismiss` waits for.
+        unsafe { libc::kill(self.pid, SIGCONT) };
     }
 }
 
@@ -692,12 +779,13 @@ unsafe fn watch(channel: c_int) -> ! {
         for signal in [SIGINT, SIGQUIT] {
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
-        let ready = 0u8;
-        libc::write(0, (&raw const ready).cast(), 1);
-
-        let mut told = 0u8;
-        if read(0, &raw mut told, 1) != 1 {
-            libc::kill(-group, SIGTERM);
+        let (ready, mut told) = (READY, REPORT);
+        while told == REPORT {
+            libc::write(0, (&raw const ready).cast(), 1);
+            if read(0, &raw mut told, 1) != 1 {
+                libc::kill(-group, SIGTERM);
+                break;
+            }
         }
         libc::_exit(0)
     }

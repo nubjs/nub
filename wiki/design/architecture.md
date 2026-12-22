@@ -125,6 +125,8 @@ A program that handles Ctrl+C or SIGTERM and exits with 0 has succeeded. Its `po
 
 With no program running, between two scripts for instance, a signal acts on Nub itself. One that arrives while Nub is starting a program is passed on as soon as the program runs. [[crates/nub-core/src/node/unix_child.rs#spawn]] keeps that order, and the table at the top of its file checks every step against a key and against `kill -9`.
 
+A script that starts something with `&` ends right away, while Nub still reads the output of what it left running. The script counts as gone from then on, so Ctrl+Z works, and a signal with nothing else running ends the run within a second.
+
 If Ctrl+C killed the program, Nub dies of SIGINT too instead of exiting with 130. A shell ends its loop or script only when the command died of the signal.
 
 ## Turning it off
