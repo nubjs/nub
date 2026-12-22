@@ -92,9 +92,10 @@ jobs:
         with:
           workspaces: vendor/aube
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # --no-fail-fast: cargo otherwise stops at the first failing crate and never runs the rest.
       - name: Run aube's own test suite
         working-directory: vendor/aube
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       # aube's own bats e2e (aube-as-aube, 4-way linux shards upstream) is
       # still not bolted on here — it needs mise-provisioned tooling. The
       # NUB-ADAPTED bats run below is a different animal: it needs only the
@@ -163,7 +164,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run aube's own test suite
         working-directory: vendor/aube
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   aube-bats-nub:
     name: aube bats, nub-adapted (ubuntu)

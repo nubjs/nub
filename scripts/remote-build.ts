@@ -936,7 +936,7 @@ tests/brand-lint/check-path-literals.sh`;
     return `${PREPARE}(cd crates/nub-native && cargo build)
 cp "$CARGO_TARGET_DIR/debug/libnub_native.so" runtime/addons/nub-native.node
 unset NUB_ALLOW_INCOMPLETE_RUNTIME
-cargo test
+cargo test --no-fail-fast
 cargo test -p nub-cli --features compile --bin nub compile::`;
   }
   // The caller's script RUNS the binary, which the gates never do — two consequences. The

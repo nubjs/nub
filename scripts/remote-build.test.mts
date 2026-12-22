@@ -145,7 +145,7 @@ void test("jobScript(test) matches CI: whole workspace, real addon staged over t
   // Its own line, not the end of the script: the compile-feature line legitimately
   // follows it. The claim being pinned is still that the whole workspace runs here,
   // never `-p nub-cli` alone.
-  assert.match(s, /\ncargo test\n/, "CI runs the whole workspace, not -p nub-cli");
+  assert.match(s, /\ncargo test --no-fail-fast\n/, "CI runs the whole workspace, not -p nub-cli");
   assert.match(s, /crates\/nub-native && cargo build/);
   assert.match(s, /cp "\$CARGO_TARGET_DIR\/debug\/libnub_native\.so" runtime\/addons\/nub-native\.node/);
   // Anchored to the COMMAND, not the raw text: PREPARE is shared by both jobs and its
