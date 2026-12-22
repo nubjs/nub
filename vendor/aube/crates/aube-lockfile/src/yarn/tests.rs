@@ -2727,15 +2727,27 @@ fn test_parse_berry_http_and_git_protocols() {
   resolution: "ssh-git-pkg@git+ssh://git@github.com/user/other.git#deadbeef"
   languageName: node
   linkType: hard
+
+"ui-pkg@https://github.com/user/mono.git#abcdef0123456789abcdef0123456789abcdef01&path=packages/ui%26examples":
+  version: 4.0.0
+  resolution: "ui-pkg@https://github.com/user/mono.git#abcdef0123456789abcdef0123456789abcdef01&path=packages/ui%26examples"
+  languageName: node
+  linkType: hard
+
+"core-pkg@git+ssh://git@github.com/user/mono.git#deadbeef&path:/packages/core":
+  version: 5.0.0
+  resolution: "core-pkg@git+ssh://git@github.com/user/mono.git#deadbeef&path:/packages/core"
+  languageName: node
+  linkType: hard
 "#;
     std::fs::write(tmp.path(), content).unwrap();
     let manifest = make_manifest(&[], &[]);
     let graph = parse(tmp.path(), &manifest).unwrap();
 
-    // All three packages should be present — none silently
+    // Every package should be present — none silently
     // skipped as "unrecognized protocol". The `.values()` scan
     // below asserts the `LocalSource` shape for each.
-    assert_eq!(graph.packages.len(), 3);
+    assert_eq!(graph.packages.len(), 5);
     let by_name: BTreeMap<&str, &LockedPackage> = graph
         .packages
         .values()
@@ -2760,6 +2772,30 @@ fn test_parse_berry_http_and_git_protocols() {
     // `git+ssh:` prefix → git source.
     let ssh = by_name["ssh-git-pkg"];
     assert!(matches!(&ssh.local_source, Some(LocalSource::Git(_))));
+
+    // A subpath Nub's writer recorded after the commit is read back,
+    // through either dispatch arm.
+    for (name, url, commit, subpath) in [
+        (
+            "ui-pkg",
+            "https://github.com/user/mono.git",
+            "abcdef0123456789abcdef0123456789abcdef01",
+            "packages/ui&examples",
+        ),
+        (
+            "core-pkg",
+            "git+ssh://git@github.com/user/mono.git",
+            "deadbeef",
+            "packages/core",
+        ),
+    ] {
+        let Some(LocalSource::Git(git)) = &by_name[name].local_source else {
+            panic!("expected git LocalSource for {name}");
+        };
+        assert_eq!(git.url, url, "{name}");
+        assert_eq!(git.resolved, commit, "{name}");
+        assert_eq!(git.subpath.as_deref(), Some(subpath), "{name}");
+    }
 }
 
 #[test]

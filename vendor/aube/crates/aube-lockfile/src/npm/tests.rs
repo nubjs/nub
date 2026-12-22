@@ -408,6 +408,43 @@ fn test_write_canonicalizes_hosted_git_resolved_to_sshurl() {
     );
 }
 
+#[test]
+fn test_git_subpath_survives_the_resolved_field() {
+    // `resolved` is read back through the git spec parser, which decodes
+    // the fragment, so a subdirectory named with `&` must be written
+    // encoded; a plain one keeps pnpm's `path:/` spelling.
+    let sha = "abcdef0123456789abcdef0123456789abcdef01";
+    for (sub, written) in [
+        ("packages/ui", "&path:/packages/ui"),
+        ("packages/ui&examples", "&path=packages/ui%26examples"),
+    ] {
+        let source = LocalSource::Git(GitSource {
+            url: "https://git.example.com/owner/repo.git".to_string(),
+            committish: None,
+            resolved: sha.to_string(),
+            integrity: None,
+            subpath: Some(sub.to_string()),
+        });
+        let pkg = LockedPackage {
+            name: "ui".to_string(),
+            version: "1.0.0".to_string(),
+            dep_path: source.dep_path("ui"),
+            local_source: Some(source),
+            ..Default::default()
+        };
+        let resolved = super::source::npm_resolved_field(&pkg).unwrap();
+        assert!(
+            resolved.ends_with(&format!("#{sha}{written}")),
+            "{resolved}"
+        );
+        let Some(LocalSource::Git(read)) = local_git_source_from_resolved(&resolved) else {
+            panic!("{resolved} did not read back as a git source");
+        };
+        assert_eq!(read.subpath.as_deref(), Some(sub), "{resolved}");
+        assert_eq!(read.resolved, sha);
+    }
+}
+
 // Upstream #857 reclassified github/gitlab/bitbucket-shorthand git deps
 // to resolve via a codeload archive — `LocalSource::RemoteTarball { url:
 // "https://codeload.github.com/<o>/<r>/tar.gz/<sha>", git_hosted: true }`
