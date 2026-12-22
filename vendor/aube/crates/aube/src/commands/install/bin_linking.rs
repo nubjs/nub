@@ -41,8 +41,16 @@ impl ManagedBinLinks {
 
     fn is_taken(&self, bin_dir: &Path, name: &str) -> bool {
         self.taken
-            .get(bin_dir)
+            .get(&aube_util::path::normalize_lexical(bin_dir))
             .is_some_and(|names| names.contains(name))
+    }
+
+    /// Whether this install linked `name` in `bin_dir`, in any letter case: the
+    /// names `Tool` and `tool` are one file on macOS and Windows.
+    pub(super) fn claims(&self, bin_dir: &Path, name: &str) -> bool {
+        self.taken
+            .get(&aube_util::path::normalize_lexical(bin_dir))
+            .is_some_and(|names| names.iter().any(|taken| taken.eq_ignore_ascii_case(name)))
     }
 }
 pub(crate) type PreservedBinLinks = BTreeMap<PathBuf, BTreeSet<String>>;
@@ -299,8 +307,7 @@ impl BinClaims {
         }
     }
 
-    /// Offer every bin one package declares: `bin` when present, else
-    /// `directories.bin` as the fallback.
+    /// Offer every bin one package declares.
     fn offer_pkg(
         &mut self,
         pkg_dir: &Path,
@@ -308,14 +315,7 @@ impl BinClaims {
         pkg_json: &serde_json::Value,
     ) -> miette::Result<()> {
         let provider = BinProvider::new(install_name, pkg_json);
-        let entries = if let Some(bin) = pkg_json.get("bin") {
-            bin_entries(pkg_dir, Some(&provider.pkg_name), bin)
-        } else if let Some(dir_bin) = pkg_json.get("directories").and_then(|d| d.get("bin")) {
-            dir_bin_entries(pkg_dir, dir_bin)?
-        } else {
-            Vec::new()
-        };
-        for (bin_name, target) in entries {
+        for (bin_name, target) in declared_bins(pkg_dir, Some(&provider.pkg_name), pkg_json)? {
             self.offer(bin_name, target, &provider);
         }
         Ok(())
@@ -863,7 +863,7 @@ pub(super) fn link_all_bins(input: LinkAllBinsInput<'_>) -> miette::Result<Manag
         if importer_path == "." || !aube_linker::is_physical_importer(importer_path) {
             continue;
         }
-        let pkg_dir = project_dir.join(importer_path);
+        let pkg_dir = super::workspace::importer_project_dir(project_dir, importer_path);
         let bin_dir = pkg_dir.join(modules_dir_name).join(".bin");
         link_importer_dep_bins(
             project_dir,
@@ -1059,8 +1059,9 @@ fn link_bundled_bins(
     claims.link(&modules_dir.join(".bin"), shim_opts, managed, preserved)
 }
 
-/// The name and directory of every package directly inside a `node_modules`.
-fn packages_in(modules_dir: &Path) -> Vec<(String, PathBuf)> {
+/// The name and path of every package directly inside a `node_modules`, or of
+/// every command inside a `.bin`, which scopes its names the same way.
+pub(super) fn packages_in(modules_dir: &Path) -> Vec<(String, PathBuf)> {
     let entries = |dir: &Path| {
         let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
         entries.filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
@@ -1097,6 +1098,22 @@ fn link_importer_own_bins(
         create_bin_link(bin_dir, &bin_name, &target, shim_opts, managed, preserved)?;
     }
     Ok(())
+}
+
+/// Every bin one package declares: `bin` when present, else `directories.bin`
+/// as the fallback.
+pub(super) fn declared_bins(
+    pkg_dir: &Path,
+    pkg_name: Option<&str>,
+    pkg_json: &serde_json::Value,
+) -> miette::Result<Vec<(String, PathBuf)>> {
+    if let Some(bin) = pkg_json.get("bin") {
+        Ok(bin_entries(pkg_dir, pkg_name, bin))
+    } else if let Some(dir_bin) = pkg_json.get("directories").and_then(|d| d.get("bin")) {
+        dir_bin_entries(pkg_dir, dir_bin)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 /// The `(shim name, target path)` pairs a package.json `bin` field declares,
@@ -1282,7 +1299,7 @@ fn create_bin_link(
 ) -> miette::Result<()> {
     managed
         .taken
-        .entry(bin_dir.to_path_buf())
+        .entry(aube_util::path::normalize_lexical(bin_dir))
         .or_default()
         .insert(name.to_string());
     if let Some(preserved) = preserved {

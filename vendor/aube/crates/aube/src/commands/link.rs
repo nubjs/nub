@@ -1,4 +1,4 @@
-use super::{remove_existing, symlink_dir, validate_link_name};
+use super::{symlink_dir, validate_link_name};
 use miette::{Context, IntoDiagnostic, miette};
 
 #[derive(Debug, usage_rs::Args)]
@@ -52,8 +52,7 @@ pub async fn run(args: LinkArgs) -> miette::Result<()> {
                 std::fs::create_dir_all(parent).into_diagnostic()?;
             }
 
-            remove_existing(&link_path)?;
-            symlink_dir(&cwd, &link_path).into_diagnostic()?;
+            symlink_dir(&cwd, &link_path)?;
 
             eprintln!("Linked {} -> {}", link_path.display(), cwd.display());
         }
@@ -80,8 +79,7 @@ pub async fn run(args: LinkArgs) -> miette::Result<()> {
                 std::fs::create_dir_all(parent).into_diagnostic()?;
             }
 
-            remove_existing(&link_path)?;
-            symlink_dir(&target, &link_path).into_diagnostic()?;
+            symlink_dir(&target, &link_path)?;
 
             eprintln!("Linked {} -> {}", link_path.display(), target.display());
         }
@@ -107,8 +105,7 @@ pub async fn run(args: LinkArgs) -> miette::Result<()> {
                 .into_diagnostic()
                 .wrap_err_with(|| format!("failed to read global link for {name}"))?;
 
-            remove_existing(&link_path)?;
-            symlink_dir(&target, &link_path).into_diagnostic()?;
+            symlink_dir(&target, &link_path)?;
 
             eprintln!("Linked {} -> {}", link_path.display(), target.display());
         }
