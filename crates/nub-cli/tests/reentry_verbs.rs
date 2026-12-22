@@ -1,16 +1,14 @@
-//! Nub re-invokes ITSELF for a few internal handoffs — the engine's lazy
-//! node-gyp shims, the macOS parent-death watcher — always via
-//! `current_exe()`. That path carries whatever NAME nub is running under, and
-//! nub answers to four argv0 identities (`nub`, `node`, `nubx`, a PM shim), so
-//! a hidden re-entry verb dispatched off the `nub` arm alone silently
-//! misroutes under the other three.
+//! Nub re-invokes ITSELF for an internal handoff, the engine's lazy node-gyp shims,
+//! via `current_exe()`. That path carries whatever NAME nub is running under, and nub
+//! answers to four argv0 identities (`nub`, `node`, `nubx`, a PM shim), so a hidden
+//! re-entry verb dispatched off the `nub` arm alone silently misroutes under the
+//! other three.
 //!
-//! That is not hypothetical: it broke both verbs. The watcher's verb ran as a
-//! SCRIPT under the `node` shim, spawning a workload plus another watcher per
-//! level until the process table was exhausted (regression from #504, fixed in
-//! #517 — `pdeath_watch.rs` covers that one, macOS-gated). This file covers the
-//! general invariant on every platform: a hidden re-entry verb resolves to its
-//! handler under EVERY argv0 identity.
+//! That is not hypothetical: it broke this verb, and one for a process watcher that no
+//! longer re-invokes nub. That one ran as a SCRIPT under the `node` shim, spawning a
+//! workload plus another watcher per level until the process table was exhausted
+//! (#517). This file covers the general invariant on every platform: a hidden re-entry
+//! verb resolves to its handler under EVERY argv0 identity.
 
 use std::path::PathBuf;
 

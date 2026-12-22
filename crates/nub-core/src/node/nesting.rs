@@ -101,8 +101,8 @@ pub struct LaunchLoop {
 }
 
 /// Count this process into the chain: refuse at the bound, else record the depth
-/// and export it to every child. Internal re-entries (the parent-death watcher,
-/// the node-gyp bootstrap) are mechanism, not links in a chain, and skip this.
+/// and export it to every child. An internal re-entry (the node-gyp bootstrap) is
+/// mechanism, not a link in a chain, and skips this.
 ///
 /// # Safety
 ///

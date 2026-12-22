@@ -765,22 +765,15 @@ pub fn normalize_invocation_environment() -> Result<()> {
     // initialization, or any thread-capable subsystem. No other thread exists yet.
     unsafe { capture_argv0_override() };
 
-    let internal_reentry = env::args_os().nth(1).is_some_and(|arg| {
-        (cfg!(unix) && arg == "__pdeath-watch") || arg == "__node-gyp-bootstrap"
-    });
-    if internal_reentry {
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "__node-gyp-bootstrap")
+    {
         return Ok(());
     }
-    // The env-selected watcher form (see `run`) is a re-entry too, and must not
-    // refuse at the bound: the nub that started it already passed.
-    let env_watcher = cfg!(unix)
-        && env::var_os("__NUB_COMPILED_LAUNCHER_MODE").is_some_and(|mode| mode == "pdeath-watch")
-        && env::args_os().len() == 3;
-    if !env_watcher {
-        // SAFETY: `main` calls this before logging, config initialization, or any
-        // thread-capable Nub subsystem. No other thread exists yet.
-        unsafe { nub_core::node::nesting::enter() }?;
-    }
+    // SAFETY: `main` calls this before logging, config initialization, or any
+    // thread-capable Nub subsystem. No other thread exists yet.
+    unsafe { nub_core::node::nesting::enter() }?;
     if matches!(Argv0::detect(), Argv0::Node) {
         return Ok(());
     }
@@ -1792,36 +1785,6 @@ pub enum DropArg {
 
 /// Top-level entry point. Returns the process exit code.
 pub fn run() -> Result<i32> {
-    // The macOS parent-death watcher (#480) re-invokes `current_exe()` under
-    // the private launcher mode, with its `<child-pgid> <read-fd>` payload as
-    // ordinary arguments. `current_exe()` is whatever NAME nub is running
-    // under — `node` for workloads spawned through nub's PATH shim — so this
-    // must dispatch before `Argv0::detect()`. Otherwise `Argv0::Node` would
-    // treat the payload as an application script, spawning another watcher per
-    // level (regression from #504).
-    //
-    // The legacy `__pdeath-watch` hidden token remains accepted for already
-    // built callers, but new watchers select the mode through the internal env
-    // channel so no application argument is reserved. Both forms require the
-    // exact two-item watcher payload before they bypass normal CLI dispatch.
-    // Landing above the guards below is also deliberate: the watcher must not
-    // reclaim or reap PATH shim dirs, which belong to the nub that spawned it.
-    #[cfg(unix)]
-    {
-        let args: Vec<String> = env::args().skip(1).collect();
-        let env_mode = env::var("__NUB_COMPILED_LAUNCHER_MODE").ok();
-        let pdeath_args = if env_mode.as_deref() == Some("pdeath-watch") && args.len() == 2 {
-            Some(args.as_slice())
-        } else if args.first().map(String::as_str) == Some("__pdeath-watch") && args.len() == 3 {
-            Some(&args[1..])
-        } else {
-            None
-        };
-        if let Some(pdeath_args) = pdeath_args {
-            return Ok(nub_core::node::spawn::run_pdeath_watch(pdeath_args));
-        }
-    }
-
     // Reclaim the active PATH shim temp dir exactly once, on return. The shim
     // is created lazily/idempotently by the spawn paths and is process-wide; it
     // must outlive every — possibly parallel — child, so
@@ -1853,9 +1816,7 @@ pub fn run() -> Result<i32> {
     // left to the argv0 match below, a shim-named re-invocation instead hands the
     // verb to the PM engine (`ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL`), runs it as a
     // SCRIPT under `node`, or — under `nubx` — tries to FETCH it from the registry
-    // as a package name. Same argv0-coupling class as the parent-death watcher
-    // above; that one wants the minimal short-circuit, this one wants the full
-    // `run_nub` path (its bootstrap relies on the guards above).
+    // as a package name. Its bootstrap relies on the guards above.
     if !matches!(argv0, Argv0::Nub) && env::args().nth(1).as_deref() == Some("__node-gyp-bootstrap")
     {
         return run_nub();
@@ -2478,9 +2439,7 @@ fn run_nub() -> Result<i32> {
                 // Check if this is the first positional and matches a subcommand
                 // (nub-native, a verb registered to the embedded PM engine, or
                 // the engine's hidden node-gyp re-entry verb — its lazy shims
-                // re-invoke current_exe() with it mid-lifecycle-script). The
-                // parent-death watcher's verb is handled in `run()`, above
-                // argv0 dispatch, so it never reaches here.
+                // re-invoke current_exe() with it mid-lifecycle-script).
                 if rest.is_empty()
                     && !arg.starts_with('-')
                     && (SUBCOMMANDS.contains(&arg.as_str())

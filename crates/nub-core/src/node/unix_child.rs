@@ -15,8 +15,11 @@
 //!   `bg` then resume nub, which resumes its children.
 //!
 //! sudo does the last two the same way (its `src/suspend_parent.c`).
+//!
+//! SIGKILL is the one signal nothing can relay. A [`Watcher`] ends the children then.
 
 use std::fs::File;
+use std::io::{PipeWriter, Write};
 use std::os::fd::AsRawFd;
 use std::sync::{Mutex, MutexGuard, Once};
 
@@ -24,6 +27,13 @@ use libc::{
     SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1,
     SIGUSR2, SIGWINCH, c_int, pid_t,
 };
+
+use super::spawn::Reach;
+
+/// What nub does not act on itself while a program runs.
+const HEARD: [c_int; 10] = [
+    SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGTSTP, SIGCONT, SIGCHLD, SIGWINCH,
+];
 
 static JOB: Mutex<Job> = Mutex::new(Job {
     children: Vec::new(),
@@ -133,9 +143,7 @@ fn listen() {
         // Listing a signal is also what keeps it from acting on nub itself: SIGUSR1,
         // SIGUSR2 and SIGQUIT mean something to Node and would end nub.
         // On failure nothing is relayed, which beats failing the run.
-        let Ok(mut signals) = signal_hook::iterator::Signals::new([
-            SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2, SIGTSTP, SIGCONT, SIGCHLD, SIGWINCH,
-        ]) else {
+        let Ok(mut signals) = signal_hook::iterator::Signals::new(HEARD) else {
             return;
         };
         // `Builder::spawn` reports a thread that cannot start. `thread::spawn` panics.
@@ -346,6 +354,125 @@ impl Tty {
             libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
         }
     }
+}
+
+/// Ends a child's process group when nub dies without a chance to (SIGKILL). Dropped
+/// once the child is done, it leaves alone what the program meant to keep running.
+///
+/// It is a process inside the child's group, waiting on a pipe that only nub can write
+/// to and that closes however nub dies (#480). In there a SIGKILL for nub's own group
+/// misses it, and the group's id cannot be reused while it lives.
+///
+/// It is a bare fork, because running nub again for this cost 3 ms, half of a short
+/// `nub run`.
+pub struct Watcher {
+    pipe: PipeWriter,
+    pid: pid_t,
+}
+
+/// `None` where a pdeathsig covers the child already, and when the watcher cannot
+/// start: a run without it beats no run.
+pub(super) fn guard(child: &std::process::Child, reach: Reach) -> Option<Watcher> {
+    if cfg!(target_os = "linux") && reach == Reach::Child {
+        return None;
+    }
+    let (theirs, ours) = std::io::pipe().ok()?;
+    // SAFETY: `watch` is all that runs in the new process.
+    match unsafe { libc::fork() } {
+        -1 => None,
+        0 => unsafe { watch(child.id() as pid_t, theirs.as_raw_fd()) },
+        pid => Some(Watcher { pipe: ours, pid }),
+    }
+}
+
+/// # Safety
+///
+/// For a process just forked from one with other threads, any of which may have held
+/// the allocator's lock or another: system calls only.
+unsafe fn watch(group: pid_t, pipe: c_int) -> ! {
+    // SAFETY: async-signal-safe calls on values this process owns.
+    unsafe {
+        // Fails when the group is gone already, with nothing left to guard.
+        if libc::setpgid(0, group) != 0 {
+            libc::_exit(0);
+        }
+        // Signals to the group are the program's. One that stopped this process would
+        // also leave nub waiting for it for good.
+        for signal in HEARD.into_iter().chain([SIGTTIN, SIGTTOU]) {
+            libc::signal(signal, libc::SIG_IGN);
+        }
+        // A copy of the pipe another child writes its output to would keep nub reading
+        // from it after that child is done.
+        libc::dup2(pipe, 0);
+        close_all_but_stdin();
+
+        let mut byte = 0u8;
+        let told = loop {
+            let read = libc::read(0, (&raw mut byte).cast(), 1);
+            if read >= 0 || !interrupted() {
+                break read == 1;
+            }
+        };
+        if !told {
+            libc::kill(-group, SIGTERM);
+        }
+        libc::_exit(0)
+    }
+}
+
+/// # Safety
+///
+/// Closes files the rest of the process may use, so only [`watch`] can call it.
+#[cfg(target_os = "macos")]
+unsafe fn close_all_but_stdin() {
+    // SAFETY: the buffer is plain data, and as large as the call is told.
+    unsafe {
+        let mut files: [libc::proc_fdinfo; 512] = std::mem::zeroed();
+        let mut full = true;
+        while full {
+            let size = std::mem::size_of_val(&files) as c_int;
+            let into = files.as_mut_ptr().cast();
+            let filled = libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, into, size);
+            let count = filled.max(0) as usize / std::mem::size_of::<libc::proc_fdinfo>();
+            for file in files.iter().take(count).filter(|file| file.proc_fd > 0) {
+                libc::close(file.proc_fd);
+            }
+            full = count == files.len();
+        }
+    }
+}
+
+/// # Safety
+///
+/// Closes files the rest of the process may use, so only [`watch`] can call it.
+#[cfg(not(target_os = "macos"))]
+unsafe fn close_all_but_stdin() {
+    // SAFETY: closing a number that is not open does nothing.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        if libc::syscall(libc::SYS_close_range, 1, libc::c_uint::MAX, 0) == 0 {
+            return;
+        }
+        // Linux before 5.9. The cap is for a limit of a billion, which some
+        // containers have.
+        let limit = libc::sysconf(libc::_SC_OPEN_MAX).clamp(0, 65_536) as c_int;
+        for file in 1..limit {
+            libc::close(file);
+        }
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        let _ = self.pipe.write_all(&[1]);
+        // SAFETY: a child of nub's that nothing else waits for, so it cannot linger as a
+        // zombie under a run with many packages.
+        unsafe { while libc::waitpid(self.pid, std::ptr::null_mut(), 0) < 0 && interrupted() {} }
+    }
+}
+
+fn interrupted() -> bool {
+    std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
 }
 
 /// Tests drive the process-wide job, so each starts from an empty one.
