@@ -185,6 +185,18 @@ impl LockfileKind {
             | LockfileKind::Bun => true,
         }
     }
+
+    /// Whether the format changes with a patch's contents. `bun.lock` names the
+    /// patch file, and npm's and Yarn 1's lockfiles know nothing of patches.
+    fn records_patch_contents(self) -> bool {
+        match self {
+            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::YarnBerry => true,
+            LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn
+            | LockfileKind::Bun => false,
+        }
+    }
 }
 
 /// Atomic lockfile write. Tempfile in the same dir, rename over the
@@ -500,6 +512,8 @@ fn lockfile_write_is_noop(
     // means the graph is unwritable as-is — return `false` (treat as NOT
     // equivalent) so the caller proceeds to the real write, which
     // surfaces the branded error rather than silently suppressing it.
+    // A format that keeps no hash compares without one: the lockfile read back
+    // never has it, so every patched project would look changed.
     let Ok(graph_patches) = crate::patch_groups::resolve_patched_by_version(
         &graph.patched_dependency_hashes,
         &graph.packages,
@@ -512,11 +526,14 @@ fn lockfile_write_is_noop(
     ) else {
         return false;
     };
+    let hashed = kind.records_patch_contents();
     let graph_patch = |name: &str, version: &str| -> Option<String> {
-        graph_patches.get(&format!("{name}@{version}")).cloned()
+        let hash = graph_patches.get(&format!("{name}@{version}"));
+        hash.filter(|_| hashed).cloned()
     };
     let existing_patch = |name: &str, version: &str| -> Option<String> {
-        existing_patches.get(&format!("{name}@{version}")).cloned()
+        let hash = existing_patches.get(&format!("{name}@{version}"));
+        hash.filter(|_| hashed).cloned()
     };
     crate::graph_hash::graph_identity_hash_with_patches(graph, &no_build, &graph_patch)
         == crate::graph_hash::graph_identity_hash_with_patches(existing, &no_build, &existing_patch)
@@ -1320,6 +1337,39 @@ mod tests {
                     assert!(!noop(after), "{kind:?}, change {index}");
                 }
             }
+        }
+        // `bun.lock` holds a patch's path and not its hash.
+        let mut patched = without.clone();
+        patched.packages.insert(
+            "foo@1.0.0".into(),
+            LockedPackage {
+                name: "foo".into(),
+                version: "1.0.0".into(),
+                dep_path: "foo@1.0.0".into(),
+                ..LockedPackage::default()
+            },
+        );
+        let own = patched.importers.get_mut(".").unwrap();
+        own.push(DirectDep {
+            name: "foo".into(),
+            dep_path: "foo@1.0.0".into(),
+            dep_type: DepType::Production,
+            specifier: Some("^1.0.0".into()),
+        });
+        patch_file(&mut patched);
+        patch(&mut patched);
+        let depends = serde_json::json!({"name": "p", "dependencies": {"foo": "^1.0.0"}});
+        let depends: aube_manifest::PackageJson = serde_json::from_value(depends).unwrap();
+        for (kind, same) in [(LockfileKind::Bun, true), (LockfileKind::Pnpm, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = super::rewrite_lockfile_as(dir.path(), &patched, &depends, kind).unwrap();
+            let existing = parsed(&path, kind);
+            assert!(super::lockfile_write_is_noop(&existing, kind, &patched));
+            let mut edited = patched.clone();
+            let hashes = &mut edited.patched_dependency_hashes;
+            hashes.insert("foo@^1".into(), "b".repeat(64));
+            let noop = super::lockfile_write_is_noop(&existing, kind, &edited);
+            assert_eq!(noop, same, "{kind:?} with another patch in the same file");
         }
         // npm's format records none of it, so the file is left alone.
         let dir = tempfile::tempdir().unwrap();
