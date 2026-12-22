@@ -1,0 +1,8 @@
+{
+  "name": "filtered-env",
+  "private": true,
+  "scripts": {
+    "relay": "node relay.cjs",
+    "report": "node report.ts"
+  }
+}
