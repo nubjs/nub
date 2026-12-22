@@ -7390,7 +7390,7 @@ fn spawn_script_prefixed(
     .drain();
 
     let status = child.wait()?;
-    nub_core::node::spawn::untrack_child(child_pid);
+    nub_core::node::spawn::untrack_child(child_pid, Some(&status));
     let exit_code = nub_core::node::spawn::exit_code_from_status(&status);
     if ndjson {
         emit_ndjson(

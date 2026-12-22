@@ -61,5 +61,5 @@ fn main() -> Result<()> {
     pm_engine::log::init();
 
     let exit_code = cli::run()?;
-    std::process::exit(exit_code);
+    nub_core::node::spawn::exit(exit_code)
 }

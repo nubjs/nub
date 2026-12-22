@@ -118,6 +118,8 @@ The `node` a script runs is Nub as well, and it has nothing left to do once Node
 
 After SIGINT or SIGTERM Nub starts nothing else. A package that exits cleanly on SIGTERM would otherwise count as a success, and a recursive run would go on to the next one.
 
+If Ctrl+C killed the program, Nub dies of SIGINT too instead of exiting with 130. A shell ends its loop or script only when the command died of the signal.
+
 ## Turning it off
 
 Both `--node` and a truthy `NODE_COMPAT` disable runtime augmentation — no hooks, no preload, no injected flags, no path shim. They compose, and they differ in reach.

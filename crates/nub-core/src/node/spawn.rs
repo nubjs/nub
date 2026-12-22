@@ -187,12 +187,12 @@ pub fn track_child_group(pid: u32) {
 /// finished disarmed the forward for every still-running sibling, so a later Ctrl-C
 /// reached nothing and nub hung waiting on children it could no longer signal
 /// (#685).
-pub fn untrack_child(pid: u32) {
+pub fn untrack_child(pid: u32, status: Option<&ExitStatus>) {
     #[cfg(unix)]
-    super::unix_child::untrack(pid);
+    super::unix_child::untrack(pid, status);
     #[cfg(windows)]
     {
-        let _ = pid;
+        let _ = (pid, status);
         super::windows_child::untrack();
     }
 }
@@ -340,7 +340,7 @@ pub fn status_forwarding_signals(cmd: &mut Command, reach: Reach) -> std::io::Re
     super::unix_child::offer_terminal(pid);
     let guard = guard_child(&child, reach);
     let status = wait_guarded(&mut child, guard.as_ref());
-    untrack_child(pid);
+    untrack_child(pid, status.as_ref().ok());
     status
 }
 
@@ -3877,6 +3877,15 @@ pub fn exit_code(result: &SpawnResult) -> i32 {
     exit_code_from_status(&result.status)
 }
 
+/// End nub as its program ended: with `code`, except after a Ctrl+C the program died
+/// of, which nub on Unix has to die of too.
+pub fn exit(code: i32) -> ! {
+    #[cfg(unix)]
+    super::unix_child::exit(code);
+    #[cfg(not(unix))]
+    std::process::exit(code)
+}
+
 /// Clean up this process's active validated PATH shim directory.
 pub fn cleanup_shim() {
     PATH_SHIM_MANAGER.cleanup();
@@ -4615,13 +4624,13 @@ mod tests {
             vec![111, 222],
             "both concurrent children stay reachable — a later spawn adds, never evicts"
         );
-        unix_child::untrack(111);
+        unix_child::untrack(111, None);
         assert_eq!(
             unix_child::tracked(),
             vec![222],
             "one child exiting must leave its still-running sibling tracked"
         );
-        unix_child::untrack(222);
+        unix_child::untrack(222, None);
         assert!(
             unix_child::tracked().is_empty(),
             "a stray signal after the last child exits must find no target"
@@ -4708,7 +4717,7 @@ mod tests {
         }
 
         let status = loop_wait(&mut child, std::time::Duration::from_secs(5));
-        untrack_child(child_pid);
+        untrack_child(child_pid, None);
 
         let deliveries = fs::read_to_string(&marker)
             .map(|s| s.lines().count())
@@ -4776,7 +4785,7 @@ mod tests {
         // The relay is async (signal-hook self-pipe → forwarder thread → kill child),
         // so poll for the marker / child exit rather than racing it.
         let status = loop_wait(&mut child, std::time::Duration::from_secs(5));
-        untrack_child(child.id());
+        untrack_child(child.id(), None);
 
         let marker_written = marker.exists();
         let _ = fs::remove_file(&marker);
@@ -4865,7 +4874,7 @@ mod tests {
             let _ = fs::remove_file(m);
         }
         for c in &children {
-            untrack_child(c.id());
+            untrack_child(c.id(), None);
         }
 
         assert_eq!(
@@ -4892,7 +4901,7 @@ mod tests {
         unix_child::reset();
         track_child_group(4321);
         track_child_group(8765);
-        untrack_child(4321);
+        untrack_child(4321, None);
         assert_eq!(
             unix_child::tracked(),
             vec![8765],

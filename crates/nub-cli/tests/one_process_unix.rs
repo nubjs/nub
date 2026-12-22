@@ -70,7 +70,8 @@ fn project(name: &str) -> PathBuf {
     write(
         "package.json",
         r#"{"name":"app","version":"1.0.0","workspaces":["packages/*"],"scripts":{
-            "server":"node server.js","prompt":"node prompt.js","release":"node release.js"}}"#,
+            "server":"node server.js","prompt":"node prompt.js","release":"node release.js",
+            "idle":"node idle.js"}}"#,
     );
     for (package, after) in [("left", ""), ("right", r#","dependencies":{"left":"*"}"#)] {
         write(
@@ -81,6 +82,7 @@ fn project(name: &str) -> PathBuf {
         );
     }
     write("server.js", SERVER);
+    write("idle.js", &SERVER.replace("SIGINT", "SIGUSR2"));
     write("prompt.js", PROMPT);
     write("release.js", RELEASE);
     write("parallel.js", PARALLEL);
@@ -90,7 +92,7 @@ fn project(name: &str) -> PathBuf {
     executable("pager", PAGER);
     executable("tool", TOOL);
     // The two kinds of entry an install leaves in `.bin`.
-    for program in ["server", "prompt", "release"] {
+    for program in ["server", "idle", "prompt", "release"] {
         let script = dir.join(format!("{program}.js"));
         let (script, bin) = (script.display(), format!("node_modules/.bin/{program}"));
         executable(&bin, &format!("#!/bin/sh\nexec node \"{script}\" \"$@\"\n"));
@@ -397,18 +399,34 @@ fn ctrl_c_reaches_everything_running_together() {
         assert!(terminal.has_prompt(), "{how}: {}", terminal.screen());
     }
 
-    // A shell script stops at the command Ctrl+C interrupted.
-    std::fs::write(dir.join("steps.sh"), "./nub server.js step\ntouch next\n").unwrap();
-    let server = Server::new(&dir, "step");
-    let mut terminal = Terminal::open(&dir);
-    terminal.press("sh steps.sh\n");
-    assert!(server.runs(), "{}", terminal.screen());
-    terminal.press("\x03");
-    assert!(terminal.has_prompt(), "{}", terminal.screen());
-    assert!(
-        !dir.join("next").exists(),
-        "the script ran its next command"
-    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Bash carries on after a command that exits with 130, and stops after one that died
+/// of Ctrl+C.
+#[test]
+fn ctrl_c_ends_the_script_that_runs_nub() {
+    let dir = project("script");
+    each_launch("idle", |how, command, name| {
+        // `node --watch` ends with a success on Ctrl+C.
+        if how == "nub watch" {
+            return;
+        }
+        let (server, next) = (Server::new(&dir, name), format!("{name}.next"));
+        let script = format!("{name}.sh");
+        std::fs::write(
+            dir.join(&script),
+            format!("{command} {name}\ntouch {next}\n"),
+        )
+        .unwrap();
+        let mut terminal = Terminal::open(&dir);
+        terminal.press(&format!("bash {script}\n"));
+        assert!(server.runs(), "{how} never started: {}", terminal.screen());
+        terminal.press("\x03");
+        assert!(terminal.has_prompt(), "{how}: {}", terminal.screen());
+        assert!(server.stops(), "{how}: the program outlived Ctrl+C");
+        assert!(!dir.join(next).exists(), "{how}: the script went on");
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 

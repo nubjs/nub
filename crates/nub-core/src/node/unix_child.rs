@@ -21,6 +21,8 @@
 use std::fs::File;
 use std::io::{PipeWriter, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
 use std::sync::{Mutex, MutexGuard, Once};
 
 use libc::{
@@ -40,6 +42,7 @@ static JOB: Mutex<Job> = Mutex::new(Job {
     holder: None,
     stopping: false,
     ending: None,
+    interrupted: false,
 });
 
 struct Job {
@@ -53,6 +56,8 @@ struct Job {
     stopping: bool,
     /// Nub was told to end, by this signal.
     ending: Option<c_int>,
+    /// The last child to end died of SIGINT.
+    interrupted: bool,
 }
 
 struct Child {
@@ -85,8 +90,9 @@ pub(super) fn track(pid: u32) {
 
 /// Call once the child has been reaped. A later signal must not reach whatever
 /// group reuses the pid.
-pub(super) fn untrack(pid: u32) {
+pub(super) fn untrack(pid: u32, status: Option<&ExitStatus>) {
     let mut job = job();
+    job.interrupted = status.and_then(ExitStatusExt::signal) == Some(SIGINT);
     let group = pid as pid_t;
     if let Some(at) = job.children.iter().rposition(|c| c.group == group) {
         job.children.remove(at);
@@ -134,7 +140,24 @@ pub(super) fn exit_if_ending() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     super::spawn::cleanup_shim();
-    std::process::exit(128 + signal);
+    job().interrupted = signal == SIGINT;
+    exit(128 + signal);
+}
+
+/// Exit with `code`, or die of SIGINT if the program did. A shell ends its loop or its
+/// script on Ctrl+C only when the command died of it, and takes an exit code of 130
+/// for the command's own choice.
+pub(super) fn exit(code: i32) -> ! {
+    if job().interrupted {
+        let _ = std::io::stdout().flush();
+        // SAFETY: plain signal calls on nub itself.
+        unsafe {
+            libc::signal(SIGINT, libc::SIG_DFL);
+            libc::raise(SIGINT);
+        }
+        // Still here as a container's first process, which this cannot kill.
+    }
+    std::process::exit(code)
 }
 
 fn listen() {
@@ -483,6 +506,7 @@ pub(super) fn reset() {
     job.holder = None;
     job.stopping = false;
     job.ending = None;
+    job.interrupted = false;
 }
 
 #[cfg(test)]
