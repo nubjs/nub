@@ -687,7 +687,10 @@ impl<'a> ResolveDriver<'a> {
                 // overridden version) but NOT to a peer edge, so reusing the
                 // raw range here matches pnpm — verified empirically.
                 if let Some(peer_task) = self.deferred_auto_peers.pop() {
-                    if !self.try_peer_reuse(&peer_task) && !self.try_workspace_link(&peer_task) {
+                    if !self.source_provides_peer(&peer_task)
+                        && !self.try_peer_reuse(&peer_task)
+                        && !self.try_workspace_link(&peer_task)
+                    {
                         self.queue.push_back(peer_task);
                     }
                     continue;
@@ -3620,6 +3623,30 @@ impl<'a> ResolveDriver<'a> {
                 vulnerable,
             )
         }
+    }
+
+    /// Whether a package above the one with the parked peer takes that name from
+    /// git, a tarball or a directory. As in pnpm the peer is then no missing one,
+    /// and `apply_peer_contexts` binds it. `resolved_versions` holds registry
+    /// versions only, so nothing else here sees such a provider.
+    fn source_provides_peer(&self, task: &ResolveTask) -> bool {
+        let prefix = format!("{}@", task.name);
+        let from_a_source: Vec<&str> = self
+            .resolved
+            .range(prefix.clone()..)
+            .map_while(|(key, pkg)| Some((key.strip_prefix(&prefix)?, pkg)))
+            .filter(|(_, pkg)| pkg.local_source.is_some())
+            .map(|(tail, _)| tail)
+            .collect();
+        !from_a_source.is_empty()
+            && self.resolved.values().any(|pkg| {
+                let edge = pkg.dependencies.get(&task.name);
+                edge.is_some_and(|tail| from_a_source.contains(&tail.as_str()))
+                    && task
+                        .ancestors
+                        .iter()
+                        .any(|(name, version)| *name == pkg.name && *version == pkg.version)
+            })
     }
 
     /// Bind a parked auto-installed peer to the HIGHEST already-resolved

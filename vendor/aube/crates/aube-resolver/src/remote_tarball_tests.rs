@@ -102,6 +102,22 @@ async fn fixture() -> Fixture {
             0,
         ),
     );
+    for (name, fields) in [
+        (
+            "needs-a",
+            r#""peerDependencies": { "peer-a": "^1.0.0" }"#.to_string(),
+        ),
+        (
+            "holds-a",
+            format!(
+                r#""dependencies": {{ "peer-a": "{base}/peer-a.tgz", "needs-a": "{base}/needs-a.tgz" }}"#
+            ),
+        ),
+    ] {
+        let manifest = format!(r#"{{ "name": "{name}", "version": "1.0.0", {fields} }}"#);
+        let manifest = serde_json::from_str(&manifest).unwrap();
+        routes.insert(format!("/{name}.tgz"), tgz(manifest, 0));
+    }
     routes.insert(
         "/peer-a".to_string(),
         serde_json::to_vec(&make_packument("peer-a", &["1.0.0"], "1.0.0")).unwrap(),
@@ -175,6 +191,10 @@ fn client(fx: &Fixture) -> Arc<aube_registry::client::RegistryClient> {
 }
 
 async fn resolve(fx: &Fixture, accept_all: bool) -> LockfileGraph {
+    resolve_all(fx, accept_all, &["parent"]).await
+}
+
+async fn resolve_all(fx: &Fixture, accept_all: bool, names: &[&str]) -> LockfileGraph {
     let mut resolver = Resolver::new(client(fx))
         .with_supported_architectures(SupportedArchitectures {
             accept_all,
@@ -185,9 +205,11 @@ async fn resolve(fx: &Fixture, accept_all: bool) -> LockfileGraph {
             ..Default::default()
         });
     let mut manifest = PackageJson::default();
-    manifest
-        .dependencies
-        .insert("parent".to_string(), format!("{}/parent.tgz", fx.base));
+    for name in names {
+        manifest
+            .dependencies
+            .insert(name.to_string(), format!("{}/{name}.tgz", fx.base));
+    }
     resolver.resolve(&manifest, None).await.unwrap()
 }
 
@@ -273,6 +295,24 @@ async fn portable_lockfile_records_other_platform_url_optionals_with_integrity()
         "an optional whose download fails is skipped, not fatal"
     );
     assert!(package(&graph, "native-any").unwrap().integrity.is_some());
+    fx.server.abort();
+}
+
+/// The copy of a peer that the package's own parent takes from a URL is the one it
+/// gets, not the registry's, which `parent` brings in here.
+#[tokio::test]
+async fn a_peer_the_parent_takes_from_a_url_is_provided() {
+    let fx = fixture().await;
+    let graph = resolve_all(&fx, false, &["holds-a", "parent"]).await;
+
+    let peer_of = |name: &str| {
+        let edge = &package(&graph, name).unwrap().dependencies["peer-a"];
+        let key = graph.edge_target("peer-a", edge).unwrap();
+        graph.packages[&key].local_source.as_ref()
+    };
+    assert!(peer_of("holds-a").is_some());
+    assert_eq!(peer_of("needs-a"), peer_of("holds-a"));
+    assert_eq!(peer_of("parent"), None);
     fx.server.abort();
 }
 

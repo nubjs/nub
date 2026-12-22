@@ -2256,37 +2256,44 @@ fn install_from_lockfile_lists_local_packages_at_their_version() {
 }
 
 /// The edge to a git package holds its URL, not its key. Every command that
-/// walks the lockfile has to follow it, and a later install has to leave the
-/// link it made.
+/// walks the lockfile has to follow it, a later install has to leave the link it
+/// made, and a git package beside it can have it as a peer.
 #[test]
 fn a_git_package_under_another_is_found_and_stays_linked() {
     let _guard = e2e_lock();
     let sbx = Sandbox::new();
-    let url = git_repo(
-        &sbx,
-        &[
-            ("package.json", r#"{ "name": "leaf", "version": "1.0.0" }"#),
-            ("index.js", ""),
-        ],
+    // One repository, whose every commit is another package.
+    let commit = |manifest: &str| {
+        let url = git_repo(&sbx, &[("package.json", manifest), ("index.js", "")]);
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(sbx.home.join("prep-repo"))
+            .output()
+            .unwrap();
+        format!("{url}#{}", String::from_utf8_lossy(&head.stdout).trim())
+    };
+    let leaf = commit(r#"{ "name": "leaf", "version": "1.0.0" }"#);
+    let beside = commit(
+        r#"{ "name": "beside", "version": "1.0.0", "peerDependencies": { "leaf": "^1.0.0" } }"#,
     );
-    let head = std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(sbx.home.join("prep-repo"))
-        .output()
-        .unwrap();
-    let leaf = format!("{url}#{}", String::from_utf8_lossy(&head.stdout).trim());
-    // The repository's next commit is the package that depends on the first.
-    let mid = format!(
-        r#"{{ "name": "mid", "version": "1.0.0", "dependencies": {{ "leaf": "{leaf}" }} }}"#
-    );
-    git_repo(&sbx, &[("package.json", &mid)]);
+    let mid = commit(&format!(
+        r#"{{ "name": "mid", "version": "1.0.0",
+             "dependencies": {{ "leaf": "{leaf}", "beside": "{beside}" }} }}"#
+    ));
     sbx.write_file(
         ".npmrc",
         "enableGlobalVirtualStore=true\nhoist=false\nblockExoticSubdeps=false\n",
     );
-    sbx.write_manifest(&format!(
-        r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ "mid": "{url}" }} }}"#
-    ));
+    sbx.write_file(
+        "extra/package.json",
+        r#"{ "name": "extra", "version": "1.0.0" }"#,
+    );
+    let manifest = |more: &str| {
+        sbx.write_manifest(&format!(
+            r#"{{ "name": "consumer", "version": "0.0.0",
+                 "dependencies": {{ "mid": "{mid}"{more} }} }}"#
+        ));
+    };
     let modules = sbx.project.join("node_modules");
     let run = |args: &[&str]| {
         let out = sbx.cmd().args(args).assert().success();
@@ -2308,15 +2315,26 @@ fn a_git_package_under_another_is_found_and_stays_linked() {
         if let Some(seed) = seed {
             sbx.write_file(lockfile, seed);
         }
-        for pass in ["fresh", "clean", "second clean"] {
+        for (pass, more) in [
+            ("fresh", ""),
+            ("clean", ""),
+            ("second clean", ""),
+            ("changed", r#", "extra": "file:./extra""#),
+        ] {
+            manifest(more);
             let _ = fs::remove_dir_all(&modules);
             run(&["install"]);
             assert!(sbx.project.join(lockfile).exists());
-            let mid = fs::canonicalize(modules.join("mid")).unwrap();
-            assert!(
-                mid.parent().unwrap().join("leaf/index.js").exists(),
-                "{lockfile}: leaf is not linked after the {pass} install"
-            );
+            let beside_mid = |package: &std::path::Path, name: &str| {
+                let modules = fs::canonicalize(package).unwrap();
+                fs::canonicalize(modules.parent().unwrap().join(name)).unwrap_or_else(|_| {
+                    panic!("{lockfile}: {name} is not linked after the {pass} install")
+                })
+            };
+            let mid = modules.join("mid");
+            let leaf = beside_mid(&mid, "leaf");
+            let beside = beside_mid(&mid, "beside");
+            assert_eq!(beside_mid(&beside, "leaf"), leaf, "{lockfile}: {pass}");
         }
 
         let why = run(&["why", "leaf"]);
@@ -2328,7 +2346,7 @@ fn a_git_package_under_another_is_found_and_stays_linked() {
         );
         let fetch = run(&["fetch", "--prod"]);
         assert!(
-            fetch.contains("Fetching 2 of 2 packages"),
+            fetch.contains("Fetching 4 of 4 packages"),
             "{lockfile}: fetch counts leaf:\n{fetch}"
         );
     }
