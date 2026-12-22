@@ -848,20 +848,21 @@ pub(crate) fn parse_hosted_git_archive(url: &str) -> Option<(HostedGit, &str)> {
             }
             (HostedGitHost::GitHub, owner, repo, segs.next()?)
         }
-        // `gitlab.com/api/v4/projects/<owner>%2F<repo>/repository/archive.tar.gz?ref=<sha>`,
-        // pnpm 11's spelling
+        // `gitlab.com/api/v4/projects/<owner>%2F<repo>/repository/archive.tar.gz?sha=<sha>`,
+        // as pnpm wrote it up to 11.0. It takes `ref=` for the same, and 9.0
+        // encodes the slash twice in a key.
         "gitlab.com" if path.starts_with("api/v4/projects/") => {
             let project = path
                 .strip_prefix("api/v4/projects/")?
                 .strip_suffix("/repository/archive.tar.gz")?;
-            let (owner, repo) = project.rsplit_once("%2F")?;
+            let (owner, repo) = project
+                .rsplit_once("%2F")
+                .or_else(|| project.rsplit_once("%252F"))?;
             let (_, query) = rest.split_once('?')?;
-            (
-                HostedGitHost::GitLab,
-                owner,
-                repo,
-                query.strip_prefix("ref=")?,
-            )
+            let sha = query
+                .strip_prefix("sha=")
+                .or_else(|| query.strip_prefix("ref="))?;
+            (HostedGitHost::GitLab, owner, repo, sha)
         }
         // `gitlab.com/<owner>/<repo>/-/archive/<sha>/<repo>-<sha>.tar.gz`
         "gitlab.com" => {
@@ -1683,6 +1684,28 @@ mod tests {
                 .unwrap_or_else(|| panic!("{url} must parse back to its hosted git parts"));
             assert_eq!(parsed, hosted, "round-trip host/owner/repo for {host:?}");
             assert_eq!(parsed_sha, sha, "round-trip sha for {host:?}");
+        }
+    }
+
+    /// pnpm has named GitLab's archive of a commit in all of these ways.
+    #[test]
+    fn every_spelling_of_a_gitlab_archive_names_its_repository() {
+        let sha = "1c6264b795492e8fdecbc82cb8802fcfbfc08d26";
+        let api = "https://gitlab.com/api/v4/projects";
+        for url in [
+            format!("https://gitlab.com/org/mono/-/archive/{sha}/mono-{sha}.tar.gz"),
+            format!("{api}/org%2Fmono/repository/archive.tar.gz?sha={sha}"),
+            format!("{api}/org%2Fmono/repository/archive.tar.gz?ref={sha}"),
+            format!("{api}/org%252Fmono/repository/archive.tar.gz?sha={sha}"),
+        ] {
+            let (hosted, commit) =
+                parse_hosted_git_tarball(&url).unwrap_or_else(|| panic!("{url} is an archive"));
+            assert_eq!(
+                hosted.https_url(),
+                "https://gitlab.com/org/mono.git",
+                "{url}"
+            );
+            assert_eq!(commit, sha, "{url}");
         }
     }
 

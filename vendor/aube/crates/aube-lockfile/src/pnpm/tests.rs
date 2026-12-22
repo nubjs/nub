@@ -1522,8 +1522,8 @@ packages:
   host@1.0.0:
     resolution: {integrity: sha512-host}
 
-  lab@https://gitlab.com/api/v4/projects/org%2Fmono/repository/archive.tar.gz?ref=SHA#path:/packages/lab:
-    resolution: {gitHosted: true, path: /packages/lab, tarball: https://gitlab.com/api/v4/projects/org%2Fmono/repository/archive.tar.gz?ref=SHA}
+  lab@https://gitlab.com/api/v4/projects/org%2Fmono/repository/archive.tar.gz?sha=SHA#path:/packages/lab:
+    resolution: {gitHosted: true, path: /packages/lab, tarball: https://gitlab.com/api/v4/projects/org%2Fmono/repository/archive.tar.gz?sha=SHA}
     version: 4.0.0
 
   nested@https://codeload.github.com/org/mono/tar.gz/SHA#path:nested:
@@ -1549,10 +1549,10 @@ snapshots:
 
   host@1.0.0:
     dependencies:
-      lab: https://gitlab.com/api/v4/projects/org%2Fmono/repository/archive.tar.gz?ref=SHA#path:/packages/lab
+      lab: https://gitlab.com/api/v4/projects/org%2Fmono/repository/archive.tar.gz?sha=SHA#path:/packages/lab
       nested: https://codeload.github.com/org/mono/tar.gz/SHA#path:nested
 
-  lab@https://gitlab.com/api/v4/projects/org%2Fmono/repository/archive.tar.gz?ref=SHA#path:/packages/lab: {}
+  lab@https://gitlab.com/api/v4/projects/org%2Fmono/repository/archive.tar.gz?sha=SHA#path:/packages/lab: {}
 
   nested@https://codeload.github.com/org/mono/tar.gz/SHA#path:nested: {}
 
