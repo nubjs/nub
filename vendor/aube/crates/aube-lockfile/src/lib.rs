@@ -6,6 +6,7 @@ pub mod graph_hash;
 mod io;
 pub mod merge;
 pub mod npm;
+mod override_blocks;
 mod override_match;
 pub mod patch_groups;
 pub mod pnpm;
@@ -26,6 +27,7 @@ pub use io::{
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
 pub use merge::{MergeReport, merge_branch_lockfiles};
+pub use override_blocks::{Projects, project_blocks, project_ident, without_peers};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
     git_remote_urls, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge,
@@ -863,6 +865,30 @@ impl LockedPackage {
         self.alias_of.as_deref().unwrap_or(&self.name)
     }
 
+    /// Whether this package has its edge to `name` only for the peer it declares. npm,
+    /// Bun and Yarn 1 list no such edge among its dependencies. A name can be both
+    /// (vitest's `vite`), which only the declared ranges tell, so without them the
+    /// edge counts as a dependency's.
+    pub fn is_peer_edge(&self, name: &str) -> bool {
+        self.declared_dependencies_known
+            && self.peer_dependencies.contains_key(name)
+            && !self.declared_dependencies.contains_key(name)
+    }
+
+    /// The range that asks for this very package under [`Self::name`]. An alias names its
+    /// package, since a tool would look the version up under the alias. A repository says
+    /// it is one, since yarn v1 takes an address without `.git` for an archive.
+    pub fn exact_range(&self) -> String {
+        match (&self.local_source, &self.alias_of) {
+            (Some(source @ LocalSource::Git(git)), _) if git.url.starts_with("http") => {
+                format!("git+{}", source.specifier())
+            }
+            (Some(source), _) => source.specifier(),
+            (None, Some(real)) => format!("npm:{real}@{}", self.version),
+            (None, None) => self.version.clone(),
+        }
+    }
+
     /// Canonical `"name@version"` key used as a handle in patches,
     /// approve-builds prompts, lockfile canonical maps, and display
     /// paths. Not the dep-path — that includes peer-context suffixes.
@@ -902,9 +928,7 @@ impl LockedPackage {
     /// approved by their source identity as pnpm records it in
     /// lockfile keys / `allowBuilds` placeholders.
     pub fn source_approval_key(&self) -> Option<String> {
-        self.local_source
-            .as_ref()
-            .map(|source| format!("{}@{}", self.registry_name(), source.pnpm_specifier()))
+        self.source_approval_keys().into_iter().next()
     }
 
     /// Every exact-source approval key: [`Self::source_approval_key`] first,
@@ -1146,6 +1170,29 @@ mod locked_package_tests {
                 "pkg@git+https://github.com/acme/pkg.git#0123456789012345678901234567890123456789",
             ]
         );
+    }
+
+    #[test]
+    fn approval_keys_hold_no_login() {
+        let git = |login: &str| {
+            LocalSource::Git(GitSource {
+                url: format!("https://{login}github.com/acme/pkg.git"),
+                committish: None,
+                resolved: "0123456789012345678901234567890123456789".to_string(),
+                integrity: None,
+                subpath: None,
+            })
+        };
+        let keys = |source: LocalSource| {
+            let mut pkg = pkg();
+            pkg.local_source = Some(source);
+            (
+                pkg.source_approval_key(),
+                pkg.source_approval_keys(),
+                pkg.git_repository_approval_key(),
+            )
+        };
+        assert_eq!(keys(git("me:token@")), keys(git("")));
     }
 
     #[test]

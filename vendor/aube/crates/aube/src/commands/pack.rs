@@ -844,9 +844,18 @@ fn is_left_out(name: &str, purpose: Purpose) -> bool {
             && (is_lockfile(name) || name.ends_with(".tgz") || is_env_or_key(name))
 }
 
+/// What an `.env` file is called that shows which variables to set, last in its
+/// name: `.env.example`, `.env.local.example`.
+const ENV_EXAMPLES: [&str; 9] = [
+    "default", "defaults", "dist", "example", "sample", "schema", "template", "tmpl", "tpl",
+];
+
 /// `.env` files and keys, which npm and pnpm pack. Nub leaves them out of a
 /// directory it is told to publish, and packs one that an entry matches itself.
+/// [`ENV_EXAMPLES`] are packed: they are written to be shared, and a template
+/// package that lost its own would be broken without a message.
 fn is_env_or_key(name: &str) -> bool {
+    let last_part = name.rsplit('.').next().unwrap_or(name);
     matches!(
         name,
         ".env"
@@ -858,7 +867,7 @@ fn is_env_or_key(name: &str) -> bool {
             | "id_dsa"
             | "id_ecdsa"
             | "id_ed25519"
-    ) || name.starts_with(".env.")
+    ) || name.starts_with(".env.") && !ENV_EXAMPLES.contains(&last_part)
         || name.ends_with(".pem")
         || name.ends_with(".key")
         || name.ends_with(".p12")
@@ -1016,11 +1025,15 @@ mod tests {
     fn only_a_published_package_loses_nested_lockfiles_archives_and_keys() {
         let dir = tempfile::tempdir().unwrap();
         let kept = [
+            ".env.example",
+            ".env.local.sample",
             "COPYING",
             "README.md",
             "README.pt-BR.md",
             "certs/ca.pem",
             "template/.env",
+            "template/.env.example.local",
+            "template/.env.production",
             "template/aube-lock.yaml",
             "template/files.tgz",
         ];
@@ -1040,7 +1053,7 @@ mod tests {
             Vec::from_iter(files.into_keys())
         };
 
-        assert_eq!(files(Purpose::Publish), kept[..3]);
+        assert_eq!(files(Purpose::Publish), kept[..5]);
         assert_eq!(files(Purpose::Install), kept);
     }
 
@@ -1198,7 +1211,8 @@ mod tests {
     }
 
     /// Every row is what npm 11 and pnpm 11 pack for the same tree, apart from
-    /// `lib/.env`, which Nub leaves out of a directory it is told to pack.
+    /// `lib/.env` and `template/.env.local`, which Nub leaves out of a directory
+    /// it is told to pack.
     #[test]
     fn files_field_selects_what_npm_and_pnpm_pack() {
         let dir = tempfile::tempdir().unwrap();
@@ -1215,9 +1229,12 @@ mod tests {
                 "lib/sub/c.js.orig",
                 "lib/sub/c.test.js",
                 "src/lib/deep.js",
+                "template/.env.local",
+                "template/.env.local.example",
             ],
         );
         let (archived, deep) = ("archived-packages/old.js", "src/lib/deep.js");
+        let example = "template/.env.local.example";
         let dep = "lib/node_modules/dep/index.js";
         let (a, a_test) = ("lib/a.js", "lib/a.test.js");
         let (c, c_test) = ("lib/sub/c.js", "lib/sub/c.test.js");
@@ -1229,6 +1246,7 @@ mod tests {
             (&["./lib/"], &lib),
             (&["//lib"], &lib),
             (&["lib/**"], &lib),
+            (&["template"], &[example]),
             // Globs start at the package root.
             (&["*.js"], &["index.js"]),
             (&["/lib/*.js"], &[a, a_test]),
@@ -1237,7 +1255,9 @@ mod tests {
             (&["lib/.*"], &["lib/.env"]),
             (
                 &["**"],
-                &[archived, "index.js", a, a_test, dep, c, c_test, deep],
+                &[
+                    archived, "index.js", a, a_test, dep, c, c_test, deep, example,
+                ],
             ),
             (&["**/{c,deep}.js"], &[c, deep]),
             // A leftover is packed only by its name.
@@ -1254,7 +1274,7 @@ mod tests {
             (&["src", "!lib"], &[]),
             (&["lib", "!lib/**"], &[]),
             (&["lib", "!**"], &[]),
-            (&["*/**", "!*/*/**"], &[archived, a, a_test]),
+            (&["*/**", "!*/*/**"], &[archived, a, a_test, example]),
             (&["*.js", "lib/sub", "!*/**"], &["index.js"]),
             (&["lib", "!!(lib)"], &lib),
             (&["lib", "!!lib/sub"], &lib),

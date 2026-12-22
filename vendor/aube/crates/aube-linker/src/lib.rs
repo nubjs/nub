@@ -49,8 +49,8 @@ pub(crate) use sweep::{sweep_stale_top_level_entries, try_remove_entry};
 #[cfg(windows)]
 pub use sys::win_shim_paths;
 pub use sys::{
-    BinShimOptions, create_bin_shim, create_dir_link, is_native_executable, normalize_path,
-    parse_posix_shim_target, parse_win_shim_target, remove_bin_shim, validate_bin_name,
+    BinShimOptions, SavedBinShim, any_shim_target, create_bin_shim, create_dir_link,
+    is_native_executable, normalize_path, remove_bin_shim, shim_target, validate_bin_name,
     validate_bin_target,
 };
 

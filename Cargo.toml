@@ -77,14 +77,28 @@ codegen-units = 256
 incremental = true
 
 # Optimize DEPENDENCIES even in dev/fast so the dev binary stays usable at
-# runtime (the oxc transpile + aube install paths are perf-sensitive). Our own
+# runtime (the oxc transpile + package install paths are perf-sensitive). Our own
 # crates stay at the profile opt-level (0) for fast recompiles; deps are cached
-# so this costs nothing incrementally.
-[profile.dev.package."*"]
-opt-level = 2
-
-[profile.fast.package."*"]
-opt-level = 2
+# so this costs nothing incrementally. The vendored engine's crates are path
+# dependencies, which "*" takes in too, but they change as often as our own, so
+# each is listed. `fast` inherits all of it from `dev`.
+[profile.dev.package]
+"*" = { opt-level = 2 }
+aube = { opt-level = 0 }
+aube-codes = { opt-level = 0 }
+aube-linker = { opt-level = 0 }
+aube-lockfile = { opt-level = 0 }
+aube-manifest = { opt-level = 0 }
+aube-npmrc = { opt-level = 0 }
+aube-registry = { opt-level = 0 }
+aube-resolver = { opt-level = 0 }
+aube-runtime = { opt-level = 0 }
+aube-scripts = { opt-level = 0 }
+aube-semver = { opt-level = 0 }
+aube-settings = { opt-level = 0 }
+aube-store = { opt-level = 0 }
+aube-util = { opt-level = 0 }
+aube-workspace = { opt-level = 0 }
 
 # macOS: keep debuginfo in the .o files instead of running dsymutil on every
 # link (a .dSYM bundle build per link is pure dev-iteration overhead).
@@ -187,6 +201,11 @@ zip = { version = "8.6", default-features = false, features = ["deflate"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Some entries above have no consumer in this workspace and are kept for the pin or its reason, and
+# from 1.100 cargo prints seven lines about each on every command.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
 
 # Workspace restriction lints, promoted to warn and inherited by every nub crate
 # (each opts in with `[lints] workspace = true`). CI runs clippy under
