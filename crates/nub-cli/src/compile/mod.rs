@@ -197,18 +197,12 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // `Path::strip_prefix` compares prefixes by variant and `VerbatimDisk != Disk`,
     // so leaving them verbatim makes every offset silently `None` on a Windows
     // build host. `canonicalize_for_bundler` exists for the same mismatch.
-    let mut mirror = bundle::ModuleMirror {
-        anchor: bundle::strip_verbatim_prefix(layout.anchor.clone(), cfg!(windows)),
-        entry_dir: bundle::strip_verbatim_prefix(entry_dir.to_path_buf(), cfg!(windows)),
-        materialized: Default::default(),
-    };
-    // Bundle output lands under the entry prefix, and each asset creates its own
-    // parents; nothing else in the payload makes a directory.
-    mirror.materialize(&layout.entry_prefix);
-    for asset in &layout.assets {
-        mirror.materialize(asset.rel.rsplit_once('/').map_or("", |(dir, _)| dir));
-    }
-    opts.bundle.module_mirror = mirror;
+    opts.bundle.module_mirror = bundle::ModuleMirror::new(
+        bundle::strip_verbatim_prefix(layout.anchor.clone(), cfg!(windows)),
+        bundle::strip_verbatim_prefix(entry_dir.to_path_buf(), cfg!(windows)),
+        !layout.assets.is_empty(),
+        Some(target.name_rules()),
+    );
 
     // The exact target Node must be known BEFORE bundling: it decides which
     // polyfills the preamble carries, and a static import cannot be tree-shaken
@@ -556,6 +550,19 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     } else {
         false
     };
+    // The directories no file creates. The key below leaves them out: each is named
+    // in the text of the chunk that asked for it, so it cannot change alone.
+    let app_dirs: Vec<String> = bundled
+        .module_dirs
+        .iter()
+        .filter(|dir| !dir.is_empty())
+        .filter(|dir| {
+            !app_files
+                .iter()
+                .any(|file| Path::new(&file.name).starts_with(dir))
+        })
+        .cloned()
+        .collect();
     let app_sha = sha256_of_app(&app_files);
 
     // Compress AFTER `sha256_of_app` above: that hash is the extraction cache key
@@ -653,6 +660,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         node_icu: node.icu,
         app_compressed: !inline_app,
         app_sha256: app_sha,
+        app_dirs,
         minify: opts.bundle.minify,
         install_message: Some(install_message(&opts)),
         node_flags: node_flags(&opts)?,
@@ -4874,6 +4882,7 @@ mod tests {
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "app".into(),
+            app_dirs: Vec::new(),
             minify: false,
             install_message: None,
             node_flags: Vec::new(),
@@ -5900,6 +5909,7 @@ mod tests {
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
+            module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
             metafile: None,
@@ -5979,6 +5989,7 @@ mod tests {
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
+            module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
             metafile: None,
@@ -6035,6 +6046,7 @@ mod tests {
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
+            module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
             metafile: None,
@@ -6108,6 +6120,7 @@ mod tests {
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
+            module_dirs: Default::default(),
             worker_roots: Vec::new(),
             uses_worker: false,
             metafile: None,
@@ -6153,6 +6166,7 @@ mod tests {
             native_addons: Vec::new(),
             external_imports: Vec::new(),
             shipped_sources: Vec::new(),
+            module_dirs: Default::default(),
             worker_roots: vec![bundle::WorkerRoot {
                 entry: "worker-a.mjs".into(),
                 chunk: "worker-a-code.mjs".into(),
@@ -6205,6 +6219,7 @@ mod tests {
                 native_addons: Vec::new(),
                 external_imports: Vec::new(),
                 shipped_sources: Vec::new(),
+                module_dirs: Default::default(),
                 worker_roots: Vec::new(),
                 uses_worker: false,
                 metafile: None,

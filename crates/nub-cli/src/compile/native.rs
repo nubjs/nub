@@ -1177,6 +1177,7 @@ impl NativeAddons {
             }
         };
 
+        let mut dropped = Vec::new();
         for seed in seeds.values() {
             let token = seed.token.as_bytes();
             if !chunks
@@ -1193,7 +1194,7 @@ impl NativeAddons {
             debug_assert_eq!(planned.token.len(), planned.digest.len());
             // Only for a survivor: an island whose wrapper was shaken out ships
             // nothing, so its missing companions cannot fail anything.
-            warn_dropped_edges(&seed.source, &planned.dropped);
+            dropped.push((seed.source.clone(), planned.dropped));
             for chunk in chunks.iter_mut() {
                 replace_bytes(
                     &mut chunk.bytes,
@@ -1224,6 +1225,7 @@ impl NativeAddons {
             .collect();
         Ok(PlannedNative {
             placed,
+            dropped,
             files: payload
                 .files
                 .into_iter()
@@ -1442,6 +1444,26 @@ pub struct PlannedNative {
     pub summaries: Vec<String>,
     /// Each package directory in the payload, and the installed one it came from.
     pub placed: Vec<(String, PathBuf)>,
+    /// What each addon left out, for [`Self::warn_dropped`].
+    dropped: Vec<(PathBuf, Vec<DroppedEdge>)>,
+}
+
+impl PlannedNative {
+    pub fn none() -> Self {
+        Self {
+            files: Vec::new(),
+            summaries: Vec::new(),
+            placed: Vec::new(),
+            dropped: Vec::new(),
+        }
+    }
+
+    /// Kept apart from planning, which a build can do more than once.
+    pub fn warn_dropped(&self) {
+        for (addon, dropped) in &self.dropped {
+            warn_dropped_edges(addon, dropped);
+        }
+    }
 }
 
 /// Whether the package reaches the filesystem by a path it builds at run time, in
