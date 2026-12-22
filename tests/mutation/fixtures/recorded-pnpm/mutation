@@ -1,0 +1,10 @@
+# Everything pnpm records beside the packages: a runtime of the root and one of a
+# project, which only pnpm looks up, and the settings Nub works out again.
+keep: install
+keep: install --no-frozen-lockfile
+keep: install --lockfile-only --no-frozen-lockfile
+keep: install --filter a --no-frozen-lockfile
+keep: update
+keep: update -r
+keep: dedupe
+add: -w isarray@2.0.5

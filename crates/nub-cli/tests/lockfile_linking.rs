@@ -3093,6 +3093,60 @@ fn a_yarn_berry_dependency_repeated_as_a_dev_dependency_installs_under_the_dev_r
     assert_eq!(project.load("child"), "child 1.0.0");
 }
 
+/// Bun installs a repeated name under its `devDependencies` range too. In the
+/// root an `optionalDependencies` declaration first replaces one of the others, so
+/// a name in those two gets the optional range there and the dev range in a
+/// member. `nub update` rewrites the range that counts.
+#[test]
+fn a_bun_dependency_repeated_in_another_section_installs_under_buns_range() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("child@1.0.0", "module.exports = 'child 1.0.0'"),
+        package("child@2.0.0", "module.exports = 'child 2.0.0'"),
+        package("child@3.0.0", "module.exports = 'child 3.0.0'"),
+        package("maybe@1.0.0", "module.exports = 'maybe 1.0.0'"),
+        package("maybe@2.0.0", "module.exports = 'maybe 2.0.0'"),
+    ]);
+    let project = registry.project();
+    let member = Project {
+        dir: project.dir.join("a"),
+        home: project.home.clone(),
+    };
+    std::fs::create_dir_all(&member.dir).unwrap();
+    let mut manifest = json!({
+        "name": "a", "version": "1.0.0", "private": true,
+        "dependencies": { "child": "2.0.0" },
+        "devDependencies": { "child": "1.0.0", "maybe": "1.0.0" },
+        "optionalDependencies": { "maybe": "2.0.0" },
+    });
+    member.write("package.json", &manifest.to_string());
+    manifest["name"] = "root".into();
+    manifest["workspaces"] = json!(["a"]);
+    manifest["packageManager"] = "bun@1.5.0".into();
+    project.write("package.json", &manifest.to_string());
+
+    project.nub(&["install"]);
+    project.nub(&["install", "--frozen-lockfile"]);
+    for (at, maybe) in [(&project, "maybe 2.0.0"), (&member, "maybe 1.0.0")] {
+        assert_eq!(at.load("child"), "child 1.0.0");
+        assert_eq!(at.load("maybe"), maybe);
+    }
+
+    for at in [&project, &member] {
+        at.nub(&["update", "--latest", "child"]);
+        let updated = std::fs::read(at.dir.join("package.json")).unwrap();
+        let updated: Value = serde_json::from_slice(&updated).unwrap();
+        assert_eq!(updated["dependencies"]["child"], "2.0.0");
+        assert_eq!(updated["devDependencies"]["child"], "3.0.0");
+        assert_eq!(at.load("child"), "child 3.0.0");
+    }
+    project.nub(&["install", "--frozen-lockfile"]);
+}
+
 /// Yarn 1 records a dependency that `resolutions` sends to a local folder
 /// under the dependency's own pattern, with no tarball. The install links the
 /// folder instead of fetching version 0.0.0 from the registry.
@@ -3162,6 +3216,29 @@ fn a_yarn_1_member_that_sets_only_nohoist_is_still_a_member() {
     assert_eq!(member.load("b"), "b");
 }
 
+/// The Node a project pins, as pnpm records it, with NODE for a version.
+const LOCKED_NODE: &str = "      node:
+        specifier: runtime:^NODE
+        version: runtime:NODE
+";
+const LOCKED_NODE_PACKAGE: &str = "  node@runtime:NODE:
+    resolution:
+      type: variations
+      variants:
+        - resolution:
+            archive: tarball
+            bin: bin/node
+            integrity: sha256-aGVsbG8gd29ybGQgdGhpcyBpcyBub3QgcmVhbA==
+            type: binary
+            url: https://nodejs.org/download/release/vNODE/node-vNODE-darwin-arm64.tar.gz
+          targets:
+            - cpu: arm64
+              os: darwin
+    version: NODE
+    hasBin: true
+
+";
+
 #[test]
 fn audit_covers_every_project_of_a_shared_lockfile() {
     let mut packages = [
@@ -3216,6 +3293,33 @@ fn audit_covers_every_project_of_a_shared_lockfile() {
     };
     catalog("1.0.0");
     project.nub(&["install", "--lockfile-only"]);
+    let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
+    // Both projects pin the Node running this, so that nothing is downloaded.
+    let mut node = Command::new("node");
+    let node = node.args(["-p", "process.versions.node"]).output().unwrap();
+    let node = String::from_utf8(node.stdout).unwrap();
+    let node = node.trim();
+    for (file, engines, range) in [
+        ("package.json", "engines", node.to_string()),
+        ("packages/a/package.json", "devEngines", format!("^{node}")),
+    ] {
+        let mut manifest: Value = serde_json::from_str(&read(file)).unwrap();
+        manifest[engines] =
+            json!({ "runtime": { "name": "node", "version": range, "onFail": "download" } });
+        project.write(file, &manifest.to_string());
+    }
+    let mut lockfile = read("pnpm-lock.yaml");
+    for (after, pin) in [
+        ("  .:\n    dependencies:\n", LOCKED_NODE.replace('^', "")),
+        ("  packages/a:\n    devDependencies:\n", LOCKED_NODE.into()),
+        ("\npackages:\n\n", LOCKED_NODE_PACKAGE.into()),
+        ("\nsnapshots:\n\n", "  node@runtime:NODE: {}\n\n".into()),
+    ] {
+        assert_eq!(lockfile.matches(after).count(), 1, "{after}{lockfile}");
+        let pin = pin.replace("NODE", node);
+        lockfile = lockfile.replace(after, &format!("{after}{pin}"));
+    }
+    project.write("pnpm-lock.yaml", &lockfile);
     for project in [&project, &member] {
         let names = ["root-dep", "dev-dep", "shared"];
         let all = audit(project, &[]);
@@ -3240,7 +3344,6 @@ fn audit_covers_every_project_of_a_shared_lockfile() {
     // `catalog:`.
     catalog("^1.0.0");
     member.nub(&["audit", "--fix=update"]);
-    let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
     for (dir, field, name, spec) in [
         (".", "dependencies", "root-dep", "1.1.0"),
         ("packages/a", "devDependencies", "dev-dep", "1.1.0"),
@@ -3251,6 +3354,10 @@ fn audit_covers_every_project_of_a_shared_lockfile() {
     }
     let lockfile = read("pnpm-lock.yaml");
     assert!(!lockfile.contains("@1.0.0"), "{lockfile}");
+    for range in [node.to_string(), format!("^{node}")] {
+        let pin = format!("specifier: runtime:{range}\n");
+        assert!(lockfile.contains(&pin), "{range}:\n{lockfile}");
+    }
     project.nub(&["install", "--frozen-lockfile"]);
     member.nub(&["audit"]);
 
@@ -3269,13 +3376,17 @@ fn audit_covers_every_project_of_a_shared_lockfile() {
 }
 
 /// A workspace whose members `a` and `b` share a devDependency and each have one
-/// of their own, `a` depending on `b` too.
+/// of their own, `a` depending on `b` too. The root has another version of the
+/// shared one.
 fn filterable_workspace(registry: &Registry) -> Project {
     let project = registry.project();
     project.write(
         "package.json",
-        &json!({ "name": "root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] })
-            .to_string(),
+        &json!({
+            "name": "root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"],
+            "dependencies": { "shared": "2.0.0" },
+        })
+        .to_string(),
     );
     for (name, deps) in [("a", json!({ "b": "workspace:*" })), ("b", json!({}))] {
         std::fs::create_dir_all(project.dir.join("packages").join(name)).unwrap();
@@ -3294,7 +3405,13 @@ fn filterable_workspace(registry: &Registry) -> Project {
 
 fn filterable_registry() -> Registry {
     Registry::start(
-        &["shared@1.0.0", "only-a@1.0.0", "only-b@1.0.0"].map(|spec| Package {
+        &[
+            "shared@1.0.0",
+            "shared@2.0.0",
+            "only-a@1.0.0",
+            "only-b@1.0.0",
+        ]
+        .map(|spec| Package {
             spec,
             ..Default::default()
         }),
@@ -3329,34 +3446,35 @@ fn prune_trims_only_the_filtered_projects() {
         for kept in ["node_modules/stray", "packages/b/node_modules/stray"] {
             assert!(has(kept), "{linker}: {kept} is outside the selection");
         }
-        let (a, b, store) = match linker {
-            "hoisted" => ("node_modules", "node_modules", "node_modules"),
+        // A hoisted tree has the root's `shared` at the top, so each project has a copy
+        // of its own.
+        let (gone, kept): (&[&str], &[&str]) = match linker {
+            "hoisted" => (
+                &["node_modules/only-a", "packages/a/node_modules/shared"],
+                &["node_modules/only-b", "packages/b/node_modules/shared"],
+            ),
             _ => (
-                "packages/a/node_modules",
-                "packages/b/node_modules",
-                "node_modules/.store",
+                &[
+                    "packages/a/node_modules/only-a",
+                    "packages/a/node_modules/shared",
+                    "node_modules/.store/only-a@1.0.0",
+                ],
+                &[
+                    "packages/b/node_modules/only-b",
+                    "packages/b/node_modules/shared",
+                    "node_modules/.store/shared@1.0.0",
+                ],
             ),
         };
-        let at = |dir: &str, name: &str| match (linker, dir == store) {
-            ("hoisted", _) | (_, false) => format!("{dir}/{name}"),
-            (_, true) => format!("{dir}/{name}@1.0.0"),
-        };
-        for gone in [at(a, "only-a"), at(store, "only-a")] {
-            assert!(!has(&gone), "{linker}: {gone} must be pruned");
+        for gone in gone {
+            assert!(!has(gone), "{linker}: {gone} must be pruned");
         }
-        for kept in [at(b, "only-b"), at(b, "shared"), at(store, "shared")] {
-            assert!(has(&kept), "{linker}: b still needs {kept}");
+        for kept in kept {
+            assert!(has(kept), "{linker}: b still needs {kept}");
         }
-        assert!(
-            linker == "hoisted" || !has("packages/a/node_modules/shared"),
-            "{linker}: a's own link must go"
-        );
 
         project.nub(&["-r", "prune", "--prod"]);
-        assert!(
-            !has(&at(b, "only-b")) && !has("node_modules/stray"),
-            "{linker}"
-        );
+        assert!(!has(kept[0]) && !has("node_modules/stray"), "{linker}");
     }
 }
 
@@ -3406,9 +3524,37 @@ fn unlink_undoes_only_the_filtered_projects_links() {
             "the install linked {own} from the store at the workspace root"
         );
     }
+    project.nub(&["-r", "unlink", "b"]);
     assert!(link(&a, "b").exists(), "the install linked b into a");
-    let refused = a.nub_fails(&["unlink", "only-a"]);
-    assert!(refused.contains("is not a linked package"), "{refused}");
+    for installed in ["only-a", "b"] {
+        let refused = a.nub_fails(&["unlink", installed]);
+        assert!(refused.contains("is not a linked package"), "{refused}");
+    }
+
+    // A link by hand in the place of an installed one goes, whatever its name.
+    project.write("fork/package.json", r#"{"name":"b","version":"9.0.0"}"#);
+    a.nub(&["link", "../../fork"]);
+    a.nub(&["unlink"]);
+    assert!(!link(&a, "b").exists());
+
+    // A project beside the workspace root shares its store as well.
+    let settings = r#"["packages/*", "../beside"]"#;
+    let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
+    project.write(
+        "package.json",
+        &manifest.replace(r#"["packages/*"]"#, settings),
+    );
+    let beside = Project {
+        dir: project.dir.with_file_name("beside"),
+        home: project.home.clone(),
+    };
+    std::fs::create_dir(&beside.dir).unwrap();
+    let manifest = r#"{"name":"beside","version":"1.0.0","dependencies":{"only-a":"1.0.0"}}"#;
+    beside.write("package.json", manifest);
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert!(link(&beside, "only-a").exists());
+    project.nub(&["-r", "unlink"]);
+    assert!(link(&beside, "only-a").exists(), "the install linked it");
 }
 
 /// A lockfile with nothing to dedupe still gets its `node_modules`, as pnpm's
@@ -3843,5 +3989,83 @@ fn a_project_stays_linked_when_its_version_is_published() {
                 );
             }
         }
+    }
+}
+
+/// pnpm clones the address its lockfile records. Of a repository only SSH
+/// reaches, pnpm 11 records the SSH address and pnpm 12 the HTTPS one, however the
+/// project spells it. Both keep a login the project declares. pnpm 12 refuses the
+/// marker of a host's archive on a clone.
+#[test]
+fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
+    let registry = Registry::start(&[]);
+    let project = registry.project();
+    let repo = registry.root.join("acme/leaf.git");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&project.home).unwrap();
+    let served = registry.root.to_string_lossy().replace('\\', "/");
+    let served = served.trim_start_matches('/');
+    let gitconfig = project.home.join(".gitconfig");
+    std::fs::write(
+        &gitconfig,
+        format!(
+            "[user]\n name = t\n email = t@example.com\n\
+             [url \"file:///{served}/acme/\"]\n insteadOf = ssh://git@github.com/acme/\n\
+             [url \"file:///{served}/unreachable/\"]\n insteadOf = https://github.com/acme/\n \
+             insteadOf = https://me:token@github.com/acme/\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"leaf","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-qm", "init"],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    // Refuses the tunnel to the host's archive.
+    project.write(
+        "pnpm-workspace.yaml",
+        &format!("fetchRetries: 0\nhttpsProxy: {}\n", registry.url),
+    );
+    let (https, ssh, login) = (
+        "https://github.com/acme/leaf.git",
+        "ssh://git@github.com/acme/leaf.git",
+        "https://me:token@github.com/acme/leaf.git",
+    );
+    for (pnpm, declared, address) in [
+        ("11.29.1", "github:acme/leaf", ssh),
+        ("12.30.1", "github:acme/leaf", https),
+        ("12.30.1", "git+ssh://git@github.com/acme/leaf.git", https),
+        ("11.29.1", login, login),
+        ("12.30.1", login, login),
+    ] {
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "packageManager": format!("pnpm@{pnpm}"),
+                "dependencies": { "leaf": declared },
+            })
+            .to_string(),
+        );
+        let _ = std::fs::remove_file(project.dir.join("pnpm-lock.yaml"));
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        assert!(
+            lockfile.contains(&format!("repo: {address}")) && !lockfile.contains("gitHosted"),
+            "pnpm {pnpm}, {declared}:\n{lockfile}"
+        );
     }
 }

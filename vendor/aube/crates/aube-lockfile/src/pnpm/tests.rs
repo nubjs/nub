@@ -1984,7 +1984,7 @@ fn test_write_and_reparse_roundtrip() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2402,7 +2402,7 @@ fn writer_preserves_workspace_importer_specifiers() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2444,7 +2444,7 @@ fn overrides_round_trip_through_pnpm_lock_yaml() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2856,7 +2856,7 @@ fn empty_overrides_block_omitted_from_yaml() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -3044,7 +3044,7 @@ fn test_write_dev_and_optional_deps() {
         optional_dependencies: opt_deps,
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -3249,7 +3249,7 @@ fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -5520,7 +5520,7 @@ fn git_resolution_integrity_roundtrips() {
 }
 
 #[test]
-fn writer_emits_git_hosted_for_hosted_git_resolution() {
+fn a_cloned_repository_is_not_marked_as_an_archive() {
     let dir = tempfile::tempdir().unwrap();
     let lockfile_path = dir.path().join("pnpm-lock.yaml");
     let dep_path =
@@ -5561,7 +5561,7 @@ fn writer_emits_git_hosted_for_hosted_git_resolution() {
 
     write(&lockfile_path, &graph, &manifest).unwrap();
     let yaml = std::fs::read_to_string(&lockfile_path).unwrap();
-    assert!(yaml.contains("gitHosted: true"), "{yaml}");
+    assert!(!yaml.contains("gitHosted"), "{yaml}");
     assert!(yaml.contains("integrity: sha512-hosted"), "{yaml}");
 }
 
@@ -5851,6 +5851,66 @@ snapshots:
         panic!("expected git local source, got {:?}", pkg.local_source);
     };
     assert_eq!(git.resolved, full_commit);
+}
+
+/// pnpm stores a private hosted repo it reached over SSH in SCP form
+/// (`repo: git@github.com:…`) but names it `git+ssh://…` in the package key
+/// and in its parent's edge. The edge must reach the package, or a frozen
+/// install reports the edge as missing from the lockfile.
+#[test]
+fn transitive_git_edge_reaches_package_stored_in_scp_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    let commit = "fb8aada17987425b093aaf03d39d6412f9f0fab4";
+    let id = format!("git+ssh://git@github.com/acme/private.git#{commit}");
+    std::fs::write(
+        &path,
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+  .:
+    dependencies:
+      parent:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+  parent@1.0.0:
+    resolution: {{integrity: sha512-parent}}
+  private@{id}:
+    resolution: {{commit: {commit}, repo: git@github.com:acme/private.git, type: git}}
+    version: 1.2.3
+
+snapshots:
+  parent@1.0.0:
+    dependencies:
+      private: {id}
+  private@{id}: {{}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let graph = parse(&path).unwrap();
+    let edge = &graph.packages["parent@1.0.0"].dependencies["private"];
+    let key = crate::resolve_dep_edge("private", edge, |k| graph.packages.contains_key(k))
+        .unwrap_or_else(|| {
+            panic!(
+                "edge {edge} reaches no package in {:?}",
+                graph.packages.keys()
+            )
+        });
+    let pkg = &graph.packages[&key];
+    assert_eq!(pkg.name, "private");
+    let Some(LocalSource::Git(git)) = &pkg.local_source else {
+        panic!("expected git local source, got {:?}", pkg.local_source);
+    };
+    assert_eq!(git.resolved, commit);
 }
 
 #[test]
@@ -6148,7 +6208,7 @@ snapshots:
     assert!(graph.importers.get(".").unwrap().is_empty());
     assert!(graph.packages.is_empty());
 
-    let pin = graph.runtimes.get("node").expect("node pin parsed");
+    let pin = graph.runtimes["."].get("node").expect("node pin parsed");
     assert_eq!(pin.specifier, "^24.4.0");
     assert_eq!(pin.version, "24.4.1");
     assert!(pin.dev);
@@ -6185,7 +6245,7 @@ fn runtime_pin_round_trips_through_write() {
     let dir = tempfile::tempdir().unwrap();
     let mut graph = LockfileGraph::default();
     graph.importers.insert(".".to_string(), Vec::new());
-    graph.runtimes.insert(
+    graph.runtimes.entry(".".to_string()).or_default().insert(
         "node".to_string(),
         RuntimePin {
             specifier: "^24.4.0".to_string(),
@@ -6291,7 +6351,7 @@ fn runtime_pin_merge_unions_variants() {
     fn graph_with_pin(os: &str) -> LockfileGraph {
         let mut g = LockfileGraph::default();
         g.importers.insert(".".to_string(), Vec::new());
-        g.runtimes.insert(
+        g.runtimes.entry(".".to_string()).or_default().insert(
             "node".to_string(),
             RuntimePin {
                 specifier: "^1.0.0".to_string(),
@@ -6323,7 +6383,7 @@ fn runtime_pin_merge_unions_variants() {
     assert_eq!(report.merged_files.len(), 1);
 
     let merged = parse(&dir.path().join("aube-lock.yaml")).unwrap();
-    let pin = merged.runtimes.get("node").unwrap();
+    let pin = &merged.runtimes["."]["node"];
     let mut oses: Vec<&str> = pin
         .variants
         .iter()
@@ -6347,7 +6407,7 @@ fn runtime_pin_drift_detection() {
 
     let mut graph = LockfileGraph::default();
     graph.importers.insert(".".to_string(), Vec::new());
-    graph.runtimes.insert(
+    graph.runtimes.entry(".".to_string()).or_default().insert(
         "node".to_string(),
         RuntimePin {
             specifier: "^24.4.0".to_string(),

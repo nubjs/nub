@@ -9,11 +9,11 @@ On CI or the disposable builder only, never a developer machine: the registry se
 ```sh
 (cd tests/registry && npm ci)         # the pinned Verdaccio, as CI installs it
 source tests/registry/start.bash      # sets NUB_TEST_REGISTRY once the registry serves
-cargo test -p nub-cli --test package_extensions --test install_engine --test info_engine --test pm_verbs
+cargo test -p nub-cli
 stop_registry
 ```
 
-Tests that use it self-skip when `NUB_TEST_REGISTRY` is unset. Network tests whose packages are not seeded stay `#[ignore]` and still talk to registry.npmjs.org — run those with `-- --ignored` and `NUB_TEST_REGISTRY` unset.
+A test that needs the registry fails without one there, since a skipped test reports a pass. `NUB_TEST_REGISTRY=none` skips it instead, and so does a developer machine. Network tests whose packages are not seeded stay `#[ignore]` and still talk to registry.npmjs.org — run those with `-- --ignored` and `NUB_TEST_REGISTRY` unset.
 
 The conformance tight set uses the same variable: `NUB_TEST_REGISTRY=http://localhost:4874 tests/conformance/run.sh <nub> <fixtures…>`.
 

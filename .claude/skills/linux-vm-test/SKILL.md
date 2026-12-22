@@ -90,7 +90,7 @@ limactl stop landlock-vm
 
 ## Clean Tart reproduction
 
-Let the checked-in helper own lifecycle:
+The command hook refuses scripts under `tests/` to agents on the Mac, this helper included, so an agent uses `gcloud-vm` for a clean guest. For a person at the terminal, the checked-in helper owns lifecycle:
 
 ```sh
 tests/vm/tart-vm.sh up <name> <image>
