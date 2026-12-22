@@ -30,6 +30,20 @@ pub fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|md| md.is_dir())
 }
 
+/// Remove the link at `path`, never its target. The caller has checked that it
+/// is a link, with `file_type().is_symlink()`, which is true of a Windows
+/// junction too.
+///
+/// `std::fs::remove_file` is not enough on Windows, where a link to a directory
+/// (every link `create_dir_link` makes) fails with `Access is denied`.
+/// `remove_dir` deletes such a link alone.
+pub fn remove_link(path: &Path) -> std::io::Result<()> {
+    let removed = std::fs::remove_file(path);
+    #[cfg(windows)]
+    let removed = removed.or_else(|error| std::fs::remove_dir(path).map_err(|_| error));
+    removed
+}
+
 /// True when `a` and `b` live on different volumes (Windows) or
 /// mounts (Linux/Mac). Used by the linker probe and warning paths to
 /// detect when hardlink/reflink can't cross the device boundary so

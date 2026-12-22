@@ -288,7 +288,7 @@ pub(super) fn trash_failed_optional_links(
                 for dep in deps.iter().filter(|dep| &dep.dep_path == dep_path) {
                     let placement = importer_dir.join(modules_dir_name).join(&dep.name);
                     if let Ok(metadata) = std::fs::symlink_metadata(&placement)
-                        && crate::commands::fs_helpers::is_link_or_junction_metadata(&metadata)
+                        && metadata.file_type().is_symlink()
                     {
                         crate::commands::fs_helpers::remove_existing(&placement)?;
                     }

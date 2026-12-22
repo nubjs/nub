@@ -107,7 +107,7 @@ pub(super) fn sweep_orphaned_aube_entries(
         let path = entry.path();
         let file_type = metadata.file_type();
         let result = if file_type.is_symlink() {
-            std::fs::remove_file(&path)
+            aube_util::fs::remove_link(&path)
         } else {
             std::fs::remove_dir_all(&path).or_else(|_| std::fs::remove_file(&path))
         };
@@ -120,4 +120,31 @@ pub(super) fn sweep_orphaned_aube_entries(
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Under the global virtual store every entry is a link, a junction on
+    /// Windows, so a sweep that cannot remove one never reclaims anything.
+    #[test]
+    fn an_orphaned_link_is_swept_and_its_target_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(shared.join("keep.txt"), b"keep me").unwrap();
+        let aube_dir = dir.path().join("store");
+        std::fs::create_dir(&aube_dir).unwrap();
+        let entry = aube_dir.join("gone@1.0.0");
+        aube_linker::create_dir_link(&shared, &entry).unwrap();
+
+        let graph = aube_lockfile::LockfileGraph::default();
+        let removed =
+            sweep_orphaned_aube_entries(&aube_dir, &graph, 120, std::time::Duration::ZERO);
+
+        assert_eq!(removed, 1);
+        assert!(entry.symlink_metadata().is_err());
+        assert!(shared.join("keep.txt").exists());
+    }
 }

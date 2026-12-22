@@ -101,7 +101,6 @@ pub(super) async fn run_global(
     )
     .await;
     if result.is_err() {
-        let _ = std::fs::remove_dir_all(&install_dir);
         if let Ok(entries) = std::fs::read_dir(&layout.pkg_dir) {
             for entry in entries.flatten() {
                 let Ok(ft) = entry.file_type() else { continue };
@@ -120,10 +119,12 @@ pub(super) async fn run_global(
                 if let Ok(target) = crate::dirs::canonicalize(&path)
                     && target == install_dir
                 {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = aube_util::fs::remove_link(&path);
                 }
             }
         }
+        // Last: a pointer whose target is gone no longer resolves to it.
+        let _ = std::fs::remove_dir_all(&install_dir);
     }
     result
 }

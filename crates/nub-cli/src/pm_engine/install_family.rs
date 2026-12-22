@@ -2134,7 +2134,7 @@ fn remove_node_modules(nm: &Path) -> Result<()> {
     };
     present::info("Removing existing node_modules...");
     if meta.file_type().is_symlink() {
-        std::fs::remove_file(nm)
+        aube_util::fs::remove_link(nm)
     } else {
         std::fs::remove_dir_all(nm)
     }
@@ -2144,6 +2144,21 @@ fn remove_node_modules(nm: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linked_node_modules_is_removed_and_its_target_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shared-modules");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), b"keep me").unwrap();
+        let nm = dir.path().join("node_modules");
+        aube_linker::create_dir_link(&target, &nm).unwrap();
+
+        remove_node_modules(&nm).unwrap();
+
+        assert!(nm.symlink_metadata().is_err());
+        assert!(target.join("keep.txt").exists());
+    }
 
     #[test]
     fn yarn_update_remedy_keeps_manifest_ranges_unless_latest() {

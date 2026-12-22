@@ -653,9 +653,7 @@ pub(super) fn copy_dir(
     dst: &std::path::Path,
     mode: CopyMode,
 ) -> miette::Result<()> {
-    if dst.symlink_metadata().is_ok() {
-        remove_path(dst)?;
-    }
+    crate::commands::remove_existing(dst)?;
     std::fs::create_dir_all(dst)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to create {}", dst.display()))?;
@@ -726,19 +724,6 @@ fn copy_dir_inner(
         }
     }
     Ok(())
-}
-
-fn remove_path(path: &std::path::Path) -> miette::Result<()> {
-    let meta = std::fs::symlink_metadata(path)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to stat {}", path.display()))?;
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
-    .into_diagnostic()
-    .wrap_err_with(|| format!("failed to remove {}", path.display()))
 }
 
 #[cfg(unix)]
