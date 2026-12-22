@@ -63,14 +63,8 @@ fn merge_manifest_catalogs(out: &mut CatalogMap, manifest: &aube_manifest::Packa
 /// Add the entries of `dir`'s `.yarnrc.yml` that no other source names, and say
 /// whether there were any.
 fn fill_in_yarnrc_catalogs(out: &mut CatalogMap, dir: &std::path::Path) -> bool {
-    let yarn = YarnCatalogs::load(dir);
-    let mut catalogs = yarn.catalogs;
-    catalogs
-        .entry("default".to_string())
-        .or_default()
-        .extend(yarn.catalog);
     let mut filled = false;
-    for (name, entries) in catalogs {
+    for (name, entries) in YarnCatalogs::load(dir).by_name() {
         let catalog = out.entry(name).or_default();
         for (package, range) in entries {
             catalog.entry(package).or_insert_with(|| {

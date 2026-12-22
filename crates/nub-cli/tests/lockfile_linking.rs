@@ -39,8 +39,6 @@ struct Package {
     runs: bool,
     /// The range of its versions that the registry has an advisory for.
     vulnerable: &'static str,
-    /// The file its command runs.
-    bin: &'static str,
 }
 
 fn split(spec: &str) -> (&str, &str) {
@@ -103,9 +101,6 @@ impl Registry {
             }
             if !pkg.engine.is_empty() {
                 manifest["engines"] = json!({ "node": pkg.engine });
-            }
-            if !pkg.bin.is_empty() {
-                manifest["bin"] = json!(pkg.bin);
             }
             if pkg.builds {
                 manifest["scripts"] = json!({
@@ -5361,6 +5356,40 @@ fn catalog_prune_keeps_what_an_override_or_a_peer_refers_to() {
     project.nub(&["install", "--frozen-lockfile"]);
 }
 
+/// Yarn keys a package by the range of its catalog entry and never by the
+/// `catalog:` reference. A frozen install finds it by that, in the Yarn project
+/// and after a switch, and gets the locked version.
+#[test]
+fn a_yarn_lockfile_keeps_the_versions_of_its_catalogs() {
+    let specs = ["bun@1.3.0", "pnpm@10.34.9", "lib@1.0.0", "lib@1.1.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        runs: true,
+        ..Default::default()
+    }));
+    let lockfile = registry
+        .lockfile(LockfileKind::YarnBerry, &[], &["lib@1.0.0"])
+        .replace("\"lib@npm:1.0.0\":", "\"lib@npm:^1.0.0\":");
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "packageManager": "yarn@4.10.0",
+        "dependencies": { "lib": "catalog:old" },
+    });
+    for target in ["yarn", "nub", "pnpm@10.34.9", "bun@1.3.0"] {
+        let project = registry.project();
+        project.write("package.json", &manifest.to_string());
+        project.write("yarn.lock", &lockfile);
+        let yarnrc = "nodeLinker: node-modules\ncatalogs:\n  old:\n    lib: ^1.0.0\n";
+        project.write(".yarnrc.yml", yarnrc);
+        if target != "yarn" {
+            project.nub(&["pm", "use", target]);
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("lib"), "1.0.0", "{target}");
+    }
+}
+
 /// Yarn reads catalogs from `.yarnrc.yml` and Bun from `workspaces`, so
 /// `nub pm use bun` moves them. `nub pm use nub` has its test in
 /// `pm_two_mode.rs`; this switch asks the registry for Bun.
@@ -5369,7 +5398,7 @@ fn use_bun_moves_the_catalogs_out_of_yarnrc() {
     let registry = Registry::start(
         &["bun@1.3.0", "lib@1.0.0", "lib@2.0.0"].map(|spec| Package {
             spec,
-            bin: "index.js",
+            runs: true,
             ..Default::default()
         }),
     );

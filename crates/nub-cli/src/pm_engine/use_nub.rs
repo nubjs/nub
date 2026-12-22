@@ -796,16 +796,21 @@ pub(crate) fn read_workspace_yaml(root: &Path) -> Result<Option<Map<String, Valu
     Ok(Some(json.as_object().cloned().unwrap_or_default()))
 }
 
-/// `.yarnrc.yml`'s `catalog` and `catalogs`. Only Yarn reads them there, so
-/// leaving Yarn moves them.
-fn yarnrc_catalogs(root: &Path) -> Map<String, Value> {
-    let yarn = aube_manifest::workspace::YarnCatalogs::load(root);
+/// `.yarnrc.yml`'s `catalog` and `catalogs`, to add to `into`. Only Yarn reads
+/// them there, so leaving Yarn moves them. `catalog` and `catalogs.default` name
+/// one catalog, and pnpm refuses a file with both: its entries go where `into`
+/// has it.
+fn yarnrc_catalogs(root: &Path, into: &Map<String, Value>) -> Map<String, Value> {
+    let mut catalogs = aube_manifest::workspace::YarnCatalogs::load(root).by_name();
+    let named = into.get("catalogs").and_then(|named| named.get("default"));
     let mut out = Map::new();
-    if !yarn.catalog.is_empty() {
-        out.insert("catalog".into(), json!(yarn.catalog));
+    if named.is_none()
+        && let Some(default) = catalogs.remove("default")
+    {
+        out.insert("catalog".into(), json!(default));
     }
-    if !yarn.catalogs.is_empty() {
-        out.insert("catalogs".into(), json!(yarn.catalogs));
+    if !catalogs.is_empty() {
+        out.insert("catalogs".into(), json!(catalogs));
     }
     out
 }
@@ -825,20 +830,19 @@ fn fill_in(into: &mut Map<String, Value>, from: &Map<String, Value>) {
 
 /// Move `.yarnrc.yml`'s catalogs to `workspaces` in `package.json`, where both
 /// Nub and Bun read them, and say whether there were any.
-pub(crate) fn move_yarnrc_catalogs_to_manifest(root: &Path) -> Result<bool> {
-    let catalogs = yarnrc_catalogs(root);
-    if catalogs.is_empty() {
+pub(crate) fn move_yarnrc_catalogs_to_manifest(root: &Path, to_bun: bool) -> Result<bool> {
+    if yarnrc_catalogs(root, &Map::new()).is_empty() {
         return Ok(false);
     }
     nub_core::pm::resolve::edit_root_manifest(root, |manifest| {
-        let workspaces = manifest.entry("workspaces").or_insert(Value::Null);
-        if !workspaces.is_object() {
-            *workspaces = match workspaces.take() {
-                Value::Array(packages) => json!({ "packages": packages }),
-                _ => json!({}),
-            };
+        // Bun stops reading the top-level ones once `workspaces` has any.
+        if to_bun {
+            nest_bun_catalogs(manifest);
         }
-        fill_in(workspaces.as_object_mut().unwrap(), &catalogs);
+        let mut workspaces = take_workspaces(manifest);
+        let catalogs = yarnrc_catalogs(root, &workspaces);
+        fill_in(&mut workspaces, &catalogs);
+        manifest.insert("workspaces".into(), Value::Object(workspaces));
     })?;
     remove_yarnrc_catalogs(root)?;
     Ok(true)
@@ -1053,7 +1057,7 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
             .context("removing pnpm-workspace.yaml")?;
         println!("  pnpm-workspace.yaml: deleted (all keys migrated or named below)");
     }
-    if move_yarnrc_catalogs_to_manifest(root)? {
+    if move_yarnrc_catalogs_to_manifest(root, false)? {
         println!("  .yarnrc.yml: catalogs moved to package.json#workspaces");
     }
 
@@ -1168,6 +1172,17 @@ fn merge_root_allow_maps(legacy: Option<&Value>, current: Option<&Value>) -> Opt
     out.map(Value::Object)
 }
 
+/// `workspaces` in its object form, leaving `null` in its place.
+fn take_workspaces(manifest: &mut Map<String, Value>) -> Map<String, Value> {
+    match manifest.get_mut("workspaces").map(Value::take) {
+        Some(Value::Object(workspaces)) => workspaces,
+        Some(packages @ Value::Array(_)) => Map::from_iter([("packages".into(), packages)]),
+        // The bare string form is one pattern.
+        Some(pattern @ Value::String(_)) => Map::from_iter([("packages".into(), json!([pattern]))]),
+        _ => Map::new(),
+    }
+}
+
 /// Move a bun workspace's top-level `catalog` and `catalogs` into `workspaces`,
 /// the one of the two places that Nub reads outside a bun project.
 pub(crate) fn nest_bun_catalogs(obj: &mut Map<String, Value>) -> bool {
@@ -1177,13 +1192,7 @@ pub(crate) fn nest_bun_catalogs(obj: &mut Map<String, Value>) -> bool {
     if !nested {
         return false;
     }
-    let mut workspaces = match obj.get_mut("workspaces").map(Value::take) {
-        Some(Value::Object(workspaces)) => workspaces,
-        Some(packages @ Value::Array(_)) => Map::from_iter([("packages".into(), packages)]),
-        // The bare string form is one pattern.
-        Some(pattern) => Map::from_iter([("packages".into(), json!([pattern]))]),
-        None => Map::new(),
-    };
+    let mut workspaces = take_workspaces(obj);
     for key in ["catalog", "catalogs"] {
         if let Some(value) = obj.remove(key) {
             workspaces.insert(key.into(), value);
@@ -1247,9 +1256,8 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
     // home is the one place it becomes live again, so the switch restores a
     // policy rather than leaving it stranded at a name nothing reads.
     let audit_config = manifest.get("auditConfig").cloned();
-    let yarn_catalogs = yarnrc_catalogs(root);
 
-    if yarn_catalogs.is_empty()
+    if yarnrc_catalogs(root, &Map::new()).is_empty()
         && packages.is_none()
         && catalog.is_none()
         && catalogs.is_none()
@@ -1278,6 +1286,7 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         }
     }
     let from_manifest = !moved.is_empty();
+    let yarn_catalogs = yarnrc_catalogs(root, &yaml);
     fill_in(&mut yaml, &yarn_catalogs);
     for key in ["catalog", "catalogs"] {
         if yarn_catalogs.contains_key(key) && !moved.contains(&key) {
@@ -1784,6 +1793,38 @@ mod tests {
         assert_eq!(read("pnpm-workspace.yaml"), "catalog:\n  react: ^18.0.0\n");
         assert_eq!(read(".yarnrc.yml"), "# flat\nnodeLinker: node-modules\n");
         assert!(regenerate_workspace_yaml(dir.path()).unwrap().is_empty());
+    }
+
+    /// `catalog` and `catalogs.default` are one catalog, which pnpm refuses to
+    /// read from two places, and bun reads the top-level ones only while
+    /// `workspaces` has none.
+    #[test]
+    fn a_default_catalog_that_is_there_already_takes_in_yarns() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let read = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+        let yarnrc = "catalog:\n  react: ^18.0.0\n  vue: ^2.0.0\n";
+
+        std::fs::write(file("package.json"), r#"{ "name": "app" }"#).unwrap();
+        std::fs::write(file(".yarnrc.yml"), yarnrc).unwrap();
+        let named = "catalogs:\n  default:\n    vue: ^3.0.0\n";
+        std::fs::write(file("pnpm-workspace.yaml"), named).unwrap();
+        regenerate_workspace_yaml(dir.path()).unwrap();
+        assert_eq!(
+            read("pnpm-workspace.yaml"),
+            "catalogs:\n  default:\n    vue: ^3.0.0\n    react: ^18.0.0\n"
+        );
+
+        let manifest = json!({ "workspaces": ["a"], "catalog": { "vue": "^3.0.0" } });
+        std::fs::write(file("package.json"), manifest.to_string()).unwrap();
+        std::fs::write(file(".yarnrc.yml"), yarnrc).unwrap();
+        assert!(move_yarnrc_catalogs_to_manifest(dir.path(), true).unwrap());
+        let moved: Value = serde_json::from_str(&read("package.json")).unwrap();
+        let catalog = json!({ "vue": "^3.0.0", "react": "^18.0.0" });
+        assert_eq!(
+            moved,
+            json!({ "workspaces": { "packages": ["a"], "catalog": catalog } })
+        );
     }
 
     #[test]

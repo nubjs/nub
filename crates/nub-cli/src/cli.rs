@@ -11136,7 +11136,7 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     }
     alignment.apply(&root, name)?;
 
-    if name == "bun" && crate::pm_engine::use_nub::move_yarnrc_catalogs_to_manifest(&root)? {
+    if name == "bun" && crate::pm_engine::use_nub::move_yarnrc_catalogs_to_manifest(&root, true)? {
         println!("  .yarnrc.yml: catalogs moved to package.json#workspaces");
     }
 

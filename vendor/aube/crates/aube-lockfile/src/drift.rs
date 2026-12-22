@@ -1561,14 +1561,8 @@ fn catalog_range<'a>(
     package: &str,
     workspace_catalogs: &'a BTreeMap<String, BTreeMap<String, String>>,
 ) -> Option<&'a str> {
-    let catalog = spec.strip_prefix("catalog:")?;
-    let catalog = if catalog.is_empty() {
-        "default"
-    } else {
-        catalog
-    };
     workspace_catalogs
-        .get(catalog)?
+        .get(aube_util::pkg::catalog_name(spec)?)?
         .get(package)
         .map(String::as_str)
 }

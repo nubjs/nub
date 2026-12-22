@@ -6,6 +6,12 @@ pub fn is_catalog_spec(spec: &str) -> bool {
     spec.starts_with("catalog:")
 }
 
+/// The catalog a `catalog:<name>` spec refers to. Without a name it is `default`.
+pub fn catalog_name(spec: &str) -> Option<&str> {
+    let name = spec.strip_prefix("catalog:")?;
+    Some(if name.is_empty() { "default" } else { name })
+}
+
 /// The trailing `@<version>` of an `npm:<name>@<version>` or
 /// `jsr:<name>@<version>` alias spec; any other spec unchanged.
 pub fn strip_alias_prefix(range: &str) -> &str {
@@ -183,6 +189,9 @@ mod tests {
         assert!(is_catalog_spec("catalog:"));
         assert!(is_catalog_spec("catalog:default"));
         assert!(!is_catalog_spec("cat:foo"));
+        assert_eq!(catalog_name("catalog:"), Some("default"));
+        assert_eq!(catalog_name("catalog:old"), Some("old"));
+        assert_eq!(catalog_name("cat:foo"), None);
     }
 
     fn alias(name: &'static str, range: &'static str) -> WorkspaceSpec<'static> {

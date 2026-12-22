@@ -84,6 +84,16 @@ impl YarnCatalogs {
             .and_then(|content| yaml_serde::from_str(&content).ok())
             .unwrap_or_default()
     }
+
+    /// The entries of each catalog, `catalog` as `default`.
+    pub fn by_name(self) -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut catalogs = self.catalogs;
+        if !self.catalog.is_empty() {
+            let default = catalogs.entry("default".to_string()).or_default();
+            default.extend(self.catalog);
+        }
+        catalogs
+    }
 }
 
 /// Shape-only check for a `package.json`'s `workspaces` field, skipping the
