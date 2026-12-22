@@ -56,11 +56,11 @@
 //!   apply. `minimumReleaseAge = 0` disables the floor entirely — it
 //!   consults the cooling defense, it never substitutes for it.
 //!
-//! `aube rebuild` does not consult the floor: no advisory gate runs
-//! there.
+//! `aube rebuild` runs no gate of its own. It trusts what the project's
+//! last install did ([`DefaultTrustFloor::rebuilding`]).
 
 use aube_scripts::AllowDecision;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Which of this install's resolved picks were already in the prior
 /// lockfile at the same version.
@@ -171,8 +171,7 @@ impl Provenance {
 /// Resolved floor state for one install. Construct via
 /// [`DefaultTrustFloor::from_settings`] after the post-resolve OSV
 /// routing has run (its return value is the `osv_gate_active` input),
-/// or [`DefaultTrustFloor::disabled`] on paths that must never floor
-/// (rebuild).
+/// or [`DefaultTrustFloor::rebuilding`] for `rebuild`.
 #[derive(Debug, Clone)]
 pub(crate) struct DefaultTrustFloor {
     enabled: bool,
@@ -199,9 +198,21 @@ pub(crate) struct DefaultTrustFloor {
     /// times lexicographically `<=` this string satisfy the window.
     /// `None` when the window is disabled — which disables the floor.
     age_cutoff: Option<String>,
+    /// Dep paths trusted whatever the gates above say: see
+    /// [`DefaultTrustFloor::rebuilding`].
+    last_install: BTreeSet<String>,
 }
 
 impl DefaultTrustFloor {
+    /// For `rebuild`: trusts the dep paths that the project's last install did,
+    /// under the gates it ran ([`super::BuildKeys::trusted`]).
+    pub(crate) fn rebuilding(last_install: BTreeSet<String>) -> Self {
+        Self {
+            last_install,
+            ..Self::disabled()
+        }
+    }
+
     pub(crate) fn disabled() -> Self {
         Self {
             enabled: false,
@@ -209,6 +220,7 @@ impl DefaultTrustFloor {
             lockfile_vetted: false,
             inherited: InheritedPicks::FromPriorLockfile(HashSet::new()),
             age_cutoff: None,
+            last_install: BTreeSet::new(),
         }
     }
 
@@ -220,6 +232,7 @@ impl DefaultTrustFloor {
             lockfile_vetted: false,
             inherited: InheritedPicks::FromPriorLockfile(HashSet::new()),
             age_cutoff: Some(age_cutoff.to_string()),
+            last_install: BTreeSet::new(),
         }
     }
 
@@ -250,6 +263,7 @@ impl DefaultTrustFloor {
             lockfile_vetted,
             inherited,
             age_cutoff,
+            last_install: BTreeSet::new(),
         }
     }
 
@@ -257,7 +271,8 @@ impl DefaultTrustFloor {
     /// dep-script phase keep its "no allow rules → skip entirely"
     /// fast path when the floor can't fire anyway.
     pub(crate) fn may_allow_any(&self) -> bool {
-        self.enabled && self.has_advisory_vetting() && self.age_cutoff.is_some()
+        !self.last_install.is_empty()
+            || self.enabled && self.has_advisory_vetting() && self.age_cutoff.is_some()
     }
 
     /// Stable fragment for install-state lifecycle scheduling. If
@@ -316,7 +331,8 @@ impl DefaultTrustFloor {
         pkg: &aube_lockfile::LockedPackage,
         times: &BTreeMap<String, String>,
     ) -> bool {
-        self.has_advisory_vetting() && self.trusts_ignoring_vetting(pkg, times)
+        self.last_install.contains(&pkg.dep_path)
+            || self.has_advisory_vetting() && self.trusts_ignoring_vetting(pkg, times)
     }
 
     /// This install lacked advisory vetting, and that alone is why the
@@ -536,6 +552,7 @@ mod tests {
                 ..Default::default()
             }
             .cutoff(),
+            last_install: BTreeSet::new(),
         }
     }
 
@@ -695,6 +712,19 @@ mod tests {
             !floor.trusts(&hosted, &times),
             "registry-keyed hosted git must never floor"
         );
+    }
+
+    #[test]
+    fn a_rebuild_trusts_only_what_the_last_install_did() {
+        let pkg = |name: &str| aube_lockfile::LockedPackage {
+            name: name.into(),
+            version: "1.0.0".into(),
+            dep_path: format!("{name}@1.0.0"),
+            ..Default::default()
+        };
+        let floor = DefaultTrustFloor::rebuilding(["esbuild@1.0.0".to_string()].into());
+        assert!(floor.trusts(&pkg("esbuild"), &BTreeMap::new()));
+        assert!(!floor.trusts(&pkg("sharp"), &BTreeMap::new()));
     }
 
     #[test]

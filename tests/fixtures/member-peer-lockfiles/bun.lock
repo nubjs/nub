@@ -1,0 +1,42 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "root",
+      "dependencies": {
+        "backend": "1.0.0",
+      },
+    },
+    "a": {
+      "name": "member-a",
+      "version": "1.0.0",
+      "dependencies": {
+        "needs": "1.0.0",
+      },
+    },
+    "b": {
+      "name": "member-b",
+      "version": "1.0.0",
+      "dependencies": {
+        "tool": "1.0.0",
+        "wants": "1.0.0",
+      },
+    },
+  },
+  "packages": {
+    "backend": ["backend@1.0.0", "https://registry.npmjs.org/backend/-/backend-1.0.0.tgz", {}, "<backend@1.0.0>"],
+
+    "member-a": ["member-a@workspace:a"],
+
+    "member-b": ["member-b@workspace:b"],
+
+    "needs": ["needs@1.0.0", "https://registry.npmjs.org/needs/-/needs-1.0.0.tgz", { "peerDependencies": { "backend": "2.0.0" } }, "<needs@1.0.0>"],
+
+    "tool": ["tool@1.0.0", "https://registry.npmjs.org/tool/-/tool-1.0.0.tgz", { "dependencies": { "backend": "2.0.0" } }, "<tool@1.0.0>"],
+
+    "wants": ["wants@1.0.0", "https://registry.npmjs.org/wants/-/wants-1.0.0.tgz", { "peerDependencies": { "backend": "2.0.0" }, "optionalPeers": ["backend"] }, "<wants@1.0.0>"],
+
+    "tool/backend": ["backend@2.0.0", "https://registry.npmjs.org/backend/-/backend-2.0.0.tgz", {}, "<backend@2.0.0>"],
+  }
+}

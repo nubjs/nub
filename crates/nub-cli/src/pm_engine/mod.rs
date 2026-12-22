@@ -86,6 +86,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use aube_lockfile::LockfileKind;
+use aube_util::PeerHoisting;
 use aube_util::overrides::OverrideSelection;
 
 /// Serializes tests that touch the process-global engine state — the
@@ -2528,13 +2529,17 @@ fn apply_engine_config_policy() -> ConfigSurface {
         ConfigSurface::PnpmOrFresh => pnpm_v11_incumbent,
         ConfigSurface::NubIdentity(_) | ConfigSurface::NonPnpmCompat { .. } => true,
     };
-    // pnpm 11 began hoisting an optional peer that a package names only in
-    // `peerDependenciesMeta` (debug's `supports-color`); pnpm 9 and 10 take
-    // missing peers from `peerDependencies` alone. Only a declared pnpm 9/10
-    // pin selects the older rule, so an unpinned project keeps the current one.
     let pnpm_10_or_older =
         read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 10);
-    let hoist_meta_only_peers = !pnpm_10_or_older;
+    // Only a declared pnpm 9/10 pin selects the older pnpm rules, so an unpinned
+    // project keeps the current ones.
+    let peer_hoisting = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => PeerHoisting::Npm,
+        ConfigSurface::NonPnpmCompat { role: "bun", .. } => PeerHoisting::Bun,
+        ConfigSurface::NonPnpmCompat { .. } => PeerHoisting::Placed,
+        _ if pnpm_10_or_older => PeerHoisting::Pnpm10,
+        ConfigSurface::PnpmOrFresh | ConfigSurface::NubIdentity(_) => PeerHoisting::Pnpm11,
+    };
     let pnpm_version = read_branded_pnpm_config
         .then(|| nub_core::pm::resolve::declared_pm_version(cwd.as_deref()?, "pnpm"))
         .flatten();
@@ -2587,7 +2592,7 @@ fn apply_engine_config_policy() -> ConfigSurface {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
-        c.hoist_meta_only_peers = hoist_meta_only_peers;
+        c.peer_hoisting = peer_hoisting;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
@@ -2646,7 +2651,7 @@ fn apply_engine_config_policy() -> ConfigSurface {
         // Read only when resolving a package, never by the lockfile checksum, so
         // refreshing the dataset cannot drift an existing lockfile. Gated with
         // the vendored catalogs by the one `ignoreCompatibilityDb` escape hatch.
-        c.bundled_package_extensions = Some(compat_db::bundled_package_extensions().clone());
+        c.bundled_package_extensions = Some(compat_db::bundled_package_extensions);
     });
     CONFIG_POLICY_APPLIED.store(true, std::sync::atomic::Ordering::Release);
     surface

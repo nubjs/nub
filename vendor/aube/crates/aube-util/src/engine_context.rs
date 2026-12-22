@@ -67,6 +67,43 @@ pub enum WorkspaceNpmrc {
     RootOnly,
 }
 
+/// Whose rules supply a peer that nothing on its package's path provides: which
+/// version a workspace member's missing peer takes, of those the graph holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PeerHoisting {
+    /// pnpm 11 and later. A required peer takes the workspace root's version, else
+    /// the highest in range. An optional one takes the root's if in range, else the
+    /// highest in range, else the root's. One a package names only in
+    /// `peerDependenciesMeta` counts as optional, and a version only the lockfile
+    /// holds comes after the tree's.
+    #[default]
+    Pnpm11,
+    /// pnpm 9 and 10. A required peer takes the root's version, else the highest
+    /// there is. An optional one takes the highest in range, else the root's. Only
+    /// `peerDependencies` counts, and the lockfile's versions rank with the tree's.
+    Pnpm10,
+    /// npm keeps a peer in range: the root's version if it is, else the highest.
+    Npm,
+    /// Bun binds the root's version, in range or not.
+    Bun,
+    /// The peers of an npm, Bun or Yarn lockfile, which sit where it places them.
+    /// The copy recorded for a package decides, and no hoisting rule outranks it.
+    Placed,
+}
+
+impl PeerHoisting {
+    /// Whether the workspace root's version provides a member's missing peer ahead
+    /// of every other version in the graph.
+    pub fn takes_root_first(self, optional: bool, in_range: bool) -> bool {
+        match self {
+            Self::Pnpm11 => in_range || !optional,
+            Self::Pnpm10 => !optional,
+            Self::Npm => in_range,
+            Self::Bun | Self::Placed => true,
+        }
+    }
+}
+
 /// Per-invocation values an embedder computes and hands to aube.
 ///
 /// Every field defaults to aube's upstream behavior, so an unset context is
@@ -213,10 +250,9 @@ pub struct EngineContext {
     /// an unset `${VAR}` stays as written.
     pub npmrc_lossy_env: bool,
 
-    /// Whether a fresh resolve supplies an optional peer that a package names
-    /// only in `peerDependenciesMeta` from elsewhere in the graph, as pnpm 11
-    /// does. An embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
-    pub hoist_meta_only_peers: bool,
+    /// Whose rules a resolve hoists missing peers by. An embedder mirroring another
+    /// package manager names it here.
+    pub peer_hoisting: PeerHoisting,
 
     /// Whether a run that skips the pnpmfile (`ignorePnpmfile`) leaves the
     /// lockfile's recorded `pnpmfileChecksum` standing, as pnpm 11 does. pnpm
@@ -484,8 +520,11 @@ pub struct EngineContext {
     /// only affects freshly-resolved packages). Same shape as the replacement
     /// seam (`selector -> body`, npm/yarn camelCase bodies).
     ///
+    /// A function rather than the map: [`engine_context`] hands out a copy of
+    /// this struct at every read, and only a resolve needs the data.
+    ///
     /// [`embedder_package_extensions`]: Self::embedder_package_extensions
-    pub bundled_package_extensions: Option<BTreeMap<String, serde_json::Value>>,
+    pub bundled_package_extensions: Option<fn() -> &'static BTreeMap<String, serde_json::Value>>,
 
     /// Whether the embedder treats `packageExtensions` as a checksummed,
     /// drift-enforced config like pnpm does. `false` (default) preserves
@@ -545,7 +584,7 @@ impl Default for EngineContext {
             read_pnpm_config_env_registry: false,
             npmrc_settings_allowlist: false,
             npmrc_lossy_env: false,
-            hoist_meta_only_peers: true,
+            peer_hoisting: PeerHoisting::Pnpm11,
             ignored_pnpmfile_keeps_checksum: true,
             global_pnpmfile_duplicate_hashed: true,
             frozen_accepts_local_drift: false,
@@ -645,7 +684,7 @@ mod tests {
         assert!(!ctx.npm_save_prefix_on_bare_exact);
         assert!(!ctx.named_registries_enabled);
         assert_eq!(ctx.embedder_package_extensions, None);
-        assert_eq!(ctx.bundled_package_extensions, None);
+        assert!(ctx.bundled_package_extensions.is_none());
         assert!(!ctx.enforce_package_extensions_checksum);
     }
 }

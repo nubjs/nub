@@ -359,6 +359,33 @@ async fn a_peer_the_parent_takes_from_a_url_is_provided() {
     fx.server.abort();
 }
 
+/// A member's missing peer takes the copy the workspace root has from a URL, though
+/// another member brings the same version from the registry.
+#[tokio::test]
+async fn a_members_peer_takes_the_url_copy_of_the_root() {
+    let fx = fixture().await;
+    let url = |name: &str| format!("{}/{name}.tgz", fx.base);
+    let manifests = [
+        (".", "peer-a", url("peer-a")),
+        ("app", "needs-a", url("needs-a")),
+        ("other", "peer-a", "1.0.0".to_string()),
+    ]
+    .map(|(path, name, spec)| {
+        let mut manifest = PackageJson::default();
+        manifest.dependencies.insert(name.to_string(), spec);
+        (path.to_string(), manifest)
+    });
+    let graph = Resolver::new(client(&fx))
+        .resolve_workspace(&manifests, None, &Default::default())
+        .await
+        .unwrap();
+
+    let needs = package(&graph, "needs-a").unwrap();
+    let provider = graph.edge_target("peer-a", &needs.dependencies["peer-a"]);
+    assert_eq!(provider.unwrap(), graph.importers["."][0].dep_path);
+    fx.server.abort();
+}
+
 // A registry package's lockfile edge to a peer holds what the peer resolved to,
 // here the URL the root pins it to. Reusing the lockfile read that edge as the
 // package's own URL dependency, which `blockExoticSubdeps` refuses, so every
