@@ -470,10 +470,7 @@ fn collect_files(project_dir: &Path, manifest: &PackageJson) -> miette::Result<V
     // One containment gate for every source above: `files` globs, the
     // walker, and the forced entries (README/LICENSE, `main`, `browser`,
     // `bin`), whose paths come straight from the manifest.
-    let root = project_dir
-        .canonicalize()
-        .into_diagnostic()
-        .wrap_err_with(|| format!("pack: resolve {}", project_dir.display()))?;
+    let root = canonical_root(project_dir)?;
     let keep: BTreeSet<String> = keep
         .iter()
         .filter_map(|rel| contained_rel(project_dir, &root, Path::new(rel)))
@@ -495,6 +492,13 @@ fn collect_files(project_dir: &Path, manifest: &PackageJson) -> miette::Result<V
     }
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(out)
+}
+
+fn canonical_root(project_dir: &Path) -> miette::Result<PathBuf> {
+    project_dir
+        .canonicalize()
+        .into_diagnostic()
+        .wrap_err_with(|| format!("pack: resolve {}", project_dir.display()))
 }
 
 /// The forward-slash, package-relative form of `rel` when it may be packed:
@@ -582,6 +586,16 @@ fn files_field_selection(
 /// npm's globs use the same default.
 const CASE_INSENSITIVE: bool = cfg!(any(target_os = "macos", windows));
 
+fn files_glob(glob: &str) -> GlobBuilder<'_> {
+    let mut builder = GlobBuilder::new(glob);
+    builder
+        .literal_separator(true)
+        .empty_alternates(true)
+        .allow_unclosed_class(true)
+        .case_insensitive(CASE_INSENSITIVE);
+    builder
+}
+
 /// One entry of the `files` field.
 struct FilesEntry {
     /// `!entry` leaves out what it matches.
@@ -626,11 +640,21 @@ impl FilesEntry {
         } else {
             path.clone()
         };
-        let matcher = GlobBuilder::new(&glob)
-            .literal_separator(true)
-            .empty_alternates(true)
-            .case_insensitive(CASE_INSENSITIVE)
+        let matcher = files_glob(&glob)
             .build()
+            .or_else(|_| {
+                // npm reads the braces and brackets of an entry that isn't a
+                // valid glob as themselves. A dependency can have such an
+                // entry, so it can't be an error.
+                let literal: String = glob
+                    .chars()
+                    .map(|c| match c {
+                        '{' | '}' | '[' | ']' => format!("[{c}]"),
+                        c => c.to_string(),
+                    })
+                    .collect();
+                files_glob(&literal).backslash_escape(false).build()
+            })
             .map_err(|e| miette!("pack: invalid files glob {entry:?}: {e}"))?
             .compile_matcher();
         Ok(Some(Self {
@@ -675,6 +699,8 @@ impl FilesEntry {
 
 /// Reads the package's files, minus what its ignore files leave out.
 struct Walk<'a> {
+    /// The project dir with symlinks resolved.
+    root: PathBuf,
     /// The entries of the `files` field, which say where to look and replace
     /// both the project dir's own ignore file and [`is_npm_ignored`].
     entries: Option<&'a [FilesEntry]>,
@@ -689,6 +715,7 @@ impl<'a> Walk<'a> {
         entries: Option<&'a [FilesEntry]>,
     ) -> miette::Result<BTreeSet<String>> {
         let mut walk = Self {
+            root: canonical_root(project_dir)?,
             entries,
             ignores: Vec::new(),
             out: BTreeSet::new(),
@@ -721,11 +748,15 @@ impl<'a> Walk<'a> {
                 .file_type()
                 .into_diagnostic()
                 .wrap_err_with(|| format!("failed to stat {}", path.display()))?;
-            // A symlinked file is packed as the file it points to. Whatever a
-            // link brings in from outside the package, `contained_rel` drops.
+            // A symlinked file is packed as the file it points to, unless
+            // `contained_rel` finds that outside the package. A directory out
+            // there isn't read at all: it can be the whole disk.
             let is_symlink = file_type.is_symlink();
             if file_type.is_dir() || is_symlink && path.is_dir() {
-                if !self.reaches(&rel, is_symlink) || self.is_ignored(&path, true) {
+                if !self.reaches(&rel, is_symlink)
+                    || self.is_ignored(&path, true)
+                    || is_symlink && !self.is_inside(&path)
+                {
                     continue;
                 }
                 let outer = self.ignores.len();
@@ -746,6 +777,11 @@ impl<'a> Walk<'a> {
                 .iter()
                 .any(|entry| !entry.exclude && entry.reaches(rel, is_symlink)),
         }
+    }
+
+    fn is_inside(&self, path: &Path) -> bool {
+        path.canonicalize()
+            .is_ok_and(|resolved| resolved.starts_with(&self.root))
     }
 
     /// The innermost ignore file with a rule for `path` decides.
@@ -1151,6 +1187,25 @@ mod tests {
     }
 
     #[test]
+    fn a_files_entry_that_is_no_valid_glob_is_read_literally() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &["[a/1.js", "lib/[a/2.js", "lib/{a/3.js", "lib/a}/4.js"],
+        );
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["[a"], &["[a/1.js"]),
+            (&["lib/{a"], &["lib/{a/3.js"]),
+            (&["lib/a}"], &["lib/a}/4.js"]),
+            (&["*/{a"], &["lib/{a/3.js"]),
+            (&["lib", "![a", "!lib/{a"], &["lib/a}/4.js"]),
+        ];
+        for (files, expected) in cases {
+            assert_eq!(packed(dir.path(), files), *expected, "files: {files:?}");
+        }
+    }
+
+    #[test]
     fn files_field_cannot_add_what_npm_always_leaves_out() {
         let dir = tempfile::tempdir().unwrap();
         write_tree(
@@ -1218,6 +1273,22 @@ mod tests {
 
         assert_eq!(packed(dir.path(), &["lib", "**/*.js"]), ["lib/a.js"]);
         assert_eq!(packed(dir.path(), &["linked"]), ["linked/a.js"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_directory_outside_the_package_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("pkg");
+        write_tree(tmp.path(), &["outside/a.js", "pkg/lib/a.js"]);
+        for (link, target) in [("out", "../outside"), ("up", ".."), ("in", "lib")] {
+            std::os::unix::fs::symlink(target, pkg.join(link)).unwrap();
+        }
+        let entries = ["out", "up", "in"].map(|entry| FilesEntry::parse(entry).unwrap().unwrap());
+
+        let read = Walk::run(&pkg, Some(&entries)).unwrap();
+
+        assert_eq!(read, BTreeSet::from(["in/a.js".to_string()]));
     }
 
     #[cfg(unix)]
