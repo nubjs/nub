@@ -1,5 +1,5 @@
 use super::{jsonc::strip_jsonc, parse, raw::is_integrity_hash, source::split_ident, write};
-use crate::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
+use crate::{DepType, DirectDep, GitSubpath, LocalSource, LockedPackage, LockfileGraph};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -2213,19 +2213,28 @@ fn a_cloned_git_repository_is_tagged_with_its_commit() {
         (body, parse(out.path()).unwrap())
     };
 
-    for (declared, url) in [
+    // bun has no way to install a package of the repository's workspace, so an
+    // entry for one is spelled for bun to refuse and for Nub to read back.
+    for (declared, url, package) in [
         (
             "git+https://git.example.com/org/dep.git#v1",
             "https://git.example.com/org/dep.git",
+            "",
         ),
-        ("gitlab:org/dep#v1", "https://gitlab.com/org/dep.git"),
+        ("gitlab:org/dep#v1", "https://gitlab.com/org/dep.git", ""),
+        (
+            "gitlab:org/dep#workspace=dep&tag=v1",
+            "https://gitlab.com/org/dep.git",
+            "&workspace=dep",
+        ),
     ] {
+        let (_, committish, subpath) = crate::parse_git_spec(declared).unwrap();
         let source = LocalSource::Git(crate::GitSource {
             url: url.to_string(),
-            committish: Some("v1".to_string()),
+            committish,
             resolved: sha.to_string(),
             integrity: None,
-            subpath: None,
+            subpath,
         });
         let dep_path = source.dep_path("dep");
         let graph = LockfileGraph {
@@ -2251,7 +2260,8 @@ fn a_cloned_git_repository_is_tagged_with_its_commit() {
             ..Default::default()
         };
         let (fresh, reread) = rewrite(&graph, declared);
-        let entry = format!("\"dep\": [\"dep@git+{url}#{sha}\", {{}}, \"{sha}\"]");
+        let entry =
+            format!("\"dep\": [\"dep@git+{url}#{sha}{package}\", {{}}, \"{sha}{package}\"]");
         assert!(fresh.contains(&entry), "expected {entry} in:\n{fresh}");
         assert_eq!(rewrite(&reread, declared).0, fresh);
     }
@@ -2386,7 +2396,8 @@ fn a_git_directory_is_read_from_the_specifier_that_declares_it() {
         assert_eq!(git.resolved, "1c6264b", "{dep_path}");
         git.subpath.clone()
     };
-    let direct: BTreeMap<&str, Option<String>> = graph.importers["."]
+    let named = |path: &str| Some(GitSubpath::Directory(path.to_string()));
+    let direct: BTreeMap<&str, Option<GitSubpath>> = graph.importers["."]
         .iter()
         .filter(|dep| dep.name != "host")
         .map(|dep| (dep.name.as_str(), directory(&dep.dep_path)))
@@ -2394,18 +2405,18 @@ fn a_git_directory_is_read_from_the_specifier_that_declares_it() {
     assert_eq!(
         direct,
         BTreeMap::from([
-            ("cataloged", Some("packages/cataloged".to_string())),
-            ("moved", Some("packages/moved".to_string())),
-            ("overridden", Some("packages/overridden".to_string())),
-            ("peer", Some("packages/peer".to_string())),
+            ("cataloged", named("packages/cataloged")),
+            ("moved", named("packages/moved")),
+            ("overridden", named("packages/overridden")),
+            ("peer", named("packages/peer")),
             ("root", None),
-            ("ui", Some("packages/ui".to_string())),
+            ("ui", named("packages/ui")),
         ])
     );
     let nested = &graph.packages["host@1.0.0"].dependencies["ui"];
     assert_eq!(
-        directory(&format!("ui@{nested}")).as_deref(),
-        Some("packages/ui&examples")
+        directory(&format!("ui@{nested}")),
+        named("packages/ui&examples")
     );
 
     // Writing it back records each directory in its own entry. bun can't

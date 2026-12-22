@@ -99,12 +99,108 @@ pub struct GitSource {
     /// fetched through a codeload-style archive. Plain git-clone sources
     /// leave this unset because git object IDs verify the checkout.
     pub integrity: Option<String>,
-    /// pnpm `&path:/sub/dir` selector — when set, only this
-    /// subdirectory of the cloned repo is treated as the package
-    /// root. Stored without leading slash so dep_path hashes are
-    /// stable regardless of whether the user wrote `path:/x` or
-    /// `path:x`.
-    pub subpath: Option<String>,
+    /// The package inside the repository, when it isn't the root.
+    pub subpath: Option<GitSubpath>,
+}
+
+/// How a git spec names a package inside its repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitSubpath {
+    /// pnpm's `path:/sub/dir`, or Yarn's `cwd=sub/dir`. Stored without
+    /// leading slash so dep_path hashes are stable regardless of
+    /// whether the user wrote `path:/x` or `path:x`.
+    Directory(String),
+    /// Yarn's `workspace=<name>`: the member of that name in the
+    /// workspace at `directory`, or at the repository root. Only a
+    /// checkout says where that is, so the name is what lockfiles keep.
+    Workspace {
+        name: String,
+        directory: Option<String>,
+    },
+}
+
+impl GitSubpath {
+    /// The fragment fields `parse_git_fragment` reads back unchanged.
+    pub(crate) fn fragment(&self) -> String {
+        match self {
+            GitSubpath::Directory(directory) => directory_fragment(directory),
+            GitSubpath::Workspace { name, directory } => {
+                let mut fragment = format!("workspace={}", encode_fragment_value(name));
+                if let Some(directory) = directory {
+                    fragment.push('&');
+                    fragment.push_str(&directory_fragment(directory));
+                }
+                fragment
+            }
+        }
+    }
+}
+
+/// Where a git package is in a checkout of its repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitPackageRoot {
+    pub directory: PathBuf,
+    /// The workspace whose member it is, when it was asked for by name. Its
+    /// `workspace:` dependencies are members of that one too.
+    pub workspace: Option<PathBuf>,
+}
+
+impl GitSource {
+    /// This package's place in `checkout`, a checkout of its repository.
+    /// The resolver and the installer both ask here, so they agree on which
+    /// package it is, and neither follows a symlink out of the checkout.
+    pub fn package_root(&self, checkout: &Path) -> Result<GitPackageRoot, String> {
+        let (directory, workspace) = match &self.subpath {
+            None => (None, None),
+            Some(GitSubpath::Directory(directory)) => (Some(directory), None),
+            Some(GitSubpath::Workspace { name, directory }) => (directory.as_ref(), Some(name)),
+        };
+        let mut root = checkout.to_path_buf();
+        if let Some(directory) = directory {
+            root.push(directory);
+            let canonical = |path: &Path| {
+                path.canonicalize()
+                    .map_err(|e| format!("directory `{directory}` in the repository: {e}"))
+            };
+            if !canonical(&root)?.starts_with(canonical(checkout)?) {
+                return Err(format!("directory `{directory}` is outside the repository"));
+            }
+            if !root.is_dir() {
+                return Err(format!(
+                    "`{directory}` in the repository is not a directory"
+                ));
+            }
+        }
+        let Some(name) = workspace else {
+            return Ok(GitPackageRoot {
+                directory: root,
+                workspace: None,
+            });
+        };
+        let members = aube_workspace::WorkspaceMembers::discover(
+            &root,
+            aube_workspace::WorkspaceDiscoveryOptions::confined_to_root(),
+        )
+        .map_err(|e| e.to_string())?;
+        let member = members.directory(name).ok_or_else(|| {
+            let names: Vec<&str> = members.names().collect();
+            format!(
+                "no workspace named `{name}` in the repository, which has: {}",
+                names.join(", ")
+            )
+        })?;
+        // Confined discovery answers in canonical paths, which on Windows are
+        // `\\?\` ones a package's scripts can't run in.
+        let canonical = root.canonicalize().map_err(|e| e.to_string())?;
+        let inside = member
+            .strip_prefix(&canonical)
+            .or_else(|_| member.strip_prefix(&root))
+            .map_err(|_| format!("workspace `{name}` is outside the repository"))?;
+        Ok(GitPackageRoot {
+            directory: root.join(inside),
+            workspace: Some(root),
+        })
+    }
 }
 
 pub fn git_commits_match(left: &str, right: &str) -> bool {
@@ -256,7 +352,7 @@ impl LocalSource {
     pub fn specifier(&self) -> String {
         match self {
             LocalSource::Git(g) => match &g.subpath {
-                Some(sub) => format!("{}#{}&{}", g.url, g.resolved, subpath_fragment(sub)),
+                Some(sub) => format!("{}#{}&{}", g.url, g.resolved, sub.fragment()),
                 None => format!("{}#{}", g.url, g.resolved),
             },
             LocalSource::RemoteTarball(t) => t.url.clone(),
@@ -313,17 +409,8 @@ impl LocalSource {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         match self {
-            LocalSource::Git(g) => {
-                hasher.update(g.url.as_bytes());
-                hasher.update(b"#");
-                hasher.update(g.resolved.as_bytes());
-                if let Some(sub) = &g.subpath {
-                    hasher.update(b"&path:/");
-                    hasher.update(sub.as_bytes());
-                }
-            }
-            LocalSource::RemoteTarball(t) => {
-                hasher.update(t.url.as_bytes());
+            LocalSource::Git(_) | LocalSource::RemoteTarball(_) => {
+                hasher.update(self.specifier().as_bytes());
             }
             LocalSource::Directory(path)
             | LocalSource::Tarball(path)
@@ -507,7 +594,7 @@ pub fn resolve_dep_edge(name: &str, tail: &str, contains: impl Fn(&str) -> bool)
     shared_local_dep_path(name, tail).filter(|key| contains(key))
 }
 
-/// Parse a git dependency specifier into `(clone_url, committish)`.
+/// Parse a git dependency specifier into `(clone_url, committish, subpath)`.
 ///
 /// Recognized forms:
 /// - `git+https://host/user/repo.git[#ref]`
@@ -525,7 +612,7 @@ pub fn resolve_dep_edge(name: &str, tail: &str, contains: impl Fn(&str) -> bool)
 ///
 /// Returns `None` for any specifier that doesn't look like a git URL,
 /// so the caller can fall through to other protocol parsers.
-pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<String>)> {
+pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<GitSubpath>)> {
     let (body, committish, subpath) = match spec.find('#') {
         Some(idx) => {
             let (c, s) = parse_git_fragment(&spec[idx + 1..]);
@@ -944,56 +1031,79 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
 /// `source` narrowed to the directory `spec` declares inside the repository.
 /// yarn.lock v1 has no field for that directory, and older Nub versions left it
 /// out of bun.lock, so the entry alone names the repository root. Both files
-/// keep the specifier that asked for the package beside it.
+/// keep the specifier that asked for the package beside it. An entry that lost
+/// a `workspace=` name was resolved as the root too, dependencies and all, so
+/// that one stays the root for [`locks_another_package`] to report.
 pub(crate) fn with_declared_subpath(source: LocalSource, spec: &str) -> LocalSource {
-    let Some((url, _, Some(subpath))) = parse_git_spec(spec) else {
+    let Some((url, _, Some(subpath @ GitSubpath::Directory(_)))) = parse_git_spec(spec) else {
         return source;
     };
-    let git = source
-        .git_prepared_source()
-        .filter(|git| git.subpath.is_none())
-        .filter(|git| git_remote_urls(&git.url) == git_remote_urls(&url))
-        .map(Cow::into_owned);
-    match git {
+    match source_in_repository(&source, &url).filter(|git| git.subpath.is_none()) {
         Some(git) => LocalSource::Git(GitSource {
             subpath: Some(subpath),
-            ..git
+            ..git.into_owned()
         }),
         None => source,
     }
 }
 
-/// A git subpath as the fragment field `parse_git_fragment` reads back
-/// unchanged. pnpm's `path:` form is decoded before the fragment is split at
-/// `&`, so it cannot carry an `&`; a name holding `%`, `&` or `#` is written
-/// as the query field `path=`, encoded. So is one holding a parenthesis, which
-/// starts the peer suffix in a dep path. Any other name keeps pnpm's spelling,
-/// so lockfiles written before this do not change.
-pub(crate) fn subpath_fragment(sub: &str) -> String {
-    if !sub.contains(['%', '&', '#', '(', ')']) {
-        return format!("path:/{sub}");
+/// Whether `spec` names a package inside a repository and `source` is a
+/// different one, such as the root. Nub used to ignore some of the ways to
+/// name one.
+pub(crate) fn locks_another_package(source: &LocalSource, spec: &str) -> bool {
+    let Some((url, _, subpath @ Some(_))) = parse_git_spec(spec) else {
+        return false;
+    };
+    source_in_repository(source, &url).is_some_and(|git| git.subpath != subpath)
+}
+
+/// `source` as a git package, when it is one of the repository at `url`.
+fn source_in_repository<'a>(source: &'a LocalSource, url: &str) -> Option<Cow<'a, GitSource>> {
+    source
+        .git_prepared_source()
+        .filter(|git| git_remote_urls(&git.url) == git_remote_urls(url))
+}
+
+/// A directory in a repository as a fragment field. pnpm's `path:` form is
+/// decoded before the fragment is split at `&`, so it cannot carry an `&`; a
+/// name holding `%`, `&` or `#` is written as the query field `path=`,
+/// encoded. So is one holding a parenthesis, which starts the peer suffix in a
+/// dep path. Any other name keeps pnpm's spelling, so lockfiles written before
+/// this do not change.
+pub(crate) fn directory_fragment(directory: &str) -> String {
+    match encode_fragment_value(directory) {
+        Cow::Borrowed(directory) => format!("path:/{directory}"),
+        Cow::Owned(encoded) => format!("path={encoded}"),
     }
-    let mut field = String::from("path=");
-    for c in sub.chars() {
+}
+
+/// `value` as a `key=` field of a fragment carries it, borrowed when it needs
+/// no escape.
+fn encode_fragment_value(value: &str) -> Cow<'_, str> {
+    if !value.contains(['%', '&', '#', '(', ')']) {
+        return Cow::Borrowed(value);
+    }
+    let mut encoded = String::with_capacity(value.len() + 2);
+    for c in value.chars() {
         match c {
-            '%' => field.push_str("%25"),
-            '&' => field.push_str("%26"),
-            '#' => field.push_str("%23"),
-            '(' => field.push_str("%28"),
-            ')' => field.push_str("%29"),
-            _ => field.push(c),
+            '%' => encoded.push_str("%25"),
+            '&' => encoded.push_str("%26"),
+            '#' => encoded.push_str("%23"),
+            '(' => encoded.push_str("%28"),
+            ')' => encoded.push_str("%29"),
+            _ => encoded.push(c),
         }
     }
-    field
+    Cow::Owned(encoded)
 }
 
 /// Parse a git URL fragment into `(committish, subpath)`. Handles the
 /// pnpm/hosted-git-info form `<ref>&path:/sub/dir` (the `path:` key
 /// uses a colon, not `=`, by historical convention) as well as the
-/// `key=value` form npm/Yarn Berry write. Subpath is returned without
+/// `key=value` form npm/Yarn Berry write. A directory is returned without
 /// leading slash so the caller can join it with a clone dir without
 /// tripping the absolute-path branch of `Path::join`.
-pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<GitSubpath>) {
     // Each field is decoded as the tool that defines it decodes it. A
     // `key=` selector (Yarn's, or `path=`) is a query field, decoded after
     // the split at `&`, so `tag=a%26b` names the tag `a&b` and `path=a%26b`
@@ -1039,7 +1149,8 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         }
     }
     let mut selected = None;
-    let mut subpath: Option<String> = None;
+    let mut directory: Option<String> = None;
+    let mut workspace: Option<String> = None;
     for part in parts.iter().map(String::as_str) {
         if part.is_empty() {
             continue;
@@ -1085,7 +1196,9 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
             "tag" => offer(&mut selected, TAG, format!("refs/tags/{value}").into()),
             // Yarn's `workspace=<name>` picks a package inside the
             // repository and names no ref, so the ref stays HEAD.
-            "workspace" => continue,
+            "workspace" => {
+                workspace.get_or_insert_with(|| value.to_string());
+            }
             // `cwd=` is Yarn's name for the same directory.
             "path" | "cwd" => {
                 // Drop empty and `.` components (pnpm writes `path:/sub`,
@@ -1094,7 +1207,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
                 // `&path:/../../etc` would let the resolver and installer
                 // escape the clone dir and import an arbitrary host
                 // directory into the store.
-                if subpath.is_some() {
+                if directory.is_some() {
                     // First wins, as within each kind of ref.
                     continue;
                 }
@@ -1105,7 +1218,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
                 if components.is_empty() || components.contains(&"..") {
                     continue;
                 }
-                subpath = Some(components.join("/"));
+                directory = Some(components.join("/"));
             }
             "" => offer(&mut selected, REF, value.into()),
             // Not a selector, so a ref whose name holds `=`: pnpm reads
@@ -1115,6 +1228,10 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
             _ => offer(&mut selected, UNKNOWN, part.into()),
         }
     }
+    let subpath = match workspace {
+        Some(name) => Some(GitSubpath::Workspace { name, directory }),
+        None => directory.map(GitSubpath::Directory),
+    };
     (
         selected.map(|(_, committish)| committish.into_owned()),
         subpath,
@@ -1441,6 +1558,10 @@ mod tests {
         assert!(parse_git_spec("github.com:user/repo.git").is_none());
     }
 
+    fn directory(path: &str) -> Option<GitSubpath> {
+        Some(GitSubpath::Directory(path.to_string()))
+    }
+
     #[test]
     fn commit_selector_fragment_normalizes_to_sha() {
         let sha = "abcdef0123456789abcdef0123456789abcdef01";
@@ -1473,7 +1594,7 @@ mod tests {
             let (_, committish, subpath) =
                 parse_git_spec(&format!("github:npm/ini#semver:{range}&path:/pkg")).unwrap();
             assert_eq!(committish, Some(format!("semver:{range}")));
-            assert_eq!(subpath.as_deref(), Some("pkg"));
+            assert_eq!(subpath, directory("pkg"));
         }
         // pnpm and npm read an empty range as none, so HEAD resolves.
         let (_, committish, _) = parse_git_spec("github:npm/ini#semver:").unwrap();
@@ -1494,12 +1615,12 @@ mod tests {
         // Yarn's query form splits first, so it stays inside the value.
         let (_, committish, subpath) = parse_git_spec("github:org/dep#v1.0.0%26path:/pkg").unwrap();
         assert_eq!(committish.as_deref(), Some("v1.0.0"));
-        assert_eq!(subpath.as_deref(), Some("pkg"));
+        assert_eq!(subpath, directory("pkg"));
         let (_, committish, subpath) =
             parse_git_spec("github:org/dep#tag=release%26qa&path=packages%2Fui%26examples")
                 .unwrap();
         assert_eq!(committish.as_deref(), Some("refs/tags/release&qa"));
-        assert_eq!(subpath.as_deref(), Some("packages/ui&examples"));
+        assert_eq!(subpath, directory("packages/ui&examples"));
         // The rule is per field, so the first field does not decide for the
         // rest: a ref holding `=` is pnpm's, and `semver=` after `path:` is
         // still Yarn's.
@@ -1510,7 +1631,7 @@ mod tests {
             let (_, committish, subpath) =
                 parse_git_spec(&format!("github:org/dep#{fragment}")).unwrap();
             assert_eq!(committish.as_deref(), Some(want), "{fragment}");
-            assert_eq!(subpath.as_deref(), Some("pkg"), "{fragment}");
+            assert_eq!(subpath, directory("pkg"), "{fragment}");
         }
     }
 
@@ -1532,13 +1653,32 @@ mod tests {
     #[test]
     fn yarn_selectors_are_read_as_yarn_reads_them() {
         // `workspace=` names a package in the repository, not a ref, so
-        // a spec with no pin still resolves HEAD.
-        let (_, committish, subpath) =
-            parse_git_spec("github:org/dep#workspace=pkg&path:/packages/pkg").unwrap();
-        assert_eq!(committish, None);
-        assert_eq!(subpath.as_deref(), Some("packages/pkg"));
-        let (_, committish, _) = parse_git_spec("github:org/dep#workspace=pkg&tag=v1.0.0").unwrap();
-        assert_eq!(committish.as_deref(), Some("refs/tags/v1.0.0"));
+        // a spec with no pin still resolves HEAD. Beside a directory it is
+        // the member of that name in the workspace there.
+        for (fragment, pin, name, directory) in [
+            ("workspace=pkg", None, "pkg", None),
+            (
+                "workspace=%40org%2Fpkg&tag=v1.0.0",
+                Some("refs/tags/v1.0.0"),
+                "@org/pkg",
+                None,
+            ),
+            (
+                "cwd=packages%2Fkit&workspace=pkg",
+                None,
+                "pkg",
+                Some("packages/kit"),
+            ),
+        ] {
+            let (_, committish, subpath) =
+                parse_git_spec(&format!("github:org/dep#{fragment}")).unwrap();
+            assert_eq!(committish.as_deref(), pin, "{fragment}");
+            let want = GitSubpath::Workspace {
+                name: name.to_string(),
+                directory: directory.map(str::to_string),
+            };
+            assert_eq!(subpath, Some(want), "{fragment}");
+        }
         // `semver=` is Yarn's spelling of `semver:`, read as a query-string
         // value: `+` is a space, `%2B` a plus, and an empty range is `*`.
         for (fragment, want) in [
@@ -1575,21 +1715,21 @@ mod tests {
             parse_git_spec("github:org/dep#v0.1.4&path:/packages/special").unwrap();
         assert_eq!(url, "https://github.com/org/dep.git");
         assert_eq!(committish.as_deref(), Some("v0.1.4"));
-        assert_eq!(subpath.as_deref(), Some("packages/special"));
+        assert_eq!(subpath, directory("packages/special"));
         // The `path:` prefix is read before any `=` in the value.
         let (_, committish, subpath) = parse_git_spec("github:org/dep#v0.1.4&path:/a=b").unwrap();
         assert_eq!(committish.as_deref(), Some("v0.1.4"));
-        assert_eq!(subpath.as_deref(), Some("a=b"));
+        assert_eq!(subpath, directory("a=b"));
         // pnpm joins the path onto the clone, so these all name one directory.
         for path in ["packages/ui/", "/./packages/ui", "/packages//ui"] {
             let (_, _, subpath) = parse_git_spec(&format!("github:org/dep#path:{path}")).unwrap();
-            assert_eq!(subpath.as_deref(), Some("packages/ui"), "path:{path}");
+            assert_eq!(subpath, directory("packages/ui"), "path:{path}");
         }
         // Yarn names the directory `cwd=`, in its query-string form.
         let (_, committish, subpath) =
             parse_git_spec("github:org/dep#cwd=packages%2Fui%26examples&commit=abc1234").unwrap();
         assert_eq!(committish.as_deref(), Some("abc1234"));
-        assert_eq!(subpath.as_deref(), Some("packages/ui&examples"));
+        assert_eq!(subpath, directory("packages/ui&examples"));
     }
 
     #[test]
@@ -1600,7 +1740,7 @@ mod tests {
             committish: None,
             resolved: sha.to_string(),
             integrity: None,
-            subpath: Some("packages/special".to_string()),
+            subpath: directory("packages/special"),
         });
         let spec = source.specifier();
         assert_eq!(
@@ -1610,7 +1750,7 @@ mod tests {
         let (url, committish, subpath) = parse_git_spec(&spec).unwrap();
         assert_eq!(url, "https://github.com/org/dep.git");
         assert_eq!(committish.as_deref(), Some(sha));
-        assert_eq!(subpath.as_deref(), Some("packages/special"));
+        assert_eq!(subpath, directory("packages/special"));
     }
 
     #[test]
@@ -1825,16 +1965,88 @@ mod tests {
             committish: None,
             resolved: sha.to_string(),
             integrity: None,
-            subpath: Some("packages/a".to_string()),
+            subpath: directory("packages/a"),
         });
         let b = LocalSource::Git(GitSource {
             url: "https://example.com/r.git".to_string(),
             committish: None,
             resolved: sha.to_string(),
             integrity: None,
-            subpath: Some("packages/b".to_string()),
+            subpath: directory("packages/b"),
         });
         assert_ne!(a.dep_path("dep"), b.dep_path("dep"));
+    }
+
+    fn write_manifest(directory: &Path, json: &str) {
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::write(directory.join("package.json"), json).unwrap();
+    }
+
+    /// The package a `github:org/mono#<fragment>` spec names in `checkout`.
+    fn package_root(checkout: &Path, fragment: &str) -> Result<GitPackageRoot, String> {
+        let (url, committish, subpath) =
+            parse_git_spec(&format!("github:org/mono#{fragment}")).unwrap();
+        GitSource {
+            url,
+            committish,
+            resolved: String::new(),
+            integrity: None,
+            subpath,
+        }
+        .package_root(checkout)
+    }
+
+    #[test]
+    fn a_workspace_name_is_looked_up_in_the_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        write_manifest(&checkout, r#"{"name":"mono","workspaces":["packages/*"]}"#);
+        write_manifest(&checkout.join("packages/ui"), r#"{"name":"@org/ui"}"#);
+        let kit = checkout.join("packages/kit");
+        write_manifest(&kit, r#"{"name":"kit","workspaces":["*"]}"#);
+        write_manifest(&kit.join("ui"), r#"{"name":"@org/ui"}"#);
+
+        for (fragment, directory, workspace) in [
+            ("main", "", None),
+            ("path:/packages/ui", "packages/ui", None),
+            ("workspace=@org/ui", "packages/ui", Some("")),
+            ("workspace=mono", "", Some("")),
+            (
+                "cwd=packages/kit&workspace=@org/ui",
+                "packages/kit/ui",
+                Some("packages/kit"),
+            ),
+        ] {
+            let want = GitPackageRoot {
+                directory: checkout.join(directory),
+                workspace: workspace.map(|dir| checkout.join(dir)),
+            };
+            assert_eq!(package_root(&checkout, fragment), Ok(want), "{fragment}");
+        }
+        assert_eq!(
+            package_root(&checkout, "workspace=@org/uu").unwrap_err(),
+            "no workspace named `@org/uu` in the repository, which has: @org/ui, kit, mono"
+        );
+        assert!(
+            package_root(&checkout, "path:/packages/missing")
+                .unwrap_err()
+                .starts_with("directory `packages/missing` in the repository: ")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_package_outside_the_checkout_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = temp.path().join("checkout");
+        write_manifest(&checkout, r#"{"name":"mono","workspaces":["packages/*"]}"#);
+        write_manifest(&temp.path().join("secret"), r#"{"name":"secret"}"#);
+        std::fs::create_dir(checkout.join("packages")).unwrap();
+        std::os::unix::fs::symlink("../../secret", checkout.join("packages/secret")).unwrap();
+
+        for fragment in ["path:/packages/secret", "workspace=secret"] {
+            assert!(package_root(&checkout, fragment).is_err(), "{fragment}");
+        }
     }
 
     #[test]
@@ -1958,8 +2170,12 @@ mod tests {
 
 #[cfg(test)]
 mod git_fragment_proptests {
-    use super::{GitSource, LocalSource, parse_git_spec};
+    use super::{GitSource, GitSubpath, LocalSource, parse_git_spec};
     use proptest::prelude::*;
+
+    fn directory(path: &str) -> Option<GitSubpath> {
+        Some(GitSubpath::Directory(path.to_string()))
+    }
 
     fn comparator() -> impl Strategy<Value = String> {
         (
@@ -2001,7 +2217,7 @@ mod git_fragment_proptests {
                     let (_, committish, subpath) =
                         parse_git_spec(&format!("github:org/dep#{spec}")).unwrap();
                     prop_assert_eq!(&committish, &want, "fragment {}", spec);
-                    prop_assert_eq!(subpath.as_deref(), Some("pkg"), "fragment {}", spec);
+                    prop_assert_eq!(subpath, directory("pkg"), "fragment {}", spec);
                 }
             }
         }
@@ -2009,19 +2225,28 @@ mod git_fragment_proptests {
         #[test]
         fn subpath_roundtrips_through_specifier(
             segments in prop::collection::vec("[a-zA-Z0-9 _.&%#=+:-]{1,6}", 1..4)
-                .prop_filter("not a traversal", |v| v.iter().all(|s| s != "." && s != ".."))
+                .prop_filter("not a traversal", |v| v.iter().all(|s| s != "." && s != "..")),
+            workspace in prop::option::of("[a-zA-Z0-9 @/_.&%#=+:-]{1,12}"),
+            at_the_root in any::<bool>(),
         ) {
-            let sub = segments.join("/");
+            let directory = segments.join("/");
+            let subpath = match workspace {
+                Some(name) => GitSubpath::Workspace {
+                    name,
+                    directory: (!at_the_root).then_some(directory),
+                },
+                None => GitSubpath::Directory(directory),
+            };
             let source = LocalSource::Git(GitSource {
                 url: "https://github.com/org/dep.git".to_string(),
                 committish: None,
                 resolved: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
                 integrity: None,
-                subpath: Some(sub.clone()),
+                subpath: Some(subpath.clone()),
             });
             let spec = source.specifier();
-            let (_, _, subpath) = parse_git_spec(&spec).unwrap();
-            prop_assert_eq!(subpath.as_deref(), Some(sub.as_str()), "{}", spec);
+            let (_, _, read) = parse_git_spec(&spec).unwrap();
+            prop_assert_eq!(read, Some(subpath), "{}", spec);
         }
 
         #[test]
@@ -2031,7 +2256,7 @@ mod git_fragment_proptests {
                 let (_, committish, subpath) =
                     parse_git_spec(&format!("github:org/dep#{spec}")).unwrap();
                 prop_assert_eq!(committish, Some(format!("refs/tags/{name}")), "{}", spec);
-                prop_assert_eq!(subpath.as_deref(), Some("pkg"), "{}", spec);
+                prop_assert_eq!(subpath, directory("pkg"), "{}", spec);
             }
         }
     }

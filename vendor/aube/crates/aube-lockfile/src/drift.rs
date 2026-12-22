@@ -1,5 +1,6 @@
 use crate::{
-    DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, SectionPrecedence, dep_type_label,
+    DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, SectionPrecedence,
+    dep_type_label, source::locks_another_package,
 };
 use aube_util::overrides::OverrideMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -946,6 +947,25 @@ impl LockfileGraph {
                     ),
                 };
             }
+            // The specifier still matches when Nub resolved it to the wrong
+            // package of the repository, so that is caught here.
+            if range.contains('#')
+                && overridden.clone().all(|value| value.is_none())
+                && importer_deps.iter().any(|dep| {
+                    dep.name == *name
+                        && self
+                            .packages
+                            .get(&dep.dep_path)
+                            .and_then(|pkg| pkg.local_source.as_ref())
+                            .is_some_and(|source| locks_another_package(source, range))
+                })
+            {
+                return DriftStatus::Stale {
+                    reason: format!(
+                        "{label}{name}: lockfile has a different package of that repository than {range}"
+                    ),
+                };
+            }
             // A name declared in several sections has a row per section; match
             // this declaration against ITS row before falling back.
             match lockfile_specs_by_section.get(&(name.as_str(), section)) {
@@ -1429,7 +1449,7 @@ mod drift_tests {
     use crate::{CatalogEntry, LockedPackage, LockfileSettings};
     use aube_manifest::PackageJson;
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn make_manifest(deps: &[(&str, &str)]) -> PackageJson {
         let mut m = PackageJson {
@@ -1497,6 +1517,65 @@ mod drift_tests {
             }
             DriftStatus::Fresh => panic!("expected Stale"),
         }
+    }
+
+    #[test]
+    fn stale_when_another_package_of_the_repository_is_locked() {
+        const SHA: &str = "78e559baa908942097330f7967dfbf623ebc2529";
+        let status = |declared: &str, locked: &str, overrides: OverrideMap| {
+            let source = LocalSource::parse(locked, Path::new("")).unwrap();
+            let dep_path = source.dep_path("ui");
+            let mut graph = make_graph(&[("ui", declared, &dep_path)]);
+            graph.overrides = overrides.clone();
+            graph.packages.insert(
+                dep_path,
+                LockedPackage {
+                    name: "ui".into(),
+                    local_source: Some(source),
+                    ..Default::default()
+                },
+            );
+            let manifest = make_manifest(&[("ui", declared)]);
+            graph.check_drift(&manifest, &overrides, &[], &BTreeMap::new())
+        };
+        let archive = format!("https://codeload.github.com/org/mono/tar.gz/{SHA}");
+        let clone = format!("git+https://github.com/org/mono.git#{SHA}");
+
+        for (declared, locked) in [
+            ("org/mono#workspace=ui&tag=v1", archive.clone()),
+            ("org/mono#workspace=ui&tag=v1", clone.clone()),
+            ("org/mono#path:packages/ui/", archive.clone()),
+            (
+                "org/mono#cwd=packages&workspace=ui",
+                format!("{clone}&path:/packages"),
+            ),
+        ] {
+            let DriftStatus::Stale { reason } = status(declared, &locked, OverrideMap::new())
+            else {
+                panic!("{locked} is not {declared}");
+            };
+            assert!(reason.contains(declared), "{reason}");
+        }
+        for (declared, locked) in [
+            ("org/mono#v1", archive.clone()),
+            (
+                "org/mono#workspace=ui&tag=v1",
+                format!("{clone}&workspace=ui"),
+            ),
+            (
+                "org/mono#path:packages/ui/",
+                format!("{clone}&path:/packages/ui"),
+            ),
+        ] {
+            let status = status(declared, &locked, OverrideMap::new());
+            assert_eq!(status, DriftStatus::Fresh, "{declared}");
+        }
+        // An override decides what the name installs.
+        let overrides = OverrideMap::from_iter([("ui".to_string(), "org/mono#v1".to_string())]);
+        assert_eq!(
+            status("org/mono#workspace=ui&tag=v1", &archive, overrides),
+            DriftStatus::Fresh
+        );
     }
 
     #[test]

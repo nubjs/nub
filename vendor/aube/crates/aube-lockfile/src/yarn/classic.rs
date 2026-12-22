@@ -1113,11 +1113,12 @@ pub fn write_classic(
                 return Err(Error::parse(
                     path,
                     format!(
-                        "dependency `{}` is the directory `{subpath}` of a git \
-                         repository, which yarn v1 can't install: it would install \
-                         the repository's root instead. Depend on a published \
-                         version of it before migrating to yarn.",
-                        pkg.name
+                        "dependency `{}` is a package inside a git repository \
+                         (`{}`), and yarn v1 can only install the repository's \
+                         root. Depend on a published version of it before migrating \
+                         to yarn.",
+                        pkg.name,
+                        subpath.fragment()
                     ),
                 ));
             }

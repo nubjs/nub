@@ -2,8 +2,8 @@ use super::layout::package_name_from_install_path;
 use super::source::local_git_source_from_resolved;
 use super::*;
 use crate::{
-    DepType, DirectDep, DriftStatus, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
-    LockfileKind,
+    DepType, DirectDep, DriftStatus, Error, GitSource, GitSubpath, LocalSource, LockedPackage,
+    LockfileGraph, LockfileKind,
 };
 use aube_util::overrides::OverrideMap;
 use std::collections::BTreeMap;
@@ -412,18 +412,30 @@ fn test_write_canonicalizes_hosted_git_resolved_to_sshurl() {
 fn test_git_subpath_survives_the_resolved_field() {
     // `resolved` is read back through the git spec parser, which decodes
     // the fragment, so a subdirectory named with `&` must be written
-    // encoded; a plain one keeps pnpm's `path:/` spelling.
+    // encoded; a plain one keeps pnpm's `path:/` spelling. A workspace is
+    // kept by name, as Yarn spells it.
     let sha = "abcdef0123456789abcdef0123456789abcdef01";
+    let directory = |path: &str| GitSubpath::Directory(path.to_string());
     for (sub, written) in [
-        ("packages/ui", "&path:/packages/ui"),
-        ("packages/ui&examples", "&path=packages/ui%26examples"),
+        (directory("packages/ui"), "&path:/packages/ui"),
+        (
+            directory("packages/ui&examples"),
+            "&path=packages/ui%26examples",
+        ),
+        (
+            GitSubpath::Workspace {
+                name: "ui".to_string(),
+                directory: None,
+            },
+            "&workspace=ui",
+        ),
     ] {
         let source = LocalSource::Git(GitSource {
             url: "https://git.example.com/owner/repo.git".to_string(),
             committish: None,
             resolved: sha.to_string(),
             integrity: None,
-            subpath: Some(sub.to_string()),
+            subpath: Some(sub.clone()),
         });
         let pkg = LockedPackage {
             name: "ui".to_string(),
@@ -440,7 +452,7 @@ fn test_git_subpath_survives_the_resolved_field() {
         let Some(LocalSource::Git(read)) = local_git_source_from_resolved(&resolved) else {
             panic!("{resolved} did not read back as a git source");
         };
-        assert_eq!(read.subpath.as_deref(), Some(sub), "{resolved}");
+        assert_eq!(read.subpath, Some(sub), "{resolved}");
         assert_eq!(read.resolved, sha);
     }
 }

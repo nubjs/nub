@@ -5,12 +5,14 @@
 //! yaml is present. Supports the `workspace:` protocol for inter-package
 //! dependencies.
 
+mod members;
 pub mod selector;
 pub mod topo;
 
 use std::path::{Component, Path, PathBuf};
 
 pub use aube_manifest::workspace::WorkspaceConfig;
+pub use members::{WorkspaceMembers, carries_workspace_protocol};
 pub use selector::{EffectiveFilter, ProjectSelector, RootSelection, SelectOptions};
 
 /// Whether workspace globs may select packages outside the workspace root.
@@ -85,14 +87,7 @@ pub fn find_workspace_packages(project_dir: &Path) -> Result<Vec<PathBuf>, Error
 /// aube equivalent) when one exists, else `package.json#workspaces`.
 pub(crate) fn workspace_patterns(project_dir: &Path) -> Result<Vec<String>, Error> {
     if aube_manifest::workspace::workspace_yaml_existing(project_dir).is_some() {
-        let config = WorkspaceConfig::load(project_dir).map_err(|e| match e {
-            aube_manifest::Error::Io(p, e) => Error::Io(p, e),
-            aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
-                Error::Parse(p, e)
-            }
-            aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
-        })?;
-        return Ok(config.packages);
+        return Ok(WorkspaceConfig::load(project_dir)?.packages);
     }
     package_json_workspace_patterns(project_dir)
 }
@@ -108,13 +103,7 @@ pub fn find_workspace_packages_with_options(
     project_dir: &Path,
     options: WorkspaceDiscoveryOptions,
 ) -> Result<Vec<PathBuf>, Error> {
-    let config = WorkspaceConfig::load(project_dir).map_err(|e| match e {
-        aube_manifest::Error::Io(p, e) => Error::Io(p, e),
-        aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
-            Error::Parse(p, e)
-        }
-        aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
-    })?;
+    let config = WorkspaceConfig::load(project_dir)?;
 
     let workspace_yaml = aube_manifest::workspace::workspace_yaml_existing(project_dir);
     let patterns: Vec<String> = if workspace_yaml.is_some() {
@@ -527,13 +516,7 @@ fn package_json_workspace_patterns(project_dir: &Path) -> Result<Vec<String>, Er
     if !path.is_file() {
         return Ok(vec![]);
     }
-    let pkg = aube_manifest::PackageJson::from_path(&path).map_err(|e| match e {
-        aube_manifest::Error::Io(p, e) => Error::Io(p, e),
-        aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
-        aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
-            Error::Parse(p, e)
-        }
-    })?;
+    let pkg = aube_manifest::PackageJson::from_path(&path)?;
     Ok(pkg
         .workspaces
         .as_ref()
@@ -555,6 +538,18 @@ pub enum Error {
     #[error(transparent)]
     #[diagnostic(transparent)]
     ParseDiag(Box<aube_manifest::ParseError>),
+}
+
+impl From<aube_manifest::Error> for Error {
+    fn from(e: aube_manifest::Error) -> Self {
+        match e {
+            aube_manifest::Error::Io(p, e) => Error::Io(p, e),
+            aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
+                Error::Parse(p, e)
+            }
+            aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
+        }
+    }
 }
 
 #[cfg(test)]

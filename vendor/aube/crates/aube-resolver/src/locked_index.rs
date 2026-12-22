@@ -255,7 +255,7 @@ fn local_sources_match_for_integrity(old: &LocalSource, new: &LocalSource) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aube_lockfile::GitSource;
+    use aube_lockfile::{GitSource, GitSubpath};
 
     fn locked(name: &str, version: &str) -> LockedPackage {
         LockedPackage {
@@ -467,7 +467,7 @@ mod tests {
             committish: None,
             resolved: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
             integrity: None,
-            subpath: Some("packages/dep".to_string()),
+            subpath: Some(GitSubpath::Directory("packages/dep".to_string())),
         });
         let graph = LockfileGraph {
             packages: BTreeMap::from([(
@@ -488,7 +488,7 @@ mod tests {
             committish: Some("main".to_string()),
             resolved: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
             integrity: None,
-            subpath: Some("packages/dep".to_string()),
+            subpath: Some(GitSubpath::Directory("packages/dep".to_string())),
         });
         let index = LockedIndex::new(Some(&graph));
 

@@ -27,9 +27,9 @@ pub use io::{
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
 pub use merge::{MergeReport, merge_branch_lockfiles};
 pub use source::{
-    GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
-    git_remote_urls, names_git_subpath, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball,
-    resolve_dep_edge, shared_local_dep_path,
+    GitPackageRoot, GitSource, GitSubpath, HostedGit, HostedGitHost, LocalSource,
+    RemoteTarballSource, git_commits_match, git_remote_urls, names_git_subpath, parse_git_spec,
+    parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge, shared_local_dep_path,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";

@@ -3,7 +3,7 @@ use super::dep_path::{
     version_to_dep_path,
 };
 use super::format::to_pnpm_yaml;
-use crate::{DepType, Error, LocalSource, LockfileGraph, link_from_importer};
+use crate::{DepType, Error, GitSubpath, LocalSource, LockfileGraph, link_from_importer};
 use aube_manifest::PackageJson;
 use aube_util::overrides::OverrideMap;
 use serde::Serialize;
@@ -605,7 +605,11 @@ pub(super) fn build(
                 // the resolution block when a git dep was installed
                 // with a `&path:/<sub>` selector. Keep the same shape
                 // so byte-identical round-trips survive.
-                path: g.subpath.as_ref().map(|s| format!("/{s}")),
+                // pnpm has no `workspace=`, which the key alone records.
+                path: match &g.subpath {
+                    Some(GitSubpath::Directory(directory)) => Some(format!("/{directory}")),
+                    Some(GitSubpath::Workspace { .. }) | None => None,
+                },
                 variants: None,
             }),
             Some(LocalSource::RemoteTarball(t)) => Some(WritableResolution {

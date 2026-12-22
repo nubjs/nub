@@ -322,8 +322,14 @@ const GIT_PREPARE_MAX_DEPTH: u32 = 4;
 /// `ignoreScripts` for itself, so a checkout whose own `.npmrc` turns them
 /// off keeps its `prepare` off, as under pnpm, unless the command line said
 /// `--ignore-scripts=false` ([`LifecycleScripts::nested_flag`]).
+///
+/// `package_dir` is `clone_dir`, or the member of the workspace there that is
+/// being installed: the whole workspace is installed, as Yarn does, since the
+/// member's `workspace:` dependencies are in it, and the member's own scripts
+/// follow.
 pub(super) async fn run_git_dep_prepare(
     clone_dir: &std::path::Path,
+    package_dir: &std::path::Path,
     spec: &str,
     scripts: LifecycleScripts,
     depth: u32,
@@ -360,7 +366,7 @@ pub(super) async fn run_git_dep_prepare(
     opts.cli_flags
         .push(("strictDepBuilds".to_string(), "false".to_string()));
     let spec = spec.to_string();
-    let dir = clone_dir.to_path_buf();
+    let (dir, package_dir) = (clone_dir.to_path_buf(), package_dir.to_path_buf());
     // The outer install waits for these scripts too, on another thread.
     let outer = aube_scripts::CurrentScope::capture();
     tokio::task::spawn_blocking(move || -> miette::Result<()> {
@@ -372,7 +378,7 @@ pub(super) async fn run_git_dep_prepare(
         runtime.block_on(outer.run(async move {
             run(opts).await?;
             // The checkout's own scripts, whatever project's script this run is in.
-            run_prepublish_scripts(scripts.inside_project_script(false), &dir).await
+            run_prepublish_scripts(scripts.inside_project_script(false), &dir, &package_dir).await
         }))
     })
     .await
@@ -475,16 +481,26 @@ fn yarn_spec_is_berry(spec: &str) -> Option<bool> {
     Some(!range.overlaps(&aube_semver::parse_range("<2.0.0-0").ok()?))
 }
 
-/// Run the `prepublish`/`prepack`/`publish` scripts the checkout declares,
-/// in that order, as pnpm does once its nested install is done.
+/// Run the `prepublish`/`prepack`/`publish` scripts the package declares,
+/// in that order, as pnpm does once its nested install is done. `dir` is the
+/// project that install ran in: it says which package manager is its own, and
+/// its commands are on `PATH` after the package's.
 async fn run_prepublish_scripts(
     scripts: LifecycleScripts,
     dir: &std::path::Path,
+    package_dir: &std::path::Path,
 ) -> miette::Result<()> {
-    let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
-        .map_err(miette::Report::new)?;
+    if !scripts.project_hooks() {
+        return Ok(());
+    }
+    let read_manifest = |dir: &std::path::Path| {
+        aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+            .map_err(miette::Report::new)
+    };
+    let manifest = read_manifest(package_dir)?;
     let modules_dir_name = crate::commands::resolve_modules_dir_name_for_cwd(dir);
-    let hooks = runs_pre_post_hooks(dir, &manifest);
+    let own_bins = package_dir.join(&modules_dir_name).join(".bin");
+    let hooks = runs_pre_post_hooks(dir, &read_manifest(dir)?);
     for script in PREPUBLISH_SCRIPTS {
         if !has_script(&manifest, script) {
             continue;
@@ -499,14 +515,18 @@ async fn run_prepublish_scripts(
             vec![script.to_string()]
         };
         for stage in stages.iter().filter(|stage| has_script(&manifest, stage)) {
-            super::lifecycle::run_root_lifecycle_script(
-                scripts,
+            aube_scripts::run_script(
+                package_dir,
                 dir,
                 &modules_dir_name,
                 &manifest,
                 stage,
+                &manifest.scripts[stage],
+                &[&own_bins],
+                None,
             )
-            .await?;
+            .await
+            .wrap_err_with(|| format!("{stage} script failed"))?;
         }
     }
     Ok(())

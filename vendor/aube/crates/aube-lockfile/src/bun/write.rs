@@ -389,9 +389,9 @@ pub fn write(
             // ident tail via `pkg.version`, while a fresh resolve carries the
             // real semver there and the ident is rebuilt from the git source.
             //
-            // bun can't install a directory inside a repository, so the ident
-            // and tag then carry the directory: bun reports that it can't
-            // find such a commit, instead of installing the repository root.
+            // bun can't install a package inside a repository, so the ident
+            // and tag then carry its subpath: bun reports that it can't find
+            // such a commit, instead of installing the repository root.
             let version_is_git_ident = pkg.version.starts_with("github:")
                 || pkg.version.starts_with("git+")
                 || pkg.version.starts_with("git://")
@@ -403,10 +403,10 @@ pub fn write(
             };
             let github = crate::parse_hosted_git(&git.url)
                 .filter(|hosted| hosted.host == crate::HostedGitHost::GitHub);
-            let directory = git
+            let subpath = git
                 .subpath
-                .as_deref()
-                .map(|subpath| format!("&{}", crate::source::subpath_fragment(subpath)))
+                .as_ref()
+                .map(|subpath| format!("&{}", subpath.fragment()))
                 .unwrap_or_default();
             let ident_tail = if version_is_git_ident && git.subpath.is_none() {
                 pkg.version.clone()
@@ -417,10 +417,10 @@ pub fn write(
                 // materializes nothing). Non-sha committishes pass through.
                 let is_sha = commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit());
                 let short = if is_sha { &commit[..7] } else { commit };
-                format!("github:{}/{}#{short}{directory}", github.owner, github.repo)
+                format!("github:{}/{}#{short}{subpath}", github.owner, github.repo)
             } else {
                 let url = git.url.strip_prefix("git+").unwrap_or(&git.url);
-                format!("git+{url}#{commit}{directory}")
+                format!("git+{url}#{commit}{subpath}")
             };
             // bun requires the tag, which names what it fetches: the root
             // folder of a GitHub archive (`vercel-ms-1c6264b`), and otherwise

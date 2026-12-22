@@ -16,6 +16,7 @@ include = ["src/**/*.rs"]
 # usage. Same situation as aube-scripts and aube-store.
 aube-codes = { workspace = true }
 aube-manifest = { workspace = true }
+aube-util = { workspace = true }
 glob = { workspace = true }
 miette = { workspace = true }
 # Lexical relative-path computation. Used to render parent-relative

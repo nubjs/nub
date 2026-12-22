@@ -1,4 +1,4 @@
-use crate::{GitSource, LocalSource, RemoteTarballSource};
+use crate::{GitSource, GitSubpath, LocalSource, RemoteTarballSource};
 use aube_manifest::BundledDependencies;
 use aube_util::overrides::OverrideMap;
 use serde::Deserialize;
@@ -386,7 +386,7 @@ pub(super) struct Resolution {
     /// (>= v9.x) emits this on the resolution block in addition to
     /// encoding it in the snapshot key.
     #[serde(default, deserialize_with = "deserialize_subpath")]
-    pub(super) path: Option<String>,
+    pub(super) path: Option<GitSubpath>,
     /// pnpm 10.14+ `type: variations` resolution (runtime pins like
     /// `node@runtime:24.4.1`): one downloadable artifact per platform.
     /// `None` for every ordinary package resolution.
@@ -443,7 +443,7 @@ pub(super) enum RawBinSpec {
 /// `..`/`.`/empty-component guard as the in-URL parser so a crafted
 /// lockfile cannot direct the resolver to read a `package.json`
 /// outside the clone dir.
-pub(super) fn deserialize_subpath<'de, D>(de: D) -> Result<Option<String>, D::Error>
+pub(super) fn deserialize_subpath<'de, D>(de: D) -> Result<Option<GitSubpath>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -457,7 +457,7 @@ where
         {
             None
         } else {
-            Some(trimmed.to_string())
+            Some(GitSubpath::Directory(trimmed.to_string()))
         }
     }))
 }

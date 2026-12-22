@@ -3,8 +3,8 @@ use super::{
     parse, parse_with_options, write,
 };
 use crate::{
-    CatalogEntry, DepType, DirectDep, GitSource, LocalSource, LockedPackage, LockfileGraph,
-    ParseOptions,
+    CatalogEntry, DepType, DirectDep, GitSource, GitSubpath, LocalSource, LockedPackage,
+    LockfileGraph, ParseOptions,
 };
 use aube_manifest::PackageJson;
 use aube_util::overrides::OverrideMap;
@@ -1483,7 +1483,8 @@ snapshots:
 /// pnpm records a directory of a hosted repository as the repository's archive
 /// plus a path, which some versions leave out of the resolution but never out of
 /// the key. A package declared under another name is recorded under its own
-/// (`version: ui@<archive>`).
+/// (`version: ui@<archive>`). A package Yarn's `workspace=` names is Nub's to
+/// record, by that name.
 #[test]
 fn a_git_directory_is_read_from_the_key_that_names_it() {
     const SHA: &str = "78e559baa908942097330f7967dfbf623ebc2529";
@@ -1512,8 +1513,15 @@ importers:
       ui:
         specifier: github:org/mono#path:/packages/ui
         version: https://codeload.github.com/org/mono/tar.gz/SHA#path:/packages/ui(react@18.2.0)
+      workspace:
+        specifier: github:org/mono#workspace=@org/ui
+        version: '@org/ui@https://github.com/org/mono.git#SHA&workspace=@org/ui'
 
 packages:
+
+  '@org/ui@https://github.com/org/mono.git#SHA&workspace=@org/ui':
+    resolution: {commit: SHA, gitHosted: true, repo: https://github.com/org/mono.git, type: git}
+    version: 6.0.0
 
   cli@git+ssh://git@git.example.com/org/tools.git#SHA&path:/cli:
     resolution: {commit: SHA, repo: ssh://git@git.example.com/org/tools.git, type: git}
@@ -1544,6 +1552,8 @@ packages:
       react: '*'
 
 snapshots:
+
+  '@org/ui@https://github.com/org/mono.git#SHA&workspace=@org/ui': {}
 
   cli@git+ssh://git@git.example.com/org/tools.git#SHA&path:/cli: {}
 
@@ -1592,38 +1602,47 @@ snapshots:
             &graph.packages[&crate::resolve_dep_edge(name, &host.dependencies[name], is_key)
                 .unwrap_or_else(|| panic!("host's {name} edge must land on a package: {path:?}"))]
         };
+        let in_directory = |path: &str| GitSubpath::Directory(path.to_string());
         for (pkg, repo, subpath) in [
             (
                 direct("aliased"),
                 "https://github.com/org/mono.git",
-                "nested",
+                in_directory("nested"),
             ),
             (
                 direct("cloned"),
                 "ssh://git@git.example.com/org/tools.git",
-                "cli",
+                in_directory("cli"),
             ),
-            (ui, "https://github.com/org/mono.git", "packages/ui"),
+            (
+                ui,
+                "https://github.com/org/mono.git",
+                in_directory("packages/ui"),
+            ),
             (
                 transitive("nested"),
                 "https://github.com/org/mono.git",
-                "nested",
+                in_directory("nested"),
             ),
             (
                 transitive("lab"),
                 "https://gitlab.com/org/mono.git",
-                "packages/lab",
+                in_directory("packages/lab"),
+            ),
+            (
+                direct("workspace"),
+                "https://github.com/org/mono.git",
+                GitSubpath::Workspace {
+                    name: "@org/ui".to_string(),
+                    directory: None,
+                },
             ),
         ] {
             let Some(LocalSource::Git(git)) = &pkg.local_source else {
                 panic!("{} must be a git source: {:?}", pkg.name, pkg.local_source);
             };
             assert_eq!(
-                (
-                    git.url.as_str(),
-                    git.resolved.as_str(),
-                    git.subpath.as_deref()
-                ),
+                (git.url.as_str(), git.resolved.as_str(), git.subpath.clone()),
                 (repo, SHA, Some(subpath)),
                 "{path:?}"
             );
@@ -1735,12 +1754,15 @@ snapshots:
             git("cli"),
             (
                 "78e559baa908942097330f7967dfbf623ebc2529".to_string(),
-                "(dev)/cli".to_string()
+                GitSubpath::Directory("(dev)/cli".to_string())
             )
         );
         assert_eq!(
             git("kit"),
-            ("78e559b".to_string(), "apps/(web)/kit".to_string())
+            (
+                "78e559b".to_string(),
+                GitSubpath::Directory("apps/(web)/kit".to_string())
+            )
         );
         assert_eq!(direct("kit").dependencies["react"], "18.2.0", "{path:?}");
         let is_key = |key: &str| graph.packages.contains_key(key);
@@ -1765,6 +1787,7 @@ proptest::proptest! {
         proptest::prop_assume!(segments.iter().all(|s| s != "." && s != ".."));
         let subpath = segments.join("/");
         proptest::prop_assume!(!subpath.ends_with(')'));
+        let want = Some(GitSubpath::Directory(subpath.clone()));
         let archive = "https://codeload.github.com/org/mono/tar.gz/78e559baa908942097330f7967dfbf623ebc2529";
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
@@ -1796,7 +1819,7 @@ snapshots:
         let graph = parse(file.path()).unwrap();
         let ui = &graph.packages[&graph.importers["."][0].dep_path];
         proptest::prop_assert!(
-            matches!(&ui.local_source, Some(LocalSource::Git(git)) if git.subpath.as_ref() == Some(&subpath)),
+            matches!(&ui.local_source, Some(LocalSource::Git(git)) if git.subpath == want),
             "{subpath:?} read as {:?}",
             ui.local_source
         );

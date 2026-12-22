@@ -1237,9 +1237,10 @@ fn path_without_cp(sbx: &Sandbox) -> std::ffi::OsString {
 /// A local git repo holding `files`, committed once, as a `git+file:` URL.
 fn git_repo(sbx: &Sandbox, files: &[(&str, &str)]) -> String {
     let repo = sbx.home.join("prep-repo");
-    fs::create_dir_all(&repo).unwrap();
     for (path, contents) in files {
-        fs::write(repo.join(path), contents).unwrap();
+        let path = repo.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
     }
     for args in [
         &["init", "-q"][..],
@@ -1399,6 +1400,55 @@ fn git_dep_prepack_runs_with_its_hooks_when_main_is_missing() {
             .unwrap_or_default(),
         "module.exports = 9;\n",
         "postprepack built the entry point before the package was packed"
+    );
+}
+
+/// A package Yarn's `#workspace=<name>` picks out of a repository is built in
+/// its workspace, so it can be built with another member's command.
+#[test]
+fn git_dep_workspace_member_builds_with_its_siblings() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo(
+        &sbx,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "mono", "private": true, "workspaces": ["packages/*"] }"#,
+            ),
+            (
+                "packages/ui/package.json",
+                r#"{
+                    "name": "ui",
+                    "version": "1.0.0",
+                    "main": "dist/index.js",
+                    "files": ["dist"],
+                    "scripts": { "prepack": "build-package" },
+                    "devDependencies": { "builder": "workspace:*" }
+                }"#,
+            ),
+            (
+                "packages/builder/package.json",
+                r#"{ "name": "builder", "version": "1.0.0", "bin": { "build-package": "build.js" } }"#,
+            ),
+            (
+                "packages/builder/build.js",
+                "#!/usr/bin/env node\n\
+                 require('fs').mkdirSync('dist', { recursive: true });\n\
+                 require('fs').writeFileSync('dist/index.js', 'module.exports = 7;\\n');\n",
+            ),
+        ],
+    );
+    sbx.write_manifest(&format!(
+        r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ "ui": "{url}#workspace=ui" }},
+             "pnpm": {{ "allowBuilds": {{ "ui@{url}": true }} }} }}"#
+    ));
+
+    sbx.cmd().arg("install").assert().success();
+    assert_eq!(
+        fs::read_to_string(sbx.project.join("node_modules/ui/dist/index.js")).unwrap_or_default(),
+        "module.exports = 7;\n",
+        "the sibling's command built the package before it was packed"
     );
 }
 

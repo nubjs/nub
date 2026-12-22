@@ -1,5 +1,8 @@
 use crate::{Error, ResolveTask};
-use aube_lockfile::{GitSource, LocalSource, LockedPackage, git_commits_match, git_remote_urls};
+use aube_lockfile::{
+    GitPackageRoot, GitSource, GitSubpath, LocalSource, LockedPackage, git_commits_match,
+    git_remote_urls,
+};
 use aube_registry::client::RegistryClient;
 use aube_util::path::{normalize_dep_path, normalize_lexical};
 use std::collections::BTreeMap;
@@ -456,7 +459,7 @@ pub(crate) fn should_block_exotic_subdep(
 /// dependency. pnpm records a github / gitlab / bitbucket dep pinned to
 /// a 40-char commit SHA as a **codeload tarball** (`RemoteTarball`) —
 /// not a `git` resolution — whenever a flat HTTPS archive URL exists
-/// (`codeload_url`) and there's no `&path:` subdir selector. aube
+/// (`codeload_url`) and the package is the repository root. aube
 /// already *fetches* that tarball; emitting it as `RemoteTarball` makes
 /// the written lockfile match pnpm (codeload key + `version:` +
 /// `resolution: {tarball, gitHosted}`) instead of the divergent
@@ -464,17 +467,17 @@ pub(crate) fn should_block_exotic_subdep(
 ///
 /// Falls back to `Git` for: non-hosted or `git+ssh://` sources (no
 /// codeload URL — pnpm keeps those as `type: git` too), branch/tag refs
-/// that never pinned to a SHA, and `&path:` subpath selectors (a flat
-/// tarball can't address a repo subdirectory).
+/// that never pinned to a SHA, and `&path:` / `&workspace=` selectors (a
+/// flat tarball can't address a package inside the repository).
 fn hosted_git_local_source(
     original_url: String,
     committish: Option<String>,
     resolved: String,
-    subpath: Option<String>,
+    subpath: Option<GitSubpath>,
     integrity: Option<String>,
     codeload_url: Option<&str>,
 ) -> LocalSource {
-    match (subpath.as_deref(), codeload_url) {
+    match (&subpath, codeload_url) {
         (None, Some(codeload)) => LocalSource::RemoteTarball(aube_lockfile::RemoteTarballSource {
             url: codeload.to_string(),
             integrity: integrity.unwrap_or_default(),
@@ -490,36 +493,28 @@ fn hosted_git_local_source(
     }
 }
 
+/// The manifest of the package `git` names in `checkout`, which `location`
+/// describes in errors.
 fn read_git_package_manifest(
     name: &str,
-    pkg_root: &Path,
+    git: &GitSource,
+    checkout: &Path,
     location: &str,
-    subpath: Option<&str>,
 ) -> Result<LocalManifest, Error> {
-    let where_ = subpath.map(|s| format!(" at /{s}")).unwrap_or_default();
-    let meta = std::fs::metadata(pkg_root).map_err(|e| {
-        Error::Registry(
-            name.to_string(),
-            format!("stat git package root in {location}{where_}: {e}"),
-        )
-    })?;
-    if !meta.is_dir() {
-        return Err(Error::Registry(
-            name.to_string(),
-            format!(
-                "git package root in {location}{where_} is not a directory: {}",
-                pkg_root.display()
-            ),
-        ));
-    }
-
-    let manifest_path = pkg_root.join("package.json");
+    let error = |detail: String| Error::Registry(name.to_string(), detail);
+    let GitPackageRoot {
+        directory,
+        workspace,
+    } = git
+        .package_root(checkout)
+        .map_err(|e| error(format!("{location}: {e}")))?;
+    let manifest_path = directory.join("package.json");
     let manifest_bytes = match std::fs::read(&manifest_path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::debug!(
                 package = name,
-                root = %pkg_root.display(),
+                root = %directory.display(),
                 "git dependency has no package.json; resolving as version 0.0.0 with no dependencies",
             );
             return Ok(LocalManifest {
@@ -528,18 +523,67 @@ fn read_git_package_manifest(
             });
         }
         Err(e) => {
-            return Err(Error::Registry(
-                name.to_string(),
-                format!("read package.json in {location}{where_}: {e}"),
-            ));
+            return Err(error(format!(
+                "read {} from {location}: {e}",
+                manifest_path.display()
+            )));
         }
     };
-    LocalManifest::parse(&manifest_bytes).map_err(|e| {
-        Error::Registry(
-            name.to_string(),
-            format!("parse package.json in {location}{where_}: {e}"),
-        )
-    })
+    let mut manifest = LocalManifest::parse(&manifest_bytes).map_err(|e| {
+        error(format!(
+            "parse {} from {location}: {e}",
+            manifest_path.display()
+        ))
+    })?;
+    if let Some(workspace) = workspace {
+        export_workspace_dependencies(&mut manifest, &workspace, &directory)
+            .map_err(|e| error(format!("{} from {location}: {e}", manifest_path.display())))?;
+    }
+    Ok(manifest)
+}
+
+/// Turn a workspace member's `workspace:` dependencies into the ranges it
+/// would publish, as Yarn does when it packs the member out of the checkout.
+/// Left alone they would be looked up in the user's own workspace, whose
+/// members have nothing to do with the repository's. Its `catalog:` ones would
+/// go to the user's catalogs the same way; the repository's aren't read, so
+/// they are refused.
+fn export_workspace_dependencies(
+    manifest: &mut LocalManifest,
+    workspace: &Path,
+    pkg_root: &Path,
+) -> Result<(), String> {
+    let mut members = None;
+    for (deps, peer) in [
+        (&mut manifest.dependencies, false),
+        (&mut manifest.optional_dependencies, false),
+        (&mut manifest.peer_dependencies, true),
+    ] {
+        for (key, spec) in deps {
+            if aube_util::pkg::is_catalog_spec(spec) {
+                return Err(format!(
+                    "dependency `{key}: {spec}` takes its version from the repository's own catalog, which a git dependency can't use"
+                ));
+            }
+            if !aube_workspace::carries_workspace_protocol(spec, peer) {
+                continue;
+            }
+            let members = match &members {
+                Some(members) => members,
+                None => members.insert(
+                    aube_workspace::WorkspaceMembers::discover(
+                        workspace,
+                        aube_workspace::WorkspaceDiscoveryOptions::confined_to_root(),
+                    )
+                    .map_err(|e| e.to_string())?,
+                ),
+            };
+            *spec = members
+                .export_spec(pkg_root, key, spec, peer)
+                .map_err(|e| format!("dependency `{key}: {spec}`: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// The commit for a `#semver:<range>` git spec, as pnpm's git resolver picks
@@ -728,16 +772,7 @@ pub(crate) async fn resolve_git_source(
             &resolved_sha,
             git.integrity.as_deref(),
         );
-        let pkg_root = match &subpath {
-            Some(sub) => clone_dir.join(sub),
-            None => clone_dir.clone(),
-        };
-        let manifest = read_git_package_manifest(
-            name,
-            &pkg_root,
-            "cached codeload extract",
-            subpath.as_deref(),
-        )?;
+        let manifest = read_git_package_manifest(name, git, &clone_dir, "cached codeload extract")?;
         return Ok((
             hosted_git_local_source(
                 original_url,
@@ -759,8 +794,7 @@ pub(crate) async fn resolve_git_source(
         match c.fetch_tarball_bytes(url_to_fetch).await {
             Ok(bytes) => {
                 // Extract into the commit-keyed cache and read the
-                // (possibly subpath-scoped) `package.json` like the
-                // clone path does. Return the original lockfile URL
+                // package's `package.json` like the clone path does. Return the original lockfile URL
                 // in `LocalSource::Git.url` for cross-tool round-trip.
                 let bytes_vec = bytes.to_vec();
                 if let Some(pinned) = &git.integrity {
@@ -774,7 +808,7 @@ pub(crate) async fn resolve_git_source(
                 let url_for_extract = original_url.clone();
                 let sha_for_extract = resolved_sha.clone();
                 let integrity_for_extract = integrity.clone();
-                let subpath_for_extract = subpath.clone();
+                let git_for_extract = git.clone();
                 let name_for_extract = name.to_string();
                 let extracted = tokio::task::spawn_blocking(move || -> Result<_, Error> {
                     let (clone_dir, resolved) = aube_store::extract_codeload_tarball(
@@ -784,15 +818,11 @@ pub(crate) async fn resolve_git_source(
                         Some(&integrity_for_extract),
                     )
                     .map_err(|e| Error::Registry(name_for_extract.clone(), e.to_string()))?;
-                    let pkg_root = match &subpath_for_extract {
-                        Some(sub) => clone_dir.join(sub),
-                        None => clone_dir.clone(),
-                    };
                     let manifest = read_git_package_manifest(
                         &name_for_extract,
-                        &pkg_root,
+                        &git_for_extract,
+                        &clone_dir,
                         "codeload extract",
-                        subpath_for_extract.as_deref(),
                     )?;
                     Ok((resolved, manifest))
                 })
@@ -849,29 +879,21 @@ pub(crate) async fn resolve_git_source(
     // dance the original implementation used.
     let original_url_for_lockfile = original_url.clone();
     let resolved_sha_for_clone = resolved_sha.clone();
-    let subpath_for_clone = subpath.clone();
+    let git_for_clone = git.clone();
     let name_for_clone = name.to_string();
     let (local, manifest) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
         let (clone_dir, resolved) =
             aube_store::git_shallow_clone(&remotes, &resolved_sha_for_clone, shallow)
                 .map_err(|e| Error::Registry(name_for_clone.clone(), e.to_string()))?;
-        let pkg_root = match &subpath_for_clone {
-            Some(sub) => clone_dir.join(sub),
-            None => clone_dir.clone(),
-        };
-        let manifest = read_git_package_manifest(
-            &name_for_clone,
-            &pkg_root,
-            "clone",
-            subpath_for_clone.as_deref(),
-        )?;
+        let manifest =
+            read_git_package_manifest(&name_for_clone, &git_for_clone, &clone_dir, "clone")?;
         Ok((
             LocalSource::Git(aube_lockfile::GitSource {
                 url: original_url_for_lockfile,
                 committish,
                 resolved,
                 integrity: None,
-                subpath: subpath_for_clone,
+                subpath: git_for_clone.subpath,
             }),
             manifest,
         ))
@@ -1019,7 +1041,7 @@ mod source_match_tests {
                 committish: None,
                 resolved: sha.to_string(),
                 integrity: None,
-                subpath: subpath.map(str::to_string),
+                subpath: subpath.map(|path| GitSubpath::Directory(path.to_string())),
             })
         };
         let cloned = git("git+ssh://git@github.com/acme/child.git", None);
@@ -1335,18 +1357,19 @@ mod hosted_git_local_source_tests {
         // A flat tarball can't address a repo subdirectory, so pnpm keeps
         // `&path:` deps as `type: git`. We must too.
         let codeload = format!("https://codeload.github.com/acme/mono/tar.gz/{SHA}");
+        let leaf = GitSubpath::Directory("packages/leaf".to_string());
         let src = hosted_git_local_source(
             "git+ssh://git@github.com/acme/mono.git".to_string(),
             Some(SHA.to_string()),
             SHA.to_string(),
-            Some("packages/leaf".to_string()),
+            Some(leaf.clone()),
             Some("sha512-x".to_string()),
             Some(codeload.as_str()),
         );
         match src {
             LocalSource::Git(g) => {
                 assert_eq!(g.resolved, SHA);
-                assert_eq!(g.subpath.as_deref(), Some("packages/leaf"));
+                assert_eq!(g.subpath, Some(leaf));
             }
             other => panic!("expected Git with subpath, got {other:?}"),
         }
@@ -1378,12 +1401,27 @@ mod hosted_git_local_source_tests {
 mod git_package_manifest_tests {
     use super::*;
 
+    /// The manifest of the package `github:org/mono#<fragment>` names in `checkout`.
+    fn read(checkout: &Path, fragment: &str) -> Result<LocalManifest, Error> {
+        let spec = format!("github:org/mono#{fragment}");
+        let Some(LocalSource::Git(git)) = LocalSource::parse(&spec, Path::new("")) else {
+            panic!("{spec} must be a git source");
+        };
+        read_git_package_manifest("dep", &git, checkout, "clone")
+    }
+
+    fn write(checkout: &Path, path: &str, json: serde_json::Value) {
+        let path = checkout.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, json.to_string()).unwrap();
+    }
+
     #[test]
     fn missing_git_package_json_defaults_to_empty_manifest() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("schema.json"), "{}").unwrap();
 
-        let manifest = read_git_package_manifest("asset-only", temp.path(), "clone", None).unwrap();
+        let manifest = read(temp.path(), "main").unwrap();
 
         assert_eq!(manifest.version, "0.0.0");
         assert!(manifest.dependencies.is_empty());
@@ -1394,32 +1432,95 @@ mod git_package_manifest_tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join("package.json"), "{").unwrap();
 
-        let err = read_git_package_manifest("broken", temp.path(), "clone", None).unwrap_err();
+        let err = read(temp.path(), "main").unwrap_err().to_string();
 
-        assert!(
-            err.to_string().contains("parse package.json in clone"),
-            "{err}"
-        );
+        assert!(err.contains("package.json from clone"), "{err}");
     }
 
     #[test]
-    fn missing_git_subpath_still_errors() {
+    fn a_package_the_repository_does_not_have_errors() {
         let temp = tempfile::tempdir().unwrap();
-        let missing = temp.path().join("packages/missing");
-
-        let err = read_git_package_manifest(
-            "missing-subpath",
-            &missing,
-            "clone",
-            Some("packages/missing"),
-        )
-        .unwrap_err();
-
-        assert!(
-            err.to_string()
-                .contains("stat git package root in clone at /packages/missing"),
-            "{err}"
+        write(
+            temp.path(),
+            "package.json",
+            serde_json::json!({ "name": "mono" }),
         );
+
+        for (fragment, want) in [
+            ("path:/packages/missing", "directory `packages/missing`"),
+            ("workspace=missing", "no workspace named `missing`"),
+        ] {
+            let err = read(temp.path(), fragment).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}");
+        }
+    }
+
+    /// A member picked by name depends on its siblings by the versions the
+    /// checkout has, as Yarn packs it. One picked by directory is read as
+    /// written, as pnpm reads it.
+    #[test]
+    fn a_workspace_member_depends_on_its_siblings_versions() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkout = &temp.path().join("mono");
+        write(
+            checkout,
+            "package.json",
+            serde_json::json!({ "name": "mono", "version": "9.0.0", "workspaces": ["packages/*"] }),
+        );
+        write(
+            checkout,
+            "packages/ui/package.json",
+            serde_json::json!({
+                "name": "@org/ui",
+                "version": "1.0.0",
+                "dependencies": { "@org/core": "workspace:^", "react": "^19.0.0" },
+                "optionalDependencies": {
+                    "alias": "workspace:@org/core@*",
+                    "by-path": "workspace:../core"
+                },
+                "peerDependencies": { "@org/theme": "^2.0.0 || workspace:>=" }
+            }),
+        );
+        for (name, version) in [("core", "2.3.4"), ("theme", "3.0.0")] {
+            write(
+                checkout,
+                &format!("packages/{name}/package.json"),
+                serde_json::json!({ "name": format!("@org/{name}"), "version": version }),
+            );
+        }
+
+        let ui = read(checkout, "workspace=@org/ui").unwrap();
+        assert_eq!(ui.version, "1.0.0");
+        assert_eq!(ui.dependencies["@org/core"], "^2.3.4");
+        assert_eq!(ui.dependencies["react"], "^19.0.0");
+        assert_eq!(ui.optional_dependencies["alias"], "npm:@org/core@2.3.4");
+        assert_eq!(ui.optional_dependencies["by-path"], "npm:@org/core@2.3.4");
+        assert_eq!(ui.peer_dependencies["@org/theme"], "^2.0.0 || >=3.0.0");
+
+        let ui = read(checkout, "path:/packages/ui").unwrap();
+        assert_eq!(ui.dependencies["@org/core"], "workspace:^");
+
+        write(
+            temp.path(),
+            "outside/package.json",
+            serde_json::json!({ "name": "outside", "version": "1.0.0" }),
+        );
+        for (spec, reason) in [
+            ("catalog:", "the repository's own catalog"),
+            ("workspace:../../../outside", "is outside the workspace"),
+        ] {
+            write(
+                checkout,
+                "packages/refused/package.json",
+                serde_json::json!({ "name": "refused", "dependencies": { "dep": spec } }),
+            );
+            let err = read(checkout, "workspace=refused").unwrap_err().to_string();
+            assert!(err.contains(spec) && err.contains(reason), "{err}");
+        }
+
+        std::fs::remove_dir_all(checkout.join("packages/core")).unwrap();
+        let err = read(checkout, "workspace=@org/ui").unwrap_err().to_string();
+        assert!(err.contains("`@org/core: workspace:^`"), "{err}");
     }
 }
 

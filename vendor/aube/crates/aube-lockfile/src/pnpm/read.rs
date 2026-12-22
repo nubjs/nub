@@ -7,7 +7,7 @@ use super::raw::{
     RawBinSpec, RawDepSpec, RawPackageInfo, RawPnpmLockfile, RawRuntimeVariant,
     local_source_from_resolution, parse_raw_lockfile,
 };
-use crate::source::{parse_git_fragment, parse_hosted_git_archive, subpath_fragment};
+use crate::source::{directory_fragment, parse_git_fragment, parse_hosted_git_archive};
 use crate::{
     CatalogEntry, DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph,
     ParseOptions, PeerDepMeta, RuntimePin, RuntimeTarget, RuntimeVariant, git_commits_match,
@@ -129,14 +129,14 @@ fn strip_patch_hash_markers(raw: &mut RawPnpmLockfile) {
     });
 }
 
-/// Read a directory inside a git repository from the key that names it.
+/// Read a package inside a git repository from the key that names it.
 ///
 /// pnpm records a directory of a hosted repository as the repository's archive
 /// narrowed by a path, `<archive>#path:/sub`, where the graph keeps
 /// `<repo>#<commit>&path:/sub`, the spelling the writer emits. Read as a plain
 /// tarball it would install the repository's root. The key decides because
 /// pnpm before pnpm/pnpm#12344 could leave `path:` out of the `resolution:`
-/// beside it.
+/// beside it, and only the key has Nub's `workspace=<name>`.
 fn read_git_directories(raw: &mut RawPnpmLockfile) {
     respell_dep_paths(raw, respell_git_directory);
     for (key, package) in &mut raw.packages {
@@ -175,12 +175,9 @@ fn respell_git_directory(spelling: &str) -> Option<String> {
             }
         };
         // pnpm writes the directory as it is, so it is encoded to be parsed.
-        let subpath = subpath_fragment(subpath.trim_start_matches('/'));
-        let subpath = parse_git_fragment(&subpath).1?;
-        Some(format!(
-            "{repository}#{commit}&{}",
-            subpath_fragment(&subpath)
-        ))
+        let directory = directory_fragment(subpath.trim_start_matches('/'));
+        let subpath = parse_git_fragment(&directory).1?;
+        Some(format!("{repository}#{commit}&{}", subpath.fragment()))
     };
     let respelled = respelled();
     if respelled.is_none() && !peers.contains('#') {

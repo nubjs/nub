@@ -1,3 +1,4 @@
+use aube_lockfile::GitSubpath;
 use miette::miette;
 
 /// Parsed result of a package spec like "lodash@^4" or "my-alias@npm:real-pkg@^2".
@@ -287,21 +288,23 @@ fn split_scoped_alias(spec: &str) -> Option<(&str, &str)> {
 }
 
 /// Build a `ParsedPkgSpec` for a git-form spec. The manifest key is
-/// the user-supplied alias when given, otherwise the repo segment of
-/// the clone URL (e.g. `kevva/is-negative` → `is-negative`). The
+/// the user-supplied alias when given, then the package a Yarn-style
+/// `#workspace=<name>` asks for, otherwise the repo segment of the
+/// clone URL (e.g. `kevva/is-negative` → `is-negative`). The
 /// `range` field carries the verbatim spec so `git_spec` and `range`
 /// agree, and the install pipeline's lockfile reader sees the same
 /// string the user typed.
 fn parse_git_pkg_spec(verbatim: &str, alias: Option<String>) -> miette::Result<ParsedPkgSpec> {
-    let (clone_url, _committish, _subpath) = aube_lockfile::parse_git_spec(verbatim)
+    let (clone_url, _committish, subpath) = aube_lockfile::parse_git_spec(verbatim)
         .ok_or_else(|| miette!("expected git spec, got `{verbatim}`"))?;
     // Only derive a name from the URL when the user didn't supply an
     // alias — a trailing-slash or otherwise pathless URL would
     // otherwise hard-fail even though the alias makes the derivation
     // unnecessary.
-    let name = match &alias {
-        Some(a) => a.clone(),
-        None => repo_name_from_clone_url(&clone_url).ok_or_else(|| {
+    let name = match (&alias, subpath) {
+        (Some(alias), _) => alias.clone(),
+        (None, Some(GitSubpath::Workspace { name, .. })) => name,
+        (None, _) => repo_name_from_clone_url(&clone_url).ok_or_else(|| {
             miette!(
                 "could not derive a package name from git URL `{clone_url}`; \
                  pass an alias (e.g. `my-name@{verbatim}`)"
@@ -656,6 +659,16 @@ mod tests {
         assert_eq!(s.git_spec.as_deref(), Some(spec));
         // Repo segment derived before the `#`/`?` slice, then `.git` stripped.
         assert_eq!(s.name, "repo");
+        assert_eq!(s.range, spec);
+    }
+
+    #[test]
+    fn test_parse_pkg_spec_git_workspace() {
+        // The name of a package inside the repository is the one it is
+        // installed under, not the repository's.
+        let spec = "github:org/mono#workspace=%40org%2Fui&tag=v1";
+        let s = parse_pkg_spec(spec).unwrap();
+        assert_eq!(s.name, "@org/ui");
         assert_eq!(s.range, spec);
     }
 

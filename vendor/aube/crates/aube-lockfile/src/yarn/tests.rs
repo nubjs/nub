@@ -3,7 +3,7 @@ use super::berry::{
 };
 use super::classic::{parse_npm_alias_real_name, parse_spec_name, resolved_sha1_integrity};
 use super::*;
-use crate::{DepType, LocalSource, LockedPackage};
+use crate::{DepType, GitSubpath, LocalSource, LockedPackage};
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -2745,6 +2745,12 @@ fn test_parse_berry_http_and_git_protocols() {
   resolution: "cwd-pkg@https://github.com/user/mono.git#cwd=packages%2Fui&commit=abcdef0123456789abcdef0123456789abcdef01"
   languageName: node
   linkType: hard
+
+"@org/workspace-pkg@https://github.com/user/mono.git#workspace=@org/workspace-pkg":
+  version: 7.0.0
+  resolution: "@org/workspace-pkg@https://github.com/user/mono.git#workspace=%40org%2Fworkspace-pkg&commit=abcdef0123456789abcdef0123456789abcdef01"
+  languageName: node
+  linkType: hard
 "#;
     std::fs::write(tmp.path(), content).unwrap();
     let manifest = make_manifest(&[], &[]);
@@ -2753,7 +2759,7 @@ fn test_parse_berry_http_and_git_protocols() {
     // Every package should be present — none silently
     // skipped as "unrecognized protocol". The `.values()` scan
     // below asserts the `LocalSource` shape for each.
-    assert_eq!(graph.packages.len(), 6);
+    assert_eq!(graph.packages.len(), 7);
     let by_name: BTreeMap<&str, &LockedPackage> = graph
         .packages
         .values()
@@ -2780,25 +2786,36 @@ fn test_parse_berry_http_and_git_protocols() {
     assert!(matches!(&ssh.local_source, Some(LocalSource::Git(_))));
 
     // A subpath Nub's writer recorded after the commit is read back,
-    // through either dispatch arm, and so is Yarn's own `cwd=`.
+    // through either dispatch arm, and so are Yarn's own `cwd=` and
+    // `workspace=`.
+    let directory = |path: &str| GitSubpath::Directory(path.to_string());
     for (name, url, commit, subpath) in [
         (
             "ui-pkg",
             "https://github.com/user/mono.git",
             "abcdef0123456789abcdef0123456789abcdef01",
-            "packages/ui&examples",
+            directory("packages/ui&examples"),
         ),
         (
             "core-pkg",
             "git+ssh://git@github.com/user/mono.git",
             "deadbeef",
-            "packages/core",
+            directory("packages/core"),
         ),
         (
             "cwd-pkg",
             "https://github.com/user/mono.git",
             "abcdef0123456789abcdef0123456789abcdef01",
-            "packages/ui",
+            directory("packages/ui"),
+        ),
+        (
+            "@org/workspace-pkg",
+            "https://github.com/user/mono.git",
+            "abcdef0123456789abcdef0123456789abcdef01",
+            GitSubpath::Workspace {
+                name: "@org/workspace-pkg".to_string(),
+                directory: None,
+            },
         ),
     ] {
         let Some(LocalSource::Git(git)) = &by_name[name].local_source else {
@@ -2806,7 +2823,7 @@ fn test_parse_berry_http_and_git_protocols() {
         };
         assert_eq!(git.url, url, "{name}");
         assert_eq!(git.resolved, commit, "{name}");
-        assert_eq!(git.subpath.as_deref(), Some(subpath), "{name}");
+        assert_eq!(git.subpath, Some(subpath), "{name}");
     }
 }
 
@@ -3478,10 +3495,10 @@ fn test_write_classic_git_dep_uses_declared_descriptor_and_codeload_resolved() {
 
 // Yarn 1 checks out whatever `resolved` names, so a URL declaration pinned by a
 // tag or a branch is recorded with its commit. It has no way to install a
-// directory of the repository, so a declaration that names one is refused: Yarn
-// would install the root under that package's name.
+// package inside the repository, so a declaration that names one is refused:
+// Yarn would install the root under that package's name.
 #[test]
-fn write_classic_pins_a_git_url_to_its_commit_and_refuses_a_directory() {
+fn write_classic_pins_a_git_url_to_its_commit_and_refuses_a_package_inside() {
     let sha = "4ff48cec099f0514c3e9bbca18706c9c21122bfb";
     let write = |declared: &str| {
         let (url, committish, subpath) = crate::parse_git_spec(declared).unwrap();
@@ -3519,12 +3536,19 @@ fn write_classic_pins_a_git_url_to_its_commit_and_refuses_a_directory() {
         "{written}"
     );
 
-    for declared in [
-        "git+https://git.example.com/mono.git#v1&path:/packages/ui",
-        "github:org/mono#v1&path:/packages/ui",
+    for (declared, package) in [
+        (
+            "git+https://git.example.com/mono.git#v1&path:/packages/ui",
+            "`path:/packages/ui`",
+        ),
+        (
+            "github:org/mono#v1&path:/packages/ui",
+            "`path:/packages/ui`",
+        ),
+        ("github:org/mono#workspace=ui&tag=v1", "`workspace=ui`"),
     ] {
         let message = write(declared).unwrap_err().to_string();
-        assert!(message.contains("`packages/ui`"), "{message}");
+        assert!(message.contains(package), "{message}");
     }
 }
 
@@ -3944,21 +3968,23 @@ fn classic_git_deps_read_back_as_resolvable_git_sources() {
             panic!("{name} must be a git source, got {:?}", by_name[name]);
         };
         assert_eq!(git.resolved, "1c6264b795492e8fdecbc82cb8802fcfbfc08d26");
-        assert_eq!(git.subpath.as_deref(), Some("packages/ui"), "{name}");
+        let ui = GitSubpath::Directory("packages/ui".to_string());
+        assert_eq!(git.subpath, Some(ui), "{name}");
     }
 
     // Yarn merges them into one entry with the root of the repository.
-    let merged: Vec<Option<&str>> = graph
+    let merged: Vec<Option<GitSubpath>> = graph
         .packages
         .values()
         .filter(|pkg| pkg.name == "merged")
         .map(|pkg| match &pkg.local_source {
-            Some(LocalSource::Git(git)) => git.subpath.as_deref(),
+            Some(LocalSource::Git(git)) => git.subpath.clone(),
             _ => None,
         })
         .collect();
     assert_eq!(merged.len(), 2, "{merged:?}");
-    assert!(merged.contains(&None) && merged.contains(&Some("packages/merged")));
+    let directory = GitSubpath::Directory("packages/merged".to_string());
+    assert!(merged.contains(&None) && merged.contains(&Some(directory)));
 
     // Both direct deps resolve (their manifest range matches the block spec key).
     for dep in ["ms", "is-number"] {

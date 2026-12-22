@@ -358,6 +358,7 @@ dependencies = [
  "aube-semver",
  "aube-store",
  "aube-util",
+ "aube-workspace",
  "base64 0.23.1",
  "flate2",
  "miette",
@@ -496,6 +497,7 @@ version = "2.2.9"
 dependencies = [
  "aube-codes",
  "aube-manifest",
+ "aube-util",
  "glob",
  "miette",
  "pathdiff",
