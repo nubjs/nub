@@ -28,9 +28,9 @@ use git::{
 };
 pub use index::{PackageIndex, StoredFile, index_content_fingerprint};
 pub use integrity::{
-    SHA512_INTEGRITY_PREFIX, integrity_to_hex, sha512_integrity, sha512_integrity_from_digest,
-    shasum_to_sri, validate_and_encode_name, validate_pkg_content, validate_version,
-    verify_integrity, verify_precomputed_sha512,
+    SHA512_INTEGRITY_PREFIX, integrity_to_hex, local_archive_matches, sha512_integrity,
+    sha512_integrity_from_digest, shasum_to_sri, validate_and_encode_name, validate_pkg_content,
+    validate_version, verify_integrity, verify_precomputed_sha512,
 };
 pub(crate) use phantom_hook::run_extract_hook;
 pub use phantom_hook::set_extract_hook;

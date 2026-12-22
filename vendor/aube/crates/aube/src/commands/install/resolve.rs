@@ -230,7 +230,13 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                     && matches!(g.check_catalogs_drift(workspace_catalogs), DriftStatus::Fresh)
                     && matches!(g.check_required_entries(k), DriftStatus::Fresh)
                     && matches!(
-                        local_package_drift(g, k, &local_project, false),
+                        local_package_drift(
+                            g,
+                            k,
+                            &local_project,
+                            &aube_resolver::LocalArchives::read(g, cwd),
+                            false
+                        ),
                         DriftStatus::Fresh
                     )
                     && config_drift.is_none()
@@ -482,9 +488,16 @@ pub(super) struct SelectLockfileInput<'a> {
     /// Fold each workspace member's own lockfile into the parsed graph
     /// (`sharedWorkspaceLockfile=false`).
     pub member_lockfiles: bool,
+    /// The part of a graph this install links (`--prod`, `--dev`, `--filter`,
+    /// a root-only workspace install), or `None` when it links all of it.
+    pub install_selection: &'a InstallSelection<'a>,
     /// See [`LocalDriftProject::read_manifest`].
     pub read_manifest: &'a (dyn Fn(&Path) -> Option<aube_manifest::PackageJson> + Sync),
 }
+
+/// See [`SelectLockfileInput::install_selection`].
+pub(super) type InstallSelection<'a> =
+    dyn Fn(&LockfileGraph) -> miette::Result<Option<LockfileGraph>> + 'a;
 
 /// packageExtensions drift, gated on the embedder posture. Returns `Fresh`
 /// when the embedder doesn't enforce the checksum (standalone aube), so the
@@ -594,11 +607,13 @@ pub(super) struct LocalDriftProject<'a> {
 /// `bun.lock`, whose checksum bun itself enforces; bun keeps the recorded entry
 /// when only a manifest changes. `npm ci` installs a rebuilt tarball without a
 /// word, so under `package-lock.json` only a plain install updates its
-/// checksum. nub does not write classic `yarn.lock`.
+/// checksum. nub does not write classic `yarn.lock`. `archives` is the one
+/// reading of the `file:` tarballs every verdict on this graph shares.
 fn local_package_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
     project: &LocalDriftProject<'_>,
+    archives: &aube_resolver::LocalArchives,
     frozen: bool,
 ) -> DriftStatus {
     let LocalDriftProject {
@@ -619,7 +634,7 @@ fn local_package_drift(
         return DriftStatus::Fresh;
     }
     if !(npm && frozen)
-        && let Some(reason) = aube_resolver::local_archive_drift(graph, cwd, frozen)
+        && let Some(reason) = archives.drift(frozen)
     {
         return DriftStatus::Stale { reason };
     }
@@ -661,18 +676,51 @@ fn local_package_drift(
     }
 }
 
-/// Whether the `--frozen-lockfile` install of `graph` went ahead although a
-/// plain install would update it: the incumbent accepts the drift, or an archive
-/// has no checksum yet.
-pub(super) fn frozen_accepted_local_drift(
+/// A `--frozen-lockfile` install's verdict on its local packages: an error when
+/// the lockfile is behind them, and otherwise whether a plain install would
+/// still update it (the incumbent accepts the drift, or an archive has no
+/// checksum yet), so the next install does not warm-skip. Both read the
+/// archives once, and only the archives the install links: `npm ci
+/// --omit=dev` and pnpm's and bun's frozen production installs never read one
+/// outside the selection. A plain install's lockfile comparison still reads
+/// them all.
+fn frozen_local_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
     project: &LocalDriftProject<'_>,
-) -> bool {
-    matches!(
-        local_package_drift(graph, kind, project, false),
+    install_selection: &InstallSelection<'_>,
+) -> miette::Result<bool> {
+    let has_archives = graph
+        .packages
+        .values()
+        .any(|pkg| matches!(pkg.local_source, Some(LocalSource::Tarball(_))));
+    let selected = if has_archives {
+        install_selection(graph)?
+    } else {
+        None
+    };
+    let archives =
+        aube_resolver::LocalArchives::read(selected.as_ref().unwrap_or(graph), project.cwd);
+    if let DriftStatus::Stale { reason } =
+        local_package_drift(graph, kind, project, &archives, true)
+    {
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+            "lockfile is out of date with a local dependency: {reason}\n\
+             help: run without --frozen-lockfile to update the lockfile"
+        ));
+    }
+    Ok(matches!(
+        local_package_drift(graph, kind, project, &archives, false),
         DriftStatus::Stale { .. }
-    )
+    ))
+}
+
+/// The lockfile [`select_lockfile_result`] settled on.
+pub(super) struct SelectedLockfile {
+    pub lockfile: Result<(LockfileGraph, LockfileKind), aube_lockfile::Error>,
+    /// See [`crate::state::InstallState::local_drift_accepted`].
+    pub local_drift_accepted: bool,
 }
 
 /// Whether `--frozen-lockfile` installs a lockfile whose local packages'
@@ -728,6 +776,18 @@ pub(super) fn existing_graph_hint<'a>(
 
 pub(super) fn select_lockfile_result(
     input: SelectLockfileInput<'_>,
+) -> miette::Result<SelectedLockfile> {
+    let mut local_drift_accepted = false;
+    let lockfile = select_lockfile(input, &mut local_drift_accepted)?;
+    Ok(SelectedLockfile {
+        lockfile,
+        local_drift_accepted,
+    })
+}
+
+fn select_lockfile(
+    input: SelectLockfileInput<'_>,
+    local_drift_accepted: &mut bool,
 ) -> miette::Result<Result<(LockfileGraph, LockfileKind), aube_lockfile::Error>> {
     let SelectLockfileInput {
         lockfile_enabled,
@@ -747,6 +807,7 @@ pub(super) fn select_lockfile_result(
         pnpmfile_checksum,
         package_extensions,
         member_lockfiles,
+        install_selection,
         read_manifest,
     } = input;
     let config = LockfileConfig {
@@ -835,15 +896,8 @@ pub(super) fn select_lockfile_result(
                         kind.filename()
                     ));
                 }
-                if let DriftStatus::Stale { reason } =
-                    local_package_drift(graph, kind, &local_project, true)
-                {
-                    return Err(miette!(
-                        code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
-                        "lockfile is out of date with a local dependency: {reason}\n\
-                         help: run without --frozen-lockfile to update the lockfile"
-                    ));
-                }
+                *local_drift_accepted =
+                    frozen_local_drift(graph, kind, &local_project, install_selection)?;
                 // Same hard-fail for recorded config (patches,
                 // packageExtensions, the pnpmfile) — pnpm rejects this as
                 // ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
@@ -893,9 +947,13 @@ pub(super) fn select_lockfile_result(
                             DriftStatus::Fresh => match graph.check_required_entries(*kind) {
                                 DriftStatus::Fresh => {
                                     match lockfile_config_drift(cwd, graph, *kind, &config)? {
-                                        None => {
-                                            local_package_drift(graph, *kind, &local_project, false)
-                                        }
+                                        None => local_package_drift(
+                                            graph,
+                                            *kind,
+                                            &local_project,
+                                            &aube_resolver::LocalArchives::read(graph, cwd),
+                                            false,
+                                        ),
                                         Some(drift) => DriftStatus::Stale {
                                             reason: drift.reason,
                                         },

@@ -28,7 +28,7 @@ pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails, UndatedDetails,
     WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails,
 };
-pub use local_drift::{LocalDependencyContext, local_archive_drift, local_dependency_drift};
+pub use local_drift::{LocalArchives, LocalDependencyContext, local_dependency_drift};
 pub use local_source::{
     LocalManifest, read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
 };
