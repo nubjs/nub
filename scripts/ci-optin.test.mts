@@ -8,8 +8,8 @@
 // whatever is on disk instead of a hard-coded list.
 //
 // Two labels request a run. `ci-full` starts every job; `ci` starts every job except
-// those of the FULL_ONLY workflows, which reach a pull request only through `ci-full`
-// and otherwise run on main or the nightly.
+// those of the FULL_ONLY workflows and the FULL_ONLY_JOBS of other workflows, which
+// reach a pull request only through `ci-full` and otherwise run on main or the nightly.
 //
 // Run: node --test scripts/ci-optin.test.mts
 import { test } from "node:test";
@@ -28,6 +28,11 @@ const FULL_ONLY = [
   "verb-dispatch.yml",
   "wpt-worker.yml",
 ];
+const FULL_ONLY_JOBS: Record<string, string[]> = {
+  "aube-parity.yml": ["aube-parity-macos"],
+};
+const withFullOnly = [...FULL_ONLY, ...Object.keys(FULL_ONLY_JOBS)];
+const isFullOnly = (file: string, job: string) => FULL_ONLY.includes(file) || (FULL_ONLY_JOBS[file] ?? []).includes(job);
 // ci-optin.yml IS the mechanism — it carries the label guard but must never require
 // itself to be opted into, so it is checked separately below.
 const MECHANISM = "ci-optin.yml";
@@ -59,7 +64,11 @@ void test("the fixture finds the workflows it is meant to guard (instrument chec
   assert.ok(prTriggered.length > 10, `expected many PR-triggered workflows, saw ${prTriggered.length}`);
   assert.ok(prTriggered.includes("ci.yml"), "ci.yml must be in scope");
   assert.ok(!prTriggered.includes("release.yml"), "release.yml is tag-driven and must NOT be in scope");
-  for (const f of FULL_ONLY) assert.ok(prTriggered.includes(f), `${f} is listed as ci-full only but is not a PR-triggered workflow`);
+  for (const [f, names] of Object.entries(FULL_ONLY_JOBS)) {
+    const jobs = parse(f).jobs.map((j) => j.name);
+    for (const name of names) assert.ok(jobs.includes(name), `${f} has no job ${name}, listed as ci-full only`);
+  }
+  for (const f of withFullOnly) assert.ok(prTriggered.includes(f), `${f} is listed as ci-full only but is not a PR-triggered workflow`);
 });
 
 for (const file of prTriggered.filter((f) => f !== MECHANISM)) {
@@ -77,10 +86,11 @@ for (const file of prTriggered.filter((f) => f !== MECHANISM)) {
     assert.ok(jobs.length > 0, `${file} defines no jobs — the parser is broken`);
     const noFull = jobs.filter((j) => !j.body.includes(FULL_GUARD)).map((j) => j.name);
     assert.deepEqual(noFull, [], `${file}: job(s) missing the \`${FULL_GUARD}\` guard — ci-full would skip them, or they would run on ANY label`);
-    const wrong = FULL_ONLY.includes(file)
-      ? jobs.filter((j) => j.body.includes(CI_GUARD)).map((j) => j.name)
-      : jobs.filter((j) => !j.body.includes(CI_GUARD)).map((j) => j.name);
-    assert.deepEqual(wrong, [], FULL_ONLY.includes(file) ? `${file}: job(s) run on plain \`ci\`, but this workflow is ci-full only` : `${file}: job(s) missing the \`${CI_GUARD}\` guard — plain ci would skip them`);
+    const plain = jobs.filter((j) => j.body.includes(CI_GUARD)).map((j) => j.name);
+    const early = plain.filter((job) => isFullOnly(file, job));
+    assert.deepEqual(early, [], `${file}: job(s) run on plain \`ci\`, but are listed here as ci-full only`);
+    const skipped = jobs.map((j) => j.name).filter((job) => !isFullOnly(file, job) && !plain.includes(job));
+    assert.deepEqual(skipped, [], `${file}: job(s) missing the \`${CI_GUARD}\` guard — plain ci would skip them`);
   });
 }
 
@@ -94,7 +104,8 @@ void test(`${MECHANISM}: scopes itself to the two request labels without gating 
 
 // A `labeled` run whose jobs all skip still takes its workflow's concurrency group, so
 // with cancel-in-progress any label would cancel the run in progress. Confirmed on a live
-// pull request: adding `bug` cancelled every running workflow.
+// pull request: adding `bug` cancelled every running workflow. Where some jobs are ci-full
+// only, `ci` is such a label too: its run skips them.
 for (const file of prTriggered.filter((f) => f !== MECHANISM)) {
   void test(`${file}: a label it ignores cannot cancel its running jobs`, () => {
     const lines = readFileSync(`${DIR}/${file}`, "utf8").split("\n");
@@ -104,17 +115,19 @@ for (const file of prTriggered.filter((f) => f !== MECHANISM)) {
     for (let i = start + 1; i < lines.length && /^\s/.test(lines[i]); i++) block.push(lines[i]);
     if (!block.some((l) => /^ {2}cancel-in-progress: true/.test(l))) return;
     const group = block.find((l) => /^ {2}group:/.test(l)) ?? "";
-    const expected = FULL_ONLY.includes(file)
+    const expected = withFullOnly.includes(file)
       ? "github.event.label.name != 'ci-full' && github.event.label.name || ''"
       : "github.event.label.name != 'ci' && github.event.label.name != 'ci-full' && github.event.label.name || ''";
-    assert.ok(group.includes(expected), `${file}: its concurrency group must end with \`\${{ ${expected} }}\``);
+    assert.ok(group.trimEnd().endsWith(`\${{ ${expected} }}`), `${file}: its concurrency group must end with \`\${{ ${expected} }}\``);
   });
 }
 
 // Leaving plain `ci` moves these workflows' coverage later. It must not remove it.
-for (const file of FULL_ONLY) {
+for (const file of withFullOnly) {
   void test(`${file}: still runs without a label, on main or the nightly`, () => {
-    const { onBlock } = parse(file);
+    const { onBlock, jobs } = parse(file);
+    const labelOnly = jobs.filter((j) => isFullOnly(file, j.name) && !j.body.includes("github.event_name != 'pull_request'")).map((j) => j.name);
+    assert.deepEqual(labelOnly, [], `${file}: job(s) that only a label can start`);
     const nightly = onBlock.some((l) => /^ {2}schedule:/.test(l));
     const push = onBlock.findIndex((l) => /^ {2}push:\s*$/.test(l));
     const onMain = push >= 0 && /^ {4}branches: \[main\]$/.test(onBlock[push + 1] ?? "");
