@@ -84,7 +84,7 @@ jobs:
       run_rust: ${{ steps.paths.outputs.run_rust }}
       run_site: ${{ steps.paths.outputs.run_site }}
       run_types: ${{ steps.paths.outputs.run_types }}
-      run_scripts: ${{ steps.paths.outputs.run_scripts }}
+      run_governor: ${{ steps.paths.outputs.run_governor }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
         with:
@@ -125,56 +125,21 @@ jobs:
               - 'docs/**'
             types:
               - 'npm/nub-types/**'
-            # Gates the docs-links job's three NON-site steps — `soak`, `tools:check`
-            # and `test:scripts` — so it must cover all three gates' inputs, not just
-            # scripts/. No group REACHED that job before: `rust-toolchain*` is in `rust`,
-            # but docs-links is not gated on run_rust, and the rest were in no group at
-            # all. Since that job is their only runner, a PR touching them skipped its own
-            # gate entirely and drift surfaced as trunk red on push:main.
-            scripts:
-              - 'tests/test262/**'
-              - 'runtime/**'
-              - 'scripts/**'
-              - 'package.json'
-              # files a script test reads: npm-platform.test.mts drives
-              # npm/nub/platform.js, node27-polyfills.test.mts reads @nubjs/types
-              - 'npm/nub/**'
-              - 'npm/nub-types/**'
-              # skip.test.mjs, the cross-runtime harness's skip classifier
-              - 'tests/cross-runtime/**'
-              # host-guard-harnesses.test.mts scans every harness under tests/ and
-              # the two vendored Verdaccio scripts for third-party-code markers.
-              - 'tests/**'
-              - 'vendor/aube/test/registry/start.bash'
-              - 'vendor/aube/benchmarks/hermetic.bash'
-              # ci-optin.test.mts asserts the opt-in guard over every workflow FILE, so a
-              # workflow-only change has to reach `test:scripts`. Without this the one edit
-              # the lint exists to catch — a new job added without the `ci` label guard —
-              # would set run_rust but not run_scripts, and skip its own gate.
-              - '.github/workflows/**'
-              # soak's pinned surfaces (see the header of scripts/soak/soak.mts)
-              - '.cargo/config.toml'
-              - '.npmrc'
-              - 'tools/**'
-              - '.github/renovate.json'
-              # external-tools.mts's pins
-              - 'external-tools.json'
-              - 'rust-toolchain*'
-              # runtime-deps.test.mts reads these four and asserts they agree on the
-              # vendored runtime set. They live in other groups (or none), so without
-              # them here the one PR shape the test exists to catch — adding a package
-              # to a producer and not to the gate — would never run it.
-              - 'crates/nub-core/build.rs'
-              - '.github/workflows/release.yml'
-              - 'flake.nix'
-              - 'npm/build-local.sh'
+            # The build-slot harness and the one script it drives. Its job takes over
+            # three minutes on each OS, which is why it has a filter. The other script
+            # and pinned-tool gates take seconds and read files all over the tree, so
+            # they run in every round instead of keeping a list of their inputs here.
+            governor:
+              - 'scripts/rustc-qos*'
+              - 'tests/build-slots/**'
+              - '.github/workflows/ci.yml'
       - id: paths
         shell: bash
         env:
           FILTER_RUST: ${{ steps.filter.outputs.rust }}
           FILTER_SITE: ${{ steps.filter.outputs.site }}
           FILTER_TYPES: ${{ steps.filter.outputs.types }}
-          FILTER_SCRIPTS: ${{ steps.filter.outputs.scripts }}
+          FILTER_GOVERNOR: ${{ steps.filter.outputs.governor }}
         run: |
           set -euo pipefail
           # FAIL SAFE: only a pull_request whose paths-filter ran cleanly may
@@ -183,25 +148,25 @@ jobs:
           run_rust=true
           run_site=true
           run_types=true
-          run_scripts=true
+          run_governor=true
           if [[ "${{ github.event_name }}" == "pull_request" ]]; then
             run_rust="$FILTER_RUST"
             run_site="$FILTER_SITE"
             run_types="$FILTER_TYPES"
-            run_scripts="$FILTER_SCRIPTS"
+            run_governor="$FILTER_GOVERNOR"
           fi
           # Guard against an empty/garbled filter output → default to running.
           [[ "$run_rust" == "true" || "$run_rust" == "false" ]] || run_rust=true
           [[ "$run_site" == "true" || "$run_site" == "false" ]] || run_site=true
           [[ "$run_types" == "true" || "$run_types" == "false" ]] || run_types=true
-          [[ "$run_scripts" == "true" || "$run_scripts" == "false" ]] || run_scripts=true
+          [[ "$run_governor" == "true" || "$run_governor" == "false" ]] || run_governor=true
           {
             echo "run_rust=$run_rust"
             echo "run_site=$run_site"
             echo "run_types=$run_types"
-            echo "run_scripts=$run_scripts"
+            echo "run_governor=$run_governor"
           } >> "$GITHUB_OUTPUT"
-          echo "run_rust=$run_rust run_site=$run_site run_types=$run_types run_scripts=$run_scripts (event=${{ github.event_name }})"
+          echo "run_rust=$run_rust run_site=$run_site run_types=$run_types run_governor=$run_governor (event=${{ github.event_name }})"
       - id: plan
         shell: bash
         run: |
@@ -1101,8 +1066,7 @@ jobs:
   # that runs them.
   native-web-worker:
     name: Native Web Worker (${{ matrix.os }}, node 26)
-    needs: matrix-plan
-    if: (github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full') && (needs.matrix-plan.outputs.run_rust == 'true' || needs.matrix-plan.outputs.run_scripts == 'true')
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     permissions:
@@ -1711,8 +1675,7 @@ jobs:
 
   test262:
     name: Test262 polyfills (Node ${{ matrix.node }})
-    needs: matrix-plan
-    if: (github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full') && needs.matrix-plan.outputs.run_scripts == 'true'
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1740,14 +1703,9 @@ jobs:
 
   docs-links:
     name: Docs links & anchors
-    needs: matrix-plan
-    # Path-gated on run_site OR run_scripts: site/** changes need the docs-link
-    # and anchor check, while scripts/ and the pinned-tool surfaces need the
-    # soak / tools:check / test:scripts gates below. Skipped only when a PR
-    # touches NEITHER group — the ci-gate aggregator treats a skip as success.
-    # A `rust-toolchain*` edit deliberately lands in both `rust` and `scripts`,
-    # so it runs here too: `tools:check` is what pins that file.
-    if: (github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full') && (needs.matrix-plan.outputs.run_site == 'true' || needs.matrix-plan.outputs.run_scripts == 'true')
+    # Not path-gated: it is the only runner of soak, tools:check and test:scripts,
+    # and the script tests read files from every part of the tree.
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -1801,7 +1759,7 @@ jobs:
   site-build:
     name: Site build
     needs: matrix-plan
-    # Path-gated on run_site, like docs-links: only runs when site/** changed,
+    # Path-gated on run_site: only runs when site/** changed,
     # so a Rust-only PR never pays for it. A skip is success to the ci-gate
     # aggregator.
     #
@@ -1904,10 +1862,7 @@ jobs:
   build-slots:
     name: Build-slot governor (${{ matrix.os }})
     needs: matrix-plan
-    # Path-gated on BOTH groups: the governor itself is scripts/**, which lives
-    # in the `scripts` filter, while the harness is tests/**, which lives in
-    # `rust` — neither group alone covers this job. Same shape as docs-links.
-    if: (github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full') && (needs.matrix-plan.outputs.run_rust == 'true' || needs.matrix-plan.outputs.run_scripts == 'true')
+    if: (github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full') && (needs.matrix-plan.outputs.run_governor == 'true')
     # Both platforms: the governor is only ever INSTALLED on the maintainer's
     # darwin host (bash-3.2 /bin/sh, BSD ps/awk), while ubuntu's dash + procps
     # is the other dialect the same POSIX script must keep speaking.
@@ -1937,11 +1892,9 @@ jobs:
   # real failure still fails here.
   target-gc:
     name: Target-dir collector
-    needs: matrix-plan
-    # Path-gated on BOTH groups, like the other scripts gates: the collector is
-    # scripts/**, its harness tests/**. Ubuntu and macOS because the script must
-    # keep speaking both the BSD and GNU stat/date/find dialects.
-    if: (github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full') && (needs.matrix-plan.outputs.run_rust == 'true' || needs.matrix-plan.outputs.run_scripts == 'true')
+    # Ubuntu and macOS because the script must keep speaking both the BSD and GNU
+    # stat/date/find dialects.
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
     strategy:
       fail-fast: false
       matrix:
@@ -1990,8 +1943,7 @@ jobs:
   # the launcher runs. No gcloud, Lowkey or VM: the tests use temp directories and child processes.
   remote-build-launcher:
     name: Remote-build launcher (macos-15)
-    needs: matrix-plan
-    if: (github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full') && (needs.matrix-plan.outputs.run_scripts == 'true')
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
     runs-on: macos-15
     timeout-minutes: 5
     permissions:

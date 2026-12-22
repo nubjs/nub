@@ -200,10 +200,10 @@ fn collect_entries<'g>(
             continue;
         };
         for (name, tail) in &parent.dependencies {
-            let child_dep_path = format!("{name}@{tail}");
-            let Some(child) = graph.get_package(&child_dep_path) else {
+            let Some(child_dep_path) = graph.edge_target(name, tail) else {
                 continue;
             };
+            let child = &graph.packages[&child_dep_path];
             let inserted = !entries.contains_key(&child_dep_path);
             let entry = entries
                 .entry(child_dep_path.clone())

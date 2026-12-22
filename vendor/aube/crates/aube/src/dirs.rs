@@ -56,32 +56,9 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
 }
 
 fn find_project_root_uncached(start: &Path) -> Option<PathBuf> {
-    // Walk up looking for package.json. Stops at $HOME so a stray
-    // `aube install` in an empty /tmp dir cannot climb out into the
-    // user's home dir and attach itself to a parent project. Real
-    // bug: in testing, running `aube install` from an empty /tmp
-    // path walked up to the user's home package.json and started
-    // writing into ~/node_modules with "Access denied" errors
-    // halfway through. Destructive, surprising, real.
-    let stop = home_stop_boundary();
-    for dir in start.ancestors() {
-        if dir.join("package.json").is_file() {
-            return Some(dir.to_path_buf());
-        }
-        if stop.as_deref() == Some(dir) {
-            return None;
-        }
-    }
-    None
-}
-
-/// Resolve home dir for the find_project_root walk boundary. On Unix
-/// reads HOME. On Windows falls back to USERPROFILE since HOME is
-/// typically unset. Returns None if neither is set, which means the
-/// walk falls back to old unbounded behavior. Not ideal, but better
-/// than panicking, and CI runners always set one of them.
-fn home_stop_boundary() -> Option<PathBuf> {
-    aube_util::env::home_dir()
+    aube_util::path::project_ancestors(start)
+        .find(|dir| dir.join("package.json").is_file())
+        .map(Path::to_path_buf)
 }
 
 /// Walk upward from `start` looking for the nearest workspace root.
@@ -116,17 +93,9 @@ fn find_workspace_root_uncached(start: &Path) -> Option<PathBuf> {
 /// because it feeds callers that specifically need the yaml file path
 /// (catalog loader, settings loader).
 pub fn find_workspace_yaml_root(start: &Path) -> Option<PathBuf> {
-    // Cap the walk at $HOME for the same reason as find_project_root.
-    let stop = home_stop_boundary();
-    for dir in start.ancestors() {
-        if aube_manifest::workspace::workspace_yaml_existing(dir).is_some() {
-            return Some(dir.to_path_buf());
-        }
-        if stop.as_deref() == Some(dir) {
-            return None;
-        }
-    }
-    None
+    aube_util::path::project_ancestors(start)
+        .find(|dir| aube_manifest::workspace::workspace_yaml_existing(dir).is_some())
+        .map(Path::to_path_buf)
 }
 
 /// Return the nearest project root at or above the cached cwd.
@@ -168,13 +137,15 @@ pub fn project_root_or_cwd() -> miette::Result<PathBuf> {
 /// non-workspace trees (no workspace yaml and no `package.json#workspaces`).
 pub fn workspace_or_project_root() -> miette::Result<PathBuf> {
     let initial_cwd = cwd()?;
-    if let Some(root) = find_workspace_root(&initial_cwd) {
-        return Ok(root);
-    }
-    if let Some(root) = find_project_root(&initial_cwd) {
-        return Ok(root);
-    }
-    Err(no_root_error(&initial_cwd))
+    find_install_root(&initial_cwd).ok_or_else(|| no_root_error(&initial_cwd))
+}
+
+/// The directory an install run from `start` belongs to, whose config files it
+/// reads: the enclosing workspace root, else the nearest `package.json`. The
+/// order matters for a workspace with a yaml and no `package.json`, below an
+/// unrelated project.
+pub fn find_install_root(start: &Path) -> Option<PathBuf> {
+    find_workspace_root(start).or_else(|| find_project_root(start))
 }
 
 fn no_root_error(initial_cwd: &Path) -> miette::Report {

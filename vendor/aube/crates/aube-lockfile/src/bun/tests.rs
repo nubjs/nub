@@ -398,9 +398,7 @@ fn test_parse_github_dep() {
 
     // The vfs package parsed with its github: version and picked up
     // the transitive dep declared in the metadata slot.
-    let vfs_key = "vfs@github:collinstevens/vfs#0b6ea53abcdef";
-    assert!(graph.packages.contains_key(vfs_key));
-    let vfs = &graph.packages[vfs_key];
+    let vfs = graph.packages.values().find(|p| p.name == "vfs").unwrap();
     assert_eq!(
         vfs.dependencies.get("dep").map(String::as_str),
         Some("1.0.0")
@@ -437,7 +435,7 @@ fn test_parse_prefixless_local_tarball() {
     std::fs::write(tmp.path(), &content).unwrap();
 
     let graph = parse(tmp.path()).unwrap();
-    let pkg = &graph.packages["local-helper@tarballs/local-helper-1.0.0.tgz"];
+    let pkg = graph.packages.values().next().unwrap();
     assert!(
         matches!(pkg.local_source, Some(LocalSource::Tarball(_))),
         "prefixless bun tarball ident must be LocalSource::Tarball, got {:?}",
@@ -1921,6 +1919,61 @@ fn test_write_renders_a_fresh_local_package_in_buns_form() {
     );
 }
 
+/// A tarball URL is written as bun writes it, after a read of bun's own entry
+/// and after a fresh resolve, which has the real version and not the name the
+/// package gives itself.
+#[test]
+fn test_write_renders_a_tarball_url_in_buns_form() {
+    let sri = fake_sri('u');
+    let entry =
+        |name: &str| format!(r#""packed": ["{name}@https://example.com/real.tgz", {{}}, "{sri}"]"#);
+    let content = format!(
+        r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{ "packed": "https://example.com/real.tgz" }},
+    }},
+  }},
+  "packages": {{
+    {},
+  }}
+}}"#,
+        entry("real")
+    );
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), content).unwrap();
+    let manifest = aube_manifest::PackageJson {
+        name: Some("root".to_string()),
+        dependencies: BTreeMap::from([(
+            "packed".to_string(),
+            "https://example.com/real.tgz".to_string(),
+        )]),
+        ..Default::default()
+    };
+    let mut graph = parse(tmp.path()).unwrap();
+    let source = graph.packages.values().next().unwrap().local_source.clone();
+    let rewrite = |graph: &LockfileGraph| {
+        write(tmp.path(), graph, &manifest).unwrap();
+        std::fs::read_to_string(tmp.path()).unwrap()
+    };
+
+    let written = rewrite(&graph);
+    assert!(written.contains(&entry("real")), "{written}");
+
+    let pkg = graph.packages.values_mut().next().unwrap();
+    pkg.version = "1.2.3".to_string();
+    pkg.alias_of = None;
+    let written = rewrite(&graph);
+    assert!(written.contains(&entry("packed")), "{written}");
+    let reread = parse(tmp.path()).unwrap();
+    assert_eq!(
+        reread.packages.values().next().unwrap().local_source,
+        source
+    );
+}
+
 /// Top-level `overrides` / `patchedDependencies` / `trustedDependencies`
 /// and the unnamed `catalog` / named `catalogs` blocks must round-trip
 /// verbatim — bun preserves all five on re-emit, so aube dropping any
@@ -2137,6 +2190,13 @@ fn test_parse_routes_non_registry_specs_to_localsource() {
         "https://*.tgz must be LocalSource::RemoteTarball, got {:?}",
         remote.local_source
     );
+
+    // Each has the key a fresh resolve gives it, so the two graphs of one
+    // project name one store entry.
+    for pkg in [vfs, localdir, localtgz, remote] {
+        let source = pkg.local_source.as_ref().unwrap();
+        assert_eq!(pkg.dep_path, source.dep_path(&pkg.name));
+    }
 }
 
 #[test]

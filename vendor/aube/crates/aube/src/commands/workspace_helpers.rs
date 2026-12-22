@@ -72,22 +72,14 @@ pub(crate) fn dep_closure_from(
             if no_optional && pkg.optional_dependencies.contains_key(name) {
                 continue;
             }
-            if let Some(child) = aube_lockfile::resolve_dep_edge(name, version, |key| {
-                graph.packages.contains_key(key)
-            }) {
-                stack.push(child);
-            }
+            stack.extend(graph.edge_target(name, version));
         }
         if !no_optional {
             // Yarn Berry records optional children only in this map, while
             // pnpm's duplicate edges are harmless because `out` deduplicates
             // the traversal by dep_path.
             for (name, version) in &pkg.optional_dependencies {
-                if let Some(child) = aube_lockfile::resolve_dep_edge(name, version, |key| {
-                    graph.packages.contains_key(key)
-                }) {
-                    stack.push(child);
-                }
+                stack.extend(graph.edge_target(name, version));
             }
         }
     }

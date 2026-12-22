@@ -439,6 +439,17 @@ pub fn write(
                 elems.push(Value::String(integrity));
             }
             Value::Array(elems)
+        } else if let Some(LocalSource::RemoteTarball(tarball)) = pkg.local_source.as_ref() {
+            // The same tuple with the URL: a registry-shaped entry sends bun
+            // and Nub to the registry for this name and version.
+            let mut elems = vec![
+                Value::String(format!("{ident_name}@{}", tarball.url)),
+                Value::Object(meta),
+            ];
+            if let Some(integrity) = pkg.integrity.clone().filter(|s| !s.is_empty()) {
+                elems.push(Value::String(integrity));
+            }
+            Value::Array(elems)
         } else {
             let ident = format!("{}@{}", ident_name, pkg.version);
             let integrity = pkg.integrity.clone().unwrap_or_default();

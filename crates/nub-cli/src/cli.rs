@@ -4348,47 +4348,13 @@ fn tsconfig_reported_env() -> Option<(String, String)> {
     (!reported.is_empty()).then(|| (nub_tsconfig::REPORTED_ENV.to_string(), reported.join("\n")))
 }
 
-/// The directory whose tsconfig governs the entry of a `nub <file>` run, resolved
-/// against `cwd`. With no entry (a bare `--flag`) this is `None` and the
-/// CWD-anchored check stands alone.
-///
-/// Mirrors the config the run itself reads (#1032). Node loads the main entry from
-/// its REAL path unless `--preserve-symlinks-main` (`NODE_PRESERVE_SYMLINKS` does
-/// not reach the main entry), and the addon reads the tsconfig of the importer's
-/// directory, so a workspace member reached through its `node_modules` link runs
-/// under its real directory's config, whose relative `extends` resolves from there.
-/// An entry whose real path is inside `node_modules` is a dependency: the runtime
-/// neither transpiles it nor applies `paths` for it, so its published tsconfig —
-/// often extending a file that was never published — governs nothing and is
-/// skipped outright rather than warned about.
-fn entry_tsconfig_dir(args: &[String], cwd: &Path, node_options: &[String]) -> Option<PathBuf> {
-    let at = nub_core::node::argv::entry_index(args)?;
-    let joined = cwd.join(&args[at]);
-    let real = std::fs::canonicalize(&joined)
-        .map(|p| PathBuf::from(strip_windows_verbatim_prefix(&p.to_string_lossy())))
-        .unwrap_or_else(|_| joined.clone());
-    if real.components().any(|c| c.as_os_str() == "node_modules") {
-        return None;
-    }
-    // In the order Node reads them: the child's NODE_OPTIONS (the config's options,
-    // then the inherited value), then argv.
-    let inherited = env::var("NODE_OPTIONS").unwrap_or_default();
-    let inherited = nub_core::node::spawn::split_node_options(&inherited);
-    let preserve_main = nub_core::node::spawn::option_enabled(
-        node_options.iter().chain(&inherited).chain(&args[..at]),
-        "--preserve-symlinks-main",
-    );
-    let entry = if preserve_main { joined } else { real };
-    entry.parent().map(Path::to_path_buf)
-}
-
 /// Refuse the run when the tsconfig governing `dir` will not parse.
 ///
 /// The diagnostics themselves are already on stderr by the time this reads them
 /// (`nub_tsconfig` writes each one once per config path), so this adds the verdict
 /// and the way out rather than repeating the detail.
 fn ensure_tsconfig_parses(dir: &str, explicit: Option<&str>) -> Result<()> {
-    if nub_tsconfig::diagnostics(dir, explicit).is_empty() {
+    if nub_tsconfig::diagnostics(dir, explicit, nub_tsconfig::Report::Now).is_empty() {
         return Ok(());
     }
     // `--node` is named as the way past this, but NOT as a way to keep the program
@@ -4414,24 +4380,9 @@ pub(crate) const NUB_CONDITION: &str = "nub";
 pub(crate) fn runtime_node_options(
     runtime: &mut crate::project_config::RuntimeConfig,
     node: &nub_core::node::discovery::ResolvedNode,
+    gate: TsconfigGate,
 ) -> Result<Vec<String>> {
-    runtime_node_options_with(
-        runtime,
-        node,
-        FoldInherited::Yes,
-        TsconfigGate::for_program(),
-    )
-}
-
-/// The options a PM verb hands its lifecycle scripts. Same set as a run, except a
-/// tsconfig that will not read is tolerated: the install is what makes the
-/// `extends` target exist (ava's `"extends": "@sindresorhus/tsconfig"` is a
-/// devDependency), so refusing here left every fresh clone unable to install.
-pub(crate) fn lifecycle_node_options(
-    runtime: &mut crate::project_config::RuntimeConfig,
-    node: &nub_core::node::discovery::ResolvedNode,
-) -> Result<Vec<String>> {
-    runtime_node_options_with(runtime, node, FoldInherited::Yes, TsconfigGate::BestEffort)
+    runtime_node_options_with(runtime, node, FoldInherited::Yes, gate)
 }
 
 /// Set on every process under a PM verb's lifecycle scripts (the overlay in
@@ -4443,29 +4394,122 @@ pub(crate) fn lifecycle_node_options(
 /// missing target before it could write it, and the install with it (#804).
 pub(crate) const LIFECYCLE_ENV: &str = "__NUB_LIFECYCLE";
 
-/// What an unreadable tsconfig does to the run whose options are being built.
+/// The scripts a package manager runs while it installs, before the config can be
+/// expected to read. [`LIFECYCLE_ENV`] says so under nub's own installs; under npm's or
+/// pnpm's, reached through the `node` shim, the script's name is what says it.
+/// runtime/loader-arm.cjs keeps the same list.
+const INSTALL_STAGES: [&str; 8] = [
+    "pnpm:devPreinstall",
+    "preinstall",
+    "install",
+    "postinstall",
+    "prepublish",
+    "preprepare",
+    "prepare",
+    "postprepare",
+];
+
+/// The tsconfig a run cannot do without, and so is refused over when it will not
+/// read ([`ensure_tsconfig_parses`]).
 ///
-/// `Required` is every path that executes the user's program (#731: running under
-/// options the author never wrote is the silent wrong answer). `BestEffort` is the
-/// lifecycle-script subtree of the PM verbs, where the config's `extends` target is
-/// routinely a package the verb is about to install or a file a script is about to
-/// generate: the run proceeds without the config-derived conditions and without a
-/// report — nothing is guessed at.
-#[derive(Clone, Copy, PartialEq)]
+/// That is the config governing the project files the run itself starts (#731: running
+/// them under options the author never wrote is the silent wrong answer), and no
+/// other. The working directory's config is not one just for being there: `npm ci`
+/// answered by nub's `node` shim is an installed package's file, and was refused over
+/// an `extends` target that same install was about to fetch (expo/eas-cli#5115). Every
+/// launch names its variant, so a new one cannot inherit the refusal by default.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TsconfigGate {
-    Required,
-    BestEffort,
+    /// The one over this directory, a file entry's.
+    Entry(PathBuf),
+    /// The working directory's: `--test` with no file finds the project's own.
+    Cwd,
+    /// None. The run starts no project file (an installed package's entry, a script's
+    /// shell line, `-e` code, `--version`), or it is an install script
+    /// ([`INSTALL_STAGES`]). A config that will not read contributes nothing, and the
+    /// addon names it if a project file is loaded under it after all.
+    Deferred,
+    /// None, and nobody reports it either: a PM verb's lifecycle scripts, where the
+    /// `extends` target is routinely a package the verb is about to install or a file
+    /// a script is about to generate. [`LIFECYCLE_ENV`] carries it to every process
+    /// below.
+    Quiet,
 }
 
 impl TsconfigGate {
-    /// The gate for a path that executes a program: `Required`, unless this
-    /// process is itself inside a lifecycle subtree ([`LIFECYCLE_ENV`]).
-    fn for_program() -> Self {
-        if env::var_os(LIFECYCLE_ENV).is_some() {
-            Self::BestEffort
-        } else {
-            Self::Required
+    /// The gate for a Node command line, its entry resolved against `cwd`.
+    ///
+    /// Mirrors the config the run itself reads (#1032). Node loads the main entry from
+    /// its REAL path unless `--preserve-symlinks-main` (`NODE_PRESERVE_SYMLINKS` does
+    /// not reach the main entry), and the addon reads the tsconfig of the importer's
+    /// directory, so a workspace member reached through its `node_modules` link runs
+    /// under its real directory's config, whose relative `extends` resolves from there.
+    /// An entry whose real path is inside `node_modules` is a dependency: the runtime
+    /// neither transpiles it nor applies `paths` for it, so no tsconfig governs it, its
+    /// own published one (often extending a file that was never published) included.
+    fn for_args(args: &[String], cwd: &Path, node_options: &[String]) -> Self {
+        let Some(at) = nub_core::node::argv::entry_index(args).filter(|&at| args[at] != "-") else {
+            let options = nub_core::node::argv::leading_options(args);
+            return if nub_core::node::spawn::option_enabled(options, "--test") {
+                Self::Cwd
+            } else {
+                Self::Deferred
+            };
+        };
+        let real_path = |path: &Path| {
+            std::fs::canonicalize(path)
+                .map(|p| PathBuf::from(strip_windows_verbatim_prefix(&p.to_string_lossy())))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let mut joined = cwd.join(&args[at]);
+        let mut real = real_path(&joined);
+        // `nub .` runs the directory's `main`, which may sit under a config of its own.
+        let package = std::fs::read(real.join("package.json")).unwrap_or_default();
+        if let Ok(package) = serde_json::from_slice::<serde_json::Value>(&package)
+            && let Some(main) = package["main"].as_str()
+        {
+            real = real_path(&real.join(main));
+            joined.push(main);
         }
+        if real.components().any(|c| c.as_os_str() == "node_modules") {
+            return Self::Deferred;
+        }
+        // In the order Node reads them: the child's NODE_OPTIONS (the config's options,
+        // then the inherited value), then argv.
+        let inherited = env::var("NODE_OPTIONS").unwrap_or_default();
+        let inherited = nub_core::node::spawn::split_node_options(&inherited);
+        let preserve_main = nub_core::node::spawn::option_enabled(
+            node_options.iter().chain(&inherited).chain(&args[..at]),
+            "--preserve-symlinks-main",
+        );
+        let entry = if preserve_main { joined } else { real };
+        // Still a directory when its index is what runs.
+        if entry.is_dir() {
+            return Self::Entry(entry);
+        }
+        entry
+            .parent()
+            .map_or(Self::Deferred, |dir| Self::Entry(dir.to_path_buf()))
+    }
+
+    /// The entry's directory, which also picks the run's `contentMappers` and
+    /// `customConditions`.
+    fn entry_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::Entry(dir) => Some(dir.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the config over `dir` can contribute to the run. One that will not read
+    /// contributes nothing at all, rather than the half of it that parsed.
+    fn readable(&self, dir: &str, explicit: Option<&str>) -> bool {
+        let report = match self {
+            Self::Entry(_) | Self::Cwd => nub_tsconfig::Report::Now,
+            Self::Deferred => nub_tsconfig::Report::Later,
+            Self::Quiet => nub_tsconfig::Report::Never,
+        };
+        nub_tsconfig::diagnostics(dir, explicit, report).is_empty()
     }
 }
 
@@ -4486,8 +4530,15 @@ pub(crate) fn runtime_node_options_with(
     runtime: &mut crate::project_config::RuntimeConfig,
     node: &nub_core::node::discovery::ResolvedNode,
     fold: FoldInherited,
-    tsconfig_gate: TsconfigGate,
+    gate: TsconfigGate,
 ) -> Result<Vec<String>> {
+    let gate = if env::var_os(LIFECYCLE_ENV).is_some() {
+        TsconfigGate::Quiet
+    } else if env::var("npm_lifecycle_event").is_ok_and(|e| INSTALL_STAGES.contains(&e.as_str())) {
+        TsconfigGate::Deferred
+    } else {
+        gate
+    };
     let accepted =
         nub_core::node::discovery::accepted_env_flags(node.path.as_std_path(), &node.version);
     let mut options = Vec::new();
@@ -4536,44 +4587,35 @@ pub(crate) fn runtime_node_options_with(
     if let Ok(cwd) = std::env::current_dir() {
         let cwd = cwd.to_string_lossy();
         let explicit = runtime.tsconfig.as_deref();
-        // A tsconfig that will not parse is FATAL, not a warning (#731). Reporting it
-        // and carrying on still runs the program under options its author never
-        // wrote — the same silent-wrong-answer the issue reported, only quieter — and
-        // `tsc` likewise exits rather than guessing at the missing half. Nothing is
-        // salvageable enough to be worth guessing: `extends` is how a project factors
-        // out `strict`, `target` and `paths`, so the base is usually where the load
-        // lives. `--node` / `NODE_COMPAT` skip this whole function, so the escape
+        // A tsconfig the run depends on that will not parse is FATAL, not a warning
+        // (#731). Reporting it and carrying on still runs the program under options its
+        // author never wrote — the same silent-wrong-answer the issue reported, only
+        // quieter — and `tsc` likewise exits rather than guessing at the missing half.
+        // Nothing is salvageable enough to be worth guessing: `extends` is how a project
+        // factors out `strict`, `target` and `paths`, so the base is usually where the
+        // load lives. `--node` / `NODE_COMPAT` skip this whole function, so the escape
         // hatch for a config nub cannot read is the one that already turns off every
-        // other config-derived behavior. The lifecycle path (`BestEffort`) is the one
-        // exception, and it takes the same "guess at nothing" line: no conditions at
-        // all from a config it cannot read.
-        match tsconfig_gate {
-            TsconfigGate::Required => ensure_tsconfig_parses(&cwd, explicit)?,
-            // Settled quietly even with a file entry: the addon in the child reads
-            // the config under Node's spelling of the path, which on Windows keeps
-            // the CWD's 8.3 short form (`RUNNER~1`) where the entry directory is
-            // canonical, so the CWD spelling has to be in `REPORTED_ENV` too.
-            TsconfigGate::BestEffort => {
-                nub_tsconfig::probe_diagnostics(&cwd, explicit);
+        // other config-derived behavior.
+        match &gate {
+            TsconfigGate::Entry(dir) => ensure_tsconfig_parses(&dir.to_string_lossy(), explicit)?,
+            TsconfigGate::Cwd => ensure_tsconfig_parses(&cwd, explicit)?,
+            TsconfigGate::Deferred => {}
+            // Settled quietly even with a file entry: a script may read the working
+            // directory's config where the entry has its own.
+            TsconfigGate::Quiet => {
+                gate.readable(&cwd, explicit);
             }
         }
         // With a file entry, the entry's own tsconfig supplies the conditions, alone:
         // `nub app/main.ts` from the root resolves the way `cd app && nub main.ts`
         // does. A `--conditions` flag works on every Node version and reaches a
         // dependency's imports, which a condition the addon passes from its resolve
-        // hook does not. No refusal for the entry here — the entry gate in the caller
-        // owns that — so a config that will not read just contributes nothing.
+        // hook does not.
         let source = runtime.content_mapper_anchor.as_deref().map_or_else(
             || cwd.to_string(),
             |anchor| anchor.to_string_lossy().into_owned(),
         );
-        let readable = match tsconfig_gate {
-            TsconfigGate::Required => nub_tsconfig::diagnostics(&source, explicit).is_empty(),
-            TsconfigGate::BestEffort => {
-                nub_tsconfig::probe_diagnostics(&source, explicit).is_empty()
-            }
-        };
-        let conditions = if readable {
+        let conditions = if gate.readable(&source, explicit) {
             nub_tsconfig::custom_conditions(&source, explicit)
         } else {
             Vec::new()
@@ -4591,7 +4633,7 @@ pub(crate) fn runtime_node_options_with(
         }
     }
 
-    discover_content_mappers(runtime, tsconfig_gate);
+    discover_content_mappers(runtime, &gate);
 
     for preload in &runtime.preload {
         if preload.is_empty() || preload.contains('\0') {
@@ -4628,12 +4670,10 @@ pub(crate) fn runtime_node_options_with(
 /// `NODE_OPTIONS` (`spawn.rs`, `reentrant_node_options`). With no entry there is
 /// nothing new to ask about, so a descendant's CWD is not consulted.
 ///
-/// A config that will not read in full contributes nothing: under `Required` a gate
-/// refuses that run anyway (`ensure_tsconfig_parses`), and the lifecycle path guesses
-/// at nothing, as with conditions.
+/// A config that will not read in full contributes nothing, as with conditions.
 fn discover_content_mappers(
     runtime: &mut crate::project_config::RuntimeConfig,
-    tsconfig_gate: TsconfigGate,
+    gate: &TsconfigGate,
 ) {
     let inherited = runtime.content_mappers.is_some();
     let anchor = runtime
@@ -4646,11 +4686,7 @@ fn discover_content_mappers(
     };
     let anchor = anchor.to_string_lossy();
     let explicit = runtime.tsconfig.as_deref();
-    let readable = match tsconfig_gate {
-        TsconfigGate::Required => nub_tsconfig::diagnostics(&anchor, explicit).is_empty(),
-        TsconfigGate::BestEffort => nub_tsconfig::probe_diagnostics(&anchor, explicit).is_empty(),
-    };
-    if readable {
+    if gate.readable(&anchor, explicit) {
         found.merge(crate::content_mappers::discover(&anchor, explicit));
     }
 }
@@ -5077,19 +5113,9 @@ fn run_file_in_dir(args: &[String], compat_mode: bool, cwd: &Path, exec_ua: bool
     let (runtime_node_options, runtime_v8_flags) = if compat_mode {
         (Vec::new(), Vec::new())
     } else {
-        runtime.content_mapper_anchor = entry_tsconfig_dir(args, cwd, &runtime.node_options);
-        let options = runtime_node_options(&mut runtime, &node)?;
-        // `runtime_node_options` anchors its own check at the CWD, which is the config
-        // `nub.jsonc` and a bare preload specifier resolve against. The ENTRY can sit
-        // under a different one — `nub sub/main.ts` from the parent — and that is the
-        // config the addon will actually transform against, so it gets the same
-        // refusal. Without this, the identical project fails from inside `sub/` and
-        // merely warned from above it.
-        if let Some(entry_dir) = entry_tsconfig_dir(args, cwd, &options)
-            && TsconfigGate::for_program() == TsconfigGate::Required
-        {
-            ensure_tsconfig_parses(&entry_dir.to_string_lossy(), runtime.tsconfig.as_deref())?;
-        }
+        let gate = TsconfigGate::for_args(args, cwd, &runtime.node_options);
+        runtime.content_mapper_anchor = gate.entry_dir();
+        let options = runtime_node_options(&mut runtime, &node, gate)?;
         let v8_flags = runtime_v8_flags(&runtime)?;
         env_vars.insert(
             crate::project_config::RUNTIME_CONFIG_ENV.to_string(),
@@ -6272,7 +6298,13 @@ fn build_script_command(
         // Node's last-wins rule. See npmrc_script_node_options.
         let mut options = npmrc_script_node_options(&project.root);
         runtime.content_mapper_anchor = Some(project.root.clone());
-        options.extend(runtime_node_options(&mut runtime, &node)?);
+        // The shell line is not the program: each `node` in it re-enters through the
+        // shim and answers for its own entry.
+        options.extend(runtime_node_options(
+            &mut runtime,
+            &node,
+            TsconfigGate::Deferred,
+        )?);
         options
     };
     let runtime_json = if compat_mode {
@@ -7448,14 +7480,10 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
         let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd, Reach::Child)?;
         return Ok(nub_core::node::spawn::exit_code_from_status(&status));
     }
-    runtime.content_mapper_anchor =
-        entry_tsconfig_dir(&[file.to_string()], &cwd, &runtime.node_options);
-    let runtime_node_options = runtime_node_options_with(
-        &mut runtime,
-        &node,
-        FoldInherited::No,
-        TsconfigGate::for_program(),
-    )?;
+    let gate = TsconfigGate::for_args(&[file.to_string()], &cwd, &runtime.node_options);
+    runtime.content_mapper_anchor = gate.entry_dir();
+    let runtime_node_options =
+        runtime_node_options_with(&mut runtime, &node, FoldInherited::No, gate)?;
     let runtime_v8_flags = runtime_v8_flags(&runtime)?;
     let runtime_json = runtime_config_json(&runtime)?;
 
@@ -8267,7 +8295,7 @@ fn apply_exec_augmentation(cmd: &mut std::process::Command, cwd: &Path) -> Resul
     };
     let node = nub_core::node::discovery::discover_node(cwd)
         .unwrap_or_else(|_| nub_core::node::discovery::ResolvedNode::fallback());
-    let runtime_node_options = runtime_node_options(&mut runtime, &node)?;
+    let runtime_node_options = runtime_node_options(&mut runtime, &node, TsconfigGate::Deferred)?;
     let runtime_json = runtime_config_json(&runtime)?;
     // Force-async-tier decision for a foreign async loader (`nubx tsx …`) on a
     // broken-compose Node — captured now, before `node.version` is moved into
