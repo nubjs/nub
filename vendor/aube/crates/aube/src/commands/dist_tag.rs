@@ -26,6 +26,9 @@ use miette::{Context, miette};
 pub struct DistTagArgs {
     #[usage(subcommand)]
     pub command: DistTagCommand,
+    /// One-time password from a 2FA authenticator (for add/rm).
+    #[usage(long, value_name = "CODE", global)]
+    pub otp: Option<String>,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
 }
@@ -42,9 +45,6 @@ pub enum DistTagCommand {
         spec: String,
         /// Tag to create or update. Defaults to `latest`.
         tag: Option<String>,
-        /// One-time password from a 2FA authenticator; sent as `npm-otp`.
-        #[usage(long)]
-        otp: Option<String>,
     },
     /// List every dist-tag for a package.
     ///
@@ -64,9 +64,6 @@ pub enum DistTagCommand {
         package: String,
         /// Tag to remove.
         tag: String,
-        /// One-time password from a 2FA authenticator; sent as `npm-otp`.
-        #[usage(long)]
-        otp: Option<String>,
     },
 }
 
@@ -91,9 +88,10 @@ fn forbidden_report(name: &str, body: String) -> miette::Report {
 
 pub async fn run(args: DistTagArgs) -> miette::Result<()> {
     args.network.install_overrides();
+    let otp = args.otp.as_deref();
     match args.command {
-        DistTagCommand::Add { spec, tag, otp } => add(&spec, tag.as_deref(), otp.as_deref()).await,
-        DistTagCommand::Rm { package, tag, otp } => rm(&package, &tag, otp.as_deref()).await,
+        DistTagCommand::Add { spec, tag } => add(&spec, tag.as_deref(), otp).await,
+        DistTagCommand::Rm { package, tag } => rm(&package, &tag, otp).await,
         DistTagCommand::Ls { package } => ls(package.as_deref()).await,
     }
 }

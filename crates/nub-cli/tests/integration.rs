@@ -3187,6 +3187,123 @@ fn make_compile_test_node_alias(source: &Path, work: &Path) -> PathBuf {
     destination
 }
 
+/// Every compiled program removes from the cache what no program has started from for
+/// 30 days. One that has been running for longer still needs its files.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_keeps_its_files_while_it_runs() {
+    use nub_core::unpacked;
+    use std::io::Write;
+
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let cache = work.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    // The launcher passes over a cache that others can write to, which a permissive
+    // umask makes this one.
+    #[cfg(unix)]
+    for dir in [&work, &cache] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let started = work.join("started");
+    for (name, source) in [
+        ("table.txt", "the table"),
+        ("late.ts", "export const late = \"late module\";"),
+        ("worker.ts", "postMessage(\"worker ran\");"),
+        (
+            "server.ts",
+            r#"import { once } from "node:events";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+writeFileSync(process.argv[2], "");
+await once(process.stdin, "data");
+console.log(readFileSync(join(import.meta.dirname, "table.txt"), "utf8"));
+console.log((await import("./late.ts")).late);
+const worker = new Worker(new URL("./worker.ts", import.meta.url));
+worker.onmessage = ({ data }) => {
+  console.log(data);
+  process.exit(0);
+};
+"#,
+        ),
+        ("other.ts", "console.log(\"other\");"),
+    ] {
+        std::fs::write(work.join(name), source).unwrap();
+    }
+    let compile = |name: &str| {
+        let artifact = work.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let output = Command::new(nub_binary())
+            .args(["compile", "--smol", "--target", &runtime.node_target])
+            // A file on disk is what makes a program unpack anything.
+            .args(["--include", "table.txt", "--out"])
+            .arg(&artifact)
+            .arg(work.join(format!("{name}.ts")))
+            .current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join("compile-cache"))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+            .output()
+            .expect("spawn nub compile");
+        assert!(
+            output.status.success(),
+            "compiling {name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        artifact
+    };
+    let (server, other) = (compile("server"), compile("other"));
+    let run_other = || {
+        let mut command = Command::new(&other);
+        command.current_dir(&work).env("XDG_CACHE_HOME", &cache);
+        let output =
+            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(30));
+        assert!(output.status.success(), "{output:?}");
+    };
+    let unpacked_apps = || -> Vec<PathBuf> {
+        std::fs::read_dir(cache.join("nub").join(unpacked::COMPILED_APPS))
+            .expect("the program unpacked into the test's cache")
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect()
+    };
+
+    let mut running = Command::new(&server)
+        .arg(&started)
+        .current_dir(&work)
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the compiled server");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !started.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let server_files = unpacked_apps();
+    assert_eq!(server_files.len(), 1, "{server_files:?}");
+    unpacked::set_age(&server_files[0], unpacked::UNUSED_AGE * 2);
+
+    run_other();
+    running.stdin.take().unwrap().write_all(b"go").unwrap();
+    let output = running.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "the table\nlate module\nworker ran\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The same directory goes once the program has ended, so it was the running
+    // program that kept it.
+    assert!(server_files[0].is_dir());
+    run_other();
+    assert!(!server_files[0].exists());
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 #[cfg(feature = "compile")]
 #[test]
 fn compile_artifact_process_bootstrap_topology() {
@@ -6243,11 +6360,18 @@ fn npm_config_reporter_silent_suppresses_run_preamble() {
         .current_dir(&dir)
         .output()
         .expect("spawn nub");
+    let explicit = Command::new(nub_binary())
+        .args(["run", "--reporter=append-only", "a"])
+        .env("npm_config_reporter", "silent")
+        .current_dir(&dir)
+        .output()
+        .expect("spawn nub");
     let _ = std::fs::remove_dir_all(&dir);
 
     let silent_err = String::from_utf8_lossy(&silent.stderr);
     let loud_err = String::from_utf8_lossy(&loud.stderr);
     let loglevel_err = String::from_utf8_lossy(&loglevel.stderr);
+    let explicit_err = String::from_utf8_lossy(&explicit.stderr);
 
     // The script still runs in every case (the var only gates the preamble).
     assert!(String::from_utf8_lossy(&silent.stdout).contains("RAN_A"));
@@ -6263,6 +6387,10 @@ fn npm_config_reporter_silent_suppresses_run_preamble() {
     assert!(
         loglevel_err.contains("$ echo"),
         "npm_config_loglevel=silent must NOT suppress the preamble (pnpm parity); stderr: {loglevel_err:?}"
+    );
+    assert!(
+        explicit_err.contains("$ echo"),
+        "--reporter overrides npm_config_reporter; stderr: {explicit_err:?}"
     );
 }
 
@@ -7448,6 +7576,19 @@ fn typeless_package_ts_with_esm_syntax_loads_as_esm() {
     assert!(
         stdout.contains("typeof require=undefined"),
         "no CJS require in ESM: {stdout}"
+    );
+}
+
+#[test]
+fn typeless_package_ts_with_only_a_type_import_and_await_loads_as_esm() {
+    // Node drops the `import type` and then finds a top-level `await`, which CommonJS
+    // can't express. Nub took the erased import as its answer and compiled the file as
+    // CommonJS, which failed on the `await`.
+    let (stdout, stderr, code) = run_nub("module-format", "notype/await.ts");
+    assert_eq!(code, 0, "a top-level await makes the file ESM: {stderr}");
+    assert!(
+        stdout.contains("value=7 typeof require=undefined"),
+        "detected as ESM: {stdout}"
     );
 }
 
@@ -10500,6 +10641,24 @@ fn single_package_run_echoes_command_to_stderr_unless_silent() {
         "the script must still run under --silent"
     );
 
+    // Ahead of the command a switch takes a value too, and the last one decides.
+    for (switches, silent) in [
+        (&["--silent=false"][..], false),
+        (&["-s", "--silent=false"], false),
+        (&["--silent=false", "-s=true"], true),
+        (&["--reporter=silent"], true),
+    ] {
+        let out = Command::new(nub_binary())
+            .args(switches)
+            .args(["run", "greet"])
+            .current_dir(&fixture)
+            .output()
+            .expect("failed to spawn nub");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{switches:?}: {stderr}");
+        assert_eq!(!stderr.contains("$ echo"), silent, "{switches:?}: {stderr}");
+    }
+
     // #146: forwarded CLI args appear in the echoed preamble, spliced + escaped
     // exactly as executed, so the displayed command matches the effective one. A
     // metachar arg is shell-quoted in the echo (and reaches the script as one
@@ -11890,8 +12049,7 @@ fn run_resume_from_keeps_co_wave_peers_on_a_diamond() {
 /// pnpm's `--workspace-root`). It desugars to a name filter. The load-bearing
 /// part is the value-consuming coupling: `--workspace @mono/utils build` must
 /// bind `@mono/utils` as the member and `build` as the script — NOT mis-bind
-/// `@mono/utils` as the script name (which the positional-split would do if the
-/// flag were missing from `value_consuming_flags`).
+/// `@mono/utils` as the script name.
 #[test]
 fn run_workspace_selects_member_and_does_not_steal_the_script_positional() {
     let (stdout, stderr, code) = run_in("monorepo-deps", &["--workspace", "@mono/utils", "build"]);
@@ -13892,6 +14050,55 @@ fn node_which_names_a_pin_file_holding_a_range() {
     assert!(!stderr.contains("no Node found"), "{stderr:?}");
 }
 
+/// A small image can lack a library that a Node links. Installing that Node says so and
+/// succeeds, since the library can come in a later step, as in a Dockerfile. Running a
+/// file with it stops, with the same words in place of the loader's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_node_that_cannot_start_is_a_warning_to_install_and_an_error_to_run() {
+    let work = unique_test_cache();
+    let proj = work.join("proj");
+    let bin = work.join("cache/nub/node/24.0.0/bin");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    nub_core::test_support::write_executable(
+        &bin.join("node"),
+        "#!/bin/sh\necho 'node: error while loading shared libraries: libfoo.so.9: cannot open' >&2\nexit 127\n",
+    );
+    std::fs::write(proj.join(".node-version"), "24.0.0\n").unwrap();
+    std::fs::write(proj.join("main.js"), "").unwrap();
+    let nub = |args: &[&str]| {
+        let out = Command::new(nub_binary())
+            .args(args)
+            .current_dir(&proj)
+            .env("XDG_CACHE_HOME", work.join("cache"))
+            .env("NVM_DIR", work.join("empty-nvm"))
+            .env("PATH", "")
+            .env_remove("NODE_EXECUTABLE")
+            .output()
+            .expect("spawn nub");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), stderr)
+    };
+    let (installed, warning) = nub(&["node", "install", "24.0.0"]);
+    let (ran, error) = nub(&["main.js"]);
+    let _ = std::fs::remove_dir_all(&work);
+
+    assert_eq!(installed, Some(0), "{warning:?}");
+    assert!(
+        warning.contains("nub: warning: Node 24.0.0 needs libfoo.so.9, which is not installed")
+            && warning.contains("Install the package that provides libfoo.so.9."),
+        "{warning:?}"
+    );
+    assert_eq!(ran, Some(1), "{error:?}");
+    assert!(
+        error.contains(
+            "ERR_NUB_NODE_CANNOT_START: Node 24.0.0 (pinned via .node-version) needs libfoo.so.9"
+        ) && !error.contains("error while loading"),
+        "{error:?}"
+    );
+}
+
 /// With no pin and no `node` on PATH, a run uses the newest Node in nub's cache,
 /// so every read-only report must name that binary too, not "no Node": `nub node
 /// which`, bare `nub node`, and `nub --version`. The cached version is also not
@@ -13963,8 +14170,11 @@ fn unpinned_status_reports_the_newest_cached_node() {
     std::fs::remove_dir_all(&store).unwrap();
     let (code, _, stderr) = nub(&["node", "which"]);
     assert_ne!(code, Some(0));
+    // `24` where this machine lacks a library that `latest` needs.
     assert!(
-        stderr.contains("none in nub's cache") && stderr.contains("nub node install latest"),
+        stderr.contains("none in nub's cache")
+            && (stderr.contains("nub node install latest")
+                || stderr.contains("nub node install 24")),
         "{stderr:?}"
     );
     let (code, stdout, _) = nub(&["node"]);

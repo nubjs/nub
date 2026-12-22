@@ -1,6 +1,35 @@
-import type { ReactNode } from 'react';
+import { type ReactNode } from 'react';
+export type TopbarLink = {
+    label: string;
+    href: string;
+    active?: boolean;
+};
 export declare function GitHubIcon({ className }: {
     className?: string;
+}): import("react").JSX.Element;
+/** Compact circular sun/moon theme button for the desktop Blueprint Rails topbar. */
+export declare function ThemeToggle(): import("react").JSX.Element;
+/**
+ * Sticky translucent desktop topbar (`>= 64rem`), pixel-flush with the outer Blueprint Rails
+ * borders and `+` drafting crosshairs: brand on the left, right-aligned nav links, circular
+ * `ThemeToggle`, and GitHub `Star` pill on the right.
+ */
+export declare function DocsTopbar({ brand, github, nav }: {
+    brand: ReactNode;
+    github?: string;
+    nav?: readonly TopbarLink[];
+}): import("react").JSX.Element;
+/**
+ * Single-row minimal docs footer (Option B): legal & optional Variadic attribution on the left,
+ * per-page `Edit page ↗` and GitHub `Star` (with optional build-time `stars` count) pill on the
+ * right. Never makes offsite browser requests; sites pass `stars` from their build-time loader.
+ */
+export declare function MinimalFooter({ legal, github, editUrl, variadic, stars, }: {
+    legal?: ReactNode;
+    github?: string;
+    editUrl?: string;
+    variadic?: boolean;
+    stars?: string | null;
 }): import("react").JSX.Element;
 /** Above "On this page", in the left column. */
 export declare function TocHeader({ brand }: {
