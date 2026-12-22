@@ -31,23 +31,26 @@ pub(crate) fn admits(range: &str, version: &str) -> bool {
 /// version, `<` would exclude the very one it is saved for.
 pub(crate) fn operator(range: &str) -> Option<&'static str> {
     let range = range.trim();
-    if range.contains("||") || range.contains(char::is_whitespace) {
+    let version = range.trim_start_matches(['^', '~', '=', '<', '>']);
+    let operator = &range[..range.len() - version.len()];
+    let version = version.trim_start();
+    if version.contains("||") || version.contains(char::is_whitespace) {
         return None;
     }
-    match range.chars().next() {
-        Some('^') => Some("^"),
-        Some('~') => Some("~"),
-        Some('=') => Some("="),
-        Some('<' | '>') => None,
-        Some('0'..='9') => {
-            let release = range.split(['-', '+']).next().unwrap_or(range);
+    match operator {
+        "^" => Some("^"),
+        "~" => Some("~"),
+        "=" => Some("="),
+        "" if version.starts_with(|c: char| c.is_ascii_digit()) => {
+            let release = version.split(['-', '+']).next().unwrap_or(version);
             Some(match release.split('.').count() {
                 1 => "^",
                 2 => "~",
                 _ => "",
             })
         }
-        _ => Some("^"),
+        "" => Some("^"),
+        _ => None,
     }
 }
 
@@ -59,6 +62,7 @@ mod tests {
     fn an_operator_is_kept_only_where_it_admits_the_version_it_precedes() {
         for (range, expected) in [
             ("^7.0.0", Some("^")),
+            ("^ 7.0.0", Some("^")),
             ("~7.0.0", Some("~")),
             ("=7.0.0", Some("=")),
             ("7.0.0", Some("")),
@@ -70,7 +74,7 @@ mod tests {
             ("*", Some("^")),
             ("latest", Some("^")),
             (">7.0.0", None),
-            (">=7.0.0", None),
+            (">= 7.0.0", None),
             ("<8.0.0", None),
             ("<=8.0.0", None),
             ("^6.0.0 || ^7.0.0", None),

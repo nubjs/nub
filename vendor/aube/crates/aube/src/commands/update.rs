@@ -329,24 +329,30 @@ async fn run_inner(
         vec![cwd_importer.as_str(), "."]
     };
 
-    // Snapshot of every direct dep as (manifest key, specifier). Owned
-    // strings so we can hold this across mutations of `manifest`.
-    let include_prod = !args.dev;
-    let include_dev = !args.prod;
-    let include_optional = !args.no_optional && !args.dev;
-    let all_specifiers: BTreeMap<String, String> = manifest
-        .dependencies
-        .iter()
-        .filter(|_| include_prod)
-        .chain(manifest.dev_dependencies.iter().filter(|_| include_dev))
-        .chain(
-            manifest
-                .optional_dependencies
-                .iter()
-                .filter(|_| include_optional),
-        )
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    // Snapshot of every direct dep as (manifest key, specifier), a name in
+    // several sections once, from the one it is installed from. Owned strings so
+    // we can hold this across mutations of `manifest`.
+    let section_precedence = super::resolve_lockfile_kind_for_write(&cwd)?
+        .map(aube_lockfile::SectionPrecedence::of)
+        .unwrap_or_default();
+    let declared = |manifest: &aube_manifest::PackageJson| -> BTreeMap<String, String> {
+        aube_lockfile::declared_dependencies(manifest, &BTreeSet::new(), section_precedence, |_| {
+            false
+        })
+        .map(|(name, range, _)| (name.clone(), range.clone()))
+        .collect()
+    };
+    let mut included = manifest.clone();
+    if args.dev {
+        included.dependencies.clear();
+    }
+    if args.prod {
+        included.dev_dependencies.clear();
+    }
+    if args.no_optional || args.dev {
+        included.optional_dependencies.clear();
+    }
+    let all_specifiers = declared(&included);
     // Set of every direct manifest key, ignoring `--prod`/`--dev`/
     // `--no-optional` filters. Used below to distinguish "flag-excluded
     // direct dep" from "truly indirect dep" — without this, a devDep
@@ -765,7 +771,10 @@ async fn run_inner(
                 continue;
             };
             if explicit {
-                entries.insert(key.clone(), "latest".to_string());
+                let real_name = real_name_from_spec(key, Some(&original_range));
+                let target = explicit_specs.get(key).map_or("latest", String::as_str);
+                let wanted = specifier::with_range(&original_range, &real_name, target);
+                entries.insert(key.clone(), wanted);
             }
             catalog_targets.push(CatalogUpdateTarget {
                 manifest_key: key.clone(),
@@ -827,12 +836,8 @@ async fn run_inner(
             } else {
                 target.to_string()
             };
-            if m.dependencies.contains_key(key) {
-                m.dependencies.insert(key.clone(), new_spec);
-            } else if m.dev_dependencies.contains_key(key) {
-                m.dev_dependencies.insert(key.clone(), new_spec);
-            } else if m.optional_dependencies.contains_key(key) {
-                m.optional_dependencies.insert(key.clone(), new_spec);
+            if let Some(section) = declaring_section(&mut m, key, section_precedence) {
+                section.insert(key.clone(), new_spec);
             }
         }
         m
@@ -1018,18 +1023,9 @@ async fn run_inner(
             resolver_manifests.push((importer, member_manifest));
         }
     }
-    // The ranges the resolver is handed. An importer records one unless an
+    // The ranges the resolver goes by. An importer records one unless an
     // override replaces it.
-    let handed = |key: &str| {
-        let m = &resolver_manifests[0].1;
-        [
-            m.dependencies.get(key),
-            m.dev_dependencies.get(key),
-            m.optional_dependencies.get(key),
-        ]
-        .into_iter()
-        .flatten()
-    };
+    let handed = declared(&resolver_manifests[0].1);
     // What an override gives a dependency says nothing about the range its
     // project declares: written there, it could meet another override on the
     // next install. So the range stays, or becomes the one the command names,
@@ -1037,7 +1033,7 @@ async fn run_inner(
     let overridden: BTreeSet<&String> = manifest_keys_to_update
         .iter()
         .filter(|key| {
-            handed(key).any(|spec| {
+            handed.get(*key).is_some_and(|spec| {
                 let (importer, manifest) = &resolver_manifests[0];
                 resolver.override_decides(importer, manifest, key, spec)
             })
@@ -1084,7 +1080,7 @@ async fn run_inner(
         if overridden.contains(&target.manifest_key) {
             continue;
         }
-        let real_name = resolve_real_name(&target.manifest_key);
+        let real_name = real_name_from_spec(&target.manifest_key, Some(&target.original_range));
         let Some(resolved) = lookup_pkg(
             &graph,
             &[resolve_importer.as_str()],
@@ -1102,7 +1098,7 @@ async fn run_inner(
                 &real_name,
                 &resolved,
                 args.exact,
-                false,
+                explicit_specs.get(&target.manifest_key),
             )
         };
         if let Some(entry) = graph
@@ -1225,7 +1221,7 @@ async fn run_inner(
                 continue;
             }
             let named = explicit_specs.get(key);
-            let mut exact_pin = args.exact || named.is_some_and(|s| spec_pins_exact(s));
+            let mut exact_pin = args.exact;
             let resolved = if overridden.contains(key) {
                 let named = named.filter(|spec| aube_semver::parse_range(spec).is_ok());
                 // A range is written as the command gives it.
@@ -1237,9 +1233,7 @@ async fn run_inner(
             let Some(resolved) = resolved else {
                 continue;
             };
-            let names_version = named.is_some_and(|s| node_semver::Version::parse(s).is_ok());
-            let new_spec =
-                rewrite_specifier(&original, &real_name, &resolved, exact_pin, names_version);
+            let new_spec = rewrite_specifier(&original, &real_name, &resolved, exact_pin, named);
             // Record the saved range on the importer too, so the lockfile
             // agrees with the manifest it is written beside. Left stale, the
             // chained install reads it as drift and re-resolves the whole
@@ -1253,7 +1247,7 @@ async fn run_inner(
                 .filter(|dep| {
                     dep.name == *key
                         && !overridden.contains(key)
-                        && dep.specifier.as_ref() == handed(key).next()
+                        && dep.specifier.as_ref() == handed.get(key)
                 })
             {
                 dep.specifier = Some(new_spec.clone());
@@ -1261,13 +1255,7 @@ async fn run_inner(
             if new_spec == original {
                 continue;
             }
-            let section = if manifest.dependencies.contains_key(key) {
-                &mut manifest.dependencies
-            } else if manifest.dev_dependencies.contains_key(key) {
-                &mut manifest.dev_dependencies
-            } else if manifest.optional_dependencies.contains_key(key) {
-                &mut manifest.optional_dependencies
-            } else {
+            let Some(section) = declaring_section(&mut manifest, key, section_precedence) else {
                 continue;
             };
             section.insert(key.clone(), new_spec);
@@ -1923,6 +1911,23 @@ async fn pick_update_rich(
             .into_diagnostic()
             .wrap_err("failed to read update selection"),
     }
+}
+
+/// The section of `manifest` that `key` is installed from when several declare it.
+fn declaring_section<'m>(
+    manifest: &'m mut aube_manifest::PackageJson,
+    key: &str,
+    precedence: aube_lockfile::SectionPrecedence,
+) -> Option<&'m mut BTreeMap<String, String>> {
+    let none = BTreeSet::new();
+    let (.., section) =
+        aube_lockfile::declared_dependencies(manifest, &none, precedence, |_| false)
+            .find(|(name, ..)| *name == key)?;
+    Some(match section {
+        aube_lockfile::DepType::Production => &mut manifest.dependencies,
+        aube_lockfile::DepType::Dev => &mut manifest.dev_dependencies,
+        aube_lockfile::DepType::Optional => &mut manifest.optional_dependencies,
+    })
 }
 
 fn dep_bucket(manifest: &aube_manifest::PackageJson, key: &str) -> &'static str {
@@ -2831,17 +2836,19 @@ fn spec_pins_exact(s: &str) -> bool {
 
 /// The specifier saved for a direct dependency declared as `original` that
 /// resolved to `version`: the range's own operator before the new version, or
-/// the version alone when `exact` (`--save-exact` / `-E`). A range with no such
-/// operator (`>=7`, `<8`, `^6 || ^7`) stays while it admits the version, and
-/// otherwise gives way to the version the command names, or to a caret range,
-/// as in pnpm 12.
+/// the version alone when `exact` (`--save-exact` / `-E`) or when the spec the
+/// command `named` is a tag. A range with no such operator (`>=7`, `<8`,
+/// `^6 || ^7`) stays while it admits the version, and otherwise gives way to the
+/// version the command named, or to a caret range, as in pnpm 12.
 fn rewrite_specifier(
     original: &str,
     real_name: &str,
     version: &str,
     exact: bool,
-    names_version: bool,
+    named: Option<&String>,
 ) -> String {
+    let exact = exact || named.is_some_and(|spec| spec_pins_exact(spec));
+    let names_version = named.is_some_and(|spec| node_semver::Version::parse(spec).is_ok());
     let range = specifier::range_of(original);
     let operator = match specifier::operator(range) {
         _ if exact => "",
@@ -3467,9 +3474,10 @@ mod tests {
             ("npm:real@<2", "2.1.0", "npm:real@^2.1.0", "npm:real@2.1.0"),
         ] {
             let save = |exact, named| rewrite_specifier(declared, "real", resolved, exact, named);
-            assert_eq!(save(false, false), latest, "{declared} --latest");
-            assert_eq!(save(false, true), named, "{declared} named");
-            let exact = save(true, false);
+            assert_eq!(save(false, None), latest, "{declared} --latest");
+            let version = resolved.to_string();
+            assert_eq!(save(false, Some(&version)), named, "{declared} named");
+            let exact = save(true, None);
             assert_eq!(exact.trim_start_matches("npm:real@"), resolved);
         }
     }
