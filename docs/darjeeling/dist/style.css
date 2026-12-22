@@ -62,11 +62,20 @@
   --dk-popover-shadow: 0 8px 24px -8px rgb(15 23 42 / 0.18);
   /* The one column of prose, headings, code, tab groups and tables ("The reading measure"). */
   --dk-column: 40rem;
-  /* Architectural drafting-plate surfaces and 6px corner-bracket tones. */
+  /* Architectural drafting-plate surfaces and 6px corner-bracket marks (`currentColor`). */
   --dk-plate: color-mix(in oklab, var(--color-fd-foreground) 3%, var(--color-fd-background));
   --dk-plate-bar: color-mix(in oklab, var(--color-fd-foreground) 5.5%, var(--color-fd-background));
   --dk-tick: var(--color-fd-muted-foreground);
   --dk-tick-hover: color-mix(in oklab, var(--dk-accent) 82%, var(--color-fd-primary));
+  --dk-corner-marks:
+    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
   /* Terminal transcripts: dimmed default output, SGR 2 faint text, and quieter `$ ` / `> ` prompt,
      keeping contrast on the card while staying clearly distinct at each step. */
   --dk-term-out: hsl(0, 0%, 42%);
@@ -796,15 +805,7 @@ code {
   z-index: 3;
   color: var(--dk-tick);
   opacity: 0.72;
-  background:
-    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+  background: var(--dk-corner-marks);
 }
 
 #nd-page .dk-code-tabs,
@@ -825,15 +826,7 @@ code {
   z-index: 3;
   color: var(--dk-tick);
   opacity: 0.72;
-  background:
-    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+  background: var(--dk-corner-marks);
 }
 
 #nd-page .dk-tabs:not(.dk-variant-follow) > [role='tablist'] {
@@ -1995,7 +1988,8 @@ html #nd-page .prose table {
 
 /* A label's 24px row sits 4px over its first entry, so the label reads as the group's own. */
 .dk-pages-label + .dk-pages-item,
-.dk-pages-label + .dk-pages-link {
+.dk-pages-label + .dk-pages-link,
+.dk-pages-label + .dk-pages-row {
   margin-top: 0.25rem;
 }
 
@@ -2042,6 +2036,65 @@ button.dk-pages-item {
 .dark .dk-pages-item[aria-current='page'] {
   border-inline-start-color: var(--dk-accent);
   background: color-mix(in oklab, var(--dk-accent) 13%, transparent);
+}
+
+/* A linked parent row pairs its navigating link with an independent chevron toggle button while
+   sharing one full-width hover and active wash. */
+.dk-pages-row {
+  display: flex;
+  align-items: stretch;
+  transition: background-color 120ms;
+}
+
+.dk-pages-row:hover {
+  background: color-mix(in oklab, var(--color-fd-foreground) 4.5%, transparent);
+}
+
+.dk-pages-row:has(> .dk-pages-item[aria-current='page']) {
+  background: color-mix(in oklab, var(--dk-accent) 11%, transparent);
+}
+
+.dark .dk-pages-row:has(> .dk-pages-item[aria-current='page']) {
+  background: color-mix(in oklab, var(--dk-accent) 13%, transparent);
+}
+
+.dk-pages-row > .dk-pages-item {
+  flex: 1;
+  min-width: 0;
+  padding-inline-end: 0.25rem;
+}
+
+.dk-pages-row > .dk-pages-item:hover,
+.dk-pages-row > .dk-pages-item[aria-current='page'],
+.dark .dk-pages-row > .dk-pages-item[aria-current='page'] {
+  background: transparent;
+}
+
+.dk-pages-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-inline: 0.25rem var(--dk-pages-pad, 0.625rem);
+  border: 0;
+  background: transparent;
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms;
+}
+
+.dk-pages-row:has(> .dk-pages-item[aria-current='page']) > .dk-pages-toggle {
+  color: var(--color-fd-headings);
+}
+
+.dk-pages-toggle:hover {
+  color: var(--color-fd-foreground);
+  background: color-mix(in oklab, var(--color-fd-foreground) 5%, transparent);
+}
+
+.dk-pages-toggle:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: -2px;
 }
 
 /* A page named for a file (`code` in its entry) is a chip, as a code token in the table of contents
@@ -2132,10 +2185,10 @@ button.dk-pages-item {
   white-space: nowrap;
 }
 
-/* Expandable sidebar items (`expandable: true` or open `items`): right-aligned disclosure chevron. */
-.dk-pages-item[data-dk-expandable]::after {
+/* Expandable sidebar items (`expandable: true`, folder buttons, or linked-parent toggles): right-aligned disclosure chevron. */
+.dk-pages-item[data-dk-expandable]::after,
+.dk-pages-toggle::after {
   content: '';
-  margin-inline-start: auto;
   width: 0.875rem;
   height: 0.875rem;
   flex: none;
@@ -2149,6 +2202,10 @@ button.dk-pages-item {
   transition: transform 140ms ease, opacity 120ms ease;
 }
 
+.dk-pages-item[data-dk-expandable]::after {
+  margin-inline-start: auto;
+}
+
 /* Beside a chip the chevron takes no free space of its own, so the chip stays flush against it. */
 .dk-pages-item[data-dk-expandable]:has(> .dk-pages-chip)::after {
   margin-inline-start: 0.125rem;
@@ -2156,11 +2213,15 @@ button.dk-pages-item {
 
 .dk-pages-item[data-dk-expandable]:hover::after,
 .dk-pages-item[data-dk-expandable][aria-current='page']::after,
-.dk-pages-item[data-dk-expanded]::after {
+.dk-pages-item[data-dk-expanded]::after,
+.dk-pages-row:hover > .dk-pages-toggle::after,
+.dk-pages-toggle:hover::after,
+.dk-pages-toggle[data-dk-expanded]::after {
   opacity: 0.92;
 }
 
-.dk-pages-item[data-dk-expanded]::after {
+.dk-pages-item[data-dk-expanded]::after,
+.dk-pages-toggle[data-dk-expanded]::after {
   transform: translateY(0.5px) rotate(90deg);
 }
 
@@ -2324,15 +2385,7 @@ button.dk-pages-item {
   color: var(--dk-tick-hover);
   opacity: 0;
   transition: opacity 160ms;
-  background:
-    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+  background: var(--dk-corner-marks);
 }
 
 #nd-page .dk-pager a:hover {
@@ -3868,15 +3921,7 @@ html:has(.dk-search[open]) {
   color: var(--dk-tick-hover);
   opacity: 0;
   transition: opacity 160ms;
-  background:
-    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+  background: var(--dk-corner-marks);
 }
 
 .dk-link-card:hover,

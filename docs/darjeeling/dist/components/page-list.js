@@ -1,6 +1,6 @@
 'use client';
 import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { ThemeRow } from './chrome';
 import { Link } from './link';
 import { SearchField } from './search-trigger';
@@ -21,20 +21,43 @@ if (at.top < box.top || at.bottom > box.bottom) list.scrollTop += at.top - box.t
 const centerCurrent = new Function('list', CENTER_CURRENT);
 const CENTER_COLUMN_SCRIPT = `try { (function (list) { ${CENTER_CURRENT} })(document.currentScript.previousElementSibling); } catch (e) {}`;
 function Groups({ list, onPick }) {
+    const idPrefix = useId();
     const [toggled, setToggled] = useState({});
-    const entry = (item) => {
-        const expandable = Boolean(item.expandable || item.items?.length);
-        const expanded = Boolean(item.items?.length);
-        return (_jsxs(Link, { href: item.href, className: "dk-pages-item", "aria-current": item.href === list.current ? 'page' : undefined, "data-dk-expandable": expandable ? '' : undefined, "data-dk-expanded": expanded ? '' : undefined, onClick: onPick, children: [item.code ? _jsx("code", { children: item.title }) : item.title, item.badge ? _jsx("span", { className: "dk-pages-badge", children: item.badge }) : null, item.chip ? _jsx("code", { className: "dk-pages-chip", children: item.chip }) : null, item.external ? (_jsx("span", { "aria-hidden": true, className: "dk-pages-out", children: "\u2197" })) : null] }, item.href));
-    };
+    const [prevCurrent, setPrevCurrent] = useState(list.current);
+    if (list.current !== prevCurrent) {
+        setPrevCurrent(list.current);
+        let next = null;
+        list.groups.forEach((group, i) => {
+            group.items.forEach((item, j) => {
+                if (!item.items?.length)
+                    return;
+                const key = item.href ? `${group.label ?? i}:${item.href}` : `${group.label ?? i}:${item.title}:${j}`;
+                const holdsCurrent = item.href === list.current || item.items.some((child) => child.href === list.current);
+                if (holdsCurrent && toggled[key] === false) {
+                    next ??= { ...toggled };
+                    delete next[key];
+                }
+            });
+        });
+        if (next)
+            setToggled(next);
+    }
+    const entry = (item) => (_jsxs(Link, { href: item.href, className: "dk-pages-item", "aria-current": item.href === list.current ? 'page' : undefined, "data-dk-expandable": item.expandable ? '' : undefined, onClick: onPick, children: [item.code ? _jsx("code", { children: item.title }) : item.title, item.badge ? _jsx("span", { className: "dk-pages-badge", children: item.badge }) : null, item.chip ? _jsx("code", { className: "dk-pages-chip", children: item.chip }) : null, item.external ? (_jsx("span", { "aria-hidden": true, className: "dk-pages-out", children: "\u2197" })) : null] }, item.href));
     return (_jsx("nav", { className: "dk-pages", "aria-label": "Pages", children: list.groups.map((group, i) => (_jsxs("div", { className: "dk-pages-group", children: [group.label ? _jsx("div", { className: "dk-pages-label", children: group.label }) : null, group.items.map((item, j) => {
                     if (!item.href) {
                         const key = `${group.label ?? i}:${item.title}:${j}`;
+                        const subId = `${idPrefix}-sub-${i}-${j}`;
                         const hasActive = Boolean(item.items?.some((child) => child.href === list.current));
                         const open = hasActive ? (toggled[key] ?? true) : Boolean(toggled[key]);
-                        return (_jsxs(Fragment, { children: [_jsxs("button", { type: "button", className: "dk-pages-item", "data-dk-expandable": "", "data-dk-expanded": open ? '' : undefined, "aria-expanded": open, onClick: () => setToggled((prev) => ({ ...prev, [key]: !open })), children: [item.code ? _jsx("code", { children: item.title }) : item.title, item.badge ? _jsx("span", { className: "dk-pages-badge", children: item.badge }) : null, item.chip ? _jsx("code", { className: "dk-pages-chip", children: item.chip }) : null] }), open && item.items?.length ? _jsx("div", { className: "dk-pages-sub", children: item.items.map(entry) }) : null] }, key));
+                        return (_jsxs(Fragment, { children: [_jsxs("button", { type: "button", className: "dk-pages-item", "data-dk-expandable": "", "data-dk-expanded": open ? '' : undefined, "aria-expanded": open, "aria-controls": item.items?.length ? subId : undefined, onClick: () => setToggled((prev) => ({ ...prev, [key]: !open })), children: [item.code ? _jsx("code", { children: item.title }) : item.title, item.badge ? _jsx("span", { className: "dk-pages-badge", children: item.badge }) : null, item.chip ? _jsx("code", { className: "dk-pages-chip", children: item.chip }) : null] }), open && item.items?.length ? (_jsx("div", { id: subId, className: "dk-pages-sub", children: item.items.map(entry) })) : null] }, key));
                     }
-                    return (_jsxs(Fragment, { children: [entry(item), item.items?.length ? _jsx("div", { className: "dk-pages-sub", children: item.items.map(entry) }) : null] }, item.href));
+                    if (item.items?.length) {
+                        const key = `${group.label ?? i}:${item.href}`;
+                        const subId = `${idPrefix}-sub-${i}-${j}`;
+                        const open = toggled[key] ?? true;
+                        return (_jsxs(Fragment, { children: [_jsxs("div", { className: "dk-pages-row", children: [_jsxs(Link, { href: item.href, className: "dk-pages-item", "aria-current": item.href === list.current ? 'page' : undefined, onClick: onPick, children: [item.code ? _jsx("code", { children: item.title }) : item.title, item.badge ? _jsx("span", { className: "dk-pages-badge", children: item.badge }) : null, item.chip ? _jsx("code", { className: "dk-pages-chip", children: item.chip }) : null, item.external ? (_jsx("span", { "aria-hidden": true, className: "dk-pages-out", children: "\u2197" })) : null] }), _jsx("button", { type: "button", className: "dk-pages-toggle", "data-dk-expanded": open ? '' : undefined, "aria-expanded": open, "aria-controls": subId, "aria-label": `${open ? 'Collapse' : 'Expand'} ${item.title}`, onClick: () => setToggled((prev) => ({ ...prev, [key]: !open })) })] }), open ? (_jsx("div", { id: subId, className: "dk-pages-sub", children: item.items.map(entry) })) : null] }, item.href));
+                    }
+                    return entry(item);
                 })] }, group.label ?? i))) }));
 }
 function Foot({ list, github, hideThemeRow }) {

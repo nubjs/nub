@@ -128,8 +128,7 @@
   }
 }
 
-/* A benchmark or a transcript (`Bench`, `ShimDemo`) is a code plate that Darjeeling does not draw.
-   The corner marks repeat its `figure.shiki::before`, which it offers to no other element. */
+/* A benchmark or a transcript (`Bench`, `ShimDemo`): a code block's plate around something else. */
 .nub-code-panel {
   position: relative;
   border: 1px solid var(--color-fd-border);
@@ -142,15 +141,7 @@
   pointer-events: none;
   color: var(--dk-tick);
   opacity: 0.72;
-  background:
-    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
-    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
+  background: var(--dk-corner-marks);
 }
 
 .nub-code-separator,
@@ -305,6 +296,9 @@
 }
 [data-toc-popover-trigger] svg {
   translate: 0 -0.25px;
+}
+.dk-pages-toggle::after {
+  translate: 0 -0.75px;
 }
 .dk-search-field kbd > span {
   padding-top: 2px;
