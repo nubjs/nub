@@ -2829,7 +2829,7 @@ version = "0.1.0"
 
 [[package]]
 name = "nub-phantom-core"
-version = "0.11.5"
+version = "0.1.0"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",

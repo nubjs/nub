@@ -14,10 +14,11 @@
 # package.json) and the blake3 transpile-cache-key contract. Any oxc/napi bump
 # must move in BOTH workspaces together.
 #
-# It depends on `crates/nub-cache-key`, `crates/nub-data-formats` and
-# `crates/nub-tsconfig` (all of which stay members of the MAIN workspace) via the
-# `../…` path deps below — path deps crossing the workspace boundary. Their
-# manifests inherit nothing from a workspace, so they parse standalone wherever this
+# It depends on `crates/nub-cache-key`, `crates/nub-data-formats`,
+# `crates/nub-phantom-core` and `crates/nub-tsconfig` (all of which stay members of
+# the MAIN workspace) via the `../…` path deps below — path deps crossing the
+# workspace boundary. Their manifests inherit nothing from a workspace
+# (`scripts/cross-manifests.test.mts`), so they parse standalone wherever this
 # workspace is built; here they are just path dependencies that this workspace
 # recompiles under its own unwind profile.
 #
