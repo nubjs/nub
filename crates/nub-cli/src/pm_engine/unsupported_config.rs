@@ -466,7 +466,13 @@ pub(crate) fn pnpm_workspace_setting(dir: &Path, key: &str) -> Option<serde_json
         return None;
     }
     let settings = crate::pm_engine::use_nub::read_workspace_yaml(root).ok()??;
-    settings.get(key).cloned()
+    let value = settings.get(key)?;
+    match value.as_str() {
+        Some(shell) if key == "scriptShell" => {
+            Some(aube_manifest::workspace::script_shell_in(root, shell).into())
+        }
+        _ => Some(value.clone()),
+    }
 }
 
 fn npmrc_bool_set_in(paths: &[PathBuf], key: &str) -> bool {

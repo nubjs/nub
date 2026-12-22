@@ -1431,6 +1431,7 @@ fn a_command_line_only_v8_flag_is_refused_by_naming_the_field_that_takes_it() {
 /// `nodeOptions` and `scriptShell` in a pnpm project's workspace yaml reach a
 /// member's scripts, above `.npmrc`; in any other project the file isn't read.
 /// pnpm 11 has no other file for them, and pnpm 10 takes both from `.npmrc` too.
+/// A shell given as a path starts at the yaml, wherever the script runs.
 #[cfg(unix)]
 #[test]
 fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
@@ -1446,16 +1447,13 @@ fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
     let yaml = root.join("pnpm-workspace.yaml");
     std::fs::write(
         &yaml,
-        format!(
-            "packages: [packages/*]\nnodeOptions: --max-old-space-size=8192\nscriptShell: {}\n",
-            shell.display()
-        ),
+        "packages: [packages/*]\nnodeOptions: --max-old-space-size=8192\nscriptShell: ./shell.sh\n",
     )
     .unwrap();
     std::fs::write(root.join(".npmrc"), "node-options=--stack-size=1000\n").unwrap();
     std::fs::write(
         member.join("package.json"),
-        r#"{"name":"app","version":"1.0.0","scripts":{"show":"echo \"[$SHELL_USED] $NODE_OPTIONS\""}}"#,
+        r#"{"name":"app","version":"1.0.0","scripts":{"show":"echo \"[$SHELL_USED] $NODE_OPTIONS\"","postinstall":"echo \"[$SHELL_USED]\" > installed"}}"#,
     )
     .unwrap();
     let show_with = |fields: &str, script_shell: &str| {
@@ -1492,6 +1490,23 @@ fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
         assert!(shown.contains("--max-old-space-size=8192"), "{shown}");
         assert!(!shown.contains("--stack-size"), "{shown}");
     }
+
+    show(r#","packageManager":"pnpm@11.29.1""#);
+    let installed = Command::new(nub_binary())
+        .current_dir(root)
+        .args(["install", "--no-frozen-lockfile"])
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("home/config"))
+        .env("XDG_CACHE_HOME", root.join("home/cache"))
+        .env("XDG_DATA_HOME", root.join("home/data"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    let ran = std::fs::read_to_string(member.join("installed")).unwrap();
+    assert_eq!(ran, "[custom]\n", "a member's own install script");
+    // Its lockfile would make every later project pnpm's.
+    std::fs::remove_file(root.join("pnpm-lock.yaml")).unwrap();
 
     let shown = show(r#","packageManager":"npm@11.0.0","workspaces":["packages/*"]"#);
     assert!(shown.starts_with("[]"), "{shown}");

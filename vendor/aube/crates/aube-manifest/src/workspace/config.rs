@@ -881,8 +881,29 @@ pub fn load_raw(project_dir: &Path) -> Result<BTreeMap<String, yaml_serde::Value
         if content.trim().is_empty() {
             return Ok(BTreeMap::new());
         }
-        crate::parse_yaml(&path, content)
+        let mut raw = crate::parse_yaml(&path, content)?;
+        resolve_script_shell(&mut raw, project_dir);
+        Ok(raw)
     })
+}
+
+fn resolve_script_shell(raw: &mut BTreeMap<String, yaml_serde::Value>, dir: &Path) {
+    if let Some(yaml_serde::Value::String(shell)) = raw.get_mut("scriptShell") {
+        *shell = script_shell_in(dir, shell);
+    }
+}
+
+/// The `scriptShell` a workspace yaml in `dir` names. A path starts at `dir`, as
+/// in pnpm 11 and 12, for scripts run in every member and dependency; a bare
+/// name is a command for `PATH`. pnpm 10 joins nothing, so there a path works
+/// only for a script of the root's own.
+pub fn script_shell_in(dir: &Path, shell: &str) -> String {
+    if Path::new(shell).has_root() || !shell.contains(['/', '\\']) {
+        return shell.to_string();
+    }
+    aube_util::path::normalize_lexical(&dir.join(shell))
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// One top-level key of the workspace yaml, `None` when it is absent or null.
@@ -925,8 +946,9 @@ pub fn load_both(
     let value: yaml_serde::Value = crate::parse_yaml(&path, content.clone())?;
     let typed: WorkspaceConfig = yaml_serde::from_value(value.clone())
         .map_err(|e| crate::Error::parse_yaml_err(&path, content.clone(), &e))?;
-    let raw: BTreeMap<String, yaml_serde::Value> = yaml_serde::from_value(value)
+    let mut raw: BTreeMap<String, yaml_serde::Value> = yaml_serde::from_value(value)
         .map_err(|e| crate::Error::parse_yaml_err(&path, content, &e))?;
+    resolve_script_shell(&mut raw, project_dir);
     RAW_CACHE.insert(project_dir, now, raw.clone());
     Ok((typed, raw))
 }
