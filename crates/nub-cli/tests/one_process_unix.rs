@@ -17,16 +17,20 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Grows `<name>.ticks` while it runs and notes each Ctrl+C in `<name>.ints`, then
-/// takes a moment to shut down, so a second Ctrl+C would be noted too.
+/// `server.js <name> [reader]` grows `<name>.ticks` while it runs and notes each Ctrl+C
+/// in `<name>.ints`, then takes a moment to shut down, so a second Ctrl+C would be noted
+/// too. As the reader it first waits for Enter, and then keeps the terminal it was given.
 const SERVER: &str = r#"const fs = require("fs");
-const file = `${__dirname}/${process.argv[2]}`;
+const [name, reader] = process.argv.slice(2);
+const file = `${__dirname}/${name}`;
 process.on("SIGINT", () => {
   fs.appendFileSync(`${file}.ints`, "x");
   setTimeout(() => process.exit(7), 300);
 });
 fs.writeFileSync(`${file}.pid`, String(process.pid));
-setInterval(() => fs.appendFileSync(`${file}.ticks`, "x"), 20);
+const start = () => setInterval(() => fs.appendFileSync(`${file}.ticks`, "x"), 20);
+if (reader === name) process.stdin.once("data", () => (process.stdin.pause(), start()));
+else start();
 "#;
 
 /// Takes one key in raw mode, as a full-screen program does. Setting the mode and
@@ -52,7 +56,8 @@ const TOOL: &str = "#!/bin/sh\nset -- $(ps -o pgid= -o tpgid= -p $$)\n[ \"$1\" =
 
 /// Two servers sharing the terminal, as `make -j` and `run-p` start theirs.
 const PARALLEL: &str = r#"for (const name of ["left", "right"])
-  require("child_process").spawn(process.argv[2], ["server.js", name], { stdio: "inherit" });
+  require("child_process").spawn(
+    process.argv[2], ["server.js", name, ...process.argv.slice(3)], { stdio: "inherit" });
 process.on("SIGINT", () => {});
 "#;
 
@@ -272,6 +277,18 @@ impl Terminal {
         self.keyboard.write_all(keys.as_bytes()).unwrap();
     }
 
+    /// Type `command` with the arguments that make it run `server`, and press Enter for a
+    /// server that `reads`.
+    fn start(&mut self, command: &str, server: &Server, reads: bool) -> bool {
+        let name = server.0.file_name().unwrap().to_str().unwrap();
+        let reader = if reads { name } else { "" };
+        self.press(&format!("{command} {name} {reader}\n"));
+        if reads && within(PATIENCE, || server.len("pid") > 0) {
+            self.press("\n");
+        }
+        server.runs()
+    }
+
     fn shows(&self, text: &str) -> bool {
         within(PATIENCE, || self.screen.lock().unwrap().contains(text))
     }
@@ -299,37 +316,41 @@ impl Drop for Terminal {
 #[test]
 fn ctrl_z_pauses_the_program_and_gives_the_shell_back() {
     let dir = project("stop");
-    each_launch("server", |how, command, name| {
-        let server = Server::new(&dir, name);
-        let mut terminal = Terminal::open(&dir);
-        terminal.press(&format!("{command} {name}\n"));
-        assert!(server.runs(), "{how} never started: {}", terminal.screen());
+    each_launch("server", |how, command, row| {
+        for reads in [false, true] {
+            let name = format!("{row}-{reads}");
+            let how = format!("{how}, reads the terminal: {reads}");
+            let server = Server::new(&dir, &name);
+            let mut terminal = Terminal::open(&dir);
+            let started = terminal.start(command, &server, reads);
+            assert!(started, "{how} never started: {}", terminal.screen());
 
-        terminal.press("\x1a");
-        assert!(
-            terminal.has_prompt(),
-            "{how}: Ctrl+Z left the terminal frozen: {}",
-            terminal.screen()
-        );
-        assert!(server.is_still(), "{how}: Ctrl+Z did not pause the program");
+            terminal.press("\x1a");
+            assert!(
+                terminal.has_prompt(),
+                "{how}: Ctrl+Z left the terminal frozen: {}",
+                terminal.screen()
+            );
+            assert!(server.is_still(), "{how}: Ctrl+Z did not pause the program");
 
-        terminal.press("bg\n");
-        assert!(server.runs(), "{how}: bg did not resume the program");
-        assert!(terminal.has_prompt(), "{how}: bg took the terminal");
+            terminal.press("bg\n");
+            assert!(server.runs(), "{how}: bg did not resume the program");
+            assert!(terminal.has_prompt(), "{how}: bg took the terminal");
 
-        terminal.press("fg\n");
-        assert!(server.runs(), "{how}: fg stopped the program");
-        terminal.press("\x1a");
-        assert!(terminal.has_prompt(), "{how}: Ctrl+Z only worked once");
-        terminal.press("fg\n");
-        assert!(server.runs(), "{how}: fg did not resume the program");
+            terminal.press("fg\n");
+            assert!(server.runs(), "{how}: fg stopped the program");
+            terminal.press("\x1a");
+            assert!(terminal.has_prompt(), "{how}: Ctrl+Z only worked once");
+            terminal.press("fg\n");
+            assert!(server.runs(), "{how}: fg did not resume the program");
 
-        terminal.press("\x03");
-        assert!(terminal.has_prompt(), "{how}: Ctrl+C did not end it");
-        assert!(server.stops(), "{how}: the program outlived Ctrl+C");
-        // `node --watch` passes Ctrl+C on to a program that got it already.
-        if how != "nub watch" {
-            assert_eq!(server.len("ints"), 1, "{how}: SIGINTs for one Ctrl+C");
+            terminal.press("\x03");
+            assert!(terminal.has_prompt(), "{how}: Ctrl+C did not end it");
+            assert!(server.stops(), "{how}: the program outlived Ctrl+C");
+            // `node --watch` passes Ctrl+C on to a program that got it already.
+            if !how.starts_with("nub watch") {
+                assert_eq!(server.len("ints"), 1, "{how}: SIGINTs for one Ctrl+C");
+            }
         }
     });
     let _ = std::fs::remove_dir_all(&dir);
@@ -389,58 +410,104 @@ fn a_tool_the_program_runs_is_in_the_foreground() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The kernel sends a key only to the process group in front, which is one program's
+/// own once that program has read from the terminal.
 #[test]
-fn ctrl_c_reaches_everything_running_together() {
+fn keys_reach_everything_running_together() {
     let dir = project("together");
     for (how, command) in [
         ("node twice", "node parallel.js node"),
         ("nub twice", "node parallel.js ./nub"),
         ("nub run -r", "./nub run -r --parallel go"),
     ] {
-        let servers = ["left", "right"].map(|name| Server::new(&dir, name));
-        let mut terminal = Terminal::open(&dir);
-        terminal.press(&format!("{command}\n"));
-        for server in &servers {
-            assert!(server.runs(), "{how} never started: {}", terminal.screen());
-        }
-        terminal.press("\x03");
-        for server in &servers {
-            let name = server.0.display();
-            assert!(server.stops(), "{how}: {name} outlived Ctrl+C");
-            assert_eq!(server.len("ints"), 1, "{how}: SIGINTs for {name}");
-            let _ = std::fs::remove_file(server.0.with_extension("ints"));
-        }
-        assert!(terminal.has_prompt(), "{how}: {}", terminal.screen());
-    }
+        for reader in ["", "left"] {
+            let servers = ["left", "right"].map(|name| Server::new(&dir, name));
+            let mut terminal = Terminal::open(&dir);
+            let how = format!("{how}, reader: {reader:?}");
+            terminal.press(&format!("{command} {reader}\n"));
+            if within(PATIENCE, || servers.iter().all(|s| s.len("pid") > 0)) {
+                terminal.press("\n");
+            }
+            let all_run = || servers.iter().all(Server::runs);
+            assert!(all_run(), "{how} never started: {}", terminal.screen());
 
+            terminal.press("\x1a");
+            assert!(
+                terminal.has_prompt(),
+                "{how}: Ctrl+Z left the terminal frozen: {}",
+                terminal.screen()
+            );
+            for server in &servers {
+                let name = server.0.display();
+                assert!(server.is_still(), "{how}: Ctrl+Z did not pause {name}");
+            }
+            terminal.press("fg\n");
+            assert!(all_run(), "{how}: fg did not resume both");
+
+            terminal.press("\x03");
+            for server in &servers {
+                let name = server.0.display();
+                assert!(server.stops(), "{how}: {name} outlived Ctrl+C");
+                assert_eq!(server.len("ints"), 1, "{how}: SIGINTs for {name}");
+            }
+            assert!(terminal.has_prompt(), "{how}: {}", terminal.screen());
+            for file in ["pid", "ticks", "ints"] {
+                for server in &servers {
+                    let _ = std::fs::remove_file(server.0.with_extension(file));
+                }
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Bash carries on after a command that exits with 130, and stops after one that died
-/// of Ctrl+C.
+/// of Ctrl+C if it got the key too.
 #[test]
 fn ctrl_c_ends_the_script_that_runs_nub() {
     let dir = project("script");
-    each_launch("idle", |how, command, name| {
+    each_launch("idle", |how, command, row| {
         // `node --watch` ends with a success on Ctrl+C.
         if how == "nub watch" {
             return;
         }
-        let (server, next) = (Server::new(&dir, name), format!("{name}.next"));
-        let script = format!("{name}.sh");
-        std::fs::write(
-            dir.join(&script),
-            format!("{command} {name}\ntouch {next}\n"),
-        )
-        .unwrap();
-        let mut terminal = Terminal::open(&dir);
-        terminal.press(&format!("bash {script}\n"));
-        assert!(server.runs(), "{how} never started: {}", terminal.screen());
-        terminal.press("\x03");
-        assert!(terminal.has_prompt(), "{how}: {}", terminal.screen());
-        assert!(server.stops(), "{how}: the program outlived Ctrl+C");
-        assert!(!dir.join(next).exists(), "{how}: the script went on");
+        for reads in [false, true] {
+            let name = format!("{row}-{reads}");
+            let how = format!("{how}, reads the terminal: {reads}");
+            let (server, script) = (Server::new(&dir, &name), format!("{name}.sh"));
+            let text = format!("{command} \"$@\"\ntouch {name}.next\n");
+            std::fs::write(dir.join(&script), text).unwrap();
+            let mut terminal = Terminal::open(&dir);
+            let started = terminal.start(&format!("bash {script}"), &server, reads);
+            assert!(started, "{how} never started: {}", terminal.screen());
+            terminal.press("\x03");
+            assert!(terminal.has_prompt(), "{how}: {}", terminal.screen());
+            assert!(server.stops(), "{how}: the program outlived Ctrl+C");
+            let next = dir.join(format!("{name}.next"));
+            assert!(!next.exists(), "{how}: the script went on");
+        }
     });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A program that shuts down cleanly on Ctrl+C reads as a success.
+#[test]
+fn ctrl_c_skips_the_post_script() {
+    let dir = project("post");
+    std::fs::write(dir.join("tidy.js"), SERVER.replace("exit(7)", "exit(0)")).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","scripts":{"serve":"exec node tidy.js server","postserve":"touch post"}}"#,
+    )
+    .unwrap();
+    let server = Server::new(&dir, "server");
+    let mut terminal = Terminal::open(&dir);
+    terminal.press("./nub run serve\n");
+    assert!(server.runs(), "never started: {}", terminal.screen());
+    terminal.press("\x03");
+    assert!(terminal.has_prompt(), "{}", terminal.screen());
+    assert!(server.stops(), "the program outlived Ctrl+C");
+    assert!(!dir.join("post").exists(), "nub went on to postserve");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -10,27 +10,29 @@
 //! - **The terminal** goes to a child as it starts if nub is the whole job, and
 //!   otherwise when the child reaches for it. It comes back when that child exits
 //!   or stops.
+//! - **Keys** (Ctrl+C, Ctrl+\, Ctrl+Z) reach only the group that has the terminal.
+//!   When that is a child's, nub passes them to its other children and to its own
+//!   group. Ctrl+Z shows as that child stopping, and its [`Watcher`] reports the rest.
 //! - **A stop** (Ctrl+Z, or reading the terminal from the background) stops nub
 //!   too, or the shell would wait forever for a job that no longer runs. `fg` and
 //!   `bg` then resume nub, which resumes its children.
 //!
-//! sudo does the last two the same way (its `src/suspend_parent.c`).
+//! sudo handles the terminal and stops the same way (its `src/suspend_parent.c`).
 //!
-//! SIGKILL is the one signal nothing can relay. A [`Watcher`] ends the children then.
+//! SIGKILL is the one signal nothing can relay. The watcher ends the children then.
 
 use std::fs::File;
-use std::io::{PipeWriter, Write};
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::{Mutex, MutexGuard, Once};
 
 use libc::{
-    SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGUSR1,
-    SIGUSR2, SIGWINCH, c_int, pid_t,
+    SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGPIPE, SIGQUIT, SIGSTOP, SIGTERM, SIGTSTP, SIGTTIN,
+    SIGTTOU, SIGUSR1, SIGUSR2, SIGWINCH, c_int, pid_t,
 };
-
-use super::spawn::Reach;
 
 /// What nub does not act on itself while a program runs.
 const HEARD: [c_int; 10] = [
@@ -52,9 +54,9 @@ struct Job {
     /// The child that has the terminal, or gets it back once nub is the foreground
     /// job again.
     holder: Option<pid_t>,
-    /// Nub got Ctrl+Z itself and stops once its children have.
+    /// The job got Ctrl+Z, and nub stops once its children have.
     stopping: bool,
-    /// Nub was told to end, by this signal.
+    /// The job was told to end, by this signal.
     ending: Option<c_int>,
     /// The last child to end died of SIGINT.
     interrupted: bool,
@@ -65,6 +67,8 @@ struct Child {
     group: pid_t,
     /// The signal it is stopped by.
     stopped: Option<c_int>,
+    /// `None` if it could not start: a run without it beats no run.
+    watcher: Option<Watcher>,
 }
 
 /// A panic elsewhere cannot leave this state broken, and giving up on it would leave
@@ -73,19 +77,19 @@ fn job() -> MutexGuard<'static, Job> {
     JOB.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Relay signals to `pid`'s process group until [`untrack`].
+/// Make `pid`'s process group part of the job until [`untrack`].
 pub(super) fn track(pid: u32) {
+    listen();
+    let group = pid as pid_t;
+    let watcher = Watcher::start(group);
     let mut job = job();
     job.children.push(Child {
-        group: pid as pid_t,
+        group,
         stopped: None,
+        watcher,
     });
-    // One of several cannot keep the terminal: Ctrl+C would reach it alone.
-    if job.children.len() > 1 {
-        job.take_terminal_back();
-        job.holder = None;
-    }
-    listen();
+    // It may have stopped to read the terminal before nub was listening.
+    job.look();
 }
 
 /// Call once the child has been reaped. A later signal must not reach whatever
@@ -95,7 +99,12 @@ pub(super) fn untrack(pid: u32, status: Option<&ExitStatus>) {
     job.interrupted = status.and_then(ExitStatusExt::signal) == Some(SIGINT);
     let group = pid as pid_t;
     if let Some(at) = job.children.iter().rposition(|c| c.group == group) {
-        job.children.remove(at);
+        // Before the terminal comes back, because on macOS the watcher has to see its
+        // group in front to report the Ctrl+C that ended the child.
+        let watcher = job.children.remove(at).watcher;
+        for signal in watcher.map(Watcher::dismiss).unwrap_or_default() {
+            job.pass_on(signal, group);
+        }
     }
     if job.holder == Some(group) {
         job.take_terminal_back();
@@ -131,9 +140,9 @@ pub(super) fn offer_terminal(pid: u32) {
     }
 }
 
-/// Start nothing new once nub has been told to end. A child that shuts down cleanly
-/// on SIGTERM looks like a success, and a recursive run would go on to the next
-/// package.
+/// Start nothing new once the job has been told to end. A child that shuts down
+/// cleanly on Ctrl+C or SIGTERM looks like a success, and nub would go on to the
+/// `post` script or the next package.
 pub(super) fn exit_if_ending() {
     let Some(signal) = job().ending else { return };
     while !job().children.is_empty() {
@@ -183,14 +192,7 @@ fn listen() {
 impl Job {
     fn on_signal(&mut self, signal: c_int) {
         match signal {
-            SIGCHLD => {
-                for child in &mut self.children {
-                    if let Some(stopped) = stop_or_continue(child.group) {
-                        child.stopped = stopped;
-                    }
-                }
-                self.settle();
-            }
+            SIGCHLD => self.look(),
             SIGCONT => self.resume(),
             // Every other signal reaches nub alone: from the terminal while nub's
             // group is in the foreground, or from whoever sent it.
@@ -198,15 +200,53 @@ impl Job {
                 for child in &self.children {
                     send(child.group, signal);
                 }
-                match signal {
-                    SIGTSTP => {
-                        self.stopping = true;
-                        self.settle();
-                    }
-                    SIGINT | SIGTERM => self.ending = Some(signal),
-                    _ => {}
+                self.heard(signal);
+                self.settle();
+            }
+        }
+    }
+
+    /// Find out what happened to the children since the last look, and act on it.
+    fn look(&mut self) {
+        let mut keys = Vec::new();
+        for child in &mut self.children {
+            if let Some(stopped) = stop_or_continue(child.group) {
+                child.stopped = stopped;
+                // Some full-screen programs answer Ctrl+Z with a SIGSTOP.
+                if matches!(stopped, Some(SIGTSTP | SIGSTOP))
+                    && !self.stopping
+                    && Tty::open().is_some_and(|tty| tty.foreground() == child.group)
+                {
+                    keys.push((SIGTSTP, child.group));
                 }
             }
+            let reports = child.watcher.as_ref().map(Watcher::reports);
+            keys.extend(reports.into_iter().flatten().map(|s| (s, child.group)));
+        }
+        for (signal, group) in keys {
+            self.pass_on(signal, group);
+        }
+        self.settle();
+    }
+
+    /// Give the rest of the job a signal that only the child in `group` got.
+    fn pass_on(&mut self, signal: c_int, group: pid_t) {
+        if signal == SIGTSTP {
+            // First, so that a nub above this one finds its own child in front too.
+            self.take_terminal_back();
+        }
+        for child in self.children.iter().filter(|c| c.group != group) {
+            send(child.group, signal);
+        }
+        send_to_own_group(signal);
+        self.heard(signal);
+    }
+
+    fn heard(&mut self, signal: c_int) {
+        match signal {
+            SIGTSTP => self.stopping = true,
+            SIGINT | SIGTERM => self.ending = Some(signal),
+            _ => {}
         }
     }
 
@@ -223,7 +263,9 @@ impl Job {
             || self.children.iter().any(|c| Some(c.group) == foreground);
 
         let reaching = |c: &&Child| matches!(c.stopped, Some(SIGTTIN | SIGTTOU));
-        if let Some(child) = self.children.iter().find(reaching) {
+        if !self.stopping
+            && let Some(child) = self.children.iter().find(reaching)
+        {
             let (group, signal) = (child.group, child.stopped.unwrap_or(SIGTTIN));
             if foreground == Some(own_group()) || foreground == Some(group) {
                 if let Some(tty) = &tty {
@@ -249,10 +291,13 @@ impl Job {
 
     /// Stop nub, and return once something resumes it.
     fn stop_with_children(&mut self, signal: c_int) {
-        let had_terminal = self.take_terminal_back();
-        // The kernel sent this to the child's group and would have sent it to nub's
-        // had they been one, so the rest of a pipeline has to hear it from nub.
-        stop_self(signal, had_terminal || signal != SIGTSTP);
+        self.take_terminal_back();
+        if signal != SIGTSTP {
+            // The kernel stops the whole group of a program that reaches for the
+            // terminal, and the child's was not nub's.
+            send_to_own_group(signal);
+        }
+        stop_self(signal);
         self.stopping = false;
         if signal == SIGTSTP {
             // The kernel drops a stop no shell could undo (nub as a container's or a
@@ -280,18 +325,15 @@ impl Job {
         tty.set_foreground(group);
     }
 
-    /// Whether the terminal was a child's, and now is nub's. After `bg` it is the
-    /// shell's and stays there.
-    fn take_terminal_back(&self) -> bool {
+    /// After `bg` the terminal is the shell's and stays there.
+    fn take_terminal_back(&self) {
         let (Some(group), Some(tty)) = (self.holder, Tty::open()) else {
-            return false;
+            return;
         };
         let foreground = tty.foreground();
-        let held = foreground != own_group() && (foreground == group || is_gone(foreground));
-        if held {
+        if foreground != own_group() && (foreground == group || is_gone(foreground)) {
             tty.set_foreground(own_group());
         }
-        held
     }
 }
 
@@ -311,22 +353,31 @@ fn stop_or_continue(pid: pid_t) -> Option<Option<c_int>> {
     }
 }
 
-/// Stop this process the way `signal` stops one with no handler, first sending it to
-/// the rest of nub's process group if `group`.
-fn stop_self(signal: c_int, group: bool) {
-    // SAFETY: plain signal calls. The disposition nub had is put back.
+/// Stop this process the way `signal` stops one with no handler.
+fn stop_self(signal: c_int) {
+    // Sent to this thread, so it cannot run on before the stop lands.
+    // SAFETY: a plain signal call.
+    with_action(signal, libc::SIG_DFL, || unsafe {
+        libc::raise(signal);
+    });
+}
+
+/// Nub itself misses it, or it would take it for a signal to relay.
+fn send_to_own_group(signal: c_int) {
+    // SAFETY: a plain signal call.
+    with_action(signal, libc::SIG_IGN, || unsafe {
+        libc::kill(0, signal);
+    });
+}
+
+fn with_action(signal: c_int, action: libc::sighandler_t, run: impl FnOnce()) {
+    // SAFETY: plain signal calls. The action nub had is put back.
     unsafe {
         let mut before: libc::sigaction = std::mem::zeroed();
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = libc::SIG_IGN;
-        libc::sigaction(signal, &action, &mut before);
-        if group {
-            libc::kill(0, signal);
-        }
-        action.sa_sigaction = libc::SIG_DFL;
-        libc::sigaction(signal, &action, std::ptr::null_mut());
-        // Sent to this thread, so it cannot run on before the stop lands.
-        libc::raise(signal);
+        let mut now: libc::sigaction = std::mem::zeroed();
+        now.sa_sigaction = action;
+        libc::sigaction(signal, &now, &mut before);
+        run();
         libc::sigaction(signal, &before, std::ptr::null_mut());
     }
 }
@@ -379,32 +430,65 @@ impl Tty {
     }
 }
 
-/// Ends a child's process group when nub dies without a chance to (SIGKILL). Dropped
-/// once the child is done, it leaves alone what the program meant to keep running.
-///
-/// It is a process inside the child's group, waiting on a pipe that only nub can write
-/// to and that closes however nub dies (#480). In there a SIGKILL for nub's own group
-/// misses it, and the group's id cannot be reused while it lives.
+/// A process inside a child's group, for the two things only it can do: hear a Ctrl+C
+/// that went to that group alone, and end the group when nub dies without a chance to
+/// (SIGKILL, #480). A SIGKILL for nub's own group misses it, and the group's id cannot
+/// be reused while it lives.
 ///
 /// It is a bare fork, because running nub again for this cost 3 ms, half of a short
 /// `nub run`.
-pub struct Watcher {
-    pipe: PipeWriter,
+struct Watcher {
+    /// Signals it reports come in here. It sees the other end close however nub dies.
+    channel: UnixStream,
     pid: pid_t,
 }
 
-/// `None` where a pdeathsig covers the child already, and when the watcher cannot
-/// start: a run without it beats no run.
-pub(super) fn guard(child: &std::process::Child, reach: Reach) -> Option<Watcher> {
-    if cfg!(target_os = "linux") && reach == Reach::Child {
-        return None;
+impl Watcher {
+    fn start(group: pid_t) -> Option<Self> {
+        let (ours, theirs) = UnixStream::pair().ok()?;
+        ours.set_nonblocking(true).ok()?;
+        // SAFETY: `watch` is all that runs in the new process, and signals wait until
+        // it is ready for them. This thread's mask is put back.
+        let pid = unsafe {
+            let mut all: libc::sigset_t = std::mem::zeroed();
+            let mut before: libc::sigset_t = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut before);
+            let pid = libc::fork();
+            if pid == 0 {
+                watch(group, theirs.as_raw_fd(), &before);
+            }
+            libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+            pid
+        };
+        if pid < 0 {
+            return None;
+        }
+        // Here too, so that it is in the group before the group has the terminal.
+        // SAFETY: a plain call on a child nub has not reaped.
+        unsafe { libc::setpgid(pid, group) };
+        Some(Self { channel: ours, pid })
     }
-    let (theirs, ours) = std::io::pipe().ok()?;
-    // SAFETY: `watch` is all that runs in the new process.
-    match unsafe { libc::fork() } {
-        -1 => None,
-        0 => unsafe { watch(child.id() as pid_t, theirs.as_raw_fd()) },
-        pid => Some(Watcher { pipe: ours, pid }),
+
+    /// The signals its group got that nub did not.
+    fn reports(&self) -> Vec<c_int> {
+        let mut signals = [0; 16];
+        let count = (&self.channel).read(&mut signals).unwrap_or(0);
+        signals[..count].iter().map(|&s| s.into()).collect()
+    }
+
+    /// Stand down once the child is done, leaving alone what the program meant to keep
+    /// running. It reports what its group got up to now first.
+    fn dismiss(mut self) -> Vec<c_int> {
+        let _ = self.channel.write_all(&[1]);
+        // SAFETY: a child of nub's that nothing else waits for, so it cannot linger as a
+        // zombie under a run with many packages.
+        unsafe {
+            // Something may have stopped the whole group.
+            libc::kill(self.pid, SIGCONT);
+            while libc::waitpid(self.pid, std::ptr::null_mut(), 0) < 0 && interrupted() {}
+        }
+        self.reports()
     }
 }
 
@@ -412,7 +496,7 @@ pub(super) fn guard(child: &std::process::Child, reach: Reach) -> Option<Watcher
 ///
 /// For a process just forked from one with other threads, any of which may have held
 /// the allocator's lock or another: system calls only.
-unsafe fn watch(group: pid_t, pipe: c_int) -> ! {
+unsafe fn watch(group: pid_t, channel: c_int, mask: &libc::sigset_t) -> ! {
     // SAFETY: async-signal-safe calls on values this process owns.
     unsafe {
         // Fails when the group is gone already, with nothing left to guard.
@@ -421,13 +505,20 @@ unsafe fn watch(group: pid_t, pipe: c_int) -> ! {
         }
         // Signals to the group are the program's. One that stopped this process would
         // also leave nub waiting for it for good.
-        for signal in HEARD.into_iter().chain([SIGTTIN, SIGTTOU]) {
+        for signal in HEARD.into_iter().chain([SIGTTIN, SIGTTOU, SIGPIPE]) {
             libc::signal(signal, libc::SIG_IGN);
+        }
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = report as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+        for signal in [SIGINT, SIGQUIT] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
         }
         // A copy of the pipe another child writes its output to would keep nub reading
         // from it after that child is done.
-        libc::dup2(pipe, 0);
+        libc::dup2(channel, 0);
         close_all_but_stdin();
+        libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut());
 
         let mut byte = 0u8;
         let told = loop {
@@ -440,6 +531,37 @@ unsafe fn watch(group: pid_t, pipe: c_int) -> ! {
             libc::kill(-group, SIGTERM);
         }
         libc::_exit(0)
+    }
+}
+
+/// The [`Watcher`]'s handler. The rest of the job has to hear what was meant for all of
+/// it: a key, which goes to the group in front, or a signal a member sent to its whole
+/// group, as another nub in there does to pass one on. What nub sent the group itself,
+/// it sent to everyone, and what a process outside sent (a test runner stopping its
+/// server, process by process) was not for the job.
+extern "C" fn report(signal: c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    // SAFETY: async-signal-safe calls, and the kernel passes a valid `info`.
+    unsafe {
+        let nub = libc::getppid();
+        let group = libc::getpgrp();
+        let sender = (*info).si_pid();
+        // The sender of a key is 0 on Linux, and the terminal app on macOS.
+        if sender != nub && (libc::getpgid(sender) == group || foreground_group() == group) {
+            let byte = signal as u8;
+            libc::write(0, (&raw const byte).cast(), 1);
+            libc::kill(nub, SIGCHLD);
+        }
+    }
+}
+
+/// [`Tty::foreground`] for a signal handler.
+fn foreground_group() -> pid_t {
+    // SAFETY: async-signal-safe calls, on an fd of this function's own.
+    unsafe {
+        let tty = libc::open(c"/dev/tty".as_ptr(), libc::O_RDONLY);
+        let group = libc::tcgetpgrp(tty);
+        libc::close(tty);
+        group
     }
 }
 
@@ -482,15 +604,6 @@ unsafe fn close_all_but_stdin() {
         for file in 1..limit {
             libc::close(file);
         }
-    }
-}
-
-impl Drop for Watcher {
-    fn drop(&mut self) {
-        let _ = self.pipe.write_all(&[1]);
-        // SAFETY: a child of nub's that nothing else waits for, so it cannot linger as a
-        // zombie under a run with many packages.
-        unsafe { while libc::waitpid(self.pid, std::ptr::null_mut(), 0) < 0 && interrupted() {} }
     }
 }
 

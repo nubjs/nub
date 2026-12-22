@@ -7317,7 +7317,7 @@ fn spawn_script_prefixed(
         exec.script_shell,
     )?;
 
-    nub_core::node::spawn::group_on_spawn(&mut command, Reach::Tree);
+    nub_core::node::spawn::group_on_spawn(&mut command);
 
     // `--reporter=ndjson`: every output site emits a JSON object on stdout instead
     // of the prefixed human line. The package `name` is the manifest name (falling
@@ -7349,8 +7349,7 @@ fn spawn_script_prefixed(
     // This is the ONLY multi-child caller: `-r` runs members on concurrent worker
     // threads, so several groups are tracked at once and each unregisters its own.
     let child_pid = child.id();
-    nub_core::node::spawn::track_child_group(child_pid);
-    let _guard = nub_core::node::spawn::guard_child(&child, Reach::Tree);
+    let _guard = nub_core::node::spawn::track_child(&child, Reach::Tree);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();

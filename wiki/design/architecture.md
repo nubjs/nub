@@ -90,17 +90,16 @@ The persistent shim installed by `nub node shim` is the opposite: it runs the re
 
 Nub stays alive as the parent of the program it runs, so the two processes have to end like one. Each platform needs its own mechanism for that.
 
-[[crates/nub-core/src/node/spawn.rs#guard_child]] covers the parent being killed outright. It is one call on every platform, so no caller can guard one and forget another.
+[[crates/nub-core/src/node/spawn.rs#track_child]] sets it up. It is one call on every platform, so no caller can cover one and forget another.
 
 | | Signals and Ctrl+C | Parent killed outright |
 |---|---|---|
-| Linux | Nub passes them on to the child's process group | `PR_SET_PDEATHSIG` on a lone child, and the macOS watcher for a shell |
-| macOS | Nub passes them on to the child's process group | A watcher process that ends the group when a pipe closes |
+| Linux and macOS | Nub passes them on to the child's process group | A watcher process in that group, which ends it when its connection to Nub closes |
 | Windows | The console delivers them to both processes, and Nub waits | A job object that ends its processes when Nub's handle closes |
 
 The two Windows columns depend on each other. The job ends the child the moment Nub dies, so Nub must not die of a Ctrl+C the child is still handling. While a child runs, [[crates/nub-core/src/node/windows_child.rs#track]] leaves the event to the child and exits with its status. Nub then starts nothing else, so an interrupted `nub -r run` stops there.
 
-How far the job reaches depends on the child. Node already puts its own children in such a job, so killing it is enough, and a daemon it started `detached` survives as it would under plain Node. A shell takes nothing down with it, so there the job holds everything beneath the shell. On a normal exit Nub releases the job first, and a program the script left in the background keeps running. The Unix watcher treats a shell the same way.
+How far the job reaches depends on the child. Node already puts its own children in such a job, so killing it is enough, and a daemon it started `detached` survives as it would under plain Node. A shell takes nothing down with it, so there the job holds everything beneath the shell. On a normal exit Nub releases the job first, and a program the script left in the background keeps running. The Unix watcher stands down then too.
 
 A batch file is the one child Nub does not wait out. After Ctrl+C `cmd` asks whether to terminate the job and holds the terminal, so once the program it ran has gone, Nub ends `cmd` as well.
 
@@ -112,11 +111,11 @@ A program gets a process group of its own, so Nub can signal everything it start
 
 - **Who has the terminal.** When Nub is the whole job, the program gets the terminal as it starts, because git, rsync and wget look for it before they show progress. When something shares Nub's group, such as `less` in `nub x | less`, a parallel `make` or a shell script, the terminal stays with that group until the program reads from it. Ctrl+C then reaches all of them, and Nub passes it on.
 - **Ctrl+Z.** When the program stops, Nub takes the terminal back and stops too. `fg` and `bg` resume Nub, which resumes the program.
-- **Several programs at once.** Under `-r` none of them keeps the terminal, so one Ctrl+C reaches every package.
+- **Keys while a program has the terminal.** The kernel sends Ctrl+C to that program's group alone. The watcher in the group tells Nub, and Nub passes the key to its other programs and to its own group. One Ctrl+C or Ctrl+Z therefore reaches every package of a `-r` run while one of them is asking a question, and the shell script that started Nub.
 
 The `node` a script runs is Nub as well, and it has nothing left to do once Node ends. It replaces itself with Node, so the script's shell and its program share a group and the terminal as they do without Nub.
 
-After SIGINT or SIGTERM Nub starts nothing else. A package that exits cleanly on SIGTERM would otherwise count as a success, and a recursive run would go on to the next one.
+After SIGINT or SIGTERM Nub starts nothing else. A program that shuts down cleanly would otherwise count as a success, and Nub would go on to the `post` script or the next package.
 
 If Ctrl+C killed the program, Nub dies of SIGINT too instead of exiting with 130. A shell ends its loop or script only when the command died of the signal.
 
