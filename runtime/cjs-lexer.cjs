@@ -1671,3 +1671,4 @@ const initPromise = Promise.resolve();
 module.exports.init = () => initPromise;
 module.exports.initSync = () => {};
 module.exports.parse = parseCJS;
+//# sourceURL=nub-runtime/cjs-lexer.cjs

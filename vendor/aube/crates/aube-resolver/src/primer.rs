@@ -371,27 +371,34 @@ fn primer_cache_dir() -> Option<PathBuf> {
     if let Some(base) = aube_util::env::config_env("CACHE_DIR") {
         return Some(PathBuf::from(base).join("primer"));
     }
-    // Active embedder's `cache_namespace` (standalone aube → "aube"), not a literal,
-    // so the primer lands beside the packument cache in aube-store's `cache_dir`
-    // rather than under an aube-named path in a host embedder's $XDG_CACHE.
-    cache_base_dir().map(|p| p.join(aube_util::embedder().cache_namespace).join("primer"))
-}
-
-#[cfg(unix)]
-fn cache_base_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-}
-
-#[cfg(windows)]
-fn cache_base_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    // Beside the packument cache, wherever the store puts that.
+    aube_store::dirs::cache_dir().map(|dir| dir.join("primer"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_seed_is_kept_where_xdg_cache_home_says() {
+        let home = std::env::temp_dir().join("seed-cache-home");
+        if std::env::var_os("XDG_CACHE_HOME").as_deref() == Some(home.as_os_str()) {
+            let kept = home.join("aube").join("primer");
+            return assert_eq!(primer_cache_dir(), Some(kept));
+        }
+        // In a process of its own, because a variable belongs to the whole process.
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "primer::tests::the_seed_is_kept_where_xdg_cache_home_says",
+            ])
+            .env("XDG_CACHE_HOME", &home)
+            .env_remove("AUBE_CACHE_DIR")
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&run.stdout);
+        assert!(output.contains("1 passed"), "{output}");
+    }
 
     /// The pure TTL gate: unlimited always consults; a finite TTL consults only
     /// while the binary is younger than the TTL; an unknown build date is never
