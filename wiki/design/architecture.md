@@ -144,6 +144,6 @@ Three Cargo workspaces, and the splits are structural rather than organizational
 | Native addon | The transpiler and parsers, as a cdylib | The panic strategy is profile-global, and a library loaded into the user's Node must unwind rather than abort |
 | Package manager | The install engine, vendored | Its own workspace root |
 
-The JavaScript runtime — preloads, hooks, polyfills, worker shims — is compressed into the binary at build time and inflated once into a per-user cache directory, verified against digests baked into the executable. Extraction publishes by rename, so a concurrent reader sees a complete directory or none.
+The JavaScript runtime — preloads, hooks, polyfills, worker shims — is compressed into the binary at build time and inflated once into a per-user cache directory, verified against digests baked into the executable. Extraction publishes by rename, so a concurrent reader sees a complete directory or none. The directory of a version that is no longer used is [[compile-architecture#When unpacked files are removed|removed later]], but not while a process of that version runs.
 
 The full transformer links into the addon only. The CLI binary carries a parser subset and never the transformer.

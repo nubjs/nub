@@ -213,6 +213,9 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     let shape = if opts.smol { Shape::Smol } else { Shape::Embed };
     let cache_root = discovery::cache_dir()
         .context("no writable cache dir for compile-time Node provisioning")?;
+    // Every rebuild unpacks under a new key when it runs, and a single-executable
+    // program cleans up nothing itself.
+    nub_core::unpacked::clean_compiled(&cache_root, &[]);
     let (pin, raw, source) = determine_target(opts.target.as_deref(), entry_dir)?;
     let (os, arch, musl) = dist_platform(&target);
     // Smol gates on the FLOOR, the oldest runtime it will accept, so a polyfill is

@@ -58,20 +58,18 @@
 //!   closed if the complete tree still differs. That gate is deliberately outside
 //!   the normal load path and its [`EXTRACTED`] memoization.
 //!
-//! - **Age-based GC.** After a fresh extract, sibling `runtime-*` dirs older than
-//!   30 days are removed (best-effort). Age-based, not "delete all non-current",
-//!   so two versions in active use (a global install + an `npx nub@<old>`) don't
-//!   evict each other. The age is the dir's mtime, which a run refreshes when it
-//!   is over a day old, so it counts from the last use and not from the
-//!   extraction. In-progress `.tmp` dirs and the current dir are never collected.
+//! - **Cleanup.** The runtime of another version goes once nothing has started from it
+//!   for 30 days and no process holds it (`crate::unpacked`, which compiled programs
+//!   share). Not "delete all non-current", so two versions in active use (a global
+//!   install + an `npx nub@<old>`) don't evict each other.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use super::{discovery, runtime_tree};
-use crate::rand_suffix;
+use crate::unpacked;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
@@ -120,12 +118,6 @@ const VERIFIED_ENTRYPOINTS: [(&str, &str); 7] = [
 /// terminal decision when a FRESH extraction still fails to verify.)
 const INTEGRITY_ENFORCE: bool = false;
 
-/// Stale-version eviction threshold.
-const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-
-/// How old the current runtime dir's mtime may get before a run refreshes it.
-const USE_REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
-
 /// Memoized result of the (at most once) extraction for this process.
 static EXTRACTED: OnceLock<Option<PathBuf>> = OnceLock::new();
 
@@ -139,7 +131,16 @@ pub(crate) fn ensure_runtime() -> Option<PathBuf> {
 }
 
 fn extract_once() -> Option<PathBuf> {
-    let dir = extract_with(&base_candidates())?;
+    let candidates = base_candidates();
+    let mut dir = extract_with(&candidates)?;
+    let mut in_use = unpacked::hold(&dir);
+    if !dir.join("preload.mjs").is_file() {
+        // Another version's cleanup was already removing it.
+        dir = extract_with(&candidates)?;
+        in_use = unpacked::hold(&dir);
+    }
+    // Held until this process ends, and it outlives the program it starts.
+    std::mem::forget(in_use);
     // The addon is a Mach-O with no `codesign` step, so macOS refuses to
     // `dlopen` it once quarantined — and `transform-core.mjs` swallows that
     // load failure into a null handle it then calls unguarded, making every
@@ -182,8 +183,7 @@ fn extract_with(candidates: &[PathBuf]) -> Option<PathBuf> {
                 // The cache base and canonical target were both validated before
                 // adoption. Reclaim only our aged crash leftovers now that warm use
                 // has proved a complete current tree exists too.
-                mark_used(&dir);
-                gc_stale(&safe_base, &target);
+                clean_unused(&safe_base, &target);
                 return Some(dir);
             }
             // `None` here is the ENFORCE refusal for THIS base (a fresh re-extract
@@ -411,7 +411,7 @@ fn try_extract(base: &Path) -> Result<(PathBuf, bool), String> {
 
     match fs::rename(&tmp, &target) {
         Ok(()) => {
-            gc_stale(base, &target);
+            clean_unused(base, &target);
             Ok((target, true))
         }
         Err(error) => {
@@ -432,11 +432,7 @@ fn try_extract(base: &Path) -> Result<(PathBuf, bool), String> {
 
 /// A unique, hidden tmp dir under `base` for an in-progress extraction.
 fn unique_tmp(base: &Path) -> PathBuf {
-    base.join(format!(
-        ".{CACHE_KEY}.{}.{}.tmp",
-        std::process::id(),
-        rand_suffix()
-    ))
+    base.join(unpacked::staging_name(CACHE_KEY))
 }
 
 // ---- R1 helpers: per-user 0700 base + owner/perms/symlink validation ----------
@@ -966,7 +962,7 @@ fn verify_or_heal(base: &Path, target: &Path, already_fresh: bool) -> Option<Pat
         return None;
     }
     // Canary: only proceed if `target` is still a live dir on disk. A failed self-heal
-    // can leave it absent (the swap's stale-restore lost the race to gc_stale), and the
+    // can leave it absent (the swap's stale-restore lost the race to a cleanup), and the
     // canary contract is "always hand back a live dir or None" — never a ghost path the
     // child `node` would brick on. A non-existent target degrades to un-augmented.
     if target.is_dir() {
@@ -992,7 +988,7 @@ fn verify_or_heal(base: &Path, target: &Path, already_fresh: bool) -> Option<Pat
 /// cold-extract in a racing process, which is itself safe.
 enum SwapExtract {
     Published(PathBuf),
-    /// Windows cannot move a directory holding a loaded `nub-native.node`.
+    /// Windows cannot move a directory while a file in it is open.
     /// The caller must fail closed without deleting or redirecting the target.
     #[cfg(windows)]
     InUse,
@@ -1022,16 +1018,12 @@ fn swap_extract(base: &Path, target: &Path) -> SwapExtract {
         return SwapExtract::Failed;
     }
 
-    let stale = base.join(format!(
-        ".stale.{CACHE_KEY}.{}.{}",
-        std::process::id(),
-        rand_suffix()
-    ));
+    let stale = base.join(unpacked::set_aside_name(CACHE_KEY));
     if let Err(error) = fs::rename(target, &stale) {
         let _ = fs::remove_dir_all(&tmp);
-        // A loaded Windows DLL blocks this first rename. The canonical target was
-        // never moved, so retain it exactly and let the caller emit the actionable
-        // fail-closed diagnostic rather than trying a destructive fallback.
+        // On Windows an open file in the tree blocks this first rename. The canonical
+        // target was never moved, so retain it exactly and let the caller emit the
+        // actionable fail-closed diagnostic rather than trying a destructive fallback.
         return classify_target_rename_failure(&error, target.exists());
     }
 
@@ -1040,7 +1032,7 @@ fn swap_extract(base: &Path, target: &Path) -> SwapExtract {
             // Report a set-aside copy we could not remove rather than swallowing it.
             // On Windows this fails whenever a live process still has the old addon
             // mapped — deleting a mapped image is what the OS actually refuses, unlike
-            // the rename above — so the tree strands until `gc_stale` collects it.
+            // the rename above — so the tree strands until `clean_unused` collects it.
             // Discarding the error is what kept that invisible.
             if let Err(error) = fs::remove_dir_all(&stale) {
                 eprintln!(
@@ -1061,7 +1053,7 @@ fn swap_extract(base: &Path, target: &Path) -> SwapExtract {
             } else {
                 // A concurrent healer republished while we were unpacking, so the
                 // set-aside copy is now unreachable garbage rather than the only
-                // surviving tree. Drop it instead of stranding it until `gc_stale`.
+                // surviving tree. Drop it instead of stranding it until `clean_unused`.
                 let _ = fs::remove_dir_all(&stale);
             }
             SwapExtract::Failed
@@ -1081,119 +1073,25 @@ fn unpack_blob(dest: &Path) -> std::io::Result<()> {
     archive.unpack(dest)
 }
 
-/// Record that the runtime in `dir` was used, as the dir's mtime, which is the
-/// age [`gc_stale`] judges a sibling version by. Without it a version extracted
-/// over [`MAX_AGE`] ago and run every day is collected by the first run of
-/// another version, under any process still loading from it. One `stat` a run and
-/// at most one write a day; best-effort.
-fn mark_used(dir: &Path) {
-    let now = SystemTime::now();
-    let fresh = fs::metadata(dir)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|mtime| now.duration_since(mtime).ok())
-        .is_some_and(|age| age < USE_REFRESH);
-    if !fresh && let Ok(handle) = open_dir_for_times(dir) {
-        let _ = handle.set_modified(now);
-    }
-}
-
-/// A handle to `dir` that its timestamps can be set through.
-#[cfg(not(windows))]
-fn open_dir_for_times(dir: &Path) -> std::io::Result<fs::File> {
-    fs::File::open(dir)
-}
-
-/// A handle to `dir` that its timestamps can be set through. Windows opens a
-/// directory only with `FILE_FLAG_BACKUP_SEMANTICS`, and setting times needs
-/// `FILE_WRITE_ATTRIBUTES`.
-#[cfg(windows)]
-fn open_dir_for_times(dir: &Path) -> std::io::Result<fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    fs::OpenOptions::new()
-        .access_mode(FILE_WRITE_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(dir)
-}
-
-/// Remove stale siblings older than [`MAX_AGE`]: superseded `runtime-*` versions AND
-/// leftover `.<key>.<pid>.<rand>.tmp` / `.stale.<key>.<pid>.<rand>` dirs orphaned by a
-/// crash mid-extract or mid-self-heal. Best-effort, never throws, never touches the
-/// current dir. The age gate keeps normal in-progress stages (which last seconds) out of
-/// scope. Runs after fresh publication and safe warm adoption.
-fn gc_stale(base: &Path, current: &Path) {
-    let Ok(entries) = fs::read_dir(base) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path == *current {
-            continue;
+/// Remove the runtimes of other versions that nothing uses any more, and what a crash
+/// left of any version's extraction or self-heal. Runs on every start: only another
+/// version's start can remove an old one, and a crash usually leaves its rest beside a
+/// complete tree.
+fn clean_unused(base: &Path, current: &Path) {
+    unpacked::clean(base, &[current.to_path_buf()], |name| {
+        if name.starts_with("runtime-") {
+            return Some(unpacked::Entry::Unpacked);
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("runtime-") && !is_runtime_orphan_name(&name) {
-            continue;
-        }
-        // Do not follow an unexpected final symlink/reparse point while cleaning.
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
-            continue;
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if meta.file_attributes() & 0x0400 != 0 {
-                continue;
-            }
-        }
-        let stale = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .map(|age| age > MAX_AGE)
-            .unwrap_or(false);
-        if stale {
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
-}
-
-/// True only for the crash-orphan names this cache version creates. Keeping the
-/// cache key and two decimal suffixes exact prevents GC from claiming unrelated
-/// hidden directories that merely end in `.tmp` or start with `.stale.`.
-fn is_runtime_orphan_name(name: &str) -> bool {
-    let tmp = name
-        .strip_prefix('.')
-        .and_then(|name| name.strip_prefix(CACHE_KEY))
-        .and_then(|name| name.strip_prefix('.'))
-        .and_then(|name| name.strip_suffix(".tmp"));
-    let stale = name
-        .strip_prefix(".stale.")
-        .and_then(|name| name.strip_prefix(CACHE_KEY))
-        .and_then(|name| name.strip_prefix('.'));
-    tmp.or(stale).is_some_and(has_decimal_pair)
-}
-
-fn has_decimal_pair(suffix: &str) -> bool {
-    let mut parts = suffix.split('.');
-    matches!(
-        (parts.next(), parts.next(), parts.next()),
-        (Some(pid), Some(random), None)
-            if !pid.is_empty()
-                && !random.is_empty()
-                && pid.bytes().all(|byte| byte.is_ascii_digit())
-                && random.bytes().all(|byte| byte.is_ascii_digit())
-    )
+        unpacked::leftover_of(name)?
+            .starts_with("runtime-")
+            .then_some(unpacked::Entry::Leftover)
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rand_suffix;
     use std::io::Read;
 
     /// The compile-time runtime-tree repair reaches this check through
@@ -1848,7 +1746,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn windows_loaded_runtime_rename_is_classified_as_in_use_only_while_target_remains() {
+    fn windows_refused_runtime_rename_is_classified_as_in_use_only_while_target_remains() {
         assert!(matches!(
             classify_target_rename_failure(&std::io::Error::from_raw_os_error(32), true),
             SwapExtract::InUse
@@ -2186,71 +2084,39 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    // Unix-only: the eviction assertion needs `filetime_set` to backdate the stale
-    // dir, and that helper is a no-op off unix (see its `#[cfg(not(unix))]` arm), so
-    // on other platforms the stale dir would keep its fresh mtime and survive.
-    #[cfg(unix)]
     #[test]
-    fn gc_evicts_stale_keeps_current_and_tmp() {
-        let base = std::env::temp_dir().join(format!("nub-rtc-gc-{}", rand_suffix()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-
+    fn a_start_removes_what_other_versions_left() {
+        let base = tmp_base("nub-rtc-gc");
         let current = base.join(CACHE_KEY);
-        let stale = base.join("runtime-old");
-        let tmp = base.join(format!(".{CACHE_KEY}.123.456.tmp")); // RECENT in-progress tmp
-        let old_orphan = base.join(format!(".stale.{CACHE_KEY}.99.7")); // crashed-heal leftover
-        let old_tmp = base.join(format!(".{CACHE_KEY}.42.9.tmp")); // crashed-extract leftover
-        for d in [&current, &stale, &tmp, &old_orphan, &old_tmp] {
-            fs::create_dir_all(d).unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let entry = |name: &str, days: u32| {
+            let dir = base.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            unpacked::set_age(&dir, day * days);
+            dir
+        };
+        let kept = [
+            entry(CACHE_KEY, 40),
+            entry("runtime-0.10.0-aaaaaaaa", 20),
+            entry(".runtime-0.11.0-bbbbbbbb.7.1.tmp", 0),
+            entry(".other-cache.7.2.tmp", 40),
+            entry("node", 40),
+        ];
+        let removed = [
+            entry("runtime-0.9.0-cccccccc", 40),
+            entry(".runtime-0.9.0-cccccccc.7.3.tmp", 2),
+            entry(".runtime-0.9.0-cccccccc.stale.7.4", 2),
+            entry(".stale.runtime-0.9.0-cccccccc.7.5", 2),
+        ];
+
+        clean_unused(&base, &current);
+
+        for dir in &kept {
+            assert!(dir.is_dir(), "kept: {}", dir.display());
         }
-        // Backdate the stale version + the two abandoned orphans well past MAX_AGE.
-        let old = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
-        for d in [&stale, &old_orphan, &old_tmp] {
-            filetime_set(d, old);
+        for dir in &removed {
+            assert!(!dir.exists(), "removed: {}", dir.display());
         }
-
-        gc_stale(&base, &current);
-
-        assert!(current.is_dir(), "current version must survive GC");
-        assert!(!stale.is_dir(), "a >30d sibling must be evicted");
-        assert!(
-            tmp.is_dir(),
-            "a RECENT in-progress .tmp dir must never be touched"
-        );
-        assert!(
-            !old_orphan.is_dir(),
-            "a >30d .stale.* orphan must be evicted"
-        );
-        assert!(!old_tmp.is_dir(), "a >30d .tmp orphan must be evicted");
-        fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
-    fn a_runtime_in_use_is_not_stale_to_another_versions_gc() {
-        let base = std::env::temp_dir().join(format!("nub-rtc-used-{}", rand_suffix()));
-        let _ = fs::remove_dir_all(&base);
-        let in_use = base.join("runtime-in-use");
-        let unused = base.join("runtime-unused");
-        let current = base.join(CACHE_KEY);
-        for dir in [&in_use, &unused, &current] {
-            fs::create_dir_all(dir).unwrap();
-        }
-        // Both were extracted 40 days ago.
-        let old = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
-        for dir in [&in_use, &unused] {
-            open_dir_for_times(dir).unwrap().set_modified(old).unwrap();
-        }
-
-        // One of them runs, then another version collects.
-        mark_used(&in_use);
-        gc_stale(&base, &current);
-
-        assert!(in_use.is_dir(), "a version that ran today is kept");
-        assert!(
-            !unused.is_dir(),
-            "a version unused for 40 days is collected"
-        );
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -2283,9 +2149,8 @@ mod tests {
         ] {
             fs::create_dir_all(dir).unwrap();
         }
-        let old = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
         for dir in [&old_tmp, &old_stale, &unrelated_tmp, &unrelated_stale] {
-            filetime_set(dir, old);
+            unpacked::set_age(dir, Duration::from_secs(40 * 24 * 60 * 60));
         }
 
         let adopted = extract_with(std::slice::from_ref(&base));
@@ -2320,29 +2185,4 @@ mod tests {
         );
         fs::remove_dir_all(&base).unwrap();
     }
-
-    /// Set a dir's mtime via libc `utimes` (unix) — dep-free. On platforms where
-    /// this isn't wired the GC age-test is skipped by leaving mtime as-is, which
-    /// would make the eviction assertion fail loudly rather than silently pass, so
-    /// keep it unix-gated.
-    #[cfg(unix)]
-    fn filetime_set(path: &Path, time: SystemTime) {
-        use std::os::unix::ffi::OsStrExt;
-        let secs = time
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as libc::time_t;
-        let tv = libc::timeval {
-            tv_sec: secs,
-            tv_usec: 0,
-        };
-        let times = [tv, tv];
-        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        unsafe {
-            libc::utimes(c.as_ptr(), times.as_ptr());
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn filetime_set(_path: &Path, _time: SystemTime) {}
 }

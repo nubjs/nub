@@ -3187,6 +3187,123 @@ fn make_compile_test_node_alias(source: &Path, work: &Path) -> PathBuf {
     destination
 }
 
+/// Every compiled program removes from the cache what no program has started from for
+/// 30 days. One that has been running for longer still needs its files.
+#[cfg(feature = "compile")]
+#[test]
+fn a_compiled_program_keeps_its_files_while_it_runs() {
+    use nub_core::unpacked;
+    use std::io::Write;
+
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let cache = work.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    // The launcher passes over a cache that others can write to, which a permissive
+    // umask makes this one.
+    #[cfg(unix)]
+    for dir in [&work, &cache] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let started = work.join("started");
+    for (name, source) in [
+        ("table.txt", "the table"),
+        ("late.ts", "export const late = \"late module\";"),
+        ("worker.ts", "postMessage(\"worker ran\");"),
+        (
+            "server.ts",
+            r#"import { once } from "node:events";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+writeFileSync(process.argv[2], "");
+await once(process.stdin, "data");
+console.log(readFileSync(join(import.meta.dirname, "table.txt"), "utf8"));
+console.log((await import("./late.ts")).late);
+const worker = new Worker(new URL("./worker.ts", import.meta.url));
+worker.onmessage = ({ data }) => {
+  console.log(data);
+  process.exit(0);
+};
+"#,
+        ),
+        ("other.ts", "console.log(\"other\");"),
+    ] {
+        std::fs::write(work.join(name), source).unwrap();
+    }
+    let compile = |name: &str| {
+        let artifact = work.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        let output = Command::new(nub_binary())
+            .args(["compile", "--smol", "--target", &runtime.node_target])
+            // A file on disk is what makes a program unpack anything.
+            .args(["--include", "table.txt", "--out"])
+            .arg(&artifact)
+            .arg(work.join(format!("{name}.ts")))
+            .current_dir(&work)
+            .env("XDG_CACHE_HOME", work.join("compile-cache"))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+            .output()
+            .expect("spawn nub compile");
+        assert!(
+            output.status.success(),
+            "compiling {name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        artifact
+    };
+    let (server, other) = (compile("server"), compile("other"));
+    let run_other = || {
+        let mut command = Command::new(&other);
+        command.current_dir(&work).env("XDG_CACHE_HOME", &cache);
+        let output =
+            run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(30));
+        assert!(output.status.success(), "{output:?}");
+    };
+    let unpacked_apps = || -> Vec<PathBuf> {
+        std::fs::read_dir(cache.join("nub").join(unpacked::COMPILED_APPS))
+            .expect("the program unpacked into the test's cache")
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_dir())
+            .collect()
+    };
+
+    let mut running = Command::new(&server)
+        .arg(&started)
+        .current_dir(&work)
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn the compiled server");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !started.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let server_files = unpacked_apps();
+    assert_eq!(server_files.len(), 1, "{server_files:?}");
+    unpacked::set_age(&server_files[0], unpacked::UNUSED_AGE * 2);
+
+    run_other();
+    running.stdin.take().unwrap().write_all(b"go").unwrap();
+    let output = running.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "the table\nlate module\nworker ran\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The same directory goes once the program has ended, so it was the running
+    // program that kept it.
+    assert!(server_files[0].is_dir());
+    run_other();
+    assert!(!server_files[0].exists());
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 #[cfg(feature = "compile")]
 #[test]
 fn compile_artifact_process_bootstrap_topology() {
