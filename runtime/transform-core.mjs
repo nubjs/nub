@@ -481,9 +481,16 @@ export function nubCompiles(url) {
   return TRANSPILE_EXTS.has(extname(url)) && !isDependency(url);
 }
 
+// A path's stats, or undefined for one this process can't look at, as Node's own probes
+// answer: missing, below a file, or behind a directory it may not enter.
+// `throwIfNoEntry: false` alone still throws for the last, and for the second on older
+// Nodes.
+function probe(path) {
+  try { return statSync(path, { throwIfNoEntry: false }); } catch { return undefined; }
+}
+
 export function fileExists(filePath) {
-  const s = statSync(filePath, { throwIfNoEntry: false });
-  return s !== undefined && s.isFile();
+  return probe(filePath)?.isFile() === true;
 }
 
 function safeRequireResolve(specifier) {
@@ -888,12 +895,6 @@ export function parsesAsData(file) {
   const url = pathToFileURL(file).href;
   const loader = dataExtsFor(url)[extname(url)];
   return loader !== undefined && loader !== "txt";
-}
-
-// A path's stats, or undefined where Node's own probe fails: missing, or under a
-// file (ENOTDIR).
-function probe(path) {
-  try { return statSync(path, { throwIfNoEntry: false }); } catch { return undefined; }
 }
 
 export function requireLoadsEsModule(file) {
@@ -1704,7 +1705,7 @@ export function sweepDue() {
   __ensureBuiltins();
   const root = cacheRoot();
   if (!root) return false;
-  const s = statSync(join(root, "transpile", ".sweep"), { throwIfNoEntry: false });
+  const s = probe(join(root, "transpile", ".sweep"));
   return !s || Date.now() - s.mtimeMs >= SWEEP_INTERVAL_MS;
 }
 
@@ -1719,7 +1720,7 @@ export function maybeSweepCache() {
     return;
   }
   const sentinel = join(dir, ".sweep");
-  const s = statSync(sentinel, { throwIfNoEntry: false });
+  const s = probe(sentinel);
   if (s && Date.now() - s.mtimeMs < SWEEP_INTERVAL_MS) return;
   try {
     writeFileSync(sentinel, "");
@@ -2212,3 +2213,4 @@ export function loadTextImport(url) {
   const text = readTextImport(fileURLToPath(url));
   return { format: "module", source: `export default ${JSON.stringify(text)};\n`, responseURL: url, shortCircuit: true };
 }
+//# sourceURL=nub-runtime/transform-core.mjs

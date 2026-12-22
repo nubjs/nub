@@ -52,6 +52,7 @@ mod berry;
 mod classic;
 
 use crate::{Error, LockfileGraph};
+use std::borrow::Cow;
 use std::path::Path;
 
 pub use berry::write_berry;
@@ -160,6 +161,26 @@ pub(super) fn discover_workspace_members(project_dir: &Path, patterns: &[String]
         }
     }
     members.into_iter().collect()
+}
+
+/// The range `yarn.lock` lists for one that the manifest in `dir` declares, by the
+/// rule of Yarn 1's `resolve-relative.js`: a `file:` or `link:` path is spelled from
+/// `root`, and only one that began with `./` keeps it. `dir` is relative to `root`.
+/// A bare `../path` stays as it is, since Yarn reads it from the root.
+pub fn classic_range<'a>(range: &'a str, dir: &str, root: &Path) -> Cow<'a, str> {
+    let (protocol, path) = match range.split_at_checked("file:".len()) {
+        Some(split @ ("file:" | "link:", _)) => split,
+        _ if Path::new(range).has_root() => ("file:", range),
+        _ => return Cow::Borrowed(range),
+    };
+    let normalize = aube_util::path::normalize_lexical;
+    let target = normalize(&root.join(dir).join(path));
+    let relative = pathdiff::diff_paths(&target, normalize(root)).unwrap_or(target);
+    let relative = aube_util::path::normalize_dep_path(&relative.to_string_lossy());
+    let dotted = path == "." || path.starts_with("./");
+    let bare = relative != "." && !relative.starts_with("../") && !relative.starts_with('/');
+    let dot = if dotted && bare { "./" } else { "" };
+    Cow::Owned(format!("{protocol}{dot}{relative}"))
 }
 
 /// The package standing for a workspace that a published package depends on.

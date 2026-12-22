@@ -33,14 +33,15 @@ use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use nub_core::compile::{self, AppFile, Manifest, PayloadView, Shape, is_safe_relative_name};
 use nub_core::node::{
     discovery, flags, spawn,
+    startup::StartFailure,
     version::{NodeVersion, VersionPin},
 };
+use nub_core::unpacked;
 use nub_core::version_management::download::{WGET_STALL_ARGS, run_curl};
 use nub_core::version_management::{extract_verified_node_archive, parse_target_spec};
 use ui::FirstRun;
@@ -60,17 +61,6 @@ const COMPILED_BOOTSTRAP_ENV: &str = "__NUB_COMPILED_BOOTSTRAP";
 /// array. `-e` puts the script itself there instead, and the compiled bootstrap
 /// consumes this and restores the real set before application code runs.
 const COMPILED_EXEC_ARGV_ENV: &str = "__NUB_COMPILED_EXEC_ARGV";
-/// Interrupted staging trees are never current after this age. The bounded
-/// cleanup is deliberately limited to the launcher's own temp prefixes.
-const ORPHAN_STAGE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-/// How long a PUBLISHED extraction survives without being the tree this artifact
-/// resolves to. Nothing else reclaims these: an app tree is ~the bundle and a Node
-/// tree is ~107 MB, and a machine that compiles repeatedly accumulates one per
-/// distinct payload forever. Eviction is never incorrect — the trees are content
-/// keyed and re-extract on demand — so the cost of being wrong is one slow start,
-/// which is why this is safe to do automatically. 30 days is long enough that an
-/// artifact used even monthly keeps its tree.
-const UNUSED_CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Debug, PartialEq, Eq)]
 enum InternalMode {
@@ -221,6 +211,8 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
         (true, Some(found)) => Some(found.clone()),
         _ => None,
     };
+    // What this program runs from, kept from other programs' cleanups until it ends.
+    let mut in_use = Vec::new();
     let ((node_path, version, origin), base, app_dir) = match inline_discovered {
         Some((node_path, node_version)) => {
             phase("ARM: inline payload + discovered Node — no cache resolved");
@@ -255,11 +247,11 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
             })?;
             phase("cache::resolve (incl. warm verify)");
             let base = resolved.path;
-            cleanup_launcher_orphans(&base, &view.manifest);
-            phase("orphan cleanup");
+            clean_cache(&base, &view.manifest);
+            phase("cache cleanup");
             let notice = FirstRun::new(view.manifest.install_message.as_deref());
 
-            let (node, app_dir) = match (external_smol, resolved.warm) {
+            let (mut node, mut app_dir) = match (external_smol, resolved.warm) {
                 (Some((node_path, version)), Some(CacheWarm::AppOnly)) => (
                     (node_path, version, NodeOrigin::Discovered),
                     Some(app_cache_dir(&base, &view.manifest)),
@@ -293,6 +285,18 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
                 // executing a cache Node from a data-only cache.
                 _ => bail!("cache warm state did not match the selected Node source"),
             };
+            // Held before the last look at them. Another program's cleanup that was
+            // already removing one leaves it missing here, and it is unpacked again.
+            in_use = hold_unpacked(&base, &node.0, app_dir.as_deref());
+            if !node.0.is_file()
+                || app_dir
+                    .as_deref()
+                    .is_some_and(|dir| !app_cache_is_ready(&view.manifest, dir))
+            {
+                node = acquire_node(view, &base, &notice)?;
+                app_dir = ensure_app_unless_inline(view, &base)?;
+                in_use = hold_unpacked(&base, &node.0, app_dir.as_deref());
+            }
             // Resolution proves the whole cache namespace cannot be renamed by
             // another principal. Repeat the read-only gate after extraction and
             // immediately before handing its paths to Command so deployment-time
@@ -510,6 +514,9 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        // Node marks the files it inherits as not for its own children, so these stay
+        // with this program.
+        in_use.iter().for_each(unpacked::keep_across_exec);
         // Returns only on failure; success never comes back.
         let error = cmd.exec();
         Err(node_spawn_error(&node_path, base.as_deref(), error))
@@ -518,9 +525,10 @@ fn launch(view: &PayloadView<'_>, launcher_path: &Path) -> Result<ExitStatus> {
     // spawn — job-object grouping, signal relay, status forwarding — stays.
     #[cfg(not(unix))]
     {
-        let status = spawn::status_forwarding_signals(&mut cmd)
+        let status = spawn::status_forwarding_signals(&mut cmd, spawn::Reach::Child)
             .map_err(|error| node_spawn_error(&node_path, base.as_deref(), error));
         phase("node exited");
+        drop(in_use);
         status
     }
 }
@@ -678,7 +686,7 @@ fn configure_compiled_compile_cache(cmd: &mut Command, base: &Path, manifest: &M
 /// Keyed by `app_sha256` exactly as the extraction is, so a rebuilt artifact lands
 /// on a fresh key and can never read a stale cache.
 fn compile_cache_dir(base: &Path, manifest: &Manifest) -> PathBuf {
-    base.join("compile-v8")
+    base.join(unpacked::COMPILED_CODE)
         .join(short_key(&manifest.app_sha256))
 }
 
@@ -1278,13 +1286,17 @@ fn embedded_node_file_is_ready(path: &Path, manifest: &Manifest) -> bool {
 /// Where this payload's embedded Node extracts to, keyed by content so two
 /// binaries carrying the same Node share one extraction.
 fn node_cache_dir(base: &Path, m: &Manifest) -> PathBuf {
-    base.join("compile-node")
-        .join(format!("{}-{}", m.node_version, short_key(&m.node_sha256)))
+    base.join(unpacked::COMPILED_NODES).join(format!(
+        "{}-{}",
+        m.node_version,
+        short_key(&m.node_sha256)
+    ))
 }
 
 /// Where this payload's app files extract to, keyed the same way.
 fn app_cache_dir(base: &Path, m: &Manifest) -> PathBuf {
-    base.join("compile-app").join(short_key(&m.app_sha256))
+    base.join(unpacked::COMPILED_APPS)
+        .join(short_key(&m.app_sha256))
 }
 
 /// The private probe-mode self-check `nub compile` runs on the produced binary
@@ -1450,12 +1462,7 @@ fn acquire_embedded_node(
         bail!("embed-shape payload is missing its Node blob");
     }
     notice.announce();
-    let tmp = base.join(format!(
-        ".compile-node.{}.{}.tmp",
-        std::process::id(),
-        rand_suffix()
-    ));
-    cleanup_orphan_staging(base, &tmp, ".compile-node.");
+    let tmp = base.join(unpacked::staging_name(unpacked::COMPILED_NODES));
     let _ = fs::remove_dir_all(&tmp);
     create_staging_dir(&tmp)?;
     let tmp_bin = tmp.join(node_exe_name());
@@ -1522,68 +1529,18 @@ fn explain_if_node_cannot_start(node_bin: &Path) -> Result<()> {
     if out.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let Some(missing) = missing_shared_library(&stderr) else {
+    let Some(failure) = StartFailure::read(&String::from_utf8_lossy(&out.stderr)) else {
         return Ok(());
     };
     bail!(
-        "the embedded Node cannot start: it needs {missing}, which is not installed.\n\
-         \x20 This binary carries its own Node, but Node links a few system libraries,\n\
-         \x20 and this machine is missing one.\n\
-         \x20 Debian or Ubuntu:  apt-get install {}\n\
-         \x20 Alpine:            apk add {}",
-        debian_package_for(&missing),
-        alpine_package_for(&missing)
+        "the embedded Node {}.\n\
+         \x20 This binary carries its own Node, but Node links a few system libraries.{}",
+        failure.reason(),
+        failure
+            .remedy()
+            .map(|remedy| format!("\n\x20 {remedy}"))
+            .unwrap_or_default()
     )
-}
-
-/// The library named in a dynamic-linker failure, if that is what this is.
-///
-/// The two loaders word it differently, and matching only glibc's phrasing meant
-/// every musl failure fell through to the raw error — found on Alpine, where the
-/// message is not merely reworded but singular and differently punctuated:
-///
-///   glibc: node: error while loading shared libraries: libatomic.so.1: cannot open …
-///   musl:  Error loading shared library libstdc++.so.6: No such file or directory
-fn missing_shared_library(stderr: &str) -> Option<String> {
-    for line in stderr.lines() {
-        // glibc: the name follows a colon.
-        if let Some(after) = line.split_once("error while loading shared libraries:") {
-            let name = after.1.split(':').next().unwrap_or("").trim();
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
-        }
-        // musl: the name follows a space, and the line may be prefixed by the
-        // dlopen path rather than starting with the message.
-        if let Some(after) = line.split_once("Error loading shared library ") {
-            let name = after.1.split(':').next().unwrap_or("").trim();
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// Debian's package for a shared object. Falls back to the library's own name,
-/// which is wrong as a package name but still the most useful thing to search.
-fn debian_package_for(lib: &str) -> String {
-    match lib.split('.').next() {
-        Some("libatomic") => "libatomic1".to_string(),
-        Some("libstdc++") => "libstdc++6".to_string(),
-        Some("libgcc_s") => "libgcc-s1".to_string(),
-        _ => lib.to_string(),
-    }
-}
-
-fn alpine_package_for(lib: &str) -> String {
-    match lib.split('.').next() {
-        Some("libatomic") => "libatomic".to_string(),
-        Some("libstdc++") => "libstdc++".to_string(),
-        Some("libgcc_s") => "libgcc".to_string(),
-        _ => lib.to_string(),
-    }
 }
 
 /// `smol` shape discovery + provisioning for a run that found no external Node.
@@ -2235,12 +2192,7 @@ fn provision_smol_node(version: &NodeVersion, base: &Path, notice: &FirstRun) ->
     if smol_node_cache_is_ready(&final_dir) {
         return Ok(node_in_version_dir(&final_dir));
     }
-    let work = store.join(format!(
-        ".smol.{version}.{}.{}.tmp",
-        std::process::id(),
-        rand_suffix()
-    ));
-    cleanup_orphan_staging(&store, &work, ".smol.");
+    let work = store.join(unpacked::staging_name(&format!("smol.{version}")));
     let _ = fs::remove_dir_all(&work);
     create_staging_dir(&work)?;
 
@@ -2465,12 +2417,7 @@ fn ensure_app(view: &PayloadView<'_>, base: &Path) -> Result<PathBuf> {
         return Ok(app_dir);
     }
 
-    let tmp = base.join(format!(
-        ".compile-app.{}.{}.tmp",
-        std::process::id(),
-        rand_suffix()
-    ));
-    cleanup_orphan_staging(base, &tmp, ".compile-app.");
+    let tmp = base.join(unpacked::staging_name(unpacked::COMPILED_APPS));
     let _ = fs::remove_dir_all(&tmp);
     create_staging_dir(&tmp)?;
     // A partial tree goes now rather than waiting out the orphan sweep's age
@@ -3076,8 +3023,7 @@ enum ExistingCachePath {
 
 /// Move stale state aside before replacing it. Recursive deletion in place is
 /// unsafe on Windows: it can delete unlocked files in a live tree, then stop at
-/// a loaded DLL and leave the canonical path half-deleted. A successful rename
-/// proves this process has exclusive enough access to clean the old tree later.
+/// a loaded DLL and leave the canonical path half-deleted.
 fn move_incomplete_cache_path_aside_locked<F>(
     path: &Path,
     is_complete: F,
@@ -3109,12 +3055,7 @@ where
     let name = path
         .file_name()
         .ok_or_else(|| anyhow!("cache path has no file name: {}", path.display()))?;
-    let stale = parent.join(format!(
-        ".{}.stale.{}.{}",
-        name.to_string_lossy(),
-        std::process::id(),
-        rand_suffix()
-    ));
+    let stale = parent.join(unpacked::set_aside_name(&name.to_string_lossy()));
     match fs::rename(path, &stale) {
         Ok(()) => Ok(ExistingCachePath::Moved(stale)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -3129,7 +3070,7 @@ where
     }
 }
 
-/// On Windows a loaded DLL prevents renaming its tree. The destination must
+/// On Windows a file that is open in a tree prevents renaming it. The destination must
 /// still exist: otherwise a concurrent actor already moved it, so it is not an
 /// in-use diagnostic and normal publication handling may continue.
 #[cfg(windows)]
@@ -3154,165 +3095,32 @@ fn remove_moved_cache_path(path: &Path) {
     let _ = remove;
 }
 
-/// Reclaim this launcher's abandoned work even when the requested artifacts are
-/// already warm. Cold-only cleanup misses the common crash race where another
-/// process publishes the winner and every later process takes the warm return.
-fn cleanup_launcher_orphans(base: &Path, manifest: &Manifest) {
-    cleanup_orphan_entries(base, None, ORPHAN_STAGE_MAX_AGE, |name| {
-        launcher_stage_name(name, ".compile-app.") || launcher_stage_name(name, ".compile-node.")
-    });
-    for parent in [base.join("compile-app"), base.join("compile-node")] {
-        cleanup_orphan_entries(&parent, None, ORPHAN_STAGE_MAX_AGE, launcher_stale_name);
-    }
-    // The node store's two grammars share ONE pass. Every `cleanup_orphan_entries`
-    // call costs a `cache::revalidate` ancestor walk plus a `read_dir` before it can
-    // reject a single name, and this runs on every launch including a fully warm one
-    // — so scanning the same directory twice to apply two predicates was pure
-    // duplicate syscalls. Same entries removed, same ages, half the walks.
-    cleanup_orphan_entries(&base.join("node"), None, ORPHAN_STAGE_MAX_AGE, |name| {
-        launcher_stale_name(name) || launcher_stage_name(name, ".smol.")
-    });
-
-    // Published trees this run does not use. `current` is what keeps a
-    // continuously-used artifact alive: its own tree is skipped by path, so only
-    // trees belonging to payloads that have not run here in 30 days are removed.
-    let app_dir = app_cache_dir(base, manifest);
-    cleanup_orphan_entries(
-        &base.join("compile-app"),
-        Some(&app_dir),
-        UNUSED_CACHE_MAX_AGE,
-        published_app_key,
-    );
-    let node_dir = node_cache_dir(base, manifest);
-    cleanup_orphan_entries(
-        &base.join("compile-node"),
-        Some(&node_dir),
-        UNUSED_CACHE_MAX_AGE,
-        published_node_key,
+/// Remove what compiled programs no longer need, on every start. Doing it only when
+/// something is unpacked would miss a program that has everything it needs.
+fn clean_cache(base: &Path, manifest: &Manifest) {
+    let code = compile_cache_dir(base, manifest);
+    unpacked::renew(&code);
+    unpacked::clean_compiled(
+        base,
+        &[
+            app_cache_dir(base, manifest),
+            node_cache_dir(base, manifest),
+            code,
+        ],
     );
 }
 
-/// A published app extraction: the short hex key of `app_sha256`, nothing else.
-/// Matching the SHAPE rather than "anything not staging" keeps the sweep from
-/// ever removing a directory it does not recognise.
-fn published_app_key(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// A published Node extraction: `<version>-<short hex key>`.
-fn published_node_key(name: &str) -> bool {
-    name.rsplit_once('-').is_some_and(|(version, key)| {
-        !version.is_empty()
-            && version
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
-            && !key.is_empty()
-            && key.bytes().all(|b| b.is_ascii_hexdigit())
-    })
-}
-
-fn launcher_stage_name(name: &str, prefix: &str) -> bool {
-    let Some(body) = name
-        .strip_prefix(prefix)
-        .and_then(|name| name.strip_suffix(".tmp"))
-    else {
-        return false;
-    };
-    match prefix {
-        ".compile-app." | ".compile-node." => {
-            let mut parts = body.split('.');
-            matches!(
-                (parts.next(), parts.next(), parts.next()),
-                (Some(pid), Some(nonce), None)
-                    if pid.parse::<u32>().is_ok() && nonce.parse::<u64>().is_ok()
-            )
-        }
-        ".smol." => {
-            let mut parts = body.rsplitn(3, '.');
-            let Some(nonce) = parts.next() else {
-                return false;
-            };
-            let Some(pid) = parts.next() else {
-                return false;
-            };
-            let Some(version) = parts.next() else {
-                return false;
-            };
-            nonce.parse::<u64>().is_ok()
-                && pid.parse::<u32>().is_ok()
-                && version.parse::<NodeVersion>().is_ok()
-        }
-        _ => false,
-    }
-}
-
-fn launcher_stale_name(name: &str) -> bool {
-    let Some(body) = name.strip_prefix('.') else {
-        return false;
-    };
-    let Some((destination, suffix)) = body.rsplit_once(".stale.") else {
-        return false;
-    };
-    if destination.is_empty() {
-        return false;
-    }
-    let mut parts = suffix.split('.');
-    matches!(
-        (parts.next(), parts.next(), parts.next()),
-        (Some(pid), Some(nonce), None)
-            if pid.parse::<u32>().is_ok() && nonce.parse::<u64>().is_ok()
-    )
-}
-
-/// Best-effort age-based cleanup for only this launcher's abandoned staging
-/// and moved-aside directories. `parent` is revalidated before enumeration,
-/// names must match the caller-provided launcher grammar, and
-/// recent/current/arbitrary entries are never removed. This is intentionally not
-/// a general cache janitor.
-fn cleanup_orphan_staging(parent: &Path, current: &Path, prefix: &str) {
-    cleanup_orphan_entries(parent, Some(current), ORPHAN_STAGE_MAX_AGE, |name| {
-        launcher_stage_name(name, prefix)
-    });
-}
-
-fn cleanup_orphan_entries(
-    parent: &Path,
-    current: Option<&Path>,
-    max_age: Duration,
-    matches_name: impl Fn(&str) -> bool,
-) {
-    if cache::revalidate(parent).is_err() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(parent) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if current.is_some_and(|current| path == current) {
-            continue;
-        }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !matches_name(&name) {
-            continue;
-        }
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !metadata_is_trusted_real_directory(&path, &metadata) {
-            continue;
-        }
-        let stale = metadata
-            .modified()
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age > max_age);
-        if stale {
-            let _ = fs::remove_dir_all(&path);
-        }
-    }
+/// Hold the directories in the cache that this program runs from. Its Node counts as
+/// much as its own files, because `child_process.fork` starts that Node again.
+fn hold_unpacked(base: &Path, node: &Path, app_dir: Option<&Path>) -> Vec<fs::File> {
+    let node_dir = node
+        .parent()
+        .filter(|dir| dir.starts_with(base.join(unpacked::COMPILED_NODES)));
+    [node_dir, app_dir]
+        .into_iter()
+        .flatten()
+        .filter_map(unpacked::hold)
+        .collect()
 }
 
 /// Stream the decoder into the file rather than materializing the whole ~94 MB
@@ -3513,15 +3321,6 @@ fn classify_elf_interp(buf: &[u8]) -> Option<Option<ElfLibc>> {
     Some(None) // no PT_INTERP → statically linked
 }
 
-fn rand_suffix() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
-        ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-}
-
 #[cfg(unix)]
 fn exit_code(status: ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
@@ -3540,7 +3339,10 @@ fn exit_code(status: ExitStatus) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use nub_core::compile::AppFile;
+    use nub_core::rand_suffix;
 
     use super::*;
 
@@ -3944,98 +3746,6 @@ mod tests {
             "a payload carrying a spawnable binary makes the cache an execution \
              surface, so a noexec volume must be refused at selection"
         );
-    }
-
-    #[cfg(unix)]
-    fn age_stage_for_cleanup(path: &Path) {
-        age_past(path, ORPHAN_STAGE_MAX_AGE);
-    }
-
-    #[cfg(unix)]
-    fn age_past(path: &Path, ttl: Duration) {
-        use std::os::unix::ffi::OsStrExt;
-
-        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        let old = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            .saturating_sub(ttl.as_secs() + 1) as libc::time_t;
-        let times = [
-            libc::timeval {
-                tv_sec: old,
-                tv_usec: 0,
-            },
-            libc::timeval {
-                tv_sec: old,
-                tv_usec: 0,
-            },
-        ];
-        assert_eq!(unsafe { libc::utimes(path.as_ptr(), times.as_ptr()) }, 0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cleanup_removes_only_old_owned_orphan_staging_trees() {
-        let base = fresh_cache_dir("orphan-staging");
-        let store = base.join("node");
-        create_staging_subdirs(&base, &store).unwrap();
-        let app_old = base.join(".compile-app.100.1.tmp");
-        let node_old = base.join(".compile-node.100.2.tmp");
-        let app_current = base.join(".compile-app.101.3.tmp");
-        let node_current = base.join(".compile-node.101.4.tmp");
-        let app_recent = base.join(".compile-app.102.5.tmp");
-        let arbitrary = base.join("keep-me.tmp");
-        let deceptive = base.join(".compile-app.not-owned.tmp");
-        let smol_old = store.join(".smol.22.15.0.100.6.tmp");
-        let smol_current = store.join(".smol.22.15.0.101.7.tmp");
-        for path in [
-            &app_old,
-            &node_old,
-            &app_current,
-            &node_current,
-            &app_recent,
-            &arbitrary,
-            &deceptive,
-            &smol_old,
-            &smol_current,
-        ] {
-            create_staging_dir(path).unwrap();
-        }
-        for path in [
-            &app_old,
-            &node_old,
-            &app_current,
-            &node_current,
-            &smol_old,
-            &smol_current,
-        ] {
-            age_stage_for_cleanup(path);
-        }
-
-        cleanup_orphan_staging(&base, &app_current, ".compile-app.");
-        cleanup_orphan_staging(&base, &node_current, ".compile-node.");
-        cleanup_orphan_staging(&store, &smol_current, ".smol.");
-
-        assert!(!app_old.exists(), "old interrupted app stage was retained");
-        assert!(
-            !node_old.exists(),
-            "old interrupted embedded-Node stage was retained"
-        );
-        assert!(
-            !smol_old.exists(),
-            "old interrupted smol stage was retained"
-        );
-        assert!(app_current.exists(), "current app stage was removed");
-        assert!(
-            node_current.exists(),
-            "current embedded-Node stage was removed"
-        );
-        assert!(smol_current.exists(), "current smol stage was removed");
-        assert!(app_recent.exists(), "recent stage was removed");
-        assert!(arbitrary.exists(), "arbitrary sibling was removed");
-        assert!(deceptive.exists(), "a non-launcher lookalike was removed");
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(windows)]
@@ -4783,66 +4493,66 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    /// A published extraction from a payload that no longer runs here is reclaimed,
-    /// and the tree THIS artifact resolves to is not — even when it is just as old.
-    ///
-    /// That second half is the whole safety property: published trees are keyed by
-    /// content, so their mtime is creation time and never advances, and an artifact
-    /// used daily for a year looks exactly as old as one abandoned on day one. Only
-    /// the `current` exclusion tells them apart.
+    /// A program's cleanup takes what no program starts any more. It leaves its own
+    /// trees, however old, and those of a program that is running.
     #[cfg(unix)]
     #[test]
-    fn an_unused_published_extraction_is_reclaimed_but_the_live_one_is_not() {
+    fn cleanup_takes_an_unused_programs_trees_and_leaves_a_running_ones() {
         let base = fresh_cache_dir("unused-cache-eviction");
-        // A REALISTIC key: `test_view`'s default is the literal `app-cache-key`,
-        // which is not hex, so the sweep would never consider it a candidate and
-        // the "live tree survives" assertion below would pass without the
-        // exclusion doing any work. Verified by breaking the exclusion on purpose.
-        let mut view = test_view();
-        view.manifest.app_sha256 = "0f1e2d3c4b5a69788796a5b4c3d2e1f0".to_string();
-        let view = view;
-        materialize_test_node(&view, &base);
-        materialize_test_app(&view, &base);
-        assert!(verify_warm_cache(&view, &base).is_some());
+        // `test_view`'s own keys aren't hashes, so nothing would recognize them and
+        // the current program's trees would stay for the wrong reason.
+        let program = |app: &str, node: &str| {
+            let mut view = test_view();
+            view.manifest.app_sha256 = app.repeat(4);
+            materialize_test_app(&view, &base);
+            let node = base
+                .join(unpacked::COMPILED_NODES)
+                .join(format!("22.1.0-{node}"));
+            create_staging_subdirs(&base, &node).unwrap();
+            write_file(&node.join(node_exe_name()), b"node").unwrap();
+            let code = compile_cache_dir(&base, &view.manifest);
+            create_staging_subdirs(&base, &code).unwrap();
+            (view, node, code)
+        };
+        let (current, _, current_code) = program("0f1e2d3c4b5a6978", "00000000000000a1");
+        let (running, running_node, _) = program("1122334455667788", "00000000000000b2");
+        let (unused, unused_node, unused_code) = program("99aabbccddeeff00", "00000000000000c3");
+        materialize_test_node(&current, &base);
+        let app = |view: &PayloadView<'_>| app_cache_dir(&base, &view.manifest);
 
-        let app = app_cache_dir(&base, &view.manifest);
-        let node = node_cache_dir(&base, &view.manifest);
-
-        // Another payload's trees, in the shapes the sweep recognises.
-        let other_app = app.parent().unwrap().join("00112233445566778899aabb");
-        create_staging_dir(&other_app).unwrap();
-        let other_node = node.parent().unwrap().join("22.1.0-ffeeddccbbaa9988");
-        create_staging_dir(&other_node).unwrap();
-        // A name the sweep must not claim: neither key shape.
-        let unrelated = app.parent().unwrap().join("not-a-content-key");
-        create_staging_dir(&unrelated).unwrap();
-
-        for path in [&app, &node, &other_app, &other_node, &unrelated] {
-            age_past(path, UNUSED_CACHE_MAX_AGE);
+        let held = hold_unpacked(
+            &base,
+            &running_node.join(node_exe_name()),
+            Some(&app(&running)),
+        );
+        assert_eq!(held.len(), 2, "its own files and its Node");
+        for dir in [
+            &app(&current),
+            &node_cache_dir(&base, &current.manifest),
+            &current_code,
+            &app(&running),
+            &running_node,
+            &app(&unused),
+            &unused_node,
+            &unused_code,
+        ] {
+            unpacked::set_age(dir, unpacked::UNUSED_AGE * 2);
         }
 
-        cleanup_launcher_orphans(&base, &view.manifest);
+        clean_cache(&base, &current.manifest);
 
+        for gone in [&app(&unused), &unused_node, &unused_code] {
+            assert!(!gone.exists(), "unused: {}", gone.display());
+        }
         assert!(
-            !other_app.exists(),
-            "an unused published app extraction should be reclaimed"
+            app_cache_is_ready(&running.manifest, &app(&running)) && running_node.is_dir(),
+            "a running program keeps its files, however long ago it started"
         );
         assert!(
-            !other_node.exists(),
-            "an unused published Node extraction should be reclaimed"
+            verify_warm_cache(&current, &base).is_some() && current_code.is_dir(),
+            "a program never removes its own"
         );
-        assert!(
-            app.exists() && node.exists(),
-            "the trees this artifact resolves to must survive at any age"
-        );
-        assert!(
-            unrelated.exists(),
-            "a directory that is not a content key is not ours to remove"
-        );
-        assert!(
-            verify_warm_cache(&view, &base).is_some(),
-            "the cache must still verify warm after a sweep"
-        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
@@ -4876,13 +4586,13 @@ mod tests {
         ));
         create_staging_dir(&unrelated).unwrap();
         for path in [&stage, &app_stale, &node_stale, &retired_stale, &unrelated] {
-            age_stage_for_cleanup(path);
+            unpacked::set_age(path, unpacked::LEFTOVER_AGE * 2);
         }
 
         // Process A left the old paths, process B already published the complete
         // artifacts above, and process C reaches this unconditionally after warm
         // cache resolution.
-        cleanup_launcher_orphans(&base, &view.manifest);
+        clean_cache(&base, &view.manifest);
 
         assert!(!stage.exists(), "old app stage survived a warm launch");
         assert!(!app_stale.exists(), "old app swap survived a warm launch");
@@ -5811,55 +5521,6 @@ mod tests {
     /// The dedup gate: a musl store Node is refused for a glibc payload (the VM
     /// bug), a glibc one for a musl payload, and either is reused for its matching
     /// libc; a non-Linux target has no libc split and always reuses.
-    /// A dynamic-linker failure is recognised and named; anything else is not.
-    ///
-    /// The negative half is what keeps this from hijacking unrelated failures. A
-    /// Node that exits non-zero for its own reasons — a bad flag, a syntax error —
-    /// must fall through untouched, or the launcher replaces a real diagnostic
-    /// with a confident guess about a library that is fine.
-    #[test]
-    fn a_missing_shared_library_is_named_and_other_failures_are_left_alone() {
-        let glibc = "node: error while loading shared libraries: libatomic.so.1: \
-                     cannot open shared object file: No such file or directory";
-        assert_eq!(
-            missing_shared_library(glibc).as_deref(),
-            Some("libatomic.so.1"),
-            "the library's name is what the reader needs to act on"
-        );
-        // musl words it differently, and matching only glibc's phrasing left every
-        // Alpine failure showing the raw loader error.
-        let musl = "Error loading shared library libstdc++.so.6: No such file or \
-                    directory (needed by /root/.cache/nub/.../addon.node)";
-        assert_eq!(
-            missing_shared_library(musl).as_deref(),
-            Some("libstdc++.so.6"),
-            "musl's wording must be recognised too"
-        );
-        assert_eq!(alpine_package_for("libgcc_s.so.1"), "libgcc");
-        assert_eq!(debian_package_for("libatomic.so.1"), "libatomic1");
-        assert_eq!(alpine_package_for("libatomic.so.1"), "libatomic");
-
-        // An unmapped library still yields something searchable rather than
-        // nothing, so the message degrades instead of disappearing.
-        assert_eq!(debian_package_for("libfoo.so.9"), "libfoo.so.9");
-
-        for unrelated in [
-            "node: bad option: --nope",
-            "SyntaxError: Unexpected token",
-            "",
-            // The case that actually exercises the prefix check. The three above
-            // are also rejected by the parse that follows it, so on their own they
-            // pass whether or not the check exists — a control that cannot fail.
-            "note: for background on shared libraries: see the linker manual",
-        ] {
-            assert_eq!(
-                missing_shared_library(unrelated),
-                None,
-                "an ordinary failure must not be reported as a missing library: {unrelated:?}"
-            );
-        }
-    }
-
     #[test]
     fn store_node_gate_matches_only_compatible_libc() {
         let dir = std::env::temp_dir().join(format!("nub-libc-gate-{}", std::process::id()));

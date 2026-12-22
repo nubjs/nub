@@ -272,6 +272,25 @@ fn an_update_declares_the_range_it_is_given_and_never_an_overrides() {
     }
 }
 
+// An optional declaration wins over the regular one of the same name.
+#[test]
+fn an_update_keeps_the_ranges_of_a_name_an_override_decides_in_either_section() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"^1.0.0"},"optionalDependencies":{"dep":"^2.0.0"},"overrides":{"dep@^2":"file:./three"}}"#,
+    );
+    fixture.write(
+        "app/three/package.json",
+        &local_package("dep", "").replace("1.0.0", "3.0.0"),
+    );
+    fixture.succeeds("app", &["install"]);
+    let manifest = fixture.read("app/package.json");
+
+    fixture.succeeds("app", &["update", "dep"]);
+    assert_eq!(fixture.read("app/package.json"), manifest);
+}
+
 #[test]
 fn a_frozen_install_accepts_a_lockfile_without_the_dependency_an_override_removes() {
     let fixture = Fixture::new();

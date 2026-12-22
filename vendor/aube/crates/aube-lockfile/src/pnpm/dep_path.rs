@@ -272,7 +272,11 @@ pub(super) fn rewrite_snapshot_alias_deps(
         // A URL-tarball value such as `https://host/…/@next/env` splits at
         // the scope's `@` into a "name" that is really a URL prefix. Only a
         // registry package name can be an alias target.
-        if real_name == *dep_name || !is_package_name(&real_name) {
+        if !is_package_name(&real_name) {
+            continue;
+        }
+        if real_name == *dep_name {
+            *dep_value = dep_path_tail(dep_value, dep_name).to_string();
             continue;
         }
         let peer_suffix = dep_value.find('(').map(|i| &dep_value[i..]).unwrap_or("");

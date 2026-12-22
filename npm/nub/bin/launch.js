@@ -449,7 +449,14 @@ module.exports = function launch(argv0Name) {
       try { process.kill(child.pid, sig); } catch {}
     }
   };
-  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => forward(sig));
+  if (process.platform === "win32") {
+    // The console already delivered these to nub, which waits for its own child to
+    // handle them. Only stay alive for the exit status: `kill` here is
+    // TerminateProcess, and ending nub ends the user's program with it.
+    for (const sig of ["SIGINT", "SIGBREAK", "SIGHUP"]) process.on(sig, () => {});
+  } else {
+    for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => forward(sig));
+  }
   child.on("error", (err) => {
     console.error(`@nubjs/nub: failed to launch ${binPath}: ${err.message}`);
     process.exit(1);
