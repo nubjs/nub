@@ -1,0 +1,18 @@
+{
+  "name": "recorded-npm",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "dependencies": {
+    "chalk": "4.1.2",
+    "is-odd": "3.0.1",
+    "ms": "2.1.3",
+    "uuid": "3.4.0"
+  },
+  "optionalDependencies": {
+    "fsevents": "2.3.3"
+  },
+  "overrides": {
+    "is-number": "6.0.0"
+  }
+}

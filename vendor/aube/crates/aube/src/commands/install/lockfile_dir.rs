@@ -28,14 +28,6 @@ pub(super) fn lockfile_graph_for_write(
     }
 }
 
-fn remap_lockfile_importer(graph: &mut aube_lockfile::LockfileGraph, importer_key: &str) {
-    if importer_key != "."
-        && let Some(deps) = graph.importers.remove(importer_key)
-    {
-        graph.importers.insert(".".to_string(), deps);
-    }
-}
-
 /// Read a lockfile from `lockfile_dir`, preserve the detected kind,
 /// and remap its importer key for the current project from the
 /// project's relative-path key to `"."`. No-op when
@@ -48,7 +40,7 @@ pub(super) fn parse_lockfile_dir_remapped_with_kind_and_options(
 ) -> Result<(aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind), aube_lockfile::Error> {
     let (mut graph, kind) =
         aube_lockfile::parse_lockfile_with_kind_and_options(lockfile_dir, manifest, options)?;
-    remap_lockfile_importer(&mut graph, importer_key);
+    graph.rename_importer(importer_key, ".");
     Ok((graph, kind))
 }
 
@@ -112,21 +104,23 @@ pub(super) fn write_lockfile_dir_remapped(
         return write(lockfile_dir, graph, manifest, kind);
     }
     let mut remapped = graph.clone();
-    let deps = remapped.importers.remove(".").ok_or_else(|| {
-        aube_lockfile::Error::Parse(
+    if !remapped.rename_importer(".", importer_key) {
+        return Err(aube_lockfile::Error::Parse(
             lockfile_dir.to_path_buf(),
             format!(
                 "in-memory lockfile graph missing `.` importer; cannot write under key `{importer_key}`"
             ),
-        )
-    })?;
-    remapped.importers.insert(importer_key.to_string(), deps);
+        ));
+    }
     write(lockfile_dir, &remapped, manifest, kind)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::lockfile_graph_for_write;
+    use super::{
+        lockfile_graph_for_write, parse_lockfile_dir_remapped_with_kind_and_options,
+        write_lockfile_dir_remapped,
+    };
     use std::borrow::Cow;
 
     /// The resolver keeps publish times in `graph.times` whenever
@@ -155,5 +149,36 @@ mod tests {
         let kept = lockfile_graph_for_write(&graph, true);
         assert_eq!(kept.times.len(), 1);
         assert!(matches!(kept, Cow::Borrowed(_)));
+    }
+
+    /// pnpm records a runtime under the project that asks for it, which a lockfile
+    /// kept in another directory keys by its path.
+    #[test]
+    fn a_runtime_pin_moves_with_its_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        let manifest = r#"{"name":"app","devEngines":{"runtime":{"name":"node","version":"24.4.0","onFail":"download"}}}"#;
+        std::fs::write(app.join("package.json"), manifest).unwrap();
+        let manifest = serde_json::from_str(manifest).unwrap();
+        let path = dir.path().join("pnpm-lock.yaml");
+        let pin = "specifier: runtime:24.4.0\n        version: runtime:24.4.0\n";
+        let lockfile = format!(
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  app:\n    devDependencies:\n      node:\n        {pin}"
+        );
+        std::fs::write(&path, lockfile).unwrap();
+
+        let options = aube_lockfile::ParseOptions::default();
+        let (graph, kind) = parse_lockfile_dir_remapped_with_kind_and_options(
+            dir.path(),
+            "app",
+            &manifest,
+            options,
+        )
+        .unwrap();
+        assert!(graph.runtimes.keys().eq(["."]), "{:?}", graph.runtimes);
+        write_lockfile_dir_remapped(dir.path(), "app", &graph, &manifest, kind, true).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains(pin), "{written}");
     }
 }

@@ -658,9 +658,9 @@ fn is_version_tag(tag: &str) -> bool {
 /// the `(host, owner, repo)` tuple at fetch time, and fall back to its
 /// SSH URL when HTTPS cannot reach the repo, as a private one on a host
 /// with only an SSH key ([`aube_lockfile::git_remote_urls`]). Returns the
-/// original URL unchanged in `LocalSource::Git.url` so a subsequent
-/// `aube install` produces the same lockfile bytes (cross-tool
-/// compat with pnpm / npm / yarn).
+/// original URL in `LocalSource::Git.url`, unless only SSH reached the
+/// repo, so a subsequent `aube install` produces the same lockfile bytes
+/// (cross-tool compat with pnpm / npm / yarn).
 pub(crate) async fn resolve_git_source(
     name: &str,
     git: &aube_lockfile::GitSource,
@@ -864,7 +864,6 @@ pub(crate) async fn resolve_git_source(
     // Fallback: shallow git clone over the rewritten HTTPS URL, then SSH
     // (or the original URL for non-hosted hosts). Same `spawn_blocking`
     // dance the original implementation used.
-    let original_url_for_lockfile = original_url.clone();
     let resolved_sha_for_clone = resolved_sha.clone();
     let subpath_for_clone = subpath.clone();
     let name_for_clone = name.to_string();
@@ -882,9 +881,23 @@ pub(crate) async fn resolve_git_source(
             "clone",
             subpath_for_clone.as_deref(),
         )?;
+        // pnpm and Bun clone the recorded URL alone, so where only SSH reaches
+        // the repository, that is the URL to record. One declared with a login
+        // stays, since the login may be the only way in elsewhere.
+        let has_login = original_url.starts_with("http")
+            && aube_util::url::redact_url(&original_url) != original_url;
+        let url = match hosted.filter(|_| !has_login) {
+            Some(hosted) if aube_util::engine_context().records_ssh_git_remote => {
+                aube_store::git_clone_remote(&clone_dir)
+                    .filter(|served| *served == hosted.ssh_url())
+                    .unwrap_or(original_url)
+            }
+            Some(hosted) if !original_url.starts_with("https://") => hosted.https_url(),
+            _ => original_url,
+        };
         Ok((
             LocalSource::Git(aube_lockfile::GitSource {
-                url: original_url_for_lockfile,
+                url,
                 committish,
                 resolved,
                 integrity: None,

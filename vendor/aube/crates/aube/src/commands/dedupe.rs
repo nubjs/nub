@@ -56,7 +56,8 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     manifests.extend(members);
 
     let workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
-    let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs, None)?;
+    let kind = super::lockfile_kind_for_write(&cwd)?;
+    let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs, None, kind)?;
     if let Some((locked, kind)) = &existing {
         resolver = resolver
             .with_preferred_versions(locked)

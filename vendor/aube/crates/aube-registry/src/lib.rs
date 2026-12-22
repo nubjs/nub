@@ -1292,6 +1292,15 @@ impl From<reqwest::Error> for Error {
 }
 
 impl Error {
+    /// True when the registry never answered, so asking it something else won't help.
+    pub fn is_unreachable(&self) -> bool {
+        match self {
+            Error::NetworkDenied(_) => true,
+            Error::Http(e) => e.is_connect() || e.is_timeout(),
+            _ => false,
+        }
+    }
+
     /// True when the error represents an upstream backpressure
     /// signal worth feeding into [`aube_util::adaptive::AdaptiveLimit::record_throttle`].
     /// HTTP 429 / 502 / 503 / 504 and request timeouts qualify.

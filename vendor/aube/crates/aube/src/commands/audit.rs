@@ -748,10 +748,12 @@ async fn write_fix_lockfile_update(
         project_paths.insert(name, super::workspace_importer_path(cwd, &dir)?);
     }
     let workspace_catalogs = super::load_workspace_catalogs(cwd)?;
-    let mut resolver = super::build_resolver(&root, &root_manifest, workspace_catalogs, None)?
-        .with_project_root(cwd.to_path_buf())
-        .with_workspace_member_importers(project_paths)
-        .with_vulnerable_ranges(vulnerable_ranges.clone());
+    let kind = super::lockfile_kind_for_write(cwd)?;
+    let mut resolver =
+        super::build_resolver(&root, &root_manifest, workspace_catalogs, None, kind)?
+            .with_project_root(cwd.to_path_buf())
+            .with_workspace_member_importers(project_paths)
+            .with_vulnerable_ranges(vulnerable_ranges.clone());
     let mut new_graph = resolver
         .resolve_workspace(&resolved, Some(graph), &project_versions)
         .await
@@ -895,36 +897,33 @@ fn update_direct_manifest_specs(
 }
 
 /// Record the specifiers of a project's `manifest` for the dependencies that were
-/// resolved from `resolved`. A dependency with another specifier has that of an
-/// override, which is what the lockfile records.
+/// resolved from `resolved`. They are looked up by the specifier: Bun can take it
+/// from another section than the dependency's, and one that neither manifest has is
+/// that of an override, which is what the lockfile records.
 fn sync_dep_specifiers(
     graph: &mut aube_lockfile::LockfileGraph,
     importer: &str,
     resolved: &aube_manifest::PackageJson,
     manifest: &aube_manifest::PackageJson,
 ) {
-    let Some(deps) = graph.importers.get_mut(importer) else {
-        return;
+    let sections = |manifest: &aube_manifest::PackageJson, name: &str| {
+        [
+            &manifest.dependencies,
+            &manifest.dev_dependencies,
+            &manifest.optional_dependencies,
+        ]
+        .map(|section| section.get(name).cloned())
     };
-    for dep in deps {
-        if dep.specifier == manifest_spec_for_dep(resolved, dep)
-            && let Some(spec) = manifest_spec_for_dep(manifest, dep)
-        {
-            dep.specifier = Some(spec);
+    for dep in graph.importers.get_mut(importer).into_iter().flatten() {
+        let written = sections(manifest, &dep.name);
+        let declared = sections(resolved, &dep.name).into_iter().zip(written);
+        for (from, to) in declared {
+            if from.is_some() && from == dep.specifier {
+                dep.specifier = to;
+                break;
+            }
         }
     }
-}
-
-fn manifest_spec_for_dep(
-    manifest: &aube_manifest::PackageJson,
-    dep: &aube_lockfile::DirectDep,
-) -> Option<String> {
-    let section = match dep.dep_type {
-        aube_lockfile::DepType::Production => &manifest.dependencies,
-        aube_lockfile::DepType::Dev => &manifest.dev_dependencies,
-        aube_lockfile::DepType::Optional => &manifest.optional_dependencies,
-    };
-    section.get(&dep.name).cloned()
 }
 
 /// The version of each direct dependency of a project, by its key in `package.json`:

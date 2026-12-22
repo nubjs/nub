@@ -147,15 +147,13 @@ fi
 
 version=${1:-latest}
 if [[ "$version" == latest ]]; then
-    # Authenticate the GitHub API call when a token is available: CI runners share
-    # an IP and hit the 60/hr unauthenticated rate limit (403). Real users without
-    # GITHUB_TOKEN use the anonymous path unchanged.
-    api_auth=()
-    [[ -n "${GITHUB_TOKEN:-}" ]] && api_auth=(-H "Authorization: token ${GITHUB_TOKEN}")
-    download --silent --show-error ${api_auth[@]+"${api_auth[@]}"} --output "$tmp_dir/latest.json" \
-        "https://api.github.com/repos/nubjs/nub/releases/latest" ||
+    # This page redirects to the newest release's. GitHub's API knows the version too,
+    # but refuses an address after 60 anonymous calls in an hour, and an office, a CI
+    # provider or a Docker host is one address.
+    download --silent --show-error --head --output "$tmp_dir/latest" \
+        "https://github.com/nubjs/nub/releases/latest" ||
         error "Failed to look up the latest Nub release - $npm_hint"
-    version=$(grep '"tag_name"' "$tmp_dir/latest.json" | sed -E 's/.*"v(.*)".*/\1/') || version=""
+    version=$(sed -nE 's#^[Ll]ocation: .*/releases/tag/v([^[:space:]]+).*#\1#p' "$tmp_dir/latest" | tail -n 1)
     if [[ -z "$version" ]]; then
         error "Failed to determine latest version"
     fi
