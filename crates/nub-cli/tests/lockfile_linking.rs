@@ -31,6 +31,8 @@ struct Package {
     builds: bool,
     /// The program its `postinstall` runs, when that is another one.
     postinstall: &'static str,
+    /// The range of its versions that the registry has an advisory for.
+    vulnerable: &'static str,
 }
 
 fn split(spec: &str) -> (&str, &str) {
@@ -115,6 +117,20 @@ impl Registry {
             versions.insert(version.to_string(), manifest);
             responses.insert(format!("/{path}"), tarball);
         }
+        let advisories: Map<String, Value> = packages
+            .iter()
+            .enumerate()
+            .filter(|(_, pkg)| !pkg.vulnerable.is_empty())
+            .map(|(id, pkg)| {
+                let advisory = json!({ "id": id, "url": "https://example.com/1", "title": "Flaw",
+                    "severity": "high", "vulnerable_versions": pkg.vulnerable });
+                (split(pkg.spec).0.to_string(), json!([advisory]))
+            })
+            .collect();
+        responses.insert(
+            ADVISORIES.to_string(),
+            serde_json::to_vec(&advisories).unwrap(),
+        );
         for (name, versions) in packuments {
             let latest = versions.keys().next_back().unwrap().clone();
             let time: Map<String, Value> = versions
@@ -349,28 +365,59 @@ fn serve_one(mut stream: TcpStream, responses: &HashMap<String, Vec<u8>>) -> std
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut buf = [0_u8; 4096];
     let mut request = Vec::new();
-    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+    let mut posted = None;
+    while posted.is_none() {
         match stream.read(&mut buf)? {
             0 => break,
             size => request.extend_from_slice(&buf[..size]),
         }
+        posted = posted_body(&request);
     }
-    let request = String::from_utf8_lossy(&request);
-    let path = request.split_whitespace().nth(1).unwrap_or("/");
+    let headers = String::from_utf8_lossy(&request);
+    let path = headers.split_whitespace().nth(1).unwrap_or("/");
     let (status, body) = match responses.get(path) {
-        Some(body) => ("200 OK", body.as_slice()),
-        None => ("404 Not Found", b"not found".as_slice()),
+        Some(all) if path == ADVISORIES => ("200 OK", advisories_for(all, posted.unwrap_or(&[]))),
+        Some(body) => ("200 OK", body.clone()),
+        None => ("404 Not Found", b"not found".to_vec()),
     };
     let headers = format!(
         "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(headers.as_bytes())?;
-    stream.write_all(body)?;
+    stream.write_all(&body)?;
     stream.flush()?;
     stream.shutdown(Shutdown::Write)?;
     while stream.read(&mut buf)? > 0 {}
     Ok(())
+}
+
+const ADVISORIES: &str = "/-/npm/v1/security/advisories/bulk";
+
+/// The body of an HTTP `request`, once all of it is there.
+fn posted_body(request: &[u8]) -> Option<&[u8]> {
+    let end = request.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+    let length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map_or(0, |length| length.trim().parse().unwrap());
+    request.get(end + 4..end + 4 + length)
+}
+
+/// The advisories in `all` for the packages and versions in `asked`.
+fn advisories_for(all: &[u8], asked: &[u8]) -> Vec<u8> {
+    let mut all: Map<String, Value> = serde_json::from_slice(all).unwrap();
+    let asked: HashMap<String, Vec<String>> = serde_json::from_slice(asked).unwrap();
+    all.retain(|name, advisories| {
+        let range = advisories[0]["vulnerable_versions"].as_str().unwrap();
+        let range = aube_semver::parse_range(range).unwrap();
+        let versions = asked.get(name).into_iter().flatten();
+        versions
+            .map(|version| node_semver::Version::parse(version).unwrap())
+            .any(|version| range.satisfies_node(&version))
+    });
+    serde_json::to_vec(&all).unwrap()
 }
 
 fn tmpdir() -> PathBuf {
@@ -3046,6 +3093,60 @@ fn a_yarn_berry_dependency_repeated_as_a_dev_dependency_installs_under_the_dev_r
     assert_eq!(project.load("child"), "child 1.0.0");
 }
 
+/// Bun installs a repeated name under its `devDependencies` range too. In the
+/// root an `optionalDependencies` declaration first replaces one of the others, so
+/// a name in those two gets the optional range there and the dev range in a
+/// member. `nub update` rewrites the range that counts.
+#[test]
+fn a_bun_dependency_repeated_in_another_section_installs_under_buns_range() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("child@1.0.0", "module.exports = 'child 1.0.0'"),
+        package("child@2.0.0", "module.exports = 'child 2.0.0'"),
+        package("child@3.0.0", "module.exports = 'child 3.0.0'"),
+        package("maybe@1.0.0", "module.exports = 'maybe 1.0.0'"),
+        package("maybe@2.0.0", "module.exports = 'maybe 2.0.0'"),
+    ]);
+    let project = registry.project();
+    let member = Project {
+        dir: project.dir.join("a"),
+        home: project.home.clone(),
+    };
+    std::fs::create_dir_all(&member.dir).unwrap();
+    let mut manifest = json!({
+        "name": "a", "version": "1.0.0", "private": true,
+        "dependencies": { "child": "2.0.0" },
+        "devDependencies": { "child": "1.0.0", "maybe": "1.0.0" },
+        "optionalDependencies": { "maybe": "2.0.0" },
+    });
+    member.write("package.json", &manifest.to_string());
+    manifest["name"] = "root".into();
+    manifest["workspaces"] = json!(["a"]);
+    manifest["packageManager"] = "bun@1.5.0".into();
+    project.write("package.json", &manifest.to_string());
+
+    project.nub(&["install"]);
+    project.nub(&["install", "--frozen-lockfile"]);
+    for (at, maybe) in [(&project, "maybe 2.0.0"), (&member, "maybe 1.0.0")] {
+        assert_eq!(at.load("child"), "child 1.0.0");
+        assert_eq!(at.load("maybe"), maybe);
+    }
+
+    for at in [&project, &member] {
+        at.nub(&["update", "--latest", "child"]);
+        let updated = std::fs::read(at.dir.join("package.json")).unwrap();
+        let updated: Value = serde_json::from_slice(&updated).unwrap();
+        assert_eq!(updated["dependencies"]["child"], "2.0.0");
+        assert_eq!(updated["devDependencies"]["child"], "3.0.0");
+        assert_eq!(at.load("child"), "child 3.0.0");
+    }
+    project.nub(&["install", "--frozen-lockfile"]);
+}
+
 /// Yarn 1 records a dependency that `resolutions` sends to a local folder
 /// under the dependency's own pattern, with no tarball. The install links the
 /// folder instead of fetching version 0.0.0 from the registry.
@@ -3113,4 +3214,241 @@ fn a_yarn_1_member_that_sets_only_nohoist_is_still_a_member() {
         home: project.home.clone(),
     };
     assert_eq!(member.load("b"), "b");
+}
+
+/// The Node a project pins, as pnpm records it, with NODE for a version.
+const LOCKED_NODE: &str = "      node:
+        specifier: runtime:^NODE
+        version: runtime:NODE
+";
+const LOCKED_NODE_PACKAGE: &str = "  node@runtime:NODE:
+    resolution:
+      type: variations
+      variants:
+        - resolution:
+            archive: tarball
+            bin: bin/node
+            integrity: sha256-aGVsbG8gd29ybGQgdGhpcyBpcyBub3QgcmVhbA==
+            type: binary
+            url: https://nodejs.org/download/release/vNODE/node-vNODE-darwin-arm64.tar.gz
+          targets:
+            - cpu: arm64
+              os: darwin
+    version: NODE
+    hasBin: true
+
+";
+
+#[test]
+fn audit_covers_every_project_of_a_shared_lockfile() {
+    let mut packages = [
+        "root-dep@1.0.0",
+        "dev-dep@1.0.0",
+        "shared@1.0.0",
+        "b@1.0.0",
+        "root-dep@1.1.0",
+        "dev-dep@1.1.0",
+        "shared@1.1.0",
+    ]
+    .map(|spec| Package {
+        spec,
+        ..Default::default()
+    });
+    for pkg in &mut packages[..4] {
+        pkg.vulnerable = "<1.1.0";
+    }
+    let registry = Registry::start(&packages);
+    // A workspace of `root`, `a` and `b`, locked to the vulnerable versions.
+    let workspace = |root: Value, shared: &str| {
+        let project = registry.project();
+        for dir in ["packages/a", "packages/b"] {
+            std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        }
+        project.write("package.json", &root.to_string());
+        let a =
+            json!({ "name": "a", "version": "1.0.0", "devDependencies": { "dev-dep": "1.0.0" } });
+        project.write("packages/a/package.json", &a.to_string());
+        let b = json!({ "name": "b", "version": "1.0.0", "dependencies": { "shared": shared } });
+        project.write("packages/b/package.json", &b.to_string());
+        let member = Project {
+            dir: project.dir.join("packages/a"),
+            home: project.home.clone(),
+        };
+        (project, member)
+    };
+    let audit = |project: &Project, args: &[&str]| {
+        let out = project.run(&[&["audit"], args].concat());
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}:\n{stdout}{stderr}");
+        stdout
+    };
+
+    let root = json!({ "name": "root", "version": "1.0.0", "packageManager": "pnpm@11.0.0",
+        "dependencies": { "root-dep": "1.0.0" } });
+    let (project, member) = workspace(root, "catalog:");
+    let catalog = |range: &str| {
+        let settings = format!("packages: [packages/*]\ncatalog:\n  shared: {range}\n");
+        project.write("pnpm-workspace.yaml", &settings);
+    };
+    catalog("1.0.0");
+    project.nub(&["install", "--lockfile-only"]);
+    let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
+    // Both projects pin the Node running this, so that nothing is downloaded.
+    let mut node = Command::new("node");
+    let node = node.args(["-p", "process.versions.node"]).output().unwrap();
+    let node = String::from_utf8(node.stdout).unwrap();
+    let node = node.trim();
+    for (file, engines, range) in [
+        ("package.json", "engines", node.to_string()),
+        ("packages/a/package.json", "devEngines", format!("^{node}")),
+    ] {
+        let mut manifest: Value = serde_json::from_str(&read(file)).unwrap();
+        manifest[engines] =
+            json!({ "runtime": { "name": "node", "version": range, "onFail": "download" } });
+        project.write(file, &manifest.to_string());
+    }
+    let mut lockfile = read("pnpm-lock.yaml");
+    for (after, pin) in [
+        ("  .:\n    dependencies:\n", LOCKED_NODE.replace('^', "")),
+        ("  packages/a:\n    devDependencies:\n", LOCKED_NODE.into()),
+        ("\npackages:\n\n", LOCKED_NODE_PACKAGE.into()),
+        ("\nsnapshots:\n\n", "  node@runtime:NODE: {}\n\n".into()),
+    ] {
+        assert_eq!(lockfile.matches(after).count(), 1, "{after}{lockfile}");
+        let pin = pin.replace("NODE", node);
+        lockfile = lockfile.replace(after, &format!("{after}{pin}"));
+    }
+    project.write("pnpm-lock.yaml", &lockfile);
+    for project in [&project, &member] {
+        let names = ["root-dep", "dev-dep", "shared"];
+        let all = audit(project, &[]);
+        assert!(names.iter().all(|name| all.contains(name)), "{all}");
+        let prod = audit(project, &["--prod"]);
+        assert_eq!(names.map(|name| prod.contains(name)), [true, false, true]);
+        let report: Value = serde_json::from_str(&audit(project, &["--json"])).unwrap();
+        assert_eq!(report["metadata"]["dependencies"], 2, "{report}");
+        assert_eq!(report["metadata"]["devDependencies"], 1, "{report}");
+    }
+    // With a `pnpm-workspace.yaml` a root needs no `package.json`.
+    let manifest = project.dir.join("package.json");
+    let hidden = project.dir.join("hidden.json");
+    std::fs::rename(&manifest, &hidden).unwrap();
+    for project in [&project, &member] {
+        let all = audit(project, &[]);
+        assert!(all.contains("dev-dep") && all.contains("shared"), "{all}");
+    }
+    std::fs::rename(&hidden, &manifest).unwrap();
+
+    // An update raises the range of the project that has the package, and no
+    // `catalog:`.
+    catalog("^1.0.0");
+    member.nub(&["audit", "--fix=update"]);
+    for (dir, field, name, spec) in [
+        (".", "dependencies", "root-dep", "1.1.0"),
+        ("packages/a", "devDependencies", "dev-dep", "1.1.0"),
+        ("packages/b", "dependencies", "shared", "catalog:"),
+    ] {
+        let manifest: Value = serde_json::from_str(&read(&format!("{dir}/package.json"))).unwrap();
+        assert_eq!(manifest[field][name], spec, "{dir}");
+    }
+    let lockfile = read("pnpm-lock.yaml");
+    assert!(!lockfile.contains("@1.0.0"), "{lockfile}");
+    for range in [node.to_string(), format!("^{node}")] {
+        let pin = format!("specifier: runtime:{range}\n");
+        assert!(lockfile.contains(&pin), "{range}:\n{lockfile}");
+    }
+    project.nub(&["install", "--frozen-lockfile"]);
+    member.nub(&["audit"]);
+
+    // An override is a setting of the workspace. The registry isn't asked about `b`,
+    // which is a project here, whatever it knows under that name.
+    let root = json!({ "name": "root", "version": "1.0.0", "workspaces": ["packages/*"],
+        "dependencies": { "root-dep": "1.0.0", "b": "workspace:*" } });
+    let (project, member) = workspace(root, "1.0.0");
+    project.nub(&["install", "--lockfile-only"]);
+    let before = std::fs::read_to_string(member.dir.join("package.json")).unwrap();
+    member.nub(&["audit", "--fix"]);
+    let after = std::fs::read_to_string(member.dir.join("package.json")).unwrap();
+    assert_eq!(before, after);
+    project.nub(&["install", "--lockfile-only"]);
+    project.nub(&["audit"]);
+}
+
+/// pnpm clones the address its lockfile records. Of a repository only SSH
+/// reaches, pnpm 11 records the SSH address and pnpm 12 the HTTPS one, however the
+/// project spells it. Both keep a login the project declares. pnpm 12 refuses the
+/// marker of a host's archive on a clone.
+#[test]
+fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
+    let registry = Registry::start(&[]);
+    let project = registry.project();
+    let repo = registry.root.join("acme/leaf.git");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&project.home).unwrap();
+    let served = registry.root.to_string_lossy().replace('\\', "/");
+    let served = served.trim_start_matches('/');
+    let gitconfig = project.home.join(".gitconfig");
+    std::fs::write(
+        &gitconfig,
+        format!(
+            "[user]\n name = t\n email = t@example.com\n\
+             [url \"file:///{served}/acme/\"]\n insteadOf = ssh://git@github.com/acme/\n\
+             [url \"file:///{served}/unreachable/\"]\n insteadOf = https://github.com/acme/\n \
+             insteadOf = https://me:token@github.com/acme/\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"leaf","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-qm", "init"],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    // Refuses the tunnel to the host's archive.
+    project.write(
+        "pnpm-workspace.yaml",
+        &format!("fetchRetries: 0\nhttpsProxy: {}\n", registry.url),
+    );
+    let (https, ssh, login) = (
+        "https://github.com/acme/leaf.git",
+        "ssh://git@github.com/acme/leaf.git",
+        "https://me:token@github.com/acme/leaf.git",
+    );
+    for (pnpm, declared, address) in [
+        ("11.29.1", "github:acme/leaf", ssh),
+        ("12.30.1", "github:acme/leaf", https),
+        ("12.30.1", "git+ssh://git@github.com/acme/leaf.git", https),
+        ("11.29.1", login, login),
+        ("12.30.1", login, login),
+    ] {
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "packageManager": format!("pnpm@{pnpm}"),
+                "dependencies": { "leaf": declared },
+            })
+            .to_string(),
+        );
+        let _ = std::fs::remove_file(project.dir.join("pnpm-lock.yaml"));
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        assert!(
+            lockfile.contains(&format!("repo: {address}")) && !lockfile.contains("gitHosted"),
+            "pnpm {pnpm}, {declared}:\n{lockfile}"
+        );
+    }
 }

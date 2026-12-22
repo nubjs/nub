@@ -1,7 +1,7 @@
 pub mod dev_engines;
 pub mod workspace;
 
-pub use dev_engines::{DevEngineDependency, DevEngines, OnFail, dev_engines_tolerant};
+pub use dev_engines::{DevEngineDependency, DevEngines, Engines, OnFail, dev_engines_tolerant};
 pub use workspace::{JailBuildPermission, WorkspaceConfig};
 
 use aube_util::overrides::OverrideMap;
@@ -213,12 +213,8 @@ pub struct PackageJson {
     /// `aube install`; a mismatch warns by default and fails under
     /// `engine-strict`. See `engines_tolerant` for the legacy-shape
     /// handling.
-    #[serde(
-        default,
-        deserialize_with = "engines_tolerant",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
-    pub engines: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Engines::is_empty")]
+    pub engines: Engines,
     /// `devEngines` field — development-environment requirements per
     /// the OpenJS spec. aube acts on `devEngines.runtime` entries named
     /// `node` (version switching); see [`dev_engines`] for the shape
@@ -271,8 +267,8 @@ struct PackageJsonRaw {
     bundle_dependencies_alias: Option<BundledDependencies>,
     #[serde(default, deserialize_with = "scripts_tolerant")]
     scripts: BTreeMap<String, String>,
-    #[serde(default, deserialize_with = "engines_tolerant")]
-    engines: BTreeMap<String, String>,
+    #[serde(default)]
+    engines: Engines,
     #[serde(default, deserialize_with = "dev_engines_tolerant")]
     dev_engines: Option<DevEngines>,
     #[serde(default)]
@@ -483,6 +479,17 @@ static PACKAGE_JSON_CACHE: aube_util::cache::ProcessCache<PathBuf, PackageJson> 
     aube_util::cache::ProcessCache::new();
 
 impl PackageJson {
+    /// What this project asks of the runtime `name`: in `devEngines.runtime`,
+    /// which pnpm records as a dev dependency, or in `engines.runtime`.
+    pub fn runtime(&self, name: &str, dev: bool) -> Option<&DevEngineDependency> {
+        let entries = match &self.dev_engines {
+            _ if !dev => &self.engines.runtime,
+            Some(engines) => &engines.runtime,
+            None => return None,
+        };
+        entries.iter().find(|r| r.name == name)
+    }
+
     pub fn from_path(path: &Path) -> Result<Self, Error> {
         let _diag = aube_util::diag::Span::new(aube_util::diag::Category::Manifest, "from_path")
             .with_meta_fn(|| {
@@ -743,7 +750,7 @@ impl PackageJson {
         if let Some(version) = &self.version {
             out.push(("npm_package_version".to_string(), version.clone()));
         }
-        for (key, value) in &self.engines {
+        for (key, value) in self.engines.iter() {
             out.push((
                 format!("npm_package_engines_{}", envify_env_key(key)),
                 value.clone(),
@@ -2130,6 +2137,20 @@ mod tests {
         };
         assert_eq!(pe.span.offset(), 0);
         assert_eq!(pe.span.len(), 0);
+    }
+
+    #[test]
+    fn a_runtime_is_asked_for_in_either_engines_field() {
+        let p = parse(
+            r#"{"engines":{"node":">=18","runtime":{"name":"node","version":"22.1.0"}},
+                "devEngines":{"runtime":[{"name":"deno"},{"name":"node","version":"^24"}]}}"#,
+        );
+        let version = |name, dev| p.runtime(name, dev)?.version.as_deref();
+        assert_eq!(version("node", true), Some("^24"));
+        assert_eq!(version("node", false), Some("22.1.0"));
+        assert!(p.runtime("deno", true).is_some());
+        assert!(p.runtime("deno", false).is_none());
+        assert_eq!(p.engines["node"], ">=18");
     }
 
     #[test]
