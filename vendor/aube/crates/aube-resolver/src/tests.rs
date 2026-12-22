@@ -7877,13 +7877,8 @@ async fn npm_scopes_no_override_to_the_root_project() {
     }
 }
 
-/// Resolves `projects`, the root first, each with the `name@range`s it depends
-/// on, among packages that lead to `leaf`.
-async fn resolve_towards_leaf(
-    overrides: &[(&str, &str)],
-    projects: &[(&str, &[&str])],
-    existing: Option<&aube_lockfile::LockfileGraph>,
-) -> aube_lockfile::LockfileGraph {
+/// A resolver that knows only packages that lead to `leaf`.
+fn resolver_towards_leaf(overrides: &[(&str, &str)]) -> Resolver {
     let client = Arc::new(aube_registry::client::RegistryClient::new(
         "http://127.0.0.1:0",
     ));
@@ -7907,6 +7902,15 @@ async fn resolve_towards_leaf(
         }
         resolver.cache.insert(name.to_string(), packument);
     }
+    resolver
+}
+
+/// Resolves `projects`, the root first, each with the `name@range`s it depends on.
+async fn resolve_projects(
+    mut resolver: Resolver,
+    projects: &[(&str, &[&str])],
+    existing: Option<&aube_lockfile::LockfileGraph>,
+) -> aube_lockfile::LockfileGraph {
     let mut manifests = Vec::new();
     let mut members = std::collections::HashMap::new();
     for (name, dependencies) in projects {
@@ -7931,6 +7935,14 @@ async fn resolve_towards_leaf(
         .resolve_workspace(&manifests, existing, &members)
         .await
         .unwrap()
+}
+
+async fn resolve_towards_leaf(
+    overrides: &[(&str, &str)],
+    projects: &[(&str, &[&str])],
+    existing: Option<&aube_lockfile::LockfileGraph>,
+) -> aube_lockfile::LockfileGraph {
+    resolve_projects(resolver_towards_leaf(overrides), projects, existing).await
 }
 
 fn versions_of(graph: &aube_lockfile::LockfileGraph, name: &str) -> Vec<String> {
@@ -8095,24 +8107,46 @@ async fn an_override_nested_under_a_project_reaches_through_the_links_below_it()
 async fn an_override_nested_under_a_package_follows_what_it_comes_to_reach() {
     let inner = ("inner", &["shared"][..]);
     let none = &[][..];
-    for (overrides, outside, inside) in [
-        (
-            [("outer>**>leaf", "2.0.0")],
-            [("app", none), ("outer", none), inner],
-            [("app", none), ("outer", &["inner@workspace:*"]), inner],
-        ),
-        (
-            [("parent>**>leaf", "2.0.0")],
-            [("app", none), ("outer", none), inner],
-            [("app", none), ("outer", &["parent"]), inner],
-        ),
+    let app = ("app", none);
+    for (parent, dependency, value, pinned) in [
+        ("outer", "inner@workspace:*", "2.0.0", &["2.0.0"][..]),
+        ("parent", "parent", "2.0.0", &["2.0.0"]),
+        ("parent", "parent", "-", &[]),
     ] {
+        let key = format!("{parent}>**>leaf");
+        let overrides = [(key.as_str(), value)];
+        let brings = [dependency];
+        let inside = [app, ("outer", &brings[..]), inner];
+        let outside = [app, ("outer", none), inner];
         let mut graph = resolve_towards_leaf(&overrides, &outside, None).await;
-        for (projects, leaf) in [(inside, "2.0.0"), (outside, "1.0.0")] {
+        for (projects, leaf) in [
+            (&inside[..], pinned),
+            (&outside, &["1.0.0"]),
+            (&inside, pinned),
+            (&[app, inner], &["1.0.0"]),
+        ] {
             let existing = without_declarations(&graph);
-            graph = resolve_towards_leaf(&overrides, &projects, Some(&existing)).await;
-            assert_eq!(versions_of(&graph, "leaf"), [leaf], "{projects:?}");
+            graph = resolve_towards_leaf(&overrides, projects, Some(&existing)).await;
+            assert_eq!(
+                versions_of(&graph, "leaf"),
+                leaf,
+                "{key}: {value}, {projects:?}"
+            );
         }
+    }
+}
+
+// Reading a package again takes its packument, which an offline install may lack.
+#[tokio::test]
+async fn an_override_nested_under_an_absent_package_leaves_the_others_reused() {
+    let projects = [("app", &["another"][..])];
+    for value in ["2.0.0", "-"] {
+        let overrides = [("parent>**>leaf", value)];
+        let graph = resolve_towards_leaf(&overrides, &projects, None).await;
+        let mut offline = resolver_towards_leaf(&overrides);
+        offline.cache.clear();
+        let graph = resolve_projects(offline, &projects, Some(&without_declarations(&graph))).await;
+        assert_eq!(versions_of(&graph, "leaf"), ["1.0.0"], "{value}");
     }
 }
 

@@ -1,7 +1,50 @@
 //! Where npm's nested overrides reach into a workspace.
+use crate::LockfileGraph;
 use aube_manifest::PackageJson;
 use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
-use std::collections::BTreeMap;
+use aube_util::pkg::{split_name_spec, strip_alias_prefix, workspace_alias_target};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+impl LockfileGraph {
+    /// What the lockfile holds below a package or project called `name`, itself
+    /// included, as `name@version`. `members` are the workspace's names and
+    /// importer paths. An importer that is no longer a member may have had any
+    /// name, and counts as this one.
+    pub fn held_below(&self, name: &str, members: &BTreeMap<String, String>) -> HashSet<String> {
+        let named = self.packages.iter().filter(|(_, pkg)| pkg.name == name);
+        let named: Vec<&str> = named.map(|(dep_path, _)| dep_path.as_str()).collect();
+        let paths: BTreeSet<&String> = members.values().collect();
+        let gone = self.importers.keys().filter(|path| !paths.contains(path));
+        let mut projects: BTreeSet<&str> = gone
+            .map(String::as_str)
+            .filter(|path| *path != ".")
+            .chain(members.get(name).map(String::as_str))
+            .collect();
+        loop {
+            let direct = projects.iter().filter_map(|path| self.importers.get(*path));
+            let direct = direct.flatten().map(|dep| dep.dep_path.as_str());
+            let below = self.transitive_closure(named.iter().copied().chain(direct));
+            let known = projects.len();
+            let linked = below.iter().map(|dep_path| split_name_spec(dep_path).0);
+            projects.extend(
+                linked
+                    .filter_map(|name| members.get(name))
+                    .map(String::as_str),
+            );
+            if projects.len() == known {
+                return below
+                    .iter()
+                    .map(|dep_path| without_peers(dep_path).to_string())
+                    .collect();
+            }
+        }
+    }
+}
+
+/// `dep_path` less its peer suffix, which no override goes by.
+pub fn without_peers(dep_path: &str) -> &str {
+    dep_path.split('(').next().unwrap_or(dep_path)
+}
 
 /// The nested overrides in force in each project of `manifests`, by importer
 /// path. Every member is a dependency of the workspace, and may be one of other
@@ -40,7 +83,8 @@ pub fn project_blocks(
             .chain(&manifest.dev_dependencies)
             .chain(&manifest.optional_dependencies)
         {
-            let Some((path, member)) = members.get(name.as_str()) else {
+            let target = workspace_alias_target(declared).unwrap_or(name);
+            let Some((path, member)) = members.get(target) else {
                 continue;
             };
             let above = Above {
@@ -66,8 +110,10 @@ pub fn project_blocks(
 }
 
 /// Whether a dependency on a member's name is the member rather than a release:
-/// a range its version is in, or its directory. A tag or an alias is neither.
+/// a range its version is in, or its directory. A tag is neither. An alias goes by
+/// its own range, whatever it names, as in npm.
 fn links(spec: &str, member: &PackageJson) -> bool {
+    let spec = strip_alias_prefix(spec);
     let version = member.version.as_deref().unwrap_or_default();
     let accepts = |range: aube_semver::Range| {
         node_semver::Version::parse(version).is_ok_and(|version| range.satisfies_node(&version))
@@ -108,7 +154,9 @@ mod tests {
             project("middle", &[("inner", "^1.0.0"), ("released", "^2.0.0")]),
             project("inner", &[("outer", "1.0.0")]),
             project("released", &[]),
-            project("apart", &[("inner", "latest"), ("outer", "npm:leaf@1")]),
+            project("apart", &[("inner", "latest"), ("outer", "npm:leaf@2")]),
+            project("aliased", &[("inner", "npm:inner@1.0.0")]),
+            project("renamed", &[("other", "workspace:inner@*")]),
         ];
         let holds_in = |keys: &[(&str, &str)]| -> Vec<&str> {
             let raw = keys.iter().map(|(k, v)| (k.to_string(), v.to_string()));
@@ -132,6 +180,10 @@ mod tests {
         assert_eq!(holds_in(&[("middle@2>**>leaf", "2")]), [""; 0]);
         assert_eq!(holds_in(&[("released>**>leaf", "2")]), ["released"]);
         assert_eq!(holds_in(&[("apart>**>leaf", "2")]), ["apart"]);
+        for parent in ["aliased", "renamed"] {
+            let key = format!("{parent}>**>leaf");
+            assert_eq!(holds_in(&[(&key, "2")]), [&linked[..], &[parent]].concat());
+        }
         // An override that sends a dependency elsewhere takes the link away.
         let replaced = [("outer>**>leaf", "2"), ("outer>**>inner", "3")];
         assert_eq!(holds_in(&replaced), ["outer", "middle"]);

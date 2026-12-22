@@ -44,7 +44,7 @@ use aube_manifest::PackageJson;
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
 use aube_util::overrides::{Above, Blocks};
 use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, strip_alias_prefix};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -137,14 +137,6 @@ fn parse_named_registry_spec(
     Some((registry_url.clone(), real_pkg_name, version_selector))
 }
 
-/// Whether one of `rules` for `name` is nested. It holds in some places and not
-/// in others, and a lockfile does not say which its packages were in.
-fn has_nested_override(rules: &[override_rule::OverrideRule], name: &str) -> bool {
-    let nested =
-        |rule: &override_rule::OverrideRule| !rule.block.is_empty() && rule.target.name == name;
-    rules.iter().any(nested)
-}
-
 /// A dependency of a package reused from the lockfile, as it goes back on the
 /// queue; the fields are [`ResolveTask`]'s.
 struct ReusedEdge {
@@ -200,6 +192,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// record. Where the two agree on a dependency, its lockfile edges stand.
     previous_override_rules: Vec<override_rule::OverrideRule>,
     recorded_override_rules: Vec<override_rule::OverrideRule>,
+    /// Names that hold a nested override of the existing lockfile → what that
+    /// lockfile has below them; see [`Self::held_nested_override`].
+    previously_below: BTreeMap<String, HashSet<String>>,
     /// Importer paths → the name and version of each project whose direct
     /// dependencies an override's `parent>child` reaches when it is `parent`.
     importer_idents: BTreeMap<String, (String, String)>,
@@ -429,6 +424,18 @@ impl<'a> ResolveDriver<'a> {
         let previous_override_rules = existing
             .map(|graph| override_rule::compile(&graph.overrides))
             .unwrap_or_default();
+        let previously_below = existing
+            .into_iter()
+            .flat_map(|graph| {
+                let members = &workspace_member_importers;
+                previous_override_rules
+                    .iter()
+                    .filter_map(|rule| Some(&rule.block.last()?.name))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|name| (name.clone(), graph.held_below(name, members)))
+            })
+            .collect();
         let importer_idents = manifests
             .iter()
             .filter_map(|(path, manifest)| {
@@ -450,6 +457,7 @@ impl<'a> ResolveDriver<'a> {
             resolved_versions: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
             previous_override_rules,
             recorded_override_rules,
+            previously_below,
             importer_idents,
             importer_blocks,
             reached_under: FxHashMap::default(),
@@ -3381,8 +3389,9 @@ impl<'a> ResolveDriver<'a> {
     /// stands in for the declared range while the overrides that name the
     /// dependency are the ones the lockfile recorded. It is not matched again:
     /// `foo@1: 2` beside `foo@2: 3` would then move it on every install. Where
-    /// those overrides changed, or one is nested, only what the package declares
-    /// can meet them. npm, bun and yarn lockfiles keep that beside the edge.
+    /// those overrides changed, or a nested one holds here or did, only what the
+    /// package declares can meet them. npm, bun and yarn lockfiles keep that
+    /// beside the edge.
     fn reused_edges(
         &self,
         locked_pkg: &'a LockedPackage,
@@ -3393,11 +3402,10 @@ impl<'a> ResolveDriver<'a> {
             let (now, before) = (&self.recorded_override_rules, &self.previous_override_rules);
             let claiming =
                 |rule: &&override_rule::OverrideRule| rule.claims(name, &frames, above.blocks);
-            !now.iter()
-                .filter(claiming)
-                .eq(before.iter().filter(claiming))
-                || has_nested_override(now, name)
-                || has_nested_override(before, name)
+            let mut here = now.iter().filter(claiming);
+            !here.clone().eq(before.iter().filter(claiming))
+                || here.any(|rule| !rule.block.is_empty())
+                || self.held_nested_override(locked_pkg, name)
         };
         let declared = locked_pkg
             .declared_dependencies_known
@@ -3429,9 +3437,7 @@ impl<'a> ResolveDriver<'a> {
                     .unwrap_or(edge);
                 let edge = edge.split('(').next().unwrap_or(edge);
                 let edge = match declared {
-                    Some(declared) => {
-                        self.reused_declared_edge(name, edge, declared.get(name), above)
-                    }
+                    Some(_) => self.reused_declared_edge(locked_pkg, name, edge, above),
                     None if changed(name) => None,
                     None => self.reused_undeclared_edge(locked_pkg, name, edge, above),
                 };
@@ -3440,19 +3446,30 @@ impl<'a> ResolveDriver<'a> {
             .collect()
     }
 
+    /// Whether the lockfile may hold the dependency `name` of `locked_pkg` as a
+    /// nested override gave it. Where the package was reached from then can have
+    /// changed with every override as it was.
+    fn held_nested_override(&self, locked_pkg: &LockedPackage, name: &str) -> bool {
+        let held = aube_lockfile::without_peers(&locked_pkg.dep_path);
+        self.previous_override_rules
+            .iter()
+            .filter(|rule| rule.target.name == name)
+            .filter_map(|rule| self.previously_below.get(&rule.block.last()?.name))
+            .any(|below| below.contains(held))
+    }
+
     /// One of [`Self::reused_edges`] whose package's declarations the lockfile
-    /// keeps. `declared` is `None` for a dependency the package does not declare,
-    /// such as a peer.
+    /// keeps. A peer is not one of them.
     fn reused_declared_edge(
         &self,
+        locked_pkg: &LockedPackage,
         name: &str,
         edge: &str,
-        declared: Option<&String>,
         above: Above<'_>,
     ) -> Option<ReusedEdge> {
         let foreign_source =
             edge_names_a_source(edge) && !self.workspace_packages.contains_key(name);
-        let Some(declared) = declared else {
+        let Some(declared) = locked_pkg.declared_dependencies.get(name) else {
             return (!foreign_source || self.pick_override(name, edge, above).is_some())
                 .then(|| self.reused_edge(name, edge, false));
         };
@@ -3474,7 +3491,7 @@ impl<'a> ResolveDriver<'a> {
                 above,
             )
             .is_some()
-            || has_nested_override(&self.previous_override_rules, name);
+            || self.held_nested_override(locked_pkg, name);
         // An npm or yarn lockfile records no overrides, so a source the package
         // does not declare is what tells that one put it there.
         let declares_the_source = || {
