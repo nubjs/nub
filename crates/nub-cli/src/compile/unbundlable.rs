@@ -35,6 +35,8 @@
 //! tree-shaking; under-firing ships a binary that fails at runtime, so each rule is
 //! kept narrow enough to name what it saw.
 
+use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::path::Path;
 
 use serde_json::Value;
@@ -418,12 +420,18 @@ const MAX_FILE_BYTES: u64 = 8 << 20;
 /// a non-code file alone fires on anything shipping a `.wasm` it inlines. The
 /// conjunction, measured over 473 installed packages, flagged 8 packages that
 /// genuinely read a shipped file and 1 that does not (`fontkit`, whose `src/`
-/// tries are inlined into the `dist/` its manifest actually points at).
+/// tries are inlined into the `dist/` its manifest actually points at, and which
+/// [`reached`] now clears).
 ///
 /// The scan is textual, so a path builder inside a comment or a string would
 /// count. That is the safe direction to be wrong in — the cost is one package's
 /// tree-shaking, where the cost of missing one is a binary that fails on a user's
 /// machine — and no such case appeared in the corpus.
+///
+/// Only code an import of the package can load is evidence. A published package
+/// carries plenty that nothing loads: a build script, a second copy of its source,
+/// an integration test. [`reached`] follows the package's own specifiers to tell
+/// them apart, and where it cannot follow one every file stays in.
 fn computed_asset_read(root: &Path, manifest: &Value) -> Option<Reason> {
     let mut code = Vec::new();
     let mut asset = None;
@@ -431,110 +439,147 @@ fn computed_asset_read(root: &Path, manifest: &Value) -> Option<Reason> {
     // The cheap half decides whether the expensive half runs at all: most
     // packages ship no asset, and those pay only the directory walk.
     let asset = asset?;
-    let unreachable = unreachable_dirs(root, manifest);
-    for file in code {
-        // A directory the package never publishes a way into cannot convict it.
-        // fontkit is the case: `src/opentype/shapers/*.js` build a path from
-        // `__dirname`, but `main` and every `exports` entry name `dist/`, which
-        // inlines those tries as base64. Scanning `src/` cost 121 of its 131
-        // files — and fontkit is over half of a compiled pdfkit's payload.
-        if unreachable
-            .iter()
-            .any(|dir| file.starts_with(dir) && file.as_bytes().get(dir.len()) == Some(&b'/'))
-        {
-            continue;
-        }
-        let path = root.join(&file);
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_FILE_BYTES) {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if builds_a_path(&text) {
-            return Some(Reason::ComputedAssetRead { code: file, asset });
-        }
-    }
-    None
+    let files = reached(root, manifest, &code).unwrap_or(code);
+    files
+        .into_iter()
+        .find(|file| read_code(root, file).is_some_and(|text| builds_a_path(&text)))
+        .map(|code| Reason::ComputedAssetRead { code, asset })
 }
 
-/// Top-level directories nothing published reaches, so [`computed_asset_read`]
-/// may skip them.
-///
-/// Two conditions, and the second is what makes this safe. A directory is
-/// unreachable when no `main`/`module`/`exports` path names it AND no entry file
-/// so much as mentions its name — a package that requires `./src/x` from its
-/// `dist/` bundle therefore keeps `src/` scanned. Measured on the case that
-/// motivated it: fontkit's `src/` is named by nothing and mentioned by none of
-/// its four entry files, while date-fns `_lib`, restructure `src`, iconv-lite
-/// `encodings` and better-sqlite3 `prebuilds` are each mentioned and stay in.
-///
-/// Textual on purpose. A mention inside a comment keeps a directory scanned,
-/// which is the direction to be wrong in: over-scanning costs one package's
-/// tree-shaking, under-scanning ships a binary that fails on a user's machine.
-///
-/// Deliberately NOT applied to [`loadable_code`], whose callers need every file
-/// an application could load in order to build stubs for it.
-fn unreachable_dirs(root: &Path, manifest: &Value) -> Vec<String> {
-    let mut named = Vec::new();
-    let mut files = Vec::new();
-    let mut note = |spec: &str| {
-        let rel = spec.trim_start_matches("./");
-        if let Some((dir, _)) = rel.split_once('/') {
-            named.push(dir.to_string());
-        } else if !matches!(rel, "" | "." | "..") && root.join(rel).is_dir() {
-            // `"main": "lib"` is Node's `lib/index.js`, so it names the directory
-            // and that file exactly as `"main": "lib/index.js"` would.
-            named.push(rel.to_string());
-            files.push(format!("{rel}/index.js"));
-        }
-        if matches!(
-            Path::new(rel).extension().and_then(|e| e.to_str()),
-            Some("js" | "cjs" | "mjs")
-        ) {
-            files.push(rel.to_string());
-        }
-    };
-    for key in ["main", "module"] {
-        if let Some(spec) = manifest.get(key).and_then(Value::as_str) {
-            note(spec);
-        }
+fn read_code(root: &Path, file: &str) -> Option<String> {
+    let path = root.join(file);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_FILE_BYTES) {
+        return None;
     }
-    // `exports` nests arbitrarily (conditions, subpaths, arrays), and every leaf
-    // that matters is a relative specifier string. Walking the serialized form
-    // finds them all without a schema for a field whose schema keeps growing.
-    if let Some(exports) = manifest.get("exports") {
-        let mut stack = vec![exports];
-        while let Some(node) = stack.pop() {
-            match node {
-                Value::String(s) if s.starts_with("./") => note(s),
-                Value::Object(map) => stack.extend(map.values()),
-                Value::Array(items) => stack.extend(items.iter()),
-                _ => {}
-            }
-        }
-    }
-    if named.is_empty() {
-        return Vec::new();
-    }
-    let mentions: String = files
-        .iter()
-        .filter_map(|f| std::fs::read_to_string(root.join(f)).ok())
-        .collect();
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| e.file_name().to_str().map(str::to_string))
-        .filter(|dir| {
-            !dir.starts_with('.')
-                && dir != "node_modules"
-                && !named.contains(dir)
-                && !mentions.contains(&format!("{dir}/"))
-                && !mentions.contains(&format!("/{dir}"))
+    std::fs::read_to_string(path).ok()
+}
+
+/// The files in `code` that an import of the package can load: the ones its manifest
+/// names, and every file a relative specifier in one of those leads to.
+///
+/// `None` when the answer would be a guess, which leaves the caller every file: the
+/// manifest names nothing in `code`, or a file on the way cannot be read.
+///
+/// Any quoted string that opens with a dot segment counts as a specifier, whatever it
+/// is an argument to, and the start of a computed one (`"./backends/" + name`,
+/// `` `./${name}.js` ``) reaches every file beginning with it. Both widen the set,
+/// which is the direction to be wrong in: an extra file costs one package's
+/// tree-shaking, a missing one ships a binary that fails on a user's machine. A module
+/// loaded through a path built from `__dirname` needs no edge of its own, because the
+/// file building that path is already the finding.
+fn reached(root: &Path, manifest: &Value, code: &[String]) -> Option<Vec<String>> {
+    let all: BTreeSet<&str> = code.iter().map(String::as_str).collect();
+    let mut queue: Vec<&str> = published(manifest)
+        .into_iter()
+        .flat_map(|spec| match spec.split_once('*') {
+            Some((start, _)) => files_named(&all, "", start, true),
+            None => files_named(&all, "", spec, false),
         })
+        .collect();
+    if queue.is_empty() {
+        queue = files_named(&all, "", ".", false);
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(file) = queue.pop() {
+        if !seen.insert(file) {
+            continue;
+        }
+        let text = read_code(root, file)?;
+        let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+        for (spec, computed) in relative_strings(&text) {
+            queue.extend(files_named(&all, dir, spec, computed));
+        }
+    }
+    (!seen.is_empty()).then(|| seen.into_iter().map(str::to_string).collect())
+}
+
+/// Every path the manifest publishes. `exports` and `imports` nest arbitrarily
+/// (conditions, subpaths, arrays), and every leaf that matters is a relative specifier
+/// string, so this walks to the leaves rather than modelling a schema that keeps
+/// growing.
+fn published(manifest: &Value) -> Vec<&str> {
+    let mut specs: Vec<&str> = ["main", "module"]
+        .iter()
+        .filter_map(|key| manifest.get(key)?.as_str())
+        .collect();
+    let mut stack: Vec<&Value> = ["exports", "imports"]
+        .iter()
+        .filter_map(|key| manifest.get(key))
+        .collect();
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::String(s) if s.starts_with("./") => specs.push(s),
+            Value::Object(map) => stack.extend(map.values()),
+            Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    specs
+}
+
+/// The quoted strings in `text` that open with a dot segment, and whether each is only
+/// the start of a specifier: cut by a template's first `${`, or joined to more with `+`.
+fn relative_strings(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    text.match_indices(['"', '\'', '`'])
+        .filter_map(|(at, quote)| {
+            let rest = &text[at + 1..];
+            if !rest.starts_with('.') {
+                return None;
+            }
+            let literal = &rest[..rest.find(quote)?];
+            let (spec, computed) = match literal.split_once("${") {
+                Some((start, _)) if quote == "`" => (start, true),
+                _ => {
+                    let after = rest[literal.len() + 1..].trim_start();
+                    (literal, after.starts_with('+'))
+                }
+            };
+            (matches!(spec, "." | "..") || spec.starts_with("./") || spec.starts_with("../"))
+                .then_some((spec, computed))
+        })
+}
+
+/// The files `spec`, written in a file of `dir`, can name: the one Node or a bundler
+/// would load, or every file beginning with it when it is `computed`. A specifier with
+/// a trailing slash names a directory, so it counts as computed too. Empty when it
+/// names nothing in `all`, or climbs out of the package.
+fn files_named<'a>(all: &BTreeSet<&'a str>, dir: &str, spec: &str, computed: bool) -> Vec<&'a str> {
+    let mut parts: Vec<&str> = dir.split('/').filter(|part| !part.is_empty()).collect();
+    for part in spec.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Vec::new();
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    let mut path = parts.join("/");
+    if computed || spec.ends_with('/') {
+        if spec.ends_with('/') && !path.is_empty() {
+            path.push('/');
+        }
+        return all
+            .range::<str, _>((Bound::Included(path.as_str()), Bound::Unbounded))
+            .take_while(|file| file.starts_with(&path))
+            .copied()
+            .collect();
+    }
+    let index = if path.is_empty() {
+        "index".to_string()
+    } else {
+        format!("{path}/index")
+    };
+    std::iter::once(path.clone())
+        .chain([path, index].iter().flat_map(|stem| {
+            CODE_EXTENSIONS
+                .iter()
+                .map(move |ext| format!("{stem}.{ext}"))
+        }))
+        .find_map(|name| all.get(name.as_str()).copied())
+        .into_iter()
         .collect()
 }
 
@@ -992,6 +1037,112 @@ mod tests {
                 code: "lib/index.js".into(),
                 asset: "lib/model.wasm".into(),
             })
+        );
+    }
+
+    /// Only a file that importing the package can load convicts it.
+    ///
+    /// The first case is `fastify`: `main` sits at the package root, beside a build
+    /// script that writes a path and a shell script that is not code. Ejecting on those
+    /// shipped the whole framework as files. The rest are the ways a file that IS loaded
+    /// can be spelled, each of which has to keep it in the scan.
+    #[test]
+    fn a_read_convicts_only_from_a_file_an_import_can_load() {
+        const READ: &str = "fs.readFileSync(path.join(__dirname, 'model.wasm'))";
+        let main = json!({ "name": "p", "main": "main.js" });
+        for (label, manifest, entry, reader, ejects) in [
+            (
+                "unreached",
+                &main,
+                "require('./lib/a')",
+                "build/sync.js",
+                false,
+            ),
+            ("required", &main, "require('./lib/a')", "lib/a.js", true),
+            ("index", &main, "import './lib'", "lib/index.mjs", true),
+            (
+                "joined",
+                &main,
+                "require('./lib/' + name)",
+                "lib/a.js",
+                true,
+            ),
+            (
+                "prefix",
+                &main,
+                "require('./lib/on-' + name)",
+                "lib/on-a.js",
+                true,
+            ),
+            (
+                "template",
+                &main,
+                "import(`./lib/${name}.js`)",
+                "lib/a.js",
+                true,
+            ),
+            (
+                "whole-dir",
+                &main,
+                "import(`./${name}.js`)",
+                "lib/a.js",
+                true,
+            ),
+            (
+                "pattern",
+                &json!({ "name": "p", "exports": { ".": "./main.js", "./*": "./lib/*.js" } }),
+                "",
+                "lib/a.js",
+                true,
+            ),
+            (
+                "hash-import",
+                &json!({ "name": "p", "main": "main.js", "imports": { "#a": { "node": "./lib/a.js" } } }),
+                "import '#a'",
+                "lib/a.js",
+                true,
+            ),
+            (
+                "no-entry",
+                &json!({ "name": "p", "main": "missing.js" }),
+                "",
+                "lib/a.js",
+                true,
+            ),
+        ] {
+            let root = tree(
+                label,
+                &[("main.js", entry), (reader, READ), ("model.wasm", "\0asm")],
+            );
+            assert_eq!(
+                classify(&root, manifest).is_some(),
+                ejects,
+                "{label}: main.js is `{entry}` and {reader} reads the asset"
+            );
+        }
+    }
+
+    /// An import cycle, and a specifier that climbs back out of a directory.
+    #[test]
+    fn reached_follows_specifiers_across_directories_and_cycles() {
+        let root = tree(
+            "cycle",
+            &[
+                ("index.js", "require('./lib/a.js')"),
+                (
+                    "lib/a.js",
+                    "require('../index'); require('../src/b'); require('../../other')",
+                ),
+                ("src/b.cjs", "require('.'); require('./data.json')"),
+                ("src/index.js", ""),
+                ("src/unused.js", ""),
+            ],
+        );
+        let mut code = Vec::new();
+        collect(&root, &root, 0, &mut 0, &mut code, &mut None).unwrap();
+        assert_eq!(
+            reached(&root, &json!({ "name": "p" }), &code).unwrap(),
+            ["index.js", "lib/a.js", "src/b.cjs", "src/index.js"]
         );
     }
 
