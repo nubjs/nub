@@ -49,9 +49,6 @@ on:  # zizmor: ignore[dangerous-triggers] trunk-only notifier; reads CI conclusi
 
 permissions:
   contents: read
-  issues: write
-  actions: read  # each reported workflow's latest main verdict, before closing the issue
-  checks: read  # a cancelled run's job annotations, which tell a timeout from a superseded run
 
 jobs:
   # A green matters only while the tracking issue is open, and most of the time none is.
@@ -59,6 +56,8 @@ jobs:
   tracked:
     if: ${{ github.event.workflow_run.event != 'pull_request' && github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
+    permissions:
+      issues: read
     outputs:
       issue: ${{ steps.open.outputs.issue }}
     steps:
@@ -87,6 +86,10 @@ jobs:
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      actions: read  # each reported workflow's latest main verdict, before closing the issue
+      checks: read  # a cancelled run's job annotations, which tell a timeout from a superseded run
     steps:
       - name: File / update / resolve the trunk-red tracking issue
         env:
