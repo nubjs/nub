@@ -1185,7 +1185,7 @@ pub fn write_classic(
         // manifest's range, so `--frozen-lockfile` rejects the file. If the
         // range can't be recovered, refuse rather than emit the broken
         // expanded form (the never-silently-write-a-yarn-rejected-lockfile
-        // bar). `git_resolved` is the `resolved` URL when we can derive one.
+        // bar).
         // A hosted-git dependency fetched through a codeload archive (or
         // recorded that way by pnpm v9+) arrives as a
         // `RemoteTarball { git_hosted: true }` rather than a
@@ -1208,7 +1208,12 @@ pub fn write_classic(
             Some(LocalSource::Git(git)) => Some(git.clone()),
             _ => hosted_git,
         };
-        let mut git_resolved: Option<String> = None;
+        // Yarn passes over an entry without `resolved` when it has something to fetch,
+        // and takes whatever the archive's URL serves by then.
+        let mut resolved = match &pkg.local_source {
+            Some(LocalSource::RemoteTarball(archive)) => Some(archive.url.clone()),
+            _ => None,
+        };
         let header = if let Some(git) = &git_source {
             let range = declared_git_range.get(pkg.name.as_str()).ok_or_else(|| {
                 Error::parse(
@@ -1235,7 +1240,7 @@ pub fn write_classic(
                     ),
                 ));
             }
-            git_resolved = yarn_git_resolved(git, range);
+            resolved = yarn_git_resolved(git, range);
             format!("{}@{}", pkg.name, range)
         } else if let Some(src) = &pkg.local_source {
             // `file:`/`link:`/`portal:` — keyed by the declared protocol
@@ -1264,22 +1269,29 @@ pub fn write_classic(
         }
         out.push_str(":\n");
 
-        // `  version "..."`
+        // `  version "..."`. A `bun.lock` has the URL there for a package without a
+        // registry version. Yarn takes the archive's own, but refuses the file over one
+        // that is none.
+        let version = match node_semver::Version::parse(&pkg.version) {
+            Ok(_) => pkg.version.as_str(),
+            Err(_) => "0.0.0",
+        };
         out.push_str("  version \"");
-        out.push_str(&pkg.version);
+        out.push_str(version);
         out.push_str("\"\n");
 
         // A git source carries `resolved "<codeload tarball URL>"`; a
         // `file:`/`link:`/`portal:` source carries no `resolved`/`integrity`
-        // (yarn v1 emits only `version` for those); a registry source
-        // carries its integrity.
-        if let Some(resolved) = &git_resolved {
+        // (yarn v1 emits only `version` for those); a registry source and an
+        // archive carry their integrity.
+        if let Some(resolved) = &resolved {
             out.push_str("  resolved \"");
             out.push_str(resolved);
             out.push_str("\"\n");
-        } else if pkg.local_source.is_none()
-            && let Some(integ) = &pkg.integrity
-        {
+        }
+        let from_archive = matches!(pkg.local_source, None | Some(LocalSource::RemoteTarball(_)))
+            && git_source.is_none();
+        if from_archive && let Some(integ) = &pkg.integrity {
             out.push_str("  integrity ");
             out.push_str(integ);
             out.push('\n');

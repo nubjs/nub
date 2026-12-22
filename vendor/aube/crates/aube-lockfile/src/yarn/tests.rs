@@ -4017,9 +4017,11 @@ fn an_archive_declared_by_its_own_url_is_a_tarball_in_yarn_classic() {
         });
         let package = LockedPackage {
             name: name.to_string(),
-            version: "7.0.0".to_string(),
+            // As read from a `bun.lock`, which has no version for one.
+            version: if *name == "api" { *url } else { "7.0.0" }.to_string(),
             dep_path: source.dep_path(name),
             local_source: Some(source),
+            integrity: Some(format!("sha512-{name}==")),
             ..Default::default()
         };
         (package.dep_path.clone(), package)
@@ -4034,10 +4036,12 @@ fn an_archive_declared_by_its_own_url_is_a_tarball_in_yarn_classic() {
     write_classic(out.path(), &graph, &make_manifest(&declared, &[])).unwrap();
     let written = std::fs::read_to_string(out.path()).unwrap();
     for (name, url) in declared {
-        assert!(
-            written.contains(&format!("\"{name}@{url}\":\n")),
-            "{written}"
+        let version = if name == "api" { "0.0.0" } else { "7.0.0" };
+        let entry = format!(
+            "\"{name}@{url}\":\n  version \"{version}\"\n  resolved \"{url}\"\n  \
+             integrity sha512-{name}==\n"
         );
+        assert!(written.contains(&entry), "{written}");
     }
 }
 
