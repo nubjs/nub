@@ -12,7 +12,6 @@ use super::config::{
 };
 use super::yaml_render::render_document;
 use aube_util::OverridesHome;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The manifest config namespaces, compatible first (lower precedence),
@@ -435,7 +434,7 @@ pub fn extend_pnpm_setting<'a>(
 /// file and the field in it.
 pub fn add_overrides(
     project_dir: &Path,
-    overrides: &BTreeMap<String, String>,
+    overrides: &aube_util::overrides::OverrideMap,
 ) -> Result<(PathBuf, String), crate::Error> {
     let entries = overrides
         .iter()

@@ -19,6 +19,7 @@ use super::specifier;
 use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
+use aube_util::overrides::{self, Above, Blocks, OverrideMap, OverrideSelection};
 use miette::{Context, IntoDiagnostic, miette};
 use node_semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
@@ -301,6 +302,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
                     filter,
                     args.no_optional,
                     &selected,
+                    true,
                 )
                 .await?;
                 if remaining.is_empty() {
@@ -313,8 +315,24 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
                 return Ok(Some(1));
             }
             FixMode::Override => {
-                write_fix_overrides(&cwd, &graph, &selected, &client).await?;
-                return Ok(None);
+                let remaining = write_fix_overrides(
+                    &cwd,
+                    &manifest,
+                    &graph,
+                    filter,
+                    args.no_optional,
+                    &selected,
+                    &client,
+                )
+                .await?;
+                if remaining.is_empty() {
+                    return Ok(None);
+                }
+                render_fix_remaining(&selected, &remaining);
+                eprintln!(
+                    "\nnpm refuses an override of a package that package.json depends on. The ranges that ask for these have to change."
+                );
+                return Ok(Some(1));
             }
         }
     }
@@ -628,28 +646,28 @@ fn is_local_folder(pkg: &aube_lockfile::LockedPackage) -> bool {
     )
 }
 
+/// Write overrides that force a patched version, and return the advisories left
+/// that only `package.json` can fix.
 async fn write_fix_overrides(
     cwd: &std::path::Path,
+    manifest: &aube_manifest::PackageJson,
     graph: &aube_lockfile::LockfileGraph,
+    filter: DepFilter,
+    no_optional: bool,
     rows: &[Row],
     client: &RegistryClient,
-) -> miette::Result<()> {
+) -> miette::Result<Vec<Row>> {
     let cache_dir = super::packument_cache_dir();
-    let mut vulnerable_ranges: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for row in rows {
-        vulnerable_ranges
-            .entry(row.name.clone())
-            .or_default()
-            .push(row.vulnerable_versions.clone());
-    }
 
     // Bun and Yarn have no selector for one line of versions.
-    use aube_lockfile::LockfileKind::{Bun, Yarn, YarnBerry};
+    use aube_lockfile::LockfileKind::{Bun, Npm, NpmShrinkwrap, Yarn, YarnBerry};
     let kind = aube_lockfile::detect_existing_lockfile_kind(cwd);
     let by_line = !matches!(kind, Some(Bun | Yarn | YarnBerry));
-    let mut fixes = BTreeMap::new();
+    let is_npm = matches!(kind, Some(Npm | NpmShrinkwrap));
+    let mut fixes = OverrideMap::new();
     let mut patched = 0;
-    for (name, ranges) in vulnerable_ranges {
+    let mut declared = Vec::new();
+    for (name, ranges) in vulnerable_ranges_by_name(rows) {
         let packument = client
             .fetch_packument_cached(&name, &cache_dir)
             .await
@@ -660,30 +678,164 @@ async fn write_fix_overrides(
             .filter(|pkg| pkg.registry_name() == name && pkg.local_source.is_none())
             .filter_map(|pkg| Version::parse(&pkg.version).ok())
             .collect();
-        let found = fixes_by_selector(&name, &packument, &ranges, &installed, by_line);
+        let mut found = fixes_by_selector(&name, &packument, &ranges, &installed, by_line);
         if found.is_empty() {
             eprintln!("warn: no patched version found for {name}");
+            continue;
+        }
+        if is_npm && overrides_declared_dependency(manifest, &name, &found) {
+            declared.push(name);
+            continue;
+        }
+        let lowers = |fix: &String| {
+            Version::parse(fix).is_ok_and(|fix| installed.iter().any(|version| *version > fix))
+        };
+        if found.values().any(lowers) {
+            let requests = requests_for(&name, graph, client, &cache_dir).await;
+            for (selector, fix, version) in drop_lowering(&name, &mut found, &requests) {
+                eprintln!(
+                    "warn: {name} is not fixed: `{selector}: {fix}` would also replace {version}"
+                );
+            }
         }
         patched += usize::from(!found.is_empty());
         fixes.extend(found);
     }
 
-    if fixes.is_empty() {
+    if !fixes.is_empty() {
+        // A project with a lockfile of its own still reads them from its workspace.
+        let root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+        let (path, field) = aube_manifest::workspace::add_overrides(&root, &fixes)
+            .map_err(miette::Report::new)
+            .wrap_err("failed to write the overrides")?;
+        eprintln!(
+            "Updated {} {field} for {patched} {}.",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            if patched == 1 { "package" } else { "packages" },
+        );
+    } else if declared.is_empty() {
         eprintln!("No audit fixes available.");
-        return Ok(());
     }
+    if declared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<Row> = rows
+        .iter()
+        .filter(|row| declared.contains(&row.name))
+        .cloned()
+        .collect();
+    // npm raises what `package.json` pins only with `--force`.
+    write_fix_lockfile_update(cwd, manifest, graph, filter, no_optional, &rows, false).await
+}
 
-    // A project with a lockfile of its own still reads them from its workspace.
-    let root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    let (path, field) = aube_manifest::workspace::add_overrides(&root, &fixes)
-        .map_err(miette::Report::new)
-        .wrap_err("failed to write the overrides")?;
-    eprintln!(
-        "Updated {} {field} for {patched} {}.",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        if patched == 1 { "package" } else { "packages" },
-    );
-    Ok(())
+/// Whether one of `fixes` changes what npm's root project itself asks of `name`.
+/// npm refuses to install with such an override (`EOVERRIDE`).
+fn overrides_declared_dependency(
+    manifest: &aube_manifest::PackageJson,
+    name: &str,
+    fixes: &OverrideMap,
+) -> bool {
+    let rules = overrides::compile(fixes);
+    let above = Above {
+        parents: &[],
+        blocks: &Blocks::default(),
+    };
+    [
+        &manifest.dependencies,
+        &manifest.dev_dependencies,
+        &manifest.optional_dependencies,
+        &manifest.peer_dependencies,
+    ]
+    .iter()
+    .filter_map(|section| section.get(name))
+    .any(|spec| {
+        OverrideSelection::NPM
+            .pick(&rules, name, spec, spec, above)
+            .is_some_and(|fix| fix != spec)
+    })
+}
+
+/// The range each project and package of `graph` asks of `name`, and the version
+/// it has. A range nothing tells is empty, which any selector claims.
+async fn requests_for(
+    name: &str,
+    graph: &aube_lockfile::LockfileGraph,
+    client: &RegistryClient,
+    cache_dir: &Path,
+) -> Vec<(String, Version)> {
+    let version_at = |dep_path: &str| {
+        let pkg = graph.get_package(dep_path)?;
+        Version::parse(&pkg.version).ok()
+    };
+    let mut requests = Vec::new();
+    for dep in graph.importers.values().flatten() {
+        if dep.name == name
+            && let Some(version) = version_at(&dep.dep_path)
+        {
+            requests.push((dep.specifier.clone().unwrap_or_default(), version));
+        }
+    }
+    for pkg in graph.packages.values() {
+        // A peer takes the version its surroundings have.
+        if pkg.peer_dependencies.contains_key(name) {
+            continue;
+        }
+        let edge = pkg.dependencies.get(name);
+        let Some(version) = edge
+            .and_then(|edge| graph.edge_target(name, edge))
+            .and_then(|dep_path| version_at(&dep_path))
+        else {
+            continue;
+        };
+        let mut range = pkg.declared_dependencies.get(name).cloned();
+        // A pnpm lockfile records no ranges of packages.
+        if range.is_none() && pkg.local_source.is_none() {
+            range = client
+                .fetch_packument_cached(pkg.registry_name(), cache_dir)
+                .await
+                .ok()
+                .and_then(|packument| {
+                    let meta = packument.versions.get(&pkg.version)?;
+                    let optional = meta.optional_dependencies.get(name);
+                    optional.or(meta.dependencies.get(name)).cloned()
+                });
+        }
+        requests.push((range.unwrap_or_default(), version));
+    }
+    requests
+}
+
+/// Take out each fix that would give one of `requests` an older version than it
+/// has, and return them with that version. A selector claims every request whose
+/// range meets it, not only those that got the vulnerable version.
+fn drop_lowering(
+    name: &str,
+    fixes: &mut OverrideMap,
+    requests: &[(String, Version)],
+) -> Vec<(String, String, Version)> {
+    let selection = aube_util::engine_context().override_selections[0];
+    let above = Above {
+        parents: &[],
+        blocks: &Blocks::default(),
+    };
+    let mut dropped = Vec::new();
+    loop {
+        let rules = overrides::compile(fixes);
+        let lowered = requests.iter().find_map(|(range, version)| {
+            let fix = selection.pick(&rules, name, range, range, above)?;
+            (Version::parse(fix).ok()? < *version).then(|| (fix.to_string(), version.clone()))
+        });
+        let Some((fix, version)) = lowered else {
+            return dropped;
+        };
+        fixes.retain(|selector, value| {
+            let keeps = *value != fix;
+            if !keeps {
+                dropped.push((selector.clone(), fix.clone(), version.clone()));
+            }
+            keeps
+        });
+    }
 }
 
 async fn write_fix_lockfile_update(
@@ -693,6 +845,7 @@ async fn write_fix_lockfile_update(
     filter: DepFilter,
     no_optional: bool,
     rows: &[Row],
+    raise_pins: bool,
 ) -> miette::Result<Vec<Row>> {
     let vulnerable_ranges = vulnerable_ranges_by_name(rows);
     let vulnerable_names: BTreeSet<String> = vulnerable_ranges.keys().cloned().collect();
@@ -708,7 +861,7 @@ async fn write_fix_lockfile_update(
         projects.extend(super::member_manifests(cwd, &members)?.0);
     }
     let mut resolved = projects.clone();
-    for (importer, project) in &mut resolved {
+    for (importer, project) in resolved.iter_mut().filter(|_| raise_pins) {
         let direct = direct_versions(graph, importer);
         widen_vulnerable_direct_pins(project, &direct, &vulnerable_ranges);
     }
@@ -1018,14 +1171,15 @@ fn non_vulnerable(packument: &Packument, vulnerable: &[aube_semver::Range]) -> V
 /// `^1.2.3` allows, and moves to the next line above only when this one has no
 /// patched release: whoever asked for 1.x can break on the newest major. With
 /// several lines installed each gets its own fix, where `by_line` says that the
-/// package manager can select one.
+/// package manager can select one. The highest line comes first: of two selectors
+/// that claim one request (`>=5 <8`), the first decides, and it must not lower it.
 fn fixes_by_selector(
     name: &str,
     packument: &Packument,
     vulnerable: &[String],
     installed: &[Version],
     by_line: bool,
-) -> BTreeMap<String, String> {
+) -> OverrideMap {
     let vulnerable = parse_ranges(vulnerable);
     let safe = non_vulnerable(packument, &vulnerable);
     let lines: BTreeSet<String> = installed.iter().map(line).collect();
@@ -1050,6 +1204,8 @@ fn fixes_by_selector(
         let chosen = fixes.entry(selector).or_insert(fix);
         *chosen = (*chosen).max(fix);
     }
+    let mut fixes: Vec<_> = fixes.into_iter().collect();
+    fixes.sort_by(|(_, a), (_, b)| b.cmp(a));
     fixes
         .into_iter()
         .map(|(selector, version)| (selector, version.to_string()))

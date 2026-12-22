@@ -5999,9 +5999,58 @@ fn an_audit_fix_in_a_workspace_project_goes_to_the_workspace() {
     }
 }
 
+/// npm refuses an override of a dependency that `package.json` declares
+/// (`EOVERRIDE`), so its fix is a newer version in the lockfile, and a pinned one
+/// stays for the user to raise.
+#[test]
+fn an_audit_fix_updates_a_dependency_npm_cannot_override() {
+    let lib = |spec, vulnerable| Package {
+        spec,
+        vulnerable,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        lib("lib@1.0.0", "<1.1.0"),
+        lib("lib@1.1.0", ""),
+        lib("lib@2.0.0", ""),
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["lib@^1.0.0"],
+            source: "module.exports = require('lib')",
+            ..Default::default()
+        },
+    ]);
+    for (range, fixed) in [("^1.0.0", "1.1.0"), ("1.0.0", "1.0.0")] {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "npm@11.0.0",
+            "dependencies": { "lib": range, "parent": "1.0.0" },
+        });
+        project.write("package.json", &manifest.to_string());
+        let lock = registry.lockfile(
+            LockfileKind::Npm,
+            &[&format!("lib@{range}"), "parent@1.0.0"],
+            &["lib@1.0.0", "parent@1.0.0"],
+        );
+        project.write("package-lock.json", &lock);
+
+        let out = project.run(&["audit", "--fix"]);
+        let told = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), fixed == "1.1.0", "{range}: {told}");
+        let written = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
+        assert_eq!(written, manifest.to_string());
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("lib"), fixed, "{range}");
+        assert_eq!(project.load("parent"), "1.1.0", "{range}");
+    }
+}
+
 /// A fix replaces a version by one its consumers can use: the newest patched
 /// release of the same line, not of the package. Two lines get a fix each, but
-/// under Bun, which has no selector for a line.
+/// under Bun, which has no selector for a line. A fix that would lower a copy
+/// nothing is wrong with is not written.
 #[test]
 fn an_audit_fix_stays_in_the_line_it_replaces() {
     let lib = |spec, vulnerable| Package {
@@ -6023,20 +6072,53 @@ fn an_audit_fix_stays_in_the_line_it_replaces() {
         lib("lib@3.0.0", ""),
         user("one@1.0.0", &["lib@1.0.0"]),
         user("two@1.0.0", &["lib@2.0.0"]),
+        user("three@1.0.0", &["lib@3.0.0"]),
+        user("wide@1.0.0", &["lib@>1.0.0 <3"]),
     ]);
-    let both = ["one@1.0.0", "two@1.0.0"];
     let per_line = json!({ "lib@1": "1.1.0", "lib@2": "2.2.0" });
-    for (manager, depends, overrides, one) in [
-        ("", &both[..1], json!({ "lib": "1.1.0" }), "1.1.0"),
-        ("", &both[..], per_line.clone(), "1.1.0"),
-        ("npm@11.0.0", &both[..], per_line.clone(), "1.1.0"),
-        ("pnpm@10.34.9", &both[..], per_line, "1.1.0"),
-        ("bun@1.3.0", &both[..], json!({ "lib": "2.2.0" }), "2.2.0"),
+    let one = json!({ "lib@1": "1.1.0" });
+    for (manager, overrides, loads) in [
+        ("", json!({ "lib": "1.1.0" }), &[("one", "1.1.0")][..]),
+        ("", per_line.clone(), &[("one", "1.1.0"), ("two", "2.2.0")]),
+        (
+            "npm@11.0.0",
+            per_line.clone(),
+            &[("one", "1.1.0"), ("two", "2.2.0"), ("wide", "2.2.0")],
+        ),
+        ("npm@11.0.0", one, &[("one", "1.1.0"), ("three", "3.0.0")]),
+        (
+            "npm@11.0.0",
+            Value::Null,
+            &[("one", "1.0.0"), ("wide", "2.2.0")],
+        ),
+        (
+            "pnpm@10.34.9",
+            per_line,
+            &[("one", "1.1.0"), ("two", "2.2.0"), ("wide", "2.2.0")],
+        ),
+        (
+            "pnpm@10.34.9",
+            Value::Null,
+            &[("one", "1.0.0"), ("wide", "2.2.0")],
+        ),
+        (
+            "bun@1.3.0",
+            json!({ "lib": "2.2.0" }),
+            &[("one", "2.2.0"), ("two", "2.2.0")],
+        ),
+        (
+            "bun@1.3.0",
+            Value::Null,
+            &[("one", "1.0.0"), ("three", "3.0.0")],
+        ),
     ] {
         let project = registry.project();
+        let depends: Map<String, Value> = loads
+            .iter()
+            .map(|(name, _)| (name.to_string(), "1.0.0".into()))
+            .collect();
         let mut manifest = json!({
-            "name": "app", "version": "1.0.0", "private": true,
-            "dependencies": ranges(depends),
+            "name": "app", "version": "1.0.0", "private": true, "dependencies": depends,
         });
         if !manager.is_empty() {
             manifest["packageManager"] = manager.into();
@@ -6049,12 +6131,12 @@ fn an_audit_fix_stays_in_the_line_it_replaces() {
         let written = manifest
             .pointer("/pnpm/overrides")
             .or(manifest.get("overrides"));
-        assert_eq!(written, Some(&overrides), "{manager} {depends:?}");
+        let written = written.unwrap_or(&Value::Null);
+        assert_eq!(*written, overrides, "{manager} {loads:?}");
 
         project.nub(&["install", "--no-frozen-lockfile"]);
-        assert_eq!(project.load("one"), one, "{manager} {depends:?}");
-        if depends.len() > 1 {
-            assert_eq!(project.load("two"), "2.2.0", "{manager}");
+        for (name, version) in loads {
+            assert_eq!(project.load(name), *version, "{manager} {loads:?}");
         }
     }
 }
