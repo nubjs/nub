@@ -88,6 +88,7 @@ const UNSANDBOXED: Record<string, string> = {
   "tests/bench/windows-dispatch/run.sh": "its workflow points the user profile and the npm prefix at RUNNER_TEMP before the install, and run.sh refuses any other prefix",
   "tests/compile-native-islands/driver.mjs": "gives every nub it runs a scratch HOME and XDG dirs of its own",
   "tests/docker-smoke/docker-smoke.sh": "every install runs inside a container it starts",
+  "tests/docker-smoke/run.sh": "every install runs inside a container it starts",
   "tests/launcher/make-fixture.sh": "writes a fixture tree and a fake native under its destination; starts no tool",
   "tests/launcher/run-launcher-matrix.sh": "the markers are `nubx` in result labels; it runs the launcher against its own fixture tree",
   "tests/pnp/docker-matrix.sh": "every install runs inside a container it starts",

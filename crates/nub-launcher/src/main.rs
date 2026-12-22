@@ -39,6 +39,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use nub_core::compile::{self, AppFile, Manifest, PayloadView, Shape, is_safe_relative_name};
 use nub_core::node::{
     discovery, flags, spawn,
+    startup::StartFailure,
     version::{NodeVersion, VersionPin},
 };
 use nub_core::version_management::download::{WGET_STALL_ARGS, run_curl};
@@ -1522,68 +1523,18 @@ fn explain_if_node_cannot_start(node_bin: &Path) -> Result<()> {
     if out.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let Some(missing) = missing_shared_library(&stderr) else {
+    let Some(failure) = StartFailure::read(&String::from_utf8_lossy(&out.stderr)) else {
         return Ok(());
     };
     bail!(
-        "the embedded Node cannot start: it needs {missing}, which is not installed.\n\
-         \x20 This binary carries its own Node, but Node links a few system libraries,\n\
-         \x20 and this machine is missing one.\n\
-         \x20 Debian or Ubuntu:  apt-get install {}\n\
-         \x20 Alpine:            apk add {}",
-        debian_package_for(&missing),
-        alpine_package_for(&missing)
+        "the embedded Node {}.\n\
+         \x20 This binary carries its own Node, but Node links a few system libraries.{}",
+        failure.reason(),
+        failure
+            .remedy()
+            .map(|remedy| format!("\n\x20 {remedy}"))
+            .unwrap_or_default()
     )
-}
-
-/// The library named in a dynamic-linker failure, if that is what this is.
-///
-/// The two loaders word it differently, and matching only glibc's phrasing meant
-/// every musl failure fell through to the raw error — found on Alpine, where the
-/// message is not merely reworded but singular and differently punctuated:
-///
-///   glibc: node: error while loading shared libraries: libatomic.so.1: cannot open …
-///   musl:  Error loading shared library libstdc++.so.6: No such file or directory
-fn missing_shared_library(stderr: &str) -> Option<String> {
-    for line in stderr.lines() {
-        // glibc: the name follows a colon.
-        if let Some(after) = line.split_once("error while loading shared libraries:") {
-            let name = after.1.split(':').next().unwrap_or("").trim();
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
-        }
-        // musl: the name follows a space, and the line may be prefixed by the
-        // dlopen path rather than starting with the message.
-        if let Some(after) = line.split_once("Error loading shared library ") {
-            let name = after.1.split(':').next().unwrap_or("").trim();
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// Debian's package for a shared object. Falls back to the library's own name,
-/// which is wrong as a package name but still the most useful thing to search.
-fn debian_package_for(lib: &str) -> String {
-    match lib.split('.').next() {
-        Some("libatomic") => "libatomic1".to_string(),
-        Some("libstdc++") => "libstdc++6".to_string(),
-        Some("libgcc_s") => "libgcc-s1".to_string(),
-        _ => lib.to_string(),
-    }
-}
-
-fn alpine_package_for(lib: &str) -> String {
-    match lib.split('.').next() {
-        Some("libatomic") => "libatomic".to_string(),
-        Some("libstdc++") => "libstdc++".to_string(),
-        Some("libgcc_s") => "libgcc".to_string(),
-        _ => lib.to_string(),
-    }
 }
 
 /// `smol` shape discovery + provisioning for a run that found no external Node.
@@ -5811,55 +5762,6 @@ mod tests {
     /// The dedup gate: a musl store Node is refused for a glibc payload (the VM
     /// bug), a glibc one for a musl payload, and either is reused for its matching
     /// libc; a non-Linux target has no libc split and always reuses.
-    /// A dynamic-linker failure is recognised and named; anything else is not.
-    ///
-    /// The negative half is what keeps this from hijacking unrelated failures. A
-    /// Node that exits non-zero for its own reasons — a bad flag, a syntax error —
-    /// must fall through untouched, or the launcher replaces a real diagnostic
-    /// with a confident guess about a library that is fine.
-    #[test]
-    fn a_missing_shared_library_is_named_and_other_failures_are_left_alone() {
-        let glibc = "node: error while loading shared libraries: libatomic.so.1: \
-                     cannot open shared object file: No such file or directory";
-        assert_eq!(
-            missing_shared_library(glibc).as_deref(),
-            Some("libatomic.so.1"),
-            "the library's name is what the reader needs to act on"
-        );
-        // musl words it differently, and matching only glibc's phrasing left every
-        // Alpine failure showing the raw loader error.
-        let musl = "Error loading shared library libstdc++.so.6: No such file or \
-                    directory (needed by /root/.cache/nub/.../addon.node)";
-        assert_eq!(
-            missing_shared_library(musl).as_deref(),
-            Some("libstdc++.so.6"),
-            "musl's wording must be recognised too"
-        );
-        assert_eq!(alpine_package_for("libgcc_s.so.1"), "libgcc");
-        assert_eq!(debian_package_for("libatomic.so.1"), "libatomic1");
-        assert_eq!(alpine_package_for("libatomic.so.1"), "libatomic");
-
-        // An unmapped library still yields something searchable rather than
-        // nothing, so the message degrades instead of disappearing.
-        assert_eq!(debian_package_for("libfoo.so.9"), "libfoo.so.9");
-
-        for unrelated in [
-            "node: bad option: --nope",
-            "SyntaxError: Unexpected token",
-            "",
-            // The case that actually exercises the prefix check. The three above
-            // are also rejected by the parse that follows it, so on their own they
-            // pass whether or not the check exists — a control that cannot fail.
-            "note: for background on shared libraries: see the linker manual",
-        ] {
-            assert_eq!(
-                missing_shared_library(unrelated),
-                None,
-                "an ordinary failure must not be reported as a missing library: {unrelated:?}"
-            );
-        }
-    }
-
     #[test]
     fn store_node_gate_matches_only_compatible_libc() {
         let dir = std::env::temp_dir().join(format!("nub-libc-gate-{}", std::process::id()));

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run the Docker install smoke against all libc variants: glibc (node:22-slim)
 # and musl (node:22-alpine). Each variant builds a fresh Linux nub from source
-# and verifies it in a clean container — the honest first-run environment.
+# and verifies it in a clean container — the honest first-run environment — and
+# then on the distribution's stock image, which has no Node (no-node.sh).
 #
 # Usage: tests/docker-smoke/docker-smoke.sh [glibc|musl ...]
 # Defaults to both. Requires Docker.
@@ -31,9 +32,8 @@ for v in "${VARIANTS[@]}"; do
     fails=$((fails+1))
     continue
   fi
-  tag="nub-smoke:$v"
-  if docker build -f "$dockerfile" -t "$tag" "$REPO_DIR"; then
-    docker run --rm -e GITHUB_ACTIONS -e __NUB_DISPOSABLE_HOST "$tag" || fails=$((fails+1))
+  if docker build -f "$dockerfile" -t "nub-smoke:$v" "$REPO_DIR"; then
+    "$SCRIPT_DIR/run.sh" "$v" || fails=$((fails+1))
   else
     echo "FAIL: Docker build for $v failed" >&2
     fails=$((fails+1))

@@ -1,6 +1,6 @@
 {
   "name": "@nubjs/runner-win32-x64",
-  "version": "0.11.5",
+  "version": "0.11.6",
   "description": "Nub standalone-runner native addon for Windows x64",
   "license": "MIT",
   "repository": "https://github.com/nubjs/nub",
