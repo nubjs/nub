@@ -473,20 +473,24 @@ const PROJECT_FILE_SETTINGS: [&str; 7] = [
     "virtualStoreOnly",
 ];
 
-fn places_project_files(npmrc_key: &str) -> bool {
-    let key = aube_settings::npmrc_base_key(npmrc_key);
-    PROJECT_FILE_SETTINGS
-        .iter()
-        .filter_map(|name| aube_settings::find(name))
-        .any(|setting| setting.npmrc_keys.contains(&key))
+/// Whether the project's `.npmrc` entry applies to the scratch project, which
+/// always has a `node_modules` of its own: not [`PROJECT_FILE_SETTINGS`], and
+/// not the Plug'n'Play linker, which has none.
+fn applies_to_scratch(key: &str, value: &str) -> bool {
+    let key = aube_settings::npmrc_base_key(key);
+    let sets = |name: &str| {
+        aube_settings::find(name).is_some_and(|setting| setting.npmrc_keys.contains(&key))
+    };
+    let plug_n_play = sets("nodeLinker") && value.trim().eq_ignore_ascii_case("pnp");
+    !plug_n_play && !PROJECT_FILE_SETTINGS.into_iter().any(sets)
 }
 
 /// Forward the user's project-scope `.npmrc` into the dlx scratch project so
 /// the transient install reads the same per-project config `npx` would: the
 /// project registry, scoped registries + auth, and supply-chain settings like
-/// `minimumReleaseAge`, but none of [`PROJECT_FILE_SETTINGS`]. Only the
-/// *project* scope is forwarded — user/global npmrc are read by `install::run`
-/// independent of cwd, so re-emitting them would double-apply.
+/// `minimumReleaseAge`, where [`applies_to_scratch`]. Only the *project* scope
+/// is forwarded — user/global npmrc are read by `install::run` independent of
+/// cwd, so re-emitting them would double-apply.
 ///
 /// Entries come back already normalized to `key=value` pairs from the same
 /// loader `install::run` consumes, so re-parsing the synthesized file yields
@@ -501,7 +505,7 @@ fn write_project_npmrc_into_scratch(
     scratch_dir: &std::path::Path,
 ) -> miette::Result<()> {
     let mut entries = aube_registry::config::load_project_npmrc_entries(user_cwd);
-    entries.retain(|(key, _)| !places_project_files(key));
+    entries.retain(|(key, value)| applies_to_scratch(key, value));
     if entries.is_empty() {
         return Ok(());
     }
@@ -871,7 +875,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         std::fs::write(
             user.path().join(".npmrc"),
-            "virtual-store-dir=/app/.store\nmodulesDir=/app/deps\npnpmfile[]=a.cjs\nnode-linker=hoisted\n",
+            "virtual-store-dir=/app/.store\nmodulesDir=/app/deps\npnpmfile[]=a.cjs\nnode-linker=pnp\nshamefully-hoist=true\n",
         )
         .unwrap();
 
@@ -879,7 +883,7 @@ mod tests {
 
         assert_eq!(
             std::fs::read_to_string(scratch.path().join(".npmrc")).unwrap(),
-            "node-linker=hoisted\n"
+            "shamefully-hoist=true\n"
         );
     }
 

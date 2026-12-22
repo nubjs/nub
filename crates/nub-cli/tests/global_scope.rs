@@ -344,7 +344,8 @@ fn a_global_install_ignores_the_project_it_runs_from() {
         String::from_utf8_lossy(&refused.stderr)
     );
     for args in [
-        &["add", "-g", "tool"][..],
+        &["dlx", "tool"][..],
+        &["add", "-g", "tool"],
         &["link"],
         &["unlink", "-g"],
         &["remove", "-g", "tool"],
