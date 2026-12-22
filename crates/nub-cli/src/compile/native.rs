@@ -594,7 +594,7 @@ impl NativeAddons {
         // A bundled package is placed as if its code had moved, so a closure that
         // ships as files after all needs walking again: each member now looks up its
         // dependencies from its own directory.
-        if !plan_closure(&walk.members, closure, payload)? {
+        if !plan_closure(&walk.members, &self.forced_bundled, closure, payload)? {
             walk = self.walk_closure(root, anchor, &seed_at, caller, true)?;
         }
         let Walk {
@@ -1787,13 +1787,15 @@ fn collision(at: &str, held: &Holder, other: &Holder) -> anyhow::Error {
 /// Turn one walked closure into a bundling plan, writing the stub manifests that
 /// let Node resolve what the plan replaces.
 ///
-/// Returns false, having written nothing, on either refusal — a package whose
+/// Returns false, having written nothing, on any refusal — a package whose
 /// specifiers cannot be enumerated, or one named through a subpath no `.js` file
-/// can answer. The whole closure then ships as files. Partial is not an option: a
+/// can answer, or through one whose file reads its own package. The whole closure then
+/// ships as files. Partial is not an option: a
 /// stub set missing one entry produces a binary that builds clean and dies on the
 /// machine it ships to, which is the one failure this pipeline exists to avoid.
 fn plan_closure(
     members: &[Member],
+    forced_bundled: &[String],
     closure: &mut super::closure::Plan,
     payload: &mut Payload,
 ) -> Result<bool> {
@@ -1838,7 +1840,11 @@ fn plan_closure(
         if member.verbatim {
             continue;
         }
-        if !super::closure::answerable(&specifier, uses) {
+        let subpath = specifier[package.len()..].trim_start_matches('/');
+        let reads_an_asset = !subpath.is_empty()
+            && !forced_bundled.iter().any(|name| name == package)
+            && super::unbundlable::subpath_reads_an_asset(&member.dir, subpath);
+        if reads_an_asset || !super::closure::answerable(&specifier, uses) {
             refuse = true;
             break;
         }

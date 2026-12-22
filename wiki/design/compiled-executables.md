@@ -153,6 +153,10 @@ Bun has the same limitation and fails less usefully: its `__dirname` still point
 
 This form IS detected, and it is the one case where reading the package tree earns its cost. The rule convicts on two facts together: the package builds a path at run time, AND it ships a file that is not code. Either alone is ordinary — plenty of packages mention `__dirname` without reading anything, and every package ships a README — so neither is a signal by itself.
 
+Only files an import of the package can load count as evidence. [[crates/nub-cli/src/compile/unbundlable.rs#reached|The reach]] starts at the manifest's entry points and follows every relative specifier the package writes, so a release script, an unpublished-source copy or an integration test under the package root convicts nobody. A computed specifier reaches everything it could name, and where the entry points cannot be read every file stays in.
+
+A package without `exports` has more ways in than its manifest names: a dependent can import any file it ships. When an unbundled package does that, [[crates/nub-cli/src/compile/unbundlable.rs#subpath_reads_an_asset|the reach starts again]] at the file it names, and a read behind it ships the whole closure as files.
+
 Requiring both to meet is what keeps it precise. Measured: `openai` (2710 files, 1210 of them not code) and `rxjs` (2277 / 1022) are bundled untouched, and a three-way control confirms the discrimination — a package that only mentions `__dirname` is left alone, a package that only ships a data file is left alone, and only the one doing both is ejected.
 
 It costs nothing when it is not needed. The manifest rules run first because they are free; the tree is read only for a package no declaration has already settled. The diagnostic names both halves, so a wrong verdict says what convinced it: ``index.js`` builds a path at run time and it ships ``table.dat``, which is not code.
