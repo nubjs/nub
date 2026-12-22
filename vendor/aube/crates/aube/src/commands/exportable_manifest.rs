@@ -200,6 +200,10 @@ mod tests {
     fn workspace_and_catalog_specs_become_registry_ranges_in_every_field() {
         let tmp = workspace();
         let consumer = tmp.path().join("packages/consumer");
+        write(
+            &consumer.join("packages/b/package.json"),
+            r#"{"name":"nearer","version":"5.0.0"}"#,
+        );
         let out = export(
             &consumer,
             serde_json::json!({
@@ -217,7 +221,11 @@ mod tests {
                     "b": "catalog:",
                 },
                 "devDependencies": {"a": "workspace:~", "@scope/ui": "workspace:^3.0.0"},
-                "optionalDependencies": {"a": "workspace:a@^"},
+                "optionalDependencies": {
+                    "a": "workspace:a@^",
+                    "b": "workspace:./packages/b",
+                    "yarn-path": "workspace:./packages/yarn-path",
+                },
                 "peerDependencies": {
                     "a": "workspace:^",
                     "a-tilde": "workspace:a@~",
@@ -247,7 +255,7 @@ mod tests {
         );
         assert_eq!(
             out["optionalDependencies"],
-            serde_json::json!({"a": "^1.2.3"})
+            serde_json::json!({"a": "^1.2.3", "b": "npm:nearer@5.0.0", "yarn-path": "2.0.0"})
         );
         assert_eq!(
             out["peerDependencies"],

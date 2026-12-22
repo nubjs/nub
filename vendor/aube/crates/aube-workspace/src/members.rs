@@ -108,7 +108,12 @@ impl WorkspaceMembers {
         match parsed {
             // Yarn names a member by its directory from the workspace's root,
             // whichever package declares it.
-            WorkspaceSpec::Path(at) | WorkspaceSpec::Range(at) if self.is_at(key, at) => {
+            WorkspaceSpec::Range(at) if self.is_at(key, at) => Ok(self.version(key)?.to_string()),
+            // pnpm counts an explicit `./` from the declaring package, so a
+            // package there comes before Yarn's reading.
+            WorkspaceSpec::Path(at)
+                if self.is_at(key, at) && !package_dir.join(at).join("package.json").is_file() =>
+            {
                 Ok(self.version(key)?.to_string())
             }
             WorkspaceSpec::Path(rel) => {
