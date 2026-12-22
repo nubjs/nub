@@ -160,15 +160,16 @@ fn an_install_and_the_frozen_check_take_the_override_the_pinned_pnpm_selects() {
     let ranged = ("dep@^1", "file:./ranged");
     // Every pnpm takes the range-keyed override, but for pnpm through 11.28.12
     // when the bare one is declared last.
-    for (pin, bare_last_wins) in [("pnpm@11.28.12", true), ("pnpm@11.28.13", false)] {
+    let pins = ["pnpm@11.28.12", "pnpm@11.28.13"];
+    for (pin, next, bare_last_wins) in [(pins[0], pins[1], true), (pins[1], pins[0], false)] {
         for [first, last] in [[bare, ranged], [ranged, bare]] {
             let fixture = Fixture::new();
-            fixture.write(
-                "app/package.json",
-                &format!(
+            let pinned = |pin: &str| {
+                format!(
                     r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","dependencies":{{"dep":"^1.0.0"}}}}"#
-                ),
-            );
+                )
+            };
+            fixture.write("app/package.json", &pinned(pin));
             let overrides = [first, last]
                 .map(|(key, value)| format!("  {key}: {value}\n"))
                 .concat();
@@ -195,6 +196,12 @@ fn an_install_and_the_frozen_check_take_the_override_the_pinned_pnpm_selects() {
             fixture.succeeds("app", &["install", "--frozen-lockfile"]);
             fixture.write("app/pnpm-lock.yaml", &lock.replace(&picked, &other));
             fixture.frozen_refuses();
+
+            // A plain install follows a new pin, though nothing else changed.
+            fixture.write("app/pnpm-lock.yaml", &lock);
+            fixture.write("app/package.json", &pinned(next));
+            fixture.succeeds("app", &["install"]);
+            fixture.succeeds("app", &["install", "--frozen-lockfile"]);
         }
     }
 }
@@ -281,6 +288,24 @@ fn a_frozen_install_accepts_a_lockfile_without_the_dependency_an_override_remove
     );
     fixture.succeeds("app", &["install"]);
     fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+}
+
+// A plain install puts a refused lockfile right, though every package stays.
+#[test]
+fn an_override_that_moves_no_package_is_recorded_and_forgotten() {
+    let fixture = Fixture::new();
+    let plain = local_package("app", r#""dep":"file:./dep""#);
+    let overrides = r#"{"overrides":{"absent":"1.0.0"},"#;
+    let overriding = plain.replacen('{', overrides, 1);
+    fixture.write("app/dep/package.json", &local_package("dep", ""));
+    fixture.write("app/package.json", &plain);
+    fixture.succeeds("app", &["install"]);
+    for manifest in [&overriding, &plain] {
+        fixture.write("app/package.json", manifest);
+        fixture.frozen_refuses();
+        fixture.succeeds("app", &["install"]);
+        fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+    }
 }
 
 // pnpm through 11.28.12 may take another override, and through 11.28.11 leaves the
