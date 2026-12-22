@@ -1,4 +1,5 @@
 use super::install;
+use super::specifier;
 use super::update_picker;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1017,14 +1018,17 @@ async fn run_inner(
             resolver_manifests.push((importer, member_manifest));
         }
     }
-    // The range the resolver is handed, which an importer records unless an
+    // The ranges the resolver is handed. An importer records one unless an
     // override replaces it.
-    let resolved_with = |key: &str| {
+    let handed = |key: &str| {
         let m = &resolver_manifests[0].1;
-        m.dependencies
-            .get(key)
-            .or_else(|| m.dev_dependencies.get(key))
-            .or_else(|| m.optional_dependencies.get(key))
+        [
+            m.dependencies.get(key),
+            m.dev_dependencies.get(key),
+            m.optional_dependencies.get(key),
+        ]
+        .into_iter()
+        .flatten()
     };
     // What an override gives a dependency says nothing about the range its
     // project declares: written there, it could meet another override on the
@@ -1033,7 +1037,7 @@ async fn run_inner(
     let overridden: BTreeSet<&String> = manifest_keys_to_update
         .iter()
         .filter(|key| {
-            resolved_with(key).is_some_and(|spec| {
+            handed(key).any(|spec| {
                 let (importer, manifest) = &resolver_manifests[0];
                 resolver.override_decides(importer, manifest, key, spec)
             })
@@ -1093,7 +1097,13 @@ async fn run_inner(
         let persisted_range = if no_save {
             target.original_range.clone()
         } else {
-            rewrite_specifier(&target.original_range, &real_name, &resolved, args.exact)
+            rewrite_specifier(
+                &target.original_range,
+                &real_name,
+                &resolved,
+                args.exact,
+                false,
+            )
         };
         if let Some(entry) = graph
             .catalogs
@@ -1211,17 +1221,8 @@ async fn run_inner(
             // that literally begin with `^` or `~` — dist-tags
             // (`"latest"`, `"next"`, …), exact pins, raw ranges
             // (`>=1.0`), and anything else are preserved as-is.
-            // `range_prefix` defaults to `"^"` for unknown shapes so it
-            // can't be the discriminator here. Caret/tilde under an
-            // `npm:` alias lives on the post-`@` portion.
-            if !explicit {
-                let range_slice = original
-                    .strip_prefix("npm:")
-                    .and_then(|rest| rest.rsplit_once('@').map(|(_, r)| r))
-                    .unwrap_or(original.as_str());
-                if !range_slice.starts_with('^') && !range_slice.starts_with('~') {
-                    continue;
-                }
+            if !explicit && !specifier::range_of(&original).starts_with(['^', '~']) {
+                continue;
             }
             let named = explicit_specs.get(key);
             let mut exact_pin = args.exact || named.is_some_and(|s| spec_pins_exact(s));
@@ -1236,21 +1237,10 @@ async fn run_inner(
             let Some(resolved) = resolved else {
                 continue;
             };
-            let new_spec = rewrite_specifier(&original, &real_name, &resolved, exact_pin);
-            if new_spec == original {
-                continue;
-            }
-            let section = if manifest.dependencies.contains_key(key) {
-                &mut manifest.dependencies
-            } else if manifest.dev_dependencies.contains_key(key) {
-                &mut manifest.dev_dependencies
-            } else if manifest.optional_dependencies.contains_key(key) {
-                &mut manifest.optional_dependencies
-            } else {
-                continue;
-            };
-            section.insert(key.clone(), new_spec.clone());
-            // Record the rewritten range on the importer too, so the lockfile
+            let names_version = named.is_some_and(|s| node_semver::Version::parse(s).is_ok());
+            let new_spec =
+                rewrite_specifier(&original, &real_name, &resolved, exact_pin, names_version);
+            // Record the saved range on the importer too, so the lockfile
             // agrees with the manifest it is written beside. Left stale, the
             // chained install reads it as drift and re-resolves the whole
             // workspace, which can move another importer's copy of the same
@@ -1263,11 +1253,24 @@ async fn run_inner(
                 .filter(|dep| {
                     dep.name == *key
                         && !overridden.contains(key)
-                        && dep.specifier.as_ref() == resolved_with(key)
+                        && dep.specifier.as_ref() == handed(key).next()
                 })
             {
                 dep.specifier = Some(new_spec.clone());
             }
+            if new_spec == original {
+                continue;
+            }
+            let section = if manifest.dependencies.contains_key(key) {
+                &mut manifest.dependencies
+            } else if manifest.dev_dependencies.contains_key(key) {
+                &mut manifest.dev_dependencies
+            } else if manifest.optional_dependencies.contains_key(key) {
+                &mut manifest.optional_dependencies
+            } else {
+                continue;
+            };
+            section.insert(key.clone(), new_spec);
             wrote_any = true;
         }
         if wrote_any {
@@ -2826,60 +2829,28 @@ fn spec_pins_exact(s: &str) -> bool {
     s != "latest" && aube_semver::parse_range(s).is_err()
 }
 
-/// Rewrite a direct-dep specifier to pin `resolved_version`, preserving:
-///   - `npm:<alias>@…` aliases round-trip through the `npm:` prefix.
-///   - The leading range operator (`^`, `~`, `>=`, `<`, `=`), or `^`
-///     when the original was a bare version / dist-tag / missing.
-///
-/// `exact == true` forces an exact pin regardless of the original
-/// prefix (the `--save-exact` / `-E` knob).
+/// The specifier saved for a direct dependency declared as `original` that
+/// resolved to `version`: the range's own operator before the new version, or
+/// the version alone when `exact` (`--save-exact` / `-E`). A range with no such
+/// operator (`>=7`, `<8`, `^6 || ^7`) stays while it admits the version, and
+/// otherwise gives way to the version the command names, or to a caret range,
+/// as in pnpm 12.
 fn rewrite_specifier(
     original: &str,
     real_name: &str,
-    resolved_version: &str,
+    version: &str,
     exact: bool,
+    names_version: bool,
 ) -> String {
-    let (prefix, is_alias) = if let Some(rest) = original.strip_prefix("npm:") {
-        let range = rest.rsplit_once('@').map(|(_, r)| r).unwrap_or("");
-        (if exact { "" } else { range_prefix(range) }, true)
-    } else {
-        (if exact { "" } else { range_prefix(original) }, false)
+    let range = specifier::range_of(original);
+    let operator = match specifier::operator(range) {
+        _ if exact => "",
+        Some(operator) => operator,
+        None if specifier::admits(range, version) => return original.to_string(),
+        None if names_version => "",
+        None => "^",
     };
-    let versioned = format!("{prefix}{resolved_version}");
-    if is_alias {
-        format!("npm:{real_name}@{versioned}")
-    } else {
-        versioned
-    }
-}
-
-/// Extract the leading range operator so `rewrite_specifier` can glue
-/// it back onto the resolved version. Returns an empty string for an
-/// exact pin (`1.2.3`) so `update --latest` doesn't silently flip it
-/// into a caret. Dist-tags and unknown shapes default to `^` — there
-/// is no operator to preserve and a bare resolved version would
-/// accidentally pin what was previously a floating range.
-fn range_prefix(spec: &str) -> &'static str {
-    let trimmed = spec.trim_start();
-    if trimmed.starts_with("^") {
-        "^"
-    } else if trimmed.starts_with("~") {
-        "~"
-    } else if trimmed.starts_with(">=") {
-        ">="
-    } else if trimmed.starts_with("<=") {
-        "<="
-    } else if trimmed.starts_with('>') {
-        ">"
-    } else if trimmed.starts_with('<') {
-        "<"
-    } else if trimmed.starts_with('=') {
-        "="
-    } else if looks_like_exact_version(trimmed) {
-        ""
-    } else {
-        "^"
-    }
+    specifier::with_range(original, real_name, &format!("{operator}{version}"))
 }
 
 /// A rough "is this a concrete semver?" check: first char must be a
@@ -3472,22 +3443,35 @@ mod tests {
     }
 
     #[test]
-    fn update_pin_preserves_manifest_operator_over_arg_version() {
-        // `update <pkg>@<version>` glues the manifest's existing operator
-        // onto the resolved version (the arg's own operator is discarded),
-        // matching `pnpm update`: `^3.0.0` + resolve `3.0.1` -> `^3.0.1`,
-        // an exact pin stays exact, out-of-range downgrades keep the caret.
-        assert_eq!(rewrite_specifier("^3.0.0", "p", "3.0.1", false), "^3.0.1");
-        assert_eq!(rewrite_specifier("~3.0.0", "p", "3.4.0", false), "~3.4.0");
-        assert_eq!(rewrite_specifier("3.0.0", "p", "3.0.1", false), "3.0.1");
-        assert_eq!(rewrite_specifier("^3.1.0", "p", "3.0.0", false), "^3.0.0");
-        // `--save-exact`/`-E` forces an exact pin regardless of operator.
-        assert_eq!(rewrite_specifier("^3.0.0", "p", "3.0.1", true), "3.0.1");
-        // `npm:` aliases round-trip through the alias, operator preserved.
-        assert_eq!(
-            rewrite_specifier("npm:real@^1.0.0", "real", "1.2.0", false),
-            "npm:real@^1.2.0"
-        );
+    fn update_saves_a_range_that_admits_the_version_it_resolved() {
+        // (declared, resolved) -> saved for `--latest`, and for a named version,
+        // as pnpm 12.30.1 saves them.
+        for (declared, resolved, latest, named) in [
+            ("^3.0.0", "3.0.1", "^3.0.1", "^3.0.1"),
+            ("~3.0.0", "3.4.0", "~3.4.0", "~3.4.0"),
+            ("3.0.0", "3.0.1", "3.0.1", "3.0.1"),
+            ("^3.1.0", "3.0.0", "^3.0.0", "^3.0.0"),
+            ("7.x", "7.8.6", "~7.8.6", "~7.8.6"),
+            ("7", "7.8.6", "^7.8.6", "^7.8.6"),
+            (">7.0.0", "7.8.6", ">7.0.0", ">7.0.0"),
+            ("<7.8.0", "7.8.6", "^7.8.6", "7.8.6"),
+            (">=6 <8", "7.8.6", ">=6 <8", ">=6 <8"),
+            ("^6 || ^7", "7.8.6", "^6 || ^7", "^6 || ^7"),
+            ("^5 || ^6", "7.8.6", "^7.8.6", "7.8.6"),
+            (
+                "npm:real@^1.0.0",
+                "1.2.0",
+                "npm:real@^1.2.0",
+                "npm:real@^1.2.0",
+            ),
+            ("npm:real@<2", "2.1.0", "npm:real@^2.1.0", "npm:real@2.1.0"),
+        ] {
+            let save = |exact, named| rewrite_specifier(declared, "real", resolved, exact, named);
+            assert_eq!(save(false, false), latest, "{declared} --latest");
+            assert_eq!(save(false, true), named, "{declared} named");
+            let exact = save(true, false);
+            assert_eq!(exact.trim_start_matches("npm:real@"), resolved);
+        }
     }
 
     #[test]

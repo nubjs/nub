@@ -70,6 +70,7 @@ pub mod sbom;
 pub mod search;
 pub mod security_scanner;
 pub mod set_script;
+mod specifier;
 pub mod sponsors;
 pub mod store;
 pub mod token;

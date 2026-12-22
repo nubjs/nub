@@ -961,3 +961,28 @@ EOF
 	run grep -E '^time:' aube-lock.yaml
 	assert_failure
 }
+
+@test "aube update saves a range that admits the version it installs" {
+	# declared range | what is updated | saved range | installed version
+	while IFS='|' read -r declared target saved installed; do
+		rm -rf node_modules ./*lock*
+		echo "{\"name\":\"root\",\"private\":true,\"dependencies\":{\"is-odd\":\"$declared\"}}" >package.json
+		run aube install
+		assert_success
+		# shellcheck disable=SC2086
+		run aube update --lockfile-only $target
+		assert_success
+		tr -d ' \n' <package.json >compact.json
+		run grep -F "\"is-odd\":\"$saved\"" compact.json
+		assert_success
+		run aube install --frozen-lockfile
+		assert_success
+		run node -p 'require("./node_modules/is-odd/package.json").version'
+		assert_output "$installed"
+	done <<-'CASES'
+		>0.1.0|is-odd@0.1.2|>0.1.0|0.1.2
+		<3.0.0|--latest is-odd|^3.0.1|3.0.1
+		<3.0.0|is-odd@3.0.0|3.0.0|3.0.0
+		0.x|--latest is-odd|~3.0.1|3.0.1
+	CASES
+}

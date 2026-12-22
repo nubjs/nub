@@ -15,6 +15,7 @@
 //! Read-only unless `--fix` is passed.
 
 use super::DepFilter;
+use super::specifier;
 use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
@@ -795,7 +796,9 @@ fn widen_vulnerable_direct_pins(
         let Some(ranges) = vulnerable_ranges.get(&real_name) else {
             continue;
         };
-        if !version_is_vulnerable(version, ranges) || !looks_like_exact_version(spec_range(spec)) {
+        if !version_is_vulnerable(version, ranges)
+            || !looks_like_exact_version(specifier::range_of(spec))
+        {
             continue;
         }
         *spec = rewrite_specifier(spec, &real_name, version, Some(">="));
@@ -822,7 +825,7 @@ fn update_direct_manifest_specs(
         if old == new {
             continue;
         }
-        if spec_satisfies_version(spec, new) {
+        if specifier::admits(specifier::range_of(spec), new) {
             continue;
         }
         let next = rewrite_specifier(spec, &real_name, new, None);
@@ -904,68 +907,11 @@ fn rewrite_specifier(
     resolved_version: &str,
     force_prefix: Option<&str>,
 ) -> String {
-    let (range, is_alias) = if let Some(rest) = original.strip_prefix("npm:") {
-        (rest.rsplit_once('@').map(|(_, r)| r).unwrap_or(""), true)
-    } else {
-        (original, false)
-    };
-    let prefix = force_prefix.unwrap_or_else(|| rewrite_prefix(range));
-    let versioned = format!("{prefix}{resolved_version}");
-    if is_alias {
-        format!("npm:{real_name}@{versioned}")
-    } else {
-        versioned
-    }
-}
-
-fn rewrite_prefix(spec: &str) -> &'static str {
-    if is_compound_range(spec) {
-        ">="
-    } else {
-        range_prefix(spec)
-    }
-}
-
-fn is_compound_range(spec: &str) -> bool {
-    spec.contains("||") || spec.split_whitespace().nth(1).is_some()
-}
-
-fn spec_range(spec: &str) -> &str {
-    if let Some(rest) = spec.strip_prefix("npm:") {
-        rest.rsplit_once('@').map(|(_, range)| range).unwrap_or("")
-    } else {
-        spec
-    }
-}
-
-fn spec_satisfies_version(spec: &str, version: &str) -> bool {
-    let Ok(version) = node_semver::Version::parse(version) else {
-        return false;
-    };
-    aube_semver::parse_range(spec_range(spec))
-        .ok()
-        .is_some_and(|range| range.satisfies_node(&version))
-}
-
-fn range_prefix(spec: &str) -> &'static str {
-    let trimmed = spec.trim_start();
-    if trimmed.starts_with('^') {
-        "^"
-    } else if trimmed.starts_with('~') {
-        "~"
-    } else if trimmed.starts_with(">=") {
-        ">="
-    } else if trimmed.starts_with("<=") {
-        "<="
-    } else if trimmed.starts_with('>') {
-        ">"
-    } else if trimmed.starts_with('<') {
-        "<"
-    } else if trimmed.starts_with('=') {
-        "="
-    } else {
-        ""
-    }
+    // A range that names no one version (`<7`, `^1 || ^2`) becomes a floor.
+    let prefix = force_prefix
+        .or_else(|| specifier::operator(specifier::range_of(original)))
+        .unwrap_or(">=");
+    specifier::with_range(original, real_name, &format!("{prefix}{resolved_version}"))
 }
 
 fn looks_like_exact_version(spec: &str) -> bool {
@@ -1356,25 +1302,28 @@ mod tests {
 
     #[test]
     fn audit_update_keeps_manifest_range_when_new_version_satisfies_it() {
-        assert!(spec_satisfies_version(">=0.1.0", "7.0.0"));
-        assert!(spec_satisfies_version("npm:is-number@>=0.1.0", "7.0.0"));
-        assert!(!spec_satisfies_version("3.0.0", "7.0.0"));
+        let admits = |spec, version| specifier::admits(specifier::range_of(spec), version);
+        assert!(admits(">=0.1.0", "7.0.0"));
+        assert!(admits("npm:is-number@>=0.1.0", "7.0.0"));
+        assert!(!admits("3.0.0", "7.0.0"));
     }
 
     #[test]
-    fn audit_update_rewrites_compound_ranges_to_safe_floor() {
-        assert_eq!(
-            rewrite_specifier("^1.0.0 || ^2.0.0", "is-number", "7.0.0", None),
-            ">=7.0.0"
-        );
-        assert_eq!(
-            rewrite_specifier(">=1.0.0 <7.0.0", "is-number", "7.0.0", None),
-            ">=7.0.0"
-        );
-        assert_eq!(
-            rewrite_specifier("npm:is-number@^1.0.0 || ^2.0.0", "is-number", "7.0.0", None),
-            "npm:is-number@>=7.0.0"
-        );
+    fn audit_update_rewrites_bounds_and_compound_ranges_to_a_safe_floor() {
+        for (declared, saved) in [
+            ("<7.0.0", ">=7.0.1"),
+            ("<=6.0.0", ">=7.0.1"),
+            ("^1.0.0 || ^2.0.0", ">=7.0.1"),
+            (">=1.0.0 <7.0.0", ">=7.0.1"),
+            ("npm:is-number@^1.0.0 || ^2.0.0", "npm:is-number@>=7.0.1"),
+            ("^6.0.0", "^7.0.1"),
+            ("6.0.0", "7.0.1"),
+        ] {
+            assert_eq!(
+                rewrite_specifier(declared, "is-number", "7.0.1", None),
+                saved
+            );
+        }
     }
 
     #[test]
