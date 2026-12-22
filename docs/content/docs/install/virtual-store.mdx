@@ -245,6 +245,12 @@ No projects are registered against the store; skipping the extracted-tree
 cache. Run an install in each project you want kept, then prune again.
 ```
 
+The side-effects cache (`side-effects-cache`, on by default) stores each built package per Node major so later installs skip the build. A prune removes entries not saved or restored for 30 days and reports how many it keeps. Existing projects keep their copies, and a future install rebuilds if needed; freed space is an upper bound because projects can share bytes on disk:
+
+```text
+Pruned 1 entry (up to 9.9 MB) from the side-effects cache
+```
+
 ## GYP-based native builds
 
 Some packages that compile native code with node-gyp fail to build under the isolated layout. The trigger is a `binding.gyp` that names another package as a GYP build-file dependency:

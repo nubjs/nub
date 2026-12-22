@@ -316,6 +316,7 @@ impl SideEffectsCacheEntry {
         let Some(path) = self.path().filter(|path| path.is_dir()) else {
             return Ok(SideEffectsCacheRestore::Miss);
         };
+        let _ = aube_util::fs::record_use(&path);
         // Copied beside the package and renamed in: other projects read this
         // directory of the shared store meanwhile, and must find it whole.
         let staged = beside_marker(&self.record.marker_path, "restoring");
@@ -483,6 +484,49 @@ fn should_remove_side_effects_tmp_dir(entry: &std::fs::DirEntry) -> bool {
         .and_then(|m| m.modified())
         .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
         .is_ok_and(|age| age >= SIDE_EFFECTS_CACHE_TMP_STALE_AFTER)
+}
+
+/// The builds cached under `root`, each with when it was last saved or restored.
+pub(crate) fn cached_builds(
+    root: &std::path::Path,
+) -> Vec<(std::path::PathBuf, std::time::SystemTime)> {
+    let directories = |dir: std::path::PathBuf| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| aube_util::fs::is_real_dir(path))
+    };
+    directories(root.to_path_buf())
+        .flat_map(directories)
+        .flat_map(directories)
+        .filter(|build| {
+            build
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_side_effects_cache_hash)
+        })
+        .filter_map(|build| {
+            let used = std::fs::metadata(&build).and_then(|meta| meta.modified());
+            Some((build, used.ok()?))
+        })
+        .collect()
+}
+
+/// Remove cached builds. A build that can't be removed stays for the next time.
+pub(crate) fn remove_cached_builds(builds: &[std::path::PathBuf]) {
+    for build in builds {
+        let _ = aube_linker::remove_published_dir(build);
+        let Some(engine) = build.parent() else {
+            continue;
+        };
+        // What was cut short earlier, and the directories this emptied.
+        aube_linker::sweep_stale_tmp_dirs(engine);
+        sweep_stale_side_effects_tmp_dirs(engine);
+        let _ = std::fs::remove_dir(engine);
+        let _ = engine.parent().map(std::fs::remove_dir);
+    }
 }
 
 pub(crate) fn side_effects_cache_root(store: &aube_store::Store) -> std::path::PathBuf {
@@ -1156,6 +1200,43 @@ mod tests {
                 .unwrap(),
             SideEffectsCacheRestore::Miss
         ));
+    }
+
+    #[test]
+    fn a_restored_build_was_used_today() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = package_fixture(dir.path());
+        let cache = dir.path().join("cache");
+
+        let original = entry(&cache, &pkg, Some("26.5.0"));
+        std::fs::write(pkg.join("built.node"), "build").unwrap();
+        original.save(&pkg, false).unwrap();
+        let saved = original.path().unwrap();
+        let last_month = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+        aube_util::fs::set_dir_date(&saved, last_month).unwrap();
+        assert_eq!(cached_builds(&cache).len(), 1);
+        assert!(cached_builds(&cache)[0].1 < last_month + std::time::Duration::from_secs(60));
+
+        // Another project, which has the package as it was published.
+        let other = package_fixture(&dir.path().join("other"));
+        assert!(matches!(
+            entry(&cache, &other, Some("26.5.0"))
+                .restore_if_available(&other)
+                .unwrap(),
+            SideEffectsCacheRestore::Restored
+        ));
+        let (path, used) = cached_builds(&cache).pop().unwrap();
+        assert_eq!(path, saved);
+        assert!(used.elapsed().unwrap_or_default().as_secs() < 3600);
+
+        // Hard links keep the project's copy.
+        remove_cached_builds(&[path]);
+        assert!(cached_builds(&cache).is_empty());
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_to_string(other.join("built.node")).unwrap(),
+            "build"
+        );
     }
 
     #[test]

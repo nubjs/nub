@@ -1,6 +1,35 @@
 //! Cross-platform filesystem helpers shared by store, linker, install.
 
 use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+/// Count a cache entry as used now, as the directory's own date, which is what a sweep
+/// keeps it by. At most one write a day, so a warm install pays a `stat`.
+///
+/// Fails only when `dir` can't be read, which says that there is no such entry.
+pub fn record_use(dir: &Path) -> std::io::Result<()> {
+    const A_DAY: Duration = Duration::from_secs(86_400);
+    let used = std::fs::metadata(dir)?.modified()?;
+    let now = SystemTime::now();
+    if now.duration_since(used).is_ok_and(|age| age > A_DAY) {
+        let _ = set_dir_date(dir, now);
+    }
+    Ok(())
+}
+
+pub fn set_dir_date(dir: &Path, date: SystemTime) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(not(windows))]
+    options.read(true);
+    // Windows opens a directory only with `FILE_FLAG_BACKUP_SEMANTICS`, and setting its
+    // date needs `FILE_WRITE_ATTRIBUTES`.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(0x100).custom_flags(0x0200_0000);
+    }
+    options.open(dir)?.set_modified(date)
+}
 
 /// True when `path` is a plain directory — NOT a Unix symlink, and NOT
 /// a Windows junction.
@@ -108,6 +137,22 @@ unsafe extern "system" {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_used_entry_gets_todays_date() {
+        let entry = tempfile::tempdir().unwrap();
+        let age = || {
+            let date = std::fs::metadata(entry.path()).unwrap().modified().unwrap();
+            date.elapsed().unwrap_or_default().as_secs() / 3600
+        };
+        for (hours, left) in [(40 * 24, 0), (2, 2)] {
+            let date = SystemTime::now() - Duration::from_secs(hours * 3600 + 60);
+            set_dir_date(entry.path(), date).unwrap();
+            record_use(entry.path()).unwrap();
+            assert_eq!(age(), left, "last used {hours} hours ago");
+        }
+        assert!(record_use(&entry.path().join("missing")).is_err());
+    }
 
     #[test]
     fn cross_volume_same_path_is_false() {
