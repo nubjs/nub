@@ -316,10 +316,19 @@ impl SideEffectsCacheEntry {
         let Some(path) = self.path().filter(|path| path.is_dir()) else {
             return Ok(SideEffectsCacheRestore::Miss);
         };
+        // Also where the cache is only read from: what is restored every day is in use.
+        let _ = aube_util::fs::record_use(&path);
         // Copied beside the package and renamed in: other projects read this
         // directory of the shared store meanwhile, and must find it whole.
         let staged = beside_marker(&self.record.marker_path, "restoring");
-        copy_dir(&path, &staged, CopyMode::HardlinkOrCopy).wrap_err_with(|| {
+        let copied = copy_dir(&path, &staged, CopyMode::HardlinkOrCopy);
+        // A `store prune` for another store of the same cache keeps no install out. The
+        // entry's name goes first, so with it gone the copy may lack anything.
+        if !path.is_dir() {
+            let _ = crate::commands::remove_existing(&staged);
+            return Ok(SideEffectsCacheRestore::Miss);
+        }
+        copied.wrap_err_with(|| {
             format!(
                 "failed to restore side effects cache from {}",
                 path.display()
@@ -354,7 +363,7 @@ impl SideEffectsCacheEntry {
         };
         if path.is_dir() {
             if overwrite_existing {
-                std::fs::remove_dir_all(&path)
+                aube_linker::remove_published_dir(&path)
                     .into_diagnostic()
                     .wrap_err_with(|| format!("failed to remove {}", path.display()))?;
             } else {
@@ -483,6 +492,70 @@ fn should_remove_side_effects_tmp_dir(entry: &std::fs::DirEntry) -> bool {
         .and_then(|m| m.modified())
         .and_then(|modified| modified.elapsed().map_err(std::io::Error::other))
         .is_ok_and(|age| age >= SIDE_EFFECTS_CACHE_TMP_STALE_AFTER)
+}
+
+fn directories_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| aube_util::fs::is_real_dir(path))
+        .collect()
+}
+
+/// The builds cached under `root`, each with when it was last saved or restored.
+pub(crate) fn cached_builds(
+    root: &std::path::Path,
+) -> Vec<(std::path::PathBuf, std::time::SystemTime)> {
+    directories_in(root)
+        .iter()
+        .flat_map(|package| directories_in(package))
+        .flat_map(|engine| directories_in(&engine))
+        .filter(|build| {
+            build
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_side_effects_cache_hash)
+        })
+        .filter_map(|build| {
+            let used = last_use(&build)?;
+            Some((build, used))
+        })
+        .collect()
+}
+
+fn last_use(build: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(build).and_then(|m| m.modified()).ok()
+}
+
+pub(crate) fn unused_for(used: std::time::SystemTime, age: std::time::Duration) -> bool {
+    used.elapsed().is_ok_and(|elapsed| elapsed >= age)
+}
+
+/// Remove those of `builds` that are still unused for `age` from the cache at `root`,
+/// and what an interrupted save or removal left anywhere in it. Whatever can't be
+/// removed stays for the next time.
+pub(crate) fn remove_cached_builds(
+    root: &std::path::Path,
+    builds: &[std::path::PathBuf],
+    age: std::time::Duration,
+) {
+    for build in builds {
+        // An install may have restored it since it was chosen.
+        if last_use(build).is_some_and(|used| unused_for(used, age)) {
+            let _ = aube_linker::remove_published_dir(build);
+        }
+    }
+    for package in directories_in(root) {
+        for engine in directories_in(&package) {
+            aube_linker::sweep_stale_tmp_dirs(&engine);
+            sweep_stale_side_effects_tmp_dirs(&engine);
+            // Only when that emptied it.
+            let _ = std::fs::remove_dir(&engine);
+        }
+        let _ = std::fs::remove_dir(&package);
+    }
 }
 
 pub(crate) fn side_effects_cache_root(store: &aube_store::Store) -> std::path::PathBuf {
@@ -653,9 +726,7 @@ pub(super) fn copy_dir(
     dst: &std::path::Path,
     mode: CopyMode,
 ) -> miette::Result<()> {
-    if dst.symlink_metadata().is_ok() {
-        remove_path(dst)?;
-    }
+    crate::commands::remove_existing(dst)?;
     std::fs::create_dir_all(dst)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to create {}", dst.display()))?;
@@ -726,19 +797,6 @@ fn copy_dir_inner(
         }
     }
     Ok(())
-}
-
-fn remove_path(path: &std::path::Path) -> miette::Result<()> {
-    let meta = std::fs::symlink_metadata(path)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to stat {}", path.display()))?;
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
-    .into_diagnostic()
-    .wrap_err_with(|| format!("failed to remove {}", path.display()))
 }
 
 #[cfg(unix)]
@@ -1156,6 +1214,77 @@ mod tests {
                 .unwrap(),
             SideEffectsCacheRestore::Miss
         ));
+    }
+
+    #[test]
+    fn a_restored_build_was_used_today() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = package_fixture(dir.path());
+        let cache = dir.path().join("cache");
+
+        let original = entry(&cache, &pkg, Some("26.5.0"));
+        std::fs::write(pkg.join("built.node"), "build").unwrap();
+        original.save(&pkg, false).unwrap();
+        let saved = original.path().unwrap();
+        let last_month = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+        aube_util::fs::set_dir_date(&saved, last_month).unwrap();
+        assert_eq!(cached_builds(&cache).len(), 1);
+        assert!(cached_builds(&cache)[0].1 < last_month + std::time::Duration::from_secs(60));
+
+        // Another project, which has the package as it was published.
+        let other = package_fixture(&dir.path().join("other"));
+        assert!(matches!(
+            entry(&cache, &other, Some("26.5.0"))
+                .restore_if_available(&other)
+                .unwrap(),
+            SideEffectsCacheRestore::Restored
+        ));
+        let (path, used) = cached_builds(&cache).pop().unwrap();
+        assert_eq!(path, saved);
+        assert!(used.elapsed().unwrap_or_default().as_secs() < 3600);
+
+        // Hard links keep the project's copy.
+        let month = std::time::Duration::from_secs(30 * 86_400);
+        remove_cached_builds(&cache, std::slice::from_ref(&path), month);
+        assert_eq!(cached_builds(&cache).len(), 1, "it was restored since");
+        remove_cached_builds(&cache, &[path], std::time::Duration::ZERO);
+        assert!(cached_builds(&cache).is_empty());
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::read_to_string(other.join("built.node")).unwrap(),
+            "build"
+        );
+    }
+
+    #[test]
+    fn a_build_removed_during_its_restore_is_a_miss() {
+        const FILES: usize = 200;
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = package_fixture(dir.path());
+        let cache = dir.path().join("cache");
+        let original = entry(&cache, &pkg, Some("26.5.0"));
+        for file in 0..FILES {
+            std::fs::write(pkg.join(file.to_string()), "built").unwrap();
+        }
+        let saved = [original.path().unwrap()];
+        for round in 0..20 {
+            original.save(&pkg, false).unwrap();
+            let other = package_fixture(&dir.path().join(round.to_string()));
+            let restoring = entry(&cache, &other, Some("26.5.0"));
+            let restored = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_micros(200 * round));
+                    remove_cached_builds(&cache, &saved, std::time::Duration::ZERO);
+                });
+                restoring.restore_if_available(&other).unwrap()
+            });
+            let left = std::fs::read_dir(&other).unwrap().count();
+            match restored {
+                SideEffectsCacheRestore::Restored => assert_eq!(left, FILES + 1),
+                SideEffectsCacheRestore::Miss => assert_eq!(left, 1, "it still needs its build"),
+                SideEffectsCacheRestore::AlreadyApplied => panic!("it was never built here"),
+            }
+        }
     }
 
     #[test]

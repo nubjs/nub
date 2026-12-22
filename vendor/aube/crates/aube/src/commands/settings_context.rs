@@ -791,6 +791,14 @@ pub(crate) fn resolve_lockfile_kind_for_write(
         .map_err(miette::Report::new)
 }
 
+/// The format `cwd`'s lockfile is in, or a first one is written in.
+pub(crate) fn lockfile_kind_for_write(
+    cwd: &std::path::Path,
+) -> miette::Result<aube_lockfile::LockfileKind> {
+    Ok(resolve_lockfile_kind_for_write(cwd)?
+        .unwrap_or_else(|| with_settings_ctx(cwd, default_lockfile_kind)))
+}
+
 /// Resolve [`aube_registry::config::FetchPolicy`] from the same
 /// sources the rest of the CLI consumes settings from. Kept separate
 /// from [`make_client`] so tests and ad-hoc callers (publish,
@@ -950,13 +958,6 @@ pub(crate) fn default_lockfile_kind(
         Format::Yarn => aube_lockfile::LockfileKind::Yarn,
         Format::Bun => aube_lockfile::LockfileKind::Bun,
     }
-}
-
-/// Load `.npmrc` + `pnpm-workspace.yaml` for `cwd` and resolve the
-/// effective fresh-project lockfile format in one call. Convenience
-/// for call sites that don't already hold a `ResolveCtx`.
-pub(crate) fn default_lockfile_kind_for_cwd(cwd: &std::path::Path) -> aube_lockfile::LockfileKind {
-    with_settings_ctx(cwd, default_lockfile_kind)
 }
 
 /// Project-level `node_modules` directory name (pnpm's `modulesDir`

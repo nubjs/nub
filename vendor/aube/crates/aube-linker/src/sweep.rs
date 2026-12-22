@@ -178,7 +178,7 @@ pub fn is_physical_importer(importer_path: &str) -> bool {
 pub(crate) fn remove_hidden_hoist_tree(path: &Path) {
     match std::fs::symlink_metadata(path) {
         Ok(md) if md.file_type().is_symlink() => {
-            let _ = std::fs::remove_file(path);
+            let _ = aube_util::fs::remove_link(path);
         }
         Ok(_) => {
             let _ = std::fs::remove_dir_all(path);

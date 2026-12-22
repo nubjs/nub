@@ -431,6 +431,40 @@ fn approve_builds_surfaces_and_runs_a_local_source_dep() {
         .stdout(predicates::str::contains("No ignored builds"));
 }
 
+/// The packages a dependency bundles are not resolved, so they have to come
+/// with its files.
+#[test]
+fn a_file_dependency_is_installed_with_what_it_bundles() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    sbx.write_file(
+        "dep/package.json",
+        r#"{ "name": "dep", "version": "1.0.0", "dependencies": { "bundled": "1.0.0" }, "bundleDependencies": ["bundled"] }"#,
+    );
+    sbx.write_file(
+        "dep/node_modules/bundled/package.json",
+        r#"{ "name": "bundled", "version": "1.0.0" }"#,
+    );
+    sbx.write_file("dep/node_modules/bundled/index.js", "first");
+    sbx.write_manifest(r#"{ "name": "app", "dependencies": { "dep": "file:./dep" } }"#);
+    let installed = sbx
+        .project
+        .join("node_modules/dep/node_modules/bundled/index.js");
+    let bundled = || std::fs::read_to_string(&installed).unwrap_or_default();
+
+    sbx.cmd().arg("install").assert().success();
+    assert_eq!(bundled(), "first");
+    sbx.write_file("dep/node_modules/bundled/index.js", "changed");
+    sbx.cmd().arg("install").assert().success();
+    assert_eq!(bundled(), "changed", "a change to the bundle is installed");
+    sbx.cmd()
+        .arg("install")
+        .env("npm_config_deploy_all_files", "true")
+        .assert()
+        .success();
+    assert_eq!(bundled(), "changed", "deployAllFiles keeps the bundle");
+}
+
 /// A `file:` dependency whose postinstall writes `marker` into its own dir.
 fn write_marker_dep(sbx: &Sandbox, name: &str, marker: &str) {
     sbx.write_file(
@@ -1357,6 +1391,80 @@ fn git_dep_prepare_is_refused_unless_the_allowlist_names_its_source() {
             && !installed.join("build.js").exists()
             && !installed.join("dist").exists(),
         "a denied build installs the unbuilt checkout's packed files, as pnpm does"
+    );
+}
+
+/// Yarn Berry pins a git dependency on an annotated tag by the tag object's
+/// id, not the commit it tags. Checking that id out lands on the commit,
+/// and the clone accepts it as the commit it was asked for. The tag sits on
+/// a commit no branch reaches, as a release tag often does, so a fetch of
+/// the branches alone would not bring it.
+#[test]
+fn git_dep_pinned_to_an_annotated_tag_object_installs() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo(
+        &sbx,
+        &[(
+            "package.json",
+            r#"{ "name": "tagged", "version": "1.0.0" }"#,
+        )],
+    );
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(sbx.home.join("prep-repo"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["checkout", "-q", "--detach"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "release",
+    ]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "tag.gpgsign=false",
+        "tag",
+        "-a",
+        "v1.0.0",
+        "-m",
+        "v1.0.0",
+    ]);
+    let tagged = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-q", "-"]);
+    let tag = git(&["rev-parse", "v1.0.0"]);
+    assert_ne!(tag, tagged, "an annotated tag is its own object");
+    assert_eq!(
+        git(&["branch", "--contains", &tagged]),
+        "",
+        "no branch reaches the tagged commit"
+    );
+    sbx.write_manifest(&format!(
+        r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ "tagged": "{url}#{tag}" }} }}"#
+    ));
+
+    sbx.cmd().arg("install").assert().success();
+    assert!(
+        sbx.project
+            .join("node_modules/tagged/package.json")
+            .is_file(),
+        "the tagged commit was installed"
     );
 }
 

@@ -1634,6 +1634,40 @@ fn a_binding_in_both_dependency_maps_with_no_matching_version_is_skipped() {
     }
 }
 
+/// Bun also reads a workspace's catalogs at the top level of its `package.json`.
+/// No other package manager does.
+#[test]
+fn a_bun_workspace_may_keep_its_catalogs_at_the_top_level() {
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[leaf("leaf@1.0.0"), leaf("leaf@2.0.0")]);
+    let project = |manager: &str| {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": manager,
+            "workspaces": ["packages/*"],
+            "catalog": { "leaf": "^1.0.0" },
+            "dependencies": { "leaf": "catalog:" },
+        });
+        project.write("package.json", &manifest.to_string());
+        project
+    };
+
+    let bun = project("bun@1.5.0");
+    bun.nub(&["install"]);
+    assert_eq!(bun.load("leaf"), "1.0.0");
+    std::fs::remove_dir_all(bun.dir.join("node_modules")).unwrap();
+    bun.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(bun.load("leaf"), "1.0.0");
+
+    let stderr = project("pnpm@10.34.4").nub_fails(&["install"]);
+    assert!(stderr.contains("ERR_NUB_UNKNOWN_CATALOG"), "{stderr}");
+}
+
 const APP_WITH_ADDON: &str = r#"{
     "name": "app", "version": "1.0.0", "private": true,
     "dependencies": { "addon": "1.0.0" }, "allowScripts": { "addon": true }
@@ -2821,6 +2855,116 @@ fn a_yarn_workspace_member_reaches_the_peers_its_workspace_provides() {
     };
     assert_eq!(member.load("b"), "b");
     assert_eq!(member.load("leaf"), "leaf 1.0.0");
+}
+
+/// The root has a version of a member's peer that its range excludes, and the graph
+/// has one in range. Each member loads what the package manager that wrote the
+/// lockfile loads, and a resolve with no lockfile agrees. npm nests the version in
+/// range; Bun and Yarn leave the root's.
+#[test]
+fn a_member_loads_the_copy_of_a_peer_that_the_projects_package_manager_loads() {
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!(
+                "../../../tests/fixtures/member-peer-lockfiles/",
+                $name
+            ))
+        };
+    }
+    let packages = [
+        Package {
+            spec: "backend@1.0.0",
+            source: "module.exports = '1.0.0'",
+            ..Default::default()
+        },
+        Package {
+            spec: "backend@2.0.0",
+            source: "module.exports = '2.0.0'",
+            ..Default::default()
+        },
+        Package {
+            spec: "needs@1.0.0",
+            peers: &["backend@2.0.0"],
+            source: "module.exports = require('backend')",
+            ..Default::default()
+        },
+        Package {
+            spec: "wants@1.0.0",
+            peers: &["backend@2.0.0"],
+            meta_peers: &["backend"],
+            source: "module.exports = require('backend')",
+            ..Default::default()
+        },
+        Package {
+            spec: "tool@1.0.0",
+            dependencies: &["backend@2.0.0"],
+            ..Default::default()
+        },
+    ];
+    let registry = Registry::start(&packages);
+    // yarn.lock doesn't say which copy Yarn hoists. For a required peer, `needs`
+    // here, the install takes the one in range, and Yarn loads the root's.
+    let (npm, bun) = (fixture!("package-lock.json"), fixture!("bun.lock"));
+    let (classic, berry) = (fixture!("yarn-classic.lock"), fixture!("yarn-berry.lock"));
+    for (manager, file, lockfile, needs, wants) in [
+        (
+            "npm@11.0.0",
+            "package-lock.json",
+            npm,
+            Some("2.0.0"),
+            "2.0.0",
+        ),
+        ("bun@1.5.0", "bun.lock", bun, Some("1.0.0"), "1.0.0"),
+        ("yarn@1.22.22", "yarn.lock", classic, None, "1.0.0"),
+        ("yarn@4.19.0", "yarn.lock", berry, None, "1.0.0"),
+    ] {
+        let mut lockfile = lockfile.replace("https://registry.npmjs.org/", &registry.url);
+        for pkg in &packages {
+            let integrity = &registry.integrity[pkg.spec];
+            lockfile = lockfile.replace(&format!("<{}>", pkg.spec), integrity);
+        }
+        let project = registry.project();
+        let members = ["a", "b"].map(|member| Project {
+            dir: project.dir.join(member),
+            home: project.home.clone(),
+        });
+        let root = json!({
+            "name": "root", "version": "1.0.0", "private": true, "packageManager": manager,
+            "workspaces": ["a", "b"], "dependencies": ranges(&["backend@1.0.0"]),
+        });
+        project.write("package.json", &root.to_string());
+        for (member, name, specs) in [
+            (&members[0], "member-a", &["needs@1.0.0"][..]),
+            (&members[1], "member-b", &["tool@1.0.0", "wants@1.0.0"][..]),
+        ] {
+            std::fs::create_dir_all(&member.dir).unwrap();
+            let manifest = json!({
+                "name": name, "version": "1.0.0", "private": true, "dependencies": ranges(specs),
+            });
+            member.write("package.json", &manifest.to_string());
+        }
+        project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        project.write(file, &lockfile);
+        let check = |what: &str| {
+            if let Some(needs) = needs {
+                assert_eq!(members[0].load("needs"), needs, "{manager}, {what}");
+            }
+            assert_eq!(members[1].load("wants"), wants, "{manager}, {what}");
+        };
+
+        project.nub(&["install", "--frozen-lockfile"]);
+        check("from its lockfile");
+
+        // A Yarn project needs its lockfile, which Nub only reads.
+        if file != "yarn.lock" {
+            for dir in [&project, &members[0], &members[1]] {
+                let _ = std::fs::remove_dir_all(dir.dir.join("node_modules"));
+            }
+            std::fs::remove_file(project.dir.join(file)).unwrap();
+            project.nub(&["install"]);
+            check("without a lockfile");
+        }
+    }
 }
 
 /// Yarn 1 keeps a dependency declared in two sections once, in

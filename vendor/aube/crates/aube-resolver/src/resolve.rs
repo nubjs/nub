@@ -249,6 +249,14 @@ impl Resolver {
             pnpmfile_checksum: None,
         };
 
+        let peer_options = PeerContextOptions {
+            dedupe_peer_dependents: self.dedupe_peer_dependents,
+            dedupe_peers: self.dedupe_peers,
+            resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
+            peers_suffix_max_length: self.peers_suffix_max_length,
+            hoisting: self.peer_hoisting,
+        };
+
         // Second pass: temporarily hoist every auto-installed peer to its
         // importer's direct deps so the peer-context pass below resolves
         // direct deps' peers from the importer scope — the same view
@@ -260,20 +268,13 @@ impl Resolver {
         // off — matches pnpm, which leaves the importer's `dependencies`
         // untouched in that mode.
         let (hoisted, mut auto_installed_peers) = if self.auto_install_peers {
-            hoist_auto_installed_peers(canonical)
+            hoist_auto_installed_peers(canonical, &peer_options)
         } else {
             (canonical, crate::AutoInstalledPeers::new())
         };
 
         // Third pass: compute peer-context suffixes for every reachable
         // package. See `apply_peer_contexts` for the details.
-        let peer_options = PeerContextOptions {
-            dedupe_peer_dependents: self.dedupe_peer_dependents,
-            dedupe_peers: self.dedupe_peers,
-            resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
-            peers_suffix_max_length: self.peers_suffix_max_length,
-            hoist_meta_only_peers: self.hoist_meta_only_peers,
-        };
         let _diag_peer =
             aube_util::diag::Span::new(aube_util::diag::Category::Resolver, "peer_context_apply");
         let database_peers = crate::peer_context::database_peer_targets(
