@@ -83,12 +83,12 @@ Select the Node version — the down-level target, and the version embedded (def
 ```console
 $ nub compile app.ts
 nub 0.9.7 · compiling app.ts → app
-Using Node.js {{NODE_VERSION}} (resolved from .node-version)
+Using Node.js 26.13.0 (resolved from .node-version)
 Installing from nodejs.org... (30 MB)
 Installed in 4.4s
 
     output  app  109.7 MB  (node 108.9 MB · app 270 KB · signature 850 KB)
-   runtime  Node {{NODE_VERSION}}, embedded  (.node-version)
+   runtime  Node 26.13.0, embedded  (.node-version)
   platform  darwin-arm64
        app  run from the executable  a single-executable application
 
@@ -761,10 +761,10 @@ nub compile app.ts --ignore-annotations
 
 ### `--alias`
 
-Resolve one specifier as another, repeatable:
+Resolve one specifier as another, repeatable. A relative target resolves against each importing file, so give a project path in full:
 
 ```bash
-nub compile app.ts --alias lodash=lodash-es --alias '@/*=./src/*'
+nub compile app.ts --alias lodash=lodash-es --alias "@/*=$PWD/src/*"
 ```
 
 ### `--loader`
