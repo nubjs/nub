@@ -18,7 +18,7 @@
 # `scripts/set-version.mjs` does not stamp it, same as nub-cache-key.)
 [package]
 name = "nub-core"
-version = "0.11.5"
+version = "0.11.6"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -135,8 +135,14 @@ num_cpus = "1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
-    # `GetConsoleWindow`, for `spawn::process_has_console`.
+    # `GetConsoleWindow`, for `spawn::process_has_console`, and the Ctrl+C handler
+    # in `windows_child`.
     "Win32_System_Console",
+    # The kill-on-close job in `windows_child`. `CreateJobObjectW` names a
+    # `Security` type and the limit struct a `Threading` one, so both gate it.
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
 ] }
 
 # Build-time only (embed-runtime): tar + zstd-compress the staged runtime tree

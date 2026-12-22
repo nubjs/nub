@@ -7,7 +7,7 @@
 #
 # Build + run:
 #   docker build -f tests/docker-smoke/Dockerfile.glibc -t nub-smoke:glibc .
-#   docker run --rm nub-smoke:glibc
+#   tests/docker-smoke/run.sh glibc
 #
 # Or use docker-smoke.sh which wraps both for all variants.
 
@@ -35,6 +35,6 @@ FROM node:22-slim
 WORKDIR /work
 COPY --from=builder /out/nub /opt/nub/bin/nub
 COPY --from=builder /out/runtime /opt/nub/runtime
-COPY tests/docker-smoke/smoke.sh /opt/nub/tests/docker-smoke/smoke.sh
+COPY tests/docker-smoke/*.sh /opt/nub/tests/docker-smoke/
 COPY tests/lib /opt/nub/tests/lib
 CMD ["/opt/nub/tests/docker-smoke/smoke.sh", "/opt/nub/bin/nub"]

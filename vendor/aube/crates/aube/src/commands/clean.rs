@@ -155,7 +155,7 @@ async fn run_as(invoked_as: &str, args: CleanArgs) -> miette::Result<Option<i32>
 
         // A non-directory or directory link is wholly install-managed.
         // Remove the entry itself without traversing a symlink/junction target.
-        if !metadata.is_dir() || super::is_link_or_junction_metadata(&metadata) {
+        if !metadata.is_dir() {
             eprintln!("Removing {}", nm.display());
             super::remove_existing(&nm)?;
             removed_nm += 1;

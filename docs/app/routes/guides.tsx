@@ -67,6 +67,7 @@ export default function GuidesRoute({ loaderData }: Route.ComponentProps<typeof 
       collection="guides"
       brand={<Brand />}
       components={mdxComponents}
+      topbar={false}
       pages={buildPageList(loaderData.pageUrl, published)}
       pageTitle={pageTitleFor(loaderData.pageUrl, loaderData.title)}
       description={loaderData.description || undefined}

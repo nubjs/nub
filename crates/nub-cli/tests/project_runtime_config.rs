@@ -1517,10 +1517,8 @@ fn npmrc_node_options_reach_nub_run_without_displacing_augmentation() {
 /// (vercel/next.js#96582). The `.cjs`-only case is the sharp one: nub's preload is
 /// also a `--require`, so before the chainer it was the entry that got dropped.
 ///
-/// Bare specifiers are the reason the chainer is written INSIDE the project: they
-/// resolve through that project's node_modules walk-up from the chainer's own
-/// directory, which is what Node does for a `--require` token and what nub cannot
-/// do itself (its resolver is additive-only and returns null for every bare name).
+/// Nub's own preload is reached through its token or through the launch file that takes
+/// the token's place, so the test asks the process whether it is there.
 #[test]
 fn preload_entries_collapse_to_one_token_per_flag_name() {
     for entries in [
@@ -1551,7 +1549,10 @@ fn preload_entries_collapse_to_one_token_per_flag_name() {
         let mut command = Command::new(nub_binary());
         command
             .current_dir(root)
-            .args(["-e", "process.stdout.write(process.env.NODE_OPTIONS ?? '')"])
+            .args([
+                "-e",
+                "process.stdout.write(`${process.versions.nub} ${process.env.NODE_OPTIONS}`)",
+            ])
             .stdin(Stdio::null());
         let output = command.output().unwrap();
         assert!(
@@ -1567,12 +1568,9 @@ fn preload_entries_collapse_to_one_token_per_flag_name() {
             "preload {entries} emitted {requires} --require and {imports} --import; \
              a repeated flag name is destroyed by NODE_OPTIONS re-parsers: {options}"
         );
-        // Windows emits `runtime\preload.cjs`; compare on a normalized copy so the
-        // assertion is about the TOKEN, not the platform's separator.
-        let normalized = options.replace('\\', "/");
         assert!(
-            normalized.contains("runtime/preload."),
-            "nub's own preload token must always be present for {entries}: {options}"
+            options.starts_with(env!("CARGO_PKG_VERSION")),
+            "nub's own preload must always load for {entries}: {options}"
         );
     }
 }
@@ -1671,7 +1669,7 @@ fn inherited_node_options_preloads_fold_into_the_chainer() {
     std::fs::write(
         root.join("app.js"),
         "require(\"node:fs\").appendFileSync(process.env.FOLD_LOG, \"ENTRY\\n\");\n\
-         console.log(process.env.NODE_OPTIONS ?? \"\");",
+         console.log(process.versions.nub, process.env.NODE_OPTIONS);",
     )
     .unwrap();
 
@@ -1700,10 +1698,9 @@ fn inherited_node_options_preloads_fold_into_the_chainer() {
         "an inherited preload must be folded, not forwarded as a second token; \
          got {requires} --require and {imports} --import: {options}"
     );
-    let normalized = options.replace('\\', "/");
     assert!(
-        normalized.contains("runtime/preload."),
-        "nub's own preload token must survive the fold: {options}"
+        options.starts_with(env!("CARGO_PKG_VERSION")),
+        "nub's own preload must survive the fold: {options}"
     );
 
     let order = std::fs::read_to_string(&log).unwrap_or_default();
@@ -1713,6 +1710,83 @@ fn inherited_node_options_preloads_fold_into_the_chainer() {
         vec!["CFG", "AMB", "ENTRY"],
         "both preloads must run, config before inherited, both before the entry"
     );
+}
+
+/// Nub keeps the files it generates for preloads in its cache, so neither a project nor a
+/// cache it cannot write stops a run that plain Node would start. From Node 22.15 on, the
+/// `.mjs` entry goes through `--import` and the `.cjs` one through `--require`; before
+/// that both go through `--import`.
+#[test]
+fn preloads_run_where_nub_cannot_write() {
+    for state in [
+        "a writable cache",
+        "a relative cache",
+        "a cache below a file",
+        "a cache it may not enter",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let mut cache = temp.path().join("cache");
+        std::fs::create_dir_all(&root).unwrap();
+        // A file where the directory would go: no user can create one below it, root
+        // included, on any platform.
+        std::fs::write(root.join("node_modules"), "").unwrap();
+        match state {
+            // Through a link where a user can make one, since Node drops the `..` first.
+            #[cfg(unix)]
+            "a relative cache" => {
+                std::fs::create_dir(&cache).unwrap();
+                std::os::unix::fs::symlink(&cache, root.join("link")).unwrap();
+                cache = "link/../cache".into();
+            }
+            #[cfg(windows)]
+            "a relative cache" => {
+                let drive = cache.components().next().unwrap().as_os_str().to_owned();
+                cache = PathBuf::from(drive).join("cache");
+            }
+            "a cache below a file" => std::fs::write(&cache, "").unwrap(),
+            #[cfg(unix)]
+            "a cache it may not enter" => {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o600)
+                    .create(&cache)
+                    .unwrap();
+            }
+            _ => {}
+        }
+        std::fs::write(root.join("package.json"), r#"{"name":"readonly"}"#).unwrap();
+        std::fs::write(root.join("nub.jsonc"), r#"{ "preload": ["./config.mjs"] }"#).unwrap();
+        for name in ["config.mjs", "ambient.cjs"] {
+            std::fs::write(
+                root.join(name),
+                format!("(globalThis.ran ??= []).push({name:?});\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            root.join("app.ts"),
+            "const ran: string[] = (globalThis as any).ran;\nconsole.log(ran.sort().join());\n",
+        )
+        .unwrap();
+        let output = Command::new(nub_binary())
+            .current_dir(&root)
+            .arg("app.ts")
+            .env("XDG_CACHE_HOME", &cache)
+            .env(
+                "NODE_OPTIONS",
+                format!("--require={}", root.join("ambient.cjs").display()),
+            )
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            "ambient.cjs,config.mjs",
+            "{state}: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 /// A project's `preload` runs ahead of the entry, a relative path and a bare

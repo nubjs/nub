@@ -55,3 +55,4 @@ export { createRequire };
 // themselves, AFTER they import worker-polyfill, since worker-polyfill is loaded later
 // in the entry's flow (via dynamic import) than this static import runs.
 setTransformCoreCreateRequire(createRequire);
+//# sourceURL=nub-runtime/floor-builtin.mjs

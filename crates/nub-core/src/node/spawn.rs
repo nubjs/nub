@@ -134,6 +134,8 @@ impl Eq for FileHandle {}
 pub fn spawn_with_eagain_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
     use std::io::ErrorKind;
     const MAX_RETRIES: u32 = 5;
+    #[cfg(windows)]
+    super::windows_child::stop_if_interrupted();
     let mut attempt = 0u32;
     loop {
         match cmd.spawn() {
@@ -320,12 +322,18 @@ mod ctrl_c {
 /// `node` it forks. This is what `spawn_node`'s single-pid tracking can't do for
 /// scripts: a non-interactive `sh -c` does not relay a forwarded signal to a
 /// forked child, so `docker stop` on a `nub run` entrypoint orphaned the workload
-/// (the Nub leader and `sh` exited; the `node` subtree ran on). No-op off Unix.
+/// (the Nub leader and `sh` exited; the `node` subtree ran on).
+///
+/// Windows forwards nothing, because the console already delivers Ctrl+C to the
+/// child. There this keeps nub alive through the event until the child is done.
 pub fn track_child_group(pid: u32) {
     #[cfg(unix)]
     ctrl_c::track(-(pid as i32));
-    #[cfg(not(unix))]
-    let _ = pid;
+    #[cfg(windows)]
+    {
+        let _ = pid;
+        super::windows_child::track();
+    }
 }
 
 /// Stop forwarding to ONE child's group after it exits — pair with
@@ -339,9 +347,88 @@ pub fn track_child_group(pid: u32) {
 pub fn untrack_child(pid: u32) {
     #[cfg(unix)]
     ctrl_c::untrack(-(pid as i32));
-    #[cfg(not(unix))]
-    let _ = pid;
+    #[cfg(windows)]
+    {
+        let _ = pid;
+        super::windows_child::untrack();
+    }
 }
+
+/// How far [`guard_child`] reaches on Windows, where the answer depends on what
+/// the child is. Unix guards its process group either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Only the child, for Node and nub, which take their own children with them.
+    /// What Node starts `detached` survives, as it does when plain node is killed.
+    Child,
+    /// The child and everything under it, for a shell or another launcher that
+    /// would leave the program it started running.
+    Tree,
+    /// `Tree` for a `.cmd` or `.bat`, whose interpreter also has to be stopped
+    /// from holding the terminal after Ctrl+C ([`wait_guarded`]).
+    Batch,
+}
+
+impl Reach {
+    /// The reach for a program nub runs as given, which on Windows may be a script
+    /// behind its interpreter.
+    pub fn of(cmd: &Command) -> Self {
+        let program = Path::new(cmd.get_program());
+        let is = |part: Option<&OsStr>, names: &[&str]| {
+            part.and_then(OsStr::to_str)
+                .is_some_and(|p| names.iter().any(|n| p.eq_ignore_ascii_case(n)))
+        };
+        if is(program.file_stem(), &["cmd"]) || is(program.extension(), &["cmd", "bat"]) {
+            Self::Batch
+        } else if is(
+            program.file_stem(),
+            &["powershell", "pwsh", "sh", "bash", "busybox", "busybox64"],
+        ) {
+            Self::Tree
+        } else {
+            Self::Child
+        }
+    }
+}
+
+/// End `child` if nub dies without a chance to clean up (SIGKILL,
+/// `TerminateProcess`), so the workload never runs on orphaned. Every spawn that
+/// waits on a child for the user holds the guard across that wait.
+///
+/// Each platform has its own mechanism: a job object on Windows, a watcher
+/// process on macOS ([`spawn_group_reaper`]), and on Linux the pdeathsig that
+/// [`group_on_spawn`] already armed, where this returns `None`.
+#[must_use]
+pub fn guard_child(child: &std::process::Child, reach: Reach) -> Option<ChildGuard> {
+    #[cfg(unix)]
+    {
+        let _ = reach;
+        spawn_group_reaper(child.id())
+    }
+    #[cfg(windows)]
+    super::windows_child::guard(child, reach)
+}
+
+/// `child.wait()`, for a child under `guard`. On Windows a batch file that Ctrl+C
+/// interrupted is ended here instead of waited for: `cmd` would hold the terminal
+/// on "Terminate batch job (Y/N)?" with nothing left to terminate.
+fn wait_guarded(
+    child: &mut std::process::Child,
+    guard: Option<&ChildGuard>,
+) -> std::io::Result<ExitStatus> {
+    #[cfg(windows)]
+    if let Some(guard) = guard {
+        guard.end_interrupted_batch(child);
+    }
+    #[cfg(unix)]
+    let _ = guard;
+    child.wait()
+}
+
+#[cfg(unix)]
+pub type ChildGuard = GroupReaper;
+#[cfg(windows)]
+pub type ChildGuard = super::windows_child::JobGuard;
 
 /// Hand the controlling terminal's FOREGROUND process group to a just-spawned
 /// child so an interactive full-screen TUI (Nx, turbo, `vitest --ui`, …) can read
@@ -444,8 +531,8 @@ impl Drop for ForegroundGuard {
 /// `node` leaf — the orphan exposure is identical. With the pdeathsig armed
 /// the kernel itself TERMs the child when Nub's spawning thread dies, no
 /// matter how.
-/// No-op off Unix; macOS has no pdeathsig equivalent, so it keeps the
-/// forwarding-only behavior (the group forward covers every catchable signal).
+/// No-op off Unix. macOS has no pdeathsig equivalent and Windows neither groups
+/// nor signals; [`guard_child`] is the backstop on both.
 pub fn group_on_spawn(cmd: &mut Command) {
     #[cfg(unix)]
     {
@@ -529,7 +616,7 @@ const PDEATH_DISARM: u8 = b'D';
 /// force-killed nub on Linux but not on macOS. Group scope is what #480 asks
 /// for; the asymmetry is accepted.
 #[cfg(unix)]
-pub fn spawn_group_reaper(child_pid: u32) -> Option<GroupReaper> {
+fn spawn_group_reaper(child_pid: u32) -> Option<GroupReaper> {
     use std::os::unix::process::CommandExt;
     // cfg!(test) guard: nub-core's own in-process unit tests call the spawn
     // paths directly, where current_exe() is the libtest harness — re-invoking
@@ -709,22 +796,19 @@ pub fn run_pdeath_watch(args: &[String]) -> i32 {
 /// equivalent of `cmd.status()` for a `sh -c <script>` child. Use for the `nub
 /// run` script path so `docker stop` / Ctrl-C reach the script and everything it
 /// spawns, not just Nub's leader.
-pub fn status_forwarding_signals(cmd: &mut Command) -> std::io::Result<ExitStatus> {
+pub fn status_forwarding_signals(cmd: &mut Command, reach: Reach) -> std::io::Result<ExitStatus> {
     group_on_spawn(cmd);
     let mut child = spawn_with_eagain_retry(cmd)?;
     let pid = child.id();
     track_child_group(pid);
-    // SIGKILL-on-the-leader backstop (#480) — macOS-only inside; see
-    // `spawn_group_reaper`. Held across the wait, dropped (disarmed) after.
-    #[cfg(unix)]
-    let _reaper = spawn_group_reaper(child.id());
+    let guard = guard_child(&child, reach);
     // Interactive path (stdin is a TTY + inherited stdio): hand the terminal
     // foreground to the child so a full-screen TUI can read it / receive Ctrl-C
     // (issue #27); the guard restores nub's foreground group on drop. No-op off a
     // TTY — the `kill -INT` forward then stays the sole, correct SIGINT path.
     #[cfg(unix)]
     let _fg = foreground_child(child.id());
-    let status = child.wait();
+    let status = wait_guarded(&mut child, guard.as_ref());
     untrack_child(pid);
     status
 }
@@ -973,10 +1057,21 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
             .and_then(|p| p.parent())
             .unwrap_or(config.nub_binary);
         let runtime_dir = preload.as_deref().and_then(|p| Path::new(p).parent());
+        // And to the preload files this launch generated, when they went to the cache.
+        let chain_dir = preload_chain_dir().filter(|dir| {
+            config.runtime_node_options.iter().any(|option| {
+                option
+                    .split_once('=')
+                    .is_some_and(|(_, value)| preload_value_path(value).starts_with(dir))
+            })
+        });
         // Node 20 and 22 abort on a read grant for a directory they already hold
         // one for, so a directory the user granted is not granted again.
         let mut granted = user_read_grants(&permission_flags, config.cwd);
-        for dir in [Some(install_dir), runtime_dir].into_iter().flatten() {
+        for dir in [Some(install_dir), runtime_dir, chain_dir.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             let key = read_grant_key(&dir.to_string_lossy(), config.cwd);
             if !granted.contains(&key) {
                 cmd.arg(format!("--allow-fs-read={}", dir.display()));
@@ -996,8 +1091,9 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     let injection = preload
         .as_deref()
         .map(|p| preload_injection(p, &config.node.version));
-    let reentrancy_key = injection.as_ref().map(|i| i.node_options_token());
-    let is_reentrant = is_reentrant_in(node_options.as_deref(), reentrancy_key.as_deref());
+    let is_reentrant = injection
+        .as_ref()
+        .is_some_and(|own| is_reentrant(node_options.as_deref(), own));
 
     // A compat re-entry may arrive through an augmented parent's PATH shim.
     // Restore the environment captured before that parent installed Nub's
@@ -1006,6 +1102,18 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     // vanilla instead of merely skipping a second augmentation pass.
     if config.compat_mode {
         restore_compat_environment(&mut cmd);
+        // Where a task runner filtered that capture out, NODE_OPTIONS still names the
+        // parent's preload.
+        if let Some(own) = preload.as_deref()
+            && let Some(inherited) = effective_node_options(&cmd)
+        {
+            let options = without_ancestor_preloads(&inherited, own);
+            if options.is_empty() {
+                cmd.env_remove("NODE_OPTIONS");
+            } else if options != inherited {
+                cmd.env("NODE_OPTIONS", options);
+            }
+        }
     }
 
     // After the restore, so a compat launch reads the value it will start with. The
@@ -1122,29 +1230,6 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // script path. PnP's install-before-preload ordering is preserved by the
         // NODE_OPTIONS token order (PnP token pushed before the preload token below).
 
-        // Coverage-exclude nub's own runtime (R9). When the user runs the test
-        // runner under `--experimental-test-coverage`, Node instruments every
-        // module it loads — including nub's preloaded runtime/*.mjs — and folds
-        // them into the user's coverage report, tanking the aggregate (a 100% TS
-        // fixture drops to ~55%) and adding phantom rows. Node accepts MULTIPLE
-        // `--test-coverage-exclude=<glob>` flags, so we add one more keyed to the
-        // ABSOLUTE nub runtime dir (the directory holding the preload injected via
-        // NODE_OPTIONS below) — never a broad `**/runtime/**`, which would also
-        // exclude a user's own `runtime/` source. This flag is safe to pass on argv
-        // even though it also rides NODE_OPTIONS: it is repeatable, so a merged
-        // duplicate is two independent exclude tokens (a harmless re-exclude), not a
-        // space-joined single value like the preload/PnP `--require` above.
-        if flags::test_coverage_exclude_supported(&config.node.version) {
-            for glob in coverage_exclude_globs(
-                &config.node.version,
-                node_args,
-                node_options.as_deref(),
-                preload.as_deref(),
-            ) {
-                cmd.arg(glob);
-            }
-        }
-
         // Compile-cache pollution fix (R8). When the user sets NODE_COMPILE_CACHE
         // (or NODE_OPTIONS carries --use-compile-cache), Node enables the V8 code
         // cache AT BOOTSTRAP — *before* the user entry — so every module nub's
@@ -1169,8 +1254,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // so under `--experimental-test-coverage` / NODE_V8_COVERAGE the line/branch
         // percentages inflate and ranges collapse vs plain node — silently. So when
         // THIS nub invocation is itself collecting coverage (flag in argv/NODE_OPTIONS,
-        // or NODE_V8_COVERAGE in env — same signal coverage_exclude_glob keys on, plus
-        // the env var), set up NO compile cache at all: no default dir, and don't honor
+        // or NODE_V8_COVERAGE in env), set up NO compile cache at all: no default dir, and don't honor
         // a user-set one for this run either (coverage precision wins over their cache;
         // it's a single coverage run). The complementary case — a coverage child that
         // nub's OWN spawn path never sees because the user's test code spawns it
@@ -1253,24 +1337,11 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // here, nor is `--disable-warning=ExperimentalWarning` (floor 20.11), nor
         // `--experimental-webstorage` (floor 22.4); they ride argv, and only argv.
         //
-        // ONE DELIBERATE EXCEPTION REMAINS: `--test-coverage-exclude` (floor 22.5),
-        // pushed just below as a single token carrying nub's own runtime glob — and
-        // deliberately not Node's default test-file pattern, which rides argv instead
-        // (see that site). It breaks the rule knowingly — a descendant below 22.5
-        // aborts on it — because it is the only token here that MUST share a channel
-        // with the preload: a coverage grandchild nub never spawns inherits the preload
-        // through this string alone, so an exclude on argv would not reach it and nub's
-        // own runtime would be instrumented into the user's report. See its own comment
-        // for the full argument.
+        // No exception, `--test-coverage-exclude` (floor 22.5) included: it used to ride
+        // here to keep nub's runtime out of a coverage report, and a host on 22.5+ could
+        // then not run Electron 34 or older (Node 20.18). The runtime files now stay out
+        // by their `//# sourceURL` names, which take no flag at all.
         //
-        // KEPT ON PURPOSE (the maintainer, 2026-08-28), asked and answered when the
-        // webstorage flag was moved off this channel. The known, accepted cost is that
-        // a host on Node 22.5+ still cannot run Electron 34 or older (embedded Node
-        // 20.18.1), which dies exit 9 on this token. The alternatives were to gate the
-        // push on `coverage_active_for_cache` — already computed above, and it would
-        // spare every non-coverage run — or to move it to argv like the rest; both were
-        // declined in favour of keeping coverage reports clean unconditionally. So this
-        // is a settled trade, not an oversight: do NOT "fix" it silently.
         // NODE_OPTIONS is inherited by the whole subtree, and nub's set is matched to
         // the version of the Node it resolved, so
         // any descendant on an OLDER Node aborts at startup — Node rejects an unknown
@@ -1314,67 +1385,14 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
                 node_options_token(&pnp.display().to_string())
             ));
         }
-        if let Some(ref inj) = injection {
-            node_opts_parts.push(inj.node_options_token());
-        }
         // Project-config `nodeOptions` entries are quoted like every other value nub
         // writes here. The CLI-side validator rejects whitespace and NUL but NOT a
         // double quote, so an entry such as `--title=a"b` would otherwise reach
         // Node's tokenizer with an unmatched quote and abort startup.
-        node_opts_parts.extend(
-            config
-                .runtime_node_options
-                .iter()
-                .map(|opt| node_option_token(opt)),
-        );
-        // Coverage-exclude nub's own runtime (R9) — via NODE_OPTIONS, not just argv.
-        // The CLI-arg form at the `cmd.arg(glob)` site above only reaches the DIRECT
-        // child nub spawns. But the test-runner coverage fixtures spawn the actual
-        // coverage child via `process.execPath` (their own `spawnSync`), which nub
-        // never sees: that grandchild inherits nub's preload ONLY through NODE_OPTIONS
-        // (carrying `--require=runtime/preload.cjs`), so without the exclude flag ALSO
-        // in NODE_OPTIONS, nub's runtime modules get instrumented into the user's
-        // coverage report — phantom rows + a skewed `all files` aggregate.
-        //
-        // It is NOT gated on `coverage_active`: the parent nub can't observe that the
-        // grandchild will enable coverage (the flag lives in the fixture's own argv),
-        // so we inject the exclude whenever a preload is present AND the target Node
-        // actually has the flag. Node >= 22.5 accepts `--test-coverage-exclude` in
-        // NODE_OPTIONS and treats it as a harmless no-op when coverage is off; below
-        // 22.5 the flag does not exist and is REJECTED in NODE_OPTIONS ("not allowed
-        // in NODE_OPTIONS"), aborting every nub invocation before it runs a line — so
-        // it must be version-gated exactly like --disable-warning / webstorage.
-        if flags::test_coverage_exclude_supported(&config.node.version)
-            && let Some(ref p) = preload
-            && let Some(runtime_dir) = Path::new(p).parent()
-        {
-            // Quote the glob value: the runtime dir can sit under a spacey
-            // install path (Windows `Program Files`, macOS `Application
-            // Support`); an unquoted space would split the flag and either
-            // abort ("not allowed in NODE_OPTIONS" on the fragment) or
-            // silently drop the exclude.
-            node_opts_parts.push(format!(
-                "--test-coverage-exclude={}",
-                node_options_token(&format!("{}/**", runtime_dir.display()))
-            ));
-            // Deliberately WITHOUT Node's default test-file pattern beside it, even
-            // though this exclude is what turns that default off in a grandchild.
-            // Node applies the default only when its exclude list is EMPTY, and a file
-            // is skipped when ANY listed glob matches it (its matchers are built with
-            // `nonegate`, so `!` is literal, not a negation). A grandchild that passes
-            // its own exclude therefore cannot escape a default carried here: its
-            // own pattern is OR-ed on top of one it never sees. Measured on 26.7 with
-            // Node's `--test-coverage-exclude=!test/**` snapshot tests: the default
-            // matched every file (a Node checkout keeps its fixtures under `test/`,
-            // which the pattern's `test/**/*` alternative covers; elsewhere the
-            // source rows would survive) and the literal `!test/**` matched nothing,
-            // so the report was EMPTY. A grandchild that passes no exclude loses the
-            // default instead (test files appear in its report) — the smaller
-            // divergence, and the one shipped before the argv site learned to
-            // restate it. Only a runtime path Node skips on its own (a
-            // `/node_modules/` segment) would remove the exclude, and with it this
-            // trade.
-        }
+        node_opts_parts.extend(own_token_first(
+            injection.as_ref(),
+            config.runtime_node_options,
+        ));
         // Web Storage is deliberately NOT pushed here. Its 22.4 floor is above nub's
         // 18.19 support floor, so on this inherited channel it aborted any descendant
         // older than 22.4 — it rides argv instead, at the site below. A child `node`
@@ -1390,6 +1408,10 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
             // Preload flags were folded into nub's chainers by the caller
             // (prepare_preload_chain), so forward only what is left — otherwise they
             // ride as a second token of a name nub already emits.
+            let existing = match preload.as_deref() {
+                Some(own) => without_ancestor_preloads(&existing, own),
+                None => existing,
+            };
             let (existing, _, _) = split_inherited_preloads(&existing);
             let stripped = flags::strip_unsupported_node_options(&existing, &config.node.version);
             if !stripped.is_empty() {
@@ -1417,8 +1439,9 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
 
     if !config.compat_mode
         && is_reentrant
+        && let Some(own) = injection.as_ref()
         && let Some(node_options) =
-            reentrant_node_options(node_options.as_deref(), config.runtime_node_options)
+            reentrant_node_options(node_options.as_deref(), config.runtime_node_options, own)
     {
         cmd.env("NODE_OPTIONS", &node_options);
         mark_augmented(&mut cmd, "NODE_OPTIONS", Some(OsStr::new(&node_options)));
@@ -1640,14 +1663,15 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     // Registered once; the live targets are held in a global set (see `ctrl_c`).
     // The child is its own group leader (see `group_on_spawn` above), so the
     // negative target signals the child and its descendants exactly once.
-    // (No-op off Unix.)
     let child_pid = child.id();
     track_child_group(child_pid);
 
-    // SIGKILL-on-the-leader backstop (#480) — macOS-only inside; see
-    // `spawn_group_reaper`. Held across the wait, dropped (disarmed) after.
-    #[cfg(unix)]
-    let _reaper = spawn_group_reaper(child.id());
+    // A loader or prefix command in front of Node does not take Node with it.
+    let reach = match Reach::of(&cmd) {
+        Reach::Child if config.prefix.is_some() || config.env_owner.is_some() => Reach::Tree,
+        reach => reach,
+    };
+    let guard = guard_child(&child, reach);
 
     // Interactive path: hand the terminal foreground to the child (issue #27) so a
     // `nub <file>` that draws a full-screen TUI can read the terminal and receive
@@ -1656,9 +1680,9 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     #[cfg(unix)]
     let _fg = foreground_child(child.id());
 
-    let status = child.wait().with_context(|| "waiting for Node child")?;
+    let status = wait_guarded(&mut child, guard.as_ref()).context("waiting for Node child")?;
 
-    // Stop forwarding to this (now-exited) group before returning. (No-op off Unix.)
+    // Stop forwarding to this (now-exited) group before returning.
     untrack_child(child_pid);
 
     Ok(SpawnResult { status })
@@ -2244,11 +2268,13 @@ pub fn compute_augmentation_env(
     let injection = preload
         .as_deref()
         .map(|p| preload_injection(p, &node_version));
-    let reentrancy_key = injection.as_ref().map(|i| i.node_options_token());
     // Read the inherited NODE_OPTIONS once and reuse it for both the re-entrancy
     // check and the NODE_OPTIONS rebuild below — the env value is constant here.
     let node_options = env::var("NODE_OPTIONS").ok();
-    if is_reentrant_in(node_options.as_deref(), reentrancy_key.as_deref()) {
+    if injection
+        .as_ref()
+        .is_some_and(|own| is_reentrant(node_options.as_deref(), own))
+    {
         return None;
     }
     // Nothing to inject if we can't locate our preload (broken install, or a
@@ -2278,12 +2304,9 @@ pub fn compute_augmentation_env(
     // and `strip_unsupported_node_options` rather than by taking the flag off this
     // channel; taking it off is what finally removed the class.
     //
-    // The invariant to preserve: a token belongs here ONLY if its floor is at or below
-    // nub's 18.19 support floor. Anything version-gated goes on argv. This function
-    // now satisfies it with no exceptions — note that is STRICTER than `spawn_node`'s
-    // NODE_OPTIONS, which deliberately keeps `--test-coverage-exclude` (floor 22.5)
-    // because that token has to share a channel with the preload. Do not assume the
-    // two sets match.
+    // The invariant to preserve, here and in `spawn_node`'s NODE_OPTIONS: a token belongs
+    // here ONLY if its floor is at or below nub's 18.19 support floor. Anything
+    // version-gated goes on argv.
     //
     // WHY NOT THE FEATURE FLAGS. `NODE_OPTIONS` is inherited by the ENTIRE process
     // subtree, and nub's flag set is matched to the version of the Node it resolved
@@ -2324,14 +2347,9 @@ pub fn compute_augmentation_env(
             node_options_token(&pnp.display().to_string())
         ));
     }
-    node_opts_parts.push(injection.node_options_token());
     // Quoted for the same reason as the direct-spawn site: the CLI validator lets a
     // double quote through, and an unmatched one aborts Node's NODE_OPTIONS parse.
-    node_opts_parts.extend(
-        runtime_node_options
-            .iter()
-            .map(|opt| node_option_token(opt)),
-    );
+    node_opts_parts.extend(own_token_first(Some(&injection), runtime_node_options));
     // Web Storage is deliberately NOT pushed here (mirrors `spawn_node`). This env
     // is inherited by the whole script subtree, and the flag's 22.4 floor is above
     // nub's 18.19 support floor, so a descendant on an older Node aborted on it. A
@@ -2360,6 +2378,7 @@ pub fn compute_augmentation_env(
         // the child Node can't parse otherwise aborts it with exit 9. See
         // flags::strip_unsupported_node_options.
         // Same fold as the main spawn path — see split_inherited_preloads.
+        let existing = without_ancestor_preloads(&existing, &preload);
         let (existing, _, _) = split_inherited_preloads(&existing);
         let stripped = flags::strip_unsupported_node_options(&existing, &node_version);
         if !stripped.is_empty() {
@@ -3124,6 +3143,10 @@ fn restore_compat_environment(cmd: &mut Command) {
 /// augmentation. Call this for a fresh nested Nub-family user invocation, never
 /// for the `node` PATH shim (which continues the parent's logical invocation).
 ///
+/// A task runner that passes on only the variables it knows drops that capture and keeps
+/// `NODE_OPTIONS`, so what an ancestor's preloads left there goes here too. Every command
+/// then starts from the user's value, whichever way it hands `NODE_OPTIONS` on.
+///
 /// # Safety
 ///
 /// Process-environment mutation is safe only before any other thread can read
@@ -3140,6 +3163,28 @@ pub unsafe fn restore_fresh_invocation_environment() {
                 unsafe { env::remove_var(name) };
             }
         }
+    }
+
+    // Finding the preload can extract the runtime, so only for a value that names one.
+    let Some(inherited) = env::var("NODE_OPTIONS")
+        .ok()
+        .filter(|value| names_nub_preload(value))
+    else {
+        return;
+    };
+    let Some(own) = current_nub_binary()
+        .ok()
+        .and_then(|binary| find_preload(&binary))
+    else {
+        return;
+    };
+    let options = without_ancestor_preloads(&inherited, &own);
+    if options.is_empty() {
+        // SAFETY: upheld by this function's caller.
+        unsafe { env::remove_var("NODE_OPTIONS") };
+    } else if options != inherited {
+        // SAFETY: upheld by this function's caller.
+        unsafe { env::set_var("NODE_OPTIONS", options) };
     }
 }
 
@@ -3197,156 +3242,21 @@ pub fn force_async_tier_env<'a>(
         .then_some((FORCE_ASYNC_TIER_ENV, "1"))
 }
 
-/// Whether Node's test-runner coverage is active for this invocation — i.e. the
-/// user passed `--experimental-test-coverage` directly in argv or via NODE_OPTIONS.
-/// (`nub` has no separate coverage verb; coverage is engaged solely by that flag,
-/// so detecting it in either channel is the complete trigger.)
-fn coverage_active(user_args: &[String], node_options: Option<&str>) -> bool {
-    let inherited = node_options.map(split_node_options).unwrap_or_default();
-    option_enabled(
-        inherited.iter().chain(user_args),
-        "--experimental-test-coverage",
-    )
-}
-
-/// Whether V8 coverage is active for the compile-cache gate — the same
-/// `--experimental-test-coverage` signal `coverage_active` keys on (argv +
-/// NODE_OPTIONS), PLUS a non-empty `NODE_V8_COVERAGE` env. The extra env check is
-/// what `coverage_active` (used only for the R9 exclude-glob, which is itself
-/// keyed to the coverage *flag*) doesn't need but the cache gate does: a user can
-/// engage coverage purely through `NODE_V8_COVERAGE=<dir>` with no flag, and a warm
-/// compile cache corrupts that path's ranges just the same. A user-set
-/// NODE_COMPILE_CACHE is intentionally NOT consulted here — see the call site for
+/// Whether this run collects V8 coverage, for the compile-cache gate: the user passed
+/// `--experimental-test-coverage` on argv or in NODE_OPTIONS, or set `NODE_V8_COVERAGE`,
+/// which engages it with no flag. A warm compile cache corrupts the ranges either way. A
+/// user-set NODE_COMPILE_CACHE is intentionally NOT consulted here — see the call site for
 /// why a coverage run overrides even an explicit cache dir.
 fn coverage_active_for_cache(
     user_args: &[String],
     node_options: Option<&str>,
     node_v8_coverage: Option<&str>,
 ) -> bool {
-    coverage_active(user_args, node_options) || node_v8_coverage.is_some_and(|v| !v.is_empty())
-}
-
-/// Node's own default coverage exclusion, which it applies ONLY when no
-/// `--test-coverage-exclude` is set at all: `kDefaultPattern` in
-/// `lib/internal/test_runner/utils.js`, reached by the
-/// `coverageExcludeGlobs.length === 0` fallback in `parseCommandLine`. nub's
-/// runtime exclude below is itself a `--test-coverage-exclude`, so injecting it
-/// silently switches that default OFF and folds the user's own `*.test.js` back
-/// into their report. Where the target Node HAS that default — 23.5.0 and up, see
-/// `should_restate_default_coverage_exclude` — the argv site re-states the default
-/// beside the runtime exclude, so the union is Node's default behavior plus nub's
-/// runtime exclusion. The NODE_OPTIONS site deliberately does not (see the comment
-/// there). Below 23.5 Node applies no default at all, and the runtime exclude goes
-/// out alone.
-///
-/// The TypeScript extensions are stated unconditionally where Node appends them
-/// only under `--strip-types` (default-on since 22.18 / 23.6). nub transpiles TS
-/// on every supported Node regardless of that flag, so under nub a `*.test.ts` is
-/// a test file on the whole supported band, not just where stock Node could have
-/// loaded one.
-const NODE_DEFAULT_COVERAGE_EXCLUDE: &str =
-    "**/{test,test/**/*,test-*,*[._-]test}.{js,mjs,cjs,ts,mts,cts}";
-
-/// Whether the USER asked for a specific coverage exclusion, on argv or through an
-/// inherited NODE_OPTIONS. Node drops its default pattern the moment any exclude is
-/// present, so nub must drop it too — re-adding it would hide files the user asked
-/// to see. An ancestor nub's NODE_OPTIONS carries ITS runtime exclude (the same
-/// `<runtime dir>/**` glob this process would inject, `own_runtime_glob`), and
-/// that token is nub's, not the user's. It reaches here when the ancestor's
-/// preload token no longer matches ours byte-for-byte — re-quoted in transit by a
-/// tool that re-emits NODE_OPTIONS, or a different tier's preload — so the raw
-/// `contains` re-entrancy check misses and this process injects again; without
-/// the subtraction the default would be dropped and the report would list the
-/// test files. (An exact match is re-entrant and injects nothing at all.)
-///
-/// The comparison is on the token's VALUE after `split_node_options`, not on the
-/// raw string: an inherited token is re-emitted through `node_options_token` as
-/// a whole (see `split_inherited_preloads`), which moves a spacey path's quotes
-/// from the value to the front of the token, and tools such as Next.js re-parse
-/// and re-emit NODE_OPTIONS in their own quoting.
-///
-/// KNOWN LIMIT: the runtime exclude of a DIFFERENT nub install upstream (another
-/// version, another cache dir) names a directory this process does not own, so
-/// it counts as a user exclude here and the default is not restated. And a
-/// grandchild spawned by absolute `process.execPath` never passes through nub at
-/// all, so nothing here can see its argv; see the NODE_OPTIONS site for what that
-/// grandchild gets and why.
-fn user_supplied_coverage_exclude(
-    user_args: &[String],
-    node_options: Option<&str>,
-    own_runtime_glob: Option<&str>,
-) -> bool {
-    let is_exclude = |token: &str| option_name(token) == "--test-coverage-exclude";
-    let is_own = |token: &str| {
-        own_runtime_glob.is_some_and(|glob| {
-            token
-                .strip_prefix("--test-coverage-exclude=")
-                .is_some_and(|value| value == glob)
-        })
-    };
-    user_args.iter().any(|arg| is_exclude(arg))
-        || node_options.is_some_and(|opts| {
-            split_node_options(opts)
-                .iter()
-                .any(|token| is_exclude(token) && !is_own(token))
-        })
-}
-
-/// The `--test-coverage-exclude=<glob>` flags nub injects on argv when coverage is
-/// active — nub's own preloaded runtime modules (R9), plus Node's default test-file
-/// pattern that injecting them would otherwise disable. Empty when coverage isn't
-/// active or the runtime dir can't be resolved. The runtime glob is keyed to the
-/// ABSOLUTE directory holding the injected preload — the same dir `find_preload`
-/// returns the preload from — so it can never accidentally match a user's own
-/// `runtime/` directory the way a relative `**/runtime/**` would.
-///
-/// HONESTY CAVEAT: passing ANY `--test-coverage-exclude` perturbs Node's branch
-/// baseline slightly — Node computes the total branch count over the set of files
-/// it decides to report, so excluding files shifts the `all files` branch %
-/// denominator a hair. This is a stock-Node quirk of `--test-coverage-exclude`,
-/// NOT something nub introduces; a future reader comparing nub's aggregate to a
-/// hand-computed one should not be surprised by a fractional branch-% difference.
-fn coverage_exclude_globs(
-    node_version: &NodeVersion,
-    user_args: &[String],
-    node_options: Option<&str>,
-    preload: Option<&str>,
-) -> Vec<String> {
-    if !coverage_active(user_args, node_options) {
-        return Vec::new();
-    }
-    let Some(runtime_dir) = preload.map(Path::new).and_then(Path::parent) else {
-        return Vec::new();
-    };
-    let runtime_glob = format!("{}/**", runtime_dir.display());
-    let mut globs = vec![format!("--test-coverage-exclude={runtime_glob}")];
-    if should_restate_default_coverage_exclude(
-        node_version,
-        user_args,
-        node_options,
-        Some(&runtime_glob),
-    ) {
-        globs.push(format!(
-            "--test-coverage-exclude={NODE_DEFAULT_COVERAGE_EXCLUDE}"
-        ));
-    }
-    globs
-}
-
-/// Whether nub must re-state Node's default coverage exclusion beside the runtime
-/// exclude it is about to inject. Both conditions are load-bearing and neither
-/// implies the other: the host Node must HAVE that default (23.5+, a strictly
-/// higher floor than the flag's own 22.5 — see
-/// `flags::test_coverage_default_exclusion_applied`), and the user must not have
-/// supplied an exclude of their own, which turns the default off for stock node too.
-fn should_restate_default_coverage_exclude(
-    node_version: &NodeVersion,
-    user_args: &[String],
-    node_options: Option<&str>,
-    own_runtime_glob: Option<&str>,
-) -> bool {
-    flags::test_coverage_default_exclusion_applied(node_version)
-        && !user_supplied_coverage_exclude(user_args, node_options, own_runtime_glob)
+    let inherited = node_options.map(split_node_options).unwrap_or_default();
+    option_enabled(
+        inherited.iter().chain(user_args),
+        "--experimental-test-coverage",
+    ) || node_v8_coverage.is_some_and(|v| !v.is_empty())
 }
 
 /// True when `node_options` already carries OUR specific preload path — i.e. a
@@ -3364,15 +3274,11 @@ fn is_reentrant_in(node_options: Option<&str>, preload: Option<&str>) -> bool {
     }
 }
 
-/// Whether a launch of `version` from this process would count as re-entrant in
-/// [`spawn_node`]. A binary that cannot find its preload passes `NODE_OPTIONS` through
-/// untouched, which also continues the parent's invocation.
-pub fn is_reentrant_launch(nub_binary: &Path, version: &NodeVersion) -> bool {
-    let Some(preload) = find_preload(nub_binary) else {
-        return true;
-    };
-    let key = preload_injection(&preload, version).node_options_token();
-    is_reentrant_in(env::var("NODE_OPTIONS").ok().as_deref(), Some(&key))
+/// Whether a launch adding `own` already runs below one that did: under Nub's plain
+/// preload token, or under a launch file standing in for it ([`launch_file_stem`]).
+fn is_reentrant(node_options: Option<&str>, own: &PreloadInjection) -> bool {
+    is_reentrant_in(node_options, Some(&own.node_options_token()))
+        || is_reentrant_in(node_options, Some(&format!("{}.", launch_file_stem(own))))
 }
 
 /// Strip Windows' verbatim / extended-length path prefixes (`\\?\` and
@@ -3492,6 +3398,37 @@ fn path_to_file_url(path: &str, windows: bool) -> String {
     file_url(path, windows, true)
 }
 
+/// The path a `--require` / `--import` value names, on this platform.
+pub fn preload_value_path(value: &str) -> PathBuf {
+    path_from_file_url(value, cfg!(windows))
+}
+
+/// The inverse of [`path_to_file_url`] for a `file://` URL, and anything else as it is.
+fn path_from_file_url(value: &str, windows: bool) -> PathBuf {
+    let Some(url) = value.strip_prefix("file://") else {
+        return PathBuf::from(value);
+    };
+    let mut bytes = Vec::with_capacity(url.len());
+    let mut rest = url.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let escaped = match tail {
+            [high, low, ..] if *first == b'%' => std::str::from_utf8(&[*high, *low])
+                .ok()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok()),
+            _ => None,
+        };
+        bytes.push(escaped.unwrap_or(*first));
+        rest = if escaped.is_some() { &tail[2..] } else { tail };
+    }
+    let path = String::from_utf8_lossy(&bytes).into_owned();
+    match path.strip_prefix('/') {
+        // `/C:/a/b` is a drive; anything else on Windows is `server/share/...`.
+        Some(drive) if windows => PathBuf::from(drive),
+        None if windows => PathBuf::from(format!("//{path}")),
+        _ => PathBuf::from(path),
+    }
+}
+
 fn file_url(path: &str, windows: bool, escape: bool) -> String {
     let encode = |p: &str| {
         if escape {
@@ -3559,15 +3496,6 @@ impl PreloadInjection {
             .as_deref()
             .map(|path| format!("--require={}", node_options_token(path)))
     }
-
-    /// Every token nub writes for this injection: the sidecar's `--require`, when
-    /// there is one, then [`Self::node_options_token`].
-    pub fn node_options_tokens(&self) -> Vec<String> {
-        self.sidecar_token()
-            .into_iter()
-            .chain(std::iter::once(self.node_options_token()))
-            .collect()
-    }
 }
 
 /// Quote a value for safe embedding in NODE_OPTIONS. Node's NODE_OPTIONS
@@ -3584,9 +3512,8 @@ impl PreloadInjection {
 /// escaped; anything else is returned bare, which tokenizes identically while
 /// keeping NODE_OPTIONS readable and argv-like.
 ///
-/// Use this for EVERY value-bearing flag nub writes into NODE_OPTIONS
-/// (`--test-coverage-exclude=`, the preload `--require=`/`--import=` token,
-/// PnP `--require=`).
+/// Use this for EVERY value-bearing flag nub writes into NODE_OPTIONS (the preload
+/// `--require=`/`--import=` token, PnP `--require=`).
 pub fn node_options_token(value: &str) -> String {
     if value.is_empty() || value.chars().any(char::is_whitespace) || value.contains('"') {
         let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
@@ -3644,16 +3571,19 @@ fn is_nub_preload_entry(value: &str) -> bool {
         "preload.mjs" | "preload.cjs" | THREADPOOL_SNAPSHOT_SIDECAR => {
             is_nub_runtime_dir(parent.rsplit('/').next().unwrap_or_default())
         }
-        // The chainer nub synthesizes into `<preload root>/node_modules/.nub/`, whose
-        // name carries a content hash when it holds tsconfig mapper registers. The
-        // runtime's `NUB_CHAIN_MARKER` matches the same `preload-chain.` prefix.
-        _ if file.starts_with("preload-chain.")
-            && (file.ends_with(".mjs") || file.ends_with(".cjs")) =>
-        {
-            parent.ends_with("/.nub")
-        }
-        _ => false,
+        _ => is_preload_chain(value),
     }
+}
+
+/// Whether a slash-normalized `--require` / `--import` value names a preload file nub
+/// generated, in a `node_modules/.nub/` directory: a chainer or a launch file. The
+/// runtime's `NUB_CHAIN_MARKER` matches the same `preload-chain.` prefix.
+fn is_preload_chain(value: &str) -> bool {
+    value.rsplit_once('/').is_some_and(|(parent, file)| {
+        parent.ends_with("/.nub")
+            && file.starts_with("preload-chain.")
+            && (file.ends_with(".mjs") || file.ends_with(".cjs"))
+    })
 }
 
 /// The directory name a nub preload sits in: the dev sidecar's plain `runtime`, or a
@@ -3663,9 +3593,10 @@ fn is_nub_preload_entry(value: &str) -> bool {
 /// carry a prerelease suffix with its own dashes — so the hex suffix is what carries
 /// the discrimination.
 fn is_nub_runtime_dir(dir: &str) -> bool {
-    if dir == "runtime" {
-        return true;
-    }
+    dir == "runtime" || is_runtime_cache_dir(dir)
+}
+
+fn is_runtime_cache_dir(dir: &str) -> bool {
     let Some(rest) = dir.strip_prefix("runtime-") else {
         return false;
     };
@@ -3677,6 +3608,182 @@ fn is_nub_runtime_dir(dir: &str) -> bool {
         && hash8
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// The first characters of a launch file's name, after which comes the hash of the token
+/// it stands in for ([`launch_file_stem`]) and then its body's.
+const LAUNCH_FILE_PREFIX: &str = "preload-chain.runtime-";
+
+/// Where generated preload files go: nub's cache, so a script that deletes `node_modules`
+/// (`npm ci`) takes no file a running process still loads in each child, and a read-only
+/// checkout works. In a `node_modules` of its own there, because Node keeps what is under
+/// one out of a coverage report.
+pub fn preload_chain_dir() -> Option<PathBuf> {
+    super::discovery::cache_dir().map(|cache| {
+        cache
+            .join("preload-chains")
+            .join("node_modules")
+            .join(".nub")
+    })
+}
+
+/// How a generated preload file records what it took out of `NODE_OPTIONS`: a JavaScript
+/// statement assigning a JSON array of options. [`folded_options`] reads it back.
+const FOLDED_RECORD: (&str, &str) = ("const folded = ", ";");
+
+/// The name, up to its body hash, of the file that stands in for Nub's own preload token
+/// `own` when the runtime has the user's preloads to load behind it.
+///
+/// A task runner that passes on only the variables it knows (Turborepo's strict mode)
+/// keeps `NODE_OPTIONS` and drops every `__NUB_*`. So what Nub folds out of
+/// `NODE_OPTIONS` has to be reachable from `NODE_OPTIONS`, and one `--require` per name
+/// is all a consumer that re-parses it leaves (vercel/next.js#96582). Nub's own token
+/// names a file that loads both.
+///
+/// The hash is of the token replaced, so the name alone says whose launch this is: a
+/// re-entrant one finds its own, and another tier's or version's is an ancestor's.
+pub fn launch_file_stem(own: &PreloadInjection) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    own.node_options_token().hash(&mut hasher);
+    format!("{LAUNCH_FILE_PREFIX}{:016x}", hasher.finish())
+}
+
+/// The statement a generated preload file records `options` with.
+pub fn folded_record(options: &[String]) -> String {
+    let (open, close) = FOLDED_RECORD;
+    format!("{open}{}{close}\n", serde_json::json!(options))
+}
+
+/// The options the generated preload file named by `value` (a path or a `file://` URL)
+/// took out of `NODE_OPTIONS`. `None` for anything else, a file that is gone, and one an
+/// older Nub wrote, which has no record.
+fn folded_options(value: &str) -> Option<Vec<String>> {
+    if !is_preload_chain(&value.replace('\\', "/")) {
+        return None;
+    }
+    let body = fs::read_to_string(preload_value_path(value)).ok()?;
+    let (open, close) = FOLDED_RECORD;
+    let record = body
+        .lines()
+        .find_map(|line| line.strip_prefix(open)?.strip_suffix(close))?;
+    serde_json::from_str(record).ok()
+}
+
+/// An inherited `NODE_OPTIONS` as it was before an ancestor Nub added to it, for a launch
+/// that is about to add its own: without that Nub's preload and threadpool sidecar, and
+/// with each preload it folded away back as a flag.
+///
+/// A nested `nub` does this before anything else
+/// ([`restore_fresh_invocation_environment`]). A bare `node` on the other tier needs it
+/// at its launch, where [`is_reentrant`] looks only for the token this launch would add.
+/// One process must not load both tiers' preloads: `preload.cjs` leaves a lazy `Worker`
+/// getter that `preload.mjs`'s polyfill trips over while it is itself loading
+/// (ERR_REQUIRE_CYCLE_MODULE, exit 1).
+///
+/// What it takes out does not come back, so this is stricter than
+/// [`is_nub_preload_entry`]: a plain `runtime` directory counts only when it is
+/// `own_preload`'s, because a user can keep a `runtime/preload.cjs` of their own.
+pub fn without_ancestor_preloads(value: &str, own_preload: &str) -> String {
+    let parent = |path: &str| path.rsplit_once('/').map(|(dir, _)| dir.to_string());
+    let own_dirs = [
+        parent(&own_preload.replace('\\', "/")),
+        parent(&path_to_file_url(own_preload, cfg!(windows))),
+    ];
+    let is_runtime = |value: &str| {
+        let value = value.replace('\\', "/");
+        let Some((dir, file)) = value.rsplit_once('/') else {
+            return false;
+        };
+        matches!(
+            file,
+            "preload.mjs" | "preload.cjs" | THREADPOOL_SNAPSHOT_SIDECAR
+        ) && (is_runtime_cache_dir(dir.rsplit('/').next().unwrap_or_default())
+            || own_dirs.iter().flatten().any(|own| own == dir))
+    };
+    let before_nub = |value: &str| {
+        if is_runtime(value) {
+            Some(Vec::new())
+        } else {
+            folded_options(value)
+        }
+    };
+    replace_preload_options(value, |_, value| before_nub(value))
+        .unwrap_or_else(|| value.to_string())
+}
+
+/// Whether a `NODE_OPTIONS` loads a preload of any Nub's, going by its path alone.
+fn names_nub_preload(value: &str) -> bool {
+    replace_preload_options(value, |_, value| {
+        is_nub_preload_entry(&value.replace('\\', "/")).then(Vec::new)
+    })
+    .is_some()
+}
+
+/// `value` with each preload option `replace` answers for swapped for what it returns, or
+/// `None` when that changes nothing. `replace` gets the flag and its value.
+fn replace_preload_options(
+    value: &str,
+    mut replace: impl FnMut(&str, &str) -> Option<Vec<String>>,
+) -> Option<String> {
+    let tokens = parse_node_options(value).ok()?;
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut changed = false;
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        let (flag, inline) = match token.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (token.as_str(), None),
+        };
+        if matches!(flag, "--require" | "-r" | "--import")
+            && let Some(with) = inline
+                .or_else(|| tokens.peek().map(String::as_str))
+                .and_then(|value| replace(flag, value))
+        {
+            if inline.is_none() {
+                tokens.next();
+            }
+            changed = true;
+            out.extend(with);
+            continue;
+        }
+        out.push(token);
+    }
+    changed.then(|| {
+        out.iter()
+            .map(|token| node_option_token(token))
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
+/// Nub's own token for a launch, quoted, ahead of the rest of its options: the launch
+/// file among `options` when there is one, else `own`'s plain token.
+pub fn own_token_first(own: Option<&PreloadInjection>, options: &[String]) -> Vec<String> {
+    let (launch, rest): (Vec<&String>, Vec<&String>) =
+        options.iter().partition(|option| is_launch_option(option));
+    let own = match launch.first() {
+        Some(option) => Some(node_option_token(option)),
+        None => own.map(PreloadInjection::node_options_token),
+    };
+    own.into_iter()
+        .chain(rest.into_iter().map(|option| node_option_token(option)))
+        .collect()
+}
+
+/// Whether an option loads a launch file ([`launch_file_stem`]).
+fn is_launch_option(option: &str) -> bool {
+    option
+        .split_once('=')
+        .is_some_and(|(_, value)| is_launch_file(&value.replace('\\', "/")))
+}
+
+fn is_launch_file(value: &str) -> bool {
+    is_preload_chain(value)
+        && value
+            .rsplit('/')
+            .next()
+            .is_some_and(|file| file.starts_with(LAUNCH_FILE_PREFIX))
 }
 
 /// Preload entries carried by an INHERITED `NODE_OPTIONS`, split out so nub can fold
@@ -3764,64 +3871,57 @@ pub fn split_inherited_preloads(value: &str) -> (String, Vec<String>, Vec<String
     )
 }
 
-/// The `NODE_OPTIONS` for a re-entrant launch whose chainer differs from the inherited
-/// one (its entry brought tsconfig mappers, say), or `None` to leave the inherited
-/// value alone. Chainers are named for their content, so a different one has a
+/// The `NODE_OPTIONS` for a re-entrant launch whose preload files differ from the
+/// inherited ones (its entry brought tsconfig mappers, say), or `None` to leave the
+/// inherited value alone. The files are named for their content, so a different one has a
 /// different name.
 ///
-/// A re-entrant launch otherwise keeps `NODE_OPTIONS` as it is, so a new chainer has to
-/// take the old one's place here or an ordinary spawned grandchild never sees it. It
-/// must REPLACE rather than sit beside the old one: the new chainer holds the whole
-/// effective set in order, and a preload the old one registered first would then be a
-/// module-cache hit, leaving a new mapper above an explicit `preload` entry. Argv was
-/// no alternative, since `spawn` inherits the environment and not `execArgv`. Entries
-/// folded out of the inherited value are in the new chainer too, so they go as well.
-fn reentrant_node_options(existing: Option<&str>, runtime_options: &[String]) -> Option<String> {
-    let chain = runtime_options
+/// A re-entrant launch otherwise keeps `NODE_OPTIONS` as it is, so a new file has to take
+/// the old one's place here or an ordinary spawned grandchild never sees it. It must
+/// REPLACE rather than sit beside the old one: the new files hold the whole effective set
+/// in order, and a preload the old one registered first would then be a module-cache hit,
+/// leaving a new mapper above an explicit `preload` entry. Argv was no alternative, since
+/// `spawn` inherits the environment and not `execArgv`. Entries folded out of the
+/// inherited value are in the new files too, so they go as well.
+fn reentrant_node_options(
+    existing: Option<&str>,
+    runtime_options: &[String],
+    own: &PreloadInjection,
+) -> Option<String> {
+    let launch = runtime_options
         .iter()
-        .find(|token| {
-            token
-                .strip_prefix("--import=")
-                .is_some_and(|value| is_nub_preload_entry(&value.replace('\\', "/")))
-        })?
-        .clone();
-    let (rest, _, _) = split_inherited_preloads(existing?);
-    let tokens = parse_node_options(&rest).ok()?;
-    if tokens.contains(&chain) {
+        .find(|option| is_launch_option(option));
+    let chain = runtime_options.iter().find(|option| {
+        option
+            .strip_prefix("--import=")
+            .is_some_and(|value| is_preload_chain(&value.replace('\\', "/")))
+            && !is_launch_option(option)
+    });
+    if launch.is_none() && chain.is_none() {
         return None;
     }
-    let mut out: Vec<String> = Vec::with_capacity(tokens.len() + 1);
-    let mut placed = false;
-    let mut tokens = tokens.into_iter().peekable();
-    while let Some(token) = tokens.next() {
-        let is_chain = |value: &str| {
-            let value = value.replace('\\', "/");
-            is_nub_preload_entry(&value) && value.ends_with(".mjs")
-        };
-        let inherited_chain = match token.strip_prefix("--import=") {
-            Some(value) => is_chain(value),
-            None if token == "--import" && tokens.peek().is_some_and(|v| is_chain(v)) => {
-                tokens.next();
-                true
-            }
-            None => false,
-        };
-        if !inherited_chain {
-            out.push(token);
-        } else if !placed {
-            out.push(chain.clone());
-            placed = true;
+    let own_value = own.value.replace('\\', "/");
+    let own = launch
+        .cloned()
+        .unwrap_or_else(|| format!("{}={}", own.flag, own.value));
+    let (rest, _, _) = split_inherited_preloads(existing?);
+    let mut own = Some(own);
+    let mut unplaced = chain;
+    let mut out = replace_preload_options(&rest, |flag, value| {
+        let value = value.replace('\\', "/");
+        if value == own_value || is_launch_file(&value) {
+            Some(own.take().into_iter().collect())
+        } else if flag == "--import" && is_preload_chain(&value) {
+            chain.map(|_| unplaced.take().into_iter().cloned().collect())
+        } else {
+            None
         }
+    })?;
+    if let Some(chain) = unplaced {
+        out.push(' ');
+        out.push_str(&node_option_token(chain));
     }
-    if !placed {
-        out.push(chain);
-    }
-    Some(
-        out.iter()
-            .map(|token| node_option_token(token))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    (parse_node_options(&out).ok()? != parse_node_options(&rest).ok()?).then_some(out)
 }
 
 /// `NODE_OPTIONS` read the way Node's `ParseNodeOptionsEnvVar` reads it: only a space
@@ -4503,6 +4603,14 @@ mod tests {
     #[test]
     fn a_reentrant_launch_replaces_the_chainer_only_when_it_changes() {
         let ours = "--require=/nub/runtime/preload.cjs";
+        let own = PreloadInjection {
+            flag: "--require",
+            value: "/nub/runtime/preload.cjs".into(),
+            sidecar: None,
+        };
+        let reentrant_node_options = |existing: Option<&str>, options: &[String]| {
+            super::reentrant_node_options(existing, options, &own)
+        };
         let hashed = "--import=file:///p/node_modules/.nub/preload-chain.aaaa.mjs";
         let new = "--import=file:///p/node_modules/.nub/preload-chain.bbbb.mjs";
         // The one name older releases gave every chainer without mappers.
@@ -4540,6 +4648,25 @@ mod tests {
             None
         );
 
+        // A launch file stands where nub's own token was, and gives the place back.
+        let launch = format!("--require=/c/.nub/{}.cccc.cjs", launch_file_stem(&own));
+        assert_eq!(
+            reentrant_node_options(Some(&format!("{ours} --title=x")), &options(&launch))
+                .as_deref(),
+            Some(format!("{launch} --title=x").as_str())
+        );
+        assert_eq!(
+            reentrant_node_options(Some(&format!("{launch} {hashed}")), &options(new)).as_deref(),
+            Some(format!("{ours} {new}").as_str())
+        );
+        assert!(is_reentrant(Some(&launch), &own) && is_reentrant(Some(ours), &own));
+        let other_tier = PreloadInjection {
+            flag: "--import",
+            value: "file:///nub/runtime/preload.mjs".into(),
+            sidecar: None,
+        };
+        assert!(!is_reentrant(Some(&launch), &other_tier));
+
         // A space in the project's path: quoted once, as one token.
         let spaced = "--import=file:///sp ace/node_modules/.nub/preload-chain.bbbb.mjs";
         assert_eq!(
@@ -4571,11 +4698,134 @@ mod tests {
         assert!(requires.is_empty(), "{requires:?}");
 
         assert_eq!(
-            reentrant_node_options(Some(&inherited), &[chain("97573208cbce4ee3")]),
+            reentrant_node_options(
+                Some(&inherited),
+                &[chain("97573208cbce4ee3")],
+                &PreloadInjection {
+                    flag: "--require",
+                    value: r"D:\a\nub\nub\runtime\preload.cjs".into(),
+                    sidecar: None,
+                }
+            ),
             Some(format!(
                 r"--require=D:\a\nub\nub\runtime\preload.cjs --conditions=nub {}",
                 chain("97573208cbce4ee3")
             ))
+        );
+    }
+
+    /// A launch about to add its own preload drops the one an ancestor left: either
+    /// tier's from this Nub, or any from another version, and nothing of the user's.
+    #[test]
+    fn an_ancestors_preload_is_dropped_and_the_users_kept() {
+        // Absolute on the platform running this, as every real preload path is: the
+        // matching file URL is built the platform's way.
+        let (root, url) = if cfg!(windows) {
+            ("C:/src/nub", "file:///C:/src/nub")
+        } else {
+            ("/src/nub", "file:///src/nub")
+        };
+        let own = format!("{root}/runtime/preload.mjs");
+        let shipped = "/c/nub/runtime-0.9.7-0123abcd";
+        for (inherited, kept) in [
+            (
+                format!("--require={root}/runtime/preload.cjs --title=x"),
+                "--title=x",
+            ),
+            (
+                format!(
+                    "--require={root}/runtime/threadpool-snapshot.cjs --import={url}/runtime/preload.mjs"
+                ),
+                "",
+            ),
+            (
+                format!("--require={shipped}/preload.cjs --conditions=nub"),
+                "--conditions=nub",
+            ),
+            (
+                format!("--import file://{shipped}/preload.mjs --title=x"),
+                "--title=x",
+            ),
+            // Not Nub's: another `runtime` directory, and a chainer, whose entries are
+            // the user's.
+            (
+                "--require=/app/runtime/preload.cjs".to_string(),
+                "--require=/app/runtime/preload.cjs",
+            ),
+            (
+                "--import=file:///app/node_modules/.nub/preload-chain.ab12.mjs".to_string(),
+                "--import=file:///app/node_modules/.nub/preload-chain.ab12.mjs",
+            ),
+        ] {
+            assert_eq!(
+                without_ancestor_preloads(&inherited, &own),
+                kept,
+                "{inherited}"
+            );
+        }
+    }
+
+    /// What nub folds away is on record in the file it leaves in `NODE_OPTIONS`, so the
+    /// next launch reads back the flags as they were, whichever launch wrote the file.
+    #[test]
+    fn folded_preloads_come_back_from_the_files_that_hold_them() {
+        let temp = env::temp_dir().join(format!("nub-folded-{}", std::process::id()));
+        // The characters a URL escapes, in the path the file is read from.
+        let dir = temp.join("a b#c%20").join(".nub");
+        fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, options: &[&str]| {
+            let options: Vec<String> = options.iter().map(|option| option.to_string()).collect();
+            let path = dir.join(name);
+            fs::write(&path, format!("// header\n{}", folded_record(&options))).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let launch = write(
+            "preload-chain.runtime-0123456789abcdef.aa.cjs",
+            &["--require=/agents/one two.cjs"],
+        );
+        let chain = write(
+            "preload-chain.imports-bb.mjs",
+            &["--import=file:///agents/three.mjs"],
+        );
+        let inherited = format!(
+            "--title=x --require={} --conditions=nub --import={} --no-warnings",
+            node_options_token(&launch),
+            node_options_token(&path_to_file_url(&chain, cfg!(windows))),
+        );
+        assert_eq!(
+            without_ancestor_preloads(&inherited, "/nub/runtime/preload.mjs"),
+            "--title=x --require=\"/agents/one two.cjs\" --conditions=nub \
+             --import=file:///agents/three.mjs --no-warnings"
+        );
+        assert!(names_nub_preload(&inherited));
+        assert!(!names_nub_preload("--require=/app/preload.cjs"));
+
+        // Gone, or written by a nub that kept no record: Node answers for the file.
+        fs::remove_file(&launch).unwrap();
+        fs::write(&chain, "await import(\"/agents/three.mjs\");\n").unwrap();
+        assert_eq!(
+            without_ancestor_preloads(&inherited, "/nub/runtime/preload.mjs"),
+            inherited
+        );
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
+    fn a_file_url_reads_back_as_the_path_it_was_made_from() {
+        for (path, windows) in [
+            ("/a b/c#d?e%20/\u{e9}.mjs", false),
+            (r"/odd\name", false),
+            ("C:/Users/me/a b.mjs", true),
+            ("//server/share/a.mjs", true),
+        ] {
+            assert_eq!(
+                path_from_file_url(&path_to_file_url(path, windows), windows),
+                PathBuf::from(path)
+            );
+        }
+        assert_eq!(
+            path_from_file_url("/plain%20", false),
+            PathBuf::from("/plain%20")
         );
     }
 
@@ -5045,8 +5295,9 @@ mod tests {
         // stray signal after the script exits can't kill a reused pid.
         let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         ctrl_c::reset();
-        let status = status_forwarding_signals(Command::new("sh").arg("-c").arg("exit 7"))
-            .expect("spawn sh");
+        let status =
+            status_forwarding_signals(Command::new("sh").arg("-c").arg("exit 7"), Reach::Tree)
+                .expect("spawn sh");
         assert_eq!(
             exit_code_from_status(&status),
             7,
@@ -6780,103 +7031,6 @@ mod tests {
     }
 
     #[test]
-    fn coverage_exclude_targets_absolute_runtime_dir_only_when_coverage_active() {
-        let preload = "/opt/nub/runtime/preload.mjs";
-        let runtime = "--test-coverage-exclude=/opt/nub/runtime/**";
-        let default = format!("--test-coverage-exclude={NODE_DEFAULT_COVERAGE_EXCLUDE}");
-        // 26.7 has Node's own default exclusion; 22.15 has the FLAG but no default.
-        let modern = NodeVersion::new(26, 7, 0);
-        let no_default = NodeVersion::new(22, 15, 0);
-
-        // No coverage flag anywhere → no exclude injected.
-        assert!(coverage_exclude_globs(&modern, &[], None, Some(preload)).is_empty());
-
-        // Coverage via argv → exclude keyed to the ABSOLUTE runtime dir (the
-        // preload's parent), with a trailing `/**` — not a broad `**/runtime/**` —
-        // PLUS Node's default test-file pattern, which the runtime exclude would
-        // otherwise disable.
-        let argv = vec![
-            "--test".to_string(),
-            "--experimental-test-coverage".to_string(),
-        ];
-        assert_eq!(
-            coverage_exclude_globs(&modern, &argv, None, Some(preload)),
-            vec![runtime.to_string(), default.clone()],
-        );
-
-        // Coverage via NODE_OPTIONS is detected the same way.
-        assert_eq!(
-            coverage_exclude_globs(
-                &modern,
-                &[],
-                Some("--experimental-test-coverage"),
-                Some(preload)
-            ),
-            vec![runtime.to_string(), default.clone()],
-        );
-
-        // On a Node with no default exclusion of its own, re-stating the pattern
-        // would EXCLUDE test files stock node reports — the parity break in the
-        // opposite direction. Only the runtime exclude goes out there.
-        assert_eq!(
-            coverage_exclude_globs(&no_default, &argv, None, Some(preload)),
-            vec![runtime.to_string()],
-        );
-
-        // A user exclude turns Node's default off for stock node too, so nub must
-        // not re-add it — on either channel.
-        let mut user_argv = argv.clone();
-        user_argv.push("--test-coverage-exclude=dist/**".to_string());
-        assert_eq!(
-            coverage_exclude_globs(&modern, &user_argv, None, Some(preload)),
-            vec![runtime.to_string()],
-        );
-        assert_eq!(
-            coverage_exclude_globs(
-                &modern,
-                &argv,
-                Some("--test-coverage-exclude=dist/**"),
-                Some(preload)
-            ),
-            vec![runtime.to_string()],
-        );
-
-        // An ancestor nub's NODE_OPTIONS carries the SAME runtime exclude this
-        // process injects, with no matching preload token beside it (re-quoted in
-        // transit, or a different tier's preload). That token is nub's own, not a
-        // user exclude, so the default is still restated; the quoted form
-        // node_options_token emits for a spacey path counts the same.
-        assert_eq!(
-            coverage_exclude_globs(&modern, &argv, Some(runtime), Some(preload)),
-            vec![runtime.to_string(), default.clone()],
-        );
-        let spacey = "/opt/my nub/runtime/preload.mjs";
-        let spacey_runtime = "--test-coverage-exclude=/opt/my nub/runtime/**";
-        let spacey_opts = format!(
-            "--require=x --test-coverage-exclude={}",
-            node_options_token("/opt/my nub/runtime/**")
-        );
-        assert_eq!(
-            coverage_exclude_globs(&modern, &argv, Some(&spacey_opts), Some(spacey)),
-            vec![spacey_runtime.to_string(), default.clone()],
-        );
-        // …and after an intermediate re-emit that quotes the WHOLE token (the
-        // passthrough in split_inherited_preloads, or a tool re-parsing
-        // NODE_OPTIONS), where the quotes move to the front of the token.
-        let requoted = format!(
-            "--require=x {}",
-            node_options_token("--test-coverage-exclude=/opt/my nub/runtime/**")
-        );
-        assert_eq!(
-            coverage_exclude_globs(&modern, &argv, Some(&requoted), Some(spacey)),
-            vec![spacey_runtime.to_string(), default.clone()],
-        );
-
-        // Coverage active but no resolvable preload → nothing to exclude.
-        assert!(coverage_exclude_globs(&modern, &argv, None, None).is_empty());
-    }
-
-    #[test]
     fn compile_cache_coverage_gate_fires_on_every_coverage_channel() {
         // The compile-cache/coverage gate (Fix 3): nub must set up NO compile cache
         // when this run is collecting V8 coverage, because a warm cache collapses
@@ -6902,10 +7056,7 @@ mod tests {
             Some(r#"--no-warnings "--experimental-test-coverage""#),
             None
         ));
-        // (3) Coverage via NODE_V8_COVERAGE env (no flag anywhere) — the channel
-        //     coverage_active (R9 exclude-glob) does NOT cover, but the cache gate
-        //     must, since `NODE_V8_COVERAGE=<dir> node app.js` collects coverage
-        //     with no flag.
+        // (3) Coverage via NODE_V8_COVERAGE env, which collects it with no flag.
         assert!(coverage_active_for_cache(
             &plain_argv,
             None,
@@ -7137,15 +7288,8 @@ mod tests {
         // stays the preload's token alone.
         let compat_linux = preload_injection_for(mjs, &NodeVersion::new(20, 11, 0), false, true);
         assert_eq!(
-            compat_linux.sidecar.as_deref(),
-            Some("/opt/nub/runtime/threadpool-snapshot.cjs")
-        );
-        assert_eq!(
-            compat_linux.node_options_tokens(),
-            vec![
-                "--require=/opt/nub/runtime/threadpool-snapshot.cjs",
-                "--import=file:///opt/nub/runtime/preload.mjs"
-            ]
+            compat_linux.sidecar_token().as_deref(),
+            Some("--require=/opt/nub/runtime/threadpool-snapshot.cjs")
         );
         assert_eq!(
             compat_linux.node_options_token(),
@@ -7153,10 +7297,6 @@ mod tests {
         );
         let fast_linux = preload_injection_for(mjs, &NodeVersion::new(22, 15, 0), false, true);
         assert!(fast_linux.sidecar.is_none());
-        assert_eq!(
-            fast_linux.node_options_tokens(),
-            vec![fast_linux.node_options_token()]
-        );
         assert!(fast.sidecar.is_none(), "no sidecar on the fast tier");
 
         // A clearly-fast version too (24.x).

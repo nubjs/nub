@@ -147,3 +147,4 @@ const primordials = {
 // PromiseResolve/Reject remain unbound for spec algorithms with a dynamic
 // constructor receiver. Call them with ReflectApply, not Function#call.
 module.exports = Object.freeze(primordials);
+//# sourceURL=nub-runtime/primordials.cjs

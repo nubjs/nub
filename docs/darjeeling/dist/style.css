@@ -27,11 +27,16 @@
    collapsibles, code that never scrolls sideways and one cursor per kind of thing. */
 
 @source './';
+/* The dev-mode comments overlay and its CLI never reach a built page, so no word in them may become a
+   class in a site's production CSS. */
+@source not './comments';
+@source not './comments-cli.js';
 
 :root {
   /* The brand colour, used for washes and rules; `--color-fd-primary` is the accent where it
      carries text, so a light theme can darken it for contrast on white. */
   --dk-accent: hsl(46, 97%, 52%);
+  --dk-warn: #b45309;
   /* Inline code, the table of contents' code chips and code in a summary are a wash of this colour,
      the text's own grey, not of the accent: on the accent's 13% wash, inline code was hard to read:
      a murky olive
@@ -57,6 +62,20 @@
   --dk-popover-shadow: 0 8px 24px -8px rgb(15 23 42 / 0.18);
   /* The one column of prose, headings, code, tab groups and tables ("The reading measure"). */
   --dk-column: 40rem;
+  /* Architectural drafting-plate surfaces and 6px corner-bracket marks (`currentColor`). */
+  --dk-plate: color-mix(in oklab, var(--color-fd-foreground) 3%, var(--color-fd-background));
+  --dk-plate-bar: color-mix(in oklab, var(--color-fd-foreground) 5.5%, var(--color-fd-background));
+  --dk-tick: var(--color-fd-muted-foreground);
+  --dk-tick-hover: color-mix(in oklab, var(--dk-accent) 82%, var(--color-fd-primary));
+  --dk-corner-marks:
+    linear-gradient(currentColor, currentColor) 0 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 0 / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 0 100% / 1.5px 6px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 6px 1.5px no-repeat,
+    linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
   /* Terminal transcripts: dimmed default output, SGR 2 faint text, and quieter `$ ` / `> ` prompt,
      keeping contrast on the card while staying clearly distinct at each step. */
   --dk-term-out: hsl(0, 0%, 42%);
@@ -66,6 +85,10 @@
 }
 
 .dark {
+  --dk-warn: #e0a040;
+  --dk-plate: color-mix(in oklab, black 35%, var(--color-fd-background));
+  --dk-plate-bar: color-mix(in oklab, var(--color-fd-foreground) 3.5%, var(--dk-plate));
+  --dk-tick-hover: var(--dk-accent);
   --dk-popover-shadow: 0 8px 24px -8px rgb(0 0 0 / 0.6);
   --dk-term-out: hsl(0, 0%, 58%);
   --dk-term-out-dim: hsl(0, 0%, 40%);
@@ -446,10 +469,14 @@ html .prose {
 
 /* A quick fade: Fumadocs' 300ms one trails the popup. Every name that has a popup keeps its dotted
    rule, not only while the pointer is over the block, so a reader sees which names can be hovered
-   (Motherload's docs do the same). Its cursor is the code's text cursor (Cursors, at the end). */
+   (Motherload's docs do the same). Its cursor is the code's text cursor (Cursors, at the end).
+   The token is a button, which lays out as an inline block whatever its `display`, so its 1px rule
+   made every line holding one 1px taller than the rest (23.1px against 22.1px), so a block given
+   `maxLines` scrolled early; the negative margin takes the rule back out of the line's height. */
 .twoslash .twoslash-hover {
   transition: border-color 80ms;
   border-bottom-color: color-mix(in oklab, currentColor var(--dk-hover-rule), transparent);
+  margin-bottom: -1px;
 }
 
 /* The open token's rule is 2px, drawn as its 1px border plus a 1px shadow under it: a thicker
@@ -627,7 +654,7 @@ figure.shiki code > :is(.twoslash-query-line, .dk-error-line) + .line:last-child
   margin-block: 4px;
   padding: 4px;
   border: 1px solid var(--color-fd-border);
-  border-radius: 4px;
+  border-radius: 0;
   box-shadow: rgba(0, 0, 0, 0.08) 0px 1px 4px;
   font-size: 0.8rem;
   line-height: 1em;
@@ -721,8 +748,8 @@ code {
    `--shiki-*` foreground so they inherit `--dk-term-out`, while ANSI-colored or grammar-colored
    spans override `--shiki-light` / `--shiki-dark` inline and stay vivid in both themes. */
 .shiki:not(.not-darjeeling-codeblock *) code .dk-prompt {
-  user-select: none;
   -webkit-user-select: none;
+  user-select: none;
   color: var(--dk-term-prompt);
   --shiki-light: var(--dk-term-prompt);
   --shiki-dark: var(--dk-term-prompt);
@@ -750,35 +777,110 @@ code {
   text-decoration-color: currentColor;
 }
 
+/* ── Standalone fenced code blocks, `<Tabs>` & code-tab plates ───────────────
+   Non-clickable code and tab plates carry sharp 0px hairlines, recessed plate surfaces, and steady
+   neutral 6px L-corner brackets (opacity 0.72) that stay neutral on hover. Blocks nested inside
+   code-tab groups, tabbed `<Tabs>` / `<VariantTabs>`, Twoslash popovers/queries, or `.dk-plain-code`
+   containers stay flat with no extra seam ticks; `<VariantTabs follow>` (`.dk-variant-follow`) has
+   no outer card, so its blocks keep their own standalone corner brackets. */
+#nd-page figure.shiki:not(.dk-code-tabs figure.shiki, .dk-tabs:not(.dk-variant-follow) figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki) {
+  position: relative;
+  border-radius: 0;
+  border-color: var(--color-fd-border);
+  background: var(--dk-plate);
+  box-shadow: none;
+  overflow: visible;
+}
+
+#nd-page figure.shiki:not(.dk-code-tabs figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki) > div:first-child:not([role='region']) {
+  background: var(--dk-plate-bar);
+  border-radius: 0;
+}
+
+#nd-page figure.shiki:not(.dk-code-tabs figure.shiki, .dk-tabs:not(.dk-variant-follow) figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki)::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 3;
+  color: var(--dk-tick);
+  opacity: 0.72;
+  background: var(--dk-corner-marks);
+}
+
+#nd-page .dk-code-tabs,
+#nd-page .dk-tabs:not(.dk-variant-follow) {
+  position: relative;
+  border-radius: 0;
+  border-color: var(--color-fd-border);
+  background: var(--dk-plate);
+  overflow: visible;
+}
+
+#nd-page .dk-code-tabs::before,
+#nd-page .dk-tabs:not(.dk-variant-follow)::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 3;
+  color: var(--dk-tick);
+  opacity: 0.72;
+  background: var(--dk-corner-marks);
+}
+
+#nd-page .dk-tabs:not(.dk-variant-follow) > [role='tablist'] {
+  background: var(--dk-plate-bar);
+  border-bottom: 1px solid var(--color-fd-border);
+  border-radius: 0;
+}
+
+#nd-page .dk-code-tabs figure.shiki,
+#nd-page .dk-tabs:not(.dk-variant-follow) figure.shiki {
+  border-radius: 0;
+  background: var(--dk-plate);
+  box-shadow: none;
+}
+
+#nd-page .dk-code-copy {
+  border-radius: 0;
+}
+
 /* ── Code tabs ───────────────────────────────────────────────────────────────
    A group of tabs whose blocks share a file name (Reylo's examples: one SQL
    file in Postgres, MySQL and SQLite). The name stands at the right end of the
    strip, in mono, quieter than the tabs, with a file glyph, so the group has
    one bar: which variant on the left, which file on the right
-   (components/code-tabs.tsx). */
-/* The tabs fill the strip's height, so the active tab's rule, which Fumadocs pins to the tab's
-   foot, sits on the strip's lower edge; the file name and the switch, taller than a tab, are what
-   set that height and stay centred in it. With the strip's items centred instead, every tab ended
-   2.5px short of the edge and its rule floated above it. */
-.dk-code-tabs [role='tablist'] {
-  align-items: stretch;
+   (components/code-tabs.tsx). Selected tabs use the light accent wash and primary text
+   (`--dk-switch-on` / `--color-fd-primary`) with hard 0px corners and no bottom underline. */
+.dk-code-tabs > [role='tablist'] {
+  align-items: center;
+  gap: 2px;
+  padding-block: 4px;
+  background: var(--dk-plate-bar);
+  border-radius: 0;
 }
 
 .dk-code-tabs [role='tablist'] > :not([role='tab']) {
   align-self: center;
 }
 
-/* A tab's label sat 0.36px high in its tab, in code tabs and in Fumadocs' `<Tabs>` alike
-   (ink-align.mjs, 2026-11-20): the padding moves it down by that much, and the tab, with the
-   active tab's rule at its foot, stays where it is. */
 .dk-code-tabs [role='tablist'] > [role='tab'] {
+  border-radius: 0;
   padding-block: calc(0.375rem + 0.2px) calc(0.375rem - 0.2px);
 }
 
+.dk-code-tabs > [role='tablist'] > [role='tab'][data-state='active'],
+#nd-page [role='tablist']:not(.dk-variant-switch [role='tablist']) > [role='tab'][data-state='active'] {
+  background: var(--dk-switch-on);
+  color: var(--color-fd-primary);
+  border-radius: 0;
+}
+
 #nd-page [role='tablist']:not(.dk-code-tabs [role='tablist'], .dk-variant-switch [role='tablist']) > [role='tab'] {
-  /* Text snaps to whole pixels, so a fraction of padding moved nothing: a line a pixel taller,
-     and a pixel less padding under it, centres the label half a pixel lower at the same height. */
-  padding-block: 0.5rem calc(0.5rem - 1px);
+  border-radius: 0;
+  padding-inline: 0.5rem;
+  padding-block: 0.375rem calc(0.375rem - 1px);
   line-height: calc(1.25rem + 1px);
 }
 
@@ -791,10 +893,8 @@ code {
 }
 
 /* A strip of seven tabs or more stays on one line in the 40rem column: its labels are 11px and 5px
-   a side, in place of 12px and 8px, the active tab's rule keeps to its label, and the strip starts
-   11px in, so the first label still lines up with the code under it, and ends 4px in. Of the
-   strip's 623px, Motherload's hero (main.ts and its seven files) takes 588px, where it needed
-   682px of 622px, and Reylo's nine SQLite drivers 611px. On a phone such a strip still wraps. */
+   a side, in place of 12px and 8px, and the strip starts 11px in, so the first label still lines up
+   with the code under it, and ends 4px in. On a phone such a strip still wraps. */
 #nd-page [role='tablist']:has(> [role='tab']:nth-child(7)) {
   padding-inline: 0.6875rem 0.25rem;
 }
@@ -802,10 +902,6 @@ code {
 #nd-page [role='tablist']:has(> [role='tab']:nth-child(7)) > [role='tab'] {
   font-size: 0.6875rem;
   padding-inline: 0.3125rem;
-}
-
-#nd-page [role='tablist']:has(> [role='tab']:nth-child(7)) > [role='tab'] > div {
-  inset-inline: 0.3125rem;
 }
 
 .dk-code-tabs-file {
@@ -852,7 +948,7 @@ code {
   gap: 1px;
   padding: 2px;
   border: 1px solid var(--color-fd-border);
-  border-radius: 7px;
+  border-radius: 0;
 }
 
 #nd-page .dk-variant-switch [role='tab'] {
@@ -861,7 +957,7 @@ code {
   font-weight: 500;
   line-height: 1;
   padding: 4px 7px;
-  border-radius: 5px;
+  border-radius: 0;
   color: var(--color-fd-muted-foreground);
   background: transparent;
   white-space: nowrap;
@@ -1059,48 +1155,54 @@ code {
 
 
 /* ── <Callout> (components/callout.tsx) ──────────────────────────────────────
-   A flat card like a code block's frame, with no shadow: a header bar, ruled off like a titled
-   code block's and a shade darker, holds the amber icon and the label; the text below is an aside,
-   14px beside the body's 16px and halfway from the body's colour to the quiet grey, its links in
-   the same colour and its code as much smaller as its text: 12px, where the page's is 13px. A code
-   block inside sits on the page's colour, so it reads as a block within the card. */
+   Option A — Quiet Inline Surface: one flat, single-surface frame with no split header bar and no
+   curved left accent stripe, so notes read as calm asides quieter than prose and code blocks.
+   Warnings use semantic amber (`--dk-warn`) on the icon and a whisper-tinted border; info notes
+   stay neutral. Body text sits at 13.5px muted, with inline code at 12px. */
 
 #nd-page .dk-callout {
-  margin-block: 1.5rem;
+  margin-block: 1.35rem;
+  padding: 0.875rem 1.0625rem 0.9375rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 12px;
-  background: var(--color-fd-card);
-  overflow: hidden;
+  border-radius: 0;
+  background: color-mix(in oklab, var(--color-fd-card) 78%, var(--color-fd-background));
+}
+
+#nd-page .dk-callout[data-type='warning'] {
+  border-color: color-mix(in oklab, var(--dk-warn) 26%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--dk-warn) 3%, var(--color-fd-card));
 }
 
 #nd-page .dk-callout-head {
   display: flex;
   align-items: center;
-  gap: 9px;
-  min-height: 2.375rem;
-  padding: 6px 18px;
-  border-bottom: 1px solid var(--color-fd-border);
-  background: color-mix(in oklab, var(--color-fd-foreground) 4%, var(--color-fd-card));
-  font-size: 0.90625rem;
+  gap: 0.45rem;
+  margin-bottom: 0.375rem;
+  font-size: 0.8125rem;
   font-weight: 600;
-  line-height: 1.5;
+  line-height: 1.125rem;
+  letter-spacing: -0.005em;
   color: var(--color-fd-headings);
 }
 
 #nd-page .dk-callout-head svg {
   flex: none;
-  width: 18px;
-  height: 18px;
-  color: var(--dk-accent);
+  width: 14px;
+  height: 14px;
+  transform: translateY(-0.5px);
+  color: var(--color-fd-muted-foreground);
+}
+
+#nd-page .dk-callout[data-type='warning'] .dk-callout-head svg {
+  color: var(--dk-warn);
 }
 
 #nd-page .dk-callout-body {
   --dk-callout-text: color-mix(in srgb, var(--dk-prose) 50%, var(--dk-quiet));
   --tw-prose-links: var(--dk-callout-text);
   --dk-code-size: 12px;
-  padding: 14px 20px 16px;
-  font-size: 0.875rem;
-  line-height: 1.75;
+  font-size: 0.84375rem;
+  line-height: 1.65;
   color: var(--dk-callout-text);
 }
 
@@ -1207,7 +1309,7 @@ code {
   gap: 0.4375rem;
   height: 2.125rem;
   padding: 0 0.875rem;
-  border-radius: 0.5rem;
+  border-radius: 0;
   background: var(--dk-accent);
   color: hsl(0 0% 6%);
   font-size: 0.875rem;
@@ -1393,7 +1495,7 @@ code {
 #nd-page .dk-accordions [data-dk-accordion-panel] > div {
   margin: 0 0 1rem;
   padding: 0.85rem 1rem;
-  border-radius: 0.6rem;
+  border-radius: 0;
   background: color-mix(in oklab, var(--color-fd-foreground) 4.5%, var(--color-fd-background));
 }
 /* Below md the margin is narrower than the icon: it joins the chevron at the right end. */
@@ -1785,7 +1887,7 @@ html #nd-page .prose table {
   width: 1.75rem;
   height: 1.75rem;
   border: 1px solid transparent;
-  border-radius: 0.375rem;
+  border-radius: 0;
   color: var(--color-fd-muted-foreground);
   background: transparent;
   cursor: pointer;
@@ -1833,10 +1935,14 @@ html #nd-page .prose table {
 #nd-page .dk-eyebrow {
   display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.45rem;
   margin-bottom: -0.25rem;
-  font-size: 0.875rem;
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.6875rem;
   font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
   color: var(--color-fd-primary);
 }
 
@@ -1851,6 +1957,8 @@ html #nd-page .prose table {
    The name scrolls with the pages, so the top padding is the scroller's own, and the name leaves past
    the window's edge rather than under a band of the column's padding. */
 .dk-pages-scroll {
+  --dk-pages-pad: 0.625rem;
+  --dk-pages-bar: 2px;
   flex: 1;
   min-height: 0;
   margin-inline-start: -0.75rem;
@@ -1868,20 +1976,24 @@ html #nd-page .prose table {
   height: 1.5rem;
   display: flex;
   align-items: center;
-  font-size: 0.6875rem;
+  /* Align label text with .dk-pages-item / .dk-pages-link text (inline padding + left accent bar). */
+  padding-inline: calc(var(--dk-pages-pad, 0.625rem) + var(--dk-pages-bar, 2px)) var(--dk-pages-pad, 0.625rem);
+  font-variant-caps: all-petite-caps;
+  font-size: 0.8125rem;
   font-weight: 500;
   letter-spacing: 0.07em;
-  text-transform: uppercase;
-  color: var(--color-fd-headings);
+  text-transform: none;
+  color: var(--color-fd-muted-foreground);
 }
 
 /* A label's 24px row sits 4px over its first entry, so the label reads as the group's own. */
 .dk-pages-label + .dk-pages-item,
-.dk-pages-label + .dk-pages-link {
+.dk-pages-label + .dk-pages-link,
+.dk-pages-label + .dk-pages-row {
   margin-top: 0.25rem;
 }
 
-/* The entries are the table of contents' size and spacing: 14.5px on a 20px line, 32px apart. */
+/* Crisp 0px sidebar rows with a 2px left accent bar on the active page. */
 .dk-pages-item,
 .dk-pages-link {
   position: relative;
@@ -1889,19 +2001,100 @@ html #nd-page .prose table {
   align-items: center;
   gap: 0.375rem;
   min-height: 2rem;
-  font-size: 0.90625rem;
+  padding-inline: var(--dk-pages-pad, 0.625rem);
+  border-radius: 0;
+  border-inline-start: var(--dk-pages-bar, 2px) solid transparent;
+  font-size: 0.875rem;
   line-height: 1.25rem;
   color: var(--color-fd-muted-foreground);
-  transition: color 120ms;
+  transition: color 120ms, background-color 120ms, border-color 120ms;
+}
+
+button.dk-pages-item {
+  width: 100%;
+  border: 0;
+  border-inline-start: var(--dk-pages-bar, 2px) solid transparent;
+  background: transparent;
+  text-align: start;
+  font-family: inherit;
+  cursor: pointer;
 }
 
 .dk-pages-item:hover,
 .dk-pages-link:hover {
   color: var(--color-fd-foreground);
+  background: color-mix(in oklab, var(--color-fd-foreground) 4.5%, transparent);
 }
 
 .dk-pages-item[aria-current='page'] {
+  font-weight: 500;
   color: var(--color-fd-headings);
+  border-inline-start-color: var(--dk-accent);
+  background: color-mix(in oklab, var(--dk-accent) 11%, transparent);
+}
+
+.dark .dk-pages-item[aria-current='page'] {
+  border-inline-start-color: var(--dk-accent);
+  background: color-mix(in oklab, var(--dk-accent) 13%, transparent);
+}
+
+/* A linked parent row pairs its navigating link with an independent chevron toggle button while
+   sharing one full-width hover and active wash. */
+.dk-pages-row {
+  display: flex;
+  align-items: stretch;
+  transition: background-color 120ms;
+}
+
+.dk-pages-row:hover {
+  background: color-mix(in oklab, var(--color-fd-foreground) 4.5%, transparent);
+}
+
+.dk-pages-row:has(> .dk-pages-item[aria-current='page']) {
+  background: color-mix(in oklab, var(--dk-accent) 11%, transparent);
+}
+
+.dark .dk-pages-row:has(> .dk-pages-item[aria-current='page']) {
+  background: color-mix(in oklab, var(--dk-accent) 13%, transparent);
+}
+
+.dk-pages-row > .dk-pages-item {
+  flex: 1;
+  min-width: 0;
+  padding-inline-end: 0.25rem;
+}
+
+.dk-pages-row > .dk-pages-item:hover,
+.dk-pages-row > .dk-pages-item[aria-current='page'],
+.dark .dk-pages-row > .dk-pages-item[aria-current='page'] {
+  background: transparent;
+}
+
+.dk-pages-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-inline: 0.25rem var(--dk-pages-pad, 0.625rem);
+  border: 0;
+  background: transparent;
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms;
+}
+
+.dk-pages-row:has(> .dk-pages-item[aria-current='page']) > .dk-pages-toggle {
+  color: var(--color-fd-headings);
+}
+
+.dk-pages-toggle:hover {
+  color: var(--color-fd-foreground);
+  background: color-mix(in oklab, var(--color-fd-foreground) 5%, transparent);
+}
+
+.dk-pages-toggle:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: -2px;
 }
 
 /* A page named for a file (`code` in its entry) is a chip, as a code token in the table of contents
@@ -1935,7 +2128,7 @@ html #nd-page .prose table {
   margin-inline-start: auto;
   padding: 1px 5px;
   border: 1px solid color-mix(in oklab, var(--color-fd-border) 70%, transparent);
-  border-radius: 0.25rem;
+  border-radius: 0;
   font-family: var(--font-mono);
   font-size: 0.625rem;
   font-weight: 400;
@@ -1992,25 +2185,53 @@ html #nd-page .prose table {
   white-space: nowrap;
 }
 
-.dk-pages-item[aria-current='page']::before {
+/* Expandable sidebar items (`expandable: true`, folder buttons, or linked-parent toggles): right-aligned disclosure chevron.
+   Resting opacity 0.8 keeps the folded control >= 3:1 (WCAG 1.4.11) on Darjeeling's default neutral light palette (3.04:1) and dark (4.29:1). */
+.dk-pages-item[data-dk-expandable]::after,
+.dk-pages-toggle::after {
   content: '';
-  position: absolute;
-  left: -0.75rem;
-  top: 0.4375rem;
-  bottom: 0.4375rem;
-  width: 2px;
-  border-radius: 2px;
-  background: var(--dk-accent);
+  width: 0.875rem;
+  height: 0.875rem;
+  flex: none;
+  background-color: currentColor;
+  opacity: 0.8;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 4l4 4-4 4'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 4l4 4-4 4'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  transform: translateY(0.5px);
+  transition: transform 140ms ease, opacity 120ms ease;
 }
 
-/* The pages under a page (`items` in its entry) sit a level in, by the table of contents' own step.
-   The page being read keeps its mark in the list's gutter, so every level's mark is in one column. */
+.dk-pages-item[data-dk-expandable]::after {
+  margin-inline-start: auto;
+}
+
+/* Beside a chip the chevron takes no free space of its own, so the chip stays flush against it. */
+.dk-pages-item[data-dk-expandable]:has(> .dk-pages-chip)::after {
+  margin-inline-start: 0.125rem;
+}
+
+.dk-pages-item[data-dk-expandable]:hover::after,
+.dk-pages-item[data-dk-expandable][aria-current='page']::after,
+.dk-pages-item[data-dk-expanded]::after,
+.dk-pages-row:hover > .dk-pages-toggle::after,
+.dk-pages-toggle:hover::after,
+.dk-pages-toggle[data-dk-expanded]::after {
+  opacity: 0.92;
+}
+
+.dk-pages-item[data-dk-expanded]::after,
+.dk-pages-toggle[data-dk-expanded]::after {
+  transform: translateY(0.5px) rotate(90deg);
+}
+
+/* Nested pages sit a level in beside a quiet hairline aligned under the parent row's text. */
 .dk-pages-sub {
-  padding-inline-start: 0.75rem;
-}
-
-.dk-pages-sub .dk-pages-item[aria-current='page']::before {
-  left: -1.5rem;
+  margin-block: 0.1875rem 0.375rem;
+  margin-inline: calc(var(--dk-pages-pad, 0.625rem) + var(--dk-pages-bar, 2px)) 0;
+  padding-inline-start: 0.5rem;
+  border-inline-start: 1px solid var(--color-fd-border);
 }
 
 .dk-pages-out {
@@ -2053,6 +2274,10 @@ html #nd-page .prose table {
   cursor: pointer;
 }
 
+.dk-pages-menu > svg {
+  flex: none;
+}
+
 .dk-pages-menu > span {
   overflow: hidden;
   white-space: nowrap;
@@ -2065,11 +2290,17 @@ html #nd-page .prose table {
   }
 }
 
-/* A page with no headings has no strip of its own, so the button is the whole strip. */
+/* A page with no headings has no strip of its own, so the button is the whole strip.
+   When the TOC popover strip is present, its own bottom border spans the full row, so suppress
+   the menu button's bottom border color to avoid doubling the hairline. */
 @media (max-width: 63.99rem) {
   #nd-docs-layout[data-dk-pages]:not(:has([data-toc-popover])) .dk-pages-menu {
     width: 100%;
     border-inline-end: 0;
+  }
+
+  #nd-docs-layout[data-dk-pages]:has([data-toc-popover]) .dk-pages-menu {
+    border-block-end-color: transparent;
   }
 
   #nd-docs-layout[data-dk-pages] [data-toc-popover-trigger] {
@@ -2109,30 +2340,63 @@ html #nd-page .prose table {
 }
 
 /* ── The pager ──────────────────────────────────────────────────────────────
-   The previous and next pages at the foot of a page (`Pager` in shell.tsx): two large cards side
-   by side, the previous on the left and the next on the right, each its direction over the page's
-   name; the border takes the accent on hover. A page with only one keeps it on its own side. */
+   The previous and next pages at the foot of a page (`Pager` in shell.tsx): two compact hairline
+   cards side by side, the previous on the left and the next on the right, each its direction over
+   the page's name; hovering tints the card and border. A page with only one keeps it on its side. */
 #nd-page .dk-pager {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1rem;
-  margin-top: 4rem;
+  gap: 0.75rem;
+  margin-top: 2.5rem;
 }
 
 #nd-page .dk-pager a {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 0.375rem;
-  padding: 1.125rem 1.25rem 1.25rem;
+  gap: 0.1875rem;
+  padding: 0.625rem 0.875rem 0.6875rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.875rem;
-  background: var(--color-fd-card);
+  border-radius: 0;
+  background: transparent;
   text-decoration: none;
-  transition: border-color 120ms, background-color 120ms;
+  transition: border-color 140ms, background-color 140ms;
+}
+
+#nd-page .dk-pager a::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--dk-accent), transparent);
+  opacity: 0;
+  transition: opacity 160ms;
+  pointer-events: none;
+  z-index: 2;
+}
+
+#nd-page .dk-pager a::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 3;
+  color: var(--dk-tick-hover);
+  opacity: 0;
+  transition: opacity 160ms;
+  background: var(--dk-corner-marks);
 }
 
 #nd-page .dk-pager a:hover {
-  border-color: color-mix(in oklab, var(--color-fd-primary) 70%, transparent);
+  border-color: var(--color-fd-border);
+  background: var(--dk-plate);
+}
+
+#nd-page .dk-pager a:hover::before,
+#nd-page .dk-pager a:hover::after {
+  opacity: 1;
 }
 
 #nd-page .dk-pager .dk-pager-next {
@@ -2144,19 +2408,16 @@ html #nd-page .prose table {
 #nd-page .dk-pager-label {
   display: inline-flex;
   align-items: center;
-  gap: 0.375rem;
-  font-size: 0.8125rem;
-  /* A whole-pixel line: on the inherited 19.5px one the label and its arrow snapped to the pixel
-     grid apart, and the arrow read level on some pages and 1px high on others. */
-  line-height: 1.25rem;
+  gap: 0.3125rem;
+  font-size: 0.71875rem;
+  /* A whole-pixel line so the label and its arrow snap together on every page height. */
+  line-height: 1rem;
   color: var(--color-fd-muted-foreground);
 }
 
 #nd-page .dk-pager-label svg {
-  width: 0.875rem;
-  height: 0.875rem;
-  /* The arrows sat 0.63px low beside their labels (optical-spacing's ink-align.mjs, 2026-11-19). */
-  translate: 0 -0.625px;
+  width: 0.75rem;
+  height: 0.75rem;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.5;
@@ -2165,9 +2426,9 @@ html #nd-page .prose table {
 }
 
 #nd-page .dk-pager-title {
-  font-size: 1.125rem;
-  font-weight: 600;
-  line-height: 1.35;
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1.25rem;
   color: var(--color-fd-headings);
 }
 
@@ -2191,30 +2452,50 @@ html #nd-page .prose table {
 }
 
 /* ── Search (`DocsDocument`'s `search`) ────────────────────────────────────────
-   A site of several pages with a search index (HANDBOOK, "Search"). What opens it is a field under
-   the name in the left column, drawn as a button: the entries' size on the column's hairline. On a
-   phone the same field heads the list of pages, a finger tall, and the top row has an icon. */
+   Option D: Recessed command well with 13px Geist label and physical twin 2px-bottom keycaps. */
+.dk-sidebar-search {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  margin-bottom: 1rem;
+}
+
+.dk-sidebar-search .dk-search-field {
+  flex: 1;
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.dk-sidebar-search .dk-sidebar-toggle {
+  flex: none;
+  margin-inline-start: auto;
+}
+
 .dk-search-field {
   display: flex;
   align-items: center;
   gap: 0.5rem;
   width: 100%;
-  height: 2rem;
-  margin-bottom: 1.5rem;
-  /* The icon's ink and the keys' sit 10.5px and 10.25px in from the field's edges. */
-  padding: 0 0.5625rem 0 0.5rem;
+  height: 2.25rem;
+  margin-bottom: 1rem;
+  padding: 0 0.5rem 0 0.6875rem;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.5rem;
-  font-size: 0.90625rem;
-  line-height: 1.25rem;
+  border-radius: 0;
+  font-size: 0.8125rem;
+  line-height: 1;
   color: var(--color-fd-muted-foreground);
-  background: var(--color-fd-card);
-  transition: color 120ms, border-color 120ms;
+  background: var(--dk-plate);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.06);
+  transition: color 140ms, border-color 140ms, box-shadow 140ms;
+}
+
+.dark .dk-search-field {
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.24);
 }
 
 .dk-search-field:hover {
-  color: var(--color-fd-foreground);
-  border-color: color-mix(in oklab, var(--color-fd-foreground) 24%, var(--color-fd-border));
+  color: var(--color-fd-headings);
+  border-color: color-mix(in oklab, var(--color-fd-primary) 50%, var(--color-fd-border));
 }
 
 .dk-search-field:focus-visible,
@@ -2223,10 +2504,13 @@ html #nd-page .prose table {
   outline-offset: 1px;
 }
 
-/* The icon sat 0.56px low beside the label (optical-spacing, 2026-11-20). */
+/* ink-align: 14px magnifying glass beside 13px Geist "Search" cap band (-0.13px dark / +0.13px light). */
 .dk-search-field > svg {
   flex: none;
-  translate: 0 -0.5px;
+  width: 0.875rem;
+  height: 0.875rem;
+  opacity: 0.72;
+  translate: 0 0.25px;
 }
 
 .dk-search-field > span {
@@ -2235,12 +2519,27 @@ html #nd-page .prose table {
 }
 
 .dk-search-field kbd {
-  display: flex;
-  gap: 0.125rem;
-  font-family: ui-sans-serif, system-ui, sans-serif;
-  font-size: 0.75rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
   line-height: 1;
-  opacity: 0.8;
+}
+
+.dk-search-field kbd > span {
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.25rem;
+  height: 1.25rem;
+  padding: 0 0.25rem;
+  border-radius: 0;
+  border: 1px solid var(--color-fd-border);
+  border-bottom-width: 2px;
+  background: var(--color-fd-card);
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--color-fd-muted-foreground);
 }
 
 /* The name sits closer over a header or search field than over the pages. */
@@ -2253,7 +2552,8 @@ html #nd-page .prose table {
   margin-bottom: 1.375rem;
 }
 
-.dk-pages-header:has(+ .dk-search-field) {
+.dk-pages-header:has(+ .dk-search-field),
+.dk-pages-header:has(+ .dk-sidebar-search) {
   margin-bottom: 0.625rem;
 }
 
@@ -2287,7 +2587,7 @@ html:has(.dk-search[open]) {
   padding: 0;
   overflow: hidden;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.875rem;
+  border-radius: 0;
   color: var(--color-fd-popover-foreground);
   background: var(--color-fd-popover);
   box-shadow: 0 24px 60px -20px rgb(15 23 42 / 0.3), var(--dk-popover-shadow);
@@ -2372,7 +2672,7 @@ html:has(.dk-search[open]) {
 .dk-search-close {
   flex: none;
   display: flex;
-  border-radius: 0.375rem;
+  border-radius: 0;
   transition: color 120ms;
 }
 
@@ -2387,7 +2687,7 @@ html:has(.dk-search[open]) {
   /* Lower case has no capitals to centre: its letters sat 0.8px low, and text moves a whole pixel. */
   padding: 0 0.375rem 2px;
   border: 1px solid var(--color-fd-border);
-  border-radius: 0.375rem;
+  border-radius: 0;
   font-family: ui-sans-serif, system-ui, sans-serif;
   font-size: 0.75rem;
   line-height: 1;
@@ -2466,7 +2766,7 @@ html:has(.dk-search[open]) {
   grid-template-columns: 1rem minmax(0, 1fr);
   column-gap: 0.75rem;
   padding: 0.4375rem 0.75rem;
-  border-radius: 0.5rem;
+  border-radius: 0;
   color: var(--color-fd-muted-foreground);
 }
 
@@ -2643,8 +2943,1067 @@ html:has(.dk-search[open]) {
   transform: rotate(-3deg);
 }
 
-/* A code tab's rule under the chosen tab is the accent, a rule rather than text, so a light theme
-   that darkens `--color-fd-primary` for its text still draws it in the brand colour. */
-[role='tab'][data-state='active'] > div.absolute.bottom-0 {
-  background-color: var(--dk-accent);
+/* ── Blueprint Rails default chrome (`DocsShell` with `topbar = true`) ── */
+.dk-topbar {
+  display: none;
+}
+
+@media (min-width: 64rem) {
+  .dk-shell-bp {
+    overflow-x: clip;
+    --dk-bp-sidebar: 232px;
+    --dk-bp-toc: 0px;
+    --dk-bp-col: var(--dk-column, 40rem);
+  }
+
+  .dk-shell-bp[data-dk-single] {
+    --dk-bp-sidebar: 268px;
+  }
+
+  .dk-topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    display: block;
+    height: 3.5rem;
+    border-bottom: 1px solid color-mix(in oklab, var(--color-fd-border) 88%, transparent);
+    background: color-mix(in oklab, var(--color-fd-background) 72%, transparent);
+    /* Put -webkit-backdrop-filter before backdrop-filter: LightningCSS drops unprefixed
+       backdrop-filter if the prefixed property comes second. */
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    backdrop-filter: blur(20px) saturate(180%);
+    box-shadow:
+      inset 0 -1px 0 rgb(255 255 255 / 0.45),
+      0 1px 12px -4px rgb(0 0 0 / 0.06);
+  }
+
+  .dark .dk-topbar {
+    background: linear-gradient(
+      180deg,
+      color-mix(in oklab, var(--color-fd-card) 74%, transparent),
+      color-mix(in oklab, var(--color-fd-background) 68%, transparent)
+    );
+    border-bottom-color: color-mix(in oklab, var(--color-fd-border) 88%, rgb(255 255 255 / 0.14));
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 0.06),
+      0 4px 18px -6px rgb(0 0 0 / 0.55);
+  }
+
+  .dk-topbar-inner {
+    position: relative;
+    max-width: calc(var(--dk-bp-sidebar) + var(--dk-bp-col) + 4rem + var(--dk-bp-toc));
+    height: 100%;
+    margin-inline: auto;
+    padding-inline: 1.25rem;
+    display: flex;
+    align-items: center;
+    gap: 1.5rem;
+  }
+
+  /* Precision 11px '+' drafting crosshairs centered dead-on the 1px outer rail intersections */
+  .dk-topbar-inner::before,
+  .dk-topbar-inner::after {
+    content: '';
+    position: absolute;
+    bottom: -6px;
+    width: 11px;
+    height: 11px;
+    pointer-events: none;
+    z-index: 41;
+    background:
+      linear-gradient(var(--color-fd-muted-foreground), var(--color-fd-muted-foreground)) center / 11px 1px no-repeat,
+      linear-gradient(var(--color-fd-muted-foreground), var(--color-fd-muted-foreground)) center / 1px 11px no-repeat;
+    opacity: 0.58;
+  }
+
+  .dk-topbar-inner::before {
+    left: -5px;
+  }
+
+  .dk-topbar-inner::after {
+    right: -5px;
+  }
+
+  .dk-topbar-brand {
+    display: inline-flex;
+    align-items: center;
+    transition: filter 180ms ease, opacity 160ms ease;
+  }
+
+  .dk-topbar-brand:hover svg,
+  .dk-topbar-brand:hover img {
+    filter: drop-shadow(0 0 8px color-mix(in oklab, var(--dk-accent) 55%, transparent));
+  }
+
+  .dark .dk-topbar-brand:hover svg,
+  .dark .dk-topbar-brand:hover img {
+    filter: drop-shadow(0 0 12px color-mix(in oklab, var(--dk-accent) 85%, transparent));
+  }
+
+  .dk-topbar-right {
+    margin-inline-start: auto;
+    display: flex;
+    align-items: center;
+    gap: 1.25rem;
+  }
+
+  .dk-topnav {
+    display: flex;
+    align-items: center;
+    gap: 1.25rem;
+    font-size: 0.84375rem;
+    line-height: 1;
+  }
+
+  .dk-topnav a {
+    color: var(--color-fd-muted-foreground);
+    text-decoration: none;
+    transition: color 120ms;
+  }
+
+  .dk-topnav a:hover,
+  .dk-topnav a[aria-current='page'] {
+    color: var(--color-fd-headings);
+  }
+
+  .dk-topbar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .dk-theme-btn {
+    display: inline-grid;
+    place-items: center;
+    width: 2rem;
+    height: 2rem;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid var(--color-fd-border);
+    background: transparent;
+    color: var(--color-fd-muted-foreground);
+    cursor: pointer;
+    transition: border-color 120ms, color 120ms, background-color 120ms;
+  }
+
+  .dk-theme-btn:hover {
+    color: var(--color-fd-headings);
+    border-color: color-mix(in oklab, var(--color-fd-primary) 55%, var(--color-fd-border));
+    background: color-mix(in oklab, var(--color-fd-accent) 45%, transparent);
+  }
+
+  .dk-theme-btn svg {
+    width: 0.9375rem;
+    height: 0.9375rem;
+  }
+
+  .dk-topbar-star {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.375rem;
+    height: 2rem;
+    padding: 0 0.75rem;
+    border-radius: 999px;
+    border: 1px solid var(--color-fd-border);
+    background: transparent;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    line-height: 1;
+    color: var(--color-fd-headings);
+    text-decoration: none;
+    transition: border-color 120ms, background-color 120ms;
+  }
+
+  .dk-topbar-star:hover {
+    border-color: color-mix(in oklab, var(--color-fd-primary) 55%, var(--color-fd-border));
+    background: color-mix(in oklab, var(--color-fd-accent) 45%, transparent);
+  }
+
+  .dk-topbar-star svg {
+    flex: none;
+    transform: translateY(-0.5px);
+  }
+
+  #nd-docs-layout[data-dk-topbar] {
+    --fd-docs-row-1: 3.5rem;
+  }
+
+  #nd-docs-layout[data-dk-topbar] #dk-page-list {
+    top: 3.5rem;
+    height: calc(100dvh - 3.5rem);
+    border-inline-start: 1px solid var(--color-fd-border);
+    border-inline-end: 1px solid var(--color-fd-border);
+    padding: 0 0.875rem;
+  }
+
+  #nd-docs-layout[data-dk-topbar] #dk-page-list .dk-pages-scroll {
+    margin-inline-start: 0;
+    padding-block-start: 1.5rem;
+    padding-inline: 0;
+  }
+
+  #nd-docs-layout[data-dk-topbar] .dk-sidebar-reopen {
+    top: 4.5rem;
+  }
+
+  /* Single-page Blueprint Rails (`!pages`): left TOC column framed by rails, right rail on `#nd-page`. */
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc {
+    top: 3.5rem;
+    height: calc(100dvh - 3.5rem);
+    border-inline-start: 1px solid var(--color-fd-border);
+    border-inline-end: 1px solid var(--color-fd-border);
+    padding-top: 1.5rem;
+    padding-inline: 1.125rem;
+    position: sticky;
+    overflow: hidden;
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc > h3 {
+    height: 1.5rem;
+    padding-inline-start: 0;
+    font-variant-caps: all-petite-caps;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    letter-spacing: 0.07em;
+    color: var(--color-fd-muted-foreground);
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc > h3 > svg {
+    display: none;
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc > .overflow-auto {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: none;
+    margin-top: 0.25rem;
+    padding-block: 0.75rem 1.25rem;
+    -webkit-mask-image: linear-gradient(to bottom, transparent, white 12px, white calc(100% - 12px), transparent);
+    mask-image: linear-gradient(to bottom, transparent, white 12px, white calc(100% - 12px), transparent);
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-toc .overflow-auto a {
+    font-size: 0.8125rem;
+    line-height: 1.125rem;
+  }
+
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-pages]) #nd-page {
+    border-inline-end: 1px solid var(--color-fd-border);
+  }
+}
+
+@media (min-width: 64rem) and (max-width: 73.49rem) {
+  #nd-docs-layout[data-dk-topbar] #nd-page {
+    border-inline-end: 1px solid var(--color-fd-border);
+  }
+}
+
+@media (min-width: 73.5rem) {
+  .dk-shell-bp:not([data-dk-single]):not(:has(#nd-docs-layout[data-dk-wide])) {
+    --dk-bp-toc: 208px;
+  }
+
+  #nd-docs-layout[data-dk-topbar] #dk-page-list .dk-pages-foot {
+    padding-bottom: 1.5rem;
+  }
+
+  #nd-docs-layout[data-dk-topbar] #nd-toc {
+    width: var(--fd-toc-width);
+    top: 3.5rem;
+    height: calc(100dvh - 3.5rem);
+    border-inline-start: 1px solid var(--color-fd-border);
+    border-inline-end: 1px solid var(--color-fd-border);
+    padding-top: 1.5rem;
+    padding-inline: 1.125rem;
+    position: sticky;
+  }
+
+  /* Preserve both right-column rails on pages without a TOC */
+  #nd-docs-layout[data-dk-topbar]:not([data-dk-wide]):not(:has(#nd-toc))::after {
+    content: '';
+    grid-column: 4;
+    grid-row: 1 / -1;
+    width: var(--fd-toc-width);
+    border-inline-start: 1px solid var(--color-fd-border);
+    border-inline-end: 1px solid var(--color-fd-border);
+    pointer-events: none;
+  }
+
+  /* Close the outer rail at the right edge of wide (no-TOC) pages */
+  #nd-docs-layout[data-dk-topbar][data-dk-wide] #nd-page {
+    border-inline-end: 1px solid var(--color-fd-border);
+  }
+
+  /* Flush muted petite-caps "On this page" + quieter 13px TOC entries */
+  #nd-docs-layout[data-dk-pages] #nd-toc > h3 {
+    height: 1.5rem;
+    padding-inline-start: 0;
+    font-variant-caps: all-petite-caps;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    letter-spacing: 0.07em;
+    color: var(--color-fd-muted-foreground);
+  }
+
+  #nd-docs-layout[data-dk-pages] #nd-toc > h3 > svg {
+    display: none;
+  }
+
+  #nd-docs-layout[data-dk-topbar] #nd-toc > .overflow-auto {
+    margin-top: 0.25rem;
+    padding-block: 0.75rem 1.25rem;
+    -webkit-mask-image: linear-gradient(to bottom, transparent, white 12px, white calc(100% - 12px), transparent);
+    mask-image: linear-gradient(to bottom, transparent, white 12px, white calc(100% - 12px), transparent);
+  }
+
+  #nd-docs-layout[data-dk-pages] #nd-toc .overflow-auto a {
+    font-size: 0.8125rem;
+    line-height: 1.125rem;
+  }
+}
+
+@media (min-width: 80rem) {
+  .dk-shell-bp:not([data-dk-single]) {
+    --dk-bp-sidebar: 268px;
+  }
+
+  .dk-shell-bp:not([data-dk-single]):not(:has(#nd-docs-layout[data-dk-wide])) {
+    --dk-bp-toc: 240px;
+  }
+
+  #nd-docs-layout[data-dk-topbar][data-dk-wide] {
+    --fd-toc-width: 0px !important;
+  }
+}
+
+/* Whisper 64px drafting grid + subtle radial accent wash behind the page header */
+#nd-docs-layout[data-dk-topbar] #nd-page {
+  position: relative;
+}
+
+#nd-docs-layout[data-dk-topbar] #nd-page::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 11.5rem;
+  background-image:
+    linear-gradient(to right, color-mix(in oklab, var(--color-fd-foreground) 4.5%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in oklab, var(--color-fd-foreground) 4.5%, transparent) 1px, transparent 1px);
+  background-size: 64px 64px;
+  background-position: -1px -1px;
+  -webkit-mask-image: radial-gradient(ellipse 88% 95% at 24% 0%, #000 12%, transparent 88%);
+  mask-image: radial-gradient(ellipse 88% 95% at 24% 0%, #000 12%, transparent 88%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+#nd-docs-layout[data-dk-topbar] #nd-page::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 11.5rem;
+  background: radial-gradient(ellipse 52% 85% at 18% 0%, color-mix(in oklab, var(--dk-accent) 8%, transparent), transparent 72%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.dark #nd-docs-layout[data-dk-topbar] #nd-page::after {
+  background: radial-gradient(ellipse 52% 85% at 18% 0%, color-mix(in oklab, var(--dk-accent) 14%, transparent), transparent 72%);
+}
+
+#nd-docs-layout[data-dk-topbar] #nd-page > * {
+  position: relative;
+  z-index: 1;
+}
+
+/* Editorial hairline tables on recessed architectural plates */
+#nd-docs-layout[data-dk-topbar] #nd-page .prose table {
+  border-collapse: separate;
+  border-spacing: 0;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0;
+  overflow: hidden;
+  background: var(--dk-plate);
+}
+
+#nd-docs-layout[data-dk-topbar] #nd-page .prose table th {
+  border: 0;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: var(--dk-plate-bar);
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.71875rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+  padding: 0.6875rem 0.875rem;
+}
+
+#nd-docs-layout[data-dk-topbar] #nd-page .prose table td {
+  border: 0;
+  border-bottom: 1px solid color-mix(in oklab, var(--color-fd-border) 72%, transparent);
+  padding: 0.75rem 0.875rem;
+  vertical-align: top;
+}
+
+#nd-docs-layout[data-dk-topbar] #nd-page .prose table tr:last-child td {
+  border-bottom: 0;
+}
+
+#nd-docs-layout[data-dk-topbar] #nd-page .prose table tbody tr:hover td {
+  background: color-mix(in oklab, var(--dk-accent) 3.5%, transparent);
+}
+
+/* ── Option B: Single-row minimal docs footer (`MinimalFooter`) ── */
+#nd-docs-layout[data-dk-topbar] #nd-page .dk-footer {
+  margin-top: 2rem;
+  padding-block: 1.125rem 3rem;
+}
+
+#nd-docs-layout[data-dk-topbar] #nd-page .dk-footer a {
+  text-decoration: none;
+}
+
+.dk-footer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+  font-size: 0.78125rem;
+  line-height: 1.25rem;
+  color: var(--color-fd-muted-foreground);
+}
+
+.dk-footer-legal {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.dk-footer-variadic {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4375rem;
+  color: var(--color-fd-muted-foreground);
+  transition: color 120ms;
+}
+
+.dk-footer-variadic:hover {
+  color: var(--color-fd-headings);
+}
+
+.dk-footer-variadic svg {
+  flex: none;
+  transform: translateY(-0.5px);
+}
+
+.dk-footer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.875rem;
+}
+
+.dk-footer-edit {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  color: var(--color-fd-muted-foreground);
+  transition: color 120ms;
+}
+
+.dk-footer-edit:hover {
+  color: var(--color-fd-headings);
+}
+
+.dk-gh-split {
+  display: inline-flex;
+  align-items: stretch;
+  height: 1.875rem;
+  border-radius: 0;
+  border: 1px solid var(--color-fd-border);
+  background: var(--color-fd-card);
+  overflow: hidden;
+  color: var(--color-fd-headings) !important;
+  font-size: 0.78125rem;
+  font-weight: 500;
+  line-height: 1;
+  transition: border-color 140ms;
+}
+
+.dk-gh-split:hover {
+  border-color: color-mix(in oklab, var(--color-fd-primary) 55%, var(--color-fd-border));
+}
+
+.dk-gh-split-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0 0.625rem;
+}
+
+.dk-gh-split-left svg {
+  flex: none;
+  transform: translateY(-0.5px);
+}
+
+.dk-gh-split-count {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 0.5625rem;
+  border-inline-start: 1px solid var(--color-fd-border);
+  background: var(--color-fd-background);
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.71875rem;
+  font-weight: 500;
+  color: var(--color-fd-muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ── Row-aligned editorial comparison columns (`<Compare>`, `<CompareList>`) ── */
+.dk-compare {
+  margin-block: 1.75rem;
+}
+
+.dk-compare-head {
+  display: grid;
+  grid-template-columns: repeat(var(--dk-compare-cols, 2), minmax(0, 1fr));
+  gap: 2rem;
+  padding-bottom: 0.75rem;
+  border-bottom: 1.5px solid color-mix(in oklab, var(--color-fd-foreground) 18%, var(--color-fd-border));
+}
+
+.dk-compare[data-cols='3'] .dk-compare-head,
+.dk-compare[data-cols='3'] .dk-compare-cells {
+  gap: 1.5rem;
+}
+
+.dk-compare-hcol {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+.dk-compare-hname {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+  color: var(--color-fd-headings);
+}
+
+.dk-compare-hcol[data-accent] .dk-compare-hname,
+.dk-compare-cell[data-accent] .dk-compare-mobile-tool {
+  color: var(--color-fd-primary);
+}
+
+.dk-compare-hsub {
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.71875rem;
+  line-height: 1.4;
+  color: var(--color-fd-muted-foreground);
+}
+
+.dk-compare-row {
+  padding-block: 1.0625rem;
+  border-bottom: 1px solid var(--color-fd-border);
+}
+
+.dk-compare-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 0.25rem;
+}
+
+.dk-compare-label {
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: -0.005em;
+  color: var(--color-fd-muted-foreground);
+  margin-bottom: 0.5625rem;
+}
+
+.dk-compare-cells {
+  display: grid;
+  grid-template-columns: repeat(var(--dk-compare-cols, 2), minmax(0, 1fr));
+  gap: 2rem;
+  align-items: start;
+}
+
+.dk-compare-cell {
+  min-width: 0;
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--color-fd-muted-foreground);
+}
+
+.dk-compare-mobile-tool {
+  display: none;
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.6875rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--color-fd-muted-foreground);
+  margin-bottom: 0.125rem;
+}
+
+.dk-compare-lead {
+  display: block;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--color-fd-headings);
+  margin-bottom: 0.1875rem;
+}
+
+.dk-compare-copy p {
+  margin: 0;
+}
+
+.dk-compare-copy p + p {
+  margin-top: 0.45rem;
+}
+
+.dk-compare-copy code,
+.dk-compare-lead code,
+.dk-compare-entry-copy code {
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.86em;
+  padding: 0.08em 0.34em;
+  border-radius: 0.3125rem;
+  background: var(--color-fd-muted);
+  color: var(--color-fd-headings);
+}
+
+.dk-compare-copy a,
+.dk-compare-entry-copy a {
+  color: var(--color-fd-headings);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--color-fd-primary) 55%, transparent);
+  text-underline-offset: 3px;
+}
+
+.dk-compare-copy a:hover,
+.dk-compare-entry-copy a:hover {
+  text-decoration-color: var(--color-fd-primary);
+}
+
+/* Flat hairline-ruled landscape list (`<CompareList>` / `<CompareEntry>`) */
+.dk-compare-list {
+  margin-block: 1.5rem;
+  border-top: 1.5px solid color-mix(in oklab, var(--color-fd-foreground) 18%, var(--color-fd-border));
+  border-bottom: 1.5px solid color-mix(in oklab, var(--color-fd-foreground) 18%, var(--color-fd-border));
+}
+
+.dk-compare-entry {
+  display: grid;
+  grid-template-columns: 10.5rem minmax(0, 1fr);
+  gap: 1.25rem;
+  padding-block: 0.875rem;
+  border-bottom: 1px solid var(--color-fd-border);
+  align-items: baseline;
+}
+
+.dk-compare-entry:last-child {
+  border-bottom: 0;
+}
+
+.dk-compare-entry-name {
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--color-fd-headings);
+}
+
+.dk-compare-entry[data-accent] .dk-compare-entry-name,
+.dk-compare-entry[data-accent] .dk-compare-entry-meta {
+  color: var(--color-fd-primary);
+}
+
+.dk-compare-entry-link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--color-fd-foreground) 25%, transparent);
+  text-underline-offset: 3px;
+}
+
+.dk-compare-entry-link:hover {
+  text-decoration-color: var(--color-fd-primary);
+}
+
+.dk-compare-entry-where {
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--color-fd-muted-foreground);
+  margin-top: 0.125rem;
+}
+
+.dk-compare-entry-meta {
+  font-family: var(--font-code, var(--font-mono));
+  font-size: 0.71875rem;
+  line-height: 1.45;
+  color: var(--color-fd-headings);
+  margin-bottom: 0.25rem;
+}
+
+.dk-compare-entry-copy {
+  font-size: 0.875rem;
+  line-height: 1.55;
+  color: var(--color-fd-muted-foreground);
+}
+
+.dk-compare-entry-copy p {
+  margin: 0;
+}
+
+@media (max-width: 44rem) {
+  .dk-compare-head {
+    display: none;
+  }
+
+  .dk-compare-cells,
+  .dk-compare[data-cols='3'] .dk-compare-cells {
+    grid-template-columns: 1fr;
+    gap: 0.875rem;
+  }
+
+  .dk-compare-mobile-tool {
+    display: block;
+  }
+
+  .dk-compare-entry {
+    grid-template-columns: 1fr;
+    gap: 0.375rem;
+  }
+}
+
+/* ── Breadcrumb eyebrow segments (`DocsShell` `eyebrow={string[]}`) ── */
+.dk-eyebrow-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.dk-eyebrow-sep {
+  color: var(--color-fd-muted-foreground);
+  opacity: 0.55;
+}
+
+/* ── Blueprint Rails accent hover borders on topbar/sidebar controls ── */
+.dk-shell-bp .dk-theme-btn:hover,
+.dk-shell-bp .dk-topbar-star:hover,
+.dk-shell-bp .dk-search-field:hover,
+.dk-shell-bp .dk-gh-split:hover {
+  border-color: color-mix(in oklab, var(--dk-accent) 55%, var(--color-fd-border));
+}
+
+/* ── Framed screenshots & media (`.dk-shot`, `.dk-shot-pair`) ── */
+#nd-page .dk-shot {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 1rem 0 1.5rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0;
+  background: var(--dk-plate);
+}
+
+.dark #nd-page .dk-shot {
+  border-color: var(--color-fd-border);
+  background: var(--dk-plate);
+}
+
+#nd-page .dk-shot-pair {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0.75rem;
+  margin: 1rem 0 1.5rem;
+}
+
+#nd-page .dk-shot-pair .dk-shot {
+  margin: 0;
+}
+
+/* ── Sidebar product switcher (`<ProductSwitcher>`, components/product-switcher.tsx) ── */
+.dk-switcher {
+  position: relative;
+  width: 100%;
+}
+
+.dk-switcher-trigger {
+  display: flex;
+  align-items: center;
+  gap: 0.5625rem;
+  width: 100%;
+  padding: 0.4375rem 0.5rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0;
+  background: var(--color-fd-background);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms, background-color 120ms;
+}
+
+.dk-switcher-trigger:hover,
+.dk-switcher-trigger[aria-expanded='true'] {
+  border-color: color-mix(in oklab, var(--dk-accent) 55%, var(--color-fd-border));
+  background: color-mix(in oklab, var(--color-fd-accent) 45%, var(--color-fd-card));
+}
+
+.dk-switcher-trigger:focus-visible,
+.dk-switcher-option:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 1px;
+}
+
+.dk-switcher-tile {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.375rem;
+  height: 1.375rem;
+  border-radius: 0;
+  border: 0;
+  background: transparent;
+  color: var(--dk-tick-hover);
+  flex: none;
+}
+
+.dark .dk-switcher-tile {
+  border: 0;
+  background: transparent;
+  color: var(--dk-accent);
+  filter: drop-shadow(0 0 6px color-mix(in oklab, var(--dk-accent) 45%, transparent));
+}
+
+.dk-switcher-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.0625rem;
+}
+
+.dk-switcher-title {
+  font-size: 0.875rem;
+  line-height: 1.125rem;
+  font-weight: 500;
+  color: var(--color-fd-headings);
+  white-space: nowrap;
+}
+
+.dk-switcher-sub {
+  font-size: 0.71875rem;
+  line-height: 1rem;
+  color: var(--color-fd-muted-foreground);
+  white-space: nowrap;
+}
+
+.dk-switcher-chevrons {
+  flex: none;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0.8;
+  transition: color 120ms;
+}
+
+.dk-switcher-trigger:hover .dk-switcher-chevrons {
+  color: var(--color-fd-foreground);
+}
+
+.dk-switcher-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  min-width: max-content;
+  top: calc(100% + 0.3125rem);
+  z-index: 50;
+  padding: 0.25rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0;
+  background: var(--color-fd-popover);
+  color: var(--color-fd-popover-foreground);
+  box-shadow: 0 12px 32px -8px rgb(0 0 0 / 0.18), 0 2px 6px -1px rgb(0 0 0 / 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+}
+
+.dark .dk-switcher-menu {
+  box-shadow: 0 18px 40px -10px rgb(0 0 0 / 0.7), 0 0 0 1px rgb(255 255 255 / 0.04);
+}
+
+.dk-switcher-option {
+  display: flex;
+  align-items: center;
+  gap: 0.5625rem;
+  width: 100%;
+  padding: 0.4375rem 0.5rem;
+  border-radius: 0;
+  text-decoration: none;
+  color: inherit;
+  transition: background-color 100ms;
+}
+
+.dk-switcher-option:hover {
+  background: var(--color-fd-accent);
+}
+
+.dk-switcher-option[data-active] {
+  background: color-mix(in oklab, var(--color-fd-accent) 65%, transparent);
+}
+
+.dk-switcher-check {
+  flex: none;
+  margin-inline-start: 0.25rem;
+  color: var(--color-fd-primary);
+  visibility: hidden;
+}
+
+.dk-switcher-option[data-active] .dk-switcher-check {
+  visibility: visible;
+}
+
+/* ── Overview link cards (`<LinkCards>` / `<LinkCard>`, components/link-cards.tsx) ── */
+.dk-link-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+  margin: 1rem 0 1.5rem;
+}
+
+@media (max-width: 38rem) {
+  .dk-link-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.dk-link-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  padding: 0.9375rem 1rem;
+  border: 1px solid var(--color-fd-border);
+  border-radius: 0;
+  background: var(--color-fd-background);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 140ms, background-color 140ms;
+}
+
+.dk-link-card::before {
+  content: '';
+  position: absolute;
+  top: -1px;
+  left: 0;
+  right: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--dk-accent), transparent);
+  opacity: 0;
+  transition: opacity 160ms;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.dk-link-card::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  pointer-events: none;
+  z-index: 3;
+  color: var(--dk-tick-hover);
+  opacity: 0;
+  transition: opacity 160ms;
+  background: var(--dk-corner-marks);
+}
+
+.dk-link-card:hover,
+.dk-shell-bp .dk-link-card:hover {
+  border-color: var(--color-fd-border);
+  background: var(--dk-plate);
+  box-shadow: none;
+}
+
+.dk-link-card:hover::before,
+.dk-link-card:hover::after {
+  opacity: 1;
+}
+
+.dk-link-card:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 1px;
+}
+
+.dk-link-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.dk-link-card-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.125rem;
+  height: 1.125rem;
+  border-radius: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-fd-muted-foreground);
+  transition: color 140ms;
+  flex: none;
+}
+
+.dk-link-card-icon svg {
+  width: 1rem;
+  height: 1rem;
+  display: block;
+}
+
+.dk-link-card:hover .dk-link-card-icon {
+  color: var(--dk-tick-hover);
+}
+
+.dk-link-card-icon svg.is-stroke {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.dk-link-card-title {
+  font-size: 0.9375rem;
+  line-height: 1.25rem;
+  font-weight: 500;
+  color: var(--color-fd-headings);
+  white-space: nowrap;
+}
+
+.dk-link-card-arrow {
+  margin-inline-start: auto;
+  color: var(--color-fd-muted-foreground);
+  opacity: 0;
+  flex: none;
+  transition: opacity 120ms, transform 120ms;
+}
+
+.dk-link-card:hover .dk-link-card-arrow {
+  opacity: 1;
+  transform: translateX(2px);
+}
+
+.dk-link-card-desc {
+  margin: 0;
+  font-size: 0.84375rem;
+  line-height: 1.45;
+  color: var(--color-fd-muted-foreground);
 }

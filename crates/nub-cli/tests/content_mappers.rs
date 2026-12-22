@@ -794,6 +794,13 @@ fn a_mapped_extension_with_no_runtime_is_skipped_until_imported_then_named() {
 fn workspace_members_keep_their_own_mappers() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    let cache = root.join("cache");
+    let run = |cwd: &Path, args: &[&str]| {
+        nub(cwd, args)
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .unwrap()
+    };
     mapper(root, "one", ".one", "from-one");
     mapper(root, "two", ".two", "from-two");
     write(
@@ -824,10 +831,12 @@ fn workspace_members_keep_their_own_mappers() {
         );
     }
 
-    let chains: Vec<_> = std::fs::read_dir(root.join("node_modules/.nub"))
+    let chains: Vec<_> = std::fs::read_dir(cache.join("nub/preload-chains/node_modules/.nub"))
         .unwrap()
+        .map(Result::unwrap)
+        // The compat tier loads its chainer through a launch file.
+        .filter(|entry| !entry.file_name().to_string_lossy().contains(".runtime-"))
         .map(|entry| {
-            let entry = entry.unwrap();
             let body = std::fs::read_to_string(entry.path()).unwrap();
             let imports: Vec<String> = body
                 .lines()

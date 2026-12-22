@@ -887,7 +887,7 @@ fn remove_children_except(written: &Path, real: &Path, keep: &KeepPaths) -> std:
         } else if kind.is_dir() {
             std::fs::remove_dir_all(&child)?;
         } else {
-            std::fs::remove_file(&child)?;
+            aube_util::fs::remove_link(&child)?;
         }
     }
     Ok(())
@@ -1124,6 +1124,29 @@ mod tests {
             prewarm_global_virtual_store_override(NodeLinker::Hoisted, false, None),
             None
         );
+    }
+
+    #[test]
+    fn a_reset_around_a_kept_store_removes_links_and_keeps_their_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), b"keep me").unwrap();
+        let modules = dir.path().join("node_modules");
+        let store = modules.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let link = modules.join("dep");
+        aube_linker::create_dir_link(&target, &link).unwrap();
+
+        let keep = KeepPaths {
+            real: vec![std::fs::canonicalize(&store).unwrap()],
+            written: vec![store.clone()],
+        };
+        remove_dir_all_except(&modules, &keep).unwrap();
+
+        assert!(link.symlink_metadata().is_err());
+        assert!(target.join("keep.txt").exists());
+        assert!(store.is_dir());
     }
 
     #[test]

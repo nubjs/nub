@@ -30,7 +30,7 @@ const OWN_PKG_NAME = (() => {
 })();
 
 // nub's own preload chainer rides `--import` too; same marker preload-common uses.
-const NUB_CHAIN_MARKER = /[\\/]\.nub[\\/]preload-chain\./;
+const NUB_CHAIN_MARKER = /[\\/]\.nub[\\/]preload-chain\.(?!runtime-)/;
 
 // Is this `--import`/`--loader` value one of OUR OWN entrypoints (or nub's
 // chainer), as opposed to a genuinely foreign async loader (tsx, ts-node, an OTel
@@ -236,3 +236,4 @@ function armHookThread(core) {
 }
 
 module.exports = { arm, armHookThread };
+//# sourceURL=nub-runtime/loader-arm.cjs
