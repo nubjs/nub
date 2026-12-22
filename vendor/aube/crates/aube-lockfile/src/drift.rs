@@ -89,12 +89,14 @@ impl LockfileGraph {
     /// `package.json` in its directory, the way a workspace member is
     /// compared against its own. No workspace lists these, so
     /// [`check_drift_workspace`](Self::check_drift_workspace) never reaches
-    /// them. Overrides are the root's, as for a member. Each manifest is read
+    /// them. Overrides are the root's, as for a member, and `manifests` are the
+    /// workspace's, whose links carry nested ones here. Each manifest is read
     /// with `read`, which lets an install record what it compared.
     pub fn check_file_link_drift(
         &self,
         project_root: &std::path::Path,
         root_manifest: &aube_manifest::PackageJson,
+        manifests: &[(String, aube_manifest::PackageJson)],
         workspace_overrides: &OverrideMap,
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         read: &(dyn Fn(&std::path::Path) -> Option<aube_manifest::PackageJson> + Sync),
@@ -108,16 +110,28 @@ impl LockfileGraph {
             workspace_catalogs,
         );
         root_manifest.resolve_override_refs(&mut effective);
-        let workspace = Workspace::default();
+        let mut linked = Vec::with_capacity(file_links.len());
         for importer in file_links {
             let Some(manifest) = read(&project_root.join(importer).join("package.json")) else {
                 return DriftStatus::Stale {
                     reason: format!("{importer}/package.json can no longer be read"),
                 };
             };
+            linked.push((importer.to_string(), manifest));
+        }
+        let workspace = Workspace {
+            blocks: crate::project_blocks(
+                &aube_util::overrides::compile(&effective),
+                aube_util::engine_context().override_selections[0],
+                manifests,
+                &linked,
+            ),
+            ..Default::default()
+        };
+        for (importer, manifest) in &linked {
             match self.check_drift_for_importer_with_workspace_links(
                 importer,
-                &manifest,
+                manifest,
                 &effective,
                 workspace_catalogs,
                 &workspace,
@@ -317,6 +331,7 @@ impl LockfileGraph {
                 &aube_util::overrides::compile(&effective_overrides),
                 aube_util::engine_context().override_selections[0],
                 manifests,
+                &[],
             ),
         };
         for (importer_path, manifest) in manifests {

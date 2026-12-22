@@ -584,23 +584,56 @@ impl OverrideSelection {
         (value, below)
     }
 
-    /// The blocks in force below a package known by its version alone: a
-    /// workspace project, or one a lockfile holds, which an override may have
-    /// moved out of the range its key gives.
+    /// The blocks in force below a package of which a lockfile holds only the
+    /// version. `None` where they hang on the range that was declared for it:
+    /// `{"a@1": {".": "2.0.0", "b": "1"}}` moves an `a` declared as `^1` to a
+    /// version another dependent may have declared.
     pub fn enter_installed(
         self,
         rules: &[OverrideRule],
         name: &str,
         installed: &str,
         above: Above<'_>,
-    ) -> Blocks {
+    ) -> Option<Blocks> {
         let version = installed.rsplit('@').next().unwrap_or(installed);
-        let holds = |range: &String| version_in_req(version, range);
-        let claims = |rule: &OverrideRule| {
+        let frames = ancestor_frames(above.parents);
+        let always = |rule: &OverrideRule| rule.target.version_req.is_none();
+        let in_key = |rule: &OverrideRule| {
             let key = rule.target.version_req.as_ref();
-            key.is_none_or(holds) || rule.replacement.as_ref().is_some_and(holds)
+            key.is_none_or(|key| version_in_req(version, key))
         };
-        self.decide(rules, name, above, claims).1
+        let gives = |rule: &OverrideRule| {
+            let value = rule.replacement.as_deref();
+            value.is_none_or(|value| {
+                let value = crate::pkg::strip_alias_prefix(value);
+                aube_semver::parse_range(value).is_err() || version_in_req(version, value)
+            })
+        };
+        let mut below = Vec::new();
+        for block in above.blocks.each() {
+            let decides = |claims: &dyn Fn(&OverrideRule) -> bool| {
+                self.deciding(rules, name, &frames, block, claims)
+            };
+            // Either the declared range holds the version, and so meets every key
+            // that does, or a rule that gives this version claimed another range.
+            let declared = decides(&in_key);
+            let named = rules.iter().filter(|rule| rule.target.name == name);
+            let moved = named.filter(|rule| {
+                let claims = |other: &OverrideRule| std::ptr::eq(other, *rule) || always(other);
+                let decided = decides(&claims);
+                decided.is_some_and(|decided| std::ptr::eq(decided, *rule)) && gives(rule)
+            });
+            let mut reached = std::iter::once(declared)
+                .filter(|rule| rule.is_none_or(gives))
+                .chain(moved.map(Some))
+                .map(|rule| rule.map_or_else(|| block.to_vec(), |rule| rule.block_below(rules)));
+            let first = reached.next()?;
+            if reached.any(|other| other != first) {
+                return None;
+            }
+            below.push(first);
+        }
+        Some(Blocks::new(below))
     }
 
     fn decide<'a>(
@@ -611,16 +644,10 @@ impl OverrideSelection {
         claims: impl Fn(&OverrideRule) -> bool,
     ) -> (Option<&'a OverrideRule>, Blocks) {
         let frames = ancestor_frames(above.parents);
-        let rank = |rule: &OverrideRule| (rule.block.len(), rule.named_parents().count());
         let mut decided: Vec<&OverrideRule> = Vec::new();
         let mut below = Vec::new();
         for block in above.blocks.each() {
-            let claiming = |rule: &&OverrideRule| rule.claims_in(name, &frames, block);
-            let mut matching: Vec<_> = rules.iter().filter(claiming).collect();
-            matching.retain(|rule| claims(rule));
-            let first = matching.iter().map(|rule| rank(rule)).max();
-            matching.retain(|rule| Some(rank(rule)) == first);
-            let rule = self.order.pick(&matching);
+            let rule = self.deciding(rules, name, &frames, block, &claims);
             below.push(rule.map_or_else(|| block.to_vec(), |rule| rule.block_below(rules)));
             decided.extend(rule);
         }
@@ -629,6 +656,23 @@ impl OverrideSelection {
             rule.replacement.is_some() && decided.iter().any(|one| std::ptr::eq(*one, *rule))
         });
         (first, Blocks::new(below))
+    }
+
+    /// The rule that decides `name` in `block`, of those that claim its range.
+    fn deciding<'a>(
+        self,
+        rules: &'a [OverrideRule],
+        name: &str,
+        frames: &[AncestorFrame<'_>],
+        block: &[Segment],
+        claims: &dyn Fn(&OverrideRule) -> bool,
+    ) -> Option<&'a OverrideRule> {
+        let rank = |rule: &OverrideRule| (rule.block.len(), rule.named_parents().count());
+        let claiming = |rule: &&OverrideRule| rule.claims_in(name, frames, block) && claims(rule);
+        let mut matching: Vec<_> = rules.iter().filter(claiming).collect();
+        let first = matching.iter().map(|rule| rank(rule)).max();
+        matching.retain(|rule| Some(rank(rule)) == first);
+        self.order.pick(&matching)
     }
 }
 
@@ -1260,6 +1304,34 @@ mod tests {
                 want,
                 "{overrides:?}, {paths:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_locked_version_enters_a_block_unless_the_range_declared_for_it_decides() {
+        let moved = &[("a@1", "2.0.0"), ("a@1>**>b", "1")][..];
+        let elsewhere = &[("a@1", "1.5.0"), ("a@1>**>b", "1"), ("a@2", "1.2.0")][..];
+        for (overrides, installed, enters) in [
+            (&[("a>**>b", "1")][..], "3.0.0", Some(true)),
+            (&[("a@1>**>b", "1")], "1.5.0", Some(true)),
+            (&[("a@1>**>b", "1")], "2.0.0", Some(false)),
+            (moved, "2.0.0", None),
+            (moved, "2.1.0", Some(false)),
+            (&[("a@1>**>b", "1"), ("a", "1.5.0")], "1.5.0", None),
+            (&[("a", "1.5.0"), ("a@1>**>b", "1")], "1.5.0", Some(false)),
+            (elsewhere, "1.2.0", Some(false)),
+        ] {
+            let raw = overrides
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()));
+            let above = Above {
+                parents: &[],
+                blocks: &Blocks::default(),
+            };
+            let rules = compile(&raw.collect());
+            let below = OverrideSelection::NPM.enter_installed(&rules, "a", installed, above);
+            let entered = below.map(|blocks| blocks != Blocks::default());
+            assert_eq!(entered, enters, "{overrides:?}, {installed}");
         }
     }
 

@@ -2,7 +2,8 @@
 use crate::{LocalSource, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
-use aube_util::pkg::{split_name_spec, workspace_alias_target};
+use aube_util::path::normalize_dep_path;
+use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, split_name_spec};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 impl LockfileGraph {
@@ -51,11 +52,13 @@ pub fn without_peers(dep_path: &str) -> &str {
 
 /// The nested overrides in force in each project of `manifests`, by importer
 /// path. Every member is a dependency of the workspace, and may be one of other
-/// members, whose own then reach it. The root project is no one's.
+/// members, whose own then reach it. A directory of `linked` is no member, and
+/// only a link to it reaches it. The root project is no one's.
 pub fn project_blocks(
     rules: &[OverrideRule],
     selection: OverrideSelection,
     manifests: &[(String, PackageJson)],
+    linked: &[(String, PackageJson)],
 ) -> BTreeMap<String, Blocks> {
     if rules.iter().all(|rule| rule.block.is_empty()) {
         return BTreeMap::new();
@@ -65,6 +68,11 @@ pub fn project_blocks(
         .filter(|(path, _)| path != ".")
         .filter_map(|(path, manifest)| Some((manifest.name.as_deref()?, (path.as_str(), manifest))))
         .collect();
+    let projects: BTreeMap<&str, &PackageJson> = manifests
+        .iter()
+        .chain(linked)
+        .map(|(path, manifest)| (path.as_str(), manifest))
+        .collect();
     let mut blocks: BTreeMap<String, Blocks> = members
         .iter()
         .map(|(name, (path, manifest))| {
@@ -73,21 +81,28 @@ pub fn project_blocks(
                 parents: &[],
                 blocks: &Blocks::default(),
             };
-            let entered = selection.enter_installed(rules, name, version, outside);
+            let (_, entered) = selection.enter(rules, name, version, version, outside);
             (path.to_string(), entered)
         })
         .collect();
-    let mut changed: Vec<&(String, PackageJson)> = manifests.iter().collect();
-    while let Some((path, manifest)) = changed.pop() {
-        let above = blocks.get(path).cloned().unwrap_or_default();
+    let mut changed: Vec<&str> = projects.keys().copied().collect();
+    while let Some(project) = changed.pop() {
+        let above = blocks.get(project).cloned().unwrap_or_default();
+        let manifest = projects[project];
         for (name, declared) in manifest
             .dependencies
             .iter()
             .chain(&manifest.dev_dependencies)
             .chain(&manifest.optional_dependencies)
         {
-            let target = workspace_alias_target(declared).unwrap_or(name);
-            let Some((path, member)) = members.get(target) else {
+            let target = match (directory(project, declared), parse_workspace_spec(declared)) {
+                (Some(dir), _) => projects
+                    .get_key_value(dir.as_str())
+                    .map(|(path, manifest)| (*path, *manifest)),
+                (None, Some(WorkspaceSpec::Alias { name, .. })) => members.get(name).copied(),
+                _ => members.get(name.as_str()).copied(),
+            };
+            let Some((path, target)) = target.filter(|(path, _)| *path != ".") else {
                 continue;
             };
             let above = Above {
@@ -96,21 +111,33 @@ pub fn project_blocks(
             };
             // `workspace:*` and a path say nothing to match a key's range by.
             let declared = range_of(declared);
-            let version = member.version.as_deref().unwrap_or(declared);
+            let version = target.version.as_deref().unwrap_or(declared);
             let range = aube_semver::parse_range(declared).map_or(version, |_| declared);
             let (picked, reached) = selection.enter(rules, name, range, range, above);
-            if !links(picked.map_or(declared, range_of), member) {
+            if !links(picked.map_or(declared, range_of), target) {
                 continue;
             }
-            let known = &blocks[*path];
+            let known = blocks.get(path).cloned().unwrap_or_default();
             let joined = known.join(&reached);
-            if joined != *known {
+            if joined != known {
                 blocks.insert(path.to_string(), joined);
-                changed.extend(manifests.iter().find(|(known, _)| known == path));
+                changed.push(path);
             }
         }
     }
     blocks
+}
+
+/// The directory `spec` names in place of a package, from the workspace root.
+fn directory(project: &str, spec: &str) -> Option<String> {
+    let path = match parse_workspace_spec(spec) {
+        Some(WorkspaceSpec::Path(path)) => path,
+        _ => ["link:", "portal:", "file:"]
+            .iter()
+            .find_map(|protocol| spec.strip_prefix(protocol))
+            .or_else(|| spec.starts_with('.').then_some(spec))?,
+    };
+    Some(normalize_dep_path(&format!("{project}/{path}")))
 }
 
 /// The range `spec` declares. An alias goes by its own, whatever it names, as in
@@ -166,11 +193,12 @@ mod tests {
             project("apart", &[("inner", "npm:inner"), ("outer", "latest")]),
             project("aliased", &[("inner", "npm:inner@^1.0.0")]),
             project("renamed", &[("other", "workspace:inner@*")]),
+            project("beside", &[("other", "link:../inner")]),
         ];
         let holds_in = |keys: &[(&str, &str)]| -> Vec<&str> {
             let raw = keys.iter().map(|(k, v)| (k.to_string(), v.to_string()));
             let rules = compile(&raw.collect());
-            let blocks = project_blocks(&rules, OverrideSelection::NPM, &manifests);
+            let blocks = project_blocks(&rules, OverrideSelection::NPM, &manifests, &[]);
             let applies = |path: &str| {
                 let above = Above {
                     parents: &[],
@@ -189,7 +217,7 @@ mod tests {
         assert_eq!(holds_in(&[("middle@2>**>leaf", "2")]), [""; 0]);
         assert_eq!(holds_in(&[("released>**>leaf", "2")]), ["released"]);
         assert_eq!(holds_in(&[("apart>**>leaf", "2")]), ["apart"]);
-        for parent in ["aliased", "renamed"] {
+        for parent in ["aliased", "renamed", "beside"] {
             let key = format!("{parent}>**>leaf");
             assert_eq!(holds_in(&[(&key, "2")]), [&linked[..], &[parent]].concat());
         }

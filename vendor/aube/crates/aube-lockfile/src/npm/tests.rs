@@ -4846,6 +4846,7 @@ fn test_parse_npm_file_directories_inside_the_project_are_importers() {
         graph.check_file_link_drift(
             root,
             &manifest,
+            &[],
             &no_overrides,
             &Default::default(),
             &from_disk
@@ -4862,6 +4863,7 @@ fn test_parse_npm_file_directories_inside_the_project_are_importers() {
             graph.check_file_link_drift(
                 root,
                 &manifest,
+                &[],
                 &no_overrides,
                 &Default::default(),
                 &from_disk
@@ -4870,6 +4872,53 @@ fn test_parse_npm_file_directories_inside_the_project_are_importers() {
         ),
         "a devDependency dropped from `dep` is drift"
     );
+}
+
+/// A nested override follows the links from its project into a `file:`
+/// directory, whose own `package.json` still has the range it replaced.
+#[test]
+fn a_nested_override_explains_what_a_file_directory_holds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let lib = r#"{"name":"lib","version":"1.0.0","dependencies":{"leaf":"^1.0.0"}}"#;
+    std::fs::create_dir(root.join("lib")).unwrap();
+    std::fs::write(root.join("lib/package.json"), lib).unwrap();
+    let path = root.join("package-lock.json");
+    std::fs::write(
+        &path,
+        r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"packages":{
+            "":{"name":"app","version":"1.0.0","workspaces":["outer"]},
+            "lib":{"version":"1.0.0","dependencies":{"leaf":"2.0.0"}},
+            "node_modules/leaf":{"version":"2.0.0"},
+            "node_modules/lib":{"resolved":"lib","link":true},
+            "node_modules/outer":{"resolved":"outer","link":true},
+            "outer":{"version":"1.0.0","dependencies":{"lib":"file:../lib"}}}}"#,
+    )
+    .unwrap();
+    let outer = r#"{"name":"outer","version":"1.0.0","dependencies":{"lib":"file:../lib"}}"#;
+    let outer = (
+        "outer".to_string(),
+        aube_manifest::PackageJson::parse(Path::new("package.json"), outer.to_string()).unwrap(),
+    );
+    let drift = |parent: &str| {
+        let app = format!(
+            r#"{{"name":"app","version":"1.0.0","workspaces":["outer"],"overrides":{{"{parent}":{{"leaf":"2.0.0"}}}}}}"#
+        );
+        let app = aube_manifest::PackageJson::parse(Path::new("package.json"), app).unwrap();
+        super::read::parse(&path, &app)
+            .unwrap()
+            .check_file_link_drift(
+                root,
+                &app,
+                std::slice::from_ref(&outer),
+                &OverrideMap::new(),
+                &Default::default(),
+                &from_disk,
+            )
+    };
+    assert_eq!(drift("outer"), DriftStatus::Fresh);
+    assert_eq!(drift("lib"), DriftStatus::Fresh);
+    assert!(matches!(drift("other"), DriftStatus::Stale { .. }));
 }
 
 #[test]
@@ -4920,6 +4969,7 @@ fn test_write_byte_identical_to_native_npm_with_file_directory_flags() {
         graph.check_file_link_drift(
             path.parent().unwrap(),
             &manifest,
+            &[],
             &OverrideMap::new(),
             &Default::default(),
             &from_disk,

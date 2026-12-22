@@ -7888,6 +7888,7 @@ fn resolver_towards_leaf(overrides: &[(&str, &str)]) -> Resolver {
     let mut resolver = Resolver::new(client).with_overrides(overrides.collect());
     for (name, versions, dependency) in [
         ("far", &["1.0.0"][..], Some("parent")),
+        ("newer", &["1.0.0"], Some("parent@^2.0.0")),
         ("parent", &["1.0.0", "1.1.0", "2.0.0"], Some("shared")),
         ("another", &["1.0.0"], Some("path")),
         ("path", &["1.0.0"], Some("shared")),
@@ -7897,12 +7898,17 @@ fn resolver_towards_leaf(overrides: &[(&str, &str)]) -> Resolver {
     ] {
         let mut packument = make_packument(name, versions, versions[versions.len() - 1]);
         for version in packument.versions.values_mut() {
-            let dependency = dependency.map(|name| (name.to_string(), "^1.0.0".to_string()));
-            version.dependencies.extend(dependency);
+            version.dependencies.extend(dependency.map(wanted));
         }
         resolver.cache.insert(name.to_string(), packument);
     }
     resolver
+}
+
+/// The dependency `name[@range]` declares.
+fn wanted(dependency: &str) -> (String, String) {
+    let (name, range) = dependency.split_once('@').unwrap_or((dependency, "^1.0.0"));
+    (name.to_string(), range.to_string())
 }
 
 /// Resolves `projects`, the root first, each with the `name@range`s it depends on.
@@ -7914,14 +7920,10 @@ async fn resolve_projects(
     let mut manifests = Vec::new();
     let mut members = std::collections::HashMap::new();
     for (name, dependencies) in projects {
-        let range = |dependency: &&str| {
-            let (name, range) = dependency.split_once('@').unwrap_or((dependency, "^1.0.0"));
-            (name.to_string(), range.to_string())
-        };
         let manifest = PackageJson {
             name: Some(name.to_string()),
             version: Some("1.0.0".to_string()),
-            dependencies: dependencies.iter().map(range).collect(),
+            dependencies: dependencies.iter().map(|name| wanted(name)).collect(),
             ..Default::default()
         };
         if manifests.is_empty() {
@@ -8056,17 +8058,31 @@ async fn an_override_nested_under_a_version_pins_the_package_that_holds_it() {
             "2.0.0",
             "2.0.0",
         ),
+        (
+            &[("parent@1", "2.0.0"), ("parent@1>**>leaf", "2.0.0")],
+            "newer",
+            "2.0.0",
+            "1.0.0",
+        ),
+        (
+            &[("parent@1>**>leaf", "2.0.0"), ("parent", "1.1.0")],
+            "newer",
+            "1.1.0",
+            "1.0.0",
+        ),
     ] {
         let projects = [("app", &[declared][..])];
         let graph = resolve_towards_leaf(overrides, &projects, None).await;
         let again = resolve_towards_leaf(overrides, &projects, Some(&graph)).await;
+        let bare = without_declarations(&graph);
+        let bare = resolve_towards_leaf(overrides, &projects, Some(&bare)).await;
         // From before the nested override, `parent` is known by its version alone.
         let flat = overrides.iter().filter(|(key, _)| !key.contains("**"));
         let flat: Vec<_> = flat.copied().collect();
         let before = resolve_towards_leaf(&flat, &projects, None).await;
         let before = without_declarations(&before);
         let added = resolve_towards_leaf(overrides, &projects, Some(&before)).await;
-        for graph in [graph, again, added] {
+        for graph in [graph, again, bare, added] {
             let versions = [versions_of(&graph, "parent"), versions_of(&graph, "leaf")];
             assert_eq!(versions, [[parent], [leaf]], "{overrides:?} on {declared}");
         }
@@ -8111,6 +8127,7 @@ async fn an_override_nested_under_a_package_follows_what_it_comes_to_reach() {
     for (parent, dependency, value, pinned) in [
         ("outer", "inner@workspace:*", "2.0.0", &["2.0.0"][..]),
         ("outer", "other@workspace:inner@*", "2.0.0", &["2.0.0"]),
+        ("outer", "other@workspace:../inner", "2.0.0", &["2.0.0"]),
         ("parent", "parent", "2.0.0", &["2.0.0"]),
         ("parent", "parent", "-", &[]),
     ] {

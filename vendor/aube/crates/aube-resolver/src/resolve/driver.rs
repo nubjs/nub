@@ -141,7 +141,9 @@ fn parse_named_registry_spec(
 /// queue; the fields are [`ResolveTask`]'s.
 struct ReusedEdge {
     range: String,
-    override_decided: bool,
+    /// The nested overrides in force below, or `None` for an edge that overrides
+    /// are matched against again.
+    decided: Option<Blocks>,
     range_from_override: bool,
 }
 
@@ -3307,15 +3309,7 @@ impl<'a> ResolveDriver<'a> {
                 } else {
                     DepType::Production
                 };
-                // An edge that is not matched again enters its blocks here.
-                let selection = self.resolver.override_selection;
-                let rules = &self.resolver.override_rules;
-                let declared = locked_pkg.declared_dependencies.get(dep_name);
-                let blocks = match declared.filter(|_| locked_pkg.declared_dependencies_known) {
-                    _ if !reused.override_decided => task.blocks.clone(),
-                    Some(range) => selection.enter(rules, dep_name, range, range, above).1,
-                    None => selection.enter_installed(rules, dep_name, &reused.range, above),
-                };
+                let override_decided = reused.decided.is_some();
                 let mut edge = ResolveTask::transitive(
                     dep_name.clone(),
                     reused.range,
@@ -3323,9 +3317,9 @@ impl<'a> ResolveDriver<'a> {
                     dep_path.clone(),
                     task.importer.clone(),
                     child_ancestors.clone(),
-                    blocks,
+                    reused.decided.unwrap_or_else(|| task.blocks.clone()),
                 );
-                edge.override_decided = reused.override_decided;
+                edge.override_decided = override_decided;
                 edge.range_from_override = reused.range_from_override;
                 if locked_pkg.optional_dependencies.contains_key(dep_name)
                     && crate::package_ext::is_database_peer(
@@ -3470,13 +3464,14 @@ impl<'a> ResolveDriver<'a> {
         let foreign_source =
             edge_names_a_source(edge) && !self.workspace_packages.contains_key(name);
         let Some(declared) = locked_pkg.declared_dependencies.get(name) else {
-            return (!foreign_source || self.pick_override(name, edge, above).is_some())
-                .then(|| self.reused_edge(name, edge, false));
+            return (!foreign_source || self.enter_override(name, edge, above).0.is_some())
+                .then(|| self.reused_edge(name, edge, None));
         };
-        if self.pick_override(name, declared, above).is_some() {
+        let (picked, below) = self.enter_override(name, declared, above);
+        if picked.is_some() {
             return Some(ReusedEdge {
                 range: declared.clone(),
-                override_decided: false,
+                decided: None,
                 range_from_override: false,
             });
         }
@@ -3502,7 +3497,7 @@ impl<'a> ResolveDriver<'a> {
                 .is_some_and(|held| source_matches_declaration(&held, declared))
         };
         (!was_overridden && (!foreign_source || declares_the_source()))
-            .then(|| self.reused_edge(name, edge, true))
+            .then(|| self.reused_edge(name, edge, Some(below)))
     }
 
     /// One of [`Self::reused_edges`] from a pnpm-style lockfile, which keeps no
@@ -3514,6 +3509,12 @@ impl<'a> ResolveDriver<'a> {
         edge: &str,
         above: Above<'_>,
     ) -> Option<ReusedEdge> {
+        let below = self.resolver.override_selection.enter_installed(
+            &self.resolver.override_rules,
+            name,
+            edge,
+            above,
+        )?;
         let frames = override_rule::ancestor_frames(above.parents);
         let mut claiming = self
             .recorded_override_rules
@@ -3523,14 +3524,14 @@ impl<'a> ResolveDriver<'a> {
             .peekable();
         if edge_names_a_source(edge) {
             if self.workspace_packages.contains_key(name) {
-                return Some(self.reused_edge(name, edge, true));
+                return Some(self.reused_edge(name, edge, Some(below)));
             }
             let from_override = claiming.any(is_non_registry_specifier);
             // A peer's source is the one some other declaration bound it to.
             return (from_override || !locked_pkg.peer_dependencies.contains_key(name)).then(
                 || ReusedEdge {
                     range_from_override: from_override,
-                    ..self.reused_edge(name, edge, true)
+                    ..self.reused_edge(name, edge, Some(below))
                 },
             );
         }
@@ -3545,31 +3546,27 @@ impl<'a> ResolveDriver<'a> {
         if unlocked && claiming.any(|value| version_satisfies(edge, strip_alias_prefix(value))) {
             return None;
         }
-        Some(self.reused_edge(name, edge, !unlocked))
+        Some(self.reused_edge(name, edge, (!unlocked).then_some(below)))
     }
 
     /// An edge as the lockfile holds it.
-    fn reused_edge(&self, name: &str, edge: &str, override_decided: bool) -> ReusedEdge {
+    fn reused_edge(&self, name: &str, edge: &str, decided: Option<Blocks>) -> ReusedEdge {
         ReusedEdge {
             range: self
                 .locked_index
                 .local_specifier(name, edge)
                 .unwrap_or_else(|| edge.to_string()),
-            override_decided,
+            decided,
             range_from_override: false,
         }
     }
 
-    /// The value the override that applies to `name` gives it; see
-    /// [`override_rule::OverrideSelection::pick`].
-    fn pick_override(&self, name: &str, range: &str, above: Above<'_>) -> Option<&str> {
-        self.resolver.override_selection.pick(
-            &self.resolver.override_rules,
-            name,
-            range,
-            range,
-            above,
-        )
+    /// The value the override that applies to `name` gives it, and the nested
+    /// ones in force below; see [`override_rule::OverrideSelection::enter`].
+    fn enter_override(&self, name: &str, range: &str, above: Above<'_>) -> (Option<&str>, Blocks) {
+        let rules = &self.resolver.override_rules;
+        let selection = self.resolver.override_selection;
+        selection.enter(rules, name, range, range, above)
     }
 
     /// The peers `name@version` names only in `peerDependenciesMeta`, read from

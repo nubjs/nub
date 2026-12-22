@@ -182,7 +182,8 @@ impl Resolver {
                 Some((path.clone(), PackageJson::from_path(&manifest).ok()?))
             });
         let all: Vec<_> = manifests.iter().cloned().chain(others).collect();
-        aube_lockfile::project_blocks(&self.override_rules, self.override_selection, &all)
+        // A directory outside the workspace resolves as a package.
+        aube_lockfile::project_blocks(&self.override_rules, self.override_selection, &all, &[])
     }
 
     /// The overrides a lockfile records: pnpm stores catalog-expanded values in

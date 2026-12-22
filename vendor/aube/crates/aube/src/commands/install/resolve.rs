@@ -630,6 +630,7 @@ fn local_package_drift(
         && let stale @ DriftStatus::Stale { .. } = graph.check_file_link_drift(
             cwd,
             manifest,
+            manifests,
             &ws_config.overrides,
             &Default::default(),
             read_manifest,
