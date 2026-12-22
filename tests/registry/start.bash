@@ -11,10 +11,9 @@
 # check-safety.mts).
 #
 # Failure model: this file is `source`d, so a failure cannot exit the caller's
-# shell. Instead it signals failure by NOT exporting NUB_TEST_REGISTRY and
-# leaving VERDACCIO_PID unset — the Rust test guards read the var, so a dead
-# registry self-skips the suite instead of flipping every guard to "run against
-# a dead port".
+# shell. Instead it returns 1, with NUB_TEST_REGISTRY and VERDACCIO_PID unset —
+# the Rust test guards read the var, so a dead registry fails the suites that
+# need it by name instead of flipping every guard to "run against a dead port".
 
 REGISTRY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VERDACCIO_PORT="${VERDACCIO_PORT:-4874}"
@@ -23,7 +22,7 @@ CONFIG_FILE="$REGISTRY_DIR/config.yaml"
 REGISTRY_PROBE_PKG="is-positive"
 
 # Clear any stale guard var from a prior successful source so a failure in
-# THIS run self-skips the suite instead of inheriting a dead-registry URL.
+# THIS run can't leave the suites a dead-registry URL.
 unset NUB_TEST_REGISTRY
 
 # Verdaccio serves real third-party packages, so this runs only on GitHub
@@ -111,8 +110,8 @@ while ! registry_is_ours "$VERDACCIO_PORT"; do
 done
 
 # Only export the guard var once the registry is confirmed serving. This is the
-# one signal the Rust test guards read; setting it unconditionally would flip
-# them from "skip" to "run against a dead port" on a failed start.
+# one signal the Rust test guards read; setting it unconditionally would have
+# them run against a dead port after a failed start.
 export NUB_TEST_REGISTRY="http://localhost:${VERDACCIO_PORT}"
 export VERDACCIO_PID
 echo "Verdaccio started on ${NUB_TEST_REGISTRY} (PID ${VERDACCIO_PID})"

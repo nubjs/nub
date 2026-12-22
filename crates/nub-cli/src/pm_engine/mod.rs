@@ -2668,6 +2668,8 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     };
     let pnpm_10_or_older =
         read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 10);
+    let pnpm_12_or_newer =
+        read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major >= 12);
     // Only a declared pnpm 9/10 pin selects the older pnpm rules, so an unpinned
     // project keeps the current ones.
     let peer_hoisting = match &surface {
@@ -2730,6 +2732,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.peer_hoisting = peer_hoisting;
+        c.records_ssh_git_remote = !pnpm_12_or_newer;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`

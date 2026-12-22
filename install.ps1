@@ -18,9 +18,12 @@ switch ($Arch) {
 
 # --- Downloads ---
 
-# Save $Url to $OutFile. A connection that sends nothing for this long is dead: it
-# is dropped and tried again, twice. The limit is on silence and never on total
-# time, so a slow download that keeps moving runs to the end.
+# Save $Url to $OutFile, or without one ask only for its headers. Returns the
+# address that answered, after any redirect.
+#
+# A connection that sends nothing for this long is dead: it is dropped and tried
+# again, twice. The limit is on silence and never on total time, so a slow download
+# that keeps moving runs to the end.
 #
 # Invoke-WebRequest can't do this everywhere. Left alone, a server that never
 # answers holds it forever, and so does a download that stalls partway on pwsh
@@ -37,11 +40,12 @@ function Get-WebRequestDefault([string] $Name) {
 }
 
 function Save-NubDownload {
-    param([string] $Url, [string] $OutFile, [hashtable] $Headers = @{})
+    param([string] $Url, [string] $OutFile)
 
     for ($attempt = 1; ; $attempt++) {
         $request = [System.Net.WebRequest]::Create($Url)
-        $request.UserAgent = "nub-installer"  # GitHub's API refuses a request with none
+        $request.UserAgent = "nub-installer"
+        if (-not $OutFile) { $request.Method = "HEAD" }
         # A company network may set its proxy only as a default for Invoke-WebRequest.
         $proxy = Get-WebRequestDefault "Proxy"
         if ($proxy) {
@@ -50,18 +54,18 @@ function Save-NubDownload {
             if ($credential) { $request.Proxy.Credentials = $credential.GetNetworkCredential() }
             elseif (Get-WebRequestDefault "ProxyUseDefaultCredentials") { $request.Proxy.UseDefaultCredentials = $true }
         }
-        foreach ($name in $Headers.Keys) { $request.Headers[$name] = $Headers[$name] }
         $file = $null
         try {
             $response = $request.GetResponseAsync()
-            $file = [System.IO.File]::Create($OutFile)
+            $file = if ($OutFile) { [System.IO.File]::Create($OutFile) } else { [System.IO.Stream]::Null }
             $copy = $null
             $received = 0
             $lastData = [DateTime]::UtcNow
             # Poll, so Ctrl+C still works: PowerShell can't interrupt a .NET call.
             while (-not ($copy -and $copy.IsCompleted)) {
                 if (-not $copy -and $response.IsCompleted) {
-                    $copy = $response.GetAwaiter().GetResult().GetResponseStream().CopyToAsync($file)
+                    $answer = $response.GetAwaiter().GetResult()
+                    $copy = $answer.GetResponseStream().CopyToAsync($file)
                     $lastData = [DateTime]::UtcNow
                 }
                 if ($file.Position -ne $received) {
@@ -74,7 +78,7 @@ function Save-NubDownload {
                 Start-Sleep -Milliseconds 50
             }
             $null = $copy.GetAwaiter().GetResult()
-            return
+            return $answer.ResponseUri.AbsoluteUri
         } catch {
             $cause = $_.Exception.GetBaseException()
             $status = 0
@@ -98,19 +102,14 @@ function Save-NubDownload {
 # --- Version ---
 $Version = if ($args.Count -gt 0) { $args[0] } else { "latest" }
 if ($Version -eq "latest") {
-    # Authenticate the GitHub API call when a token is available: CI runners share
-    # an IP and hit the 60/hr unauthenticated rate limit (403). Real users without
-    # GITHUB_TOKEN use the anonymous path unchanged.
-    $apiHeaders = @{}
-    if ($env:GITHUB_TOKEN) { $apiHeaders["Authorization"] = "token $env:GITHUB_TOKEN" }
-    $TmpLatest = Join-Path $env:TEMP "nub-latest-$PID.json"
-    try {
-        Save-NubDownload "https://api.github.com/repos/nubjs/nub/releases/latest" $TmpLatest $apiHeaders
-        $Release = [System.IO.File]::ReadAllText($TmpLatest) | ConvertFrom-Json
-    } finally {
-        if (Test-Path $TmpLatest) { Remove-Item -Force $TmpLatest }
+    # This page redirects to the newest release's. GitHub's API knows the version too,
+    # but refuses an address after 60 anonymous calls in an hour, and an office, a CI
+    # provider or a Docker host is one address.
+    $Latest = Save-NubDownload "https://github.com/nubjs/nub/releases/latest"
+    if ($Latest -notmatch "/releases/tag/v(?<Version>[^/?#]+)$") {
+        throw "Failed to determine latest version"
     }
-    $Version = $Release.tag_name -replace "^v", ""
+    $Version = $Matches["Version"]
 }
 $ReleaseTag = "v$Version"
 $DisplayVersion = "v$Version"
@@ -145,8 +144,8 @@ $TmpChecksum = Join-Path $env:TEMP "nub-$Target-$PID.zip.sha256"
 $prevProgressPreference = $ProgressPreference
 try {
     $ProgressPreference = 'SilentlyContinue'
-    Save-NubDownload $Url $TmpZip
-    Save-NubDownload $ChecksumUrl $TmpChecksum
+    $null = Save-NubDownload $Url $TmpZip
+    $null = Save-NubDownload $ChecksumUrl $TmpChecksum
 
     # The sidecar detects corrupt, truncated, stale-cache, or mismatched assets. It
     # is not an independent authenticity check because both files share an origin.
