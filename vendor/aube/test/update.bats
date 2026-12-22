@@ -278,6 +278,46 @@ YAML
 	assert_output --partial "version: 1.0.0"
 }
 
+@test "aube update <pkg> at the workspace root keeps the override a member's dependency takes" {
+	# As above, with the member's copy decided by an override, whose value
+	# the lockfile records in place of the declared range.
+	mkdir -p packages/app
+	cat >pnpm-workspace.yaml <<'YAML'
+packages:
+  - packages/*
+autoInstallPeers: false
+resolvePeersFromWorkspaceRoot: true
+overrides:
+  app>@pnpm.e2e/peer-a: 1.0.0
+YAML
+	echo '{"name":"root","private":true,"dependencies":{"@pnpm.e2e/peer-a":"1.0.0","@pnpm.e2e/peer-b":"1.0.0","@pnpm.e2e/peer-c":"1.0.0"}}' >package.json
+	echo '{"name":"app","version":"1.0.0","dependencies":{"@pnpm.e2e/abc":"1.0.0","@pnpm.e2e/peer-a":"^1.0.0"}}' >packages/app/package.json
+	run aube install --lockfile-only
+	assert_success
+
+	run aube update @pnpm.e2e/peer-a@1.0.1 --lockfile-only
+	assert_success
+	run sed -n '/^  packages\/app:/,/^packages:/p' pnpm-lock.yaml
+	assert_output --partial "specifier: 1.0.0"
+	refute_output --partial "specifier: ^1.0.0"
+	run aube install --frozen-lockfile --lockfile-only
+	assert_success
+}
+
+@test "aube update keeps a range an override replaces with the same text" {
+	cat >pnpm-workspace.yaml <<'YAML'
+overrides:
+  is-odd: ^0.1.0
+YAML
+	echo '{"name":"root","private":true,"dependencies":{"is-odd":"^0.1.0"}}' >package.json
+	run aube update --lockfile-only
+	assert_success
+	run grep "^  is-odd@" pnpm-lock.yaml
+	assert_output --partial "is-odd@0.1.2:"
+	run grep -F '"is-odd":"^0.1.0"' package.json
+	assert_success
+}
+
 @test "aube update <pkg> at the workspace root re-resolves a member range edited past its lock" {
 	# The member's range now excludes its locked copy (edited without an
 	# install), so its re-resolve picks a version in the new range.
