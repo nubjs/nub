@@ -260,7 +260,7 @@ verb_cli! {
         #[usage(subcommand)]
         command: aube::commands::peers::PeersCommand,
         /// Change to directory before running.
-        #[usage(short = 'C', long = "dir", value_name = "DIR")]
+        #[usage(short = 'C', long = "dir", value_name = "DIR", global)]
         dir: Option<PathBuf>,
     }
 }

@@ -905,8 +905,8 @@ fn take_dlx_node_flag(args: &[String]) -> (bool, Vec<String>) {
 
 fn run_dlx(typed: &str, args: &[String]) -> Result<i32> {
     // `nub --node dlx <tool>` and `nub dlx --node <tool>` both land here as
-    // `--node` in the flag region: the leading-flag normalizer in cli.rs moves a
-    // pre-verb run-flag to just after the verb.
+    // `--node` in the flag region: `leading::command_first` moves an
+    // option written before the verb to just after it.
     let (compat_mode, args) = take_dlx_node_flag(args);
     let (globals, verb) = parse_or_return!(DlxCli, typed, &args);
     // Bare `nub dlx` / leading `--help`: the trailing var-arg swallowed the
