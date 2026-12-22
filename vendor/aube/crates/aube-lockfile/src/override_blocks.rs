@@ -34,7 +34,7 @@ pub fn project_blocks(
     let mut changed: Vec<&(String, PackageJson)> = manifests.iter().collect();
     while let Some((path, manifest)) = changed.pop() {
         let above = blocks.get(path).cloned().unwrap_or_default();
-        for (name, range) in manifest
+        for (name, declared) in manifest
             .dependencies
             .iter()
             .chain(&manifest.dev_dependencies)
@@ -48,10 +48,10 @@ pub fn project_blocks(
                 blocks: &above,
             };
             // `workspace:*` and a path say nothing to match a key's range by.
-            let version = member.version.as_ref().unwrap_or(range);
-            let range = aube_semver::parse_range(range).map_or(version, |_| range);
+            let version = member.version.as_ref().unwrap_or(declared);
+            let range = aube_semver::parse_range(declared).map_or(version, |_| declared);
             let (picked, reached) = selection.enter(rules, name, range, range, above);
-            if !links(picked.unwrap_or(range), member) {
+            if !links(picked.unwrap_or(declared), member) {
                 continue;
             }
             let known = &blocks[*path];
@@ -65,13 +65,25 @@ pub fn project_blocks(
     blocks
 }
 
-/// Whether a dependency on a member's name is the member rather than a release.
-fn links(range: &str, member: &PackageJson) -> bool {
+/// Whether a dependency on a member's name is the member rather than a release:
+/// a range its version is in, or its directory. A tag or an alias is neither.
+fn links(spec: &str, member: &PackageJson) -> bool {
     let version = member.version.as_deref().unwrap_or_default();
     let accepts = |range: aube_semver::Range| {
         node_semver::Version::parse(version).is_ok_and(|version| range.satisfies_node(&version))
     };
-    range == "*" || aube_semver::parse_range(range).map_or(true, accepts)
+    const LOCAL: [&str; 7] = [
+        "workspace:",
+        "link:",
+        "portal:",
+        "file:",
+        "catalog:",
+        ".",
+        "/",
+    ];
+    matches!(spec, "" | "*")
+        || aube_semver::parse_range(spec).is_ok_and(accepts)
+        || LOCAL.iter().any(|prefix| spec.starts_with(prefix))
 }
 
 #[cfg(test)]
@@ -96,6 +108,7 @@ mod tests {
             project("middle", &[("inner", "^1.0.0"), ("released", "^2.0.0")]),
             project("inner", &[("outer", "1.0.0")]),
             project("released", &[]),
+            project("apart", &[("inner", "latest"), ("outer", "npm:leaf@1")]),
         ];
         let holds_in = |keys: &[(&str, &str)]| -> Vec<&str> {
             let raw = keys.iter().map(|(k, v)| (k.to_string(), v.to_string()));
@@ -118,6 +131,7 @@ mod tests {
         assert_eq!(holds_in(&[("middle@1>**>leaf", "2")]), linked);
         assert_eq!(holds_in(&[("middle@2>**>leaf", "2")]), [""; 0]);
         assert_eq!(holds_in(&[("released>**>leaf", "2")]), ["released"]);
+        assert_eq!(holds_in(&[("apart>**>leaf", "2")]), ["apart"]);
         // An override that sends a dependency elsewhere takes the link away.
         let replaced = [("outer>**>leaf", "2"), ("outer>**>inner", "3")];
         assert_eq!(holds_in(&replaced), ["outer", "middle"]);

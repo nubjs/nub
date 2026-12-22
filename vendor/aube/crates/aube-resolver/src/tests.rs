@@ -7939,8 +7939,8 @@ fn versions_of(graph: &aube_lockfile::LockfileGraph, name: &str) -> Vec<String> 
     named.map(|package| package.version.clone()).collect()
 }
 
-/// `graph` as read back from a lockfile that keeps no declared ranges, as npm's
-/// and yarn's do not.
+/// `graph` as read back from a lockfile that keeps no declared ranges, as pnpm's
+/// does not.
 fn without_declarations(graph: &aube_lockfile::LockfileGraph) -> aube_lockfile::LockfileGraph {
     let mut graph = graph.clone();
     for package in graph.packages.values_mut() {
@@ -8085,6 +8085,33 @@ async fn an_override_nested_under_a_project_reaches_through_the_links_below_it()
             assert_eq!(versions_of(&graph, "leaf"), [want], "{overrides:?}");
             let inner = &graph.importers["packages/outer"][0].dep_path;
             assert_eq!(inner, &plain.importers["packages/outer"][0].dep_path);
+        }
+    }
+}
+
+// A package can enter or leave a nested override's block with the overrides as
+// they were, and the lockfile keeps the version it had on the other side.
+#[tokio::test]
+async fn an_override_nested_under_a_package_follows_what_it_comes_to_reach() {
+    let inner = ("inner", &["shared"][..]);
+    let none = &[][..];
+    for (overrides, outside, inside) in [
+        (
+            [("outer>**>leaf", "2.0.0")],
+            [("app", none), ("outer", none), inner],
+            [("app", none), ("outer", &["inner@workspace:*"]), inner],
+        ),
+        (
+            [("parent>**>leaf", "2.0.0")],
+            [("app", none), ("outer", none), inner],
+            [("app", none), ("outer", &["parent"]), inner],
+        ),
+    ] {
+        let mut graph = resolve_towards_leaf(&overrides, &outside, None).await;
+        for (projects, leaf) in [(inside, "2.0.0"), (outside, "1.0.0")] {
+            let existing = without_declarations(&graph);
+            graph = resolve_towards_leaf(&overrides, &projects, Some(&existing)).await;
+            assert_eq!(versions_of(&graph, "leaf"), [leaf], "{projects:?}");
         }
     }
 }
