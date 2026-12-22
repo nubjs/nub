@@ -1666,15 +1666,18 @@ fn a_bun_project_asks_the_registry_its_bun_asks() {
             }
             project.nub(&["install"]);
             assert_eq!(project.load("leaf"), loaded, "{bun} {npmrc_is_the_users}");
-            if loaded == "2.0.0" {
-                let shown = project.nub(&["config", "get", "registry"]);
-                assert_eq!(shown.trim(), asked.url, "{bun} {npmrc_is_the_users}");
-            }
-            // Bun has no release age in `.npmrc`, so one there keeps its rank.
-            project.write(".npmrc", "minimumReleaseAge=9\n");
+            let shown = project.nub(&["config", "get", "registry"]);
+            assert_eq!(shown.trim(), asked.url, "{bun} {npmrc_is_the_users}");
+            // Bun has no release age in `.npmrc`, so one there keeps its rank: the
+            // project's above its `bunfig.toml`, the user's below.
             project.write("bunfig.toml", "[install]\nminimumReleaseAge = 60\n");
-            let shown = project.nub(&["config", "get", "minimumReleaseAge"]);
-            assert_eq!(shown.trim(), "9", "{bun}");
+            let npmrc = project.dir.join(".npmrc");
+            for (place, minutes) in [(npmrc.clone(), "9"), (project.home.join(".npmrc"), "1")] {
+                let _ = std::fs::remove_file(&npmrc);
+                std::fs::write(place, "minimumReleaseAge=9\n").unwrap();
+                let shown = project.nub(&["config", "get", "minimumReleaseAge"]);
+                assert_eq!(shown.trim(), minutes, "{bun}");
+            }
             let _ = std::fs::remove_file(users_bunfig);
         }
     }

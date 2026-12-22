@@ -227,11 +227,15 @@ pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
     } else {
         Vec::new()
     };
+    let synthetic_npmrc_wins = aube_util::engine_context().synthetic_npmrc_wins;
     let mut split = SplitNpmrcEntries::default();
     for (src, k, v) in tagged {
         match src {
-            // Placed above the project's `.npmrc`, they outrank it here too.
+            // The two lists keep the order the files have in `tagged`.
             NpmrcSource::UserSynthetic if !split.project.is_empty() => split.project.push((k, v)),
+            NpmrcSource::ProjectSynthetic if !synthetic_npmrc_wins && !is_release_age(&k) => {
+                split.user.push((k, v));
+            }
             // Builtin + global sit below user in precedence but are
             // still non-project (locality: project wins over all of
             // them). They're emitted ahead of user by the walker, so
@@ -616,9 +620,7 @@ pub(super) fn load_npmrc_entries_tagged_with_globals(
 /// [`synthetic_npmrc_wins`](aube_util::EngineContext::synthetic_npmrc_wins) picks.
 fn synthetic_entries(above: bool, sources: &[NpmrcSource]) -> Vec<(NpmrcSource, String, String)> {
     let ctx = aube_util::engine_context();
-    // Bun knows no release age in `.npmrc`, so its order says nothing about one
-    // set there: that one keeps its rank.
-    let wins = |key: &str| ctx.synthetic_npmrc_wins && !key.starts_with("minimumReleaseAge");
+    let wins = |key: &str| ctx.synthetic_npmrc_wins && !is_release_age(key);
     let tagged = |&source: &NpmrcSource| {
         let entries = match source {
             NpmrcSource::UserSynthetic => &ctx.synthetic_user_npmrc_entries,
@@ -628,6 +630,12 @@ fn synthetic_entries(above: bool, sources: &[NpmrcSource]) -> Vec<(NpmrcSource, 
         entries.map(move |(key, value)| (source, key.clone(), value.clone()))
     };
     sources.iter().flat_map(tagged).collect()
+}
+
+/// Bun knows no release age in `.npmrc`, so its order says nothing about one set
+/// there: under either order that one keeps its rank.
+fn is_release_age(key: &str) -> bool {
+    key.starts_with("minimumReleaseAge")
 }
 
 fn load_user_npmrc_entries_tagged(
