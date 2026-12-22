@@ -88,8 +88,13 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         }
         .ok();
 
+        let dir = match per_project {
+            true => install::importer_project_dir(&cwd, importer),
+            false => cwd.clone(),
+        };
+        let kind = super::lockfile_kind_for_write(&dir)?;
         let mut resolver =
-            super::build_resolver(&cwd, &manifest, workspace_catalogs.clone(), None)?;
+            super::build_resolver(&cwd, &manifest, workspace_catalogs.clone(), None, kind)?;
         if per_project {
             let folders = manifests.iter().filter_map(|(importer, manifest)| {
                 Some((manifest.name.clone()?, importer.clone()))

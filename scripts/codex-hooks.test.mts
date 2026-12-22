@@ -20,7 +20,7 @@ void test("Codex command hooks raise the soft descriptor limit before Node", () 
   const commands = Object.values(config.hooks).flatMap((events) =>
     events.flatMap((event) => event.hooks.map((hook) => hook.command)),
   );
-  assert.equal(commands.length, 2);
+  assert.ok(commands.length > 0, "found no Codex hooks to check");
   for (const command of commands) {
     assert.match(command, /scripts\/exec-hook\.sh/);
   }

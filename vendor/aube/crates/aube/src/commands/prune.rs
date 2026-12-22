@@ -15,8 +15,8 @@
 //! `LockfileGraph` given a predicate. We then walk `node_modules/` and delete
 //! anything outside that set.
 
-use aube_lockfile::DepType;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
+use aube_lockfile::{DepType, LockedPackage};
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -149,11 +149,20 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
     // sweep removed (a direct devDep and a prod transitive sharing a name
     // at different versions); the dangling-symlink sweep in
     // `prune_top_level` cleans that, so the keep-set never leaves a dangler.
-    let closure_names: HashSet<String> = if hoisted {
-        filtered.packages.values().map(|p| p.name.clone()).collect()
-    } else {
-        HashSet::new()
-    };
+    //
+    // A project has its own copy of a package only where another version took the
+    // place at the root, so what the other projects use doesn't count there.
+    let mut used_by: BTreeMap<&str, BTreeMap<String, &LockedPackage>> = BTreeMap::new();
+    if hoisted {
+        for (importer, deps) in &filtered.importers {
+            let roots = match importer.as_str() {
+                "." => filtered.packages.keys().cloned().collect(),
+                _ => deps.iter().map(|dep| dep.dep_path.clone()).collect(),
+            };
+            let used = super::dep_closure_from(&filtered, roots, false);
+            used_by.insert(importer, used);
+        }
+    }
     // The isolated linker also links into the root what `shamefully-hoist` and
     // `public-hoist-pattern` hoist there, workspace members included, by the
     // same rules.
@@ -172,7 +181,9 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
         .iter()
         .map(|(path, deps)| {
             let mut names: HashSet<String> = deps.iter().map(|d| d.name.clone()).collect();
-            names.extend(closure_names.iter().cloned());
+            if let Some(used) = used_by.get(path.as_str()) {
+                names.extend(used.values().map(|package| package.name.clone()));
+            }
             if path == "." {
                 names.extend(hoisted_to_root.iter().cloned());
             }
@@ -201,17 +212,21 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
     // one above, so a keep-set of names can't find it. The install recorded
     // every place it put each package.
     if hoisted && let Some(placements) = &placements {
-        let left_out: Vec<PathBuf> = filtered
+        let projects: Vec<(&str, PathBuf)> = filtered
             .importers
             .keys()
-            .filter(|importer| *importer != "." && !is_selected(importer))
-            .map(|importer| modules_dir_of(importer))
+            .filter(|importer| *importer != ".")
+            .map(|importer| (importer.as_str(), modules_dir_of(importer)))
             .collect();
         for (dep_path, dir) in placements.iter() {
-            if !filtered.packages.contains_key(dep_path)
-                && !left_out.iter().any(|nm| dir.starts_with(nm))
-                && dir.symlink_metadata().is_ok()
-            {
+            let project = projects.iter().find(|(_, nm)| dir.starts_with(nm));
+            let is_stale = match project {
+                Some((project, _)) => {
+                    is_selected(project) && !used_by[project].contains_key(dep_path)
+                }
+                None => !filtered.packages.contains_key(dep_path),
+            };
+            if is_stale && dir.symlink_metadata().is_ok() {
                 super::remove_existing(dir)?;
                 stats.top_level += 1;
             }
