@@ -1742,11 +1742,13 @@ fn test_roundtrip_keeps_each_projects_archives() {
     let manifests = [
         (
             ".",
-            r#"{ "name": "root", "dependencies": { "own": "file:./own.tgz" } }"#,
+            r#"{ "name": "root", "dependencies": { "own": "file:./own.tgz" },
+                "peerDependencies": { "pin": "file:pin.tgz" } }"#,
         ),
         (
             "apps/a",
-            r#"{ "name": "a", "dependencies": { "foo": "file:./foo.tgz", "bar": "file:../../bar.tgz" } }"#,
+            r#"{ "name": "a", "dependencies": { "foo": "file:./foo.tgz", "bar": "../../bar.tgz",
+                "pin": "file:pin.tgz", "same": "file:./same.tgz" } }"#,
         ),
         (
             "apps/b",
@@ -1763,6 +1765,8 @@ fn test_roundtrip_keeps_each_projects_archives() {
         "bar": ["bar@../../bar.tgz", {}],
         "foo": ["foo@./foo.tgz", {}],
         "own": ["own@./own.tgz", {}],
+        "pin": ["pin@./pin.tgz", {}],
+        "same": ["same@./same.tgz", {}],
         "b/foo": ["foo@./foo.tgz", {}],
     });
     let workspaces = manifests.map(|(project, manifest)| {
@@ -1772,6 +1776,7 @@ fn test_roundtrip_keeps_each_projects_archives() {
     let lockfile = serde_json::json!({
         "lockfileVersion": 1,
         "workspaces": serde_json::Map::from_iter(workspaces),
+        "overrides": { "pin": "file:./pin.tgz", "same": "file:./same.tgz" },
         "packages": packages,
     });
     let path = dir.path().join("bun.lock");
@@ -1782,6 +1787,8 @@ fn test_roundtrip_keeps_each_projects_archives() {
         (".", "own", "./own.tgz"),
         ("apps/a", "bar", "bar.tgz"),
         ("apps/a", "foo", "apps/a/foo.tgz"),
+        ("apps/a", "pin", "./pin.tgz"),
+        ("apps/a", "same", "apps/a/same.tgz"),
         ("apps/b", "foo", "apps/b/foo.tgz"),
     ] {
         let mut deps = graph.importers[project].iter();
