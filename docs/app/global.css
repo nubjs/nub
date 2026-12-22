@@ -302,9 +302,9 @@
 #nd-page .dk-pager-label svg {
   translate: 0 -0.3px;
 }
-#nd-page .dk-callout-head svg {
-  transform: none;
-}
 .dk-toc-star-link svg {
   translate: 0 1px;
+}
+#nd-page .dk-callout-head svg {
+  transform: none;
 }
