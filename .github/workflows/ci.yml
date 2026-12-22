@@ -1423,7 +1423,8 @@ jobs:
             sleep 0.2
           done
           curl --silent --fail http://localhost:4874/is-positive >/dev/null
-      - run: cargo test
+      # --no-fail-fast: a failing test binary must not hide the ones after it.
+      - run: cargo test --no-fail-fast
         if: matrix.part != 'compile'
       - name: Verdaccio integration tests
         if: matrix.part != 'compile' && runner.os == 'Linux' && matrix.node == '24'
