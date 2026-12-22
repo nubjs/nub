@@ -1167,7 +1167,7 @@ mod npmrc_first {
             aube_npmrc::encode(value)
         );
         let mut in_section = false;
-        for line in original.lines() {
+        for line in aube_npmrc::lines(&original) {
             in_section |= aube_npmrc::is_section_header(line);
             let defines_key = !in_section
                 && aube_npmrc::entries(line).iter().any(|(k, _)| {
@@ -1540,6 +1540,15 @@ mod npmrc_first {
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
                 "store-dir=/b\nregistry=https://r/\n[meta]\nstore-dir=/x\n"
+            );
+
+            // A lone `\r` ends a setting for every reader, so the line after it
+            // is another setting and stays.
+            std::fs::write(&path, "cafile=/old\rregistry=https://r/\r").unwrap();
+            npmrc_set(&path, &["cafile".to_string()], "cafile", "/new").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "cafile=/new\nregistry=https://r/\n"
             );
         }
 

@@ -844,6 +844,7 @@ impl LockfileGraph {
             .name
             .clone()
             .map(|name| (name, manifest.version.clone().unwrap_or_default()));
+        let selections = aube_util::engine_context().override_selections;
 
         // Optionals the previous resolve recorded as intentionally
         // skipped on this importer's platform — keyed by name, value
@@ -922,6 +923,29 @@ impl LockfileGraph {
                 Some((installed, range)) if *installed == section => *range,
                 _ => spec.as_str(),
             };
+            // What the project's pnpm records for this dependency when an
+            // override replaces it, for each way it may have selected one.
+            let range = catalog_range(spec, name, workspace_catalogs).unwrap_or(spec);
+            let overridden = selections.iter().map(|selection| {
+                selection.pick(&override_rules, name, spec, range, importer.as_slice())
+            });
+            // A lockfile written under another selection may keep a declaration
+            // that every way this project selects one replaces or removes.
+            if matches!(kind, Some(LockfileKind::Aube | LockfileKind::Pnpm))
+                && resolved.contains_key(name.as_str())
+                && lockfile_specs_by_section.get(&(name.as_str(), section)) == Some(&spec)
+                && overridden.clone().all(|value| {
+                    value.is_some_and(|value| {
+                        !aube_util::overrides::records_override(spec, value, importer_path)
+                    })
+                })
+            {
+                return DriftStatus::Stale {
+                    reason: format!(
+                        "{label}{name}: an override replaces {spec}, lockfile keeps it"
+                    ),
+                };
+            }
             // A name declared in several sections has a row per section; match
             // this declaration against ITS row before falling back.
             match lockfile_specs_by_section.get(&(name.as_str(), section)) {
@@ -938,6 +962,10 @@ impl LockfileGraph {
             }
             match lockfile_specs.get(name.as_str()) {
                 None => {
+                    // An override of `-` removes the dependency.
+                    if overridden.flatten().any(|value| value == "-") {
+                        continue;
+                    }
                     // A *missing* optional dep is only "fresh" if the
                     // previous resolve recorded it as intentionally
                     // skipped (platform mismatch or
@@ -977,17 +1005,7 @@ impl LockfileGraph {
                     // for this dependency under these overrides —
                     // otherwise any lockfile with overrides reads stale
                     // on every frozen install.
-                    let range = catalog_range(spec, name, workspace_catalogs).unwrap_or(spec);
-                    if aube_util::overrides::root_override_specs(
-                        &override_rules,
-                        name,
-                        spec,
-                        range,
-                        importer.as_slice(),
-                        aube_util::engine_context().override_selections,
-                    )
-                    .iter()
-                    .any(|value| {
+                    if overridden.flatten().any(|value| {
                         aube_util::overrides::records_override(locked_spec, value, importer_path)
                     }) {
                         continue;
@@ -2425,7 +2443,7 @@ mod drift_tests {
     }
 
     #[test]
-    fn override_rewritten_spec_reads_fresh_only_where_resolution_or_pnpm_writes_it() {
+    fn override_rewritten_spec_reads_fresh_only_where_a_pnpm_writes_it() {
         let no_catalogs = BTreeMap::new();
         let drift = |overrides: &[(&str, &str)],
                      locked: &str,
@@ -2436,11 +2454,12 @@ mod drift_tests {
                 graph.overrides.insert((*k).into(), (*v).into());
             }
             let overrides = graph.overrides.clone();
-            graph.check_drift(
+            graph.check_drift_for_kind(
                 &make_manifest(&[("semver", declared)]),
                 &overrides,
                 &[],
                 catalogs,
+                LockfileKind::Pnpm,
             )
         };
         let stale = |status: DriftStatus| matches!(status, DriftStatus::Stale { .. });
@@ -2453,9 +2472,9 @@ mod drift_tests {
             DriftStatus::Fresh
         );
         assert!(stale(drift(&one, "7.6.0", "<7", &no_catalogs)));
-        // A range-keyed rule declared after a bare one outranks it in
-        // resolution and in every pnpm, so the bare rule's pin from before
-        // the manifest moved to `^7.0.0` is stale.
+        // A range-keyed rule declared after a bare one outranks it in every
+        // pnpm, so the bare rule's pin from before the manifest moved to
+        // `^7.0.0` is stale.
         let bare = [("semver", "6.3.1"), ("semver@^7", "7.7.0")];
         assert_eq!(
             drift(&bare, "7.7.0", "^7.0.0", &no_catalogs),
@@ -2467,20 +2486,20 @@ mod drift_tests {
             drift(&[bare[1], bare[0]], "6.3.1", "^7.0.0", &no_catalogs),
             DriftStatus::Fresh
         );
-        // pnpm writes `6.3.1`; resolution writes it too, and since that is
-        // outside `>=7.5.0 <8`, its second pass records the bare `7.7.0`.
-        let second = [("semver@>=7.5.0 <8", "6.3.1"), ("semver", "7.7.0")];
-        assert_eq!(
-            drift(&second, "6.3.1", "^7.0.0", &no_catalogs),
-            DriftStatus::Fresh
-        );
-        assert_eq!(
-            drift(&second, "7.7.0", "^7.0.0", &no_catalogs),
-            DriftStatus::Fresh
-        );
+        // An override applies once, so one that matches only the value
+        // another wrote never comes into it.
         let chain = [("semver@^7", "6.3.1"), ("semver@^6", "6.3.2")];
         assert_eq!(
-            drift(&chain, "6.3.2", "^7.0.0", &no_catalogs),
+            drift(&chain, "6.3.1", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
+        assert!(stale(drift(&chain, "6.3.2", "^7.0.0", &no_catalogs)));
+        // Nor does a declaration that every pnpm removes stay. One taking the
+        // bare rule, declared last, keeps this one.
+        let gone = [("semver@^7", "-"), ("semver", "^7.0.0")];
+        assert!(stale(drift(&gone[..1], "^7.0.0", "^7.0.0", &no_catalogs)));
+        assert_eq!(
+            drift(&gone, "^7.0.0", "^7.0.0", &no_catalogs),
             DriftStatus::Fresh
         );
         // pnpm applies `test>semver` to the project `test`.
@@ -2489,9 +2508,10 @@ mod drift_tests {
             drift(&scoped, "7.7.0", "^7.0.0", &no_catalogs),
             DriftStatus::Fresh
         );
-        // For a `catalog:` dependency, resolution and pnpm through 11.28.11
-        // take the bare rule's `6.3.1`. pnpm from 11.28.12 matches `semver@^6`
-        // to the catalog's own `6.3.1`, and writes `6.3.0`.
+        assert!(stale(drift(&scoped, "6.3.1", "^7.0.0", &no_catalogs)));
+        // For a `catalog:` dependency, pnpm through 11.28.11 takes the bare
+        // rule's `6.3.1`. From 11.28.12 it matches `semver@^6` to the catalog's
+        // own `6.3.1`, and writes `6.3.0`.
         let catalogs = BTreeMap::from([(
             "default".to_string(),
             BTreeMap::from([("semver".to_string(), "6.3.1".to_string())]),
@@ -2505,6 +2525,29 @@ mod drift_tests {
             drift(&catalog, "6.3.0", "catalog:", &catalogs),
             DriftStatus::Fresh
         );
+        // Every pnpm applies a bare rule to the reference. A range-keyed one
+        // leaves it to pnpm through 11.28.11.
+        assert!(stale(drift(&catalog, "catalog:", "catalog:", &catalogs)));
+        assert_eq!(
+            drift(&catalog[1..], "catalog:", "catalog:", &catalogs),
+            DriftStatus::Fresh
+        );
+    }
+
+    #[test]
+    fn a_dependency_an_override_removes_is_not_missing() {
+        for (key, removes) in [("test>semver", true), ("semver@^6", false)] {
+            let mut graph = make_graph(&[]);
+            graph.overrides.insert(key.into(), "-".into());
+            let status = graph.check_drift_for_kind(
+                &make_manifest(&[("semver", "^7.0.0")]),
+                &graph.overrides.clone(),
+                &[],
+                &BTreeMap::new(),
+                LockfileKind::Pnpm,
+            );
+            assert_eq!(status == DriftStatus::Fresh, removes, "{key}: {status:?}");
+        }
     }
 
     #[test]

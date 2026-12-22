@@ -235,9 +235,10 @@ pub struct EngineContext {
     /// Refusing it is the default.
     pub frozen_accepts_local_drift: bool,
 
-    /// The ways the project's pnpm may select among the overrides that match
-    /// one dependency, which decide the specifier its lockfile records. All of
-    /// them when no version is known, as any pnpm may have written the lockfile.
+    /// The ways the project's package manager may select among the overrides
+    /// that match one dependency, which decide the specifier its lockfile
+    /// records. Every pnpm's when no version is known, as any may have written
+    /// the lockfile. Resolution applies the first.
     pub override_selections: &'static [crate::overrides::OverrideSelection],
 
     /// Whether a list setting's plain `key=value` line in a `.npmrc` file is
@@ -483,8 +484,11 @@ pub struct EngineContext {
     /// only affects freshly-resolved packages). Same shape as the replacement
     /// seam (`selector -> body`, npm/yarn camelCase bodies).
     ///
+    /// A function rather than the map: [`engine_context`] hands out a copy of
+    /// this struct at every read, and only a resolve needs the data.
+    ///
     /// [`embedder_package_extensions`]: Self::embedder_package_extensions
-    pub bundled_package_extensions: Option<BTreeMap<String, serde_json::Value>>,
+    pub bundled_package_extensions: Option<fn() -> &'static BTreeMap<String, serde_json::Value>>,
 
     /// Whether the embedder treats `packageExtensions` as a checksummed,
     /// drift-enforced config like pnpm does. `false` (default) preserves
@@ -644,7 +648,7 @@ mod tests {
         assert!(!ctx.npm_save_prefix_on_bare_exact);
         assert!(!ctx.named_registries_enabled);
         assert_eq!(ctx.embedder_package_extensions, None);
-        assert_eq!(ctx.bundled_package_extensions, None);
+        assert!(ctx.bundled_package_extensions.is_none());
         assert!(!ctx.enforce_package_extensions_checksum);
     }
 }

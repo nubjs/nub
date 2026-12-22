@@ -36,6 +36,7 @@ impl Resolver {
             supported_architectures: SupportedArchitectures::default(),
             overrides: OverrideMap::new(),
             override_rules: Vec::new(),
+            override_selection: override_rule::OverrideSelection::CURRENT,
             ignored_optional_dependencies: BTreeSet::new(),
             resolution_mode: ResolutionMode::Highest,
             project_root: PathBuf::from("."),
@@ -95,6 +96,7 @@ impl Resolver {
                 supported_architectures: SupportedArchitectures::default(),
                 overrides: OverrideMap::new(),
                 override_rules: Vec::new(),
+                override_selection: override_rule::OverrideSelection::CURRENT,
                 ignored_optional_dependencies: BTreeSet::new(),
                 resolution_mode: ResolutionMode::Highest,
                 project_root: PathBuf::from("."),
@@ -298,6 +300,13 @@ impl Resolver {
     pub fn with_overrides(mut self, overrides: OverrideMap) -> Self {
         self.override_rules = override_rule::compile(&overrides);
         self.overrides = overrides;
+        self
+    }
+
+    /// Which override applies when several match a dependency, as the
+    /// project's pnpm version decides it. Defaults to the current pnpm's.
+    pub fn with_override_selection(mut self, selection: override_rule::OverrideSelection) -> Self {
+        self.override_selection = selection;
         self
     }
 

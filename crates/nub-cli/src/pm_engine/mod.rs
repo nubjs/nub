@@ -2541,12 +2541,14 @@ fn apply_engine_config_policy() -> ConfigSurface {
     let frozen_accepts_local_drift =
         pnpm_10_or_older || pnpm_version.as_deref().is_some_and(predates_pnpm_11_28_7);
     // Only a pnpm project's lockfile can hold an older pnpm's selection.
-    let any_pnpm: &'static [OverrideSelection] = &OverrideSelection::ALL;
-    let override_selections = if read_branded_pnpm_config {
-        let pinned = pnpm_version.as_deref().and_then(override_selections_of);
-        pinned.unwrap_or(any_pnpm)
-    } else {
-        &any_pnpm[..1]
+    let override_selections: &'static [OverrideSelection] = match &surface {
+        ConfigSurface::PnpmOrFresh => pnpm_version
+            .as_deref()
+            .and_then(override_selections_of)
+            .unwrap_or(&OverrideSelection::ALL),
+        ConfigSurface::NubIdentity(_) => &[OverrideSelection::CURRENT],
+        ConfigSurface::NonPnpmCompat { role: "bun", .. } => &[OverrideSelection::BUN],
+        ConfigSurface::NonPnpmCompat { .. } => &[OverrideSelection::NPM],
     };
     let workspace_npmrc = match workspace_npmrc_model(&surface, declared_pnpm_major()) {
         nub_core::workspace::npmrc::MemberNpmrc::Ignored => aube_util::WorkspaceNpmrc::RootOnly,
@@ -2644,7 +2646,7 @@ fn apply_engine_config_policy() -> ConfigSurface {
         // Read only when resolving a package, never by the lockfile checksum, so
         // refreshing the dataset cannot drift an existing lockfile. Gated with
         // the vendored catalogs by the one `ignoreCompatibilityDb` escape hatch.
-        c.bundled_package_extensions = Some(compat_db::bundled_package_extensions().clone());
+        c.bundled_package_extensions = Some(compat_db::bundled_package_extensions);
     });
     CONFIG_POLICY_APPLIED.store(true, std::sync::atomic::Ordering::Release);
     surface

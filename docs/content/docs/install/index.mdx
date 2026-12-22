@@ -271,6 +271,8 @@ Force one version of a package everywhere in the graph. A selector is a bare nam
 }
 ```
 
+When several selectors match a dependency, only one applies: parent-scoped first, then the narrowest range (any range beats a bare name), then first declared. In a pnpm, npm, or Bun project, precedence follows that package manager instead (for pnpm, the pinned version).
+
 <Callout>
 Read the [full docs](https://pnpm.io/settings/dependency-resolution#overrides) on pnpm.io.
 </Callout>
