@@ -955,13 +955,17 @@ impl LockedPackage {
     }
 
     /// Every exact-source approval key: [`Self::source_approval_key`] first,
-    /// then for a Git clone pnpm's `name@git+…#sha` spelling. Empty for a
-    /// registry package.
+    /// then for a Git clone pnpm's `name@git+…#sha` spelling, then both under
+    /// the name the project installs it as. Empty for a registry package.
     pub fn source_approval_keys(&self) -> Vec<String> {
-        self.local_source
-            .as_ref()
-            .map(|source| source.source_approval_keys(self.registry_name()))
-            .unwrap_or_default()
+        let Some(source) = &self.local_source else {
+            return Vec::new();
+        };
+        let mut keys = source.source_approval_keys(self.registry_name());
+        if self.alias_of.is_some() {
+            keys.extend(source.source_approval_keys(&self.name));
+        }
+        keys
     }
 
     /// Repository-wide approval key for a Git-backed package source.
@@ -1121,6 +1125,17 @@ mod locked_package_tests {
             Some("pkg@file:vendor/pkg".to_string())
         );
         assert_eq!(pkg.source_approval_keys(), ["pkg@file:vendor/pkg"]);
+    }
+
+    #[test]
+    fn a_renamed_source_is_approved_under_either_name() {
+        let mut pkg = pkg();
+        pkg.alias_of = Some("@acme/pkg".to_string());
+        pkg.local_source = Some(LocalSource::Directory(PathBuf::from("vendor/pkg")));
+        assert_eq!(
+            pkg.source_approval_keys(),
+            ["@acme/pkg@file:vendor/pkg", "pkg@file:vendor/pkg"]
+        );
     }
 
     #[test]

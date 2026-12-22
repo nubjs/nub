@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 /// would.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocalManifest {
+    pub name: Option<String>,
     pub version: String,
     pub dependencies: BTreeMap<String, String>,
     pub optional_dependencies: BTreeMap<String, String>,
@@ -85,6 +86,7 @@ impl LocalManifest {
             })
             .unwrap_or_default();
         Self {
+            name: pj.name,
             version: pj.version.unwrap_or_else(|| "0.0.0".to_string()),
             dependencies: pj.dependencies,
             optional_dependencies: pj.optional_dependencies,

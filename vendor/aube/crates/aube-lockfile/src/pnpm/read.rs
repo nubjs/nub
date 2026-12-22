@@ -777,26 +777,8 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             .and_then(|p| p.resolution.as_ref())
             .is_some_and(|r| r.git_hosted);
 
-        // pnpm writes `version: <semver>` alongside non-registry entries
-        // whose dep-path key is a URL. Prefer that over the URL itself
-        // when the dep-path version isn't a real semver — the install
-        // path uses `pkg.version` for the store-content cross-check,
-        // and comparing a URL to the tarball's declared `2.4.1` would
-        // fail every github override'd package.
-        //
-        // Gated on `tarball_url.is_some()` so the swap only applies to
-        // the remote-tarball case (where the URL is recoverable from
-        // `resolution.tarball` at write time). `git+`/`git://` /
-        // `.git#sha` transitive entries resolve through
-        // `resolution: {type: git, commit, repo}` and keep the URL as
-        // their version so install can fetch the git source.
         let version_is_http_url = version.starts_with("http://") || version.starts_with("https://");
         let dep_path_git_commit = git_commit_from_dep_path_version(&version).map(str::to_string);
-        let version = if version_is_http_url && tarball_url.is_some() {
-            pkg_info.and_then(|p| p.version.clone()).unwrap_or(version)
-        } else {
-            version
-        };
 
         let snapshot = raw.snapshots.get(&dep_path);
         let mut optional_dependencies = snapshot
@@ -895,6 +877,18 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             Some(LocalSource::RemoteTarball(_)) if !version_is_http_url => None,
             other => other,
         };
+        // The key of a package from outside the registry ends in where it comes
+        // from, and pnpm writes its version beside the resolution. The install
+        // checks that version against the package's own manifest, where a URL
+        // would fail. A directory has none.
+        let recorded = pkg_info.and_then(|p| p.version.clone());
+        let version = match &local_source {
+            None | Some(LocalSource::RemoteTarball(_)) => {
+                recorded.filter(|_| version_is_http_url && tarball_url.is_some())
+            }
+            Some(_) => recorded.or_else(|| Some("0.0.0".to_string())),
+        }
+        .unwrap_or(version);
         if options.strict_store_integrity
             && integrity.is_none()
             && resolution_requires_integrity(
@@ -1071,16 +1065,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         };
         // Record the key actually cloned from — `peerless_alias_target`
         // may resolve to a peerless variant rather than `real_dep_path`.
-        // A `file:`-keyed target reaches this branch too (pnpm writes
-        // `version: <real>@file:<path>` for a local dep consumed under
-        // another name, and the local-rename branch above only fires when
-        // that package is ALSO a local direct dep), so gate on
-        // `local_source` here rather than assuming the branch above caught
-        // every local: the writer keys locals by `pkg.name`, so a swept
-        // local canonical is not regenerable from the clone.
-        if real_pkg.local_source.is_none() {
-            alias_clone_sources.insert(real_pkg.dep_path.clone());
-        }
+        alias_clone_sources.insert(real_pkg.dep_path.clone());
         let mut aliased = real_pkg.clone();
         aliased.name = alias_name;
         aliased.dep_path = alias_dep_path.clone();
@@ -1152,6 +1137,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             continue;
         };
         let final_key = format!("{source_key}{}", &key[peerless(&key).len()..]);
+        if alias_clone_sources.remove(&key) {
+            alias_clone_sources.insert(final_key.clone());
+        }
         pkg.dep_path = final_key.clone();
         for dep in importers.values_mut().flatten() {
             if dep.dep_path == key {
@@ -1218,11 +1206,6 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     // are scanned even though the parse loop already folds
     // `optional_dependencies` into `dependencies`: a missed edge would
     // drop a live entry, so the scan errs toward keeping.
-    //
-    // Local (`file:`) targets never enter `alias_clone_sources` (see the
-    // `local_source` gate at the insert), so their canonical entry always
-    // survives — the writer keys locals by `pkg.name`, not `alias_of`, and
-    // could not regenerate one from the clone.
     if !alias_clone_sources.is_empty() {
         let mut referenced: BTreeSet<String> = BTreeSet::new();
         for deps in importers.values() {
@@ -1303,10 +1286,16 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         )
     });
     if has_local_source {
+        // The importer edge to a renamed one (`dep: real@https://…`) still has the
+        // spelled key; every other importer edge was hashed when it was read.
+        let mut heads: BTreeMap<String, String> = BTreeMap::new();
         let rekeyed: BTreeMap<String, LockedPackage> = std::mem::take(&mut packages)
             .into_iter()
             .map(|(key, mut pkg)| {
-                let head = canonical_local_head(&key, &pkg).unwrap_or(key);
+                let head = match canonical_local_head(&key, &pkg) {
+                    Some(head) => heads.entry(key).or_insert(head).clone(),
+                    None => key,
+                };
                 let new_key = rewrite_peer_suffix(&head, &spec_peer_to_hashed);
                 pkg.dep_path = new_key.clone();
                 pkg.dependencies = pkg
@@ -1325,7 +1314,8 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         packages = rekeyed;
         for deps in importers.values_mut() {
             for dep in deps {
-                dep.dep_path = rewrite_peer_suffix(&dep.dep_path, &spec_peer_to_hashed);
+                let head = heads.get(&dep.dep_path).unwrap_or(&dep.dep_path);
+                dep.dep_path = rewrite_peer_suffix(head, &spec_peer_to_hashed);
             }
         }
     }

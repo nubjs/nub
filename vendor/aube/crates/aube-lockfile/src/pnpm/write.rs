@@ -65,6 +65,13 @@ fn version_in_catalog(pkg: &LockedPackage) -> Option<String> {
     }
 }
 
+/// The name `packages:` and `snapshots:` key `pkg` by: its own, where the format
+/// spells an alias on the edge.
+fn key_name(pkg: &LockedPackage, native_pnpm_aliases: bool) -> &str {
+    let own = pkg.alias_of.as_deref().filter(|_| native_pnpm_aliases);
+    own.unwrap_or(&pkg.name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::with_patch_hash;
@@ -268,6 +275,16 @@ pub(super) fn build(
         }
         _ => local.pnpm_specifier(),
     };
+    // An edge to a package keyed by a name the edge doesn't have says which:
+    // `db: '@acme/database@file:packages/database'`.
+    let local_ref = |pkg: &LockedPackage, spelling: String| {
+        let name = key_name(pkg, native_pnpm_aliases);
+        if name == pkg.name {
+            spelling
+        } else {
+            format!("{name}@{spelling}")
+        }
+    };
     let mut importers = BTreeMap::new();
     let mut catalog_versions = BTreeMap::new();
     let exclude_links = graph.settings.exclude_links_from_lockfile;
@@ -367,10 +384,8 @@ pub(super) fn build(
             // Local deps render with the canonical `file:<path>` /
             // `link:<path>` specifier, not the FS-safe encoded form
             // that lives in `dep_path`.
-            let mut version = if let Some(local) = graph
-                .packages
-                .get(&dep.dep_path)
-                .and_then(|p| p.local_source.as_ref())
+            let mut version = if let Some(pkg) = graph.packages.get(&dep.dep_path)
+                && let Some(local) = &pkg.local_source
             {
                 // `link:` paths are stored project-root-relative on
                 // the graph (the parser rebases them); pnpm renders
@@ -379,7 +394,7 @@ pub(super) fn build(
                 // stay root-relative — that's pnpm's own shape.
                 match local {
                     LocalSource::Link(_) => link_to(&local.pnpm_path()),
-                    _ => local_spelling(local, &dep.dep_path),
+                    _ => local_ref(pkg, local_spelling(local, &dep.dep_path)),
                 }
             } else if let Some(member_dir) = workspace_link_dir {
                 link_to(member_dir)
@@ -505,7 +520,10 @@ pub(super) fn build(
             .is_some_and(|url| parse_dep_path(&pkg.dep_path).is_some_and(|(_, v)| v == *url));
         let canonical = match pkg.local_source.as_ref() {
             Some(LocalSource::Link(_)) | Some(LocalSource::Exec(_)) => continue,
-            Some(local) => format!("{}@{}", pkg.name, local.pnpm_specifier()),
+            Some(local) => {
+                let name = key_name(pkg, native_pnpm_aliases);
+                format!("{name}@{}", local.pnpm_specifier())
+            }
             None => {
                 if native_pnpm_aliases && let Some(real_name) = pkg.alias_of.as_deref() {
                     version_to_dep_path(real_name, &pkg.version)
@@ -710,11 +728,12 @@ pub(super) fn build(
         // resolution (`node-expat@https://codeload…: { …, version: 2.4.3 }`),
         // so emit it for `RemoteTarball` too — otherwise a fresh resolve
         // drops the field and drifts from a re-read lockfile (and pnpm).
-        let write_version = (url_keyed
-            || matches!(
-                pkg.local_source,
-                Some(LocalSource::RemoteTarball(_) | LocalSource::Tarball(_))
-            ))
+        let write_version = match pkg.local_source {
+            Some(LocalSource::RemoteTarball(_) | LocalSource::Tarball(_)) => true,
+            // `0.0.0` stands for one that the lockfile it was read from left out.
+            Some(LocalSource::Git(_)) => pkg.version != "0.0.0",
+            _ => url_keyed,
+        }
         .then(|| pkg.version.clone());
         packages.insert(
             canonical,
@@ -846,7 +865,7 @@ pub(super) fn build(
                 {
                     // A `link:` path is relative to the lockfile directory on every
                     // parent, where pnpm links it from. It has no `packages:` entry.
-                    local_spelling(local, &value)
+                    local_ref(target, local_spelling(local, &value))
                 } else if native_pnpm_aliases
                     && let Some(target) = target
                     && let Some(real_name) = target.alias_of.as_deref()
@@ -873,7 +892,10 @@ pub(super) fn build(
         // parser lines them up with the packages entry above.
         let mut key = match pkg.local_source.as_ref() {
             Some(LocalSource::Link(_)) | Some(LocalSource::Exec(_)) => continue,
-            Some(local) => format!("{}@{}", pkg.name, local_spelling(local, dep_path)),
+            Some(local) => {
+                let name = key_name(pkg, native_pnpm_aliases);
+                format!("{name}@{}", local_spelling(local, dep_path))
+            }
             None => {
                 if native_pnpm_aliases && let Some(real_name) = pkg.alias_of.as_deref() {
                     format!("{real_name}@{}", dep_path_tail(dep_path, &pkg.name))
