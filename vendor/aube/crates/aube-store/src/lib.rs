@@ -3021,9 +3021,10 @@ mod tests {
     }
 
     /// An archive whose link entries try to reach outside the package: a
-    /// relative and an absolute symlink, a file written through the absolute
-    /// one's path (the node-tar CVE-2021-37701 shape), a hardlink and a fifo.
-    /// `outside` is the directory the absolute link names.
+    /// relative and an absolute symlink, one that climbs out past another
+    /// link, a file written through the absolute one's path (the node-tar
+    /// CVE-2021-37701 shape), a hardlink and a fifo. Two more links stay
+    /// inside. `outside` is the directory the absolute link names.
     fn link_entry_tarball(wrapper: &str, outside: &Path) -> Vec<u8> {
         let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut ar = tar::Builder::new(gz);
@@ -3043,6 +3044,12 @@ mod tests {
         let up = Path::new("../../x");
         append("up", tar::EntryType::Symlink, Some(up), b"");
         append("abs", tar::EntryType::Symlink, Some(outside), b"");
+        let past = Path::new("docs/top/../x");
+        append("past", tar::EntryType::Symlink, Some(past), b"");
+        let top = Path::new("..");
+        append("docs/top", tar::EntryType::Symlink, Some(top), b"");
+        let manifest = Path::new("./top/package.json");
+        append("docs/main", tar::EntryType::Symlink, Some(manifest), b"");
         append("abs/evil", tar::EntryType::Regular, None, b"pwn");
         let target = format!("{wrapper}/package.json");
         append("hard", tar::EntryType::Link, Some(Path::new(&target)), b"");
@@ -3067,7 +3074,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_codeload_tarball_skips_link_entries() {
+    fn a_github_checkout_keeps_the_links_that_stay_inside_it() {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tmp.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
@@ -3080,23 +3087,37 @@ mod tests {
             sha,
             None,
         )
-        .expect("an archive holding links extracts without them");
-        fn walk(dir: &Path, root: &Path, found: &mut Vec<PathBuf>) {
+        .expect("a link that leaves the repository is skipped, not refused");
+        fn walk(dir: &Path, root: &Path, found: &mut Vec<(PathBuf, Option<PathBuf>)>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
-                assert!(!kind.is_symlink(), "{} is a link", path.display());
                 if kind.is_dir() {
                     walk(&path, root, found);
                 } else {
-                    found.push(path.strip_prefix(root).unwrap().to_owned());
+                    let link = kind
+                        .is_symlink()
+                        .then(|| std::fs::read_link(&path).unwrap());
+                    found.push((path.strip_prefix(root).unwrap().to_owned(), link));
                 }
             }
         }
         let mut found = Vec::new();
         walk(&target, &target, &mut found);
         found.sort();
-        assert_eq!(found, [Path::new("abs/evil"), Path::new("package.json")]);
+        let mut expected = vec![("abs/evil", None), ("package.json", None)];
+        if cfg!(unix) {
+            expected.push(("docs/main", Some("./top/package.json")));
+            expected.push(("docs/top", Some("..")));
+            let read = std::fs::read_to_string(target.join("docs/main")).unwrap();
+            assert_eq!(read, "{}", "a link reads what it names");
+        }
+        expected.sort();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(path, link)| (PathBuf::from(path), link.map(PathBuf::from)))
+            .collect();
+        assert_eq!(found, expected);
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     }
 

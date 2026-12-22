@@ -579,8 +579,8 @@ const PARALLEL_IMPORT_THRESHOLD: usize = 16;
 /// fifo is dropped as npm drops it: pacote extracts only `File` entries. A
 /// dropped link creates nothing, so the node-tar CVE-2021-37701 class, a link
 /// that a later entry is written through, has nothing to act on. The registry,
-/// `file:`, remote and codeload extractors and the resolver's manifest read
-/// all ask this.
+/// `file:` and remote extractors and the resolver's manifest read all ask this;
+/// a GitHub checkout keeps its links besides (`extract_codeload_tarball`).
 pub fn is_package_file<R: std::io::Read>(entry: &tar::Entry<'_, R>) -> bool {
     let entry_type = entry.header().entry_type();
     if matches!(

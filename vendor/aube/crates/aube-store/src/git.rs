@@ -869,6 +869,7 @@ pub(crate) fn extract_codeload_tarball_at(
         let buffered = std::io::BufReader::with_capacity(256 * 1024, capped);
         let mut archive = tar::Archive::new(buffered);
         let mut entries_seen: usize = 0;
+        let mut links: Vec<(PathBuf, PathBuf)> = Vec::new();
         for entry in archive.entries().map_err(|e| Error::Tar(e.to_string()))? {
             entries_seen += 1;
             if entries_seen > MAX_TARBALL_ENTRIES {
@@ -877,11 +878,10 @@ pub(crate) fn extract_codeload_tarball_at(
                 )));
             }
             let mut entry = entry.map_err(|e| Error::Tar(e.to_string()))?;
-            // The checkout keeps directories, empty ones included, for the
-            // build that may run in it; everything else follows the rule the
-            // package extractor applies, so a link entry is skipped here too.
+            // A checkout is a build's input, not yet a package: beside the
+            // files it keeps directories, empty ones included, and links.
             let entry_type = entry.header().entry_type();
-            if !entry_type.is_dir() && !crate::is_package_file(&entry) {
+            if !entry_type.is_dir() && !entry_type.is_symlink() && !crate::is_package_file(&entry) {
                 continue;
             }
             let raw_path = entry
@@ -918,6 +918,19 @@ pub(crate) fn extract_codeload_tarball_at(
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.to_path_buf(), e))?;
             }
+            if entry_type.is_symlink() {
+                // Creating one on Windows takes a privilege most accounts
+                // lack.
+                if cfg!(unix)
+                    && let Some(link) = entry.link_name().map_err(|e| Error::Tar(e.to_string()))?
+                    && link_stays_inside(&rel, &link)
+                {
+                    links.push((dest, link.into_owned()));
+                } else {
+                    debug!("skipping link {} in a checkout", raw_path.display());
+                }
+                continue;
+            }
             let declared = entry
                 .header()
                 .size()
@@ -942,6 +955,11 @@ pub(crate) fn extract_codeload_tarball_at(
                     let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(safe));
                 }
             }
+        }
+        // Last, so that no entry is written through a link.
+        #[cfg(unix)]
+        for (dest, link) in links {
+            std::os::unix::fs::symlink(link, &dest).map_err(|e| Error::Io(dest, e))?;
         }
         Ok(())
     };
@@ -976,6 +994,27 @@ pub(crate) fn extract_codeload_tarball_at(
             Ok((target, head_sha))
         }
     }
+}
+
+/// Whether a link at `rel` in a checkout leads to a place inside it. `..` may
+/// only open the target: past a name, which can be a link itself, the path does
+/// not say what it climbs out of.
+fn link_stays_inside(rel: &Path, target: &Path) -> bool {
+    use std::path::Component;
+    let mut above = rel.components().count().saturating_sub(1);
+    let mut named = false;
+    target.components().all(|part| match part {
+        Component::CurDir => true,
+        Component::Normal(_) => {
+            named = true;
+            true
+        }
+        Component::ParentDir if !named && above > 0 => {
+            above -= 1;
+            true
+        }
+        _ => false,
+    })
 }
 
 /// Whether `head`, checked out at `dir`, is the commit `requested` names: the
