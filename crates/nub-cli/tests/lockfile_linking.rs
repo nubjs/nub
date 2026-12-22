@@ -5941,6 +5941,58 @@ fn an_audit_fix_goes_where_the_project_reads_overrides() {
     assert_eq!(manifest["resolutions"], json!({ "lib": "1.1.0" }));
 }
 
+/// A project with a lockfile of its own takes its overrides from the workspace.
+#[test]
+fn an_audit_fix_in_a_workspace_project_goes_to_the_workspace() {
+    let lib = |spec, vulnerable| Package {
+        spec,
+        vulnerable,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        lib("lib@1.0.0", "<1.1.0"),
+        lib("lib@1.1.0", ""),
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["lib@1.0.0"],
+            source: "module.exports = require('lib/package.json').version",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{ "name": "root", "private": true, "packageManager": "pnpm@11.29.1" }"#,
+    );
+    let settings = "packages: [\"packages/*\"]\nsharedWorkspaceLockfile: false\n";
+    project.write("pnpm-workspace.yaml", settings);
+    let app = project.dir.join("packages/app");
+    std::fs::create_dir_all(&app).unwrap();
+    project.write(
+        "packages/app/package.json",
+        r#"{ "name": "app", "version": "1.0.0", "dependencies": { "parent": "1.0.0" } }"#,
+    );
+    project.write(
+        "packages/app/index.js",
+        "module.exports = require('parent');",
+    );
+    project.nub(&["install"]);
+    assert_eq!(project.load("./packages/app"), "1.0.0");
+
+    let fixed = project
+        .command(&["audit", "--fix"])
+        .current_dir(&app)
+        .output();
+    let fixed = fixed.expect("spawn nub");
+    let told = String::from_utf8_lossy(&fixed.stderr);
+    assert!(fixed.status.success(), "{told}");
+    let written = std::fs::read_to_string(project.dir.join("pnpm-workspace.yaml")).unwrap();
+    assert!(written.contains("overrides:\n  lib: 1.1.0"), "{written}");
+    assert!(!app.join("pnpm-workspace.yaml").exists());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(project.load("./packages/app"), "1.1.0");
+}
+
 /// A fix replaces a version by one its consumers can use: the newest patched
 /// release of the same line, not of the package. Two lines get a fix each, but
 /// under Bun, which has no selector for a line.

@@ -65,7 +65,7 @@ pub struct AuditArgs {
     /// Fix advisories.
     ///
     /// Bare `--fix` writes overrides where the project's package manager reads
-    /// them. `--fix=update` refreshes the lockfile without writing overrides.
+    /// them; `--fix=update` refreshes the lockfile without writing overrides.
     #[usage(long, value_enum, default_missing = "override")]
     pub fix: Option<FixMode>,
 
@@ -673,13 +673,15 @@ async fn write_fix_overrides(
         return Ok(());
     }
 
-    let (path, field) = aube_manifest::workspace::add_overrides(cwd, &fixes)
+    // A project with a lockfile of its own still reads them from its workspace.
+    let root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let (path, field) = aube_manifest::workspace::add_overrides(&root, &fixes)
         .map_err(miette::Report::new)
         .wrap_err("failed to write the overrides")?;
     eprintln!(
-        "Updated {} {field} for {} package(s).",
+        "Updated {} {field} for {patched} {}.",
         path.file_name().unwrap_or_default().to_string_lossy(),
-        patched
+        if patched == 1 { "package" } else { "packages" },
     );
     Ok(())
 }

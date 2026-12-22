@@ -138,7 +138,7 @@ Under pnpm 10 and earlier (or when no pnpm version is declared), Nub reads pnpm'
 }
 ```
 
-These settings can also live in `pnpm-workspace.yaml`, and top-level `resolutions` applies under pnpm 10 too. Top-level `overrides` is npm and Bun's field, so Nub ignores it with a warning.
+These settings can also live in `pnpm-workspace.yaml`, and top-level `resolutions` applies under pnpm 10 too. When both files define the same setting under pnpm 10, `package.json` wins alone—except for the build-script lists, which apply from both files. Top-level `overrides` is npm and Bun's field, so Nub ignores it with a warning.
 
 When the project pins pnpm 11 or 12 in `packageManager` or `devEngines`, Nub ignores `pnpm` and `resolutions` here and warns which keys to move:
 

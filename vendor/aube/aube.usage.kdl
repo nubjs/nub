@@ -475,7 +475,7 @@ One of: `info`, `low`, `moderate`, `high`, `critical`. Defaults to `audit.level`
         long_help #"""
 Fix advisories.
 
-Bare `--fix` writes package.json overrides for backwards compatibility. `--fix=update` refreshes the lockfile without writing overrides.
+Bare `--fix` writes overrides where the project's package manager reads them; `--fix=update` refreshes the lockfile without writing overrides.
 """#
         arg "[FIX]" required=#false {
             choices {
