@@ -376,17 +376,20 @@ async fn run_inner(
         .map(String::as_str)
         .collect();
 
-    // The package each one installs, by its own `npm:` alias or its catalog entry's.
+    // The package each one installs and in what range, by its own spec or its catalog
+    // entry's.
     let mut workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
-    let real_names: BTreeMap<String, String> = all_specifiers
+    let (real_names, ranges): (BTreeMap<String, String>, BTreeMap<String, String>) = all_specifiers
         .iter()
         .map(|(key, spec)| {
             let entry = catalog_name_from_spec(spec)
                 .and_then(|catalog| workspace_catalogs.get(catalog)?.get(key));
-            let real_name = specifier::real_name(key, entry.unwrap_or(spec));
-            (key.clone(), real_name.to_string())
+            let spec = entry.unwrap_or(spec);
+            let real_name = specifier::real_name(key, spec).to_string();
+            let range = specifier::range_of(spec).to_string();
+            ((key.clone(), real_name), (key.clone(), range))
         })
-        .collect();
+        .unzip();
 
     // Determine which packages to update.
     //
@@ -658,6 +661,7 @@ async fn run_inner(
                 &manifest,
                 &all_specifiers,
                 &real_names,
+                &ranges,
                 &explicit_specs,
                 existing.as_ref(),
                 &existing_importers,
@@ -705,6 +709,7 @@ async fn run_inner(
                     &manifest,
                     &all_specifiers,
                     &real_names,
+                    &ranges,
                     existing.as_ref(),
                     &existing_importers,
                     &preserve_pin,
@@ -1493,6 +1498,7 @@ async fn pick_update_interactively(
     manifest: &aube_manifest::PackageJson,
     specifiers: &BTreeMap<String, String>,
     real_names: &BTreeMap<String, String>,
+    ranges: &BTreeMap<String, String>,
     existing: Option<&aube_lockfile::LockfileGraph>,
     existing_importers: &[&str],
     preserve_pin: &BTreeSet<String>,
@@ -1590,10 +1596,7 @@ async fn pick_update_interactively(
     let mut blocked_updates = BTreeMap::new();
     let mut warned = std::collections::HashSet::new();
     for key in &registry_keys {
-        let spec = specifiers
-            .get(key.as_str())
-            .map(String::as_str)
-            .unwrap_or("");
+        let spec = ranges[*key].as_str();
         let real_name = &real_names[*key];
         let Some(packument) = packuments.get(key.as_str()) else {
             continue;
@@ -1782,6 +1785,7 @@ async fn pick_update_rich(
     manifest: &aube_manifest::PackageJson,
     specifiers: &BTreeMap<String, String>,
     real_names: &BTreeMap<String, String>,
+    ranges: &BTreeMap<String, String>,
     explicit_specs: &BTreeMap<String, String>,
     existing: Option<&aube_lockfile::LockfileGraph>,
     existing_importers: &[&str],
@@ -1831,12 +1835,10 @@ async fn pick_update_rich(
         // would render no in-range cell and the tag could never apply from
         // the picker.
         //
-        // The manifest spec is normalized first: an exact pin is widened to
-        // `^<pin>` — the yarn `upgrade-interactive` rule — so a fully-pinned
-        // project gets a compatible-bump cell rather than a dead duplicate of
-        // `current`, and an `npm:` alias is reduced to its range half so the
-        // ungated `wanted_version` fallback can parse it. An explicit CLI spec
-        // is never widened: the user typed that range.
+        // An exact pin is widened to `^<pin>` — the yarn `upgrade-interactive`
+        // rule — so a fully-pinned project gets a compatible-bump cell rather
+        // than a dead duplicate of `current`. An explicit CLI spec is never
+        // widened: the user typed that range.
         //
         // `--no-save` keeps the literal manifest range authoritative for the
         // resolver (explicit targets never reach `resolver_manifest`), so a
@@ -1849,7 +1851,7 @@ async fn pick_update_rich(
             .unwrap_or("");
         let (basis, pinned) = match explicit_specs.get(key.as_str()) {
             Some(explicit) if !no_save => (specifier::range_of(explicit).to_string(), false),
-            _ => picker_range_basis(manifest_spec, !no_save),
+            _ => picker_range_basis(&ranges[*key], !no_save),
         };
         let spec = basis.as_str();
         // The in-range cell is gated for the same reason the `latest` cell is,
