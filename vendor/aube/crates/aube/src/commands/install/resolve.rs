@@ -1221,7 +1221,8 @@ pub async fn backfill_imported_graph(
         let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
             .into_diagnostic()?;
         fill_yarn_classic_holes(graph, &manifest, || {
-            crate::commands::build_resolver(project_dir, &manifest, Default::default(), None)
+            let kind = crate::commands::lockfile_kind_for_write(project_dir)?;
+            crate::commands::build_resolver(project_dir, &manifest, Default::default(), None, kind)
         })
         .await?;
     }
