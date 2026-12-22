@@ -4,7 +4,7 @@
 //! `crates/nub-cli/src/pm_engine.rs`.
 //!
 //! Installing tests whose packages are seeded in the offline test registry
-//! run against it and self-skip when `NUB_TEST_REGISTRY` is unset — run via
+//! run against it (`registry/mod.rs`) — run via
 //! `source tests/registry/start.bash` then
 //! `cargo test -p nub-cli --test install_engine`. The rest are `#[ignore]`
 //! (network) per the provisioning-test convention — run via
@@ -14,6 +14,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod registry;
+use registry::{apply_test_registry, registry_or_skip};
 
 fn nub_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nub"))
@@ -32,43 +35,6 @@ fn pm_tmpdir(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-/// The Verdaccio offline test registry URL (set by `tests/registry/start.bash`
-/// via `NUB_TEST_REGISTRY`). When set, tests run against the pre-seeded
-/// offline registry instead of registry.npmjs.org.
-fn test_registry() -> Option<String> {
-    std::env::var("NUB_TEST_REGISTRY")
-        .ok()
-        .filter(|s| !s.is_empty())
-}
-
-/// Point a `Command` at the offline Verdaccio registry when
-/// `NUB_TEST_REGISTRY` is set: writes a project `.npmrc` + bypasses any
-/// inherited HTTP_PROXY for localhost (reqwest honors NO_PROXY, without
-/// which a fleet proxy intercepts the loopback request and returns 405).
-/// No-op when the env var is unset, so non-Verdaccio runs are unchanged.
-fn apply_test_registry(cmd: &mut Command, dir: &Path) {
-    if let Some(registry) = test_registry() {
-        // Merge the registry line into any existing .npmrc rather than
-        // overwriting it: the release-age test pre-writes `minimum-release-age`
-        // and depends on both settings being present at spawn time.
-        let npmrc = dir.join(".npmrc");
-        let existing = std::fs::read_to_string(&npmrc).unwrap_or_default();
-        if !existing
-            .lines()
-            .any(|l| l.trim_start().starts_with("registry="))
-        {
-            let prefix = if existing.is_empty() || existing.ends_with('\n') {
-                ""
-            } else {
-                "\n"
-            };
-            std::fs::write(&npmrc, format!("{existing}{prefix}registry={registry}\n")).unwrap();
-        }
-        cmd.env("NO_PROXY", "localhost,127.0.0.1")
-            .env("no_proxy", "localhost,127.0.0.1");
-    }
 }
 
 /// Spawn `nub <args>` in `dir` with the aube store/cache isolated to fresh
@@ -184,8 +150,7 @@ fn install_dir_initializes_one_project_snapshot_from_final_cwd() {
 /// is reserved for the explicit `nub pm use nub` command.
 #[test]
 fn install_truly_fresh_project_claims_nub_identity() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let dir = pm_tmpdir("fresh");
@@ -273,8 +238,7 @@ fn install_truly_fresh_project_claims_nub_identity() {
 /// next plain install, not skipped by the warm path.
 #[test]
 fn install_names_nub_as_the_modules_yaml_package_manager() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let dir = pm_tmpdir("modules-yaml-pm");
@@ -324,8 +288,7 @@ fn install_names_nub_as_the_modules_yaml_package_manager() {
 /// or one that fails to silence `--silent`, both fail.
 #[test]
 fn install_silent_flag_suppresses_all_nonerror_output() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let manifest = r#"{"name":"q","version":"1.0.0","dependencies":{"is-positive":"3.1.0"}}"#;
@@ -376,8 +339,7 @@ fn install_silent_flag_suppresses_all_nonerror_output() {
 /// correctly failed the same pinned version under the hard age gate.
 #[test]
 fn release_age_policy_drift_bare_install_matches_force_validation() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
 
@@ -563,8 +525,7 @@ fn per_verb_reporter_overrides_pre_verb_silent() {
 /// does NOT stamp the manifest.
 #[test]
 fn install_with_pnpm_workspace_stays_pnpm_shaped_no_stamp() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let dir = pm_tmpdir("pnpm-ws");
@@ -800,8 +761,7 @@ fn install_refuses_to_mutate_a_drifted_yarn_lock() {
 /// the pins: `is-odd` stays at 0.1.2 under a range that 3.0.1 also satisfies.
 #[test]
 fn fix_lockfile_rewrites_an_up_to_date_lockfile_and_keeps_its_pins() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY unset");
+    if registry_or_skip().is_none() {
         return;
     }
     let manifest = |range: &str| {
@@ -866,8 +826,7 @@ fn fix_lockfile_rewrites_an_up_to_date_lockfile_and_keeps_its_pins() {
 /// satisfies the importer's range.
 #[test]
 fn fix_lockfile_keeps_a_root_pin_over_a_nested_copy() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY unset");
+    if registry_or_skip().is_none() {
         return;
     }
     let manifest = |range: &str| {
@@ -906,8 +865,7 @@ fn fix_lockfile_keeps_a_root_pin_over_a_nested_copy() {
 /// when the locked version also satisfies the new range.
 #[test]
 fn fix_lockfile_follows_a_retargeted_alias() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY unset");
+    if registry_or_skip().is_none() {
         return;
     }
     let manifest = |spec: &str| {
@@ -938,8 +896,7 @@ fn fix_lockfile_follows_a_retargeted_alias() {
 /// with a tree that cannot load.
 #[test]
 fn a_missing_required_entry_is_repaired_or_refused() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY unset");
+    if registry_or_skip().is_none() {
         return;
     }
     let dir = pm_tmpdir("missingentry");
@@ -1003,8 +960,7 @@ fn a_missing_required_entry_is_repaired_or_refused() {
 /// `--fix-lockfile`, in the lockfile and on disk, with the parent's edge intact.
 #[test]
 fn fix_lockfile_restores_a_missing_required_entry() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY unset");
+    if registry_or_skip().is_none() {
         return;
     }
     let dir = pm_tmpdir("fixmissing");
@@ -1139,8 +1095,7 @@ fn frozen_yarn_berry_installs_reject_a_drifted_workspace_member() {
 /// transitive deps by version and install only the host's binding.
 #[test]
 fn yarn_berry_lockfile_links_transitive_deps_and_only_the_host_binding() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let bindings = [
@@ -1501,8 +1456,7 @@ fn run_install_in_store(dir: &Path, store: &Path, cache: &Path, args: &[&str]) -
 /// `cold_install_with_trust_downgrade_still_aborts`.
 #[test]
 fn warm_satisfied_install_short_circuits_under_no_downgrade() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let dir = pm_tmpdir("warm-satisfied");
@@ -3140,8 +3094,7 @@ fs.writeFileSync(target, JSON.stringify({ compilerOptions: { strict: true } }));
 /// by the stored package over cached registry metadata that disagrees.
 #[test]
 fn yarn_classic_lockfile_installs_only_the_host_optional_binding() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     // The offline registry stores tarballs only for the suite's hosts
@@ -3383,8 +3336,7 @@ fn peer_lockfile(kind: aube_lockfile::LockfileKind) -> (&'static str, &'static s
 #[test]
 fn every_lockfile_kind_links_peers_under_every_layout_and_after_import() {
     use aube_lockfile::LockfileKind;
-    let Some(registry) = test_registry() else {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    let Some(registry) = registry_or_skip() else {
         return;
     };
     let loads_peer = |dir: &Path, what: &str| {
@@ -3447,8 +3399,7 @@ fn every_lockfile_kind_links_peers_under_every_layout_and_after_import() {
 #[test]
 fn a_workspace_member_provides_a_peer_from_a_yarn_lockfile() {
     use aube_lockfile::LockfileKind;
-    let Some(registry) = test_registry() else {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    let Some(registry) = registry_or_skip() else {
         return;
     };
     for kind in [LockfileKind::Yarn, LockfileKind::YarnBerry] {
@@ -3521,8 +3472,7 @@ fn a_workspace_member_provides_a_peer_from_a_yarn_lockfile() {
 #[test]
 fn a_tree_linked_by_an_older_version_is_linked_again() {
     use aube_lockfile::LockfileKind;
-    let Some(registry) = test_registry() else {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    let Some(registry) = registry_or_skip() else {
         return;
     };
     for (kind, relinks) in [

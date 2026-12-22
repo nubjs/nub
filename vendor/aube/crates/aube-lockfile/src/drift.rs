@@ -952,6 +952,7 @@ impl LockfileGraph {
         // A declaration another section replaces resolves nothing, and the
         // formats that leave it out record no row for it.
         let precedence = kind.map(SectionPrecedence::of).unwrap_or_default();
+        let precedence = precedence.for_importer(importer_path);
         let root = importer_path == ".";
         let resolved: BTreeMap<&str, (DepType, &str)> =
             crate::declared_dependencies(manifest, ignored, precedence, |name| {
@@ -960,11 +961,12 @@ impl LockfileGraph {
             .map(|(name, range, section)| (name.as_str(), (section, range.as_str())))
             .collect();
         let omits_replaced = kind_omits_replaced_declarations(kind);
+        let bun = kind == Some(LockfileKind::Bun);
         for (name, spec, is_optional, section) in manifest_deps {
             // The range the name installs under, which Yarn 1 may take from
-            // another section.
+            // another section. Bun does too, but has a row for each.
             let spec = match resolved.get(name.as_str()) {
-                Some((installed, range)) if *installed == section => *range,
+                Some((installed, range)) if *installed == section && !bun => *range,
                 _ => spec.as_str(),
             };
             // What the project's pnpm records for this dependency when an
@@ -994,6 +996,9 @@ impl LockfileGraph {
             // this declaration against ITS row before falling back.
             match lockfile_specs_by_section.get(&(name.as_str(), section)) {
                 Some(locked) if *locked == spec => continue,
+                None if bun && root && crate::replaced_by_optional(manifest, name, section) => {
+                    continue;
+                }
                 None if omits_replaced
                     && (manifest.dependencies.contains_key(name)
                         || manifest.dev_dependencies.contains_key(name)
@@ -1412,12 +1417,15 @@ fn url_of_dependency<'a>(
         .peekable();
     let source = if about_name.peek().is_none() {
         range
-    } else if about_name.any(|rule| rule.parents.len() > 1) {
+    } else if about_name.any(|rule| rule.parents.len() > 1 || !rule.block.is_empty()) {
         return None;
     } else {
-        let owner = [(owner.0.to_string(), owner.1.to_string())];
+        let above = Above {
+            parents: &[(owner.0.to_string(), owner.1.to_string())],
+            blocks: &Blocks::default(),
+        };
         selection
-            .pick(rules, name, spec, range, &owner)
+            .pick(rules, name, spec, range, above)
             .unwrap_or(range)
     };
     LocalSource::looks_like_remote_tarball_url(source).then_some(source)
@@ -1595,7 +1603,8 @@ fn kind_records_resolution_metadata(kind: LockfileKind) -> bool {
 
 /// pnpm and aube record a name declared in several sections only under the one
 /// it is installed from, and so do the npm and Yarn 1 readers, one row per name;
-/// bun records every declaration.
+/// bun records every declaration, except one of the root's that
+/// `replaced_by_optional` names.
 fn kind_omits_replaced_declarations(kind: Option<LockfileKind>) -> bool {
     matches!(
         kind,
@@ -3523,12 +3532,17 @@ mod drift_tests {
             check(&npm, ("dev", "^3"), LockfileKind::Npm),
             DriftStatus::Stale { .. }
         ));
-        // bun records every declaration, so one it lacks was added since.
+        // bun records every declaration, so one it lacks was added since, unless
+        // the root's optional one replaces it.
         let bun = graph(DepType::Production, "^1");
         assert!(matches!(
             check(&bun, ("dev", "^2"), LockfileKind::Bun),
             DriftStatus::Stale { .. }
         ));
+        assert_eq!(
+            check(&pnpm, ("optional", "^2"), LockfileKind::Bun),
+            DriftStatus::Fresh
+        );
     }
 
     #[test]
@@ -4382,7 +4396,8 @@ mod unasked_version_tests {
         let check = |below: bool, spec: &str, rules: &[(&str, &str)], leaf: &LockedPackage| {
             let (graph, manifests, overrides) = project(below, spec, rules, leaf);
             let (catalogs, kind) = (BTreeMap::new(), LockfileKind::Bun);
-            graph.check_drift_workspace_for_kind(&manifests, &overrides, &[], &catalogs, true, kind)
+            let projects = Projects::unlinked(&manifests);
+            graph.check_drift_workspace_for_kind(projects, &overrides, &[], &catalogs, true, kind)
         };
 
         let refused = |parent: &str| DriftStatus::Stale {

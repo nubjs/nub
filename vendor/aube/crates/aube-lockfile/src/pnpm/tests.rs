@@ -5520,7 +5520,7 @@ fn git_resolution_integrity_roundtrips() {
 }
 
 #[test]
-fn writer_emits_git_hosted_for_hosted_git_resolution() {
+fn a_cloned_repository_is_not_marked_as_an_archive() {
     let dir = tempfile::tempdir().unwrap();
     let lockfile_path = dir.path().join("pnpm-lock.yaml");
     let dep_path =
@@ -5561,7 +5561,7 @@ fn writer_emits_git_hosted_for_hosted_git_resolution() {
 
     write(&lockfile_path, &graph, &manifest).unwrap();
     let yaml = std::fs::read_to_string(&lockfile_path).unwrap();
-    assert!(yaml.contains("gitHosted: true"), "{yaml}");
+    assert!(!yaml.contains("gitHosted"), "{yaml}");
     assert!(yaml.contains("integrity: sha512-hosted"), "{yaml}");
 }
 
@@ -5851,6 +5851,66 @@ snapshots:
         panic!("expected git local source, got {:?}", pkg.local_source);
     };
     assert_eq!(git.resolved, full_commit);
+}
+
+/// pnpm stores a private hosted repo it reached over SSH in SCP form
+/// (`repo: git@github.com:…`) but names it `git+ssh://…` in the package key
+/// and in its parent's edge. The edge must reach the package, or a frozen
+/// install reports the edge as missing from the lockfile.
+#[test]
+fn transitive_git_edge_reaches_package_stored_in_scp_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    let commit = "fb8aada17987425b093aaf03d39d6412f9f0fab4";
+    let id = format!("git+ssh://git@github.com/acme/private.git#{commit}");
+    std::fs::write(
+        &path,
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+  .:
+    dependencies:
+      parent:
+        specifier: 1.0.0
+        version: 1.0.0
+
+packages:
+  parent@1.0.0:
+    resolution: {{integrity: sha512-parent}}
+  private@{id}:
+    resolution: {{commit: {commit}, repo: git@github.com:acme/private.git, type: git}}
+    version: 1.2.3
+
+snapshots:
+  parent@1.0.0:
+    dependencies:
+      private: {id}
+  private@{id}: {{}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let graph = parse(&path).unwrap();
+    let edge = &graph.packages["parent@1.0.0"].dependencies["private"];
+    let key = crate::resolve_dep_edge("private", edge, |k| graph.packages.contains_key(k))
+        .unwrap_or_else(|| {
+            panic!(
+                "edge {edge} reaches no package in {:?}",
+                graph.packages.keys()
+            )
+        });
+    let pkg = &graph.packages[&key];
+    assert_eq!(pkg.name, "private");
+    let Some(LocalSource::Git(git)) = &pkg.local_source else {
+        panic!("expected git local source, got {:?}", pkg.local_source);
+    };
+    assert_eq!(git.resolved, commit);
 }
 
 #[test]

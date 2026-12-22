@@ -3046,6 +3046,60 @@ fn a_yarn_berry_dependency_repeated_as_a_dev_dependency_installs_under_the_dev_r
     assert_eq!(project.load("child"), "child 1.0.0");
 }
 
+/// Bun installs a repeated name under its `devDependencies` range too. In the
+/// root an `optionalDependencies` declaration first replaces one of the others, so
+/// a name in those two gets the optional range there and the dev range in a
+/// member. `nub update` rewrites the range that counts.
+#[test]
+fn a_bun_dependency_repeated_in_another_section_installs_under_buns_range() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("child@1.0.0", "module.exports = 'child 1.0.0'"),
+        package("child@2.0.0", "module.exports = 'child 2.0.0'"),
+        package("child@3.0.0", "module.exports = 'child 3.0.0'"),
+        package("maybe@1.0.0", "module.exports = 'maybe 1.0.0'"),
+        package("maybe@2.0.0", "module.exports = 'maybe 2.0.0'"),
+    ]);
+    let project = registry.project();
+    let member = Project {
+        dir: project.dir.join("a"),
+        home: project.home.clone(),
+    };
+    std::fs::create_dir_all(&member.dir).unwrap();
+    let mut manifest = json!({
+        "name": "a", "version": "1.0.0", "private": true,
+        "dependencies": { "child": "2.0.0" },
+        "devDependencies": { "child": "1.0.0", "maybe": "1.0.0" },
+        "optionalDependencies": { "maybe": "2.0.0" },
+    });
+    member.write("package.json", &manifest.to_string());
+    manifest["name"] = "root".into();
+    manifest["workspaces"] = json!(["a"]);
+    manifest["packageManager"] = "bun@1.5.0".into();
+    project.write("package.json", &manifest.to_string());
+
+    project.nub(&["install"]);
+    project.nub(&["install", "--frozen-lockfile"]);
+    for (at, maybe) in [(&project, "maybe 2.0.0"), (&member, "maybe 1.0.0")] {
+        assert_eq!(at.load("child"), "child 1.0.0");
+        assert_eq!(at.load("maybe"), maybe);
+    }
+
+    for at in [&project, &member] {
+        at.nub(&["update", "--latest", "child"]);
+        let updated = std::fs::read(at.dir.join("package.json")).unwrap();
+        let updated: Value = serde_json::from_slice(&updated).unwrap();
+        assert_eq!(updated["dependencies"]["child"], "2.0.0");
+        assert_eq!(updated["devDependencies"]["child"], "3.0.0");
+        assert_eq!(at.load("child"), "child 3.0.0");
+    }
+    project.nub(&["install", "--frozen-lockfile"]);
+}
+
 /// Yarn 1 records a dependency that `resolutions` sends to a local folder
 /// under the dependency's own pattern, with no tarball. The install links the
 /// folder instead of fetching version 0.0.0 from the registry.
@@ -3113,4 +3167,82 @@ fn a_yarn_1_member_that_sets_only_nohoist_is_still_a_member() {
         home: project.home.clone(),
     };
     assert_eq!(member.load("b"), "b");
+}
+
+/// pnpm clones the address its lockfile records. Of a repository only SSH
+/// reaches, pnpm 11 records the SSH address and pnpm 12 the HTTPS one, however the
+/// project spells it. Both keep a login the project declares. pnpm 12 refuses the
+/// marker of a host's archive on a clone.
+#[test]
+fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
+    let registry = Registry::start(&[]);
+    let project = registry.project();
+    let repo = registry.root.join("acme/leaf.git");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&project.home).unwrap();
+    let served = registry.root.to_string_lossy().replace('\\', "/");
+    let served = served.trim_start_matches('/');
+    let gitconfig = project.home.join(".gitconfig");
+    std::fs::write(
+        &gitconfig,
+        format!(
+            "[user]\n name = t\n email = t@example.com\n\
+             [url \"file:///{served}/acme/\"]\n insteadOf = ssh://git@github.com/acme/\n\
+             [url \"file:///{served}/unreachable/\"]\n insteadOf = https://github.com/acme/\n \
+             insteadOf = https://me:token@github.com/acme/\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"leaf","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"],
+        &["commit", "-qm", "init"],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &gitconfig)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    // Refuses the tunnel to the host's archive.
+    project.write(
+        "pnpm-workspace.yaml",
+        &format!("fetchRetries: 0\nhttpsProxy: {}\n", registry.url),
+    );
+    let (https, ssh, login) = (
+        "https://github.com/acme/leaf.git",
+        "ssh://git@github.com/acme/leaf.git",
+        "https://me:token@github.com/acme/leaf.git",
+    );
+    for (pnpm, declared, address) in [
+        ("11.29.1", "github:acme/leaf", ssh),
+        ("12.30.1", "github:acme/leaf", https),
+        ("12.30.1", "git+ssh://git@github.com/acme/leaf.git", https),
+        ("11.29.1", login, login),
+        ("12.30.1", login, login),
+    ] {
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "packageManager": format!("pnpm@{pnpm}"),
+                "dependencies": { "leaf": declared },
+            })
+            .to_string(),
+        );
+        let _ = std::fs::remove_file(project.dir.join("pnpm-lock.yaml"));
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        assert!(
+            lockfile.contains(&format!("repo: {address}")) && !lockfile.contains("gitHosted"),
+            "pnpm {pnpm}, {declared}:\n{lockfile}"
+        );
+    }
 }
