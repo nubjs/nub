@@ -87,6 +87,75 @@ jobs:
         env:
           STEPS_PINNED_OUTPUTS_NUB_VERSION: ${{ steps.pinned.outputs.nub-version }}
 
+  # Which nub a job gets: the workflow's, else the exact one package.json pins, else
+  # the latest. That one also runs `nub install`, which by itself hands over to a pin.
+  nub-version-rule:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
+    permissions:
+      contents: read
+    name: nub-version, then an exact pin, then latest (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - name: A workspace whose root pins a nub, over its member's, and a project with ranges only
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pinned/packages/a ranged
+          echo '{ "name": "pinned", "private": true, "packageManager": "nub@0.11.3", "workspaces": ["packages/*"], "scripts": { "postinstall": "node agent.cjs" } }' > pinned/package.json
+          # `nub install` hands scripts its own version, and prints none in CI.
+          echo 'require("fs").writeFileSync("agent.txt", process.env.npm_config_user_agent + "\n");' > pinned/agent.cjs
+          echo '{ "name": "a", "packageManager": "nub@0.11.4", "dependencies": { "is-number": "7.0.0" } }' > pinned/packages/a/package.json
+          echo '{ "name": "ranged", "private": true, "packageManager": "nub@^0.10.0", "devEngines": { "packageManager": { "name": "nub", "version": "~0.10.0" } } }' > ranged/package.json
+
+      - id: pinned
+        uses: ./setup-node
+        with: { working-directory: pinned/packages/a, provision-node: false, cache: false, shim: false }
+      - shell: bash
+        working-directory: pinned
+        env:
+          GOT: ${{ steps.pinned.outputs.nub-version }}
+        run: |
+          [ "$GOT" = v0.11.3 ] || { echo "::error::expected the pinned v0.11.3, got $GOT"; exit 1; }
+          nub install
+          cat agent.txt
+          grep -q '^nub/0\.11\.3 ' agent.txt || { echo "::error::the pinned nub did not run the install"; exit 1; }
+
+      - id: ranged
+        uses: ./setup-node
+        with: { working-directory: ranged, provision-node: false, cache: false, shim: false }
+      - shell: bash
+        env:
+          GOT: ${{ steps.ranged.outputs.nub-version }}
+        run: |
+          [[ "$GOT" == v* && "$GOT" != v0.10.* ]] || { echo "::error::a range counted as a pin: $GOT"; exit 1; }
+
+      - id: latest
+        uses: ./setup-node
+        with: { nub-version: latest, working-directory: pinned, provision-node: false, cache: false, shim: false }
+      - id: asked
+        uses: ./setup-node
+        with: { nub-version: 0.11.4, working-directory: pinned, provision-node: false, cache: false, shim: false }
+      - shell: bash
+        working-directory: pinned
+        env:
+          RANGED: ${{ steps.ranged.outputs.nub-version }}
+          LATEST: ${{ steps.latest.outputs.nub-version }}
+          ASKED: ${{ steps.asked.outputs.nub-version }}
+        run: |
+          [ "$LATEST" = "$RANGED" ] || { echo "::error::nub-version: latest gave $LATEST"; exit 1; }
+          [ "$ASKED" = v0.11.4 ] || { echo "::error::expected v0.11.4, got $ASKED"; exit 1; }
+          rm -rf node_modules packages/a/node_modules agent.txt
+          nub install
+          cat agent.txt
+          grep -q '^nub/0\.11\.4 ' agent.txt || { echo "::error::nub install handed over to another version"; exit 1; }
+
   # A release download that stops partway does not fail by itself, so the
   # installer has to give up on it before the action can fall back to npm.
   download-stalls:
