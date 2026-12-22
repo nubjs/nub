@@ -128,6 +128,11 @@ pub(super) fn build(
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut workspace_member_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: BTreeMap<&str, PackageJson> = BTreeMap::new();
+    // `workspace:` reaches the root too.
+    if let Some(name) = &manifest.name {
+        let version = manifest.version.as_deref().unwrap_or("0.0.0");
+        workspace_member_dirs.insert(format!("{name}@{version}"), ".".to_string());
+    }
     for importer_path in graph.importers.keys() {
         if importer_path == "." {
             continue;
@@ -252,6 +257,11 @@ pub(super) fn build(
     let exclude_links = graph.settings.exclude_links_from_lockfile;
     for (importer_path, deps) in &graph.importers {
         let mut importer = WritableImporter::default();
+        // pnpm records a project's link to itself as a bare `link:`.
+        let link_to = |dir: &str| match link_from_importer(importer_path, dir).as_str() {
+            "." => "link:".to_string(),
+            path => format!("link:{path}"),
+        };
 
         for dep in deps {
             // `excludeLinksFromLockfile: true` drops `link:` entries
@@ -349,16 +359,11 @@ pub(super) fn build(
                 // (`link:../core` from `packages/app`). `file:` paths
                 // stay root-relative — that's pnpm's own shape.
                 match local {
-                    LocalSource::Link(_) if importer_path != "." => {
-                        format!(
-                            "link:{}",
-                            link_from_importer(importer_path, &local.path_posix())
-                        )
-                    }
+                    LocalSource::Link(_) => link_to(&local.pnpm_path()),
                     _ => local_spelling(local, &dep.dep_path),
                 }
             } else if let Some(member_dir) = workspace_link_dir {
-                format!("link:{}", link_from_importer(importer_path, member_dir))
+                link_to(member_dir)
             } else if native_pnpm_aliases
                 && let Some(pkg) = graph.packages.get(&dep.dep_path)
                 && let Some(real_name) = pkg.alias_of.as_deref()

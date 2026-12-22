@@ -1203,6 +1203,27 @@ pub(crate) struct ResolverConfigInputs<'a> {
     pub(crate) cache_full_packuments: bool,
 }
 
+/// The workspace root for `Resolver::with_unlinked_workspace_root`, from the project
+/// at `cwd` and its `manifest`. pnpm's `linkWorkspacePackages` links the root like any
+/// other project.
+fn unlinked_workspace_root(
+    cwd: &std::path::Path,
+    manifest: &aube_manifest::PackageJson,
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) -> Option<String> {
+    use aube_settings::resolved::{LinkWorkspacePackages, link_workspace_packages};
+    if link_workspace_packages(settings_ctx) != LinkWorkspacePackages::False {
+        return None;
+    }
+    match crate::dirs::find_workspace_root(cwd) {
+        Some(root) if root != cwd => {
+            let manifest = crate::commands::load_manifest_or_default(&root).ok()?;
+            manifest.name
+        }
+        _ => manifest.name.clone(),
+    }
+}
+
 pub(crate) fn configure_resolver(
     resolver: aube_resolver::Resolver,
     cwd: &std::path::Path,
@@ -1348,6 +1369,7 @@ pub(crate) fn configure_resolver(
         .with_catalogs(workspace_catalogs.clone())
         .with_named_registries(named_registries.clone())
         .with_project_root(cwd.to_path_buf())
+        .with_unlinked_workspace_root(unlinked_workspace_root(cwd, manifest, settings_ctx))
         .with_ignore_scripts(crate::commands::LifecycleScripts::resolve(settings_ctx).ignored())
         .with_dependency_policy(dependency_policy)
         .with_git_shallow_hosts(git_shallow_hosts)

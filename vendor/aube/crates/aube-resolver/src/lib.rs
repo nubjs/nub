@@ -180,6 +180,8 @@ pub struct Resolver {
     /// are overlaid on top, so a caller passing the full set is
     /// unaffected.
     workspace_member_importers: BTreeMap<String, String>,
+    /// See [`Resolver::with_unlinked_workspace_root`].
+    unlinked_workspace_root: Option<String>,
     /// When true, resolver-time `exec:` generators are blocked the
     /// same way fetch-time execution is blocked.
     ignore_scripts: bool,

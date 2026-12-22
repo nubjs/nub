@@ -3679,3 +3679,92 @@ fn import_writes_each_projects_own_lockfile() {
     );
     assert!(b.contains("dep@1.0.0"), "{b}");
 }
+
+/// A plain range on the project at the root installs the published package, for the
+/// root itself too. Only `workspace:` links it.
+#[test]
+fn a_plain_range_on_the_root_installs_the_published_package() {
+    let mut packages =
+        ["top@2.0.0", "top@2.1.0", "flawed@1.0.0", "flawed@1.1.0"].map(|spec| Package {
+            spec,
+            ..Default::default()
+        });
+    packages[2].vulnerable = "<1.1.0";
+    let registry = Registry::start(&packages);
+    let published = |project: &Project, dir: &str| {
+        let target = std::fs::canonicalize(project.dir.join(dir).join("node_modules/top"));
+        target.expect("`top` is installed") != std::fs::canonicalize(&project.dir).unwrap()
+    };
+
+    // No workspace. The published version is the project's own.
+    let project = registry.project();
+    let manifest = json!({ "name": "top", "version": "2.1.0",
+        "devDependencies": { "top": "^2.0.0", "flawed": "1.0.0" } });
+    project.write("package.json", &manifest.to_string());
+    for args in [
+        &["install"][..],
+        &["update"],
+        &["dedupe"],
+        &["audit", "--fix=update"],
+    ] {
+        project.nub(args);
+        let lockfile = std::fs::read_to_string(project.dir.join("nub.lock")).unwrap();
+        assert!(
+            published(&project, "") && lockfile.contains("  top@2.1.0:\n"),
+            "after {args:?}:\n{lockfile}"
+        );
+    }
+
+    let project = registry.project();
+    let write = |dir: &str, name: &str, range: &str| {
+        std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        let mut manifest =
+            json!({ "name": name, "version": "2.0.5", "devDependencies": { "top": range } });
+        if dir == "." {
+            manifest["workspaces"] = json!(["packages/*"]);
+        }
+        project.write(&format!("{dir}/package.json"), &manifest.to_string());
+    };
+    let versions = || {
+        let lockfile = std::fs::read_to_string(project.dir.join("nub.lock")).unwrap();
+        let importers = lockfile.split("\npackages:").next().unwrap();
+        let lines = importers.lines().map(str::trim);
+        let versions: Vec<_> = lines
+            .filter_map(|line| line.strip_prefix("version: "))
+            .map(str::to_string)
+            .collect();
+        versions
+    };
+    write(".", "top", "^2.0.0");
+    write("packages/linked", "linked", "workspace:*");
+    write("packages/plain", "plain", "*");
+    for (dir, args) in [
+        ("", &["install", "--no-frozen-lockfile"][..]),
+        ("", &["update"]),
+        ("packages/plain", &["update"]),
+        ("packages/linked", &["update"]),
+        ("", &["dedupe"]),
+        ("", &["install", "--frozen-lockfile"]),
+    ] {
+        let (dir, home) = (project.dir.join(dir), project.home.clone());
+        Project { dir, home }.nub(args);
+        assert_eq!(versions(), ["2.1.0", "link:../..", "2.1.0"], "{args:?}");
+        assert_eq!(
+            ["", "packages/linked", "packages/plain"].map(|dir| published(&project, dir)),
+            [true, false, true],
+            "{args:?}"
+        );
+    }
+
+    // `workspace:` links a project to itself, which pnpm records as a bare `link:`.
+    write(".", "top", "workspace:*");
+    write("packages/plain", "plain", "workspace:^2.0.0");
+    for args in [
+        &["install", "--no-frozen-lockfile"][..],
+        &["install", "--frozen-lockfile"],
+    ] {
+        project.nub(args);
+        assert_eq!(versions(), ["'link:'", "link:../..", "link:../.."]);
+        assert!(!published(&project, ""), "{args:?}");
+    }
+}

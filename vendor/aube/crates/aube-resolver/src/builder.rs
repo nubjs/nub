@@ -42,6 +42,7 @@ impl Resolver {
             resolution_mode: ResolutionMode::Highest,
             project_root: PathBuf::from("."),
             workspace_member_importers: BTreeMap::new(),
+            unlinked_workspace_root: None,
             ignore_scripts: false,
             minimum_release_age: None,
             catalogs: BTreeMap::new(),
@@ -102,6 +103,7 @@ impl Resolver {
                 resolution_mode: ResolutionMode::Highest,
                 project_root: PathBuf::from("."),
                 workspace_member_importers: BTreeMap::new(),
+                unlinked_workspace_root: None,
                 ignore_scripts: false,
                 minimum_release_age: None,
                 catalogs: BTreeMap::new(),
@@ -349,6 +351,14 @@ impl Resolver {
         workspace_member_importers: BTreeMap<String, String>,
     ) -> Self {
         self.workspace_member_importers = workspace_member_importers;
+        self
+    }
+
+    /// The name of the workspace root when a plain range on it asks for the
+    /// published package. npm, Yarn and Bun link the members to one another and the
+    /// root to nobody, so only `workspace:` reaches it.
+    pub fn with_unlinked_workspace_root(mut self, name: Option<String>) -> Self {
+        self.unlinked_workspace_root = name;
         self
     }
 

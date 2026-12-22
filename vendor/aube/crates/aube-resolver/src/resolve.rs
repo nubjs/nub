@@ -123,9 +123,10 @@ impl Resolver {
         range: &str,
         workspace_packages: &HashMap<String, String>,
     ) -> bool {
-        let workspace_hit = workspace_packages
-            .get(name)
-            .is_some_and(|ws_v| version_satisfies(ws_v, range));
+        let workspace_hit = self.unlinked_workspace_root.as_deref() != Some(name)
+            && workspace_packages
+                .get(name)
+                .is_some_and(|ws_v| version_satisfies(ws_v, range));
         !aube_util::pkg::is_workspace_spec(range)
             && !aube_util::pkg::is_catalog_spec(range)
             && !aube_util::pkg::is_npm_spec(range)
