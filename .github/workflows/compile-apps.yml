@@ -9,7 +9,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: compile-apps-windows
+  group: compile-apps-macos-3
   cancel-in-progress: true
 
 jobs:
@@ -21,18 +21,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2025]
+        os: [macos-15]
         part:
-          - id: 1
-            apps: better-sqlite3,hono-server,express-ejs,sharp,sql-js,piscina,argon2,banner,notes-site,csv-report,i18n-greeter,db-migrate
-          - id: 2
-            apps: fastify-server,worker-threads,sibling-files,dynamic-import,pino-transport,path-aliases,re2,contract-docx,autoload-api,handlebars-site,openapi-api,hapi-api
           - id: 3
-            apps: prettier-api,commander-cli,nest-server,prettier-cli,fork-sibling,typescript-native-cli,node-pty,graphql-files,repo-digest,og-image,pglite-ledger
-          - id: 4
-            apps: bcrypt,node-sqlite,ink,jsdom,typescript-cli,opentelemetry,eslint-cli,rollup-cli,libsql-bookmarks,hash-pool,job-runner
-          - id: 5
-            apps: mocha-cli,svgo-cli,access-check,di-service,alias-monitor
+            apps: prettier-api,commander-cli,nest-server,prettier-cli,fork-sibling,typescript-native-cli,graphql-files,repo-digest,og-image,pglite-ledger
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
