@@ -190,7 +190,7 @@ fn validate_workspace_pattern(
     boundary: WorkspaceBoundary,
 ) -> Result<(), Error> {
     if boundary == WorkspaceBoundary::ConfinedToRoot
-        && (Path::new(pattern).is_absolute()
+        && (Path::new(pattern).has_root()
             || Path::new(pattern)
                 .components()
                 .any(|component| component == Component::ParentDir))
@@ -272,7 +272,9 @@ fn member_patterns(raw: &str) -> impl Iterator<Item = MemberPattern> {
         .into_iter()
         .map(move |written| MemberPattern {
             negated,
-            absolute: Path::new(&written).is_absolute(),
+            // On Windows `/a` is absolute to Node, and so to pnpm, but not to
+            // `Path::is_absolute`.
+            absolute: Path::new(&written).has_root(),
             glob: PathGlob::new(&normalize_member_pattern(&written)),
             written,
         })
@@ -305,7 +307,7 @@ impl MemberPattern {
         let (base, segments) = match self.glob.segments.split_first() {
             // `/a/b` splits to an empty name first, `C:/a` to its drive.
             Some((Segment::Literal(root), rest)) if self.absolute => {
-                (PathBuf::from(format!("{root}/")), rest)
+                (project_dir.join(format!("{root}/")), rest)
             }
             _ => (project_dir.to_path_buf(), &self.glob.segments[..]),
         };

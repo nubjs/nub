@@ -795,7 +795,9 @@ impl WorkspaceConfig {
 /// stays as it was. A command can write the yaml after a setting was looked up
 /// in it (`nub pm use` creates one), so an answer that outlived the file would
 /// hide the members and catalogs just written.
-struct FileCache<T>(LazyLock<Mutex<HashMap<PathBuf, (Option<Stamp>, T)>>>);
+struct FileCache<T>(LazyLock<Mutex<FileCacheEntries<T>>>);
+
+type FileCacheEntries<T> = HashMap<PathBuf, (Option<Stamp>, T)>;
 
 /// Which file answered, its size and its last write; `None` for no file.
 type Stamp = (PathBuf, u64, Option<SystemTime>);

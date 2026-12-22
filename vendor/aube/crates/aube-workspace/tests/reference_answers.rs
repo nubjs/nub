@@ -6,7 +6,6 @@ use aube_manifest::WorkspaceConfig;
 use aube_workspace::graph::{Linking, Overrides};
 use aube_workspace::{EffectiveFilter, RootSelection, SelectOptions, find_workspace_packages};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Where pnpm 11 and 12 disagree, or both read something no workspace can mean,
@@ -325,7 +324,7 @@ fn run_order(root: &Path, args: &[&str]) -> Vec<String> {
     let mut catalogs = config.catalogs;
     catalogs
         .entry("default".into())
-        .or_insert_with(BTreeMap::new)
+        .or_default()
         .extend(config.catalog);
     let linking = Linking {
         catalogs,
