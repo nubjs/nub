@@ -41,7 +41,7 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-pub use read::parse;
 pub(crate) use read::parse_text;
+pub use read::{parse, written_since_1_4};
 pub use write::write;
 pub(crate) use write::{keep_github_entries, render};

@@ -5,7 +5,8 @@
 //! different support across package managers. npm honors top-level
 //! `overrides` but ignores `resolutions`; yarn is the mirror image; pnpm
 //! honors `resolutions` and its own `pnpm.overrides` but ignores top-level
-//! `overrides`; bun honors both. Applying *every* field universally —
+//! `overrides`; bun reads `resolutions` only where there is no `overrides`
+//! ([`scope_bun_overrides`]). Applying *every* field universally —
 //! which is what aube does by default — over-applies a pin where the
 //! project's active PM would ignore it, and that breaks the lockfile
 //! round-trip: `nub install` pins a dep the next `pnpm install` leaves
@@ -34,7 +35,8 @@
 
 use aube_lockfile::LockfileKind;
 use aube_manifest::PackageJson;
-use aube_util::overrides::OverrideMap;
+use aube_util::overrides::{OverrideMap, bun_selector};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// Which top-level / namespaced source a dependency-override entry came from.
@@ -217,7 +219,8 @@ fn honors_overrides(role: Role, major: Option<u64>, minor: Option<u64>) -> bool 
 
 /// Does the active PM honor top-level yarn-style `resolutions`?
 ///
-/// Matrix: pnpm@5+, yarn (all), and bun honor it; npm (all) ignores it.
+/// Matrix: pnpm@5+, yarn (all), and bun honor it (bun unless there is a
+/// top-level `overrides`, see [`scope_bun_overrides`]); npm (all) ignores it.
 /// nub identity honors it. pnpm<5 predates `resolutions` support; an
 /// undeclared pnpm is assumed modern.
 fn honors_resolutions(role: Role, major: Option<u64>) -> bool {
@@ -251,8 +254,9 @@ pub(crate) fn honors_trusted_dependencies(role: Role) -> bool {
 /// with the fix nub recommends. Rendered as a single dim warning line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct IgnoredField {
-    /// The manifest field name, as written (`overrides`, `resolutions`).
-    pub(crate) field: &'static str,
+    /// The manifest field name, as written (`overrides`, `resolutions`), or one
+    /// entry of it (`overrides["foo"]`).
+    pub(crate) field: Cow<'static, str>,
     /// The fix clause appended after the em-dash explanation.
     pub(crate) fix: String,
 }
@@ -269,10 +273,8 @@ pub(crate) struct IgnoredField {
 /// should move the pins to.
 ///
 /// Precedence: the survivors keep the role-native ordering via
-/// [`fold_tagged_overrides`]. For a single
-/// surviving source that's a straight key→value map; for bun (both
-/// `overrides` and `resolutions` honored) top-level `overrides` wins, which
-/// is exactly bun's documented precedence and aube's fold rank.
+/// [`fold_tagged_overrides`]. For a single surviving source that's a straight
+/// key→value map. Bun's fields go through [`scope_bun_overrides`] instead.
 pub(crate) fn scope_overrides(
     role: Role,
     major: Option<u64>,
@@ -285,9 +287,8 @@ pub(crate) fn scope_overrides(
         OverrideSource::NamespacedOverrides => honors_namespaced_overrides(role),
     };
 
-    // Only npm's `overrides` nests. pnpm fails on an object, and Bun skips one
-    // before 1.4 and reads it by rules of its own since.
-    let nests = |source| source == OverrideSource::Overrides && role != Role::Bun;
+    // Only npm's `overrides` nests. pnpm fails on an object.
+    let nests = |source| source == OverrideSource::Overrides;
     let kept: Vec<TaggedOverride> = tagged
         .iter()
         .filter(|t| keep(t.source) && (!t.nested || nests(t.source)))
@@ -306,7 +307,7 @@ pub(crate) fn scope_overrides(
 
     if present(OverrideSource::Overrides) && !honors_overrides(role, major, minor) {
         ignored.push(IgnoredField {
-            field: "overrides",
+            field: "overrides".into(),
             // pnpm/yarn want the pins in `resolutions` (or, for pnpm, its
             // branded `pnpm.overrides`); both honor `resolutions`.
             fix: "move these pins to `resolutions`".to_string(),
@@ -315,7 +316,7 @@ pub(crate) fn scope_overrides(
     if present(OverrideSource::Resolutions) && !honors_resolutions(role, major) {
         // Only npm ignores `resolutions`; npm wants `overrides`.
         ignored.push(IgnoredField {
-            field: "resolutions",
+            field: "resolutions".into(),
             fix: "move these pins to `overrides`".to_string(),
         });
     }
@@ -327,7 +328,7 @@ pub(crate) fn scope_overrides(
     // suppressed when every pin it holds is already present, with the same
     // value, in the effective (honored) map.
     ignored.retain(|f| {
-        let src = match f.field {
+        let src = match f.field.as_ref() {
             "overrides" => OverrideSource::Overrides,
             "resolutions" => OverrideSource::Resolutions,
             _ => return true,
@@ -341,6 +342,106 @@ pub(crate) fn scope_overrides(
     });
 
     (effective, ignored)
+}
+
+/// The rules of `overrides`, or without that field of `resolutions`, as Bun reads
+/// them. A rule has several spellings (`{"a": {"b": "1"}}`, `a>b`, `a/b`), and each
+/// comes out under one key (`a>b`), so that the resolver, the lockfile and the check
+/// between the two see the same rule. `scoped` is [`super::bun_scopes_overrides`].
+pub(crate) fn scope_bun_overrides(
+    manifest: &PackageJson,
+    scoped: bool,
+) -> (OverrideMap, Vec<IgnoredField>) {
+    if !manifest.extra.contains_key("overrides") {
+        return bun_rules(manifest, "resolutions", scoped);
+    }
+    let (rules, mut ignored) = bun_rules(manifest, "overrides", scoped);
+    let (unread, _) = bun_rules(manifest, "resolutions", scoped);
+    if unread
+        .iter()
+        .any(|(key, spec)| rules.get(key) != Some(spec))
+    {
+        ignored.push(IgnoredField {
+            field: "resolutions".into(),
+            fix: "move these pins to `overrides`".to_string(),
+        });
+    }
+    (rules, ignored)
+}
+
+fn bun_rules(
+    manifest: &PackageJson,
+    field: &str,
+    scoped: bool,
+) -> (OverrideMap, Vec<IgnoredField>) {
+    use serde_json::Value;
+
+    let resolutions = field == "resolutions";
+    // Each row as its path in the manifest, its key, whether that is of a nested
+    // rule, and its value.
+    let mut rows = Vec::new();
+    let declared = manifest.extra.get(field).and_then(Value::as_object);
+    for (key, value) in declared.into_iter().flatten() {
+        let path = format!("{field}[{key:?}]");
+        match value {
+            Value::Object(children) if !resolutions => {
+                for (child, value) in children {
+                    let path = format!("{path}[{child:?}]");
+                    rows.push(match child.as_str() {
+                        "." => (path, key.clone(), false, value),
+                        _ if child.starts_with("//") => continue,
+                        _ => (path, format!("{key}>{child}"), true, value),
+                    });
+                }
+            }
+            _ => rows.push((path, key.clone(), false, value)),
+        }
+    }
+
+    let mut rules = OverrideMap::new();
+    let mut ignored = Vec::new();
+    for (path, key, nested, value) in rows {
+        let spec = value.as_str().unwrap_or_default();
+        if key.starts_with("//") {
+            // An older Bun records a comment in `overrides` like any other key.
+            if !(scoped || nested || resolutions || spec.is_empty()) {
+                rules.insert(key, spec.to_string());
+            }
+            continue;
+        }
+        let mut ignore = |fix: &str| {
+            ignored.push(IgnoredField {
+                field: path.clone().into(),
+                fix: fix.to_string(),
+            });
+        };
+        if spec.is_empty() || spec.starts_with("patch:") || scoped && spec == "-" {
+            ignore("use a version or range instead");
+            continue;
+        }
+        let key = match key.strip_prefix("**/") {
+            Some(name) if resolutions => name,
+            _ => &key,
+        };
+        let key = match bun_selector(key) {
+            Some((Some(parent), target)) if scoped => format!("{parent}>{target}"),
+            Some((None, target)) if scoped || target.name == key => target.to_string(),
+            read => {
+                ignore(match read {
+                    Some(_) => "scoped overrides require Bun 1.4 or later",
+                    None => "use `name`, `name@range`, or `parent>name` (at most one parent)",
+                });
+                let parent = key.matches('/').count() > usize::from(key.starts_with('@'));
+                if scoped || nested || resolutions && parent {
+                    continue;
+                }
+                // An older Bun takes it for the name of a package and records it so.
+                key.to_string()
+            }
+        };
+        rules.insert(key, spec.to_string());
+    }
+    (rules, ignored)
 }
 
 /// The manifest's effective `packageExtensions`, scoped to the active `role`,
@@ -398,7 +499,7 @@ pub(crate) fn scope_package_extensions(
             .iter()
             .any(|(k, v)| effective.get(k) != Some(v))
             .then(|| IgnoredField {
-                field: "packageExtensions",
+                field: "packageExtensions".into(),
                 fix: package_extensions_fix(role),
             }),
     };
@@ -419,6 +520,7 @@ fn package_extensions_fix(role: Role) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn tag(source: OverrideSource, key: &str, value: &str) -> TaggedOverride {
         TaggedOverride {
@@ -456,7 +558,6 @@ mod tests {
         for (role, want) in [
             (Role::Npm, &["foo", "foo>**>bar", "bar"][..]),
             (Role::Nub, &["foo", "foo>**>bar", "bar"]),
-            (Role::Bun, &["bar"]),
             (Role::Pnpm, &["baz"]),
         ] {
             let (effective, _) = scope_overrides(role, None, None, &tagged);
@@ -482,15 +583,104 @@ mod tests {
         assert_eq!(ignored[0].field, "resolutions");
     }
 
+    /// Bun's reading of `fields` as `key: spec` lines, then the fields it skips.
+    fn bun_reads(fields: serde_json::Value, scoped: bool) -> (Vec<String>, Vec<String>) {
+        let manifest = manifest(&fields.to_string());
+        let (rules, ignored) = scope_bun_overrides(&manifest, scoped);
+        let rules = rules.iter().map(|(key, spec)| format!("{key}: {spec}"));
+        let ignored = ignored.into_iter().map(|f| f.field.into_owned());
+        (rules.collect(), ignored.collect())
+    }
+
     #[test]
-    fn both_honored_under_bun_overrides_wins_no_warning() {
-        let tagged = vec![
-            tag(OverrideSource::Resolutions, "lodash", "1.0.0"),
-            tag(OverrideSource::Overrides, "lodash", "2.0.0"),
+    fn bun_gives_every_spelling_of_a_rule_one_key() {
+        let (rules, ignored) = bun_reads(
+            json!({"overrides": {
+                "//": "why",
+                "flat": "1",
+                "a": {".": "1", "child": "2", "ranged@npm:^3": "3"},
+                "b@^2": {".": "4", "@s/child": "5"},
+                "c>child": "6",
+                "a>child": "7",
+            }}),
+            true,
+        );
+        let expected = [
+            "flat: 1",
+            "a: 1",
+            "a>child: 7",
+            "a>ranged@^3: 3",
+            "b@^2: 4",
+            "b@^2>@s/child: 5",
+            "c>child: 6",
         ];
-        let (eff, ignored) = scope_overrides(Role::Bun, None, None, &tagged);
-        assert_eq!(eff.get("lodash").unwrap(), "2.0.0", "bun: overrides wins");
-        assert!(ignored.is_empty(), "bun honors both, nothing ignored");
+        assert_eq!(rules, expected);
+        assert!(ignored.is_empty(), "{ignored:?}");
+
+        let (rules, ignored) = bun_reads(
+            json!({"resolutions": {"**/any": "1", "a/child": "2", "@s/a/**/child": "3"}}),
+            true,
+        );
+        assert_eq!(rules, ["any: 1", "a>child: 2", "@s/a>child: 3"]);
+        assert!(ignored.is_empty(), "{ignored:?}");
+    }
+
+    #[test]
+    fn bun_names_each_override_it_skips() {
+        let (rules, ignored) = bun_reads(
+            json!({"overrides": {
+                "a>b>c": "1",
+                "a": {"b": {"c": "1"}, "b>c": "1"},
+                "removed": "-",
+                "kept": "1",
+            }}),
+            true,
+        );
+        assert_eq!(rules, ["kept: 1"]);
+        let expected = [
+            r#"overrides["a>b>c"]"#,
+            r#"overrides["a"]["b"]"#,
+            r#"overrides["a"]["b>c"]"#,
+            r#"overrides["removed"]"#,
+        ];
+        assert_eq!(ignored, expected);
+    }
+
+    #[test]
+    fn bun_reads_resolutions_only_without_overrides() {
+        let both = |pin: &str| json!({"overrides": {"a": "1"}, "resolutions": {"**/a": pin}});
+        assert_eq!(bun_reads(both("1"), true), (vec!["a: 1".into()], vec![]));
+        let warned = (vec!["a: 1".into()], vec!["resolutions".into()]);
+        assert_eq!(bun_reads(both("2"), true), warned);
+        let empty = json!({"overrides": {}, "resolutions": {"a": "1"}});
+        assert_eq!(bun_reads(empty, true), (vec![], vec!["resolutions".into()]));
+    }
+
+    #[test]
+    fn bun_before_1_4_takes_a_key_for_a_name() {
+        let (rules, ignored) = bun_reads(
+            json!({"overrides": {
+                "//": "why",
+                "a": {".": "1", "b": "2"},
+                "c@^1": "3",
+                "d>e": "-",
+            }}),
+            false,
+        );
+        assert_eq!(rules, ["//: why", "a: 1", "c@^1: 3", "d>e: -"]);
+        let expected = [
+            r#"overrides["a"]["b"]"#,
+            r#"overrides["c@^1"]"#,
+            r#"overrides["d>e"]"#,
+        ];
+        assert_eq!(ignored, expected);
+
+        let (rules, ignored) = bun_reads(
+            json!({"resolutions": {"//": "why", "**/@s/a": "1", "b/c": "2", "d>e": "3"}}),
+            false,
+        );
+        assert_eq!(rules, ["@s/a: 1", "d>e: 3"]);
+        assert_eq!(ignored, [r#"resolutions["b/c"]"#, r#"resolutions["d>e"]"#]);
     }
 
     #[test]

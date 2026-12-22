@@ -14,10 +14,9 @@ pub(super) struct RawBunLockfile {
     pub(super) workspaces: BTreeMap<String, RawBunWorkspace>,
     #[serde(default)]
     pub(super) packages: BTreeMap<String, Vec<serde_json::Value>>,
-    /// bun 1.1+ top-level `overrides:` block (mirrors the key under
-    /// the same name in package.json). Map of selector → version.
+    /// bun 1.1+ top-level `overrides:` block.
     #[serde(default)]
-    pub(super) overrides: OverrideMap,
+    pub(super) overrides: BTreeMap<String, RawBunOverride>,
     /// bun 1.1+ top-level `patchedDependencies:` block. Map of
     /// `pkg@version` selector → relative patch file path.
     #[serde(default, rename = "patchedDependencies")]
@@ -38,6 +37,38 @@ pub(super) struct RawBunLockfile {
     /// without getting silently stripped.
     #[serde(flatten)]
     pub(super) extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// A row of `overrides`: the version of the package its key names or, from Bun 1.4
+/// on, a group of rules. In a group `"."` is for the key itself and another name
+/// for that dependency of it, as in npm's nested `overrides`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(super) enum RawBunOverride {
+    Version(String),
+    Group(BTreeMap<String, String>),
+}
+
+impl RawBunOverride {
+    /// The rules of `rows`, a grouped one under the key `parent>name`.
+    pub(super) fn rules(rows: BTreeMap<String, Self>) -> OverrideMap {
+        let mut rules = OverrideMap::new();
+        for (key, row) in rows {
+            match row {
+                Self::Version(version) => {
+                    rules.insert(key, version);
+                }
+                Self::Group(group) => rules.extend(group.into_iter().map(|(name, version)| {
+                    let key = match name.as_str() {
+                        "." => key.clone(),
+                        _ => format!("{key}>{name}"),
+                    };
+                    (key, version)
+                })),
+            }
+        }
+        rules
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

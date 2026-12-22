@@ -129,7 +129,8 @@ pub struct LockfileGraph {
     pub bun_config_version: Option<u32>,
     /// The `lockfileVersion` of the `bun.lock` this was read from. Bun keeps it, 1 or
     /// 2. Version 2 has the same content and stricter checks: Bun then refuses a
-    /// package that comes from outside the registry without an integrity.
+    /// package that comes from outside the registry without an integrity. Version 3
+    /// adds overrides with a parent or a range.
     pub bun_lockfile_version: Option<u32>,
     /// Top-level `patchedDependencies:` block mirrored by bun 1.1+ and
     /// pnpm 9+. Key: selector (`lodash@4.17.21`); value is the relative

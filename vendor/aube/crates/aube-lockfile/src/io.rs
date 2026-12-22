@@ -639,7 +639,9 @@ fn lockfile_write_is_noop(
 /// Whether two graphs read from `kind` lockfiles, the one on disk and the one that
 /// would replace it, say the same. Both hold what a resolved graph leaves out: what
 /// the `package.json` files of a workspace's own projects say of them. The root's name
-/// alone is no reason to write: Bun leaves the old one in `bun.lock` as well.
+/// alone is no reason to write: Bun leaves the old one in `bun.lock` as well. Another
+/// `lockfileVersion` is one: the flat rows Nub used to write for overrides with a parent or
+/// a range read as the same rules here, and Bun refuses them.
 fn records_the_same(existing: &LockfileGraph, kind: LockfileKind, new: &LockfileGraph) -> bool {
     fn project_fields(graph: &LockfileGraph) -> impl Iterator<Item = impl PartialEq> {
         let projects = graph.workspace_extra_fields.iter();
@@ -654,6 +656,7 @@ fn records_the_same(existing: &LockfileGraph, kind: LockfileKind, new: &Lockfile
             .map(|pkg| &pkg.peer_dependencies)
     }
     lockfile_write_is_noop(existing, kind, new)
+        && existing.bun_lockfile_version == new.bun_lockfile_version
         && project_fields(existing).eq(project_fields(new))
         && project_peers(existing).eq(project_peers(new))
 }

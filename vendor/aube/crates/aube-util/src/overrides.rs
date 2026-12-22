@@ -18,6 +18,7 @@
 //! means one answer to which key claims a dependency and which wins.
 
 use indexmap::IndexMap;
+use std::borrow::Cow;
 
 /// Raw selector key → replacement spec, in declaration order: pnpm breaks a
 /// tie between overlapping selectors by it. Comparing two maps ignores the
@@ -54,6 +55,21 @@ pub struct Segment {
 }
 
 impl Segment {
+    /// Bun's reading of `parent` or `child` in `parent>child`. A parent is matched by
+    /// its installed version, so its range names no alias or `catalog:`.
+    fn read_as_bun(mut self, parent: bool) -> Option<Self> {
+        if let Some(req) = &mut self.version_req {
+            let plain = req.strip_prefix("npm:").unwrap_or(req);
+            if aube_semver::Range::parse(plain).is_some() {
+                *req = plain.to_string();
+            } else if parent || !(crate::pkg::is_npm_spec(req) || crate::pkg::is_catalog_spec(req))
+            {
+                return None;
+            }
+        }
+        Some(self)
+    }
+
     fn wildcard() -> Self {
         Segment {
             name: String::new(),
@@ -93,6 +109,32 @@ impl Segment {
         })
     }
 
+    /// Bun's `range_selects`: a selector with a range claims a range it meets,
+    /// and one that names an alias or a `catalog:` only another of the same. One
+    /// without claims all but an alias.
+    fn claims_range_as_bun(&self, declared: &str) -> bool {
+        let alias = |spec| {
+            crate::pkg::is_npm_spec(spec)
+                .then(|| crate::pkg::split_name_spec(&spec["npm:".len()..]).0)
+                .filter(|_| aube_semver::Range::parse(&spec["npm:".len()..]).is_none())
+        };
+        let Some(req) = self.version_req.as_deref() else {
+            return alias(declared).is_none();
+        };
+        if crate::pkg::is_catalog_spec(req) || crate::pkg::is_catalog_spec(declared) {
+            let named = |spec: &str| {
+                let name = spec.strip_prefix("catalog:")?;
+                Some(if name.is_empty() { "default" } else { name }.to_string())
+            };
+            return named(req).is_some_and(|name| Some(name) == named(declared));
+        }
+        let range = |spec| aube_semver::Range::parse(crate::pkg::strip_alias_prefix(spec));
+        alias(req) == alias(declared)
+            && range(declared)
+                .zip(range(req))
+                .is_some_and(|(declared, req)| declared.intersects(&req))
+    }
+
     /// npm's `getEdgeRule`: an alias is read by its own range, and a tag or a
     /// path, which holds none to compare, is claimed. A selector's `npm:` is
     /// Yarn's spelling of a plain range.
@@ -103,6 +145,15 @@ impl Segment {
                 .zip(range(req))
                 .is_none_or(|(declared, req)| declared.intersects(&req))
         })
+    }
+}
+
+impl std::fmt::Display for Segment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.version_req {
+            Some(req) => write!(f, "{}@{req}", self.name),
+            None => f.write_str(&self.name),
+        }
     }
 }
 
@@ -281,6 +332,7 @@ fn parse_selector(key: &str) -> Option<(Vec<Segment>, Segment)> {
 /// legal inside a version req (`>=2`, `>1.0.0`). pnpm recognizes a
 /// parent delimiter with `/[^ |@]>/`: a `>` preceded by a space, `|`,
 /// or `@` remains part of the range, and every other `>` is a boundary.
+/// Bun adds the `:` of Yarn's `foo@npm:>=1`, which no name ends in.
 fn split_segments(key: &str) -> Option<Vec<&str>> {
     let mut pnpm_parts: Vec<&str> = Vec::new();
     let bytes = key.as_bytes();
@@ -290,7 +342,7 @@ fn split_segments(key: &str) -> Option<Vec<&str>> {
         if bytes[i] == b'>' && i == 0 {
             return None;
         }
-        if bytes[i] == b'>' && !matches!(bytes[i - 1], b' ' | b'|' | b'@') {
+        if bytes[i] == b'>' && !matches!(bytes[i - 1], b' ' | b'|' | b'@' | b':') {
             // Segment boundary.
             if start == i {
                 return None; // empty segment, e.g. `>foo` or `foo>>bar`
@@ -322,7 +374,11 @@ fn split_slash_segments<'a>(part: &'a str, out: &mut Vec<&'a str>) -> Option<()>
     while i < bytes.len() {
         if bytes[i] == b'/' {
             let current = &part[start..i];
-            let looks_like_scope = current.starts_with('@') && !current[1..].contains('/');
+            // Bun and Yarn name an alias's target in a range: `foo@npm:@scope/bar@^1`.
+            let name = current
+                .rsplit_once("npm:")
+                .map_or(current, |(_, name)| name);
+            let looks_like_scope = name.starts_with('@') && !name.contains('/');
             if !looks_like_scope {
                 if current.is_empty() {
                     return None;
@@ -479,6 +535,9 @@ pub enum SelectionOrder {
     /// ordering, so past two matches the head depends on the sort, which
     /// Node 26 changed.
     LastDeclared { node_26: bool },
+    /// One with a range on its parent, then one with a range on the target, then
+    /// the first by the text of the two.
+    RangeText,
 }
 
 /// How a dependency's override is selected: as the project's package manager
@@ -489,9 +548,20 @@ pub struct OverrideSelection {
     /// Match a `catalog:` dependency by the catalog's range, rather than by
     /// the reference text, which only a bare selector or that same text claims.
     pub catalog_ranges: bool,
-    /// Match ranges as npm does, where a selector claims what it cannot be
-    /// compared with, and pnpm only the same text.
-    pub npm_ranges: bool,
+    pub ranges: RangeMatching,
+}
+
+/// Which dependencies a selector's range claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeMatching {
+    /// What it cannot be compared with, only by the same text.
+    Pnpm,
+    /// What it cannot be compared with, always.
+    Npm,
+    /// Ranges and aliases apart from each other, and nothing else.
+    Bun,
+    /// None: a key is a package name, and so one with a range or a parent claims nothing.
+    BunNames,
 }
 
 impl OverrideSelection {
@@ -502,14 +572,20 @@ impl OverrideSelection {
     pub const NPM: Self = Self {
         order: SelectionOrder::Declared,
         catalog_ranges: false,
-        npm_ranges: true,
+        ranges: RangeMatching::Npm,
     };
 
-    /// Bun's, save that it takes ranges in the order of their text, and an
-    /// alias only from a selector that names one.
+    /// Bun's.
     pub const BUN: Self = Self {
-        order: SelectionOrder::FirstDeclared,
-        ..Self::NPM
+        order: SelectionOrder::RangeText,
+        catalog_ranges: false,
+        ranges: RangeMatching::Bun,
+    };
+
+    /// Bun's before 1.4.
+    pub const BUN_NAMES: Self = Self {
+        ranges: RangeMatching::BunNames,
+        ..Self::BUN
     };
 
     /// Every selection a pnpm still in use makes, the current one first.
@@ -527,7 +603,7 @@ impl OverrideSelection {
         Self {
             order,
             catalog_ranges,
-            npm_ranges: false,
+            ranges: RangeMatching::Pnpm,
         }
     }
 
@@ -541,6 +617,24 @@ impl OverrideSelection {
             (12, ..=19, _) => &all[2..3],
             (12, 20..=21, _) => &all[1..2],
             _ => &all[..1],
+        }
+    }
+
+    /// `parents` as a selector names them. The last one, which declares the dependency,
+    /// goes by the name in its own manifest, `real_name` when it is installed under
+    /// another. For npm it goes by the installed one.
+    pub fn named_parents<'a>(
+        self,
+        parents: &'a [(String, String)],
+        real_name: Option<&str>,
+    ) -> Cow<'a, [(String, String)]> {
+        match (real_name, parents.split_last()) {
+            (Some(name), Some(((_, version), above))) if self.ranges != RangeMatching::Npm => {
+                let mut named = above.to_vec();
+                named.push((name.to_string(), version.clone()));
+                Cow::Owned(named)
+            }
+            _ => Cow::Borrowed(parents),
         }
     }
 
@@ -568,11 +662,14 @@ impl OverrideSelection {
         above: Above<'_>,
     ) -> (Option<&'a str>, Blocks) {
         let declared = if self.catalog_ranges { range } else { spec };
-        let (rule, below) = self.decide(rules, name, above, |rule| {
-            if self.npm_ranges && !crate::pkg::is_catalog_spec(declared) {
+        let (rule, below) = self.decide(rules, name, above, |rule| match self.ranges {
+            RangeMatching::Npm if !crate::pkg::is_catalog_spec(declared) => {
                 rule.target.claims_range_as_npm(declared)
-            } else {
-                rule.target.claims_range(declared)
+            }
+            RangeMatching::Npm | RangeMatching::Pnpm => rule.target.claims_range(declared),
+            RangeMatching::Bun => rule.target.claims_range_as_bun(declared),
+            RangeMatching::BunNames => {
+                rule.raw_key == name && rule.target.claims_range_as_bun(declared)
             }
         });
         let directory = crate::pkg::is_link_spec(spec)
@@ -690,6 +787,11 @@ impl SelectionOrder {
                 .clone()
                 .find(|rule| rule.target.version_req.is_some())
                 .or_else(|| candidates.next()),
+            Self::RangeText => candidates.min_by_key(|rule| {
+                let parent = rule.parents.last().and_then(|p| p.version_req.as_deref());
+                let target = rule.target.version_req.as_deref();
+                (parent.is_none(), target.is_none(), parent, target)
+            }),
             // Through 24, Node keeps the run the list opens with, reversed if
             // each rule goes before the last. Binary search places the rest.
             Self::LastDeclared { node_26 } => {
@@ -741,6 +843,24 @@ pub fn records_override(recorded: &str, value: &str, importer_path: &str) -> boo
         || same_path("file:")
             .or_else(|| same_path("link:"))
             .unwrap_or_default()
+}
+
+/// The parent and the target of a key in Bun's `overrides` or `resolutions`, which
+/// takes pnpm's `parent>child` and Yarn's `parent/child`. `None` for a key Bun
+/// skips, such as one with two parents, or gives to no package, as it does with
+/// Yarn's `**` beside a `>`.
+pub fn bun_selector(key: &str) -> Option<(Option<Segment>, Segment)> {
+    if key.contains("**>") || key.contains(">**") {
+        return None;
+    }
+    let (mut parents, target) = parse_selector(key)?;
+    parents.retain(|parent| !parent.is_wildcard());
+    let parent = match (parents.pop(), &parents[..]) {
+        (Some(parent), []) => Some(parent.read_as_bun(true)?),
+        (None, _) => None,
+        _ => return None,
+    };
+    Some((parent, target.read_as_bun(false)?))
 }
 
 /// The package an override key targets, ancestor chains included
@@ -1065,19 +1185,28 @@ mod tests {
         const NARROW: (&str, &str) = ("semver@>=7.5.0 <8", "narrow");
         const YARN_6: (&str, &str) = ("semver@npm:^6.0.0", "six");
         const YARN_7: (&str, &str) = ("semver@npm:^7.0.0", "seven");
+        const ALIAS: (&str, &str) = ("semver@npm:@s/other@^7", "alias");
+        const CATALOG: (&str, &str) = ("semver@catalog:default", "catalog");
         for (spec, overrides, npm, bun) in [
             ("^7.5.3", [BARE, NARROW], Some("bare"), Some("narrow")),
             ("^7.5.3", [NARROW, BARE], Some("narrow"), Some("narrow")),
-            ("^7.5.3", [WIDE, NARROW], Some("wide"), Some("wide")),
+            // `>` sorts ahead of `^`, whichever is declared first.
+            ("^7.5.3", [WIDE, NARROW], Some("wide"), Some("narrow")),
             ("^7.5.3", [YARN_6, YARN_7], Some("seven"), Some("seven")),
+            ("^5.0.0", [WIDE, BARE], Some("bare"), Some("bare")),
+            ("npm:@s/other@^7.5.3", [BARE, WIDE], Some("bare"), None),
             (
-                "npm:other@^7.5.3",
-                [YARN_6, WIDE],
-                Some("wide"),
-                Some("wide"),
+                "npm:@s/other@^7.5.3",
+                [BARE, ALIAS],
+                Some("bare"),
+                Some("alias"),
             ),
-            ("latest", [NARROW, WIDE], Some("narrow"), Some("narrow")),
+            ("npm:third@^7.5.3", [BARE, ALIAS], Some("bare"), None),
+            ("npm:^7.5.3", [NARROW, BARE], Some("narrow"), Some("narrow")),
+            ("latest", [NARROW, BARE], Some("narrow"), Some("bare")),
             ("catalog:", [NARROW, WIDE], None, None),
+            ("catalog:", [WIDE, CATALOG], None, Some("catalog")),
+            ("catalog:next", [BARE, CATALOG], Some("bare"), Some("bare")),
         ] {
             let rules = compile(&overrides.map(|(k, v)| (k.into(), v.into())).into());
             let range = if spec == "catalog:" { "^7" } else { spec };
@@ -1092,6 +1221,93 @@ mod tests {
                 bun,
                 "bun, {spec}, {overrides:?}"
             );
+            let by_name = overrides.contains(&BARE)
+                && !spec.starts_with("npm:@")
+                && !spec.starts_with("npm:t");
+            assert_eq!(
+                pick(OverrideSelection::BUN_NAMES),
+                by_name.then_some("bare"),
+                "bun before 1.4, {spec}, {overrides:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_npm_knows_a_parent_by_the_name_it_is_installed_under() {
+        let rules = compile(&IndexMap::from([("real>child".into(), "2".into())]));
+        let above = [("renamed".to_string(), "1.0.0".to_string())];
+        for (selection, picked) in [
+            (OverrideSelection::NPM, None),
+            (OverrideSelection::CURRENT, Some("2")),
+            (OverrideSelection::BUN, Some("2")),
+        ] {
+            let parents = selection.named_parents(&above, Some("real"));
+            let pick = selection.pick(&rules, "child", "^1", "^1", below(&parents));
+            assert_eq!(pick, picked, "{selection:?}");
+        }
+    }
+
+    /// A parent goes ahead of a target's range, and a parent's range ahead of both.
+    #[test]
+    fn bun_ranks_the_parent_before_the_target() {
+        let above = [("mid".to_string(), "2.1.0".to_string())];
+        let mut overrides: OverrideMap = [
+            ("semver", "flat"),
+            ("semver@^7", "range"),
+            ("mid>semver", "parent"),
+            ("mid>semver@^7", "parent and range"),
+            ("mid@^2>semver", "ranged parent"),
+            ("mid@2>semver@^7", "first in text"),
+            ("mid@^2>semver@^7", "both ranges"),
+            ("mid@^3>semver@^7", "another version"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        for expected in [
+            "first in text",
+            "both ranges",
+            "ranged parent",
+            "parent and range",
+            "parent",
+            "range",
+            "flat",
+        ] {
+            let rules = compile(&overrides);
+            let picked =
+                OverrideSelection::BUN.pick(&rules, "semver", "^7.5.0", "^7.5.0", below(&above));
+            assert_eq!(picked, Some(expected));
+            overrides.retain(|_, value| value != expected);
+        }
+    }
+
+    #[test]
+    fn bun_reads_a_target_and_at_most_one_parent() {
+        for (key, read) in [
+            ("foo", Some("foo")),
+            ("**/foo", Some("foo")),
+            ("a/**/foo", Some("a>foo")),
+            ("@s/a/@s/foo", Some("@s/a>@s/foo")),
+            ("a@1>foo@>=2 <3", Some("a@1>foo@>=2 <3")),
+            ("a@npm:^1/foo@npm:^2", Some("a@^1>foo@^2")),
+            ("foo@npm:>=1", Some("foo@>=1")),
+            ("foo@npm:@s/other@^1", Some("foo@npm:@s/other@^1")),
+            ("foo@catalog:next", Some("foo@catalog:next")),
+            ("a>b>foo", None),
+            ("a/b/foo", None),
+            ("a>**>foo", None),
+            ("**>foo", None),
+            ("a>**/foo", None),
+            ("a@npm:other@1>foo", None),
+            ("foo@latest", None),
+            ("foo@", None),
+            ("@s", None),
+            ("**", None),
+        ] {
+            let selector = bun_selector(key).map(|(parent, target)| match parent {
+                Some(parent) => format!("{parent}>{target}"),
+                None => target.to_string(),
+            });
+            assert_eq!(selector.as_deref(), read, "{key}");
         }
     }
 
