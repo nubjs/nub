@@ -44,8 +44,9 @@ use aube_manifest::PackageJson;
 use aube_registry::NetworkMode;
 use aube_util::PeerHoisting;
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
+use aube_util::overrides::{Above, Blocks};
 use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, strip_alias_prefix};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -142,7 +143,9 @@ fn parse_named_registry_spec(
 /// queue; the fields are [`ResolveTask`]'s.
 struct ReusedEdge {
     range: String,
-    override_decided: bool,
+    /// The nested overrides in force below, or `None` for an edge that overrides
+    /// are matched against again.
+    decided: Option<Blocks>,
     range_from_override: bool,
     /// Set for a peer, which waits for [`ResolveDriver::settle_recorded_peer`].
     peer: Option<RecordedBinding>,
@@ -195,9 +198,17 @@ pub(crate) struct ResolveDriver<'a> {
     /// record. Where the two agree on a dependency, its lockfile edges stand.
     previous_override_rules: Vec<override_rule::OverrideRule>,
     recorded_override_rules: Vec<override_rule::OverrideRule>,
+    /// Names that hold a nested override of the existing lockfile → what that
+    /// lockfile has below them; see [`Self::held_nested_override`].
+    previously_below: BTreeMap<String, HashSet<String>>,
     /// Importer paths → the name and version of each project whose direct
     /// dependencies an override's `parent>child` reaches when it is `parent`.
     importer_idents: BTreeMap<String, (String, String)>,
+    /// Importer paths → the nested overrides in force there.
+    importer_blocks: BTreeMap<String, Blocks>,
+    /// The nested overrides each package was reached under, by dep_path; see
+    /// [`Self::reach`].
+    reached_under: FxHashMap<String, Blocks>,
     /// Importer paths → direct dep records, populated as root tasks
     /// resolve.
     importers: BTreeMap<String, Vec<DirectDep>>,
@@ -427,12 +438,30 @@ impl<'a> ResolveDriver<'a> {
             .unwrap_or_default();
         let locked_index = LockedIndex::new(existing);
         let recorded_override_rules = override_rule::compile(&resolver.recorded_overrides());
+        let previous_override_rules = existing
+            .map(|graph| override_rule::compile(&graph.overrides))
+            .unwrap_or_default();
+        let previously_below = existing
+            .into_iter()
+            .flat_map(|graph| {
+                let members = &workspace_member_importers;
+                previous_override_rules
+                    .iter()
+                    .filter_map(|rule| Some(&rule.block.last()?.name))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .map(|name| (name.clone(), graph.held_below(name, members)))
+            })
+            .collect();
         let importer_idents = manifests
             .iter()
             .filter_map(|(path, manifest)| {
-                Some((path.clone(), resolver.importer_ident(path, manifest)?))
+                let selection = resolver.override_selection;
+                let ident = aube_lockfile::project_ident(path, manifest, selection)?;
+                Some((path.clone(), ident))
             })
             .collect();
+        let importer_blocks = resolver.project_blocks(manifests);
 
         Self {
             resolver,
@@ -445,11 +474,12 @@ impl<'a> ResolveDriver<'a> {
             importer_declared_dep_names,
             resolved: BTreeMap::new(),
             resolved_versions: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
-            previous_override_rules: existing
-                .map(|graph| override_rule::compile(&graph.overrides))
-                .unwrap_or_default(),
+            previous_override_rules,
             recorded_override_rules,
+            previously_below,
             importer_idents,
+            importer_blocks,
+            reached_under: FxHashMap::default(),
             importers,
             queue,
             visited: FxHashSet::with_capacity_and_hasher(2048, Default::default()),
@@ -989,7 +1019,7 @@ impl<'a> ResolveDriver<'a> {
             return Err(self.workspace_pkg_not_found(&task, &name));
         }
 
-        if self.try_sibling_dedupe(&task) {
+        if self.try_sibling_dedupe(&mut task) {
             return Ok(());
         }
 
@@ -1592,7 +1622,8 @@ impl<'a> ResolveDriver<'a> {
         // later in this iteration — so running the hook here would
         // just burn an IPC round-trip whose result is discarded.
         let prehook_dep_path = dep_path_for(&task.name, &picked_ref.version);
-        let already_visited = self.visited.contains(prehook_dep_path.as_str());
+        let already_visited = self.visited.contains(prehook_dep_path.as_str())
+            && !self.newly_reached(&task, &prehook_dep_path);
 
         if !already_visited {
             apply_package_extensions(
@@ -1601,7 +1632,7 @@ impl<'a> ResolveDriver<'a> {
             );
         }
 
-        // readPackage hook. Runs at most once per version-picked
+        // readPackage hook. Runs once per visit of a version-picked
         // package, before transitive enqueue.
         if !already_visited {
             picked_owned =
@@ -1737,6 +1768,7 @@ impl<'a> ResolveDriver<'a> {
         }
 
         // Skip if already fully processed this exact version
+        self.reach(&mut task, &dep_path);
         if self.visited.contains(dep_path.as_str()) {
             if task.is_root {
                 self.note_root_done();
@@ -1799,7 +1831,9 @@ impl<'a> ResolveDriver<'a> {
         // install.rs uses it to derive the real tarball URL
         // for aliased packages where `name` alone (`h3-v2`)
         // would 404.
-        if let Some(ref tx) = self.resolver.resolved_tx {
+        if let Some(ref tx) = self.resolver.resolved_tx
+            && !self.resolved.contains_key(&dep_path)
+        {
             let pending = self.queue.len()
                 + self.fetcher.in_flight_count()
                 + self.deferred_transitives.len()
@@ -2039,6 +2073,7 @@ impl<'a> ResolveDriver<'a> {
                 dep_path.clone(),
                 task.importer.clone(),
                 child_ancestors.clone(),
+                task.blocks.clone(),
             ));
         }
 
@@ -2082,6 +2117,7 @@ impl<'a> ResolveDriver<'a> {
                 dep_path.clone(),
                 task.importer.clone(),
                 child_ancestors.clone(),
+                task.blocks.clone(),
             ));
         }
 
@@ -2129,7 +2165,7 @@ impl<'a> ResolveDriver<'a> {
     /// package into `resolved`, streams to the early-fetch consumer,
     /// and enqueues the local package's transitives (except for
     /// `link:`, whose transitives are the target's responsibility).
-    async fn handle_local_source_task(&mut self, task: ResolveTask) -> Result<(), Error> {
+    async fn handle_local_source_task(&mut self, mut task: ResolveTask) -> Result<(), Error> {
         // Root-declared `pnpm.overrides` opts the user into the
         // rewritten `link:`/`file:` target by name, so they bypass
         // the exotic-subdep block — otherwise an override aimed at a
@@ -2286,7 +2322,10 @@ impl<'a> ResolveDriver<'a> {
             .map_err(|e| {
                 Error::Registry(
                     task.name.clone(),
-                    format!("git resolve {}: {e}", task.range),
+                    format!(
+                        "git resolve {}: {e}",
+                        aube_util::url::redact_url(&task.range)
+                    ),
                 )
             })?;
             let integrity = integrity.or_else(|| {
@@ -2466,6 +2505,7 @@ impl<'a> ResolveDriver<'a> {
             &target_optional_deps,
         );
         let dep_path = local.dep_path(&task.name);
+        self.reach(&mut task, &dep_path);
         let linked_name = task.name.clone();
 
         if task.is_root
@@ -2518,7 +2558,7 @@ impl<'a> ResolveDriver<'a> {
             let os: aube_lockfile::PlatformList = os.into_iter().collect();
             let cpu: aube_lockfile::PlatformList = cpu.into_iter().collect();
             let libc: aube_lockfile::PlatformList = libc.into_iter().collect();
-            self.resolved.insert(
+            let revisited = self.resolved.insert(
                 dep_path.clone(),
                 LockedPackage {
                     name: linked_name.clone(),
@@ -2539,7 +2579,9 @@ impl<'a> ResolveDriver<'a> {
                     ..Default::default()
                 },
             );
-            if let Some(ref tx) = self.resolver.resolved_tx {
+            if let Some(ref tx) = self.resolver.resolved_tx
+                && revisited.is_none()
+            {
                 let pending = self.queue.len()
                     + self.fetcher.in_flight_count()
                     + self.deferred_transitives.len()
@@ -2595,6 +2637,7 @@ impl<'a> ResolveDriver<'a> {
                         dep_path.clone(),
                         task.importer.clone(),
                         child_ancestors.clone(),
+                        task.blocks.clone(),
                     ));
                 }
                 for (child_name, child_range) in target_optional_deps {
@@ -2614,6 +2657,7 @@ impl<'a> ResolveDriver<'a> {
                         dep_path.clone(),
                         task.importer.clone(),
                         child_ancestors.clone(),
+                        task.blocks.clone(),
                     ));
                 }
                 self.park_auto_install_peers(
@@ -2737,6 +2781,7 @@ impl<'a> ResolveDriver<'a> {
                 dep_path.to_string(),
                 task.importer.clone(),
                 child_ancestors.clone(),
+                task.blocks.clone(),
             ));
         }
     }
@@ -2762,13 +2807,25 @@ impl<'a> ResolveDriver<'a> {
         } else {
             let range = catalog.as_ref().map_or(&task.range, |(_, range)| range);
             let ancestors = if task.is_root {
+                let blocks = self.importer_blocks.get(&task.importer);
+                task.blocks = blocks.cloned().unwrap_or_default();
                 let importer = self.importer_idents.get(&task.importer);
                 importer.map_or(&[][..], std::slice::from_ref)
             } else {
                 &task.ancestors[..]
             };
-            self.pick_override(&task.name, &task.range, range, ancestors)
-                .map(str::to_string)
+            let (picked, below) = self.resolver.override_selection.enter(
+                &self.resolver.override_rules,
+                &task.name,
+                &task.range,
+                range,
+                Above {
+                    parents: ancestors,
+                    blocks: &task.blocks,
+                },
+            );
+            task.blocks = below;
+            picked.map(str::to_string)
         };
         match picked {
             // pnpm's removal marker: the dep edge is dropped, before `-` can
@@ -3176,16 +3233,21 @@ impl<'a> ResolveDriver<'a> {
             return Ok(true);
         }
         let version = locked_pkg.version.clone();
+        let dep_path = dep_path_for(&task.name, &version);
+        self.reach(task, &dep_path);
         let mut child_ancestors = task.ancestors.to_vec();
         child_ancestors.push((task.name.clone(), version.clone()));
         let child_ancestors: Arc<[(String, String)]> = child_ancestors.into();
-        let Some(edges) = self.reused_edges(locked_pkg, &child_ancestors) else {
+        let above = Above {
+            parents: &child_ancestors,
+            blocks: &task.blocks,
+        };
+        let Some(edges) = self.reused_edges(locked_pkg, above) else {
             // Only the packument has the ranges behind these edges. Go back to
             // it, keeping this version.
             task.range = version;
             return Ok(false);
         };
-        let dep_path = dep_path_for(&task.name, &version);
 
         if task.is_root
             && let Some(deps) = self.importers.get_mut(&task.importer)
@@ -3228,7 +3290,9 @@ impl<'a> ResolveDriver<'a> {
                 self.resolved_times.insert(dep_path.clone(), t.clone());
             }
 
-            if let Some(ref tx) = self.resolver.resolved_tx {
+            if let Some(ref tx) = self.resolver.resolved_tx
+                && !self.resolved.contains_key(&dep_path)
+            {
                 let pending = self.queue.len()
                     + self.fetcher.in_flight_count()
                     + self.deferred_transitives.len()
@@ -3373,6 +3437,7 @@ impl<'a> ResolveDriver<'a> {
                 } else {
                     DepType::Production
                 };
+                let override_decided = reused.decided.is_some();
                 let mut edge = ResolveTask::transitive(
                     dep_name.clone(),
                     reused.range,
@@ -3380,8 +3445,9 @@ impl<'a> ResolveDriver<'a> {
                     dep_path.clone(),
                     task.importer.clone(),
                     child_ancestors.clone(),
+                    reused.decided.unwrap_or_else(|| task.blocks.clone()),
                 );
-                edge.override_decided = reused.override_decided;
+                edge.override_decided = override_decided;
                 edge.range_from_override = reused.range_from_override;
                 if let Some(binding) = reused.peer
                     && let Some(range) = peer_dependencies.get(dep_name)
@@ -3420,6 +3486,41 @@ impl<'a> ResolveDriver<'a> {
         Ok(true)
     }
 
+    /// Whether `task` brings nested overrides to the package at `dep_path` that
+    /// were not in force when it was visited.
+    fn newly_reached(&self, task: &ResolveTask, dep_path: &str) -> bool {
+        let known = self.reached_under.get(dep_path);
+        self.visited.contains(dep_path)
+            && known.map_or(task.blocks != Blocks::default(), |known| {
+                known.join(&task.blocks) != *known
+            })
+    }
+
+    /// Put `task`, about to visit the package at `dep_path`, under the nested
+    /// overrides of every path that has led to the package.
+    ///
+    /// A package resolves its dependencies once, whatever paths lead to it. An
+    /// override meant for one of those paths applies whichever came first, as in
+    /// npm, so a path that brings one opens the package again.
+    fn reach(&mut self, task: &mut ResolveTask, dep_path: &str) {
+        if self.newly_reached(task, dep_path) {
+            self.visited.remove(dep_path);
+            let elsewhere = |edge: &ResolveTask| edge.parent.as_deref() != Some(dep_path);
+            self.queue.retain(elsewhere);
+            self.deferred_transitives.retain(elsewhere);
+            self.deferred_auto_peers.retain(elsewhere);
+            self.deferred_database_edges.retain(elsewhere);
+            self.deferred_peers.retain(|peer| elsewhere(&peer.edge));
+        }
+        if let Some(known) = self.reached_under.get(dep_path) {
+            task.blocks = task.blocks.join(known);
+        }
+        if task.blocks != Blocks::default() {
+            self.reached_under
+                .insert(dep_path.to_string(), task.blocks.clone());
+        }
+    }
+
     /// The dependencies of a package reused from the lockfile, or `None` when
     /// only its packument has the range one of them declares.
     ///
@@ -3427,21 +3528,23 @@ impl<'a> ResolveDriver<'a> {
     /// stands in for the declared range while the overrides that name the
     /// dependency are the ones the lockfile recorded. It is not matched again:
     /// `foo@1: 2` beside `foo@2: 3` would then move it on every install. Where
-    /// those overrides changed, only what the package declares can meet the new
-    /// ones. npm, bun and yarn lockfiles keep that beside the edge.
+    /// those overrides changed, or a nested one holds here or did, only what the
+    /// package declares can meet them. npm, bun and yarn lockfiles keep that
+    /// beside the edge.
     fn reused_edges(
         &self,
         locked_pkg: &'a LockedPackage,
-        ancestors: &[(String, String)],
+        above: Above<'_>,
     ) -> Option<Vec<(&'a String, ReusedEdge)>> {
-        let frames = override_rule::ancestor_frames(ancestors);
+        let frames = override_rule::ancestor_frames(above.parents);
         let changed = |name: &str| {
-            let claiming = |rule: &&override_rule::OverrideRule| rule.claims(name, &frames);
-            !self
-                .recorded_override_rules
-                .iter()
-                .filter(claiming)
-                .eq(self.previous_override_rules.iter().filter(claiming))
+            let (now, before) = (&self.recorded_override_rules, &self.previous_override_rules);
+            let claiming =
+                |rule: &&override_rule::OverrideRule| rule.claims(name, &frames, above.blocks);
+            let mut here = now.iter().filter(claiming);
+            !here.clone().eq(before.iter().filter(claiming))
+                || here.any(|rule| !rule.block.is_empty())
+                || self.held_nested_override(locked_pkg, name)
         };
         let declared = locked_pkg
             .declared_dependencies_known
@@ -3449,7 +3552,7 @@ impl<'a> ResolveDriver<'a> {
         // A removal leaves no edge to find once its override is gone.
         let restores_a_dependency = self.previous_override_rules.iter().any(|rule| {
             let name = &rule.target.name;
-            rule.replacement == "-"
+            rule.replacement.as_deref() == Some("-")
                 && !locked_pkg.dependencies.contains_key(name)
                 && declared.is_none_or(|declared| declared.contains_key(name))
                 && changed(name)
@@ -3474,15 +3577,20 @@ impl<'a> ResolveDriver<'a> {
                 let edge = edge.split('(').next().unwrap_or(edge);
                 let peer = self.recorded_binding(locked_pkg, name, edge);
                 let edge = match declared {
-                    Some(declared) => {
-                        self.reused_declared_edge(name, edge, declared.get(name), ancestors)
-                    }
+                    Some(_) => self.reused_declared_edge(locked_pkg, name, edge, above),
                     None if changed(name) => None,
                     // Bound to another locked version, or to whatever the path has.
                     None if peer.as_ref().is_some_and(|peer| !peer.is_kept()) => {
-                        Some(self.reused_edge(name, edge, true))
+                        let bound = match &peer {
+                            Some(RecordedBinding::Replace(version)) => version,
+                            _ => edge,
+                        };
+                        let rules = &self.resolver.override_rules;
+                        let selection = self.resolver.override_selection;
+                        let below = selection.enter_installed(rules, name, bound, above);
+                        below.map(|below| self.reused_edge(name, edge, Some(below)))
                     }
-                    None => self.reused_undeclared_edge(locked_pkg, name, edge, &frames),
+                    None => self.reused_undeclared_edge(locked_pkg, name, edge, above),
                 };
                 Some((name, ReusedEdge { peer, ..edge? }))
             })
@@ -3688,29 +3796,38 @@ impl<'a> ResolveDriver<'a> {
         )
     }
 
+    /// Whether the lockfile may hold the dependency `name` of `locked_pkg` as a
+    /// nested override gave it. Where the package was reached from then can have
+    /// changed with every override as it was.
+    fn held_nested_override(&self, locked_pkg: &LockedPackage, name: &str) -> bool {
+        let held = aube_lockfile::without_peers(&locked_pkg.dep_path);
+        self.previous_override_rules
+            .iter()
+            .filter(|rule| rule.target.name == name)
+            .filter_map(|rule| self.previously_below.get(&rule.block.last()?.name))
+            .any(|below| below.contains(held))
+    }
+
     /// One of [`Self::reused_edges`] whose package's declarations the lockfile
-    /// keeps. `declared` is `None` for a dependency the package does not declare,
-    /// such as a peer.
+    /// keeps. A peer is not one of them.
     fn reused_declared_edge(
         &self,
+        locked_pkg: &LockedPackage,
         name: &str,
         edge: &str,
-        declared: Option<&String>,
-        ancestors: &[(String, String)],
+        above: Above<'_>,
     ) -> Option<ReusedEdge> {
         let foreign_source =
             edge_names_a_source(edge) && !self.workspace_packages.contains_key(name);
-        let Some(declared) = declared else {
-            return (!foreign_source || self.pick_override(name, edge, edge, ancestors).is_some())
-                .then(|| self.reused_edge(name, edge, false));
+        let Some(declared) = locked_pkg.declared_dependencies.get(name) else {
+            return (!foreign_source || self.enter_override(name, edge, above).0.is_some())
+                .then(|| self.reused_edge(name, edge, None));
         };
-        if self
-            .pick_override(name, declared, declared, ancestors)
-            .is_some()
-        {
+        let (picked, below) = self.enter_override(name, declared, above);
+        if picked.is_some() {
             return Some(ReusedEdge {
                 range: declared.clone(),
-                override_decided: false,
+                decided: None,
                 range_from_override: false,
                 peer: None,
             });
@@ -3723,9 +3840,10 @@ impl<'a> ResolveDriver<'a> {
                 name,
                 declared,
                 declared,
-                ancestors,
+                above,
             )
-            .is_some();
+            .is_some()
+            || self.held_nested_override(locked_pkg, name);
         // An npm or yarn lockfile records no overrides, so a source the package
         // does not declare is what tells that one put it there.
         let declares_the_source = || {
@@ -3736,7 +3854,7 @@ impl<'a> ResolveDriver<'a> {
                 .is_some_and(|held| source_matches_declaration(&held, declared))
         };
         (!was_overridden && (!foreign_source || declares_the_source()))
-            .then(|| self.reused_edge(name, edge, true))
+            .then(|| self.reused_edge(name, edge, Some(below)))
     }
 
     /// One of [`Self::reused_edges`] from a pnpm-style lockfile, which keeps no
@@ -3746,23 +3864,31 @@ impl<'a> ResolveDriver<'a> {
         locked_pkg: &LockedPackage,
         name: &str,
         edge: &str,
-        frames: &[override_rule::AncestorFrame<'_>],
+        above: Above<'_>,
     ) -> Option<ReusedEdge> {
+        let below = self.resolver.override_selection.enter_installed(
+            &self.resolver.override_rules,
+            name,
+            edge,
+            above,
+        )?;
+        let frames = override_rule::ancestor_frames(above.parents);
         let mut claiming = self
             .recorded_override_rules
             .iter()
-            .filter(|rule| rule.claims(name, frames))
+            .filter(|rule| rule.claims(name, &frames, above.blocks))
+            .filter_map(|rule| rule.replacement.as_deref())
             .peekable();
         if edge_names_a_source(edge) {
             if self.workspace_packages.contains_key(name) {
-                return Some(self.reused_edge(name, edge, true));
+                return Some(self.reused_edge(name, edge, Some(below)));
             }
-            let from_override = claiming.any(|rule| is_non_registry_specifier(&rule.replacement));
+            let from_override = claiming.any(is_non_registry_specifier);
             // A peer's source is the one some other declaration bound it to.
             return (from_override || !locked_pkg.peer_dependencies.contains_key(name)).then(
                 || ReusedEdge {
                     range_from_override: from_override,
-                    ..self.reused_edge(name, edge, true)
+                    ..self.reused_edge(name, edge, Some(below))
                 },
             );
         }
@@ -3774,43 +3900,31 @@ impl<'a> ResolveDriver<'a> {
                 .locked_index
                 .find_satisfying(name, edge, name, false, &self.resolver.vulnerable_ranges)
                 .is_none();
-        if unlocked
-            && claiming.any(|rule| version_satisfies(edge, strip_alias_prefix(&rule.replacement)))
-        {
+        if unlocked && claiming.any(|value| version_satisfies(edge, strip_alias_prefix(value))) {
             return None;
         }
-        Some(self.reused_edge(name, edge, !unlocked))
+        Some(self.reused_edge(name, edge, (!unlocked).then_some(below)))
     }
 
     /// An edge as the lockfile holds it.
-    fn reused_edge(&self, name: &str, edge: &str, override_decided: bool) -> ReusedEdge {
+    fn reused_edge(&self, name: &str, edge: &str, decided: Option<Blocks>) -> ReusedEdge {
         ReusedEdge {
             range: self
                 .locked_index
                 .local_specifier(name, edge)
                 .unwrap_or_else(|| edge.to_string()),
-            override_decided,
+            decided,
             range_from_override: false,
             peer: None,
         }
     }
 
-    /// The value the override that applies to `name` gives it; see
-    /// [`override_rule::OverrideSelection::pick`].
-    fn pick_override(
-        &self,
-        name: &str,
-        spec: &str,
-        range: &str,
-        ancestors: &[(String, String)],
-    ) -> Option<&str> {
-        self.resolver.override_selection.pick(
-            &self.resolver.override_rules,
-            name,
-            spec,
-            range,
-            ancestors,
-        )
+    /// The value the override that applies to `name` gives it, and the nested
+    /// ones in force below; see [`override_rule::OverrideSelection::enter`].
+    fn enter_override(&self, name: &str, range: &str, above: Above<'_>) -> (Option<&str>, Blocks) {
+        let rules = &self.resolver.override_rules;
+        let selection = self.resolver.override_selection;
+        selection.enter(rules, name, range, range, above)
     }
 
     /// The manifest `name@version` published, after the package extensions and
@@ -3899,7 +4013,7 @@ impl<'a> ResolveDriver<'a> {
     /// pipelined loop it runs up-front so dedupable tasks never block
     /// on a fetch or a lockfile scan. Returns true when a satisfying,
     /// non-vulnerable sibling version was found and wired in.
-    fn try_sibling_dedupe(&mut self, task: &ResolveTask) -> bool {
+    fn try_sibling_dedupe(&mut self, task: &mut ResolveTask) -> bool {
         let pin = self.importer_pin(task);
         let Some(matched_ver) = self.resolved_versions.get(&task.name).and_then(|versions| {
             versions
@@ -3941,6 +4055,10 @@ impl<'a> ResolveDriver<'a> {
             {
                 return false;
             }
+        }
+        if self.newly_reached(task, &dep_path_for(&task.name, &matched_ver)) {
+            task.range = matched_ver;
+            return false;
         }
         self.link_to_existing_version(task, &matched_ver);
         true

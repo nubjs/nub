@@ -258,6 +258,41 @@ pub(super) fn importer_peers(
         .collect()
 }
 
+/// Each project's direct dependencies and the range it declares them with, which
+/// yarn lists in the entry's header: the root's from `manifest`, which may hold an
+/// unsaved edit, and a member's as the graph has it. A member's path is left out:
+/// it is relative to the member, and yarn does not write it that way.
+pub(super) fn declared_by_importers<'a>(
+    graph: &'a LockfileGraph,
+    manifest: &'a aube_manifest::PackageJson,
+) -> impl Iterator<Item = (&'a crate::DirectDep, &'a str)> {
+    let by_root = |name: &str| {
+        [
+            &manifest.dependencies,
+            &manifest.dev_dependencies,
+            &manifest.optional_dependencies,
+            &manifest.peer_dependencies,
+        ]
+        .into_iter()
+        .find_map(|section| section.get(name))
+    };
+    graph.importers.iter().flat_map(move |(importer, deps)| {
+        deps.iter().filter_map(move |dep| {
+            let range = match importer.as_str() {
+                "." => by_root(&dep.name)?,
+                _ => dep.specifier.as_ref().filter(|range| !is_path(range))?,
+            };
+            Some((dep, range.as_str()))
+        })
+    })
+}
+
+fn is_path(range: &str) -> bool {
+    ["file:", "link:", "portal:"]
+        .iter()
+        .any(|protocol| range.starts_with(protocol))
+}
+
 /// Every package the importers' declared dependencies reach, through any
 /// section and any edge: what Yarn installs.
 pub(super) fn reached<'a>(

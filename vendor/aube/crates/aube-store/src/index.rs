@@ -164,6 +164,9 @@ fn stored_file_matches_metadata(file: &StoredFile) -> bool {
         .unwrap_or_else(|| file.store_path.exists())
 }
 
+/// Not `json`: every such file in the index dir is read as an index.
+const CHECKOUT_ARCHIVE_EXTENSION: &str = "tgz";
+
 impl Store {
     /// Load a cached package index, if it exists.
     ///
@@ -284,6 +287,43 @@ impl Store {
         xx::file::write(&index_path, json).map_err(|e| Error::Xx(e.to_string()))?;
         trace!("cached index: {name}@{version}");
         Ok(())
+    }
+
+    /// [`save_index`](Self::save_index) for a git checkout's archive. An
+    /// index lists files alone, so an archive with links in it is kept beside
+    /// the index, for a build that reads through them once the extracted
+    /// checkout is gone. It is written first, so an index with no archive
+    /// beside it had no links.
+    pub fn save_checkout_index(
+        &self,
+        name: &str,
+        version: &str,
+        integrity: &str,
+        index: &PackageIndex,
+        archive: &[u8],
+    ) -> Result<(), Error> {
+        // Elsewhere a checkout goes without its links.
+        if cfg!(unix)
+            && crate::archive_has_links(archive)?
+            && let Some(index_path) = self.index_write_path(name, version, Some(integrity))
+        {
+            self.prepare_for_write()?;
+            let path = index_path.with_extension(CHECKOUT_ARCHIVE_EXTENSION);
+            aube_util::fs_atomic::atomic_write(&path, archive).map_err(|e| Error::Io(path, e))?;
+        }
+        self.save_index(name, version, Some(integrity), index)
+    }
+
+    /// The archive [`save_checkout_index`](Self::save_checkout_index) kept
+    /// beside the index: `None` when it held no link.
+    pub fn load_checkout_archive(
+        &self,
+        name: &str,
+        version: &str,
+        integrity: &str,
+    ) -> Option<Vec<u8>> {
+        let index_path = self.index_path(name, version, Some(integrity))?;
+        std::fs::read(index_path.with_extension(CHECKOUT_ARCHIVE_EXTENSION)).ok()
     }
 
     /// Build the on-disk path for a cached index.

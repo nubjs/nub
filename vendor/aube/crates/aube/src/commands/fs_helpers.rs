@@ -65,14 +65,17 @@ pub(crate) fn validate_link_name(name: &str) -> miette::Result<()> {
     aube_linker::validate_package_link_name(name).map_err(miette::Report::new)
 }
 
-/// Create a directory link (symlink on Unix, NTFS junction on
-/// Windows). Thin re-export of [`aube_linker::create_dir_link`] —
-/// the linker owns the platform-specific implementation so every
-/// directory-link call site in the workspace behaves identically,
-/// including Windows' "junctions not symlinks" choice that keeps
-/// installs working without Developer Mode.
-pub(crate) fn symlink_dir(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+/// Make `dst` a directory link (symlink on Unix, NTFS junction on Windows) to
+/// `src`, over whatever is there. An old link goes only once the new one can
+/// take its place: a global install without its pointer, or a package without
+/// its registration, is lost to every later command.
+pub(crate) fn symlink_dir(src: &std::path::Path, dst: &std::path::Path) -> miette::Result<()> {
+    if aube_util::fs::is_real_dir(dst) {
+        remove_existing(dst)?;
+    }
     aube_linker::create_dir_link(src, dst)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to link {}", dst.display()))
 }
 
 #[cfg(test)]
