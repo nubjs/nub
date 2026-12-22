@@ -1089,3 +1089,43 @@ fn an_install_selection_follows_npm_file_links() {
         "a filtered install should install the directories its selection links"
     );
 }
+
+// pnpm 11 moved every setting to `pnpm-workspace.yaml`. An override that Nub
+// still took from `package.json` put a lockfile there that pnpm refuses.
+#[test]
+fn a_pnpm_11_project_takes_no_overrides_from_package_json() {
+    for (pnpm, applies) in [("10.34.10", true), ("11.29.1", false), ("12.30.1", false)] {
+        for overrides in [
+            r#""resolutions":{"dep":"file:./two"}"#,
+            r#""pnpm":{"overrides":{"dep":"file:./two"}}"#,
+        ] {
+            let fixture = Fixture::new();
+            fixture.write(
+                "app/package.json",
+                &format!(
+                    r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{pnpm}","dependencies":{{"dep":"file:./one"}},{overrides}}}"#
+                ),
+            );
+            for dir in ["one", "two"] {
+                fixture.write(
+                    &format!("app/{dir}/package.json"),
+                    &format!(r#"{{"name":"dep","version":"1.0.0","description":"{dir}"}}"#),
+                );
+            }
+
+            let out = fixture.nub("app", &["install"]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stderr}");
+            let installed = fixture.read("app/node_modules/dep/package.json");
+            let from = if applies { "two" } else { "one" };
+            assert!(
+                installed.contains(from),
+                "pnpm {pnpm}, {overrides}: {installed}"
+            );
+            let lock = fixture.read("app/pnpm-lock.yaml");
+            assert_eq!(lock.contains("overrides:"), applies, "{lock}");
+            let warned = stderr.contains("pnpm-workspace.yaml");
+            assert_eq!(warned, !applies, "pnpm {pnpm}, {overrides}: {stderr}");
+        }
+    }
+}

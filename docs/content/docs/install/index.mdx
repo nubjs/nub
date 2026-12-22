@@ -811,11 +811,11 @@ Under each incumbent, Nub reads that tool's branded config and no other's. It re
         { code: 'pnpm-workspace.yaml', ok: true, note: 'Workspace and pnpm settings; layout, proxy, and TLS keys are not read.' },
         { code: '.pnpmfile.cjs', ok: true },
         { code: '.npmrc', ok: true },
-        { code: 'package.json#pnpm', ok: true },
-        { code: 'pnpm.overrides', ok: true },
-        { code: 'pnpm.packageExtensions', ok: true },
-        { code: 'pnpm.patchedDependencies', ok: true },
-        { code: 'resolutions', ok: true },
+        { code: 'package.json#pnpm', ok: true, note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+        { code: 'pnpm.overrides', ok: true, note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+        { code: 'pnpm.packageExtensions', ok: true, note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+        { code: 'pnpm.patchedDependencies', ok: true, note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+        { code: 'resolutions', ok: true, note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
         { code: 'catalog:', ok: true },
         { code: 'workspace:', ok: true },
         { code: 'workspaces', ok: true },
@@ -896,7 +896,7 @@ Under each incumbent, Nub reads that tool's branded config and no other's. It re
   ]}
 />
 
-A field the incumbent would ignore, Nub ignores too, and it says which field it skipped. In a pnpm project, a top-level `overrides` block changes nothing, because pnpm reads `resolutions` and `pnpm.overrides`:
+A field the incumbent would ignore, Nub ignores too, and it says which field it skipped. In a pnpm project, a top-level `overrides` block changes nothing, because pnpm reads `resolutions` and `pnpm.overrides` on pnpm 10, or `pnpm-workspace.yaml` on pnpm 11 and 12:
 
 ```console
 # captured: nub 0.7.2, pnpm project with a top-level overrides block

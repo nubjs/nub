@@ -38,11 +38,11 @@ Nub mirrors pnpm most closely: the CLI, the isolated `node_modules` layout, and 
     { feature: <><code>optionalDependencies</code></>, status: 'yes' },
     { feature: <><code>peerDependencies</code> / <code>peerDependenciesMeta</code></>, status: 'yes' },
     { feature: <><code>dependenciesMeta.injected</code></>, status: 'yes' },
-    { feature: <><code>pnpm.overrides</code></>, status: 'yes' },
-    { feature: <><code>pnpm.packageExtensions</code></>, status: 'yes' },
-    { feature: <><code>pnpm.patchedDependencies</code></>, status: 'yes' },
-    { feature: <><code>pnpm.supportedArchitectures</code></>, status: 'yes', note: 'Also settable per-invocation with --os / --cpu / --libc.' },
-    { feature: <><code>resolutions</code></>, status: 'yes' },
+    { feature: <><code>pnpm.overrides</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+    { feature: <><code>pnpm.packageExtensions</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+    { feature: <><code>pnpm.patchedDependencies</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
+    { feature: <><code>pnpm.supportedArchitectures</code></>, status: 'yes', note: 'pnpm 10 / unpinned (pnpm 11+: pnpm-workspace.yaml); also --os / --cpu / --libc.' },
+    { feature: <><code>resolutions</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
     { feature: <><code>onlyBuiltDependencies</code> / <code>ignoredBuiltDependencies</code> / <code>neverBuiltDependencies</code></>, status: 'yes' },
     { feature: <><code>packageManager</code> / <code>engines</code></>, status: 'yes' },
     // ── Workspaces ────────────────────────────────────────────────────
@@ -124,7 +124,7 @@ Read the [full docs](https://pnpm.io/settings) on pnpm.io.
 
 ## `package.json`
 
-Nub reads pnpm's settings from the `pnpm` object:
+Under pnpm 10 and earlier (or when no pnpm version is declared), Nub reads pnpm's settings from the `pnpm` object:
 
 - `pnpm.overrides` — version pins, written to the lockfile
 - `pnpm.packageExtensions` — dependency metadata repairs
@@ -138,7 +138,15 @@ Nub reads pnpm's settings from the `pnpm` object:
 }
 ```
 
-The `overrides`, `packageExtensions`, and `patchedDependencies` settings can also live in `pnpm-workspace.yaml`, as pnpm allows. Top-level `resolutions` applies too, as it does in pnpm. Top-level `overrides` is npm and Bun's field, so Nub ignores it here with a warning.
+These settings can also live in `pnpm-workspace.yaml`, and top-level `resolutions` applies under pnpm 10 too. Top-level `overrides` is npm and Bun's field, so Nub ignores it with a warning.
+
+When the project pins pnpm 11 or 12 in `packageManager` or `devEngines`, Nub ignores `pnpm` and `resolutions` here and warns which keys to move:
+
+```text wide
+nub: `pnpm` ignored — this project uses pnpm 11, which doesn't apply it. move `overrides` to `pnpm-workspace.yaml`.
+```
+
+The four build-script lists under `pnpm` are the one exception, so approvals written by earlier Nub versions still apply. New approvals and patches go to `pnpm-workspace.yaml`, created if missing.
 
 Running `nub pm use nub` moves the project to Nub and migrates these pins to the top-level `overrides` and `patchedDependencies` fields.
 

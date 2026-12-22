@@ -992,13 +992,19 @@ pub enum ConfigWriteTarget {
     WorkspaceYaml(PathBuf),
 }
 
+fn manifest_settings_are_read() -> bool {
+    let ctx = aube_util::engine_context();
+    !ctx.read_branded_pnpm_config || ctx.read_pnpm_manifest_settings
+}
+
 /// Pick which file a workspace-level config write should mutate. Pure
 /// file-existence rule: when the workspace yaml exists, write there
 /// (the pnpm v10+ canonical home, where YAML comments can document
 /// each entry); otherwise write to `package.json`. We deliberately do
 /// not introspect contents — a project with a workspace yaml gets all
 /// its workspace-level config there even when prior entries lived in
-/// `package.json`.
+/// `package.json`. Under a pnpm that reads no settings from `package.json` the
+/// workspace yaml is the only home, and the write creates it, as that pnpm does.
 ///
 /// Used by every aube command that mutates a setting which can live in
 /// either file (`aube patch-commit`, `aube patch-remove`,
@@ -1006,6 +1012,9 @@ pub enum ConfigWriteTarget {
 pub fn config_write_target(project_dir: &Path) -> ConfigWriteTarget {
     match workspace_yaml_existing(project_dir) {
         Some(path) => ConfigWriteTarget::WorkspaceYaml(path),
+        None if !manifest_settings_are_read() => {
+            ConfigWriteTarget::WorkspaceYaml(workspace_yaml_target(project_dir))
+        }
         None => ConfigWriteTarget::PackageJson,
     }
 }

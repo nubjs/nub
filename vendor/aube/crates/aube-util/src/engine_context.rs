@@ -174,6 +174,15 @@ pub struct EngineContext {
     /// paths; an embedder may still derive both from the active project identity.
     pub read_branded_pnpm_config: bool,
 
+    /// Whether the settings in `package.json`'s `pnpm` object count, where
+    /// [`read_branded_pnpm_config`](Self::read_branded_pnpm_config) reads
+    /// pnpm's files at all. pnpm 11 moved every one of them to
+    /// `pnpm-workspace.yaml` and reads none here, so an embedder mirroring
+    /// pnpm 11 or later sets it `false`, and what a command records goes to the
+    /// workspace file. Which builds the object approves or turns down counts
+    /// either way: see `PackageJson::build_policy_objects`.
+    pub read_pnpm_manifest_settings: bool,
+
     /// Whether aube reads pnpm's GLOBAL / user-scope pnpm-named config files:
     /// `<configDir>/config.yaml` (pnpm v11's global settings file) and
     /// `<configDir>/auth.ini` (pnpm's global auth file). `true` (default)
@@ -618,6 +627,7 @@ impl Default for EngineContext {
             trusted_dependencies_honored: true,
             runtime_downloads: None,
             read_branded_pnpm_config: true,
+            read_pnpm_manifest_settings: true,
             read_pnpm_global_config: true,
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,

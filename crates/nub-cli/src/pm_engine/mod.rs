@@ -1581,7 +1581,7 @@ fn apply_config_scope(
     // Scope packageExtensions the same way: the top-level home is nub's neutral
     // surface, honored only under nub identity and dropped under a compat role
     // whose incumbent ignores it (see `scope_package_extensions`).
-    let (effective_pe, pe_ignored) = config_scope::scope_package_extensions(role, &manifest);
+    let (effective_pe, pe_ignored) = config_scope::scope_package_extensions(role, major, &manifest);
 
     // Register the scoped sources as the engine's sole override / packageExtensions
     // sources, and the trusted-deps toggle (only bun honors `trustedDependencies`).
@@ -1614,7 +1614,22 @@ fn apply_config_scope(
         }
         let mut ignored = ignored;
         ignored.extend(pe_ignored);
-        emit_scope_warnings(role, &ignored);
+        let mut pm = role.display().to_string();
+        if role == Role::Pnpm {
+            let workspace = |key: &str| {
+                let raw = aube_manifest::workspace::load_raw(root).ok()?;
+                serde_json::to_value(raw.get(key)?).ok()
+            };
+            config_scope::drop_fields_the_workspace_repeats(&mut ignored, &manifest, &workspace);
+            ignored.extend(config_scope::pnpm_manifest_settings_ignored(
+                role, major, &manifest, &workspace,
+            ));
+            // pnpm 10 applied some of these.
+            if let Some(major) = major.filter(|m| *m >= 11) {
+                pm = format!("pnpm {major}");
+            }
+        }
+        emit_scope_warnings(&pm, &ignored);
 
         // Curated unsupported-config scan: FATAL-abort on the genuinely-hard
         // load-bearing fields nub can't honor (a different graph the user
@@ -1622,7 +1637,9 @@ fn apply_config_scope(
         // set. Runs last so the override scoping above is already applied.
         match unsupported_config::scan_unsupported_config(role, root) {
             unsupported_config::ScanResult::Fatal(err) => return Err(err),
-            unsupported_config::ScanResult::Warn(extra) => emit_scope_warnings(role, &extra),
+            unsupported_config::ScanResult::Warn(extra) => {
+                emit_scope_warnings(role.display(), &extra)
+            }
         }
     }
     Ok(())
@@ -1918,11 +1935,10 @@ fn pnpm_npmrc_key_policy(major: Option<u64>) -> NpmrcKeyPolicy {
 /// active PM's dialect. Color-gated: dim only when stderr is a terminal (or
 /// `FORCE_COLOR` set) and `NO_COLOR` is unset; otherwise plain. Suppressed
 /// entirely when nothing was ignored (the common, portable case).
-fn emit_scope_warnings(role: config_scope::Role, ignored: &[config_scope::IgnoredField]) {
+fn emit_scope_warnings(pm: &str, ignored: &[config_scope::IgnoredField]) {
     if ignored.is_empty() {
         return;
     }
-    let pm = role.display();
     let dim = scope_warning_uses_dim();
     for f in ignored {
         let line = format!(
@@ -2782,6 +2798,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         matches!(surface, ConfigSurface::NonPnpmCompat { role: "npm", .. });
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
+        c.read_pnpm_manifest_settings = !pnpm_v11_incumbent;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.peer_hoisting = peer_hoisting;
