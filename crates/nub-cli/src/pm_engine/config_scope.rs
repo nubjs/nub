@@ -286,7 +286,7 @@ pub(crate) fn scope_overrides(
     };
 
     // Only npm's `overrides` nests. pnpm fails on an object, and Bun skips one
-    // before 1.5 and reads it by rules of its own since.
+    // before 1.4 and reads it by rules of its own since.
     let nests = |source| source == OverrideSource::Overrides && role != Role::Bun;
     let kept: Vec<TaggedOverride> = tagged
         .iter()
