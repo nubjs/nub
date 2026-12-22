@@ -934,9 +934,9 @@ fn safe_prog(prog: &str) -> &str {
 /// binary (`@"%~dp0\<rel>" %*`) and the interpreter wrapper, end the command
 /// line with the quoted target and `%*`.
 ///
-/// The SINGLE reader of this format: the link path (`bin_slot_is_writable`) and
-/// the delete path (`unlink_bins`) both call it, so a change to the writer
-/// cannot leave one of them behind. Reads the same on any platform, so it is
+/// The SINGLE reader of this format: every caller that asks whose wrapper a file
+/// is goes through [`shim_target`], so a change to the writer cannot leave one
+/// of them behind. Reads the same on any platform, so it is
 /// testable without a Windows runner.
 ///
 /// Recovering a target does NOT prove the shim is ours. pnpm and yarn classic
@@ -946,10 +946,16 @@ fn safe_prog(prog: &str) -> &str {
 /// structurally different: it assigns `SET dp0=%~dp0` once and builds every path
 /// from `%dp0%`, so `%~dp0\` never appears and it yields `None`.
 pub fn parse_win_shim_target(content: &str) -> Option<&str> {
-    content.lines().find_map(|line| {
-        let (_, target) = line.trim().strip_suffix("\" %*")?.rsplit_once('"')?;
-        parse_shim_path(CMD_BASE, target)
-    })
+    content
+        .lines()
+        .find_map(|line| parse_shim_path(CMD_BASE, quoted_before("%*", line)?))
+}
+
+/// The quoted text in front of `args`, which ends the line that starts a shim's
+/// target.
+fn quoted_before<'a>(args: &str, line: &'a str) -> Option<&'a str> {
+    let command = line.trim().strip_suffix(args)?.trim_end();
+    Some(command.strip_suffix('"')?.rsplit_once('"')?.1)
 }
 
 /// Render the `.cmd` wrapper text for a Windows bin shim.
@@ -1251,24 +1257,10 @@ enum BinShimStyle {
 /// and local-interpreter branch shape. Symlinks and unrecognized wrappers
 /// return `Ok(None)`.
 pub fn resolve_bin_shim(path: &Path) -> io::Result<Option<ResolvedBinShim>> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() || metadata.len() > MAX_BIN_SHIM_BYTES {
-        return Ok(None);
-    }
-
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    std::fs::File::open(path)?
-        .take(MAX_BIN_SHIM_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_BIN_SHIM_BYTES {
-        return Ok(None);
-    }
-    let Ok(content) = std::str::from_utf8(&bytes) else {
+    let (Some(content), Some(parent)) = (read_shim(path)?, path.parent()) else {
         return Ok(None);
     };
-    let Some(parent) = path.parent() else {
-        return Ok(None);
-    };
+    let content = content.as_str();
 
     let parsed = if let Some(target) = parse_posix_shim_target(content) {
         Some((
@@ -1309,6 +1301,56 @@ pub fn resolve_bin_shim(path: &Path) -> io::Result<Option<ResolvedBinShim>> {
     };
 
     Ok(Some(ResolvedBinShim { target, node_path }))
+}
+
+/// The file the wrapper script at `path` starts, by its text: one of ours, or a
+/// `.cmd` of the shape [`parse_win_shim_target`] reads, so it does not say whose
+/// wrapper it is. `None` for any other file.
+pub fn shim_target(path: &Path) -> Option<PathBuf> {
+    let content = read_shim(path).ok()??;
+    let (target, style) = match parse_posix_shim_target(&content) {
+        Some(target) => (target, BinShimStyle::Posix),
+        None => (parse_win_shim_target(&content)?, BinShimStyle::Cmd),
+    };
+    // From the shim's own directory, one below the bin dir for a scoped name.
+    resolve_shim_path(path.parent()?, target, style)
+}
+
+/// [`shim_target`], and the scripts of other package managers it leaves out:
+/// those pnpm and yarn write for `sh`, and npm's `.cmd`. A person can well
+/// have written a script of this shape, so finding one is no reason to replace
+/// it.
+pub fn any_shim_target(path: &Path) -> Option<PathBuf> {
+    shim_target(path).or_else(|| {
+        let content = read_shim(path).ok()??;
+        let (target, style) = content.lines().find_map(|line| {
+            // pnpm 11's last line. Its `exec` line changes from release to release.
+            if let Some(absolute) = line.strip_prefix("# cmd-shim-target=") {
+                return Some((absolute, BinShimStyle::Posix));
+            }
+            if let Some(target) = quoted_before("\"$@\"", line) {
+                return Some((target.strip_prefix(SH_BASE)?, BinShimStyle::Posix));
+            }
+            let relative = quoted_before("%*", line)?.strip_prefix("%dp0%\\")?;
+            Some((relative, BinShimStyle::Cmd))
+        })?;
+        resolve_shim_path(path.parent()?, target, style)
+    })
+}
+
+fn read_shim(path: &Path) -> io::Result<Option<String>> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_BIN_SHIM_BYTES {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    std::fs::File::open(path)?
+        .take(MAX_BIN_SHIM_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BIN_SHIM_BYTES {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
 }
 
 fn parse_cmd_shim_target(content: &str) -> Option<&str> {
@@ -3250,29 +3292,77 @@ mod tests {
     /// `%~dp0\` nor absolute.
     #[test]
     fn parse_win_shim_target_rejects_an_npm_cmd_shim() {
-        let npm_shim = concat!(
-            "@ECHO off\r\n",
-            "GOTO start\r\n",
-            ":find_dp0\r\n",
-            "SET dp0=%~dp0\r\n",
-            "EXIT /b\r\n",
-            ":start\r\n",
-            "SETLOCAL\r\n",
-            "CALL :find_dp0\r\n",
-            "IF EXIST \"%dp0%\\node.exe\" (\r\n",
-            "  SET \"_prog=%dp0%\\node.exe\"\r\n",
-            ") ELSE (\r\n",
-            "  SET \"_prog=node\"\r\n",
-            "  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n",
-            ")\r\n",
-            "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ",
-            "\"%_prog%\"  \"%dp0%\\..\\pkg\\cli.js\" %*\r\n",
-        );
         assert_eq!(
-            parse_win_shim_target(npm_shim),
+            parse_win_shim_target(NPM_CMD_SHIM),
             None,
             "an npm cmd-shim must not be claimed as ours"
         );
+    }
+
+    const NPM_CMD_SHIM: &str = concat!(
+        "@ECHO off\r\n",
+        "GOTO start\r\n",
+        ":find_dp0\r\n",
+        "SET dp0=%~dp0\r\n",
+        "EXIT /b\r\n",
+        ":start\r\n",
+        "SETLOCAL\r\n",
+        "CALL :find_dp0\r\n",
+        "IF EXIST \"%dp0%\\node.exe\" (\r\n",
+        "  SET \"_prog=%dp0%\\node.exe\"\r\n",
+        ") ELSE (\r\n",
+        "  SET \"_prog=node\"\r\n",
+        "  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n",
+        ")\r\n",
+        "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & ",
+        "\"%_prog%\"  \"%dp0%\\..\\pkg\\cli.js\" %*\r\n",
+    );
+
+    /// The lines that name the target in what each tool writes, again from
+    /// their real output.
+    #[test]
+    fn any_shim_target_reads_the_shims_of_other_package_managers() {
+        let dir = tempfile::tempdir().unwrap();
+        let shim = dir.path().join("node_modules/.bin/tool");
+        std::fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        let target = dir.path().join("node_modules/pkg/cli.js");
+        let absolute = target.to_str().unwrap().replace('\\', "/");
+        for (writer, content, is_shape_of_ours) in [
+            ("npm, a script", NPM_CMD_SHIM, false),
+            (
+                "npm, a program",
+                "\"%dp0%\\..\\pkg\\cli.js\"   %*\r\n",
+                false,
+            ),
+            (
+                "pnpm, a program",
+                "@SETLOCAL\r\n@\"%~dp0\\..\\pkg\\cli.js\"   %*\r\n",
+                true,
+            ),
+            (
+                "pnpm 10 and yarn, for sh",
+                "if [ -x \"$basedir/node\" ]; then\n  \
+                 exec \"$basedir/node\"  \"$basedir/../pkg/cli.js\" \"$@\"\nelse\n  \
+                 exec node  \"$basedir/../pkg/cli.js\" \"$@\"\nfi\n",
+                false,
+            ),
+            (
+                "pnpm 11, for sh",
+                "if command -p -v \"$1\"; then command -p \"$@\"; else command \"$@\"; fi\n\
+                 if [ -x \"$basedir/node\" ]; then\n  \
+                 exec \"$basedir/node\"  \"$basedir_abs\"/'../pkg/cli.js' \"$@\"\nelse\n  \
+                 exec node  \"$basedir_abs\"/'../pkg/cli.js' \"$@\"\nfi\n\
+                 # cmd-shim-target={absolute}\n",
+                false,
+            ),
+        ] {
+            let content = content.replace("{absolute}", &absolute);
+            std::fs::write(&shim, content).unwrap();
+            assert_eq!(any_shim_target(&shim).as_ref(), Some(&target), "{writer}");
+            assert_eq!(shim_target(&shim).is_some(), is_shape_of_ours, "{writer}");
+        }
+        std::fs::write(&shim, "#!/bin/sh\nexec node ../pkg/cli.js \"$@\"\n").unwrap();
+        assert_eq!(any_shim_target(&shim), None);
     }
 
     /// The NODE_PATH line comes first and carries `%~dp0` paths too.

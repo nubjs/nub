@@ -574,13 +574,10 @@ fn command_starts_in(link: &Path, dir: &Path) -> bool {
 /// The file the command at `link` starts, by its text. A relative one counts
 /// from the link's own directory, one below the bin dir for a scoped name.
 fn command_target(link: &Path) -> Option<PathBuf> {
-    let target = std::fs::read_link(link).ok().or_else(|| {
-        let content = std::fs::read_to_string(link).ok()?;
-        let target = aube_linker::parse_posix_shim_target(&content)
-            .or_else(|| aube_linker::parse_win_shim_target(&content))?;
-        Some(PathBuf::from(target.replace('\\', "/")))
-    })?;
-    Some(link.parent()?.join(target))
+    match std::fs::read_link(link) {
+        Ok(target) => Some(link.parent()?.join(target)),
+        Err(_) => aube_linker::shim_target(link),
+    }
 }
 
 /// After a global install lands, link each resolved dependency's bins

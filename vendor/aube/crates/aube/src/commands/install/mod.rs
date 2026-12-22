@@ -8,6 +8,7 @@ use std::io::Write;
 mod advisory;
 mod args;
 mod bin_linking;
+mod bin_sweep;
 pub(crate) mod control;
 mod critical_path;
 mod default_trust;
@@ -48,6 +49,7 @@ pub(crate) use bin_linking::{
     LinkDepBinsInput, ManagedBinLinks, PkgJsonCache, dep_modules_dir_for, link_dep_bins,
     materialized_pkg_dir, remove_managed_bin_links, remove_unclaimed_preserved_bin_links,
 };
+pub(crate) use bin_sweep::remove_dangling_commands;
 pub use control::{
     INSTALL_OUTPUT_CODE_LIFECYCLE_SCRIPT, InstallControl, InstallEvent, InstallOutputLevel,
     InstallOutputMode, InstallPhase, InstallProgressSnapshot, InstallPrompt, InstallPromptFuture,
