@@ -3,6 +3,7 @@ use crate::{
     dep_type_label,
 };
 use aube_util::overrides::{Above, Blocks, OverrideMap};
+use aube_util::pkg::is_path_spec;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the check of one project takes from the workspace around it.
@@ -44,7 +45,7 @@ impl LockfileGraph {
             .filter(|dep| {
                 dep.specifier
                     .as_deref()
-                    .is_some_and(|spec| spec.starts_with("file:"))
+                    .is_some_and(|spec| spec.starts_with("file:") || is_path_spec(spec))
             })
             .filter_map(|dep| self.link_importer(dep))
             .filter(|importer| *importer != ".")
@@ -1712,6 +1713,7 @@ fn is_local_source_spec(spec: &str) -> bool {
         || spec.starts_with("file:")
         || spec.starts_with("portal:")
         || spec.starts_with("exec:")
+        || is_path_spec(spec)
 }
 
 #[cfg(test)]

@@ -709,7 +709,7 @@ fn file_dependency_targets(
             .chain(&entry.dev_dependencies)
             .chain(&entry.optional_dependencies)
         {
-            if !spec.starts_with("file:") {
+            if !spec.starts_with("file:") && !aube_util::pkg::is_path_spec(spec) {
                 continue;
             }
             if let Some(target) = crate::npm::layout::resolve_nested(dir, name, install_path_info)

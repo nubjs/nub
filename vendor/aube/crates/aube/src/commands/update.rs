@@ -552,7 +552,7 @@ async fn run_inner(
         let mut handles = Vec::new();
         for key in &manifest_keys_to_update {
             let original = all_specifiers.get(key).map(String::as_str).unwrap_or("");
-            if aube_util::pkg::is_workspace_spec(original) {
+            if keeps_source(original, explicit_specs.contains_key(key)) {
                 continue;
             }
             let real_name = real_names[key].clone();
@@ -857,17 +857,10 @@ async fn run_inner(
             }
             let real_name = &real_names[key];
             let original = all_specifiers.get(key).map(String::as_str).unwrap_or("");
-            if aube_util::pkg::is_workspace_spec(original)
+            if keeps_source(original, explicit_specs.contains_key(key))
                 || aube_util::pkg::is_catalog_spec(original)
                 || preserve_pin.contains(key)
             {
-                continue;
-            }
-            if aube_lockfile::parse_git_spec(original).is_some() {
-                // Git specs carry their own committish; rewriting to
-                // `latest` would route the resolver at the registry
-                // instead of the git source. Symmetric with the guard in
-                // the package.json rewrite loop below.
                 continue;
             }
             // Concrete `<pkg>@<spec>` args inject their own spec as the
@@ -1219,17 +1212,9 @@ async fn run_inner(
             }
             let real_name = &real_names[key];
             let original = all_specifiers.get(key).cloned().unwrap_or_default();
-            if aube_util::pkg::is_workspace_spec(&original)
+            if keeps_source(&original, explicit_specs.contains_key(key))
                 || aube_util::pkg::is_catalog_spec(&original)
             {
-                continue;
-            }
-            if aube_lockfile::parse_git_spec(&original).is_some() {
-                // Git specs (`github:user/repo`, `git+https://…`, bare
-                // `user/repo` shorthand, …) carry their own committish
-                // and have no semver range to bump. Rewriting one to
-                // `^<resolved>` would silently swap the dep for a
-                // registry pin and break install.
                 continue;
             }
             // Cosmetic floor-bump (no `--latest`) only rewrites specs
@@ -1544,8 +1529,7 @@ async fn pick_update_interactively(
         .filter(|key| {
             let spec = specifiers.get(*key).map(String::as_str).unwrap_or("");
             !aube_util::pkg::is_workspace_spec(spec)
-                && !spec.starts_with("link:")
-                && !spec.starts_with("file:")
+                && !aube_resolver::is_non_registry_specifier(spec)
                 && !preserve_pin.contains(key.as_str())
         })
         .collect();
@@ -1817,8 +1801,7 @@ async fn pick_update_rich(
         .filter(|key| {
             let spec = specifiers.get(*key).map(String::as_str).unwrap_or("");
             !aube_util::pkg::is_workspace_spec(spec)
-                && !spec.starts_with("link:")
-                && !spec.starts_with("file:")
+                && !aube_resolver::is_non_registry_specifier(spec)
         })
         .collect();
     if registry_keys.is_empty() {
@@ -2805,6 +2788,8 @@ fn rewrite_specifier(
     let range = specifier::range_of(original);
     let operator = match specifier::operator(range) {
         _ if exact => "",
+        // A folder, a tarball or a repository has no operator to keep.
+        _ if names_version && aube_resolver::is_non_registry_specifier(original) => "",
         Some(operator) => operator,
         None if specifier::admits(range, version) => return original.to_string(),
         None if names_version => "",
@@ -2827,6 +2812,14 @@ fn looks_like_exact_version(spec: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+}
+
+/// Whether an update leaves the source of a dependency declared as `spec` alone.
+/// A workspace project, a folder, a tarball or a git repository has no `latest`;
+/// only a version the command names (`explicit`) replaces one of the last three.
+fn keeps_source(spec: &str, explicit: bool) -> bool {
+    aube_util::pkg::is_workspace_spec(spec)
+        || (!explicit && aube_resolver::is_non_registry_specifier(spec))
 }
 
 /// If `spec` is an exact-version pin (no caret, tilde, range
@@ -3419,6 +3412,7 @@ mod tests {
             ),
             ("npm:real@<2", "2.1.0", "npm:real@^2.1.0", "npm:real@2.1.0"),
             ("npm:real", "2.1.0", "npm:real@^2.1.0", "npm:real@2.1.0"),
+            ("file:./real", "2.1.0", "^2.1.0", "2.1.0"),
         ] {
             let save = |exact, named| rewrite_specifier(declared, "real", resolved, exact, named);
             assert_eq!(save(false, None), latest, "{declared} --latest");

@@ -622,9 +622,10 @@ async fn collect_rows(
     let roots: Vec<&DirectDep> = roots
         .into_iter()
         .filter(|d| {
-            !d.specifier
-                .as_deref()
-                .is_some_and(aube_util::pkg::is_workspace_spec)
+            !d.specifier.as_deref().is_some_and(|spec| {
+                aube_util::pkg::is_workspace_spec(spec)
+                    || aube_resolver::is_non_registry_specifier(spec)
+            })
         })
         .collect();
     if roots.is_empty() {

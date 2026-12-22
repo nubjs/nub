@@ -54,6 +54,7 @@ impl Resolver {
             manifest_specifiers: BTreeMap::new(),
             highest_preferred_version: false,
             npm_links: false,
+            linked_paths: false,
             section_precedence: aube_lockfile::SectionPrecedence::default(),
             linked_directories: BTreeSet::new(),
             linked_manifest_reader: None,
@@ -118,6 +119,7 @@ impl Resolver {
                 manifest_specifiers: BTreeMap::new(),
                 highest_preferred_version: false,
                 npm_links: false,
+                linked_paths: false,
                 section_precedence: aube_lockfile::SectionPrecedence::default(),
                 linked_directories: BTreeSet::new(),
                 linked_manifest_reader: None,
@@ -537,6 +539,13 @@ impl Resolver {
     /// an npm lockfile. See [`crate::npm_linked_directories`].
     pub fn with_npm_links(mut self, value: bool) -> Self {
         self.npm_links = value;
+        self
+    }
+
+    /// Read a directory given as a bare path (`"lib": "./lib"`) as `link:`, as
+    /// pnpm does, not as `file:`, as npm, Yarn and Bun do.
+    pub fn with_linked_paths(mut self, value: bool) -> Self {
+        self.linked_paths = value;
         self
     }
 

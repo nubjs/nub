@@ -1,4 +1,5 @@
 use super::version_from_dep_path;
+use aube_lockfile::LockfileKind;
 use aube_util::overrides::OverrideMap;
 use miette::miette;
 use std::collections::BTreeMap;
@@ -6,11 +7,8 @@ use std::collections::BTreeMap;
 /// Whether an install writing `kind` links a `file:` directory as npm does,
 /// rather than copying it. The resolver and the lifecycle pass that builds
 /// linked directories both read this, so a link never misses its build.
-pub(crate) fn links_file_directories(kind: Option<aube_lockfile::LockfileKind>) -> bool {
-    matches!(
-        kind,
-        Some(aube_lockfile::LockfileKind::Npm | aube_lockfile::LockfileKind::NpmShrinkwrap)
-    )
+pub(crate) fn links_file_directories(kind: Option<LockfileKind>) -> bool {
+    matches!(kind, Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap))
 }
 
 /// Curated manifest repairs shipped by Yarn and pnpm for standalone aube.
@@ -1508,6 +1506,16 @@ pub(crate) fn configure_resolver(
         .with_dependency_policy(dependency_policy)
         .with_git_shallow_hosts(git_shallow_hosts)
         .with_npm_links(links_file_directories(target_lockfile_kind))
+        .with_linked_paths(!matches!(
+            target_lockfile_kind,
+            Some(
+                LockfileKind::Npm
+                    | LockfileKind::NpmShrinkwrap
+                    | LockfileKind::Yarn
+                    | LockfileKind::YarnBerry
+                    | LockfileKind::Bun
+            )
+        ))
         .with_highest_locked_version(
             target_lockfile_kind
                 .is_some_and(aube_lockfile::LockfileKind::reuses_highest_locked_version),

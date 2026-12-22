@@ -2199,6 +2199,135 @@ fn a_dependency_a_linked_directory_adds_while_it_builds_is_installed_next() {
     assert!(two.exists(), "the next install installs it");
 }
 
+/// `"lib": "./lib"` is the folder, and `"packed": "packed.tgz"` the tarball, to
+/// every package manager. A frozen install took them from the lockfile while
+/// anything that resolved asked the registry for both. `update --latest` and
+/// `outdated` did that for every local dependency, `file:` ones too.
+#[test]
+fn a_bare_path_is_installed_from_disk() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "dep@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "protocol@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    // pnpm links the folder. npm links a `file:` folder too, and Bun copies it.
+    for (file, manager, lib) in [
+        ("nub.lock", "", "link:"),
+        ("pnpm-lock.yaml", "pnpm@10.34.9", "link:"),
+        ("package-lock.json", "npm@11.0.0", "\"link\": true"),
+        ("bun.lock", "bun@1.3.0", "file:"),
+    ] {
+        let project = registry.project();
+        for name in ["lib", "packed", "protocol"] {
+            let source = project.dir.join(name);
+            std::fs::create_dir_all(&source).unwrap();
+            let manifest = json!({
+                "name": name, "version": "1.2.3", "dependencies": { "dep": "^1.0.0" },
+            });
+            std::fs::write(source.join("package.json"), manifest.to_string()).unwrap();
+        }
+        let status = Command::new("tar")
+            .args(["-czf", "packed.tgz", "packed"])
+            .current_dir(&project.dir)
+            .status()
+            .expect("spawn tar");
+        assert!(status.success());
+        let local = [
+            ("lib", "./lib"),
+            ("packed", "packed.tgz"),
+            ("protocol", "file:./protocol"),
+        ];
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": BTreeMap::from(local),
+        });
+        if !manager.is_empty() {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
+        let installed = |command: &str| {
+            let declared: Value = serde_json::from_str(&read("package.json")).unwrap();
+            for (name, spec) in local {
+                let manifest: Value =
+                    serde_json::from_str(&read(&format!("node_modules/{name}/package.json")))
+                        .unwrap();
+                assert_eq!(manifest["version"], "1.2.3", "{file}: {command}: {name}");
+                assert_eq!(declared["dependencies"][name], spec, "{file}: {command}");
+            }
+        };
+
+        project.nub(&["install"]);
+        installed("install");
+        let locked = read(file);
+        assert!(locked.contains(lib), "{file}:\n{locked}");
+        for command in [
+            &["install", "--frozen-lockfile"][..],
+            &["add", "other"],
+            &["update"],
+            &["update", "--latest"],
+        ] {
+            project.nub(command);
+            installed(&command.join(" "));
+        }
+        let outdated = project.run(&["outdated"]);
+        let stderr = String::from_utf8_lossy(&outdated.stderr);
+        assert!(!stderr.contains("not found"), "{file}: {stderr}");
+
+        // Only a version the command names replaces the source.
+        project.nub(&["update", "protocol@1.0.0"]);
+        let declared: Value = serde_json::from_str(&read("package.json")).unwrap();
+        assert_eq!(declared["dependencies"]["protocol"], "1.0.0", "{file}");
+    }
+}
+
+/// The lockfile keeps the path an override gives as it is written, as pnpm's
+/// does, and a frozen install finds the two in agreement.
+#[test]
+fn an_override_can_name_a_bare_path() {
+    let registry = Registry::start(&[Package {
+        spec: "lib@1.0.0",
+        ..Default::default()
+    }]);
+    for (file, manager) in [("nub.lock", ""), ("pnpm-lock.yaml", "pnpm@10.34.9")] {
+        let project = registry.project();
+        std::fs::create_dir_all(project.dir.join("lib")).unwrap();
+        project.write(
+            "lib/package.json",
+            r#"{ "name": "lib", "version": "1.2.3" }"#,
+        );
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": { "lib": "^1.0.0" },
+        });
+        if manager.is_empty() {
+            manifest["overrides"] = json!({ "lib": "./lib" });
+        } else {
+            manifest["packageManager"] = manager.into();
+            manifest["pnpm"] = json!({ "overrides": { "lib": "./lib" } });
+        }
+        project.write("package.json", &manifest.to_string());
+        for command in [&["install"][..], &["install", "--frozen-lockfile"]] {
+            project.nub(command);
+            let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
+            let installed: Value =
+                serde_json::from_str(&read("node_modules/lib/package.json")).unwrap();
+            assert_eq!(installed["version"], "1.2.3", "{file}: {command:?}");
+            let locked = read(file);
+            assert!(locked.contains("specifier: ./lib"), "{file}:\n{locked}");
+        }
+    }
+}
+
 /// A yarn.lock written before Yarn 1.10 records no `integrity`, and Yarn 1
 /// checks such a tarball against the SHA-1 after `#` in `resolved`. With
 /// neither, the tarball goes in unchecked, and the warning names the lockfile.

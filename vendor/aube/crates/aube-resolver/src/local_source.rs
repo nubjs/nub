@@ -424,11 +424,10 @@ pub(crate) fn dep_path_for(name: &str, version: &str) -> String {
     format!("{name}@{version}")
 }
 
-/// Match specifier prefixes that resolve to a non-registry source
-/// (`file:`, `link:`, `portal:`, `exec:`, or a git URL form). Used
-/// by the resolver to decide whether to dispatch the local/git branch
-/// instead of the normal version-range lookup.
-pub(crate) fn is_non_registry_specifier(s: &str) -> bool {
+/// Whether a specifier names a source other than a registry: `file:`, `link:`,
+/// `portal:`, `exec:`, a bare path, a tarball URL or a git form. Such a package
+/// has no version range and no `latest`.
+pub fn is_non_registry_specifier(s: &str) -> bool {
     if s.starts_with("link:") {
         return true;
     }
@@ -451,7 +450,7 @@ pub(crate) fn is_non_registry_specifier(s: &str) -> bool {
     // `file:` is a local-path prefix only when it *isn't* also a git
     // URL form — parse_git_spec already matched `file://…/repo.git`
     // above, so anything that reaches here is treated as a path.
-    s.starts_with("file:")
+    s.starts_with("file:") || aube_util::pkg::is_path_spec(s)
 }
 
 /// Whether `held`, the source a locked edge lands on, is what `declared` asks for.

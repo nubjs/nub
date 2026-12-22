@@ -172,38 +172,7 @@ fn is_local_path_spec(spec: &str) -> bool {
         // collision because git URL forms always use a protocol.
         return aube_lockfile::parse_git_spec(spec).is_none();
     }
-    looks_like_path(spec)
-}
-
-/// `true` when `s` looks like a path the user typed at the shell:
-/// absolute, relative, home-relative, or a Windows drive-letter form.
-/// Deliberately narrower than pnpm's `includes(path.sep)` rule so
-/// scoped registry names like `@babel/core` don't get mistaken for a
-/// directory path. The drive-letter branch requires a `/` or `\` after
-/// the colon so a single-character alias like `a:1.0.0` isn't
-/// reclassified.
-fn looks_like_path(s: &str) -> bool {
-    if s.starts_with("./")
-        || s.starts_with("../")
-        || s.starts_with('/')
-        || s.starts_with("~/")
-        || s.starts_with("~\\")
-        || s.starts_with('\\')
-        || s.starts_with(".\\")
-        || s.starts_with("..\\")
-    {
-        return true;
-    }
-    let bytes = s.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'/' || bytes[2] == b'\\')
-}
-
-fn is_tarball_suffix(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    lower.ends_with(".tgz") || lower.ends_with(".tar.gz") || lower.ends_with(".tar")
+    aube_util::pkg::is_path_spec(spec)
 }
 
 /// Expand a leading `~/` (or `~\`) to the user's home directory.
@@ -235,7 +204,7 @@ fn prefix_bare_local_path(spec: &str) -> miette::Result<String> {
         return Ok(spec.to_string());
     }
     let expanded = expand_tilde(spec)?;
-    let prefix = if is_tarball_suffix(&expanded) {
+    let prefix = if aube_util::pkg::is_tarball_name(&expanded) {
         "file:"
     } else {
         "link:"

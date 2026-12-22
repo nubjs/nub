@@ -1091,6 +1091,32 @@ fn test_pick_version_keeps_deprecated_when_nothing_else_matches() {
 }
 
 #[test]
+fn test_pick_version_passes_a_deprecated_latest_while_the_range_admits_another() {
+    let mut packument = make_packument("foo", &["1.0.0", "1.1.0", "1.2.0"], "1.1.0");
+    deprecate(&mut packument, "1.1.0", "use bar");
+    deprecate(&mut packument, "1.2.0", "use bar");
+    let pick = |packument: &Packument, range: &str| {
+        let never_exempt = |_: &str, _: Option<&node_semver::Version>| false;
+        let picked = pick_version(
+            packument,
+            range,
+            None,
+            false,
+            None,
+            None,
+            false,
+            never_exempt,
+        );
+        picked.unwrap().version.clone()
+    };
+    assert_eq!(pick(&packument, "^1.0.0"), "1.0.0");
+    assert_eq!(pick(&packument, "latest"), "1.1.0");
+    // Where every version is deprecated, the tag decides again.
+    deprecate(&mut packument, "1.0.0", "use bar");
+    assert_eq!(pick(&packument, "^1.0.0"), "1.1.0");
+}
+
+#[test]
 fn test_pick_version_lowest_skips_deprecated_floor() {
     // TimeBased mode picks the floor of the range, but a deprecated
     // floor is no safer than a live one — take the lowest version the
