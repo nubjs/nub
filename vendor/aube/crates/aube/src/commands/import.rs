@@ -70,7 +70,8 @@ pub async fn run(args: ImportArgs) -> miette::Result<()> {
         }
     };
 
-    super::install::backfill_imported_graph(&mut graph, kind, &cwd).await?;
+    let target = aube_lockfile::LockfileKind::Aube;
+    super::install::backfill_imported_graph(&mut graph, kind, target, &cwd).await?;
 
     // install treats aube-lock.yaml as an already peer-resolved incumbent, so a
     // suffix-less source (npm / bun) has to be contextualized here or the

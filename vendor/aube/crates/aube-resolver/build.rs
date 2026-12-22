@@ -69,9 +69,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AUBE_PRIMER_VERSION_CAP");
     println!("cargo:rerun-if-env-changed=AUBE_REQUIRE_PRIMER");
     println!("cargo:rerun-if-changed={}", source.display());
-    println!("cargo:rerun-if-changed={}", popular_names_source.display());
+    // Not watched: it is read only while `source` is missing, which reruns the script by itself, and
+    // deleted once read. Cargo reruns a script for a watched file that does not exist, so watching it
+    // recompiled this crate and everything above it on every build.
     let json = source.with_extension("json");
-    println!("cargo:rerun-if-changed={}", json.display());
 
     if !source.is_file() {
         if std::env::var_os("AUBE_PRIMER_PATH").is_some() {
@@ -336,9 +337,15 @@ fn write_package_blob(out_dir: &Path, compressed: &[u8]) -> Vec<String> {
 /// reasons about relative popularity is wrong on it, so the similar-name gate
 /// gates itself on this flag instead.
 fn write_popular_names_blob(out_dir: &Path, source: &Path, fallback_names: &[String]) {
-    if source.is_file() {
+    // Nothing fetches the corpus once the primer exists, so a build without it waits for one to
+    // appear in the directory: watching the missing file itself would rerun this script every time.
+    let watched = if source.is_file() {
         println!("cargo:rustc-env=AUBE_POPULAR_NAMES_RANKED=1");
-    }
+        source
+    } else {
+        source.parent().expect("the corpus is inside a directory")
+    };
+    println!("cargo:rerun-if-changed={}", watched.display());
     let names = if source.is_file() {
         let input = std::fs::read(source).unwrap_or_else(|e| {
             panic!(
