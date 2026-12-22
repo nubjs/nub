@@ -120,32 +120,32 @@ impl IgnoreRules {
     pub(super) fn leaves_out_directory_of(&self, rel: &str) -> bool {
         let rel = rel.to_lowercase();
         let names: Vec<&str> = rel.split('/').collect();
-        let mut left_out_by = None;
-        for len in 1..=names.len() {
-            let item = if len == names.len() {
-                Item::File
-            } else {
-                Item::Directory
-            };
-            let levels = self.levels.iter().filter(|level| level.depth < len);
-            let rules = levels.flat_map(|level| {
-                let rules = DEFAULTS.iter().chain(&level.rules);
-                rules.map(|rule| (rule, &names[level.depth..len]))
-            });
-            let last = rules
-                .enumerate()
-                .filter(|(_, (rule, names))| rule.matches_itself(names, item))
-                .last();
-            let Some((at, (rule, _))) = last else {
+        // How many names lead to the innermost one of those directories.
+        let mut left_out = 0;
+        for level in &self.levels {
+            if left_out > 0 && !level.is_packed {
                 continue;
-            };
-            if !rule.keep {
-                left_out_by = left_out_by.max(Some(at));
-            } else if left_out_by < Some(at) {
-                left_out_by = None;
+            }
+            for rule in DEFAULTS.iter().chain(&level.rules) {
+                let matched = (level.depth + 1..=names.len()).rev().find(|&len| {
+                    let item = if len == names.len() {
+                        Item::File
+                    } else {
+                        Item::Directory
+                    };
+                    rule.matches_itself(&names[level.depth..len], item)
+                });
+                let Some(len) = matched else {
+                    continue;
+                };
+                if !rule.keep {
+                    left_out = left_out.max(len);
+                } else if len >= left_out {
+                    left_out = 0;
+                }
             }
         }
-        left_out_by.is_some()
+        left_out > 0
     }
 
     fn keeps(&self, rel: &str, item: Item) -> bool {

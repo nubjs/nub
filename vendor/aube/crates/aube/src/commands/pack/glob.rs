@@ -79,21 +79,21 @@ impl Glob {
         alternatives.any(|pattern| pattern.is_match(&names, true))
     }
 
-    /// Whether the directory `path` can hold a match, going by the names before
-    /// the first wildcard. A symlinked directory has to be one of those names,
-    /// so a link back up the tree can't loop.
+    /// Whether the directory `path` can hold a match or is in one. If it is a
+    /// symlink, no wildcard may lead to it, so a link back up the tree can't
+    /// loop.
     pub(super) fn reaches(&self, path: &str, is_symlink: bool) -> bool {
         let path = fold_case(path);
         self.alternatives.iter().any(|PathPattern(segments)| {
-            let mut literals = segments.iter().map_while(|segment| match segment {
-                Segment::Literal(name) => Some(name),
-                _ => None,
-            });
+            let mut segments = segments.iter();
             for name in path.split('/') {
-                match literals.next() {
-                    Some(literal) if literal == name => {}
-                    Some(_) => return false,
-                    None => return !is_symlink,
+                let segment = match segments.next() {
+                    None | Some(Segment::Globstar) => return !is_symlink,
+                    Some(segment) => segment,
+                };
+                let is_literal = matches!(segment, Segment::Literal(_));
+                if !segment.matches(name) || is_symlink && !is_literal {
+                    return false;
                 }
             }
             true
@@ -546,6 +546,26 @@ mod tests {
             }
             for name in *others {
                 assert!(!glob.is_match(name), "{pattern} can't match {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_directory_that_can_hold_a_match_is_read() {
+        let cases: &[(&str, &[&str], &[&str])] = &[
+            ("lib/*.js", &["lib"], &["lib/assets", "src"]),
+            ("lib/*", &["lib/assets", "lib/assets/img"], &["src"]),
+            ("*/a/*.js", &["lib", "lib/a"], &["lib/b", "lib/a/b"]),
+            ("a/**/*.js", &["a", "a/b/c"], &["b"]),
+            ("{lib,src/a}", &["lib/b", "src", "src/a/b"], &["src/b"]),
+        ];
+        for (pattern, read, others) in cases {
+            let glob = Glob::new(pattern);
+            for dir in *read {
+                assert!(glob.reaches(dir, false), "{pattern} has to read {dir}");
+            }
+            for dir in *others {
+                assert!(!glob.reaches(dir, false), "{pattern} can't read {dir}");
             }
         }
     }

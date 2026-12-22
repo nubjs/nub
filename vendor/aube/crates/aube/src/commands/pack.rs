@@ -1312,6 +1312,11 @@ mod tests {
                 assert!(files.iter().eq(*expected), "{rules:?} packs {files:?}");
             }
         }
+
+        // As `lib` itself stays out, its own ignore file can't bring back more.
+        std::fs::write(dir.path().join(".npmignore"), "lib\n!lib/a.js").unwrap();
+        std::fs::write(dir.path().join("lib/.npmignore"), "!b.js").unwrap();
+        assert!(collected(dir.path()).iter().eq(&all[..1]));
     }
 
     #[cfg(unix)]
