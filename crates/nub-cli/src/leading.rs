@@ -152,8 +152,16 @@ fn lead_with(args: &[String], at: usize) -> Option<Reading> {
             continue;
         }
         let own = OwnOption::read(word);
+        let known = option_width(&flags, word);
+        // `run` has a reporter that the other commands lack, so a command with the
+        // option reads it itself.
+        let moves = |option| match option {
+            OwnOption::Node | OwnOption::Watch => true,
+            OwnOption::Reporter => known.is_some(),
+            _ => false,
+        };
         if let Some((option, value)) = own
-            && !matches!(option, OwnOption::Node | OwnOption::Watch)
+            && !moves(option)
         {
             if option == OwnOption::Eval {
                 return None;
@@ -166,10 +174,9 @@ fn lead_with(args: &[String], at: usize) -> Option<Reading> {
             i = end;
             continue;
         }
-        let known = option_width(&flags, word);
         // The commands that run something have `--node`, not all in their table.
-        // `-r` and `-c` right ahead of a command are never Node's.
-        let ours = matches!(own, Some((OwnOption::Node, _))) || matches!(word, "-r" | "-c");
+        // `-r` right ahead of a command is never Node's.
+        let ours = matches!(own, Some((OwnOption::Node, _))) || word == "-r";
         unknown |= known.is_none() && !ours;
         let mut width = known.unwrap_or_else(|| unknown_width(&args[i..]));
         // pnpm lets a switch's value follow it (see `switches`).
@@ -331,6 +338,9 @@ mod tests {
                 "--frozen-lockfile --help install",
                 "--help install --frozen-lockfile",
             ),
+            // `run` has reporters of its own.
+            ("--reporter=ndjson run build", "run --reporter=ndjson build"),
+            ("--reporter silent add pkg", "add --reporter silent pkg"),
             // The command refuses an option it doesn't have.
             ("--bogus install", "install --bogus"),
             ("--depth 1 install", "install --depth 1"),
@@ -416,6 +426,7 @@ mod tests {
         };
         assert_eq!(ahead("--inspect check"), None);
         assert_eq!(ahead("--trace-warnings config"), None);
+        assert_eq!(ahead("-c check"), None);
         assert_eq!(ahead("--inspect pack").as_deref(), Some("pack --inspect"));
         // Only `--test` has a use for a directory without an entry.
         assert_eq!(ahead("--test store"), None);
@@ -440,7 +451,8 @@ mod tests {
                     .map(|&short| format!("-{}", short as char));
                 for option in longs.chain(shorts) {
                     let own = OwnOption::read(&option).map(|(option, _)| option);
-                    let stays = own.is_some_and(|own| own != OwnOption::Node);
+                    let stays = own
+                        .is_some_and(|own| !matches!(own, OwnOption::Node | OwnOption::Reporter));
                     if stays || matches!(option.as_str(), "-C" | "--dir" | "-i") {
                         continue;
                     }

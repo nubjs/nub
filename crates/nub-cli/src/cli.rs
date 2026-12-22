@@ -2357,10 +2357,11 @@ fn run_nub() -> Result<i32> {
     }
 
     // Record the pre-verb PM output flags as process defaults so a PM verb
-    // dispatched below (`nub --silent install`, `nub --reporter=silent add foo`)
-    // honors them — the per-verb flag still wins. `run` reads only a silent
-    // reporter from them, and a file run nothing. Invalid `--reporter`/`--loglevel`
-    // values get the same clean usage error the parser gives for the per-verb form.
+    // dispatched below (`nub --silent install`, `nub --loglevel=error add foo`)
+    // honors them — the per-verb flag still wins. A `run`/file-run path
+    // simply doesn't read these defaults (run carries its own `--reporter`), so
+    // they're inert there. Invalid `--reporter`/`--loglevel` values get the same
+    // clean usage error the parser gives for the per-verb form.
     if silent {
         crate::pm_engine::output::set_global_silent();
     }
@@ -2882,12 +2883,9 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 Some(ReporterMode::Silent) => SILENT.store(true, Ordering::Relaxed),
                 Some(ReporterMode::Ndjson) => REPORTER_NDJSON.store(true, Ordering::Relaxed),
                 // No explicit `--reporter` flag: honor `npm_config_reporter=silent`
-                // from the environment, and `--reporter=silent` ahead of the command
-                // (pnpm parity — suppresses the run preamble).
+                // from the environment (pnpm parity — suppresses the run preamble).
                 Some(ReporterMode::Default) | None => {
-                    if npm_config_reporter_is_silent()
-                        || (reporter.is_none() && crate::pm_engine::output::global_is_silent())
-                    {
+                    if npm_config_reporter_is_silent() {
                         SILENT.store(true, Ordering::Relaxed);
                     }
                 }
