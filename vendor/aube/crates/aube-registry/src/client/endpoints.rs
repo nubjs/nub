@@ -130,10 +130,9 @@ impl RegistryClient {
 
     /// Fetch a single VersionMetadata via the per-version registry
     /// endpoint `{registry}/{name}/{version}`. Returns ~1-4 KiB JSON
-    /// vs the full packument's 100 KiB-2 MiB. Use when caller knows
-    /// the exact version, e.g. lockfile drift refetch with locked
-    /// version pinned. Wins 200-1000 ms on lockfile CI installs that
-    /// trigger re-resolve.
+    /// vs the full packument's 100 KiB-2 MiB, or tens of MiB with publish
+    /// times. Not every registry has the endpoint, so this tries once and
+    /// the caller falls back.
     pub async fn fetch_single_version_metadata(
         &self,
         name: &str,
@@ -147,10 +146,9 @@ impl RegistryClient {
         let (packument_url, registry_url) = self.packument_url(name);
         let url = format!("{packument_url}/{version}");
         let resp = self
-            .send_metadata_with_retry(&format!("version {name}@{version}"), || {
-                self.authed_get_for_package(&url, &registry_url, name)
-                    .header("Accept", "application/json")
-            })
+            .authed_get_for_package(&url, &registry_url, name)
+            .header("Accept", "application/json")
+            .send()
             .await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(Error::NotFound(format!("{name}@{version}")));

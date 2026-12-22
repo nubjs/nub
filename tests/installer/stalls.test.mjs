@@ -62,16 +62,24 @@ async function respond(req, res) {
   // A request sent through a proxy names its whole URL.
   const [, scenario, ...rest] = new URL(req.url, origin).pathname.split("/");
   const file = rest.at(-1);
-  const kind = file.endsWith(".sha256") ? "checksum" : file.startsWith("nub-") ? "archive" : file;
+  const kind = file.endsWith(".sha256") ? "checksum" : file.startsWith("nub-") ? "archive" : rest.at(-2) === "tag" ? "page" : file;
   requests.push(`${scenario} ${kind}`);
   const first = seen(scenario, kind) === 1;
-  const latest = JSON.stringify({ tag_name: "v9.9.9", body: "x".repeat(4096) }, null, 2);
-  const body = file === "latest" ? Buffer.from(latest) : file.endsWith(".sha256") ? sidecar(file) : archive;
+  const body = file.endsWith(".sha256") ? sidecar(file) : archive;
   const send = () => res.writeHead(200, { "content-length": body.length }).end(body);
-  // Enough of the body to carry `tag_name`, then nothing more.
   const stallPartway = () => res.writeHead(200, { "content-length": body.length }).write(body.subarray(0, body.length / 2));
 
-  switch (scenario.split(".")[0]) {
+  const name = scenario.split(".")[0];
+  // The latest release is looked up by the address its page redirects to.
+  if (kind === "page") return res.writeHead(200).end();
+  if (kind === "latest" && name !== "never-answers") {
+    if (name === "stalls-partway" || (name === "stalls-once" && first)) {
+      return res.socket.write("HTTP/1.1 302 Found\r\nlocation: /releases/tag/v9");
+    }
+    return res.writeHead(302, { location: `/${scenario}/releases/tag/v9.9.9` }).end();
+  }
+
+  switch (name) {
     case "bootstrap":
       if (first) return res.writeHead(200, { "content-length": 1024 }).write("Write-Host 'partial'\n");
       return res.end("Write-Host 'complete'\n");
@@ -112,7 +120,7 @@ async function install({ exe, script }, scenario, version = "9.9.9") {
   const host = scenario === "proxied" ? `http://${UNREACHABLE}` : origin;
   const urls = [
     ["https://github.com/nubjs/nub/releases/download", `${host}/${id}`],
-    ["https://api.github.com/repos/nubjs/nub/releases/latest", `${host}/${id}/latest`],
+    ["https://github.com/nubjs/nub/releases/latest", `${host}/${id}/latest`],
   ];
   if (scenario === "bootstrap") {
     urls.push(["https://raw.githubusercontent.com/nubjs/nub/main/install.ps1", `${host}/${id}/install.ps1`]);

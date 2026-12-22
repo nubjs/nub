@@ -383,16 +383,11 @@ impl LockfileGraph {
         // lockfile's resolved range and reports false drift.
         manifest.resolve_override_refs(&mut effective);
         let locked = resolve_catalog_refs_in_overrides(&self.overrides, workspace_catalogs);
-        overrides_drift_reason(&locked, &effective)
-            .or_else(|| {
-                let mut effective_ignored = manifest.pnpm_ignored_optional_dependencies();
-                effective_ignored.extend(workspace_ignored_optional.iter().cloned());
-                ignored_optional_drift_reason(
-                    &self.ignored_optional_dependencies,
-                    &effective_ignored,
-                )
-            })
-            .or_else(|| runtime_drift_reason(&self.runtimes, manifest))
+        overrides_drift_reason(&locked, &effective).or_else(|| {
+            let mut effective_ignored = manifest.pnpm_ignored_optional_dependencies();
+            effective_ignored.extend(workspace_ignored_optional.iter().cloned());
+            ignored_optional_drift_reason(&self.ignored_optional_dependencies, &effective_ignored)
+        })
     }
 
     /// Compare this lockfile's recorded patch config against the
@@ -706,11 +701,11 @@ impl LockfileGraph {
         DriftStatus::Fresh
     }
 
-    /// Compare the runtime pins this lockfile records against `manifest`'s
-    /// `devEngines.runtime`. A pin belongs to one project, so a per-project
-    /// lockfile answers to its own manifest rather than the root's.
+    /// Compare the runtime pins a per-project lockfile records against that
+    /// project's own `manifest`.
     pub fn check_runtimes_drift(&self, manifest: &aube_manifest::PackageJson) -> DriftStatus {
-        match runtime_drift_reason(&self.runtimes, manifest) {
+        let own = self.runtimes.get(".");
+        match own.and_then(|pins| runtime_drift_reason(pins, manifest)) {
             Some(reason) => DriftStatus::Stale { reason },
             None => DriftStatus::Fresh,
         }
@@ -796,6 +791,14 @@ impl LockfileGraph {
         } else {
             format!("{importer_path}: ")
         };
+
+        if let Some(pins) = self.runtimes.get(importer_path)
+            && let Some(reason) = runtime_drift_reason(pins, manifest)
+        {
+            return DriftStatus::Stale {
+                reason: format!("{label}{reason}"),
+            };
+        }
 
         let importer_deps: &[DirectDep] = self
             .importers
@@ -919,6 +922,7 @@ impl LockfileGraph {
         // A declaration another section replaces resolves nothing, and the
         // formats that leave it out record no row for it.
         let precedence = kind.map(SectionPrecedence::of).unwrap_or_default();
+        let precedence = precedence.for_importer(importer_path);
         let root = importer_path == ".";
         let resolved: BTreeMap<&str, (DepType, &str)> =
             crate::declared_dependencies(manifest, ignored, precedence, |name| {
@@ -927,11 +931,12 @@ impl LockfileGraph {
             .map(|(name, range, section)| (name.as_str(), (section, range.as_str())))
             .collect();
         let omits_replaced = kind_omits_replaced_declarations(kind);
+        let bun = kind == Some(LockfileKind::Bun);
         for (name, spec, is_optional, section) in manifest_deps {
             // The range the name installs under, which Yarn 1 may take from
-            // another section.
+            // another section. Bun does too, but has a row for each.
             let spec = match resolved.get(name.as_str()) {
-                Some((installed, range)) if *installed == section => *range,
+                Some((installed, range)) if *installed == section && !bun => *range,
                 _ => spec.as_str(),
             };
             // What the project's pnpm records for this dependency when an
@@ -961,6 +966,9 @@ impl LockfileGraph {
             // this declaration against ITS row before falling back.
             match lockfile_specs_by_section.get(&(name.as_str(), section)) {
                 Some(locked) if *locked == spec => continue,
+                None if bun && root && crate::replaced_by_optional(manifest, name, section) => {
+                    continue;
+                }
                 None if omits_replaced
                     && (manifest.dependencies.contains_key(name)
                         || manifest.dev_dependencies.contains_key(name)
@@ -1501,11 +1509,11 @@ fn ignored_optional_drift_reason(
 }
 
 /// Compare recorded runtime pins against the manifest's
-/// `devEngines.runtime` declarations.
+/// `devEngines.runtime` and `engines.runtime` declarations.
 ///
 /// Only an *existing* pin can drift here: the requested range changed,
-/// or the manifest dropped the devEngines entry the pin came from. The
-/// inverse case — devEngines present but no pin recorded yet — is
+/// or the manifest dropped the entry the pin came from. The
+/// inverse case — an entry present but no pin recorded yet — is
 /// deliberately not drift, because formats that can't record runtime
 /// pins (npm/yarn/bun) would read as permanently stale. The install
 /// driver adds the missing pin on formats that support it.
@@ -1514,14 +1522,11 @@ fn runtime_drift_reason(
     manifest: &aube_manifest::PackageJson,
 ) -> Option<String> {
     for (name, pin) in runtimes {
-        let entry = manifest
-            .dev_engines
-            .as_ref()
-            .and_then(|d| d.runtime.iter().find(|r| r.name == *name));
-        match entry {
+        let field = if pin.dev { "devEngines" } else { "engines" };
+        match manifest.runtime(name, pin.dev) {
             None => {
                 return Some(format!(
-                    "devEngines.runtime: manifest no longer pins {name} (lockfile records {})",
+                    "{field}.runtime: manifest no longer pins {name} (lockfile records {})",
                     pin.version
                 ));
             }
@@ -1534,7 +1539,7 @@ fn runtime_drift_reason(
                 None => {}
                 Some(range) if range != pin.specifier => {
                     return Some(format!(
-                        "devEngines.runtime: {name} changed ({} → {range})",
+                        "{field}.runtime: {name} changed ({} → {range})",
                         pin.specifier
                     ));
                 }
@@ -1563,7 +1568,8 @@ fn kind_records_resolution_metadata(kind: LockfileKind) -> bool {
 
 /// pnpm and aube record a name declared in several sections only under the one
 /// it is installed from, and so do the npm and Yarn 1 readers, one row per name;
-/// bun records every declaration.
+/// bun records every declaration, except one of the root's that
+/// `replaced_by_optional` names.
 fn kind_omits_replaced_declarations(kind: Option<LockfileKind>) -> bool {
     matches!(
         kind,
@@ -1630,7 +1636,7 @@ mod drift_tests {
             optional_dependencies: BTreeMap::new(),
             update_config: None,
             scripts: BTreeMap::new(),
-            engines: BTreeMap::new(),
+            engines: Default::default(),
             dev_engines: None,
             workspaces: None,
             bundled_dependencies: None,
@@ -3453,12 +3459,17 @@ mod drift_tests {
             check(&npm, ("dev", "^3"), LockfileKind::Npm),
             DriftStatus::Stale { .. }
         ));
-        // bun records every declaration, so one it lacks was added since.
+        // bun records every declaration, so one it lacks was added since, unless
+        // the root's optional one replaces it.
         let bun = graph(DepType::Production, "^1");
         assert!(matches!(
             check(&bun, ("dev", "^2"), LockfileKind::Bun),
             DriftStatus::Stale { .. }
         ));
+        assert_eq!(
+            check(&pnpm, ("optional", "^2"), LockfileKind::Bun),
+            DriftStatus::Fresh
+        );
     }
 
     #[test]

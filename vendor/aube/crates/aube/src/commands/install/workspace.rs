@@ -312,19 +312,6 @@ fn project_lockfile_graph(
     workspace_manifests: &[(String, aube_manifest::PackageJson)],
 ) -> Option<aube_lockfile::LockfileGraph> {
     let mut subset = graph.subset_to_importer(importer_path, |_| true)?;
-    // A runtime pin belongs to the project whose manifest declares it.
-    if importer_path != "." {
-        let manifest = workspace_manifests
-            .iter()
-            .find(|(path, _)| path == importer_path)
-            .map(|(_, manifest)| manifest);
-        let pins = |name: &str| {
-            manifest
-                .and_then(|manifest| manifest.dev_engines.as_ref())
-                .is_some_and(|engines| engines.runtime.iter().any(|r| r.name == name))
-        };
-        subset.runtimes.retain(|name, _| pins(name));
-    }
     // Same `name@version` match the shared-lockfile writer uses to spot a
     // workspace member, including its `0.0.0` default for a versionless one.
     let member_dirs: BTreeMap<String, &str> = workspace_manifests
@@ -665,13 +652,12 @@ fn member_config_mismatch(
         }
     }
     // Earlier writers copied the root's pin into every member's lockfile.
+    let mut runtimes = member.runtimes.clone();
+    if let (Some(own), Some(root)) = (runtimes.get_mut("."), graph.runtimes.get(".")) {
+        own.retain(|name, pin| root.get(name) != Some(pin));
+    }
     let own = aube_lockfile::LockfileGraph {
-        runtimes: member
-            .runtimes
-            .iter()
-            .filter(|(name, pin)| graph.runtimes.get(*name) != Some(*pin))
-            .map(|(name, pin)| (name.clone(), pin.clone()))
-            .collect(),
+        runtimes,
         ..Default::default()
     };
     match own.check_runtimes_drift(manifest) {
@@ -1583,6 +1569,16 @@ mod member_graph_merge_tests {
         let pinned =
             aube_lockfile::parse_lockfile(&root.path().join("packages/a"), &manifests[0].1)
                 .unwrap();
+        // Earlier writers copied the root's pin into every member's lockfile.
+        let mut graph = LockfileGraph {
+            runtimes: pinned.runtimes.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_member_lockfile_graphs(root.path(), &mut graph, &manifests[1..]),
+            None
+        );
+
         let full = LockfileGraph {
             importers: BTreeMap::from([("packages/b".to_string(), Vec::new())]),
             runtimes: pinned.runtimes,

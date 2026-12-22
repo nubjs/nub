@@ -44,7 +44,9 @@ fn run_nub_with_env(fixture: &str, file: &str, env: &[(&str, &str)]) -> (String,
     let fixture_path = fixtures_dir().join(fixture);
     let mut cmd = Command::new(nub_binary());
     cmd.arg(fixture_path.join(file).to_str().unwrap())
-        .current_dir(&fixture_path);
+        .current_dir(&fixture_path)
+        // The test run's own variable, which a user's process never sees.
+        .env_remove("NUB_TEST_REGISTRY");
     // Isolate cache state per invocation unless the test sets its own
     // XDG_CACHE_HOME (e.g. the cache-atomicity test, which wins).
     if !env.iter().any(|(k, _)| *k == "XDG_CACHE_HOME") {
@@ -2677,10 +2679,14 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
             .expect("spawn nub compile");
         let stderr = String::from_utf8_lossy(&compiled.stderr);
         match expected {
-            Err(refusal) => assert!(
-                !compiled.status.success() && stderr.contains(refusal),
-                "{case}: the build must refuse with `{refusal}`\nstderr: {stderr}"
-            ),
+            Err(refusal) => {
+                // Where the message wraps depends on the length of the temp path.
+                let unwrapped: Vec<_> = stderr.split_whitespace().collect();
+                assert!(
+                    !compiled.status.success() && unwrapped.join(" ").contains(refusal),
+                    "{case}: the build must refuse with `{refusal}`\nstderr: {stderr}"
+                );
+            }
             Ok(line) => {
                 assert!(
                     compiled.status.success(),
