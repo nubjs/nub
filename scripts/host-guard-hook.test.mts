@@ -73,6 +73,7 @@ void test("finds a refused command anywhere the shell would run it", () => {
     "bash -lc 'cd /tmp/x && npm ci'",
     'eval "npm ci"',
     "bash <<'EOF'\ncd /tmp/x\nnpm ci\nEOF",
+    "function setup { npm ci; }; setup",
     "cat > note.md <<'EOF'\ntext\nEOF\nnpm ci",
     "npm \\\n  ci",
   ]);
@@ -135,7 +136,18 @@ void test("refuses running a script from tests/ and Nub's own test and run targe
     "~/.cache/nub/one-local-build.sh scripts/rust-build.sh test -p nub-cli",
     "cd /tmp && cd - && cargo test",
   ]);
-  refuses([`cargo test --manifest-path ${root}/Cargo.toml`], elsewhere);
+  refuses([`cargo test --manifest-path ${root}/Cargo.toml`, `make -C ${root} test`], elsewhere);
+});
+
+void test("refuses exactly the Makefile targets that run tests", () => {
+  const makefile = readFileSync(join(root, "Makefile"), "utf8");
+  const targets = [...makefile.matchAll(/^([a-z][\w-]*):.*\n((?:\t.*\n)*)/gm)].map(([, target, recipe]) => ({
+    command: `make ${target}`,
+    runsTests: /(^|[\s@])tests\/|test-node-matrix\.sh|(\$\(CARGO\)|"\$\(RUST_BUILD\)") test\b/m.test(recipe.replace(/^\t@?#.*$/gm, "")),
+  }));
+  assert.ok(targets.length > 15 && targets.some((target) => target.runsTests), "did not read the Makefile's targets");
+  refuses(targets.filter((target) => target.runsTests).map((target) => target.command));
+  allows(targets.filter((target) => !target.runsTests).map((target) => target.command));
 });
 
 void test("allows reading, checking and dispatching the same files, and other projects' tests", () => {
@@ -153,7 +165,7 @@ void test("allows reading, checking and dispatching the same files, and other pr
     "scripts/rust-build.sh build -p nub-cli --profile fast",
     "scripts/rust-build.sh --print-target",
   ]);
-  allows(["cargo test", "bash tests/run.sh", "node --test tests/"], elsewhere);
+  allows(["cargo test", "make test", "bash tests/run.sh", "node --test tests/"], elsewhere);
 });
 
 void test("refuses a download run by a shell, and allows a download read as data", () => {

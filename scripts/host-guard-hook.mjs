@@ -277,6 +277,7 @@ function positional(args, valued) {
 function unwrap(words) {
   let rest = words;
   for (;;) {
+    if (rest[0] === "function") rest = rest.slice(2); // `function name {`
     while (rest.length > 0 && (RESERVED.has(rest[0]) || ASSIGNMENT.test(rest[0]))) rest = rest.slice(1);
     if (rest.length === 0) return rest;
     const tool = name(rest[0]);
@@ -352,6 +353,9 @@ function isNubTest(cwd, file) {
 
 const downloads = (events) =>
   events.some((event) => typeof event !== "string" && DOWNLOADERS.has(name(unwrap(event.words)[0] ?? "")));
+
+// The Makefile's targets that run Nub's tests, benchmarks included.
+const TEST_TARGET = /^(bench|test|verify)(-|$)/;
 
 const PACKAGES = "installs or runs packages";
 const HARNESS = "runs a script from tests/";
@@ -448,6 +452,14 @@ function refuse(head, args, command, cwd, vars) {
     const manifest = args.indexOf("--manifest-path");
     const dir = manifest === -1 ? cwd : path.dirname(resolve(cwd, args[manifest + 1] ?? ""));
     return insideNub(dir) ? { what: `cargo ${verb}`, why: TESTS } : null;
+  }
+
+  if (tool === "make" || tool === "gmake") {
+    if (args.some((a) => /^(-[a-zA-Z]*n|--dry-run)$/.test(a))) return null;
+    const target = args.find((a) => TEST_TARGET.test(a));
+    const moved = args.indexOf("-C");
+    const dir = moved === -1 ? cwd : resolve(cwd, args[moved + 1] ?? "");
+    return target && insideNub(dir) ? { what: `make ${target}`, why: TESTS } : null;
   }
 
   if (INTERPRETERS.has(tool)) {
