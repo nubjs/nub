@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow, bail};
+use oxc_span::SourceType;
 use rolldown::plugin::__inner::SharedPluginable;
 use rolldown::plugin::{
     HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
@@ -343,7 +344,10 @@ fn build(
     let plugins: Vec<SharedPluginable> = external
         .cloned()
         .into_iter()
-        .chain([entries as SharedPluginable])
+        .chain([
+            entries as SharedPluginable,
+            Arc::new(super::names::ReservedNames) as SharedPluginable,
+        ])
         .collect();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -361,6 +365,17 @@ fn build(
             .map_err(|e| anyhow!("bundling the eject closure failed: {e:?}"))
     })?;
     reject_unresolved_entries(plan, &output.warnings)?;
+    super::bundle::reject_invalid_chunks(output.assets.iter().filter_map(|asset| {
+        let Output::Chunk(chunk) = asset else {
+            return None;
+        };
+        let source_type = if esm {
+            SourceType::mjs()
+        } else {
+            SourceType::cjs()
+        };
+        Some((chunk.filename.as_str(), chunk.code.as_bytes(), source_type))
+    }))?;
     let recorded = imports
         .lock()
         .map_err(|_| anyhow!("the closure import collector was poisoned"))?;
@@ -1156,6 +1171,45 @@ mod tests {
             .collect();
         assert!(chunks.contains("from x"), "the chunk is missing: {chunks}");
         assert!(!chunks.contains("#region"), "{chunks}");
+    }
+
+    /// These chunks hold wrapped CommonJS too, so they need [`super::super::names`] as
+    /// much as the program's do. The gate in [`build`] is what fails here without it.
+    #[test]
+    fn a_chunk_keeps_a_package_whose_names_look_generated() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("node_modules");
+        std::fs::create_dir_all(tree.join("x")).unwrap();
+        for (name, source) in [
+            (
+                "package.json",
+                r#"{ "name": "x", "version": "1.0.0", "main": "index.js" }"#,
+            ),
+            // `dup.js` runs last, so its wrapper takes the name `require_dup`.
+            (
+                "index.js",
+                "module.exports = [require('./names.js'), require('./dup.js')];",
+            ),
+            (
+                "names.js",
+                "const require_dup = { v: 1 }; const require_dup$1 = { v: 2 }; module.exports = [require_dup, require_dup$1];",
+            ),
+            ("dup.js", "exports.name = 'dup';"),
+        ] {
+            std::fs::write(tree.join("x").join(name), source).unwrap();
+        }
+        for esm in [false, true] {
+            let plan = Plan {
+                entries: vec![Entry {
+                    importer: tree.join("y/importer.js"),
+                    specifier: "x".to_string(),
+                    chunk: chunk_path("node_modules/x", 0, esm),
+                    esm,
+                }],
+                ..Default::default()
+            };
+            bundle(&plan, None, false, false).unwrap_or_else(|e| panic!("esm {esm}: {e}"));
+        }
     }
 
     /// The shapes pdfkit really uses, plus the ones that must not add to the set.

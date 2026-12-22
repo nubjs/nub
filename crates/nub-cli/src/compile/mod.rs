@@ -44,6 +44,7 @@ mod inline;
 mod launcher;
 mod loaders;
 mod metafile;
+mod names;
 mod native;
 mod native_layout;
 mod program_path;

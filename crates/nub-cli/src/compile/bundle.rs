@@ -26,11 +26,11 @@
 //! The same reasoning drives the two gates that bracket the bundle. BEFORE it,
 //! [`jsx_override`] refuses to let a tsconfig `jsx: "preserve"` through, because
 //! preserved JSX is not JavaScript and cannot run anywhere. AFTER it,
-//! [`reject_invalid_chunks`] re-parses every emitted chunk, so ANY future path
-//! that emits something unparseable fails the compile instead of producing a
-//! binary that dies with `Unexpected token` on first run. The emit check is the
-//! backstop of last resort: it costs one parse per chunk and makes "compiled
-//! successfully" mean the output is at least loadable.
+//! [`reject_invalid_chunks`] checks every emitted chunk for syntax errors, a
+//! duplicate declaration included, so ANY future path that emits one fails the
+//! compile instead of producing a binary that dies on first run. The emit check is
+//! the backstop of last resort: it costs one parse and one scope analysis per chunk
+//! and makes "compiled successfully" mean the output is at least loadable.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Context, Result, anyhow, bail};
 use nub_phantom_core::module_syntax::{ModuleSyntax, evaluates_as_esm, is_type_only};
 use oxc_ast::ast::{BinaryExpression, BinaryOperator, Expression, NewExpression, Program};
+use oxc_span::SourceType;
 use rolldown::plugin::__inner::SharedPluginable;
 use rolldown::plugin::{
     HookAddonArgs, HookInjectionOutputReturn, HookLoadArgs, HookLoadOutput, HookLoadReturn,
@@ -66,6 +67,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use string_wizard::{Hires, MagicString, SourceMapOptions};
 
+use super::names::{ReservedNames, generated_base};
 use super::program_path::{ProgramPath, Role, Roles};
 use super::{loaders, metafile, native, native_layout};
 
@@ -617,6 +619,7 @@ fn bundle_inner(
             mirror: opts.module_mirror.clone(),
             tsconfig: opts.tsconfig.clone(),
         }) as SharedPluginable,
+        Arc::new(ReservedNames) as SharedPluginable,
     ]);
     if let Some(plugin) = &native_plugin {
         plugins.push(Arc::clone(plugin) as SharedPluginable);
@@ -885,7 +888,13 @@ fn bundle_inner(
         report_unbundled_packages(&plugin.unbundled_summaries());
     }
     // `files` is still chunks-only here — maps are merged in below.
-    reject_invalid_chunks(&files)?;
+    reject_invalid_chunks(files.iter().map(|chunk| {
+        (
+            chunk.name.as_str(),
+            chunk.bytes.as_slice(),
+            SourceType::mjs(),
+        )
+    }))?;
     // Also while it is chunks-only, because reachability is a property of CODE
     // and a source map is debug metadata. Scanning maps as well happens to give
     // the same answer today — measured, on every `--sourcemap` mode — but only
@@ -1883,6 +1892,12 @@ fn compile_commonjs_require_intro() -> String {
 const ROLLDOWN_MODULE_WRAPPERS: [&str; 4] = ["__commonJS", "__commonJSMin", "__esm", "__esmMin"];
 const ROLLDOWN_COMMONJS_WRAPPERS: [&str; 2] = ["__commonJS", "__commonJSMin"];
 
+/// Whether a chunk calls one of `wrappers` by this name. A package that was bundled before
+/// it was published brings its own `__commonJSMin`, and then Rolldown's is `__commonJSMin$1`.
+fn names_a_wrapper(callee: &str, wrappers: &[&str]) -> bool {
+    wrappers.contains(&generated_base(callee).unwrap_or(callee))
+}
+
 /// The re-entrancy guard nub wraps every ASYNC module initializer in, and the
 /// reason it exists: Rolldown lowers each import edge into its own `await`, which
 /// is correct for a DAG and wrong inside a cycle.
@@ -1958,13 +1973,13 @@ fn hoist_module_wrappers(code: &str) -> Result<Option<String>> {
         let Expression::Identifier(callee) = &call.callee else {
             continue;
         };
-        if !ROLLDOWN_MODULE_WRAPPERS.contains(&callee.name.as_str()) {
+        if !names_a_wrapper(&callee.name, &ROLLDOWN_MODULE_WRAPPERS) {
             continue;
         }
 
         let name = name.name.as_str();
         let lazy = format!("__nub_lazy_{name}");
-        let bind_require = if ROLLDOWN_COMMONJS_WRAPPERS.contains(&callee.name.as_str()) {
+        let bind_require = if names_a_wrapper(&callee.name, &ROLLDOWN_COMMONJS_WRAPPERS) {
             format!("const require = {COMPILE_COMMONJS_LOADER}; ")
         } else {
             String::new()
@@ -2194,7 +2209,7 @@ fn finish_eager_startup(
                 .remove(callee.span.start, callee.span.end)
                 .map_err(|err| anyhow!("finishing an eager runtime helper: {err}"))?;
             edited = true;
-        } else if ROLLDOWN_MODULE_WRAPPERS.contains(&callee.name.as_str()) {
+        } else if names_a_wrapper(&callee.name, &ROLLDOWN_MODULE_WRAPPERS) {
             if let Some(Expression::FunctionExpression(function)) = first {
                 magic.prepend_right(function.span.start, "(");
                 magic.append_left(function.span.end, ")");
@@ -6627,55 +6642,72 @@ fn warn_deferred_imports(sites: &[&DynamicSite]) {
 
 // ---- emitted-chunk validity ---------------------------------------------------
 
-/// Re-parse every emitted chunk and fail the compile if any is not valid
-/// JavaScript.
+/// Check every emitted chunk the way V8 will and fail the compile if any is not
+/// valid JavaScript, naming the chunk and the position.
 ///
-/// The bundler can emit unparseable output and still report success — a tsconfig
-/// `jsx: "preserve"` writes raw JSX straight through, and any future
-/// transform/plugin gap does the same. The artifact then throws `SyntaxError` on
+/// The bundler can emit a chunk that cannot load and still report success. A tsconfig
+/// `jsx: "preserve"` writes raw JSX straight through, and a renamer that picks one name
+/// for two declarations writes both. The artifact then throws `SyntaxError` on
 /// first import, frequently from a SHARED chunk only some commands reach, so the
-/// failure looks intermittent and points nowhere near the cause. One parse per
-/// chunk is negligible next to bundling, and it is what makes "Compiled …" a
-/// claim about output that can actually load.
-fn reject_invalid_chunks(chunks: &[BundledFile]) -> Result<()> {
+/// failure looks intermittent and points nowhere near the cause.
+///
+/// The parser alone is not enough: a duplicate declaration parses, and only the scope
+/// analysis after it reports the error V8 raises before running a line.
+pub(super) fn reject_invalid_chunks<'a>(
+    chunks: impl IntoIterator<Item = (&'a str, &'a [u8], SourceType)>,
+) -> Result<()> {
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
-    use oxc_span::SourceType;
 
     let mut lines = Vec::new();
-    for chunk in chunks {
-        let Ok(code) = std::str::from_utf8(&chunk.bytes) else {
-            lines.push(format!("\x20\x20{}: not valid UTF-8", chunk.name));
+    let mut unparseable = false;
+    for (name, bytes, source_type) in chunks {
+        let Ok(code) = std::str::from_utf8(bytes) else {
+            lines.push(format!("\x20\x20{name}: not valid UTF-8"));
             continue;
         };
         let allocator = Allocator::default();
-        // ESM with JSX OFF, which is exactly what Node accepts for the `.mjs`
-        // files this emits: `format` is always `esm` above, and no Node parses
-        // JSX. Anything this rejects, the shipped runtime rejects too.
-        let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
-        let Some(first) = parsed.diagnostics.first() else {
-            continue;
+        // JSX is off in every type a caller passes, which is what Node accepts.
+        // Anything this rejects, the shipped runtime rejects too.
+        let parsed = Parser::new(&allocator, code, source_type).parse();
+        let first = if let Some(first) = parsed.diagnostics.first() {
+            unparseable = true;
+            first.clone()
+        } else {
+            let checked = oxc_semantic::SemanticBuilder::new_compiler().build(&parsed.program);
+            let Some(first) = checked.diagnostics.errors().next() else {
+                continue;
+            };
+            first.clone()
         };
+        // The last label of a duplicate is the second declaration, where V8 points.
         let offset = first
             .labels
             .as_slice()
-            .first()
+            .last()
             .map_or(0, |l| l.offset() as usize);
         let (line, column) = line_col(code, offset);
         lines.push(format!(
-            "\x20\x20{}:{}:{}\n\x20\x20\x20\x20{}",
-            chunk.name, line, column, first.message
+            "\x20\x20{name}:{line}:{column}\n\x20\x20\x20\x20{}",
+            first.message
         ));
     }
     if lines.is_empty() {
         return Ok(());
     }
 
+    let cause = if unparseable {
+        "This usually means\n\
+         \x20\x20a source language survived the bundle untransformed — most often JSX, from a\n\
+         \x20\x20tsconfig whose compilerOptions.jsx is \"preserve\"."
+    } else {
+        "Your source\n\
+         \x20\x20did not cause it: the bundler wrote this. Build with --no-minify to see the\n\
+         \x20\x20original names at that position."
+    };
     bail!(
         "the bundler emitted {} chunk{} that {} not valid JavaScript:\n{}\n\n\
-         \x20\x20The compiled binary would throw a SyntaxError on startup. This usually means\n\
-         \x20\x20a source language survived the bundle untransformed — most often JSX, from a\n\
-         \x20\x20tsconfig whose compilerOptions.jsx is \"preserve\".",
+         \x20\x20The compiled binary would throw a SyntaxError on startup. {cause}",
         lines.len(),
         if lines.len() == 1 { "" } else { "s" },
         if lines.len() == 1 { "is" } else { "are" },
@@ -9904,6 +9936,157 @@ mod tests {
         Some((parts.next()??, parts.next()??, parts.next()??))
     }
 
+    /// Programs whose own names meet the ones Rolldown generates, each compiled and
+    /// run against the same sources under plain Node. Several of them used to build,
+    /// start and print a wrong value, so only running them tells.
+    #[test]
+    fn a_commonjs_modules_names_survive_the_bundlers_own() {
+        if host_node_version().is_none() {
+            eprintln!("skipping: no node on PATH");
+            return;
+        }
+        let shared = [
+            ("a/context.js", "exports.name = 'a';"),
+            ("b/context.js", "exports.name = 'b';"),
+            ("only.js", "exports.name = 'only';"),
+            ("esm/only.mjs", "export const name = 'esm';"),
+            (
+                "holds-fs.js",
+                "const fs = require('node:fs'); exports.fs = typeof fs.statSync;",
+            ),
+        ];
+        // Each is `lib.js`. The entry loads it first, and Rolldown names the modules
+        // that run last first, so every name it wants is already taken.
+        let libs = [
+            (
+                "siblings that load",
+                "const require_context = require('./a/context.js'); const require_context$1 = require('./b/context.js'); module.exports = [require_context.name, require_context$1.name];",
+            ),
+            (
+                "siblings that load, as vars",
+                "var require_context = require('./a/context.js'); var require_context$1 = require('./b/context.js'); module.exports = [require_context.name, require_context$1.name];",
+            ),
+            (
+                "a lone suffixed local",
+                "const require_context$1 = require('./b/context.js'); module.exports = [require_context$1.name, require('./a/context.js').name];",
+            ),
+            (
+                "wrapper names and no load",
+                "const require_only = { v: 1 }; const require_only$1 = { v: 2 }; module.exports = [require_only, require_only$1];",
+            ),
+            (
+                "a nested local",
+                "module.exports = (() => { var require_only = require('./only.js'); var n = require_only.name; return [n, require_only.name]; })();",
+            ),
+            (
+                "a nested suffixed local",
+                "module.exports = (() => { var require_context$1 = require('./b/context.js'); var n = require_context$1.name; return [n, require_context$1.name, require('./a/context.js').name]; })();",
+            ),
+            (
+                "a parameter",
+                "module.exports = ((require_only) => [require_only, require('./only.js').name])(1);",
+            ),
+            (
+                "a builtin's sibling",
+                "const fs = require('node:fs'); const fs$1 = { mine: 1 }; module.exports = [typeof fs.statSync, fs$1.mine];",
+            ),
+            (
+                "a builtin's sibling, as vars",
+                "var fs = require('node:fs'); var fs$1 = { mine: 1 }; module.exports = [typeof fs.statSync, fs$1.mine];",
+            ),
+            (
+                "a destructured builtin's sibling",
+                "var { statSync } = require('node:fs'); var statSync$1 = 1; module.exports = [typeof statSync, statSync$1];",
+            ),
+            (
+                "a nested exports",
+                "const exports$1 = { tag: 'root' }; module.exports = ((exports) => [exports.tag, exports$1.tag])({ tag: 'inner' });",
+            ),
+            (
+                "a nested namespace",
+                "module.exports = ((only_exports) => [only_exports, require('./esm/only.mjs').name])(1);",
+            ),
+            (
+                "a helper",
+                "var __toCommonJS = () => 1; module.exports = [__toCommonJS(), require('./esm/only.mjs').name];",
+            ),
+            (
+                "a bundle's own wrapper",
+                "var __commonJSMin = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports); var require_inner = __commonJSMin((exports, module) => { module.exports = 'inner'; }); export const name = require_inner();",
+            ),
+            (
+                "a nested module",
+                "const module$1 = { tag: 'root' }; module.exports = ((module) => [module.tag, module$1.tag])({ tag: 'inner' });",
+            ),
+        ];
+        let node = |entry: &Path, bootstrap: Option<PathBuf>| {
+            let mut command = std::process::Command::new("node");
+            command.arg(entry);
+            if let Some(bootstrap) = bootstrap {
+                command.env("__NUB_COMPILED_BOOTSTRAP", bootstrap);
+            }
+            let out = command.output().expect("spawn node");
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let mut wrong = Vec::new();
+        for (what, lib) in libs {
+            let dir = fixture_dir("commonjs-names");
+            for (name, source) in shared.into_iter().chain([
+                ("lib.js", lib),
+                ("statSync.js", "const { statSync } = require('node:fs'); exports.s = typeof statSync;"),
+                ("entry.js", "const fs = require('./lib.js'); console.log(JSON.stringify([fs, require('./holds-fs.js'), require('./statSync.js'), require('./a/context.js'), require('./b/context.js'), require('./only.js')]));"),
+            ]) {
+                std::fs::create_dir_all(dir.join(name).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(name), source).unwrap();
+            }
+            let (expected, errors) = node(&dir.join("entry.js"), None);
+            assert!(
+                !expected.is_empty(),
+                "{what}: the source itself fails: {errors}"
+            );
+            for minify in [true, false] {
+                let mut o = opts();
+                o.minify = minify;
+                o.target_node = host_node_version();
+                let res = match bundle(&dir.join("entry.js"), &o) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        wrong.push(format!("{what} (minify {minify}): {err}"));
+                        continue;
+                    }
+                };
+                let out = dir.join(format!("out-{minify}"));
+                std::fs::create_dir_all(&out).unwrap();
+                for file in res
+                    .files
+                    .iter()
+                    .chain(&res.root_support_files)
+                    .chain(&res.support_files)
+                {
+                    std::fs::write(out.join(&file.name), &file.bytes).unwrap();
+                }
+                let bootstrap = out.join(nub_core::compile::COMPILE_BOOTSTRAP_NAME);
+                let (printed, errors) = node(&out.join(&res.entry), Some(bootstrap));
+                if printed != expected {
+                    let why = errors
+                        .lines()
+                        .find(|line| line.contains("Error: "))
+                        .unwrap_or_default();
+                    wrong.push(format!(
+                        "{what} (minify {minify}): {:?} instead of {:?} {why}",
+                        printed.trim(),
+                        expected.trim()
+                    ));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     fn largest_file_len(dir: &Path) -> u64 {
         let mut largest = 0;
         let mut stack = vec![dir.to_path_buf()];
@@ -11781,11 +11964,14 @@ const pkg = require("./package.json");
     // is what `jsx: "preserve"` produced, and it must not reach an artifact.
     #[test]
     fn emitted_chunk_gate_rejects_unparseable_output() {
+        let check = |chunk: &BundledFile| {
+            reject_invalid_chunks([(chunk.name.as_str(), &chunk.bytes[..], SourceType::mjs())])
+        };
         let bad = BundledFile {
             name: "config-a1b2.js".into(),
             bytes: b"export const view = () => <box width=\"100%\">hi</box>;\n".to_vec(),
         };
-        let err = reject_invalid_chunks(&[bad]).expect_err("raw JSX must fail the compile");
+        let err = check(&bad).expect_err("raw JSX must fail the compile");
         let msg = err.to_string();
         assert!(
             msg.contains("config-a1b2.js:1:"),
@@ -11805,7 +11991,37 @@ const pkg = require("./package.json");
                      const x = globalThis.a?.b ?? 1;\nawait fs.promises.stat('.');\nexport { x };\n"
                     .to_vec(),
         };
-        reject_invalid_chunks(&[good]).expect("valid ESM must pass the gate");
+        check(&good).expect("valid ESM must pass the gate");
+    }
+
+    /// A duplicate declaration parses, so only the scope analysis finds it. V8 points
+    /// at the second one, and so does the message.
+    #[test]
+    fn emitted_chunk_gate_rejects_a_duplicate_declaration() {
+        let check = |code: &str, source_type| {
+            reject_invalid_chunks([("main.mjs", code.as_bytes(), source_type)])
+        };
+        for (code, at) in [
+            ("let a = 1;\nlet t = a, t = 2;\n", "main.mjs:2:12"),
+            (
+                "var f = () => { const t = 1; const t = 2; };\n",
+                "main.mjs:1:36",
+            ),
+            ("function t() {}\nvar t;\n", "main.mjs:2:5"),
+            ("import t from 'node:fs';\nconst t = 1;\n", "main.mjs:2:7"),
+        ] {
+            let message = check(code, SourceType::mjs())
+                .expect_err("a duplicate declaration must fail the compile")
+                .to_string();
+            assert!(message.contains(at), "want {at}, got: {message}");
+            assert!(
+                message.contains("has already been declared") && message.contains("--no-minify"),
+                "{message}"
+            );
+        }
+        // What is legal in each format, or the gate would refuse working programs.
+        check("var t = 1; var t = 2; { let t = 3; }", SourceType::mjs()).expect("legal in ESM");
+        check("function t() {} var t; return;", SourceType::cjs()).expect("legal in CommonJS");
     }
 
     // End-to-end proof for the two halves of the JSX fix: the override defeats
