@@ -132,8 +132,8 @@ pub(crate) fn settings_hoisting_limits_to_linker(
     }
 }
 pub(crate) use catalog_discovery::{
-    CatalogMap, CatalogSource, catalog_entry_source, discover_catalogs, discover_named_registries,
-    load_workspace_catalogs,
+    CatalogMap, CatalogSource, catalog_entry_source, discover_catalogs,
+    discover_catalogs_for_install, discover_named_registries, load_workspace_catalogs,
 };
 pub(crate) use dep_filter::DepFilter;
 pub(crate) use fs_helpers::{

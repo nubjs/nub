@@ -796,6 +796,60 @@ pub(crate) fn read_workspace_yaml(root: &Path) -> Result<Option<Map<String, Valu
     Ok(Some(json.as_object().cloned().unwrap_or_default()))
 }
 
+/// `.yarnrc.yml`'s `catalog` and `catalogs`. Only Yarn reads them there, so
+/// leaving Yarn moves them.
+fn yarnrc_catalogs(root: &Path) -> Map<String, Value> {
+    let yarn = aube_manifest::workspace::YarnCatalogs::load(root);
+    let mut out = Map::new();
+    if !yarn.catalog.is_empty() {
+        out.insert("catalog".into(), json!(yarn.catalog));
+    }
+    if !yarn.catalogs.is_empty() {
+        out.insert("catalogs".into(), json!(yarn.catalogs));
+    }
+    out
+}
+
+/// Add what `into` lacks from `from`, entry by entry.
+fn fill_in(into: &mut Map<String, Value>, from: &Map<String, Value>) {
+    for (key, value) in from {
+        match (into.get_mut(key), value) {
+            (None, _) => {
+                into.insert(key.clone(), value.clone());
+            }
+            (Some(Value::Object(into)), Value::Object(from)) => fill_in(into, from),
+            (Some(_), _) => {}
+        }
+    }
+}
+
+fn add_yarnrc_catalogs(manifest: &mut Map<String, Value>, catalogs: &Map<String, Value>) {
+    if catalogs.is_empty() {
+        return;
+    }
+    let workspaces = manifest.entry("workspaces").or_insert(Value::Null);
+    if !workspaces.is_object() {
+        *workspaces = match workspaces.take() {
+            Value::Array(packages) => json!({ "packages": packages }),
+            _ => json!({}),
+        };
+    }
+    fill_in(workspaces.as_object_mut().unwrap(), catalogs);
+}
+
+/// Take the moved catalogs out of `.yarnrc.yml`, whose comments and other
+/// settings stay.
+fn remove_yarnrc_catalogs(root: &Path) -> Result<()> {
+    let path = root.join(".yarnrc.yml");
+    aube_manifest::workspace::edit_workspace_yaml(&path, |settings| {
+        settings.remove("catalog");
+        settings.remove("catalogs");
+        Ok(())
+    })
+    .map_err(|e| anyhow::anyhow!("editing {}: {e}", path.display()))?;
+    Ok(())
+}
+
 /// Which config home wins when `package.json#pnpm.*` and `pnpm-workspace.yaml`
 /// set the SAME resolution key — a per-major fact of pnpm, not a fixed rule:
 ///
@@ -912,6 +966,7 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
     let yaml = read_workspace_yaml(root)?;
     let had_yaml = yaml.is_some();
     let (source, mut merge_notes) = merged_source(yaml.as_ref(), pnpm_ns.as_ref(), precedence);
+    let yarn_catalogs = yarnrc_catalogs(root);
     let mut migration = plan_migration(&source)?;
     migration.notes.append(&mut merge_notes);
 
@@ -946,6 +1001,7 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
     nub_core::pm::resolve::edit_root_manifest(root, |obj| {
         nested = from_bun && nest_bun_catalogs(obj);
         manifest_notes = apply_manifest_edits(obj, &migration, exact_pin, range_version);
+        add_yarnrc_catalogs(obj, &yarn_catalogs);
     })?;
 
     println!("using nub@{running_version}");
@@ -991,6 +1047,10 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
         std::fs::remove_file(root.join("pnpm-workspace.yaml"))
             .context("removing pnpm-workspace.yaml")?;
         println!("  pnpm-workspace.yaml: deleted (all keys migrated or named below)");
+    }
+    if !yarn_catalogs.is_empty() {
+        remove_yarnrc_catalogs(root)?;
+        println!("  .yarnrc.yml: catalogs moved to package.json#workspaces");
     }
 
     for line in &appended {
@@ -1138,7 +1198,8 @@ pub(crate) fn nest_bun_catalogs(obj: &mut Map<String, Value>) -> bool {
 /// `allowBuilds`; the rest keep their spelling), merging into an existing yaml
 /// with package.json values
 /// winning — they were the live config under nub), and remove the migrated
-/// keys from `package.json`. Settings already in `.npmrc` stay there — pnpm
+/// keys from `package.json`. A Yarn project's catalogs come from
+/// `.yarnrc.yml`. Settings already in `.npmrc` stay there — pnpm
 /// reads them too. Returns the summary lines; empty when there was nothing
 /// to move (the idempotent rerun).
 pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
@@ -1182,8 +1243,10 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
     // home is the one place it becomes live again, so the switch restores a
     // policy rather than leaving it stranded at a name nothing reads.
     let audit_config = manifest.get("auditConfig").cloned();
+    let yarn_catalogs = yarnrc_catalogs(root);
 
-    if packages.is_none()
+    if yarn_catalogs.is_empty()
+        && packages.is_none()
         && catalog.is_none()
         && catalogs.is_none()
         && overrides.is_none()
@@ -1207,6 +1270,13 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
     ] {
         if let Some(value) = value {
             yaml.insert(key.into(), value);
+            moved.push(key);
+        }
+    }
+    let from_manifest = !moved.is_empty();
+    fill_in(&mut yaml, &yarn_catalogs);
+    for key in ["catalog", "catalogs"] {
+        if yarn_catalogs.contains_key(key) && !moved.contains(&key) {
             moved.push(key);
         }
     }
@@ -1249,7 +1319,13 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         "pnpm-workspace.yaml: written ({})",
         moved.join(", ")
     )];
-    lines.push("package.json: migrated keys moved back into pnpm-workspace.yaml".into());
+    if from_manifest {
+        lines.push("package.json: migrated keys moved back into pnpm-workspace.yaml".into());
+    }
+    if !yarn_catalogs.is_empty() {
+        remove_yarnrc_catalogs(root)?;
+        lines.push(".yarnrc.yml: catalogs moved to pnpm-workspace.yaml".into());
+    }
     Ok(lines)
 }
 
@@ -1681,6 +1757,28 @@ mod tests {
         }
 
         // Idempotent rerun: nothing left to move.
+        assert!(regenerate_workspace_yaml(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn regenerate_takes_the_catalogs_of_a_yarn_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        std::fs::write(file("package.json"), r#"{ "name": "app" }"#).unwrap();
+        let yarnrc = "# flat\nnodeLinker: node-modules\ncatalog:\n  react: ^18.0.0\n";
+        std::fs::write(file(".yarnrc.yml"), yarnrc).unwrap();
+
+        let lines = regenerate_workspace_yaml(dir.path()).unwrap();
+        assert_eq!(
+            lines,
+            [
+                "pnpm-workspace.yaml: written (catalog)",
+                ".yarnrc.yml: catalogs moved to pnpm-workspace.yaml",
+            ]
+        );
+        let read = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+        assert_eq!(read("pnpm-workspace.yaml"), "catalog:\n  react: ^18.0.0\n");
+        assert_eq!(read(".yarnrc.yml"), "# flat\nnodeLinker: node-modules\n");
         assert!(regenerate_workspace_yaml(dir.path()).unwrap().is_empty());
     }
 
