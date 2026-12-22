@@ -3226,6 +3226,15 @@ fn audit_covers_every_project_of_a_shared_lockfile() {
         assert_eq!(report["metadata"]["dependencies"], 2, "{report}");
         assert_eq!(report["metadata"]["devDependencies"], 1, "{report}");
     }
+    // With a `pnpm-workspace.yaml` a root needs no `package.json`.
+    let manifest = project.dir.join("package.json");
+    let hidden = project.dir.join("hidden.json");
+    std::fs::rename(&manifest, &hidden).unwrap();
+    for project in [&project, &member] {
+        let all = audit(project, &[]);
+        assert!(all.contains("dev-dep") && all.contains("shared"), "{all}");
+    }
+    std::fs::rename(&hidden, &manifest).unwrap();
 
     // An update raises the range of the project that has the package, and no
     // `catalog:`.
