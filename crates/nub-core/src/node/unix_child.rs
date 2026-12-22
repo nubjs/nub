@@ -524,11 +524,19 @@ unsafe fn watch(channel: c_int, mask: &libc::sigset_t) -> ! {
         for signal in HEARD.into_iter().chain([SIGTTIN, SIGTTOU, SIGPIPE]) {
             libc::signal(signal, libc::SIG_IGN);
         }
-        libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut());
+        // Before it joins the group, which nub may have it do at any moment.
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = report as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
+        for signal in [SIGINT, SIGQUIT] {
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
         // A copy of the pipe another child writes its output to would keep nub reading
         // from it after that child is done.
         libc::dup2(channel, 0);
         close_all_but_stdin();
+        // Only now, because `report` writes to the channel as its standard input.
+        libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut());
 
         // Without a group there is nothing to guard: the program never started, or it is
         // gone already.
@@ -536,12 +544,6 @@ unsafe fn watch(channel: c_int, mask: &libc::sigset_t) -> ! {
         let size = size_of::<pid_t>();
         if read((&raw mut group).cast(), size) != size as isize || libc::setpgid(0, group) != 0 {
             libc::_exit(0);
-        }
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = report as *const () as usize;
-        action.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART;
-        for signal in [SIGINT, SIGQUIT] {
-            libc::sigaction(signal, &action, std::ptr::null_mut());
         }
         let mut told = 0u8;
         if read(&raw mut told, 1) != 1 {
@@ -574,6 +576,10 @@ extern "C" fn report(signal: c_int, info: *mut libc::siginfo_t, _: *mut libc::c_
     unsafe {
         let nub = libc::getppid();
         let group = libc::getpgrp();
+        // It has yet to join its child's group, and nub gets these signals itself.
+        if group == libc::getpgid(nub) {
+            return;
+        }
         // Linux has 0 here for a key, which stands for this process below. macOS has the
         // terminal app, so there a signal from outside counts as a key while the group
         // is in front.
