@@ -15,6 +15,7 @@
 //! scope's packages to the right registry without further config.
 
 use crate::commands::npmrc::{NpmrcEdit, registry_host_key, resolve_registry, user_npmrc_path};
+use aube_registry::config::npmrc_token_key_scope;
 use miette::{IntoDiagnostic, miette};
 use std::io::{BufRead, IsTerminal};
 use std::time::{Duration, Instant};
@@ -63,8 +64,15 @@ pub async fn run(args: LoginArgs) -> miette::Result<()> {
 
     let path = user_npmrc_path()?;
     let mut edit = NpmrcEdit::load(&path)?;
-    if let Some(scope) = &args.scope {
-        let scope = scope.to_ascii_lowercase();
+    let scope = args.scope.as_deref().map(str::to_ascii_lowercase);
+    // Replace the entry however an earlier login or a hand edit spelled its
+    // key (`//Registry.Example.com/`, `//host:443/`), so the file keeps one
+    // token for this registry.
+    edit.remove_matching(|key| {
+        npmrc_token_key_scope(key, &host_key)
+            .is_some_and(|stored| stored.map(str::to_ascii_lowercase) == scope)
+    });
+    if let Some(scope) = &scope {
         edit.set(&format!("{host_key}:{scope}:_authToken"), &token);
         edit.set(&format!("{scope}:registry"), &registry);
     } else {

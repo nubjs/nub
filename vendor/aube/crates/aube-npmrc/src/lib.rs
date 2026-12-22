@@ -1,7 +1,11 @@
 //! `.npmrc` text read as npm reads it: the `ini` package's line grammar
-//! ([`entries`]), then `@npmcli/config`'s `${VAR}` expansion ([`expand`]).
+//! ([`entries`]), then `@npmcli/config`'s `${VAR}` expansion ([`expand`]),
+//! and the per-registry keys its settings file under ([`registry_key`]).
 //! Every reader of an `.npmrc` goes through here, so a value means the same
 //! to the install engine as to the launcher's own registry lookups.
+
+mod key;
+pub use key::{credential_key, default_port, registry_key};
 
 /// Every `key=value` assignment in `content`, in file order, decoded as
 /// npm's `ini` package (v7) decodes a line:

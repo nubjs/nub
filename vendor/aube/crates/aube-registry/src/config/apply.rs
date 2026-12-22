@@ -6,7 +6,7 @@ use super::env::env_any;
 use super::token::sanitize_token_helper;
 use super::types::{AuthConfig, NpmConfig, NpmrcSource};
 use super::url::{
-    is_public_npmjs_url, lookup_by_uri_prefix, normalize_npmrc_uri_key, normalize_registry_url,
+    is_public_npmjs_url, lookup_by_uri_prefix, normalize_registry_url, npmrc_uri_key_parts,
     package_scope, registry_uri_key,
 };
 use super::util::{non_empty, pem_value, proxy_url};
@@ -451,13 +451,9 @@ impl NpmConfig {
                 }
             } else if key.starts_with("//") {
                 // URI-specific config: //registry.url/:_authToken=TOKEN
-                if let Some((uri, suffix)) = key.rsplit_once(':') {
-                    let (uri, scope) = split_uri_scope_key(uri);
-                    // Normalize so `//host:443/x/` and `//host/x/` collapse
-                    // to the same key — matches what `registry_uri_key`
-                    // produces on the lookup side after stripping the
-                    // scheme's default port.
-                    let uri_key = normalize_npmrc_uri_key(uri);
+                // `//Host:443/x/` and `//host/x/` collapse to the key
+                // `registry_uri_key` produces on the lookup side.
+                if let Some((uri_key, scope, suffix)) = npmrc_uri_key_parts(&key) {
                     match suffix {
                         "_authToken" => {
                             let entry = auth_entry_for_uri(
@@ -519,14 +515,14 @@ impl NpmConfig {
                             if !source.is_trusted_for_subprocess_settings() {
                                 tracing::warn!(
                                     code = aube_codes::warnings::WARN_AUBE_UNTRUSTED_TOKEN_HELPER,
-                                    "ignoring tokenHelper for {uri}: {source:?} source is not trusted for subprocess settings (committed `.npmrc` cannot set this)"
+                                    "ignoring tokenHelper for {uri_key}: {source:?} source is not trusted for subprocess settings (committed `.npmrc` cannot set this)"
                                 );
                                 continue;
                             }
                             let Some(sanitized) = sanitize_token_helper(&value) else {
                                 tracing::warn!(
                                     code = aube_codes::warnings::WARN_AUBE_INVALID_TOKEN_HELPER,
-                                    "ignoring tokenHelper for {uri}: value is not a bare absolute path: {value:?}"
+                                    "ignoring tokenHelper for {uri_key}: value is not a bare absolute path: {value:?}"
                                 );
                                 continue;
                             };
@@ -674,17 +670,6 @@ fn auth_entry_for_uri<'a>(
     } else {
         auth_by_uri.entry(uri_key.to_string()).or_default()
     }
-}
-
-fn split_uri_scope_key(uri: &str) -> (&str, Option<&str>) {
-    if let Some((base, scope)) = uri.rsplit_once(':')
-        && scope.starts_with('@')
-        && scope.len() > 1
-        && !scope.contains('/')
-    {
-        return (base, Some(scope));
-    }
-    (uri, None)
 }
 
 /// Parse an npmrc-style boolean. npm/pnpm treat `true`/`false` (and the
