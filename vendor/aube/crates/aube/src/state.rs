@@ -12,6 +12,7 @@ const LINKED_GRAPH_FILE_NAME: &str = "linked-graph.json";
 const LICENSE_STATE_FILE_NAME: &str = "licenses.json";
 const HOISTED_PLACEMENTS_FILE_NAME: &str = "hoisted-placements.json";
 const DEP_SELECTION_FILE_NAME: &str = "dep-selection.json";
+const BUILD_KEYS_FILE_NAME: &str = "build-keys.json";
 const LINKED_IMPORTERS_FILE_NAME: &str = "linked-importers.json";
 const UNFINISHED_FILE_NAME: &str = "link-in-progress";
 
@@ -545,7 +546,7 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// Raised when a change to how a lockfile is read links a different tree from
 /// the same bytes. [`required_links_revision`] then says which formats it
 /// changed, and their installed trees are linked again.
-const LINKS_REVISION: u32 = 3;
+const LINKS_REVISION: u32 = 4;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
 /// lockfile's, `None` when only the members have lockfiles.
@@ -561,14 +562,16 @@ fn links_outdated(
     if revision < 1 && kind.is_some_and(|kind| !kind.records_peer_contexts()) {
         return true;
     }
-    // 2: a package in the shared store is linked to the optional peers it
-    // declares that the lockfile leaves unresolved.
-    if revision < 2 && installed_in_shared_store(project_dir) {
-        return true;
-    }
     // 3: a workspace's bun.lock was written with one version of each package
     // for all its projects, and the next install writes it again.
-    revision < 3 && kind == Some(aube_lockfile::LockfileKind::Bun)
+    if revision < 3 && kind == Some(aube_lockfile::LockfileKind::Bun) {
+        return true;
+    }
+    // 2: a package in the shared store is linked to the optional peers it
+    // declares that the lockfile leaves unresolved.
+    // 4: a package there that this project builds, and one in a dependency
+    // cycle with it, no longer shares its path with a project that does not.
+    revision < 4 && installed_in_shared_store(project_dir)
 }
 
 /// Whether the installed packages live in the shared store, read from the
@@ -1630,6 +1633,25 @@ pub fn read_dep_selection(project_dir: &Path) -> DepSelection {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+/// Record what the build policy added to the shared store's paths when the
+/// install linked the tree. A sidecar for [`write_dep_selection`]'s reason.
+pub(crate) fn write_build_keys(
+    project_dir: &Path,
+    keys: &crate::commands::install::BuildKeys,
+) -> Result<(), std::io::Error> {
+    let state_path = state_dir(project_dir);
+    remove_legacy_state_file(&state_path)?;
+    std::fs::create_dir_all(&state_path)?;
+    let json = serde_json::to_vec(keys)?;
+    aube_util::fs_atomic::atomic_write(&state_path.join(BUILD_KEYS_FILE_NAME), &json)
+}
+
+/// `None` when no install recorded any, an older version's included.
+pub(crate) fn read_build_keys(project_dir: &Path) -> Option<crate::commands::install::BuildKeys> {
+    let bytes = std::fs::read(state_dir(project_dir).join(BUILD_KEYS_FILE_NAME)).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// The `modules_dir_name` directories an install of `project_dir` links
@@ -3314,34 +3336,35 @@ mod tests {
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
 
-        // Revision 2 changed only trees in the shared store, which the
-        // virtual store's entries say.
-        layout.links_revision = 1;
+        // Revision 3 changed only what is installed from a bun.lock.
+        layout.links_revision = 2;
+        assert!(outdated(Some(LockfileKind::Bun), &layout));
+        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+
+        // Revision 4 changed only trees in the shared store, which the virtual
+        // store's entries say.
+        layout.links_revision = 3;
         let virtual_store = crate::commands::resolve_virtual_store_dir_for_cwd(&project_dir);
         let entry = virtual_store.join("a@1.0.0");
         std::fs::create_dir_all(&entry).expect("entry should write");
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
-        assert!(!outdated(Some(LockfileKind::Yarn), &layout));
+        assert!(!outdated(Some(LockfileKind::Bun), &layout));
 
         let shared = temp_project_dir("links-revision-store");
         std::fs::remove_dir(&entry).expect("entry should remove");
         std::os::unix::fs::symlink(&shared, &entry).expect("entry should link");
         assert!(outdated(Some(LockfileKind::Pnpm), &layout));
-        assert!(outdated(Some(LockfileKind::Yarn), &layout));
+        assert!(outdated(Some(LockfileKind::Bun), &layout));
         assert!(outdated(None, &layout));
         assert_eq!(
             outdated_links_lockfile(&project_dir, Some(&layout)).as_deref(),
             Some("the members' lockfiles")
         );
 
-        // Revision 3 changed only what is installed from a bun.lock.
-        layout.links_revision = 2;
-        assert!(outdated(Some(LockfileKind::Bun), &layout));
-        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
-
         layout.links_revision = LINKS_REVISION;
         assert!(!outdated(Some(LockfileKind::Bun), &layout));
+        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
     }
 
     /// If the link symlink itself is gone (not merely its target), the

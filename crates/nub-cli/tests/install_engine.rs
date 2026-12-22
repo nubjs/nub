@@ -3559,6 +3559,18 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
         let relinks = relinks || shared_store;
 
         // The state an older version wrote has no revision.
+        fn forget(json: &mut serde_json::Value) -> bool {
+            match json {
+                serde_json::Value::Object(fields) => {
+                    let found = fields.remove("links_revision").is_some();
+                    fields
+                        .values_mut()
+                        .fold(found, |found, json| forget(json) || found)
+                }
+                _ => false,
+            }
+        }
+        // Each state file that records one, with its text without it.
         let revised = || {
             let mut files = Vec::new();
             for entry in std::fs::read_dir(dir.join("node_modules/.store/.nub-state"))
@@ -3566,9 +3578,10 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
                 .flatten()
             {
                 if let Ok(text) = std::fs::read_to_string(entry.path())
-                    && text.contains(r#""links_revision":3"#)
+                    && let Ok(mut json) = serde_json::from_str(&text)
+                    && forget(&mut json)
                 {
-                    files.push((entry.path(), text));
+                    files.push((entry.path(), json.to_string()));
                 }
             }
             files
@@ -3579,7 +3592,7 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
             "{kind:?}: the state must record the revision"
         );
         for (path, text) in states {
-            std::fs::write(path, text.replace(r#""links_revision":3,"#, "")).unwrap();
+            std::fs::write(path, text).unwrap();
         }
         assert!(revised().is_empty(), "{kind:?}: the revision must be gone");
 
