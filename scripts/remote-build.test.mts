@@ -320,7 +320,9 @@ void test("the bake warms every cargo invocation the jobs actually run", () => {
     /(^|\s)--release([\s)]|$)/.test(cmd) ? "release" : (cmd.match(/--profile\s+([^\s)]+)/)?.[1] ?? "dev");
 
   for (const job of ["clippy", "test", "adhoc"]) {
-    for (const cmd of cargoLines(jobScript(job, "fast"))) {
+    for (const line of cargoLines(jobScript(job, "fast"))) {
+      // --no-fail-fast changes which tests run, never what cargo compiles.
+      const cmd = line.replace(" --no-fail-fast", "");
       const match = warmed.find((w) => w.startsWith(cmd));
       assert.ok(
         match,
