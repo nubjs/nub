@@ -653,6 +653,25 @@ updateConfig:
         );
     }
 
+    #[test]
+    fn a_workspace_yaml_written_after_a_lookup_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = || {
+            let typed = WorkspaceConfig::load(dir.path()).unwrap().packages;
+            let key: Option<Vec<String>> = load_key(dir.path(), "packages").unwrap();
+            assert_eq!(key.unwrap_or_default(), typed);
+            typed
+        };
+        assert!(packages().is_empty());
+        let path = dir.path().join("aube-workspace.yaml");
+        std::fs::write(&path, "packages:\n  - a\n").unwrap();
+        assert_eq!(packages(), ["a"]);
+        std::fs::write(&path, "packages:\n  - a\n  - b\n").unwrap();
+        assert_eq!(packages(), ["a", "b"]);
+        std::fs::remove_file(&path).unwrap();
+        assert!(packages().is_empty());
+    }
+
     #[cfg(feature = "workspace-yaml-preserve")]
     #[test]
     fn edit_workspace_yaml_preserves_comments_around_unchanged_keys() {

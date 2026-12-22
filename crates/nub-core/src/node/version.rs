@@ -6,7 +6,8 @@ use std::str::FromStr;
 use crate::tool_range::ToolRange;
 
 /// A parsed Node.js version. Wraps `semver::Version` for correct ordering,
-/// display, and parsing (handles `v` prefix, prerelease, build metadata).
+/// display, and parsing (handles `v` prefix and prerelease). Build metadata is
+/// dropped: it never tells two releases apart, and no download carries it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeVersion(pub semver::Version);
 
@@ -126,8 +127,8 @@ impl NodeVersion {
         match pin {
             // Prerelease included: `27.0.0-alpha.0.0.0` is neither `27.0.0` nor
             // another alpha, and a partial pin never takes a prerelease (nvm's
-            // default). Build metadata never tells two versions apart.
-            VersionPin::Exact(v) => self.0.cmp_precedence(&v.0).is_eq(),
+            // default).
+            VersionPin::Exact(v) => self == v,
             VersionPin::MajorMinor(major, minor) => {
                 self.0.pre.is_empty()
                     && self.0.major == *major as u64
@@ -178,7 +179,8 @@ impl FromStr for NodeVersion {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s = s.trim().strip_prefix('v').unwrap_or(s.trim());
-        let v = semver::Version::parse(s).map_err(|_| VersionParseError(s.to_string()))?;
+        let mut v = semver::Version::parse(s).map_err(|_| VersionParseError(s.to_string()))?;
+        v.build = semver::BuildMetadata::EMPTY;
         Ok(Self(v))
     }
 }
@@ -292,6 +294,13 @@ mod tests {
     fn parse_without_v_prefix() {
         let v: NodeVersion = "24.3.1".parse().unwrap();
         assert_eq!(v, NodeVersion::new(24, 3, 1));
+    }
+
+    #[test]
+    fn build_metadata_is_no_part_of_a_version() {
+        let v: NodeVersion = "22.15.0+build".parse().unwrap();
+        assert_eq!(v, NodeVersion::new(22, 15, 0));
+        assert_eq!(v.to_string(), "22.15.0");
     }
 
     #[test]
