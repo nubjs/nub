@@ -1035,23 +1035,31 @@ pub(crate) fn extract_codeload_tarball_at(
 }
 
 /// Whether `head`, checked out at `dir`, is the commit `requested` names: the
-/// commit itself, an abbreviation of it, or, for a full object id, an
-/// annotated tag object pointing at it. Yarn Berry pins a git dependency on an
-/// annotated tag by the tag object's id, and checking that id out lands on the
-/// tagged commit. Anything but a full id, which is as long as `head`, is held
-/// to a prefix match: `rev-parse` reads other hex strings as ref names first.
+/// commit itself or an annotated tag object pointing at it, in full or
+/// abbreviated. A git dependency on an annotated tag is pinned by the tag
+/// object's id in Yarn Berry's lockfile, and by seven digits of it in Bun's.
+/// Checking that id out lands on the tagged commit. The id is expanded with
+/// `--disambiguate`, which looks at objects alone: `rev-parse` reads a short
+/// hex string as a ref name first.
 pub(crate) fn names_commit(dir: &Path, requested: &str, head: &str) -> bool {
+    let rev_parse = |args: &[&str]| {
+        git_command()
+            .arg("rev-parse")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
     git_commit_matches(head, requested)
-        || (requested.len() == head.len()
-            && requested.bytes().all(|b| b.is_ascii_hexdigit())
-            && git_command()
-                .args(["rev-parse", "--verify", "--quiet"])
-                .arg(format!("{requested}^{{commit}}"))
-                .current_dir(dir)
-                .output()
-                .is_ok_and(|out| {
-                    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == head
-                }))
+        || (requested.len() >= 7
+            && rev_parse(&[&format!("--disambiguate={requested}")]).is_some_and(|objects| {
+                objects.lines().any(|id| {
+                    let commit = format!("{id}^{{commit}}");
+                    rev_parse(&["--verify", "--quiet", &commit]).as_deref() == Some(head)
+                })
+            }))
 }
 
 pub(crate) fn git_commit_matches(actual: &str, requested: &str) -> bool {

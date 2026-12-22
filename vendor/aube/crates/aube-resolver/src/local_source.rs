@@ -1,5 +1,7 @@
 use crate::{Error, ResolveTask};
-use aube_lockfile::{GitSource, LocalSource, LockedPackage, git_commits_match, git_remote_urls};
+use aube_lockfile::{
+    GitSource, LocalSource, LockedPackage, git_commits_match, git_remote_urls, parse_hosted_git,
+};
 use aube_registry::client::RegistryClient;
 use aube_util::path::{normalize_dep_path, normalize_lexical};
 use std::collections::BTreeMap;
@@ -397,6 +399,11 @@ pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> 
             _ => None,
         }
     }
+    // A login says how to reach a repository, not which one it is.
+    let same_repository = |a: &str, b: &str| match (parse_hosted_git(a), parse_hosted_git(b)) {
+        (Some(a), Some(b)) => a.same_repository(&b),
+        _ => git_remote_urls(a) == git_remote_urls(b),
+    };
     let Some(declared) = LocalSource::parse(declared, Path::new("")) else {
         return false;
     };
@@ -405,7 +412,7 @@ pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> 
             let names_a_commit = |git_ref: &&str| {
                 git_ref.len() >= 7 && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
             };
-            git_remote_urls(&held.url) == git_remote_urls(&declared.url)
+            same_repository(&held.url, &declared.url)
                 && held.subpath == declared.subpath
                 && declared
                     .committish
@@ -1037,6 +1044,7 @@ mod source_match_tests {
                 format!("git+ssh://git@github.com:acme/child.git#{sha}"),
                 format!("git+ssh://git@github.com/acme/child.git#{sha}"),
                 format!("git+https://github.com/acme/child.git#{}", &sha[..7]),
+                format!("https://me:token@github.com/acme/child#{sha}"),
                 format!("https://codeload.github.com/acme/child/tar.gz/{sha}"),
                 "github:acme/child#main".to_string(),
                 "github:acme/child".to_string(),

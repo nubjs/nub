@@ -386,26 +386,31 @@ fn test_write_canonicalizes_hosted_git_resolved_to_sshurl() {
         "hosted git resolved URL must use npm's canonical sshurl form; got:\n{body}"
     );
 
-    // A non-hosted git URL keeps its stored form — only the three
-    // hosted providers get the sshurl identity.
-    let self_hosted = LocalSource::Git(GitSource {
-        url: "https://git.example.com/owner/repo.git".to_string(),
-        committish: None,
-        resolved: sha.to_string(),
-        integrity: None,
-        subpath: None,
-    });
-    let pkg = LockedPackage {
-        name: "repo".to_string(),
-        version: "1.0.0".to_string(),
-        dep_path: self_hosted.dep_path("repo"),
-        local_source: Some(self_hosted),
-        ..Default::default()
-    };
-    assert_eq!(
-        super::source::npm_resolved_field(&pkg).as_deref(),
-        Some(format!("git+https://git.example.com/owner/repo.git#{sha}").as_str())
-    );
+    // Any other URL keeps its stored form, as does a hosted one with a
+    // login, which npm records too: SSH would lose it.
+    for url in [
+        "https://git.example.com/owner/repo.git",
+        "https://me:token@github.com/owner/repo.git",
+    ] {
+        let source = LocalSource::Git(GitSource {
+            url: url.to_string(),
+            committish: None,
+            resolved: sha.to_string(),
+            integrity: None,
+            subpath: None,
+        });
+        let pkg = LockedPackage {
+            name: "repo".to_string(),
+            version: "1.0.0".to_string(),
+            dep_path: source.dep_path("repo"),
+            local_source: Some(source),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::source::npm_resolved_field(&pkg),
+            Some(format!("git+{url}#{sha}"))
+        );
+    }
 }
 
 #[test]

@@ -2382,11 +2382,11 @@ mod tests {
         assert_eq!(head, sha);
     }
 
-    /// A full annotated tag id peels to the commit it tags. A pin of any other
-    /// length must prefix HEAD even when a ref carries its name, which
-    /// `rev-parse` would resolve first.
+    /// An annotated tag's id, abbreviated or not, peels to the commit it tags.
+    /// A ref that carries a hex name is no object id, though `rev-parse` would
+    /// resolve it first.
     #[test]
-    fn test_names_commit_peels_only_a_full_tag_id() {
+    fn test_names_commit_peels_a_tag_id_but_no_ref() {
         let tmp = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let out = git_command()
@@ -2414,6 +2414,7 @@ mod tests {
         git(&["branch", &long]);
 
         assert!(crate::git::names_commit(tmp.path(), &tag, &head));
+        assert!(crate::git::names_commit(tmp.path(), &tag[..7], &head));
         assert!(crate::git::names_commit(tmp.path(), &head[..7], &head));
         assert!(!crate::git::names_commit(tmp.path(), branch, &head));
         assert!(!crate::git::names_commit(tmp.path(), &long, &head));

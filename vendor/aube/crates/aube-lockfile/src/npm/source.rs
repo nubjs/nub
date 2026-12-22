@@ -13,6 +13,7 @@ fn hosted_git_from_codeload(url: &str) -> Option<(HostedGit, String)> {
             (
                 HostedGit {
                     host,
+                    login: String::new(),
                     owner: owner.to_string(),
                     repo: repo.to_string(),
                 },
@@ -107,11 +108,12 @@ pub(super) fn npm_resolved_field(pkg: &LockedPackage) -> Option<String> {
             // sshurl form (`git+ssh://git@github.com/owner/repo.git`)
             // no matter what protocol the spec used — `github:`
             // shorthand and `git+https://` specs both land that way
-            // (verified against npm 11.13.0). Anything else churns
+            // (verified against npm 11.13.0), unless the URL carries a
+            // login, which that form would lose. Anything else churns
             // the line on the next `npm install`. Non-hosted URLs
             // keep their stored form behind the `git+` tag.
             let url = if let Some(hosted) = crate::parse_hosted_git(&git.url) {
-                format!("git+{}", hosted.ssh_url())
+                format!("git+{}", hosted.npm_url())
             } else if git.url.starts_with("git://") || git.url.starts_with("git+") {
                 git.url.clone()
             } else {
