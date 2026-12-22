@@ -31,6 +31,8 @@ struct Package {
     builds: bool,
     /// The program its `postinstall` runs, when that is another one.
     postinstall: &'static str,
+    /// The range of its versions that the registry has an advisory for.
+    vulnerable: &'static str,
 }
 
 fn split(spec: &str) -> (&str, &str) {
@@ -115,6 +117,20 @@ impl Registry {
             versions.insert(version.to_string(), manifest);
             responses.insert(format!("/{path}"), tarball);
         }
+        let advisories: Map<String, Value> = packages
+            .iter()
+            .enumerate()
+            .filter(|(_, pkg)| !pkg.vulnerable.is_empty())
+            .map(|(id, pkg)| {
+                let advisory = json!({ "id": id, "url": "https://example.com/1", "title": "Flaw",
+                    "severity": "high", "vulnerable_versions": pkg.vulnerable });
+                (split(pkg.spec).0.to_string(), json!([advisory]))
+            })
+            .collect();
+        responses.insert(
+            ADVISORIES.to_string(),
+            serde_json::to_vec(&advisories).unwrap(),
+        );
         for (name, versions) in packuments {
             let latest = versions.keys().next_back().unwrap().clone();
             let time: Map<String, Value> = versions
@@ -349,28 +365,59 @@ fn serve_one(mut stream: TcpStream, responses: &HashMap<String, Vec<u8>>) -> std
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let mut buf = [0_u8; 4096];
     let mut request = Vec::new();
-    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+    let mut posted = None;
+    while posted.is_none() {
         match stream.read(&mut buf)? {
             0 => break,
             size => request.extend_from_slice(&buf[..size]),
         }
+        posted = posted_body(&request);
     }
-    let request = String::from_utf8_lossy(&request);
-    let path = request.split_whitespace().nth(1).unwrap_or("/");
+    let headers = String::from_utf8_lossy(&request);
+    let path = headers.split_whitespace().nth(1).unwrap_or("/");
     let (status, body) = match responses.get(path) {
-        Some(body) => ("200 OK", body.as_slice()),
-        None => ("404 Not Found", b"not found".as_slice()),
+        Some(all) if path == ADVISORIES => ("200 OK", advisories_for(all, posted.unwrap_or(&[]))),
+        Some(body) => ("200 OK", body.clone()),
+        None => ("404 Not Found", b"not found".to_vec()),
     };
     let headers = format!(
         "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(headers.as_bytes())?;
-    stream.write_all(body)?;
+    stream.write_all(&body)?;
     stream.flush()?;
     stream.shutdown(Shutdown::Write)?;
     while stream.read(&mut buf)? > 0 {}
     Ok(())
+}
+
+const ADVISORIES: &str = "/-/npm/v1/security/advisories/bulk";
+
+/// The body of an HTTP `request`, once all of it is there.
+fn posted_body(request: &[u8]) -> Option<&[u8]> {
+    let end = request.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+    let length = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map_or(0, |length| length.trim().parse().unwrap());
+    request.get(end + 4..end + 4 + length)
+}
+
+/// The advisories in `all` for the packages and versions in `asked`.
+fn advisories_for(all: &[u8], asked: &[u8]) -> Vec<u8> {
+    let mut all: Map<String, Value> = serde_json::from_slice(all).unwrap();
+    let asked: HashMap<String, Vec<String>> = serde_json::from_slice(asked).unwrap();
+    all.retain(|name, advisories| {
+        let range = advisories[0]["vulnerable_versions"].as_str().unwrap();
+        let range = aube_semver::parse_range(range).unwrap();
+        let versions = asked.get(name).into_iter().flatten();
+        versions
+            .map(|version| node_semver::Version::parse(version).unwrap())
+            .any(|version| range.satisfies_node(&version))
+    });
+    serde_json::to_vec(&all).unwrap()
 }
 
 fn tmpdir() -> PathBuf {
@@ -3113,4 +3160,101 @@ fn a_yarn_1_member_that_sets_only_nohoist_is_still_a_member() {
         home: project.home.clone(),
     };
     assert_eq!(member.load("b"), "b");
+}
+
+#[test]
+fn audit_covers_every_project_of_a_shared_lockfile() {
+    let mut packages = [
+        "root-dep@1.0.0",
+        "dev-dep@1.0.0",
+        "shared@1.0.0",
+        "b@1.0.0",
+        "root-dep@1.1.0",
+        "dev-dep@1.1.0",
+        "shared@1.1.0",
+    ]
+    .map(|spec| Package {
+        spec,
+        ..Default::default()
+    });
+    for pkg in &mut packages[..4] {
+        pkg.vulnerable = "<1.1.0";
+    }
+    let registry = Registry::start(&packages);
+    // A workspace of `root`, `a` and `b`, locked to the vulnerable versions.
+    let workspace = |root: Value, shared: &str| {
+        let project = registry.project();
+        for dir in ["packages/a", "packages/b"] {
+            std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        }
+        project.write("package.json", &root.to_string());
+        let a =
+            json!({ "name": "a", "version": "1.0.0", "devDependencies": { "dev-dep": "1.0.0" } });
+        project.write("packages/a/package.json", &a.to_string());
+        let b = json!({ "name": "b", "version": "1.0.0", "dependencies": { "shared": shared } });
+        project.write("packages/b/package.json", &b.to_string());
+        let member = Project {
+            dir: project.dir.join("packages/a"),
+            home: project.home.clone(),
+        };
+        (project, member)
+    };
+    let audit = |project: &Project, args: &[&str]| {
+        let out = project.run(&[&["audit"], args].concat());
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}:\n{stdout}{stderr}");
+        stdout
+    };
+
+    let root = json!({ "name": "root", "version": "1.0.0", "packageManager": "pnpm@11.0.0",
+        "dependencies": { "root-dep": "1.0.0" } });
+    let (project, member) = workspace(root, "catalog:");
+    let catalog = |range: &str| {
+        let settings = format!("packages: [packages/*]\ncatalog:\n  shared: {range}\n");
+        project.write("pnpm-workspace.yaml", &settings);
+    };
+    catalog("1.0.0");
+    project.nub(&["install", "--lockfile-only"]);
+    for project in [&project, &member] {
+        let names = ["root-dep", "dev-dep", "shared"];
+        let all = audit(project, &[]);
+        assert!(names.iter().all(|name| all.contains(name)), "{all}");
+        let prod = audit(project, &["--prod"]);
+        assert_eq!(names.map(|name| prod.contains(name)), [true, false, true]);
+        let report: Value = serde_json::from_str(&audit(project, &["--json"])).unwrap();
+        assert_eq!(report["metadata"]["dependencies"], 2, "{report}");
+        assert_eq!(report["metadata"]["devDependencies"], 1, "{report}");
+    }
+
+    // An update raises the range of the project that has the package, and no
+    // `catalog:`.
+    catalog("^1.0.0");
+    member.nub(&["audit", "--fix=update"]);
+    let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
+    for (dir, field, name, spec) in [
+        (".", "dependencies", "root-dep", "1.1.0"),
+        ("packages/a", "devDependencies", "dev-dep", "1.1.0"),
+        ("packages/b", "dependencies", "shared", "catalog:"),
+    ] {
+        let manifest: Value = serde_json::from_str(&read(&format!("{dir}/package.json"))).unwrap();
+        assert_eq!(manifest[field][name], spec, "{dir}");
+    }
+    let lockfile = read("pnpm-lock.yaml");
+    assert!(!lockfile.contains("@1.0.0"), "{lockfile}");
+    project.nub(&["install", "--frozen-lockfile"]);
+    member.nub(&["audit"]);
+
+    // An override is a setting of the workspace. The registry isn't asked about `b`,
+    // which is a project here, whatever it knows under that name.
+    let root = json!({ "name": "root", "version": "1.0.0", "workspaces": ["packages/*"],
+        "dependencies": { "root-dep": "1.0.0", "b": "workspace:*" } });
+    let (project, member) = workspace(root, "1.0.0");
+    project.nub(&["install", "--lockfile-only"]);
+    let before = std::fs::read_to_string(member.dir.join("package.json")).unwrap();
+    member.nub(&["audit", "--fix"]);
+    let after = std::fs::read_to_string(member.dir.join("package.json")).unwrap();
+    assert_eq!(before, after);
+    project.nub(&["install", "--lockfile-only"]);
+    project.nub(&["audit"]);
 }
