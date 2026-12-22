@@ -198,13 +198,17 @@ fn render_fields(info: &Value, fields: &[String], json: bool) -> String {
         }
         (_, false) => {
             let line = |field: &String| match dotted_get(info, field) {
-                Some(Value::String(text)) => format!("{field} = '{text}'"),
+                Some(Value::String(text)) => format!("{field} = '{}'", one_line(text)),
                 Some(value @ (Value::Array(_) | Value::Object(_))) => format!("{field} = {value}"),
                 value => format!("{field} = {}", text(value)),
             };
             fields.iter().map(line).collect::<Vec<_>>().join("\n")
         }
     }
+}
+
+fn one_line(text: &str) -> String {
+    text.replace('\r', "").replace(['\n', '\t'], " ")
 }
 
 fn pretty(value: &Value) -> String {
@@ -421,6 +425,7 @@ mod tests {
                 "2.0.0": {
                     "version": "2.0.0",
                     "license": "MIT",
+                    "description": "one\r\ntwo\n\tthree",
                     "dependencies": { "is-number": "^6.0.0" },
                     "dist": { "unpackedSize": 6510 }
                 }
@@ -445,6 +450,16 @@ mod tests {
                 "license version",
                 "license = 'MIT'\nversion = '2.0.0'",
                 "{\n  \"license\": \"MIT\",\n  \"version\": \"2.0.0\"\n}",
+            ),
+            (
+                "description",
+                "one\r\ntwo\n\tthree",
+                "\"one\\r\\ntwo\\n\\tthree\"",
+            ),
+            (
+                "description version",
+                "description = 'one two  three'\nversion = '2.0.0'",
+                "{\n  \"description\": \"one\\r\\ntwo\\n\\tthree\",\n  \"version\": \"2.0.0\"\n}",
             ),
             (
                 "deprecated versionsCount",
