@@ -118,7 +118,11 @@ pub(super) fn npm_resolved_field(pkg: &LockedPackage) -> Option<String> {
                 format!("git+{}", git.url)
             };
             match &git.subpath {
-                Some(subpath) => Some(format!("{url}#{}&path:/{subpath}", git.resolved)),
+                Some(subpath) => Some(format!(
+                    "{url}#{}&{}",
+                    git.resolved,
+                    crate::source::subpath_fragment(subpath)
+                )),
                 None => Some(format!("{url}#{}", git.resolved)),
             }
         }
