@@ -412,14 +412,10 @@ impl<'a> ResolveDriver<'a> {
             .unwrap_or_default();
         let locked_index = LockedIndex::new(existing);
         let recorded_override_rules = override_rule::compile(&resolver.recorded_overrides());
-        // To npm only a workspace member is one, not the root project.
-        let members_only = resolver.override_selection == override_rule::OverrideSelection::NPM;
         let importer_idents = manifests
             .iter()
-            .filter(|(path, _)| !members_only || path != ".")
             .filter_map(|(path, manifest)| {
-                let version = manifest.version.clone().unwrap_or_default();
-                Some((path.clone(), (manifest.name.clone()?, version)))
+                Some((path.clone(), resolver.importer_ident(path, manifest)?))
             })
             .collect();
 

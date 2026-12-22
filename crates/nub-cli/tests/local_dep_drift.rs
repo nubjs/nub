@@ -234,26 +234,42 @@ fn an_install_takes_the_override_the_projects_package_manager_selects() {
 
 // `^2.0.0`, the range the first override's package would give, meets the second.
 #[test]
-fn an_update_leaves_the_range_of_a_dependency_an_override_decides() {
-    let fixture = Fixture::new();
-    fixture.write(
-        "app/package.json",
-        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"^1.0.0"},"overrides":{"dep@^1":"file:./two","dep@^2":"file:./three"}}"#,
-    );
-    for (dir, version) in [("two", "2.0.0"), ("three", "3.0.0")] {
+fn an_update_declares_the_range_it_is_given_and_never_an_overrides() {
+    for declared in ["^1.0.0", "catalog:"] {
+        let fixture = Fixture::new();
         fixture.write(
-            &format!("app/{dir}/package.json"),
-            &local_package("dep", "").replace("1.0.0", version),
+            "app/package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0","workspaces":{{"packages":[],"catalog":{{"dep":"^1.0.0"}}}},"dependencies":{{"dep":"{declared}"}},"overrides":{{"dep@^1":"file:./two","dep@^2":"file:./three"}}}}"#
+            ),
         );
-    }
-    fixture.succeeds("app", &["install"]);
-    let manifest = fixture.read("app/package.json");
-    let lock = fixture.read("app/nub.lock");
-    assert!(lock.contains("specifier: file:two\n"), "{lock}");
+        for (dir, version) in [("two", "2.0.0"), ("three", "3.0.0")] {
+            fixture.write(
+                &format!("app/{dir}/package.json"),
+                &local_package("dep", "").replace("1.0.0", version),
+            );
+        }
+        fixture.succeeds("app", &["install"]);
+        let manifest = fixture.read("app/package.json");
+        let lock = fixture.read("app/nub.lock");
+        assert!(lock.contains("specifier: file:two\n"), "{lock}");
 
-    fixture.succeeds("app", &["update", "dep"]);
-    assert_eq!(fixture.read("app/package.json"), manifest);
-    assert_eq!(fixture.read("app/nub.lock"), lock);
+        fixture.succeeds("app", &["update", "dep"]);
+        assert_eq!(fixture.read("app/package.json"), manifest);
+        assert_eq!(fixture.read("app/nub.lock"), lock);
+
+        if declared == "^1.0.0" {
+            fixture.succeeds("app", &["update", "dep@2.0.0"]);
+            let manifest = fixture.read("app/package.json");
+            let compact = manifest.replace([' ', '\n'], "");
+            assert!(
+                compact.contains(r#""dependencies":{"dep":"^2.0.0"}"#),
+                "{manifest}"
+            );
+            let lock = fixture.read("app/nub.lock");
+            assert!(lock.contains("specifier: file:three\n"), "{lock}");
+        }
+    }
 }
 
 #[test]
@@ -267,32 +283,37 @@ fn a_frozen_install_accepts_a_lockfile_without_the_dependency_an_override_remove
     fixture.succeeds("app", &["install", "--frozen-lockfile"]);
 }
 
+// pnpm through 11.28.12 may take another override, and through 11.28.11 leaves the
+// catalog reference, so a lockfile from before the project moved to 11.29 can keep
+// what it declares.
 #[test]
-fn a_lockfile_that_keeps_an_overridden_catalog_reference_is_out_of_date() {
-    let fixture = Fixture::new();
-    fixture.write(
-        "app/package.json",
-        r#"{"name":"app","version":"1.0.0","packageManager":"pnpm@11.29.1","dependencies":{"dep":"catalog:"}}"#,
-    );
-    fixture.write(
-        "app/pnpm-workspace.yaml",
-        "packages: []\ncatalog:\n  dep: ^1.0.0\noverrides:\n  dep@^1: file:./ranged\n",
-    );
-    fixture.write("app/ranged/package.json", &local_package("dep", ""));
+fn a_lockfile_that_keeps_an_overridden_declaration_is_out_of_date() {
+    for declared in ["catalog:", "^1.0.0"] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "app/package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@11.29.1","dependencies":{{"dep":"{declared}"}}}}"#
+            ),
+        );
+        fixture.write(
+            "app/pnpm-workspace.yaml",
+            "packages: []\ncatalog:\n  dep: ^1.0.0\noverrides:\n  dep@^1: file:./ranged\n  dep: ^1.0.0\n",
+        );
+        fixture.write("app/ranged/package.json", &local_package("dep", ""));
 
-    fixture.succeeds("app", &["install"]);
-    let lock = fixture.read("app/pnpm-lock.yaml");
-    let overridden = "specifier: file:ranged\n";
-    assert!(lock.contains(overridden), "{lock}");
-    // pnpm through 11.28.11 leaves the reference, so a lockfile from before the
-    // project moved to 11.29 still has it.
-    fixture.write(
-        "app/pnpm-lock.yaml",
-        &lock.replace(overridden, "specifier: 'catalog:'\n"),
-    );
-    fixture.frozen_refuses();
-    fixture.succeeds("app", &["install"]);
-    assert_eq!(fixture.read("app/pnpm-lock.yaml"), lock);
+        fixture.succeeds("app", &["install"]);
+        let lock = fixture.read("app/pnpm-lock.yaml");
+        let overridden = "specifier: file:ranged\n";
+        assert!(lock.contains(overridden), "{lock}");
+        fixture.write(
+            "app/pnpm-lock.yaml",
+            &lock.replace(overridden, &format!("specifier: '{declared}'\n")),
+        );
+        fixture.frozen_refuses();
+        fixture.succeeds("app", &["install"]);
+        assert_eq!(fixture.read("app/pnpm-lock.yaml"), lock, "{declared}");
+    }
 }
 
 #[test]

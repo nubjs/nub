@@ -1005,12 +1005,40 @@ async fn run_inner(
                 aube_manifest::PackageJson::from_path(&cwd.join(&importer).join("package.json"))
                     .map_err(miette::Report::new)
                     .wrap_err_with(|| format!("failed to read {importer}/package.json"))?;
-            let pins =
-                pin_unlocked_direct_deps(existing, filtered, &importer, &mut member_manifest);
+            let declared = member_manifest.clone();
+            let pins = pin_unlocked_direct_deps(
+                existing,
+                filtered,
+                &importer,
+                &mut member_manifest,
+                |name, spec| resolver.override_decides(&importer, &declared, name, spec),
+            );
             member_pins.push((importer.clone(), pins));
             resolver_manifests.push((importer, member_manifest));
         }
     }
+    // The range the resolver is handed, which an importer records unless an
+    // override replaces it.
+    let resolved_with = |key: &str| {
+        let m = &resolver_manifests[0].1;
+        m.dependencies
+            .get(key)
+            .or_else(|| m.dev_dependencies.get(key))
+            .or_else(|| m.optional_dependencies.get(key))
+    };
+    // What an override gives a dependency says nothing about the range its
+    // project declares: written there, it could meet another override on the
+    // next install. So the range stays, or becomes the one the command names,
+    // as in pnpm 12.
+    let overridden: BTreeSet<&String> = manifest_keys_to_update
+        .iter()
+        .filter(|key| {
+            resolved_with(key).is_some_and(|spec| {
+                let (importer, manifest) = &resolver_manifests[0];
+                resolver.override_decides(importer, manifest, key, spec)
+            })
+        })
+        .collect();
     let mut graph = resolver
         .resolve_workspace(
             &resolver_manifests,
@@ -1045,25 +1073,6 @@ async fn run_inner(
     crate::pnpmfile::ReadPackageHostChain::drain_forwarders(read_package_forwarders).await;
     crate::pnpmfile::run_after_all_resolved_chain(&pnpmfile_paths, &cwd, &manifest, &mut graph)
         .await?;
-
-    // An importer records the range the resolver was handed, unless an override
-    // replaced it. What such a dependency resolved to says nothing about the
-    // range its project declares, which stays, as in pnpm from 11 on: rewritten,
-    // it could meet another override on the next install.
-    let resolved_with = |key: &str| {
-        let m = &resolver_manifests[0].1;
-        m.dependencies
-            .get(key)
-            .or_else(|| m.dev_dependencies.get(key))
-            .or_else(|| m.optional_dependencies.get(key))
-    };
-    let overridden: BTreeSet<&String> = manifest_keys_to_update
-        .iter()
-        .filter(|key| {
-            let mut rows = graph.importers.get(&resolve_importer).into_iter().flatten();
-            !rows.any(|dep| dep.name == **key && dep.specifier.as_ref() == resolved_with(key))
-        })
-        .collect();
 
     let mut catalog_updates: BTreeMap<super::CatalogSource, Vec<super::catalogs::CatalogUpdate>> =
         BTreeMap::new();
@@ -1180,7 +1189,7 @@ async fn run_inner(
         let mut wrote_any = false;
         for key in &manifest_keys_to_update {
             let explicit = should_rewrite_key(key);
-            if (!explicit && !cosmetic_rewrite_eligible) || overridden.contains(key) {
+            if !explicit && !cosmetic_rewrite_eligible {
                 continue;
             }
             let real_name = resolve_real_name(key);
@@ -1214,13 +1223,19 @@ async fn run_inner(
                     continue;
                 }
             }
-            let Some(resolved) =
+            let named = explicit_specs.get(key);
+            let mut exact_pin = args.exact || named.is_some_and(|s| spec_pins_exact(s));
+            let resolved = if overridden.contains(key) {
+                let named = named.filter(|spec| aube_semver::parse_range(spec).is_ok());
+                // A range is written as the command gives it.
+                exact_pin |= named.is_some_and(|spec| node_semver::Version::parse(spec).is_err());
+                named.cloned()
+            } else {
                 lookup_pkg(&graph, &new_importers, key, &real_name).map(|p| p.version.clone())
-            else {
+            };
+            let Some(resolved) = resolved else {
                 continue;
             };
-            let exact_pin =
-                args.exact || explicit_specs.get(key).is_some_and(|s| spec_pins_exact(s));
             let new_spec = rewrite_specifier(&original, &real_name, &resolved, exact_pin);
             if new_spec == original {
                 continue;
@@ -1245,7 +1260,11 @@ async fn run_inner(
                 .get_mut(resolve_importer.as_str())
                 .into_iter()
                 .flatten()
-                .filter(|dep| dep.name == *key && dep.specifier.as_ref() == resolved_with(key))
+                .filter(|dep| {
+                    dep.name == *key
+                        && !overridden.contains(key)
+                        && dep.specifier.as_ref() == resolved_with(key)
+                })
             {
                 dep.specifier = Some(new_spec.clone());
             }
@@ -2653,12 +2672,13 @@ fn unbind_peers_on_unlocked(
 /// dropped to that exact locked version in `manifest`, so re-resolving the
 /// member cannot move it. Returns `(name, original spec)` for every pin. Only
 /// plain semver ranges that still admit the locked version are pinned;
-/// aliases and protocol specs are left alone.
+/// aliases, protocol specs and what an override decides are left alone.
 fn pin_unlocked_direct_deps(
     existing: &aube_lockfile::LockfileGraph,
     filtered: &aube_lockfile::LockfileGraph,
     importer: &str,
     manifest: &mut aube_manifest::PackageJson,
+    overridden: impl Fn(&str, &str) -> bool,
 ) -> Vec<(String, String)> {
     let mut pins = Vec::new();
     for dep in existing.importers.get(importer).into_iter().flatten() {
@@ -2683,7 +2703,7 @@ fn pin_unlocked_direct_deps(
                 .ok()
                 .zip(node_semver::Version::parse(&locked.version).ok())
                 .is_some_and(|(range, version)| range.satisfies_node(&version));
-            if still_in_range && locked.alias_of.is_none() {
+            if still_in_range && locked.alias_of.is_none() && !overridden(&dep.name, spec) {
                 pins.push((
                     dep.name.clone(),
                     std::mem::replace(spec, locked.version.clone()),

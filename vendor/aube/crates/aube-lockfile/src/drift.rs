@@ -929,15 +929,16 @@ impl LockfileGraph {
             let overridden = selections.iter().map(|selection| {
                 selection.pick(&override_rules, name, spec, range, importer.as_slice())
             });
-            // A pnpm that matches a `catalog:` reference by its text keeps one
-            // that a later pnpm overrides by the catalog's range.
-            if aube_util::pkg::is_catalog_spec(spec)
-                && matches!(kind, Some(LockfileKind::Aube | LockfileKind::Pnpm))
+            // A lockfile written under another selection may keep a declaration
+            // that every way this project selects one replaces or removes.
+            if matches!(kind, Some(LockfileKind::Aube | LockfileKind::Pnpm))
                 && resolved.contains_key(name.as_str())
                 && lockfile_specs_by_section.get(&(name.as_str(), section)) == Some(&spec)
-                && overridden
-                    .clone()
-                    .all(|value| value.is_some_and(|value| value != spec))
+                && overridden.clone().all(|value| {
+                    value.is_some_and(|value| {
+                        !aube_util::overrides::records_override(spec, value, importer_path)
+                    })
+                })
             {
                 return DriftStatus::Stale {
                     reason: format!(
@@ -2493,6 +2494,14 @@ mod drift_tests {
             DriftStatus::Fresh
         );
         assert!(stale(drift(&chain, "6.3.2", "^7.0.0", &no_catalogs)));
+        // Nor does a declaration that every pnpm removes stay. One taking the
+        // bare rule, declared last, keeps this one.
+        let gone = [("semver@^7", "-"), ("semver", "^7.0.0")];
+        assert!(stale(drift(&gone[..1], "^7.0.0", "^7.0.0", &no_catalogs)));
+        assert_eq!(
+            drift(&gone, "^7.0.0", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
         // pnpm applies `test>semver` to the project `test`.
         let scoped = [("semver", "6.3.1"), ("test>semver", "7.7.0")];
         assert_eq!(

@@ -12,7 +12,7 @@ use crate::{
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_registry::VersionMetadata;
-use aube_util::overrides::OverrideMap;
+use aube_util::overrides::{OverrideMap, OverrideSelection};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -133,6 +133,33 @@ impl Resolver {
             && !is_non_registry_specifier(range)
             && !self.overrides.contains_key(name)
             && !workspace_hit
+    }
+
+    /// What an override's `parent>child` takes the project at `path` to be. To
+    /// npm only a workspace member is one, not the root project.
+    fn importer_ident(&self, path: &str, manifest: &PackageJson) -> Option<(String, String)> {
+        if path == "." && self.override_selection == OverrideSelection::NPM {
+            return None;
+        }
+        let version = manifest.version.clone().unwrap_or_default();
+        Some((manifest.name.clone()?, version))
+    }
+
+    /// Whether an override decides `name`, for which the project at `path` asks
+    /// for `spec`.
+    pub fn override_decides(
+        &self,
+        path: &str,
+        manifest: &PackageJson,
+        name: &str,
+        spec: &str,
+    ) -> bool {
+        let catalog = self.resolve_catalog_spec(name, spec).ok().flatten();
+        let range = catalog.as_ref().map_or(spec, |(_, range)| range);
+        let importer = self.importer_ident(path, manifest);
+        self.override_selection
+            .pick(&self.override_rules, name, spec, range, importer.as_slice())
+            .is_some()
     }
 
     /// The overrides a lockfile records: pnpm stores catalog-expanded values in
