@@ -91,6 +91,7 @@ const UNSANDBOXED: Record<string, string> = {
   "tests/docker-smoke/run.sh": "every install runs inside a container it starts",
   "tests/launcher/make-fixture.sh": "writes a fixture tree and a fake native under its destination; starts no tool",
   "tests/launcher/run-launcher-matrix.sh": "the markers are `nubx` in result labels; it runs the launcher against its own fixture tree",
+  "tests/lib/side-nodes.sh": "unpacks Node archives into the directory it is given, and runs only `node --version`",
   "tests/pnp/docker-matrix.sh": "every install runs inside a container it starts",
   "tests/registry/start.bash": "starts Verdaccio from tests/registry/node_modules with the repo's config and storage; its curl calls probe localhost",
   "tests/vm/tart-vm.sh": "its one marker is a curl in a probe script that runs inside the guest VM",
