@@ -2689,7 +2689,7 @@ function wrapChildProcessCompileCache(cp) {
 function coverageActiveInProcess() {
   if (process.env.NODE_V8_COVERAGE) return true;
   // By name, so `--experimental_test_coverage` and `=1` count. Node refuses the
-  // switch in NODE_OPTIONS, which carries Nub's own `--test-coverage-exclude`.
+  // switch in NODE_OPTIONS.
   const hasCovFlag = (a) => {
     if (typeof a !== "string") return false;
     const name = optionName(a);
@@ -3872,3 +3872,4 @@ module.exports = {
   importUserPreloadChain,
   loadCoreAsCommonJs,
 };
+//# sourceURL=nub-runtime/preload-common.cjs
