@@ -2646,7 +2646,7 @@ fn apply_engine_config_policy() -> ConfigSurface {
         // Read only when resolving a package, never by the lockfile checksum, so
         // refreshing the dataset cannot drift an existing lockfile. Gated with
         // the vendored catalogs by the one `ignoreCompatibilityDb` escape hatch.
-        c.bundled_package_extensions = Some(compat_db::bundled_package_extensions().clone());
+        c.bundled_package_extensions = Some(compat_db::bundled_package_extensions);
     });
     CONFIG_POLICY_APPLIED.store(true, std::sync::atomic::Ordering::Release);
     surface
