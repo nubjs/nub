@@ -3069,7 +3069,8 @@ fn a_yarn_1_member_that_sets_only_nohoist_is_still_a_member() {
 
 /// pnpm clones the address its lockfile records. Of a repository only SSH
 /// reaches, pnpm 11 records the SSH address and pnpm 12 the HTTPS one, however the
-/// project spells it, and pnpm 12 refuses the marker of a host's archive on a clone.
+/// project spells it. Both keep a login the project declares. pnpm 12 refuses the
+/// marker of a host's archive on a clone.
 #[test]
 fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
     let registry = Registry::start(&[]);
@@ -3085,7 +3086,8 @@ fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
         format!(
             "[user]\n name = t\n email = t@example.com\n\
              [url \"file:///{served}/acme/\"]\n insteadOf = ssh://git@github.com/acme/\n\
-             [url \"file:///{served}/unreachable/\"]\n insteadOf = https://github.com/acme/\n"
+             [url \"file:///{served}/unreachable/\"]\n insteadOf = https://github.com/acme/\n \
+             insteadOf = https://me:token@github.com/acme/\n"
         ),
     )
     .unwrap();
@@ -3113,14 +3115,17 @@ fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
         "pnpm-workspace.yaml",
         &format!("fetchRetries: 0\nhttpsProxy: {}\n", registry.url),
     );
-    let (https, ssh) = (
+    let (https, ssh, login) = (
         "https://github.com/acme/leaf.git",
         "ssh://git@github.com/acme/leaf.git",
+        "https://me:token@github.com/acme/leaf.git",
     );
     for (pnpm, declared, address) in [
         ("11.29.1", "github:acme/leaf", ssh),
         ("12.30.1", "github:acme/leaf", https),
         ("12.30.1", "git+ssh://git@github.com/acme/leaf.git", https),
+        ("11.29.1", login, login),
+        ("12.30.1", login, login),
     ] {
         project.write(
             "package.json",
