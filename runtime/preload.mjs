@@ -211,3 +211,4 @@ await common.importUserPreloadChain();
 // `--import` token can still follow; `claimServeEntry` detected that case up front,
 // and the pass then waits for the loader worker to announce the entry's load.)
 common.installServeEntry();
+//# sourceURL=nub-runtime/preload.mjs

@@ -3,3 +3,4 @@
 import { arm } from "./loader-entry.mjs";
 
 arm({ esm: true, cjs: true });
+//# sourceURL=nub-runtime/loader-register.mjs

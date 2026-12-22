@@ -142,3 +142,4 @@ export function installNavigatorShim() {
 // floor below getBuiltinModule the compat entry calls setBootstrapCreateRequire(...)
 // + installNavigatorShim() explicitly (mirroring worker-polyfill's wiring).
 if (typeof process.getBuiltinModule === "function") installNavigatorShim();
+//# sourceURL=nub-runtime/navigator-shim.mjs

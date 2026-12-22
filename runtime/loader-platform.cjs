@@ -121,3 +121,4 @@ function ensureAddonEnv(requireFromPackage) {
 }
 
 module.exports = { PLATFORMS, isMusl, platformKey, resolveAddonPath, ensureAddonEnv };
+//# sourceURL=nub-runtime/loader-platform.cjs

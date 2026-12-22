@@ -30,3 +30,4 @@ import * as core from "./transform-core.mjs";
 const { makeAsyncHooks } = createRequire(import.meta.url)("./async-hooks.cjs");
 
 export const { initialize, resolve, load } = makeAsyncHooks(core);
+//# sourceURL=nub-runtime/preload-async-hooks.mjs

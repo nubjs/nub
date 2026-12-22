@@ -90,3 +90,4 @@ function pnpResolveEsm(api, specifier, context, suffixed = null) {
 }
 
 module.exports = { pnpResolveEsm, cwdIssuer };
+//# sourceURL=nub-runtime/pnp-util.cjs

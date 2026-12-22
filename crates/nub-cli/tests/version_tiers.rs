@@ -1313,6 +1313,33 @@ fn cjs_preload_runs_once_after_hooks_on_both_tiers() {
     }
 }
 
+/// `NODE_OPTIONS` reaches every process below, so a Node older than the one nub runs has to
+/// start with what nub puts there: an Electron that embeds one, or a path a tool was given.
+/// Node aborts on a flag it does not know (exit 9).
+#[test]
+fn an_older_node_started_by_path_takes_nubs_node_options() {
+    let (outer, inner) = ((24, 4, 0), (20, 11, 0));
+    let Some(inner_dir) = find_node_bin_dir(inner) else {
+        eprintln!("skipping: Node 20.11.0 is not installed");
+        return;
+    };
+    let node = inner_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+    let start = format!(
+        "process.exitCode = require('node:child_process')\
+         .spawnSync({node:?}, ['-e', 'process.exit(7)'], {{ stdio: 'inherit' }}).status"
+    );
+    let Some((_, stderr, code)) = run_nub_args_against_node(
+        outer,
+        "vanilla-ts",
+        &["-e", &start],
+        Duration::from_secs(30),
+    ) else {
+        eprintln!("skipping: Node 24.4.0 is not installed");
+        return;
+    };
+    assert_eq!(code, Some(7), "the older Node did not start: {stderr}");
+}
+
 /// A configured ESM preload whose top-level `await` crosses an event-loop turn
 /// still finishes before the entry starts, on both tiers.
 ///

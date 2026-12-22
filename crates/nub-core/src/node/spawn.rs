@@ -1122,29 +1122,6 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // script path. PnP's install-before-preload ordering is preserved by the
         // NODE_OPTIONS token order (PnP token pushed before the preload token below).
 
-        // Coverage-exclude nub's own runtime (R9). When the user runs the test
-        // runner under `--experimental-test-coverage`, Node instruments every
-        // module it loads — including nub's preloaded runtime/*.mjs — and folds
-        // them into the user's coverage report, tanking the aggregate (a 100% TS
-        // fixture drops to ~55%) and adding phantom rows. Node accepts MULTIPLE
-        // `--test-coverage-exclude=<glob>` flags, so we add one more keyed to the
-        // ABSOLUTE nub runtime dir (the directory holding the preload injected via
-        // NODE_OPTIONS below) — never a broad `**/runtime/**`, which would also
-        // exclude a user's own `runtime/` source. This flag is safe to pass on argv
-        // even though it also rides NODE_OPTIONS: it is repeatable, so a merged
-        // duplicate is two independent exclude tokens (a harmless re-exclude), not a
-        // space-joined single value like the preload/PnP `--require` above.
-        if flags::test_coverage_exclude_supported(&config.node.version) {
-            for glob in coverage_exclude_globs(
-                &config.node.version,
-                node_args,
-                node_options.as_deref(),
-                preload.as_deref(),
-            ) {
-                cmd.arg(glob);
-            }
-        }
-
         // Compile-cache pollution fix (R8). When the user sets NODE_COMPILE_CACHE
         // (or NODE_OPTIONS carries --use-compile-cache), Node enables the V8 code
         // cache AT BOOTSTRAP — *before* the user entry — so every module nub's
@@ -1169,8 +1146,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // so under `--experimental-test-coverage` / NODE_V8_COVERAGE the line/branch
         // percentages inflate and ranges collapse vs plain node — silently. So when
         // THIS nub invocation is itself collecting coverage (flag in argv/NODE_OPTIONS,
-        // or NODE_V8_COVERAGE in env — same signal coverage_exclude_glob keys on, plus
-        // the env var), set up NO compile cache at all: no default dir, and don't honor
+        // or NODE_V8_COVERAGE in env), set up NO compile cache at all: no default dir, and don't honor
         // a user-set one for this run either (coverage precision wins over their cache;
         // it's a single coverage run). The complementary case — a coverage child that
         // nub's OWN spawn path never sees because the user's test code spawns it
@@ -1253,24 +1229,11 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // here, nor is `--disable-warning=ExperimentalWarning` (floor 20.11), nor
         // `--experimental-webstorage` (floor 22.4); they ride argv, and only argv.
         //
-        // ONE DELIBERATE EXCEPTION REMAINS: `--test-coverage-exclude` (floor 22.5),
-        // pushed just below as a single token carrying nub's own runtime glob — and
-        // deliberately not Node's default test-file pattern, which rides argv instead
-        // (see that site). It breaks the rule knowingly — a descendant below 22.5
-        // aborts on it — because it is the only token here that MUST share a channel
-        // with the preload: a coverage grandchild nub never spawns inherits the preload
-        // through this string alone, so an exclude on argv would not reach it and nub's
-        // own runtime would be instrumented into the user's report. See its own comment
-        // for the full argument.
+        // No exception, `--test-coverage-exclude` (floor 22.5) included: it used to ride
+        // here to keep nub's runtime out of a coverage report, and a host on 22.5+ could
+        // then not run Electron 34 or older (Node 20.18). The runtime files now stay out
+        // by their `//# sourceURL` names, which take no flag at all.
         //
-        // KEPT ON PURPOSE (the maintainer, 2026-08-28), asked and answered when the
-        // webstorage flag was moved off this channel. The known, accepted cost is that
-        // a host on Node 22.5+ still cannot run Electron 34 or older (embedded Node
-        // 20.18.1), which dies exit 9 on this token. The alternatives were to gate the
-        // push on `coverage_active_for_cache` — already computed above, and it would
-        // spare every non-coverage run — or to move it to argv like the rest; both were
-        // declined in favour of keeping coverage reports clean unconditionally. So this
-        // is a settled trade, not an oversight: do NOT "fix" it silently.
         // NODE_OPTIONS is inherited by the whole subtree, and nub's set is matched to
         // the version of the Node it resolved, so
         // any descendant on an OLDER Node aborts at startup — Node rejects an unknown
@@ -1327,54 +1290,6 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
                 .iter()
                 .map(|opt| node_option_token(opt)),
         );
-        // Coverage-exclude nub's own runtime (R9) — via NODE_OPTIONS, not just argv.
-        // The CLI-arg form at the `cmd.arg(glob)` site above only reaches the DIRECT
-        // child nub spawns. But the test-runner coverage fixtures spawn the actual
-        // coverage child via `process.execPath` (their own `spawnSync`), which nub
-        // never sees: that grandchild inherits nub's preload ONLY through NODE_OPTIONS
-        // (carrying `--require=runtime/preload.cjs`), so without the exclude flag ALSO
-        // in NODE_OPTIONS, nub's runtime modules get instrumented into the user's
-        // coverage report — phantom rows + a skewed `all files` aggregate.
-        //
-        // It is NOT gated on `coverage_active`: the parent nub can't observe that the
-        // grandchild will enable coverage (the flag lives in the fixture's own argv),
-        // so we inject the exclude whenever a preload is present AND the target Node
-        // actually has the flag. Node >= 22.5 accepts `--test-coverage-exclude` in
-        // NODE_OPTIONS and treats it as a harmless no-op when coverage is off; below
-        // 22.5 the flag does not exist and is REJECTED in NODE_OPTIONS ("not allowed
-        // in NODE_OPTIONS"), aborting every nub invocation before it runs a line — so
-        // it must be version-gated exactly like --disable-warning / webstorage.
-        if flags::test_coverage_exclude_supported(&config.node.version)
-            && let Some(ref p) = preload
-            && let Some(runtime_dir) = Path::new(p).parent()
-        {
-            // Quote the glob value: the runtime dir can sit under a spacey
-            // install path (Windows `Program Files`, macOS `Application
-            // Support`); an unquoted space would split the flag and either
-            // abort ("not allowed in NODE_OPTIONS" on the fragment) or
-            // silently drop the exclude.
-            node_opts_parts.push(format!(
-                "--test-coverage-exclude={}",
-                node_options_token(&format!("{}/**", runtime_dir.display()))
-            ));
-            // Deliberately WITHOUT Node's default test-file pattern beside it, even
-            // though this exclude is what turns that default off in a grandchild.
-            // Node applies the default only when its exclude list is EMPTY, and a file
-            // is skipped when ANY listed glob matches it (its matchers are built with
-            // `nonegate`, so `!` is literal, not a negation). A grandchild that passes
-            // its own exclude therefore cannot escape a default carried here: its
-            // own pattern is OR-ed on top of one it never sees. Measured on 26.7 with
-            // Node's `--test-coverage-exclude=!test/**` snapshot tests: the default
-            // matched every file (a Node checkout keeps its fixtures under `test/`,
-            // which the pattern's `test/**/*` alternative covers; elsewhere the
-            // source rows would survive) and the literal `!test/**` matched nothing,
-            // so the report was EMPTY. A grandchild that passes no exclude loses the
-            // default instead (test files appear in its report) — the smaller
-            // divergence, and the one shipped before the argv site learned to
-            // restate it. Only a runtime path Node skips on its own (a
-            // `/node_modules/` segment) would remove the exclude, and with it this
-            // trade.
-        }
         // Web Storage is deliberately NOT pushed here. Its 22.4 floor is above nub's
         // 18.19 support floor, so on this inherited channel it aborted any descendant
         // older than 22.4 — it rides argv instead, at the site below. A child `node`
@@ -2278,12 +2193,9 @@ pub fn compute_augmentation_env(
     // and `strip_unsupported_node_options` rather than by taking the flag off this
     // channel; taking it off is what finally removed the class.
     //
-    // The invariant to preserve: a token belongs here ONLY if its floor is at or below
-    // nub's 18.19 support floor. Anything version-gated goes on argv. This function
-    // now satisfies it with no exceptions — note that is STRICTER than `spawn_node`'s
-    // NODE_OPTIONS, which deliberately keeps `--test-coverage-exclude` (floor 22.5)
-    // because that token has to share a channel with the preload. Do not assume the
-    // two sets match.
+    // The invariant to preserve, here and in `spawn_node`'s NODE_OPTIONS: a token belongs
+    // here ONLY if its floor is at or below nub's 18.19 support floor. Anything
+    // version-gated goes on argv.
     //
     // WHY NOT THE FEATURE FLAGS. `NODE_OPTIONS` is inherited by the ENTIRE process
     // subtree, and nub's flag set is matched to the version of the Node it resolved
@@ -3197,156 +3109,21 @@ pub fn force_async_tier_env<'a>(
         .then_some((FORCE_ASYNC_TIER_ENV, "1"))
 }
 
-/// Whether Node's test-runner coverage is active for this invocation — i.e. the
-/// user passed `--experimental-test-coverage` directly in argv or via NODE_OPTIONS.
-/// (`nub` has no separate coverage verb; coverage is engaged solely by that flag,
-/// so detecting it in either channel is the complete trigger.)
-fn coverage_active(user_args: &[String], node_options: Option<&str>) -> bool {
-    let inherited = node_options.map(split_node_options).unwrap_or_default();
-    option_enabled(
-        inherited.iter().chain(user_args),
-        "--experimental-test-coverage",
-    )
-}
-
-/// Whether V8 coverage is active for the compile-cache gate — the same
-/// `--experimental-test-coverage` signal `coverage_active` keys on (argv +
-/// NODE_OPTIONS), PLUS a non-empty `NODE_V8_COVERAGE` env. The extra env check is
-/// what `coverage_active` (used only for the R9 exclude-glob, which is itself
-/// keyed to the coverage *flag*) doesn't need but the cache gate does: a user can
-/// engage coverage purely through `NODE_V8_COVERAGE=<dir>` with no flag, and a warm
-/// compile cache corrupts that path's ranges just the same. A user-set
-/// NODE_COMPILE_CACHE is intentionally NOT consulted here — see the call site for
+/// Whether this run collects V8 coverage, for the compile-cache gate: the user passed
+/// `--experimental-test-coverage` on argv or in NODE_OPTIONS, or set `NODE_V8_COVERAGE`,
+/// which engages it with no flag. A warm compile cache corrupts the ranges either way. A
+/// user-set NODE_COMPILE_CACHE is intentionally NOT consulted here — see the call site for
 /// why a coverage run overrides even an explicit cache dir.
 fn coverage_active_for_cache(
     user_args: &[String],
     node_options: Option<&str>,
     node_v8_coverage: Option<&str>,
 ) -> bool {
-    coverage_active(user_args, node_options) || node_v8_coverage.is_some_and(|v| !v.is_empty())
-}
-
-/// Node's own default coverage exclusion, which it applies ONLY when no
-/// `--test-coverage-exclude` is set at all: `kDefaultPattern` in
-/// `lib/internal/test_runner/utils.js`, reached by the
-/// `coverageExcludeGlobs.length === 0` fallback in `parseCommandLine`. nub's
-/// runtime exclude below is itself a `--test-coverage-exclude`, so injecting it
-/// silently switches that default OFF and folds the user's own `*.test.js` back
-/// into their report. Where the target Node HAS that default — 23.5.0 and up, see
-/// `should_restate_default_coverage_exclude` — the argv site re-states the default
-/// beside the runtime exclude, so the union is Node's default behavior plus nub's
-/// runtime exclusion. The NODE_OPTIONS site deliberately does not (see the comment
-/// there). Below 23.5 Node applies no default at all, and the runtime exclude goes
-/// out alone.
-///
-/// The TypeScript extensions are stated unconditionally where Node appends them
-/// only under `--strip-types` (default-on since 22.18 / 23.6). nub transpiles TS
-/// on every supported Node regardless of that flag, so under nub a `*.test.ts` is
-/// a test file on the whole supported band, not just where stock Node could have
-/// loaded one.
-const NODE_DEFAULT_COVERAGE_EXCLUDE: &str =
-    "**/{test,test/**/*,test-*,*[._-]test}.{js,mjs,cjs,ts,mts,cts}";
-
-/// Whether the USER asked for a specific coverage exclusion, on argv or through an
-/// inherited NODE_OPTIONS. Node drops its default pattern the moment any exclude is
-/// present, so nub must drop it too — re-adding it would hide files the user asked
-/// to see. An ancestor nub's NODE_OPTIONS carries ITS runtime exclude (the same
-/// `<runtime dir>/**` glob this process would inject, `own_runtime_glob`), and
-/// that token is nub's, not the user's. It reaches here when the ancestor's
-/// preload token no longer matches ours byte-for-byte — re-quoted in transit by a
-/// tool that re-emits NODE_OPTIONS, or a different tier's preload — so the raw
-/// `contains` re-entrancy check misses and this process injects again; without
-/// the subtraction the default would be dropped and the report would list the
-/// test files. (An exact match is re-entrant and injects nothing at all.)
-///
-/// The comparison is on the token's VALUE after `split_node_options`, not on the
-/// raw string: an inherited token is re-emitted through `node_options_token` as
-/// a whole (see `split_inherited_preloads`), which moves a spacey path's quotes
-/// from the value to the front of the token, and tools such as Next.js re-parse
-/// and re-emit NODE_OPTIONS in their own quoting.
-///
-/// KNOWN LIMIT: the runtime exclude of a DIFFERENT nub install upstream (another
-/// version, another cache dir) names a directory this process does not own, so
-/// it counts as a user exclude here and the default is not restated. And a
-/// grandchild spawned by absolute `process.execPath` never passes through nub at
-/// all, so nothing here can see its argv; see the NODE_OPTIONS site for what that
-/// grandchild gets and why.
-fn user_supplied_coverage_exclude(
-    user_args: &[String],
-    node_options: Option<&str>,
-    own_runtime_glob: Option<&str>,
-) -> bool {
-    let is_exclude = |token: &str| option_name(token) == "--test-coverage-exclude";
-    let is_own = |token: &str| {
-        own_runtime_glob.is_some_and(|glob| {
-            token
-                .strip_prefix("--test-coverage-exclude=")
-                .is_some_and(|value| value == glob)
-        })
-    };
-    user_args.iter().any(|arg| is_exclude(arg))
-        || node_options.is_some_and(|opts| {
-            split_node_options(opts)
-                .iter()
-                .any(|token| is_exclude(token) && !is_own(token))
-        })
-}
-
-/// The `--test-coverage-exclude=<glob>` flags nub injects on argv when coverage is
-/// active — nub's own preloaded runtime modules (R9), plus Node's default test-file
-/// pattern that injecting them would otherwise disable. Empty when coverage isn't
-/// active or the runtime dir can't be resolved. The runtime glob is keyed to the
-/// ABSOLUTE directory holding the injected preload — the same dir `find_preload`
-/// returns the preload from — so it can never accidentally match a user's own
-/// `runtime/` directory the way a relative `**/runtime/**` would.
-///
-/// HONESTY CAVEAT: passing ANY `--test-coverage-exclude` perturbs Node's branch
-/// baseline slightly — Node computes the total branch count over the set of files
-/// it decides to report, so excluding files shifts the `all files` branch %
-/// denominator a hair. This is a stock-Node quirk of `--test-coverage-exclude`,
-/// NOT something nub introduces; a future reader comparing nub's aggregate to a
-/// hand-computed one should not be surprised by a fractional branch-% difference.
-fn coverage_exclude_globs(
-    node_version: &NodeVersion,
-    user_args: &[String],
-    node_options: Option<&str>,
-    preload: Option<&str>,
-) -> Vec<String> {
-    if !coverage_active(user_args, node_options) {
-        return Vec::new();
-    }
-    let Some(runtime_dir) = preload.map(Path::new).and_then(Path::parent) else {
-        return Vec::new();
-    };
-    let runtime_glob = format!("{}/**", runtime_dir.display());
-    let mut globs = vec![format!("--test-coverage-exclude={runtime_glob}")];
-    if should_restate_default_coverage_exclude(
-        node_version,
-        user_args,
-        node_options,
-        Some(&runtime_glob),
-    ) {
-        globs.push(format!(
-            "--test-coverage-exclude={NODE_DEFAULT_COVERAGE_EXCLUDE}"
-        ));
-    }
-    globs
-}
-
-/// Whether nub must re-state Node's default coverage exclusion beside the runtime
-/// exclude it is about to inject. Both conditions are load-bearing and neither
-/// implies the other: the host Node must HAVE that default (23.5+, a strictly
-/// higher floor than the flag's own 22.5 — see
-/// `flags::test_coverage_default_exclusion_applied`), and the user must not have
-/// supplied an exclude of their own, which turns the default off for stock node too.
-fn should_restate_default_coverage_exclude(
-    node_version: &NodeVersion,
-    user_args: &[String],
-    node_options: Option<&str>,
-    own_runtime_glob: Option<&str>,
-) -> bool {
-    flags::test_coverage_default_exclusion_applied(node_version)
-        && !user_supplied_coverage_exclude(user_args, node_options, own_runtime_glob)
+    let inherited = node_options.map(split_node_options).unwrap_or_default();
+    option_enabled(
+        inherited.iter().chain(user_args),
+        "--experimental-test-coverage",
+    ) || node_v8_coverage.is_some_and(|v| !v.is_empty())
 }
 
 /// True when `node_options` already carries OUR specific preload path — i.e. a
@@ -3584,9 +3361,8 @@ impl PreloadInjection {
 /// escaped; anything else is returned bare, which tokenizes identically while
 /// keeping NODE_OPTIONS readable and argv-like.
 ///
-/// Use this for EVERY value-bearing flag nub writes into NODE_OPTIONS
-/// (`--test-coverage-exclude=`, the preload `--require=`/`--import=` token,
-/// PnP `--require=`).
+/// Use this for EVERY value-bearing flag nub writes into NODE_OPTIONS (the preload
+/// `--require=`/`--import=` token, PnP `--require=`).
 pub fn node_options_token(value: &str) -> String {
     if value.is_empty() || value.chars().any(char::is_whitespace) || value.contains('"') {
         let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
@@ -6780,103 +6556,6 @@ mod tests {
     }
 
     #[test]
-    fn coverage_exclude_targets_absolute_runtime_dir_only_when_coverage_active() {
-        let preload = "/opt/nub/runtime/preload.mjs";
-        let runtime = "--test-coverage-exclude=/opt/nub/runtime/**";
-        let default = format!("--test-coverage-exclude={NODE_DEFAULT_COVERAGE_EXCLUDE}");
-        // 26.7 has Node's own default exclusion; 22.15 has the FLAG but no default.
-        let modern = NodeVersion::new(26, 7, 0);
-        let no_default = NodeVersion::new(22, 15, 0);
-
-        // No coverage flag anywhere → no exclude injected.
-        assert!(coverage_exclude_globs(&modern, &[], None, Some(preload)).is_empty());
-
-        // Coverage via argv → exclude keyed to the ABSOLUTE runtime dir (the
-        // preload's parent), with a trailing `/**` — not a broad `**/runtime/**` —
-        // PLUS Node's default test-file pattern, which the runtime exclude would
-        // otherwise disable.
-        let argv = vec![
-            "--test".to_string(),
-            "--experimental-test-coverage".to_string(),
-        ];
-        assert_eq!(
-            coverage_exclude_globs(&modern, &argv, None, Some(preload)),
-            vec![runtime.to_string(), default.clone()],
-        );
-
-        // Coverage via NODE_OPTIONS is detected the same way.
-        assert_eq!(
-            coverage_exclude_globs(
-                &modern,
-                &[],
-                Some("--experimental-test-coverage"),
-                Some(preload)
-            ),
-            vec![runtime.to_string(), default.clone()],
-        );
-
-        // On a Node with no default exclusion of its own, re-stating the pattern
-        // would EXCLUDE test files stock node reports — the parity break in the
-        // opposite direction. Only the runtime exclude goes out there.
-        assert_eq!(
-            coverage_exclude_globs(&no_default, &argv, None, Some(preload)),
-            vec![runtime.to_string()],
-        );
-
-        // A user exclude turns Node's default off for stock node too, so nub must
-        // not re-add it — on either channel.
-        let mut user_argv = argv.clone();
-        user_argv.push("--test-coverage-exclude=dist/**".to_string());
-        assert_eq!(
-            coverage_exclude_globs(&modern, &user_argv, None, Some(preload)),
-            vec![runtime.to_string()],
-        );
-        assert_eq!(
-            coverage_exclude_globs(
-                &modern,
-                &argv,
-                Some("--test-coverage-exclude=dist/**"),
-                Some(preload)
-            ),
-            vec![runtime.to_string()],
-        );
-
-        // An ancestor nub's NODE_OPTIONS carries the SAME runtime exclude this
-        // process injects, with no matching preload token beside it (re-quoted in
-        // transit, or a different tier's preload). That token is nub's own, not a
-        // user exclude, so the default is still restated; the quoted form
-        // node_options_token emits for a spacey path counts the same.
-        assert_eq!(
-            coverage_exclude_globs(&modern, &argv, Some(runtime), Some(preload)),
-            vec![runtime.to_string(), default.clone()],
-        );
-        let spacey = "/opt/my nub/runtime/preload.mjs";
-        let spacey_runtime = "--test-coverage-exclude=/opt/my nub/runtime/**";
-        let spacey_opts = format!(
-            "--require=x --test-coverage-exclude={}",
-            node_options_token("/opt/my nub/runtime/**")
-        );
-        assert_eq!(
-            coverage_exclude_globs(&modern, &argv, Some(&spacey_opts), Some(spacey)),
-            vec![spacey_runtime.to_string(), default.clone()],
-        );
-        // …and after an intermediate re-emit that quotes the WHOLE token (the
-        // passthrough in split_inherited_preloads, or a tool re-parsing
-        // NODE_OPTIONS), where the quotes move to the front of the token.
-        let requoted = format!(
-            "--require=x {}",
-            node_options_token("--test-coverage-exclude=/opt/my nub/runtime/**")
-        );
-        assert_eq!(
-            coverage_exclude_globs(&modern, &argv, Some(&requoted), Some(spacey)),
-            vec![spacey_runtime.to_string(), default.clone()],
-        );
-
-        // Coverage active but no resolvable preload → nothing to exclude.
-        assert!(coverage_exclude_globs(&modern, &argv, None, None).is_empty());
-    }
-
-    #[test]
     fn compile_cache_coverage_gate_fires_on_every_coverage_channel() {
         // The compile-cache/coverage gate (Fix 3): nub must set up NO compile cache
         // when this run is collecting V8 coverage, because a warm cache collapses
@@ -6902,10 +6581,7 @@ mod tests {
             Some(r#"--no-warnings "--experimental-test-coverage""#),
             None
         ));
-        // (3) Coverage via NODE_V8_COVERAGE env (no flag anywhere) — the channel
-        //     coverage_active (R9 exclude-glob) does NOT cover, but the cache gate
-        //     must, since `NODE_V8_COVERAGE=<dir> node app.js` collects coverage
-        //     with no flag.
+        // (3) Coverage via NODE_V8_COVERAGE env, which collects it with no flag.
         assert!(coverage_active_for_cache(
             &plain_argv,
             None,

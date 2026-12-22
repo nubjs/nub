@@ -80,3 +80,4 @@ try {
     throw error;
   }
 }
+//# sourceURL=nub-runtime/watch-env-guard.cjs

@@ -5,9 +5,9 @@
 //! Node-version mitigation table. This module no longer carries its own copy of
 //! those bands; it iterates the matrix (`unflag_flags_for`) and reads the
 //! webstorage feature's bands. Edit the matrix, not a parallel table here. The
-//! always-inject flags below (`--enable-source-maps`) and the two version-gated
-//! hygiene injections (`--disable-warning`, `--test-coverage-exclude`) are nub's
-//! own startup hygiene, not user-facing *features*, so they stay local.
+//! always-inject flags below (`--enable-source-maps`) and the version-gated
+//! `--disable-warning` are nub's own startup hygiene, not user-facing *features*, so
+//! they stay local.
 
 use super::feature_matrix::{self, Mitigation};
 use super::spawn::{
@@ -390,44 +390,9 @@ fn user_supplied_localstorage_file(user_argv: &[String], node_options: Option<&s
 
 /// `--test-coverage-exclude=<glob>` landed in Node 22.5.0. Below it the flag does
 /// not exist: as argv it's a "bad option", and in NODE_OPTIONS it's "not allowed in
-/// NODE_OPTIONS" — either way a hard startup abort. nub injects it to keep its own
-/// preloaded runtime/*.mjs out of a user's `--experimental-test-coverage` report,
-/// but that exclude MUST be gated on this floor — otherwise every nub invocation on
-/// 18.19–22.4 dies before running a line (the NODE_OPTIONS form is unconditional).
-/// On the compat tier below 22.5 the exclude is simply skipped: nub's runtime shows
-/// up in the (rare) coverage report — a cosmetic aggregate quirk, vastly better than
-/// refusing to start. Verified against real Node 18.19 / 20.11 / 22.15.
+/// NODE_OPTIONS" — either way a hard startup abort. nub does not inject it, but older
+/// releases put one in NODE_OPTIONS, and a user can.
 const MIN_TEST_COVERAGE_EXCLUDE: NodeVersion = NodeVersion::new(22, 5, 0);
-
-/// Whether the target Node supports `--test-coverage-exclude` (argv or NODE_OPTIONS).
-pub(crate) fn test_coverage_exclude_supported(node_version: &NodeVersion) -> bool {
-    *node_version >= MIN_TEST_COVERAGE_EXCLUDE
-}
-
-/// Node started excluding the user's own test files from an
-/// `--experimental-test-coverage` report by default in **23.5.0** — commit
-/// `ea9a675f56`, "test_runner: exclude test files from coverage by default"
-/// (nodejs/node#56060), which added the `coverageExcludeGlobs.length === 0`
-/// fallback to `kDefaultPattern` in `lib/internal/test_runner/utils.js`.
-///
-/// It was **never backported to 22.x**, so this floor does NOT coincide with
-/// `MIN_TEST_COVERAGE_EXCLUDE` (22.5.0): on 22.5–22.x and 23.0–23.4 the flag
-/// exists while the default exclusion does not. That gap is the whole reason this
-/// is a separate gate. nub pairs Node's default pattern with its own runtime
-/// exclude to stop the exclude from switching that default off — so on a Node that
-/// has no such default, injecting the pattern would EXCLUDE test files stock Node
-/// includes, breaking parity in the opposite direction.
-///
-/// Verified empirically on the logic.js/logic.test.js fixture: 18.19.0, 22.15.0,
-/// 22.16.0, 22.23.1, 22.23.2, 23.0.0, 23.3.0 and 23.4.0 all report the test file;
-/// 23.5.0, 23.6.0, 23.11.0, 24.0.0, 24.17.0, 25.9.0, 26.3.0 and 26.7.0 all exclude
-/// it. 22.23.2 is the newest 22.x published, which is what rules out a backport.
-const MIN_TEST_COVERAGE_DEFAULT_EXCLUSION: NodeVersion = NodeVersion::new(23, 5, 0);
-
-/// Whether the target Node applies its own default test-file coverage exclusion.
-pub(crate) fn test_coverage_default_exclusion_applied(node_version: &NodeVersion) -> bool {
-    *node_version >= MIN_TEST_COVERAGE_DEFAULT_EXCLUSION
-}
 
 /// Compute the flags Nub should inject for the given Node version,
 /// after subtracting any user opt-outs from argv and NODE_OPTIONS.
@@ -453,9 +418,8 @@ pub(crate) fn test_coverage_default_exclusion_applied(node_version: &NodeVersion
 /// | boolean experimental              | `--no-x` argv, nub `+x` argv (after user) | exit 0, disabled (argv last) | also subtracted → not emitted|
 /// | boolean experimental              | `--no-x` in NODE_OPTIONS, nub `+x` in argv| exit 0, **ENABLED** (argv>env: nub OVERRIDES user disable) | **subtracted**: `collect_negations` scans NODE_OPTIONS → `+x` dropped |
 /// | `--enable-source-maps`            | `--no-enable-source-maps` (any channel)   | exit 0; disables when it wins| **subtracted** via `--no-enable-` prefix |
-/// | value-bearing (`--disable-warning`,| user `=<other value>` alongside nub's     | exit 0; repeatable, additive | safe-duplicate: nub adds its own value, never stomps the user's (Node accepts multiple) |
-/// | `--test-coverage-exclude`)        |                                           |                              |                              |
-/// | below-floor flags (18.19)         | `--experimental-webstorage`, `--disable-warning`, `--test-coverage-exclude` | **exit 9 "bad option"** | band-gated OUT (never injected there) |
+/// | value-bearing (`--disable-warning`)| user `=<other value>` alongside nub's     | exit 0; repeatable, additive | safe-duplicate: nub adds its own value, never stomps the user's (Node accepts multiple) |
+/// | below-floor flags (18.19)         | `--experimental-webstorage`, `--disable-warning` | **exit 9 "bad option"** | band-gated OUT (never injected there) |
 ///
 /// (Webstorage's `--experimental-webstorage` stays outside this static set because
 /// argv-bearing callers use [`should_inject_experimental_webstorage`] to respect
@@ -559,11 +523,10 @@ pub fn compute_inject_flags(
 ///     probed `allowedNodeEnvironmentFlags` (see `super::discovery::accepted_env_flags`),
 ///     dropping any flag the running Node rejects. So a single floor per flag
 ///     remains sufficient HERE, with the runtime probe covering removal.
-///   * `--disable-warning` and `--test-coverage-exclude` are nub's own hygiene
-///     injections (not user-facing *features*), so their floors live as consts in
-///     this module; they are reused here rather than duplicated.
+///   * `--disable-warning` and `--test-coverage-exclude` are not in the feature
+///     matrix, so their floors live as consts in this module.
 fn flag_existence_floor(flag: &str) -> Option<NodeVersion> {
-    // nub's own hygiene flags (consts above), not in the feature matrix.
+    // Not in the feature matrix (consts above).
     if flag == "--disable-warning" {
         return Some(MIN_DISABLE_WARNING);
     }
@@ -1242,46 +1205,6 @@ mod tests {
             !should_neutralize_experimental_webstorage_localstorage(&v(25, 0, 0), &[], None),
             "native Web Storage has no injected throwing getter"
         );
-    }
-
-    #[test]
-    fn test_coverage_exclude_gated_to_22_5() {
-        // `--test-coverage-exclude` was added in Node 22.5.0. Below it the flag is
-        // rejected in NODE_OPTIONS ("not allowed in NODE_OPTIONS") — and because nub
-        // injects it UNCONDITIONALLY whenever a preload is present, an ungated inject
-        // aborts EVERY nub invocation on the entire 18.19–22.4 range (the most common
-        // LTS lines). Callers must gate on this; this guards the regression.
-        assert!(!test_coverage_exclude_supported(&v(18, 19, 0)));
-        assert!(!test_coverage_exclude_supported(&v(20, 11, 0)));
-        assert!(!test_coverage_exclude_supported(&v(22, 4, 0)));
-        assert!(test_coverage_exclude_supported(&v(22, 5, 0)));
-        assert!(test_coverage_exclude_supported(&v(22, 15, 0)));
-        assert!(test_coverage_exclude_supported(&v(24, 0, 0)));
-    }
-
-    #[test]
-    fn test_coverage_default_exclusion_gated_to_23_5_and_never_backported_to_22() {
-        // The two coverage gates do NOT share a floor, and treating them as one is
-        // what breaks parity on 22.x: there the flag exists but Node has no default
-        // test-file exclusion, so pairing nub's runtime exclude with Node's default
-        // pattern would hide test files stock Node reports. 22.23.2 is the newest
-        // 22.x published and still has no default — the line never got the backport.
-        assert!(!test_coverage_default_exclusion_applied(&v(18, 19, 0)));
-        assert!(!test_coverage_default_exclusion_applied(&v(22, 15, 0)));
-        assert!(!test_coverage_default_exclusion_applied(&v(22, 23, 2)));
-        assert!(!test_coverage_default_exclusion_applied(&v(23, 4, 0)));
-        assert!(test_coverage_default_exclusion_applied(&v(23, 5, 0)));
-        assert!(test_coverage_default_exclusion_applied(&v(24, 0, 0)));
-        assert!(test_coverage_default_exclusion_applied(&v(26, 7, 0)));
-
-        // The whole band between the two floors has the flag and not the default.
-        for version in [v(22, 5, 0), v(22, 23, 2), v(23, 4, 0)] {
-            assert!(
-                test_coverage_exclude_supported(&version)
-                    && !test_coverage_default_exclusion_applied(&version),
-                "{version:?} must be inside the flag-without-default band"
-            );
-        }
     }
 
     #[test]

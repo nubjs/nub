@@ -337,7 +337,6 @@ const PROBE: &str = r#"console.log(JSON.stringify({
   argv: process.argv.slice(2),
   node: process.versions.node,
   vm: typeof require("vm").SourceTextModule,
-  exclude: process.execArgv.some((a) => a.startsWith("--test-coverage-exclude=")),
   storage: typeof globalThis.sessionStorage,
   runtimeV8: process.env.__NUB_RUNTIME_V8_FLAGS ?? null,
 }));
@@ -375,20 +374,6 @@ fn a_negation_after_the_entry_keeps_nubs_injected_flag() {
 
     let before = probe(&dir, &["--no-experimental-vm-modules", "probe.js"]);
     assert_eq!(before["vm"], "undefined", "{before}");
-}
-
-#[test]
-fn a_coverage_flag_after_the_entry_is_not_a_coverage_run() {
-    let dir = probe_dir("coverage");
-    let after = probe(&dir, &["probe.js", "--experimental-test-coverage"]);
-    assert_eq!(after["exclude"], false, "{after}");
-    assert_eq!(after["argv"][0], "--experimental-test-coverage", "{after}");
-
-    // Nub adds its runtime exclude on argv only where Node has the flag (22.5+).
-    if node_version(&after) >= (22, 5) {
-        let before = probe(&dir, &["--experimental-test-coverage", "probe.js"]);
-        assert_eq!(before["exclude"], true, "{before}");
-    }
 }
 
 #[test]

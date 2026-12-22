@@ -52,3 +52,4 @@ function nubCacheRoot({ env = process.env, platform = process.platform, homedir 
 }
 
 module.exports = { nubCacheRoot };
+//# sourceURL=nub-runtime/cache-root.cjs

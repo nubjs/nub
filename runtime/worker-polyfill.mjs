@@ -838,3 +838,4 @@ if (
 ) {
   installWorkerPolyfill();
 }
+//# sourceURL=nub-runtime/worker-polyfill.mjs

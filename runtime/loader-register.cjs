@@ -42,3 +42,4 @@ function loadCore() {
     return common.loadCoreAsCommonJs(file);
   }
 }
+//# sourceURL=nub-runtime/loader-register.cjs

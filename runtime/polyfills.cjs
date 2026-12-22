@@ -2586,3 +2586,4 @@ function installKeyedPromiseCombinators() {
 }
 
 module.exports = { installSyncPolyfills };
+//# sourceURL=nub-runtime/polyfills.cjs

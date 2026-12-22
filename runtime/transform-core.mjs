@@ -2212,3 +2212,4 @@ export function loadTextImport(url) {
   const text = readTextImport(fileURLToPath(url));
   return { format: "module", source: `export default ${JSON.stringify(text)};\n`, responseURL: url, shortCircuit: true };
 }
+//# sourceURL=nub-runtime/transform-core.mjs

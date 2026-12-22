@@ -48,3 +48,4 @@ if (
     process[WORKERS] = tids().filter((t) => !before.has(t));
   } catch {}
 }
+//# sourceURL=nub-runtime/threadpool-snapshot.cjs

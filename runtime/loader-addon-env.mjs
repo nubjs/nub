@@ -22,3 +22,4 @@ import { createRequire } from "node:module";
 
 const __require = createRequire(import.meta.url);
 __require("./loader-platform.cjs").ensureAddonEnv(__require);
+//# sourceURL=nub-runtime/loader-addon-env.mjs

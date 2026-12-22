@@ -14,3 +14,4 @@ if (threads.isMainThread && process.env.__NUB_GC_STARTUP) {
 if (Array.isArray(injected)) {
   process.execArgv = process.execArgv.filter(arg => !injected.includes(arg));
 }
+//# sourceURL=nub-runtime/gc-startup.cjs

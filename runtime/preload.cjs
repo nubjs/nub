@@ -480,3 +480,4 @@ function installLazyEsmPolyfills() {
     });
   }
 }
+//# sourceURL=nub-runtime/preload.cjs

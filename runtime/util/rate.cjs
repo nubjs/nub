@@ -48,3 +48,4 @@ function resolveUtilRateFacade(specifier, context, enabled) {
 }
 
 module.exports = { installUtilRateShims, resolveUtilRateFacade };
+//# sourceURL=nub-runtime/util/rate.cjs

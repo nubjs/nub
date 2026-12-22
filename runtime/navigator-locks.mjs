@@ -254,3 +254,4 @@ export function installNavigatorLocks() {
 }
 
 installNavigatorLocks();
+//# sourceURL=nub-runtime/navigator-locks.mjs
