@@ -5,6 +5,7 @@ use super::dep_path::{
 use super::format::to_pnpm_yaml;
 use crate::{DepType, Error, LocalSource, LockfileGraph, link_from_importer};
 use aube_manifest::PackageJson;
+use aube_util::overrides::OverrideMap;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1117,7 +1118,7 @@ pub(super) struct WritablePnpmLockfile {
     // serialize through yaml_serde and want byte-for-byte parity with
     // pnpm output (the field is skipped when empty).
     #[serde(skip_serializing_if = "Option::is_none")]
-    overrides: Option<BTreeMap<String, String>>,
+    overrides: Option<OverrideMap>,
     /// pnpm v9's top-level `packageExtensionsChecksum:` — emitted right
     /// after `overrides:` and before `pnpmfileChecksum:` when the
     /// effective config declares any `packageExtensions`. Already

@@ -5,6 +5,7 @@ use crate::{
     DepType, DirectDep, DriftStatus, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
     LockfileKind,
 };
+use aube_util::overrides::OverrideMap;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -140,7 +141,7 @@ fn test_parse_root_specifiers_drive_drift() {
     assert_eq!(
         graph.check_drift_for_kind(
             &manifest,
-            &BTreeMap::new(),
+            &OverrideMap::new(),
             &[],
             &BTreeMap::new(),
             LockfileKind::Npm,
@@ -405,6 +406,43 @@ fn test_write_canonicalizes_hosted_git_resolved_to_sshurl() {
         super::source::npm_resolved_field(&pkg).as_deref(),
         Some(format!("git+https://git.example.com/owner/repo.git#{sha}").as_str())
     );
+}
+
+#[test]
+fn test_git_subpath_survives_the_resolved_field() {
+    // `resolved` is read back through the git spec parser, which decodes
+    // the fragment, so a subdirectory named with `&` must be written
+    // encoded; a plain one keeps pnpm's `path:/` spelling.
+    let sha = "abcdef0123456789abcdef0123456789abcdef01";
+    for (sub, written) in [
+        ("packages/ui", "&path:/packages/ui"),
+        ("packages/ui&examples", "&path=packages/ui%26examples"),
+    ] {
+        let source = LocalSource::Git(GitSource {
+            url: "https://git.example.com/owner/repo.git".to_string(),
+            committish: None,
+            resolved: sha.to_string(),
+            integrity: None,
+            subpath: Some(sub.to_string()),
+        });
+        let pkg = LockedPackage {
+            name: "ui".to_string(),
+            version: "1.0.0".to_string(),
+            dep_path: source.dep_path("ui"),
+            local_source: Some(source),
+            ..Default::default()
+        };
+        let resolved = super::source::npm_resolved_field(&pkg).unwrap();
+        assert!(
+            resolved.ends_with(&format!("#{sha}{written}")),
+            "{resolved}"
+        );
+        let Some(LocalSource::Git(read)) = local_git_source_from_resolved(&resolved) else {
+            panic!("{resolved} did not read back as a git source");
+        };
+        assert_eq!(read.subpath.as_deref(), Some(sub), "{resolved}");
+        assert_eq!(read.resolved, sha);
+    }
 }
 
 // Upstream #857 reclassified github/gitlab/bitbucket-shorthand git deps
@@ -3005,7 +3043,13 @@ fn test_parse_npm_local_dep_target_is_not_a_workspace_member() {
         ),
     ];
     assert_eq!(
-        graph.check_drift_workspace(&members, &BTreeMap::new(), &[], &Default::default(), true),
+        graph.check_drift_workspace(
+            &members,
+            &OverrideMap::new(),
+            &[],
+            &Default::default(),
+            true
+        ),
         DriftStatus::Fresh
     );
 }
@@ -4793,7 +4837,7 @@ fn test_parse_npm_file_directories_inside_the_project_are_importers() {
     );
 
     let root = path.parent().unwrap();
-    let no_overrides = BTreeMap::new();
+    let no_overrides = OverrideMap::new();
     assert_eq!(
         graph.check_drift(&manifest, &no_overrides, &[], &Default::default()),
         DriftStatus::Fresh
@@ -4876,7 +4920,7 @@ fn test_write_byte_identical_to_native_npm_with_file_directory_flags() {
         graph.check_file_link_drift(
             path.parent().unwrap(),
             &manifest,
-            &BTreeMap::new(),
+            &OverrideMap::new(),
             &Default::default(),
             &from_disk,
         ),
@@ -5017,7 +5061,7 @@ fn test_npm_workspace_root_gaining_its_first_dependency_is_drift() {
     let drift = |root: &str| {
         graph.check_drift_workspace_for_kind(
             &members(root),
-            &BTreeMap::new(),
+            &OverrideMap::new(),
             &[],
             &Default::default(),
             true,

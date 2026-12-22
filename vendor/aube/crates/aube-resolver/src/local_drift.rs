@@ -12,6 +12,7 @@ use crate::local_source::{LocalManifest, read_local_manifest, rebase_local};
 use crate::package_ext::apply_package_extensions_to_deps;
 use crate::semver_util::{is_semver_range, strip_alias_prefix, version_satisfies};
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
+use aube_util::overrides::OverrideMap;
 use aube_util::path::normalize_lexical;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -41,7 +42,7 @@ pub struct LocalDependencyContext<'a> {
     pub package_extensions: &'a [PackageExtension],
     /// Override selectors in effect. A dependency one of them targets is not compared, since the
     /// lockfile records the replacement; a changed override is drift of its own.
-    pub overrides: &'a BTreeMap<String, String>,
+    pub overrides: &'a OverrideMap,
     pub ignored_optional: &'a BTreeSet<String>,
     /// Workspace member names, which a plain range may link instead of resolving.
     pub workspace_packages: &'a BTreeSet<String>,

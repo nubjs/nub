@@ -1,3 +1,4 @@
+use crate::source::percent_decode;
 use crate::{
     DepType, DirectDep, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
     RemoteTarballSource,
@@ -268,14 +269,7 @@ pub(super) fn parse_berry_str(
             // after `#`. Rejoin `<protocol>:<body>` into the full URL
             // the linker will hand to `git clone`.
             p if p == "git" || p == "ssh" || p.starts_with("git+") || p.starts_with("ssh+") => {
-                let url = format!("{res_protocol}:{res_body}");
-                Some(LocalSource::Git(GitSource {
-                    url: strip_commit_hash(&url),
-                    committish: None,
-                    resolved: extract_commit_hash(&url).unwrap_or_default(),
-                    integrity: None,
-                    subpath: None,
-                }))
+                Some(git_source_from_url(&format!("{res_protocol}:{res_body}")))
             }
             _ => {
                 if strict {
@@ -447,7 +441,7 @@ pub(super) fn parse_berry_str(
     // npm/pnpm overrides, harmless here); `override_match` handles both
     // bare-name (`@types/node`) and descriptor-keyed (`lru-cache@^10.0.1`)
     // resolution keys.
-    let resolution_rules = crate::override_match::compile(&manifest.overrides_map());
+    let resolution_rules = aube_util::overrides::compile(&manifest.overrides_map());
     // Yarn's own `resolutions`, in declaration order: the first rule that
     // matches wins, and a `parent/name` rule matches a dependency declared
     // by `parent`, which `override_match` has no notion of at this level.
@@ -462,7 +456,8 @@ pub(super) fn parse_berry_str(
     // manifest's or a package's, goes through this.
     let ranges = |from: Option<(&str, &str)>, name: &str, range: &str| -> Vec<String> {
         let semver = range.strip_prefix("npm:").unwrap_or(range);
-        let other_override = crate::override_match::apply(&resolution_rules, name, semver);
+        let other_override =
+            crate::override_match::apply_by_lower_bound(&resolution_rules, name, semver);
         yarn_resolution(&yarn_resolutions, from, name, range)
             .into_iter()
             .chain([range.to_string()])
@@ -1073,23 +1068,6 @@ fn locator_dir(locator: &str) -> Option<String> {
     )
 }
 
-fn percent_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
 /// `path` as written in directory `dir`, relative to the project root, in
 /// the `./…` form a root-level `file:` path takes.
 pub(super) fn rebase_on_workspace(dir: &str, path: &std::path::Path) -> PathBuf {
@@ -1232,11 +1210,21 @@ pub(super) fn strip_hash_fragment(s: &str) -> &str {
     s.split_once('#').map(|(a, _)| a).unwrap_or(s)
 }
 
-/// If the URL has a `#<commit>` suffix, return `<commit>`. Used for
-/// git-over-http berry specs that pin the resolved commit after `#`.
-fn extract_commit_hash(url: &str) -> Option<String> {
-    url.split_once('#')
-        .and_then(|(_, b)| crate::normalize_git_fragment(b))
+/// A git resolution URL as a [`LocalSource::Git`]. The pinned commit and
+/// any subpath come from its `#` fragment through the shared git spec
+/// parser: Yarn writes `#commit=<sha>`, and a lockfile Nub wrote also
+/// carries the subpath its specifier records.
+fn git_source_from_url(url: &str) -> LocalSource {
+    let (resolved, subpath) = url.split_once('#').map_or((None, None), |(_, fragment)| {
+        crate::source::parse_git_fragment(fragment)
+    });
+    LocalSource::Git(GitSource {
+        url: strip_commit_hash(url),
+        committish: None,
+        resolved: resolved.unwrap_or_default(),
+        integrity: None,
+        subpath,
+    })
 }
 
 fn strip_commit_hash(url: &str) -> String {
@@ -1249,13 +1237,7 @@ fn strip_commit_hash(url: &str) -> String {
 /// field and round-trips through `yarn_checksum`.
 fn classify_remote(url: &str) -> Option<LocalSource> {
     if url.ends_with(".git") || url.contains(".git#") {
-        Some(LocalSource::Git(GitSource {
-            url: strip_commit_hash(url),
-            committish: None,
-            resolved: extract_commit_hash(url).unwrap_or_default(),
-            integrity: None,
-            subpath: None,
-        }))
+        Some(git_source_from_url(url))
     } else {
         Some(LocalSource::RemoteTarball(RemoteTarballSource {
             url: strip_commit_hash(url),

@@ -196,7 +196,8 @@ pub(super) async fn import_local_source(
             //      `git clone` over HTTPS (rewritten from the stored
             //      lockfile URL when the host is hosted, so an
             //      `git+ssh://git@github.com/…` lockfile still works
-            //      on a host with no SSH key).
+            //      on a host with no SSH key), then over SSH (so a
+            //      private repo works on a host with only a key).
             //   3. Non-hosted hosts → unchanged: clone whatever URL
             //      the lockfile recorded, preserving SSH-only setups.
             //
@@ -208,10 +209,7 @@ pub(super) async fn import_local_source(
             let resolved = g.resolved.clone();
             let spec = local.specifier();
             let hosted = aube_lockfile::parse_hosted_git(&url);
-            let runtime_url = hosted
-                .as_ref()
-                .map(|h| h.https_url())
-                .unwrap_or_else(|| url.clone());
+            let remotes = aube_lockfile::git_remote_urls(&url);
             let codeload_url = hosted.as_ref().and_then(|h| h.tarball_url(&resolved));
 
             // Cache hit fast path: skip the HTTPS round-trip when the
@@ -275,11 +273,10 @@ pub(super) async fn import_local_source(
             let clone_dir = if let Some(dir) = clone_dir {
                 dir
             } else {
-                let shallow = aube_store::git_host_in_list(&runtime_url, git_shallow_hosts);
-                let url_for_clone = runtime_url.clone();
+                let shallow = aube_store::git_host_in_list(&remotes[0], git_shallow_hosts);
                 let resolved_for_clone = resolved.clone();
                 let (dir, _head_sha) = tokio::task::spawn_blocking(move || {
-                    aube_store::git_shallow_clone(&url_for_clone, &resolved_for_clone, shallow)
+                    aube_store::git_shallow_clone(&remotes, &resolved_for_clone, shallow)
                 })
                 .await
                 .map_err(|e| miette!("git clone task panicked: {e}{chain}"))?

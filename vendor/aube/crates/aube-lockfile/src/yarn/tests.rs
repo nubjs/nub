@@ -2244,6 +2244,41 @@ fn test_parse_berry_applies_root_resolution_to_direct_dep() {
     assert_eq!(dep.dep_path, "@types/node@18.19.130");
 }
 
+/// An npm/pnpm `overrides` key is not yarn's to read, so the yarn
+/// `resolutions` matcher declines it and the reader falls back to the
+/// shared override rules to find the block keyed by the override's value.
+#[test]
+fn berry_finds_a_dependency_under_the_range_an_override_rewrote() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"semver@npm:7.6.0":
+  version: 7.6.0
+  resolution: "semver@npm:7.6.0"
+  checksum: 10c0/abcdef
+  languageName: node
+  linkType: hard
+"#;
+    std::fs::write(tmp.path(), content).unwrap();
+
+    let mut manifest = make_manifest(&[("semver", "^7.0.0")], &[]);
+    manifest.extra.insert(
+        "overrides".to_string(),
+        serde_json::json!({ "semver@^7": "7.6.0" }),
+    );
+
+    let graph = parse(tmp.path(), &manifest).unwrap();
+
+    let root = graph.importers.get(".").unwrap();
+    let dep = root
+        .iter()
+        .find(|d| d.name == "semver")
+        .expect("semver must resolve through the override's range");
+    assert_eq!(dep.dep_path, "semver@7.6.0");
+}
+
 /// A root `resolutions` pin rewrites a TRANSITIVE descriptor's block key
 /// too, not just a direct dep's: `resolutions: {"picomatch@^2.3.1":
 /// "2.3.2"}` makes yarn key the block `picomatch@npm:2.3.2`, while
@@ -2692,15 +2727,27 @@ fn test_parse_berry_http_and_git_protocols() {
   resolution: "ssh-git-pkg@git+ssh://git@github.com/user/other.git#deadbeef"
   languageName: node
   linkType: hard
+
+"ui-pkg@https://github.com/user/mono.git#abcdef0123456789abcdef0123456789abcdef01&path=packages/ui%26examples":
+  version: 4.0.0
+  resolution: "ui-pkg@https://github.com/user/mono.git#abcdef0123456789abcdef0123456789abcdef01&path=packages/ui%26examples"
+  languageName: node
+  linkType: hard
+
+"core-pkg@git+ssh://git@github.com/user/mono.git#deadbeef&path:/packages/core":
+  version: 5.0.0
+  resolution: "core-pkg@git+ssh://git@github.com/user/mono.git#deadbeef&path:/packages/core"
+  languageName: node
+  linkType: hard
 "#;
     std::fs::write(tmp.path(), content).unwrap();
     let manifest = make_manifest(&[], &[]);
     let graph = parse(tmp.path(), &manifest).unwrap();
 
-    // All three packages should be present — none silently
+    // Every package should be present — none silently
     // skipped as "unrecognized protocol". The `.values()` scan
     // below asserts the `LocalSource` shape for each.
-    assert_eq!(graph.packages.len(), 3);
+    assert_eq!(graph.packages.len(), 5);
     let by_name: BTreeMap<&str, &LockedPackage> = graph
         .packages
         .values()
@@ -2725,6 +2772,30 @@ fn test_parse_berry_http_and_git_protocols() {
     // `git+ssh:` prefix → git source.
     let ssh = by_name["ssh-git-pkg"];
     assert!(matches!(&ssh.local_source, Some(LocalSource::Git(_))));
+
+    // A subpath Nub's writer recorded after the commit is read back,
+    // through either dispatch arm.
+    for (name, url, commit, subpath) in [
+        (
+            "ui-pkg",
+            "https://github.com/user/mono.git",
+            "abcdef0123456789abcdef0123456789abcdef01",
+            "packages/ui&examples",
+        ),
+        (
+            "core-pkg",
+            "git+ssh://git@github.com/user/mono.git",
+            "deadbeef",
+            "packages/core",
+        ),
+    ] {
+        let Some(LocalSource::Git(git)) = &by_name[name].local_source else {
+            panic!("expected git LocalSource for {name}");
+        };
+        assert_eq!(git.url, url, "{name}");
+        assert_eq!(git.resolved, commit, "{name}");
+        assert_eq!(git.subpath.as_deref(), Some(subpath), "{name}");
+    }
 }
 
 #[test]
@@ -4164,7 +4235,7 @@ fn a_classic_manifest_keeps_a_repeated_dependency_in_one_section() {
     assert_eq!(
         graph.check_drift_workspace_for_kind(
             &manifests,
-            &BTreeMap::new(),
+            &aube_util::overrides::OverrideMap::new(),
             &[],
             &BTreeMap::new(),
             true,

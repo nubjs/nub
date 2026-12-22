@@ -2225,6 +2225,16 @@ fn provision_smol_node(version: &NodeVersion, base: &Path, notice: &FirstRun) ->
     // it must land where the write probe succeeded.
     let store = base.join("node");
     ensure_trusted_cache_parent(&store)?;
+    let final_dir = store.join(version.to_string());
+    let _turn = nub_core::install_lock::install_turn(
+        &store,
+        &version.to_string(),
+        || smol_node_cache_is_ready(&final_dir),
+        || notice.announce(),
+    );
+    if smol_node_cache_is_ready(&final_dir) {
+        return Ok(node_in_version_dir(&final_dir));
+    }
     let work = store.join(format!(
         ".smol.{version}.{}.{}.tmp",
         std::process::id(),
@@ -2274,7 +2284,6 @@ fn provision_smol_node(version: &NodeVersion, base: &Path, notice: &FirstRun) ->
             extracted.display()
         );
     }
-    let final_dir = store.join(version.to_string());
     publish_cache_dir(&extracted, &final_dir, smol_node_cache_is_ready).inspect_err(|_| {
         let _ = fs::remove_dir_all(&work);
     })?;
@@ -5052,6 +5061,35 @@ mod tests {
         publish_cache_dir(&staged, &dest, smol_node_cache_is_ready).unwrap();
         assert!(completion_marker_is_ready(&dest));
         assert!(smol_node_cache_is_ready(&dest));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_first_launch_waits_for_the_process_already_installing_its_node() {
+        let base = fresh_cache_dir("smol-turn");
+        let store = base.join("node");
+        create_staging_subdirs(&base, &store).unwrap();
+        let staged = base.join("staged-node");
+        create_staging_dir(&staged).unwrap();
+        let staged_node = node_in_version_dir(&staged);
+        create_staging_subdirs(&staged, staged_node.parent().unwrap()).unwrap();
+        write_file(&staged_node, b"node").unwrap();
+        set_executable(&staged_node).unwrap();
+        // No such release exists, so a launch that downloads instead of waiting
+        // fails.
+        let version: NodeVersion = "99.99.99".parse().unwrap();
+        let dest = store.join("99.99.99");
+        let turn = nub_core::install_lock::install_turn(&store, "99.99.99", || false, || {});
+        assert!(turn.is_some());
+
+        std::thread::scope(|scope| {
+            let launch = scope.spawn(|| provision_smol_node(&version, &base, &FirstRun::new(None)));
+            std::thread::sleep(Duration::from_millis(500));
+            publish_cache_dir(&staged, &dest, smol_node_cache_is_ready).unwrap();
+            drop(turn);
+            let node = launch.join().unwrap().expect("the waited-for install");
+            assert_eq!(node, node_in_version_dir(&dest));
+        });
         let _ = fs::remove_dir_all(&base);
     }
 

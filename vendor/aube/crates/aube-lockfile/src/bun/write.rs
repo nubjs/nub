@@ -629,7 +629,8 @@ pub fn write(
     }
     if !graph.overrides.is_empty() {
         let mut obj = serde_json::Map::new();
-        for (k, v) in &graph.overrides {
+        // Bun sorts them, whatever order the manifest declares.
+        for (k, v) in graph.overrides.iter().collect::<BTreeMap<_, _>>() {
             obj.insert(k.clone(), Value::String(v.clone()));
         }
         top_level_extras.push(("overrides".to_string(), Value::Object(obj)));

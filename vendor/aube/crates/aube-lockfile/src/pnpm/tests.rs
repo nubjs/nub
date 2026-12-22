@@ -7,6 +7,7 @@ use crate::{
     ParseOptions,
 };
 use aube_manifest::PackageJson;
+use aube_util::overrides::OverrideMap;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -2423,7 +2424,7 @@ fn overrides_round_trip_through_pnpm_lock_yaml() {
     let dir = tempfile::tempdir().unwrap();
     let lockfile_path = dir.path().join("pnpm-lock.yaml");
 
-    let mut overrides = BTreeMap::new();
+    let mut overrides = OverrideMap::new();
     overrides.insert("lodash".to_string(), "4.17.21".to_string());
     overrides.insert("foo".to_string(), "npm:bar@^2".to_string());
 
@@ -2460,10 +2461,14 @@ fn overrides_round_trip_through_pnpm_lock_yaml() {
         "expected `overrides:` block in:\n{yaml}"
     );
 
+    // In declaration order, as pnpm writes them and picks among them.
     let reparsed = parse(&lockfile_path).unwrap();
-    assert_eq!(reparsed.overrides.len(), 2);
-    assert_eq!(reparsed.overrides.get("lodash").unwrap(), "4.17.21");
-    assert_eq!(reparsed.overrides.get("foo").unwrap(), "npm:bar@^2");
+    let entries: Vec<_> = reparsed
+        .overrides
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(entries, [("lodash", "4.17.21"), ("foo", "npm:bar@^2")]);
 }
 
 /// pnpm lists a package's bundled dependencies on its `packages:` entry. Nub
@@ -2519,7 +2524,7 @@ fn catalogs_overrides_patched_dependencies_match_pnpm_order() {
     )
     .unwrap();
 
-    let mut overrides = BTreeMap::new();
+    let mut overrides = OverrideMap::new();
     overrides.insert("lodash".to_string(), "4.17.21".to_string());
     let mut patched_dependencies = BTreeMap::new();
     patched_dependencies.insert(
@@ -2876,7 +2881,7 @@ fn config_checksums_round_trip_in_pnpm_order() {
     let dir = tempfile::tempdir().unwrap();
     let lockfile_path = dir.path().join("pnpm-lock.yaml");
 
-    let mut overrides = BTreeMap::new();
+    let mut overrides = OverrideMap::new();
     overrides.insert("lodash".to_string(), "4.17.21".to_string());
 
     let graph = LockfileGraph {
@@ -6310,7 +6315,7 @@ fn runtime_pin_drift_detection() {
         serde_json::from_str(&json).unwrap()
     };
 
-    let empty: BTreeMap<String, String> = BTreeMap::new();
+    let empty = OverrideMap::new();
     let empty_catalogs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let fresh = graph.check_drift(&manifest_with("^24.4.0"), &empty, &[], &empty_catalogs);
     assert_eq!(fresh, DriftStatus::Fresh, "matching pin must be fresh");

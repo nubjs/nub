@@ -22,15 +22,13 @@ use super::seed::seed_direct_deps;
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
 use crate::local_drift::apply_local_manifest_rules;
 use crate::local_source::{
-    LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source,
+    LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source, importer_specifier,
     is_non_registry_specifier, probe_remote_tarball_manifest, read_local_manifest, rebase_local,
     resolve_exec_manifest, resolve_git_source, resolve_remote_tarball, should_block_exotic_subdep,
     source_matches_declaration,
 };
 use crate::locked_index::LockedIndex;
-use crate::package_ext::{
-    apply_package_extensions, pick_catalog_override_spec, pick_override_spec,
-};
+use crate::package_ext::apply_package_extensions;
 use crate::semver_util::{
     AgeGateCause, PickResult, Regime, classify_regime, pick_version, range_resolves_via_dist_tag,
     sparse_pick_needs_refetch, version_satisfies,
@@ -44,7 +42,7 @@ use crate::{
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
-use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec};
+use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, strip_alias_prefix};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -138,6 +136,14 @@ fn parse_named_registry_spec(
     Some((registry_url.clone(), real_pkg_name, version_selector))
 }
 
+/// A dependency of a package reused from the lockfile, as it goes back on the
+/// queue; the fields are [`ResolveTask`]'s.
+struct ReusedEdge {
+    range: String,
+    override_decided: bool,
+    range_from_override: bool,
+}
+
 pub(crate) struct ResolveDriver<'a> {
     resolver: &'a mut Resolver,
     existing: Option<&'a LockfileGraph>,
@@ -181,9 +187,13 @@ pub(crate) struct ResolveDriver<'a> {
     /// `name → resolved versions seen this run`. Drives sibling dedupe.
     /// Pre-sized for typical monorepo (5000-dep graphs take one grow).
     resolved_versions: FxHashMap<String, Vec<String>>,
-    /// The overrides the existing lockfile recorded, which say which of its
-    /// source-valued edges an override put there.
+    /// The overrides the existing lockfile recorded, and those this resolve will
+    /// record. Where the two agree on a dependency, its lockfile edges stand.
     previous_override_rules: Vec<override_rule::OverrideRule>,
+    recorded_override_rules: Vec<override_rule::OverrideRule>,
+    /// Importer paths → the name and version of each project whose direct
+    /// dependencies an override's `parent>child` reaches when it is `parent`.
+    importer_idents: BTreeMap<String, (String, String)>,
     /// Importer paths → direct dep records, populated as root tasks
     /// resolve.
     importers: BTreeMap<String, Vec<DirectDep>>,
@@ -401,6 +411,13 @@ impl<'a> ResolveDriver<'a> {
             .map(|g| g.packages.values().map(|p| p.name.as_str()).collect())
             .unwrap_or_default();
         let locked_index = LockedIndex::new(existing);
+        let recorded_override_rules = override_rule::compile(&resolver.recorded_overrides());
+        let importer_idents = manifests
+            .iter()
+            .filter_map(|(path, manifest)| {
+                Some((path.clone(), resolver.importer_ident(path, manifest)?))
+            })
+            .collect();
 
         Self {
             resolver,
@@ -416,6 +433,8 @@ impl<'a> ResolveDriver<'a> {
             previous_override_rules: existing
                 .map(|graph| override_rule::compile(&graph.overrides))
                 .unwrap_or_default(),
+            recorded_override_rules,
+            importer_idents,
             importers,
             queue,
             visited: FxHashSet::with_capacity_and_hasher(2048, Default::default()),
@@ -2638,211 +2657,137 @@ impl<'a> ResolveDriver<'a> {
     }
 
     /// Apply catalog, override, and `npm:`/`jsr:` alias rewrites
-    /// in-place on `task`.
-    ///
-    /// Runs a small fixed-point loop (capped at 2 iterations) over
-    /// override → npm-alias → jsr-alias, since two interleavings need
-    /// to work together: (1) an override whose value is itself an
-    /// `npm:` alias, and (2) an alias-declared dep whose override
-    /// targets the real package. After one alias rewrite the name is
-    /// canonical, so two iterations is enough.
+    /// in-place on `task`, in that order: an override may replace a
+    /// `catalog:` reference, and may itself be an alias.
     ///
     /// Returns `Ok(true)` to continue processing, `Ok(false)` when an
     /// override of `"-"` dropped the dep entirely (caller should skip
     /// to the next task), or `Err(_)` for malformed `jsr:` specs.
     fn preprocess_task(&mut self, task: &mut ResolveTask) -> Result<bool, Error> {
-        // Catalog protocol: rewrite `catalog:` / `catalog:<name>` to
-        // the workspace catalog's actual range *before* the override
-        // loop, so overrides can still target a catalog dep by bare
-        // name. The raw `catalog:...` text stays in `original_specifier`;
-        // the separate lockfile field changes only if an override fires.
-        //
-        // The override, though, is decided against that raw text, never the
-        // catalog's range: pnpm overrides the manifest before it resolves
-        // catalogs. So a range-keyed selector (`foo@^1`) leaves a `catalog:`
-        // dependency alone, and once the reference stands no override is
-        // tried again on what it expanded to.
-        let mut catalog_override = None;
-        let mut catalog_reference_stands = false;
-        if let Some((catalog_name, real_range)) = self
+        // The raw `catalog:...` text stays in `original_specifier`; the
+        // separate lockfile field changes only if an override fires.
+        let catalog = self
             .resolver
-            .resolve_catalog_spec(&task.name, &task.range)?
-        {
-            tracing::trace!("catalog: {} {} -> {}", task.name, task.range, real_range);
-            catalog_override = pick_catalog_override_spec(
-                &self.resolver.override_rules,
-                &task.name,
-                &task.range,
-                &task.ancestors,
-            );
-            catalog_reference_stands = catalog_override.is_none();
-            self.catalog_picks
-                .entry(catalog_name)
-                .or_default()
-                .insert(task.name.clone(), real_range.clone());
-            task.range = real_range;
-        }
-
-        for _ in 0..2 {
-            let mut changed = false;
-            let picked = match catalog_override.take() {
-                Some(spec) => Some(spec),
-                None if catalog_reference_stands => None,
-                None => pick_override_spec(
-                    &self.resolver.override_rules,
-                    &task.name,
-                    &task.range,
-                    &task.ancestors,
-                ),
+            .resolve_catalog_spec(&task.name, &task.range)?;
+        // One pick, on what the package declares, as pnpm overrides a manifest
+        // once. Picking again on the value the first pick wrote would let
+        // `foo@1: 2` and `foo@2: 3` chain.
+        let picked = if std::mem::replace(&mut task.override_decided, true) {
+            None
+        } else {
+            let range = catalog.as_ref().map_or(&task.range, |(_, range)| range);
+            let ancestors = if task.is_root {
+                let importer = self.importer_idents.get(&task.importer);
+                importer.map_or(&[][..], std::slice::from_ref)
+            } else {
+                &task.ancestors[..]
             };
-            if let Some(override_spec) = picked {
-                // pnpm's removal marker: an override value of `"-"`
-                // drops the dep edge entirely. Skip before
-                // catalog/alias rewrites so `-` never reaches the
-                // registry resolver.
-                if override_spec == "-" {
-                    tracing::trace!("override: {}@{} -> dropped", task.name, task.range);
-                    if task.is_root {
-                        self.note_root_done();
-                    }
-                    return Ok(false);
-                }
-                // An override may itself point at a catalog entry
-                // (e.g. `"overrides": {"foo": "catalog:"}`). The
-                // catalog pre-pass above already ran against the
-                // original range, so resolve the indirection here
-                // before assigning — otherwise `catalog:` leaks
-                // through to the registry resolver.
-                let (effective_spec, pending_pick) = match self
-                    .resolver
-                    .resolve_catalog_spec(&task.name, &override_spec)?
-                {
-                    Some((catalog_name, real_range)) => {
-                        (real_range.clone(), Some((catalog_name, real_range)))
-                    }
-                    None => (override_spec, None),
-                };
-                // pnpm records the override-applied specifier for direct
-                // importer dependencies. Keep ordinary `catalog:` dependencies
-                // verbatim, but once an override fires use its effective value
-                // (including catalog expansion) in the lockfile importer.
+            self.pick_override(&task.name, &task.range, range, ancestors)
+                .map(str::to_string)
+        };
+        match picked {
+            // pnpm's removal marker: the dep edge is dropped, before `-` can
+            // reach the registry resolver.
+            Some(removed) if removed == "-" => {
+                tracing::trace!("override: {}@{} -> dropped", task.name, task.range);
                 if task.is_root {
-                    task.lockfile_override_specifier = Some(effective_spec.clone());
+                    self.note_root_done();
+                }
+                return Ok(false);
+            }
+            Some(spec) => {
+                // An override may itself point at a catalog entry
+                // (e.g. `"overrides": {"foo": "catalog:"}`).
+                let spec = match self.resolver.resolve_catalog_spec(&task.name, &spec)? {
+                    Some((_, range)) => range,
+                    None => spec,
+                };
+                tracing::trace!("override: {}@{} -> {}", task.name, task.range, spec);
+                // pnpm records the override-applied specifier for direct
+                // importer dependencies, catalog expansion included.
+                if task.is_root {
+                    task.lockfile_override_specifier =
+                        Some(importer_specifier(&spec, &task.importer));
                 }
                 // Overrides are declared at the project root, so a substituted
                 // `link:`/`file:` path is project-root-relative — mark the task so
-                // the local-source branch anchors it correctly. This holds when the
-                // range already equals the override, as on a registry parent reused
-                // from the lockfile, whose stored edge is the override's value.
-                if is_non_registry_specifier(&effective_spec) {
-                    task.range_from_override = true;
+                // the local-source branch anchors it correctly.
+                task.range_from_override = is_non_registry_specifier(&spec);
+                task.range = spec;
+            }
+            None => {
+                if let Some((catalog_name, range)) = catalog {
+                    tracing::trace!("catalog: {} {} -> {}", task.name, task.range, range);
+                    self.catalog_picks
+                        .entry(catalog_name)
+                        .or_default()
+                        .insert(task.name.clone(), range.clone());
+                    task.range = range;
                 }
-                if task.range != effective_spec {
-                    if let Some((catalog_name, real_range)) = pending_pick {
-                        self.catalog_picks
-                            .entry(catalog_name)
-                            .or_default()
-                            .insert(task.name.clone(), real_range);
+            }
+        }
+
+        if let Some(rest) = task.range.strip_prefix("npm:") {
+            // The separator for a scoped alias is the `@` after
+            // its package name, not the scope sigil. A missing
+            // separator means the alias has no explicit range and
+            // therefore follows npm's `latest` default.
+            let range_separator = if rest.starts_with('@') {
+                rest.find('/').and_then(|slash_idx| {
+                    rest[slash_idx + 1..]
+                        .find('@')
+                        .map(|at_idx| slash_idx + 1 + at_idx)
+                })
+            } else {
+                rest.find('@')
+            };
+            let (real_name, real_range) = match range_separator {
+                Some(at_idx) => (&rest[..at_idx], &rest[at_idx + 1..]),
+                None => (rest, "latest"),
+            };
+            // Keep `task.name` as the user-facing alias; stash
+            // the registry name on `real_name`. Only packument /
+            // tarball fetch sites (via `task.registry_name()`)
+            // hit the real package.
+            tracing::trace!("npm alias: {} -> {}@{}", task.name, real_name, real_range);
+            task.real_name = Some(real_name.to_string());
+            task.range = real_range.to_string();
+        }
+        // `jsr:<range>` and `jsr:<@scope/name>[@<range>]` both
+        // land here. JSR's npm-compat endpoint serves every
+        // package under `@jsr/<scope>__<name>`; keep `task.name`
+        // as the JSR-facing identity and stash the npm-compat
+        // name in `real_name`. Only registry IO should see
+        // `@jsr/...`.
+        if let Some(rest) = task.range.strip_prefix("jsr:") {
+            let (jsr_name_raw, jsr_range) = if let Some(body) = rest.strip_prefix('@') {
+                match body.rfind('@') {
+                    Some(rel_at) => {
+                        // Indices are relative to `body`; add 1
+                        // for the `@` we just stripped so we
+                        // can slice against the original `rest`.
+                        let at_idx = rel_at + 1;
+                        (rest[..at_idx].to_string(), rest[at_idx + 1..].to_string())
                     }
-                    tracing::trace!(
-                        "override: {}@{} -> {}",
-                        task.name,
+                    None => (rest.to_string(), "latest".to_string()),
+                }
+            } else {
+                // Bare range form — the manifest key carries the
+                // JSR name (e.g. `"@std/collections": "jsr:^1"`).
+                (task.name.clone(), rest.to_string())
+            };
+            let Some(npm_name) = aube_registry::jsr::jsr_to_npm_name(&jsr_name_raw) else {
+                return Err(Error::Registry(
+                    task.name.clone(),
+                    format!(
+                        "invalid jsr: spec `{}` — expected `jsr:@scope/name[@range]`",
                         task.range,
-                        effective_spec
-                    );
-                    task.range = effective_spec;
-                    // If the override replaced the spec with a bare
-                    // range (not itself an `npm:`/`jsr:` alias), it's
-                    // targeting `task.name` — implicitly undoing any
-                    // prior alias rewrite. The alias pass below
-                    // picks up a new target on the next iteration if
-                    // the override's value is itself an alias.
-                    if task.real_name.is_some()
-                        && !task.range.starts_with("npm:")
-                        && !task.range.starts_with("jsr:")
-                    {
-                        task.real_name = None;
-                    }
-                    changed = true;
-                }
-            }
-            if let Some(rest) = task.range.strip_prefix("npm:") {
-                // The separator for a scoped alias is the `@` after
-                // its package name, not the scope sigil. A missing
-                // separator means the alias has no explicit range and
-                // therefore follows npm's `latest` default.
-                let range_separator = if rest.starts_with('@') {
-                    rest.find('/').and_then(|slash_idx| {
-                        rest[slash_idx + 1..]
-                            .find('@')
-                            .map(|at_idx| slash_idx + 1 + at_idx)
-                    })
-                } else {
-                    rest.find('@')
-                };
-                let (real_name, real_range) = match range_separator {
-                    Some(at_idx) => (&rest[..at_idx], &rest[at_idx + 1..]),
-                    None => (rest, "latest"),
-                };
-                // Keep `task.name` as the user-facing alias; stash
-                // the registry name on `real_name`. Only packument /
-                // tarball fetch sites (via `task.registry_name()`)
-                // hit the real package.
-                if task.real_name.as_deref() != Some(real_name) || real_range != task.range {
-                    tracing::trace!("npm alias: {} -> {}@{}", task.name, real_name, real_range);
-                    task.real_name = Some(real_name.to_string());
-                    task.range = real_range.to_string();
-                    changed = true;
-                }
-            }
-            // `jsr:<range>` and `jsr:<@scope/name>[@<range>]` both
-            // land here. JSR's npm-compat endpoint serves every
-            // package under `@jsr/<scope>__<name>`; keep `task.name`
-            // as the JSR-facing identity and stash the npm-compat
-            // name in `real_name`. Only registry IO should see
-            // `@jsr/...`.
-            if let Some(rest) = task.range.strip_prefix("jsr:") {
-                let (jsr_name_raw, jsr_range) = if let Some(body) = rest.strip_prefix('@') {
-                    match body.rfind('@') {
-                        Some(rel_at) => {
-                            // Indices are relative to `body`; add 1
-                            // for the `@` we just stripped so we
-                            // can slice against the original `rest`.
-                            let at_idx = rel_at + 1;
-                            (rest[..at_idx].to_string(), rest[at_idx + 1..].to_string())
-                        }
-                        None => (rest.to_string(), "latest".to_string()),
-                    }
-                } else {
-                    // Bare range form — the manifest key carries the
-                    // JSR name (e.g. `"@std/collections": "jsr:^1"`).
-                    (task.name.clone(), rest.to_string())
-                };
-                match aube_registry::jsr::jsr_to_npm_name(&jsr_name_raw) {
-                    Some(npm_name) => {
-                        if task.real_name.as_deref() != Some(npm_name.as_str())
-                            || jsr_range != task.range
-                        {
-                            tracing::trace!("jsr: {} -> {}@{}", task.name, npm_name, jsr_range);
-                            task.real_name = Some(npm_name);
-                            task.range = jsr_range;
-                            changed = true;
-                        }
-                    }
-                    None => {
-                        return Err(Error::Registry(
-                            task.name.clone(),
-                            format!(
-                                "invalid jsr: spec `{}` — expected `jsr:@scope/name[@range]`",
-                                task.range,
-                            ),
-                        ));
-                    }
-                }
-            }
-            if !changed {
-                break;
-            }
+                    ),
+                ));
+            };
+            tracing::trace!("jsr: {} -> {}@{}", task.name, npm_name, jsr_range);
+            task.real_name = Some(npm_name);
+            task.range = jsr_range;
         }
 
         // Named-registry protocol (pnpm `namedRegistries`), run LAST so a
@@ -3104,9 +3049,7 @@ impl<'a> ResolveDriver<'a> {
     ///   4. re-inserts the locked package into `resolved` (carrying
     ///      peer deps forward so the post-pass sees them without a
     ///      packument refetch),
-    ///   5. enqueues the locked package's transitives (stripping any
-    ///      peer-context suffix and any `name@` prefix yarn/bun
-    ///      writers carry).
+    ///   5. enqueues the locked package's transitives.
     ///
     /// Returns true when a lockfile entry handled the task (whether
     /// fully resolved or dropped as a platform-mismatched optional).
@@ -3148,54 +3091,15 @@ impl<'a> ResolveDriver<'a> {
             return Ok(true);
         }
         let version = locked_pkg.version.clone();
-        // Reuse reads a registry package's dependencies back from its lockfile
-        // edges, which hold what each one resolved to, not the range it declares.
-        // A version stands in for the range. A source an override put there does
-        // not: once no override applies, the edge is stale and only the packument
-        // has the real range. Go back to it, keeping this version. A source the
-        // package declares itself is not stale. The overrides a lockfile recorded
-        // say which edges they put there, and npm, bun and yarn lockfiles keep what
-        // each package declares.
-        let stale = locked_pkg.dependencies.iter().any(|(dep_name, edge)| {
-            let edge = edge
-                .strip_prefix(dep_name.as_str())
-                .and_then(|rest| rest.strip_prefix('@'))
-                .unwrap_or(edge);
-            let edge = edge.split('(').next().unwrap_or(edge);
-            if !edge_names_a_source(edge) || self.workspace_packages.contains_key(dep_name) {
-                return false;
-            }
-            let mut ancestors = task.ancestors.to_vec();
-            ancestors.push((task.name.clone(), version.clone()));
-            if pick_override_spec(&self.resolver.override_rules, dep_name, edge, &ancestors)
-                .is_some()
-            {
-                return false;
-            }
-            if locked_pkg.peer_dependencies.contains_key(dep_name)
-                || pick_override_spec(&self.previous_override_rules, dep_name, edge, &ancestors)
-                    .is_some()
-            {
-                return true;
-            }
-            if !locked_pkg.declared_dependencies_known {
-                return false;
-            }
-            let held = self
-                .locked_index
-                .local_source(dep_name, edge)
-                .cloned()
-                .or_else(|| LocalSource::parse(edge, std::path::Path::new("")));
-            !locked_pkg
-                .declared_dependencies
-                .get(dep_name)
-                .zip(held)
-                .is_some_and(|(declared, held)| source_matches_declaration(&held, declared))
-        });
-        if stale {
+        let mut child_ancestors = task.ancestors.to_vec();
+        child_ancestors.push((task.name.clone(), version.clone()));
+        let child_ancestors: Arc<[(String, String)]> = child_ancestors.into();
+        let Some(edges) = self.reused_edges(locked_pkg, &child_ancestors) else {
+            // Only the packument has the ranges behind these edges. Go back to
+            // it, keeping this version.
             task.range = version;
             return Ok(false);
-        }
+        };
         let dep_path = dep_path_for(&task.name, &version);
 
         if task.is_root
@@ -3340,57 +3244,22 @@ impl<'a> ResolveDriver<'a> {
                 },
             );
 
-            // Enqueue transitive deps from the locked package. Strip
-            // any peer-context suffix off the version before treating
-            // it as a semver range — a locked `"18.2.0(react@18.2.0)"`
-            // tail should match against packuments as just `18.2.0`.
-            // Also strip a leading `name@` if present: bun/yarn
-            // parsers store transitive deps in `name@version` (full
-            // dep_path) form, while pnpm stores bare versions. Without
-            // the strip, a yarn/bun-locked `is-odd` would emit a
-            // transitive task for is-number with range
-            // `"is-number@6.0.0"`, which doesn't parse as semver.
-            //
-            // `bundleDependencies` are transitive: a child this package
-            // bundles ships *inside* its tarball along with that child's
-            // entire closure, and npm's lockfile still enumerates the
-            // bundled subtree with live edges (v3 keeps the `inBundle`
-            // entries; v1 nests them, and `lift_legacy_tree`
-            // reconstructs the parent's `bundleDependencies`). Walking
-            // those edges would promote the bundled closure to
-            // first-class registry-fetch nodes — redundant standalone
-            // fetches online, and a fatal offline miss when one isn't
-            // cached. Skip the declared bundle names here exactly as the
-            // fresh-from-packument path does (`bundled_names` above);
-            // skipping the direct bundle root prunes its whole subtree,
-            // since the closure is reachable only through this edge.
-            let mut child_ancestors = task.ancestors.to_vec();
-            child_ancestors.push((task.name.clone(), version.clone()));
-            let child_ancestors: Arc<[(String, String)]> = child_ancestors.into();
-            for (dep_name, dep_version) in &locked_pkg.dependencies {
-                if locked_pkg.bundled_dependencies.contains(dep_name) {
-                    continue;
-                }
-                let prefix = format!("{dep_name}@");
-                let stripped = dep_version.strip_prefix(&prefix).unwrap_or(dep_version);
-                let canonical_version = stripped.split('(').next().unwrap_or(stripped).to_string();
-                let canonical_version = self
-                    .locked_index
-                    .local_specifier(dep_name, &canonical_version)
-                    .unwrap_or(canonical_version);
+            for (dep_name, reused) in edges {
                 let dep_type = if locked_pkg.optional_dependencies.contains_key(dep_name) {
                     DepType::Optional
                 } else {
                     DepType::Production
                 };
-                let edge = ResolveTask::transitive(
+                let mut edge = ResolveTask::transitive(
                     dep_name.clone(),
-                    canonical_version,
+                    reused.range,
                     dep_type,
                     dep_path.clone(),
                     task.importer.clone(),
                     child_ancestors.clone(),
                 );
+                edge.override_decided = reused.override_decided;
+                edge.range_from_override = reused.range_from_override;
                 if locked_pkg.optional_dependencies.contains_key(dep_name)
                     && crate::package_ext::is_database_peer(
                         &self.resolver.dependency_policy.package_extensions,
@@ -3410,6 +3279,193 @@ impl<'a> ResolveDriver<'a> {
             self.note_root_done();
         }
         Ok(true)
+    }
+
+    /// The dependencies of a package reused from the lockfile, or `None` when
+    /// only its packument has the range one of them declares.
+    ///
+    /// An edge holds what the dependency resolved to, after any override, and
+    /// stands in for the declared range while the overrides that name the
+    /// dependency are the ones the lockfile recorded. It is not matched again:
+    /// `foo@1: 2` beside `foo@2: 3` would then move it on every install. Where
+    /// those overrides changed, only what the package declares can meet the new
+    /// ones. npm, bun and yarn lockfiles keep that beside the edge.
+    fn reused_edges(
+        &self,
+        locked_pkg: &'a LockedPackage,
+        ancestors: &[(String, String)],
+    ) -> Option<Vec<(&'a String, ReusedEdge)>> {
+        let frames = override_rule::ancestor_frames(ancestors);
+        let changed = |name: &str| {
+            let claiming = |rule: &&override_rule::OverrideRule| rule.claims(name, &frames);
+            !self
+                .recorded_override_rules
+                .iter()
+                .filter(claiming)
+                .eq(self.previous_override_rules.iter().filter(claiming))
+        };
+        let declared = locked_pkg
+            .declared_dependencies_known
+            .then_some(&locked_pkg.declared_dependencies);
+        // A removal leaves no edge to find once its override is gone.
+        let restores_a_dependency = self.previous_override_rules.iter().any(|rule| {
+            let name = &rule.target.name;
+            rule.replacement == "-"
+                && !locked_pkg.dependencies.contains_key(name)
+                && declared.is_none_or(|declared| declared.contains_key(name))
+                && changed(name)
+        });
+        if restores_a_dependency {
+            return None;
+        }
+        locked_pkg
+            .dependencies
+            .iter()
+            // A package ships what it bundles, that child's whole closure
+            // included, and npm's lockfile still lists it. Walking the edge would
+            // fetch the closure separately, and fail offline.
+            .filter(|(name, _)| !locked_pkg.bundled_dependencies.contains(*name))
+            .map(|(name, edge)| {
+                // Bun and yarn readers keep `name@version`, pnpm's a version with
+                // its peer suffix.
+                let edge = edge
+                    .strip_prefix(name.as_str())
+                    .and_then(|rest| rest.strip_prefix('@'))
+                    .unwrap_or(edge);
+                let edge = edge.split('(').next().unwrap_or(edge);
+                let edge = match declared {
+                    Some(declared) => {
+                        self.reused_declared_edge(name, edge, declared.get(name), ancestors)
+                    }
+                    None if changed(name) => None,
+                    None => self.reused_undeclared_edge(locked_pkg, name, edge, &frames),
+                };
+                Some((name, edge?))
+            })
+            .collect()
+    }
+
+    /// One of [`Self::reused_edges`] whose package's declarations the lockfile
+    /// keeps. `declared` is `None` for a dependency the package does not declare,
+    /// such as a peer.
+    fn reused_declared_edge(
+        &self,
+        name: &str,
+        edge: &str,
+        declared: Option<&String>,
+        ancestors: &[(String, String)],
+    ) -> Option<ReusedEdge> {
+        let foreign_source =
+            edge_names_a_source(edge) && !self.workspace_packages.contains_key(name);
+        let Some(declared) = declared else {
+            return (!foreign_source || self.pick_override(name, edge, edge, ancestors).is_some())
+                .then(|| self.reused_edge(name, edge, false));
+        };
+        if self
+            .pick_override(name, declared, declared, ancestors)
+            .is_some()
+        {
+            return Some(ReusedEdge {
+                range: declared.clone(),
+                override_decided: false,
+                range_from_override: false,
+            });
+        }
+        let was_overridden = self
+            .resolver
+            .override_selection
+            .pick(
+                &self.previous_override_rules,
+                name,
+                declared,
+                declared,
+                ancestors,
+            )
+            .is_some();
+        // An npm or yarn lockfile records no overrides, so a source the package
+        // does not declare is what tells that one put it there.
+        let declares_the_source = || {
+            self.locked_index
+                .local_source(name, edge)
+                .cloned()
+                .or_else(|| LocalSource::parse(edge, std::path::Path::new("")))
+                .is_some_and(|held| source_matches_declaration(&held, declared))
+        };
+        (!was_overridden && (!foreign_source || declares_the_source()))
+            .then(|| self.reused_edge(name, edge, true))
+    }
+
+    /// One of [`Self::reused_edges`] from a pnpm-style lockfile, which keeps no
+    /// declarations, under the overrides that lockfile recorded.
+    fn reused_undeclared_edge(
+        &self,
+        locked_pkg: &LockedPackage,
+        name: &str,
+        edge: &str,
+        frames: &[override_rule::AncestorFrame<'_>],
+    ) -> Option<ReusedEdge> {
+        let mut claiming = self
+            .recorded_override_rules
+            .iter()
+            .filter(|rule| rule.claims(name, frames))
+            .peekable();
+        if edge_names_a_source(edge) {
+            if self.workspace_packages.contains_key(name) {
+                return Some(self.reused_edge(name, edge, true));
+            }
+            let from_override = claiming.any(|rule| is_non_registry_specifier(&rule.replacement));
+            // A peer's source is the one some other declaration bound it to.
+            return (from_override || !locked_pkg.peer_dependencies.contains_key(name)).then(
+                || ReusedEdge {
+                    range_from_override: from_override,
+                    ..self.reused_edge(name, edge, true)
+                },
+            );
+        }
+        // An update drops from the lockfile what it moves, and an audit passes
+        // over a vulnerable version. An override that gives a range decides where
+        // such a dependency may go, from what the package declares.
+        let unlocked = claiming.peek().is_some()
+            && self
+                .locked_index
+                .find_satisfying(name, edge, name, false, &self.resolver.vulnerable_ranges)
+                .is_none();
+        if unlocked
+            && claiming.any(|rule| version_satisfies(edge, strip_alias_prefix(&rule.replacement)))
+        {
+            return None;
+        }
+        Some(self.reused_edge(name, edge, !unlocked))
+    }
+
+    /// An edge as the lockfile holds it.
+    fn reused_edge(&self, name: &str, edge: &str, override_decided: bool) -> ReusedEdge {
+        ReusedEdge {
+            range: self
+                .locked_index
+                .local_specifier(name, edge)
+                .unwrap_or_else(|| edge.to_string()),
+            override_decided,
+            range_from_override: false,
+        }
+    }
+
+    /// The value the override that applies to `name` gives it; see
+    /// [`override_rule::OverrideSelection::pick`].
+    fn pick_override(
+        &self,
+        name: &str,
+        spec: &str,
+        range: &str,
+        ancestors: &[(String, String)],
+    ) -> Option<&str> {
+        self.resolver.override_selection.pick(
+            &self.resolver.override_rules,
+            name,
+            spec,
+            range,
+            ancestors,
+        )
     }
 
     /// The peers `name@version` names only in `peerDependenciesMeta`, read from
