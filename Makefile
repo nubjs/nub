@@ -176,7 +176,8 @@ verify:
 	tests/brand-lint/check-env-reads.sh
 	tests/brand-lint/check-path-literals.sh
 	@tests/target-gc/run.sh
-	NUB_SHARED_TARGET="$(CURDIR)/target" "$(RUST_BUILD)" test
+	(cd tests/registry && npm ci --no-audit --no-fund)
+	bash -c 'source tests/registry/start.bash && trap stop_registry EXIT && NUB_SHARED_TARGET="$(CURDIR)/target" "$(RUST_BUILD)" test'
 
 # Apply Clippy's machine-applicable autofixes in the root and nub-native
 # workspaces, matching `verify`. The separate nub-launcher workspace is out of
