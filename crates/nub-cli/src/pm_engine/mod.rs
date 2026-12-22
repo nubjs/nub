@@ -907,8 +907,8 @@ enum ProjectInstallConfig {
 
 /// What the session installs into. `Global` ([`engine_session_global_install`])
 /// and `Scratch` ([`engine_session_scratch`]) are detached from the CWD
-/// project: no identity, no project override sources, a fresh Nub directory's
-/// defaults, no project Plug'n'Play loader. Only `Scratch` keeps the project's
+/// project: no identity, no project override sources or pnpmfile, a fresh Nub
+/// directory's defaults, no project Plug'n'Play loader. Only `Scratch` keeps the project's
 /// registry config.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionTarget {
@@ -1475,14 +1475,17 @@ pub(crate) fn cached_aube_manifest(
 }
 
 /// The config-scoping seams for a detached session: empty override and
-/// `packageExtensions` sources, so nothing the CWD project declares reaches
-/// the install, and a fresh Nub directory's trusted-deps toggle.
+/// `packageExtensions` sources and no pnpmfile, so nothing the CWD project
+/// declares reaches the install, and a fresh Nub directory's trusted-deps
+/// toggle. The pnpmfile gate matters to a scratch install, whose copy of the
+/// project's `.npmrc` can name a `pnpmfile` relative to the project.
 fn apply_detached_config_scope() {
     let trusted = config_scope::honors_trusted_dependencies(config_scope::Role::Nub);
     aube_util::update_engine_context(|c| {
         c.embedder_overrides = Some(Default::default());
         c.trusted_dependencies_honored = trusted;
         c.embedder_package_extensions = Some(Default::default());
+        c.pnpmfile_default_enabled = false;
     });
 }
 

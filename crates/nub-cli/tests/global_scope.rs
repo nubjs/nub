@@ -411,3 +411,79 @@ fn only_a_scratch_install_reads_the_project_registry_config() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_detached_install_runs_no_project_pnpmfile() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    let home = user_home(&root, &registry);
+
+    // A pnpm project whose `.npmrc`, which `dlx` copies into its scratch
+    // project, names a pnpmfile by a path relative to the project.
+    let hooked = root.join("hooked");
+    std::fs::create_dir_all(&hooked).unwrap();
+    std::fs::write(
+        hooked.join("package.json"),
+        r#"{"name":"hooked","version":"1.0.0","packageManager":"pnpm@10.12.0","dependencies":{"dep":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(hooked.join(".npmrc"), "pnpmfile=hooks.cjs\n").unwrap();
+    std::fs::write(
+        hooked.join("hooks.cjs"),
+        "module.exports = { hooks: { readPackage() { throw new Error('project hook ran'); } } };\n",
+    )
+    .unwrap();
+
+    let install = nub(&hooked, &home, &["install"]);
+    let stderr = String::from_utf8_lossy(&install.stderr);
+    assert!(
+        !install.status.success() && stderr.contains("project hook ran"),
+        "the project's own install should run the hook: {stderr}"
+    );
+    for args in [&["dlx", "tool"][..], &["add", "-g", "tool"]] {
+        assert_ok(&nub(&hooked, &home, args), &args.join(" "));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `link <dir>` makes a junction on Windows, which `remove_file` refuses.
+#[test]
+fn unlink_removes_a_linked_directory_and_leaves_its_target() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    let home = user_home(&root, &registry);
+    let app = root.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("package.json"),
+        r#"{"name":"app","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    for (name, dir, unlink) in [
+        ("lib", "lib", &["unlink", "lib"][..]),
+        ("@acme/lib", "scoped-lib", &["unlink"]),
+    ] {
+        let lib = root.join(dir);
+        std::fs::create_dir_all(&lib).unwrap();
+        let manifest = format!(r#"{{"name":"{name}","version":"1.0.0"}}"#);
+        std::fs::write(lib.join("package.json"), &manifest).unwrap();
+
+        assert_ok(&nub(&app, &home, &["link", &format!("../{dir}")]), "link");
+        let linked = app.join("node_modules").join(name);
+        assert!(
+            linked.join("package.json").is_file(),
+            "link should place {name} in node_modules"
+        );
+        assert_ok(&nub(&app, &home, unlink), &unlink.join(" "));
+        assert!(linked.symlink_metadata().is_err(), "{name} should be gone");
+        assert_eq!(
+            std::fs::read_to_string(lib.join("package.json")).unwrap(),
+            manifest,
+            "unlink must leave the linked directory alone"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
