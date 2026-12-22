@@ -188,7 +188,7 @@ fn scan_importer_links(
             continue;
         }
         let path = entry.path();
-        if name_str.starts_with('@') && !is_link_or_junction(&path) && path.is_dir() {
+        if name_str.starts_with('@') && !is_link(&path) && path.is_dir() {
             let Ok(scoped_entries) = std::fs::read_dir(&path) else {
                 continue;
             };
@@ -215,7 +215,7 @@ fn report_dangling_importer_link(
     path: &Path,
     report: &mut CheckReport,
 ) {
-    if !is_link_or_junction(path) || path.exists() {
+    if !is_link(path) || path.exists() {
         return;
     }
     let target = std::fs::read_link(path)
@@ -243,7 +243,7 @@ fn scan_cell(cell_nm: &Path, report: &mut CheckReport) -> miette::Result<()> {
             continue;
         };
         let path = entry.path();
-        if is_link_or_junction(&path) {
+        if is_link(&path) {
             continue;
         }
         if !path.is_dir() {
@@ -255,7 +255,7 @@ fn scan_cell(cell_nm: &Path, report: &mut CheckReport) -> miette::Result<()> {
             };
             for scoped in inner.flatten() {
                 let sp = scoped.path();
-                if is_link_or_junction(&sp) || !sp.is_dir() {
+                if is_link(&sp) || !sp.is_dir() {
                     continue;
                 }
                 let Some(pkg) = scoped.file_name().to_str().map(|s| s.to_string()) else {
@@ -270,21 +270,12 @@ fn scan_cell(cell_nm: &Path, report: &mut CheckReport) -> miette::Result<()> {
     Ok(())
 }
 
-/// Is this path a link (POSIX symlink) or a Windows junction / reparse
-/// point that aube's linker would write for a sibling dep? `Path::is_symlink`
-/// alone is not enough on Windows — `aube_linker::create_dir_link` creates
-/// NTFS junctions (tag `IO_REPARSE_TAG_MOUNT_POINT`), which Rust's
-/// `FileType::is_symlink` excludes because it only matches
-/// `IO_REPARSE_TAG_SYMLINK`. Without this guard, every junction-linked
-/// sibling dep on Windows would be re-walked as a package owned by the
-/// current cell and produce false broken-link reports.
-fn is_link_or_junction(path: &Path) -> bool {
-    let Ok(md) = std::fs::symlink_metadata(path) else {
-        // Treat "can't read" as "skip" so we don't recurse into a
-        // half-created or permission-restricted entry.
-        return true;
-    };
-    super::is_link_or_junction_metadata(&md)
+/// Whether `path` is a link the linker would write for a sibling dep (a
+/// symlink, or a junction on Windows), which is another cell's package and
+/// must not be re-walked as this one's. An entry that can't be read counts as
+/// one, so a half-created or permission-restricted entry is skipped too.
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).map_or(true, |metadata| metadata.file_type().is_symlink())
 }
 
 /// Inspect one package's `package.json` and check that each declared

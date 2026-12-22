@@ -212,12 +212,9 @@ fn ensure_no_symlink_in_chain(pkg_dir: &Path, rel: &str) -> Result<(), String> {
                 if meta.file_type().is_symlink() {
                     return Err(format!("{}", cursor.display()));
                 }
-                // Junctions on Windows are `IO_REPARSE_TAG_MOUNT_POINT`
-                // reparse points, not `IO_REPARSE_TAG_SYMLINK`, and
-                // `FileType::is_symlink()` returns false for them.
-                // Catch every reparse point via the file-attribute
-                // bit so a junction can't sneak the patch out of the
-                // package directory.
+                // `is_symlink()` covers symlinks and junctions. Refuse every
+                // other kind of Windows reparse point too, so none can sneak
+                // the patch out of the package directory.
                 #[cfg(windows)]
                 {
                     use std::os::windows::fs::MetadataExt;

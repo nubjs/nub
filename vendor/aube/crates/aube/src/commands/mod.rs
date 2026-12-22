@@ -134,9 +134,7 @@ pub(crate) use catalog_discovery::{
     load_workspace_catalogs,
 };
 pub(crate) use dep_filter::DepFilter;
-pub(crate) use fs_helpers::{
-    format_virtual_store_display_prefix, is_link_or_junction_metadata, remove_existing, symlink_dir,
-};
+pub(crate) use fs_helpers::{format_virtual_store_display_prefix, remove_existing, symlink_dir};
 pub(crate) use manifest_io::{
     load_manifest, load_manifest_or_default, read_manifest, update_manifest_json_object,
     write_manifest_dep_sections, write_manifest_json,

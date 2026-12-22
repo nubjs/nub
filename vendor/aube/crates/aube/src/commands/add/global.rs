@@ -1,6 +1,7 @@
 use super::{AddArgs, run};
 use miette::{Context, IntoDiagnostic};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 pub(super) struct GlobalAddOptions {
     pub(super) allow_build: Vec<String>,
@@ -79,17 +80,8 @@ pub(super) async fn run_global(
 
     // Everything from here until the final `Ok(())` must run under a
     // cleanup guard so a mid-flight failure doesn't leave an orphan dir
-    // or a dangling hash pointer under the global pkg dir. We snapshot
-    // the pkg dir's existing hash pointers before running, then on
-    // error remove any new pointers that appeared plus the install dir.
-    let before: std::collections::HashSet<std::path::PathBuf> = std::fs::read_dir(&layout.pkg_dir)
-        .ok()
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().map(|t| t.is_symlink()).unwrap_or(false))
-        .map(|e| e.path())
-        .collect();
+    // or a dangling hash pointer under the global pkg dir.
+    let before = hash_pointers(&layout.pkg_dir);
     let result = run_global_inner(
         packages,
         options,
@@ -101,31 +93,40 @@ pub(super) async fn run_global(
     )
     .await;
     if result.is_err() {
-        let _ = std::fs::remove_dir_all(&install_dir);
-        if let Ok(entries) = std::fs::read_dir(&layout.pkg_dir) {
-            for entry in entries.flatten() {
-                let Ok(ft) = entry.file_type() else { continue };
-                if !ft.is_symlink() {
-                    continue;
-                }
-                let path = entry.path();
-                if before.contains(&path) {
-                    continue;
-                }
-                // Only unlink pointers that resolved to our install dir —
-                // don't touch pointers for other live global installs.
-                // Use `dirs::canonicalize` so the equality check against
-                // `install_dir` (also stripped of any Windows `\\?\`
-                // verbatim prefix) actually matches.
-                if let Ok(target) = crate::dirs::canonicalize(&path)
-                    && target == install_dir
-                {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
+        roll_back(&layout.pkg_dir, &install_dir, &before);
     }
     result
+}
+
+/// Every hash pointer in `pkg_dir` with the install dir it resolves to, through
+/// `dirs::canonicalize` like `install_dir` itself so the two compare equal.
+fn hash_pointers(pkg_dir: &Path) -> HashMap<PathBuf, PathBuf> {
+    std::fs::read_dir(pkg_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
+        .filter_map(|entry| {
+            let target = crate::dirs::canonicalize(&entry.path()).ok()?;
+            Some((entry.path(), target))
+        })
+        .collect()
+}
+
+/// Undo a global install that failed part way. A pointer it took over goes back
+/// to the install it named `before`, which is still on disk, and a new one goes.
+fn roll_back(pkg_dir: &Path, install_dir: &Path, before: &HashMap<PathBuf, PathBuf>) {
+    for (pointer, target) in hash_pointers(pkg_dir) {
+        if target != install_dir {
+            continue;
+        }
+        let _ = match before.get(&pointer) {
+            Some(previous) => crate::commands::global::symlink_force(previous, &pointer),
+            None => crate::commands::remove_existing(&pointer),
+        };
+    }
+    // Last: a pointer whose target is gone no longer resolves to it.
+    let _ = std::fs::remove_dir_all(install_dir);
 }
 
 async fn run_global_inner(
@@ -405,4 +406,40 @@ async fn run_global_inner(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::global::symlink_force;
+
+    #[test]
+    fn a_failed_global_install_gives_back_the_pointers_it_took() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_dir = crate::dirs::canonicalize(dir.path()).unwrap();
+        let install = |name: &str| {
+            let install_dir = pkg_dir.join(name);
+            std::fs::create_dir(&install_dir).unwrap();
+            install_dir
+        };
+        let (previous, other, failed) = (install("1-1"), install("2-2"), install("3-3"));
+        let pointer = |name: &str| pkg_dir.join(name);
+        symlink_force(&previous, &pointer("reinstalled")).unwrap();
+        symlink_force(&other, &pointer("unrelated")).unwrap();
+        let before = hash_pointers(&pkg_dir);
+        symlink_force(&failed, &pointer("reinstalled")).unwrap();
+        symlink_force(&failed, &pointer("new")).unwrap();
+
+        roll_back(&pkg_dir, &failed, &before);
+
+        assert_eq!(
+            hash_pointers(&pkg_dir),
+            HashMap::from([
+                (pointer("reinstalled"), previous),
+                (pointer("unrelated"), other),
+            ])
+        );
+        assert!(pointer("new").symlink_metadata().is_err());
+        assert!(!failed.exists());
+    }
 }
