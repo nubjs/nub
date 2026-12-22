@@ -416,7 +416,7 @@ Emit the design-type metadata that decorator-based dependency injection and ORM 
 
 ## `install`
 
-The install block takes four fields. The layout fields apply in every project; the release-age fields apply only when Nub is the project's package manager.
+The install block takes four fields. In a project, the layout fields apply everywhere; the release-age fields apply only when Nub is the project's package manager.
 
 | Behavior | Fields | Applies to |
 | --- | --- | --- |
@@ -430,6 +430,8 @@ nub: `install.minimumReleaseAge` ignored — it is nub-native install config,
 and this project resolves as pnpm. Run `nub pm use nub` to make nub the
 project's package manager.
 ```
+
+Global installs (`nub add -g`), `nubx`, and `nub dlx` run outside any project, so all four fields come from the global file. A project's `nub.jsonc` and package manager do not affect them.
 
 ### `install.linker`
 

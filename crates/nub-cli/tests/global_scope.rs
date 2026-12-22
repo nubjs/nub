@@ -12,14 +12,15 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn nub_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nub"))
 }
 
 // Inline `npm pack` output, so the fixture needs no test-only tar dependency.
-// `tool` has a `tool` bin and depends on `dep@^1.0.0`; `dep` has 1.0.0 and 1.1.0.
+// `tool` has a `tool` bin that prints the version of its `dep@^1.0.0`; `dep` has
+// 1.0.0, published in 2020, and 1.1.0, published in 2024.
 // `builder`'s postinstall writes `String(process.versions.pnp)` to
 // `pnp-mark.txt` in its own directory. `@acme/tool` is an empty package.
 const TOOL_TGZ: &str = "H4sIACF2J2sAA+2XUU7bMBjHC489hcleQELJ5ziOC4iHgkBUQhPdpEnwMMlLPkGgtUOSVkWot+AqSDvMbrBLzF1XoQWxFpEWrfXvxXIcx46dn//KmRycoIwx81IZ3chLrFUPAAjOyag0lEsAnwKhnFEaCgYBJUB9TqFGBnOYyzN6eSEzM5W3Pqf8cv8JDEi3SLq4T8WOEEHD58INmdmNBqWizgU5bR00Px2etL4cuQNZFJkb6a4r07SDbprpPiqpItxvtlvN+ONdEPpXx8VFux7skM+m0+n5vzqtrdeKH99/Xh09PtTfex1WlT/We/McY5r/o8rf/kPoG//5PCc1YcX9n+z/WTkH3Otcq2rGMOsRBsFrzn8O3J7/C+GF8z8QPjBmz/+lZ+J/9dY/Mc1/ymjJf0aB1sibnZyFFff/3lGyi86uU2jdcbadPmZ5opW5QF1wwVz5lpja/bh914k6iflGnOG2E2OKKkYVJZiPbjB10/513G04fO8Xs8zE8/wf73CVY7w+/1kYCpv/i+Cl/79GA1hg83/pmfhfvfVPTPMfwnL+U+H7Nv8XwYcNr5dnngl5D1WfKB1jPdIq10bVjr7czPC2l2S4+Tvet7b2rKgWi8WyHPwCaIC70AAaAAA=";
@@ -65,7 +66,11 @@ impl Registry {
                         "dist": { "tarball": format!("{url}{file}"), "integrity": integrity },
                     }),
                 );
-                times.insert(version.to_string(), "2020-01-01T00:00:00.000Z".into());
+                let year = if *version == "1.1.0" { 2024 } else { 2020 };
+                times.insert(
+                    version.to_string(),
+                    format!("{year}-01-01T00:00:00.000Z").into(),
+                );
                 responses.insert(format!("/{file}"), tarball);
             }
             let latest = versions.last().unwrap().0;
@@ -213,6 +218,12 @@ fn user_home(root: &Path, registry: &Registry) -> PathBuf {
     )
     .unwrap();
     home
+}
+
+/// The last line a command printed: for `dlx`, what the tool it ran printed.
+fn last_line(out: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout.lines().last().unwrap_or_default().to_string()
 }
 
 fn assert_ok(out: &Output, what: &str) {
@@ -479,6 +490,89 @@ fn dlx_leaves_the_projects_installed_packages_alone() {
         installed.is_file(),
         "dlx removed a package the project had installed"
     );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `nub.jsonc` in the user's config directory holds their defaults for every
+/// install nub makes. The project's own is for that project.
+#[test]
+fn a_detached_install_reads_the_users_nub_jsonc_and_not_the_projects() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    let app = root.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("package.json"),
+        r#"{"name":"app","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    // A cooling window back to 2022, between `dep`'s two releases.
+    let today = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let window = format!(
+        r#"{{ "install": {{ "minimumReleaseAge": "{}d" }} }}"#,
+        today.as_secs() / 86_400 - 18_993
+    );
+
+    for (config_dir, resolved) in [("app", "1.1.0"), ("user/home/config/nub", "1.0.0")] {
+        let home = user_home(&root.join("user"), &registry);
+        let file = root.join(config_dir).join("nub.jsonc");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, &window).unwrap();
+
+        let dlx = nub(&app, &home, &["dlx", "tool"]);
+        assert_ok(&dlx, "dlx tool");
+        assert_eq!(last_line(&dlx), resolved, "dlx with {config_dir}/nub.jsonc");
+        assert_ok(&nub(&app, &home, &["add", "-g", "tool"]), "add -g tool");
+        let locks = lockfiles_under(&home);
+        assert!(
+            locks.contains(&format!("dep@{resolved}")),
+            "add -g with {config_dir}/nub.jsonc: {locks}"
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir_all(root.join("user")).unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Scaffolders pick the package manager they run from the user agent.
+#[test]
+fn a_fetched_tool_sees_the_package_manager_of_the_project_it_runs_in() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    let home = user_home(&root, &registry);
+    let lockfile = "lockfileVersion: '9.0'\n";
+    for (project, manifest, lockfile, leads) in [
+        (
+            "declared",
+            r#"{"name":"app","packageManager":"pnpm@10.12.0"}"#,
+            None,
+            "pnpm/10.12.0 nub/",
+        ),
+        ("locked", r#"{"name":"app"}"#, Some(lockfile), "pnpm/"),
+        ("plain", r#"{"name":"app"}"#, None, "nub/"),
+    ] {
+        let app = root.join(project);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("package.json"), manifest).unwrap();
+        if let Some(lockfile) = lockfile {
+            std::fs::write(app.join("pnpm-lock.yaml"), lockfile).unwrap();
+        }
+        let print_user_agent = "node -p process.env.npm_config_user_agent";
+        let out = nub(
+            &app,
+            &home,
+            &["dlx", "--shell-mode", "-p", "tool", print_user_agent],
+        );
+        assert_ok(&out, project);
+        assert!(
+            last_line(&out).starts_with(leads),
+            "{project}: the user agent should lead with {leads}: {}",
+            last_line(&out)
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

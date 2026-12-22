@@ -732,7 +732,7 @@ pub(crate) fn engine_session(dir: Option<&Path>) -> Result<EngineSession> {
         ConfigScopeNoise::Warn,
         IdentityStrictness::Strict,
         VirtualStoreLocality::Default,
-        ProjectInstallConfig::Apply,
+        InstallConfig::Project,
         SessionTarget::Project,
     )
 }
@@ -756,7 +756,7 @@ pub(crate) fn engine_session_ci(dir: Option<&Path>) -> Result<EngineSession> {
         ConfigScopeNoise::Warn,
         IdentityStrictness::Strict,
         VirtualStoreLocality::ProjectLocal,
-        ProjectInstallConfig::Apply,
+        InstallConfig::Project,
         SessionTarget::Project,
     )
 }
@@ -786,7 +786,7 @@ pub(crate) fn engine_session_global_install(dir: Option<&Path>) -> Result<Engine
         ConfigScopeNoise::Silent,
         IdentityStrictness::Lenient,
         VirtualStoreLocality::Default,
-        ProjectInstallConfig::Ignore,
+        InstallConfig::User,
         SessionTarget::Global,
     )
 }
@@ -795,15 +795,14 @@ pub(crate) fn engine_session_global_install(dir: Option<&Path>) -> Result<Engine
 /// plain `exec` dlx-fallback, `create`), which fetch into a scratch project.
 /// Detached the same way, with one difference: the scratch install keeps the
 /// CWD project's registry config, as `npx`, `pnpm dlx` and `bunx` do (the
-/// engine copies the project `.npmrc` into the scratch project for the same
-/// reason).
+/// engine copies it into the scratch project for the same reason).
 pub(crate) fn engine_session_scratch(dir: Option<&Path>) -> Result<EngineSession> {
     engine_session_inner(
         dir,
         ConfigScopeNoise::Silent,
         IdentityStrictness::Lenient,
         VirtualStoreLocality::Default,
-        ProjectInstallConfig::Ignore,
+        InstallConfig::User,
         SessionTarget::Scratch,
     )
 }
@@ -825,7 +824,7 @@ pub(crate) fn engine_session_quiet(dir: Option<&Path>) -> Result<EngineSession> 
         ConfigScopeNoise::Silent,
         IdentityStrictness::Strict,
         VirtualStoreLocality::Default,
-        ProjectInstallConfig::Apply,
+        InstallConfig::Project,
         SessionTarget::Project,
     )
 }
@@ -855,7 +854,7 @@ pub(crate) fn engine_session_global(dir: Option<&Path>) -> Result<EngineSession>
         ConfigScopeNoise::Silent,
         IdentityStrictness::Lenient,
         VirtualStoreLocality::Default,
-        ProjectInstallConfig::Ignore,
+        InstallConfig::None,
         SessionTarget::Project,
     )
 }
@@ -896,13 +895,16 @@ enum VirtualStoreLocality {
     ProjectLocal,
 }
 
-/// Whether this command consumes the CWD project's nub-native `install` block.
-/// Transient and global commands have their own scratch/global state and must
-/// not inherit the project's layout or resolution preferences.
+/// Which nub-native `install` block this command consumes. `Project` is the
+/// CWD project's file over the user's own. `User` is the user's alone: a global
+/// or scratch install must not inherit the project's layout or resolution
+/// preferences, and the user's personal defaults are not the project's.
+/// `None` is for commands that install nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProjectInstallConfig {
-    Apply,
-    Ignore,
+enum InstallConfig {
+    Project,
+    User,
+    None,
 }
 
 /// What the session installs into. `Global` ([`engine_session_global_install`])
@@ -922,7 +924,7 @@ fn engine_session_inner(
     noise: ConfigScopeNoise,
     strictness: IdentityStrictness,
     store_locality: VirtualStoreLocality,
-    project_install_config: ProjectInstallConfig,
+    install_config: InstallConfig,
     target: SessionTarget,
 ) -> Result<EngineSession> {
     // Register the embedder profile BEFORE initializing diagnostics: the diag
@@ -1022,16 +1024,17 @@ fn engine_session_inner(
     } else {
         nub_setting_defaults(detected.as_ref(), truly_fresh, &cwd, store_locality)
     };
-    let native_mode = native_pm_mode(detected.as_ref(), truly_fresh, &cwd);
+    // A detached session installs into a directory nub made, so nub owns it.
+    let native_mode = detached || native_pm_mode(detected.as_ref(), truly_fresh, &cwd);
     // The `nub.jsonc` layout fields apply under every identity. Resolution
     // fields remain Nub-identity-only in `scoped_install_settings`. Quiet
-    // project-graph readers apply the same split without warning;
-    // transient/global commands opt out because their scratch/global work must
-    // not be shaped by CWD.
-    let install = (project_install_config == ProjectInstallConfig::Apply)
-        .then(crate::project_config::effective_config)
-        .flatten()
-        .map(|config| &config.values.install);
+    // project-graph readers apply the same split without warning.
+    let install =
+        crate::project_config::effective_config().and_then(|config| match install_config {
+            InstallConfig::Project => Some(&config.values.install),
+            InstallConfig::User => config.global.as_ref().map(|user| &user.values.install),
+            InstallConfig::None => None,
+        });
     let native_install = lower_native_install_settings_for_mode(install, &setting_defaults)?;
     if !native_mode
         && noise == ConfigScopeNoise::Warn
@@ -1925,8 +1928,12 @@ pub(crate) fn project_store_dir() -> String {
 /// provisioning — the project *said* who manages it — and the version token is
 /// the pinned version when declared, else the engine's parity version for
 /// pnpm and `?` (pnpm's own convention for an unknown version) for the roles
-/// whose real tool nub does not embed. A detached session plays no project's
-/// role, so it reads no declaration and leads with nub.
+/// whose real tool nub does not embed.
+///
+/// A scratch install belongs to no project, but the tool it launches works in
+/// the caller's: a scaffolder reads this to pick the package manager it runs
+/// there. So it reports the caller's role, as `nubx` does for an installed bin.
+/// A global install has no caller, and leads with nub.
 fn lifecycle_ua_product(
     detected: Option<&DetectedLockfile>,
     cwd: &Path,
@@ -1935,11 +1942,15 @@ fn lifecycle_ua_product(
     let node_version = nub_core::node::discovery::discover_node(cwd)
         .map(|n| n.version.to_string())
         .unwrap_or_else(|_| "?".to_string());
-    let declared = match target {
-        SessionTarget::Project => nub_core::pm::resolve::declared_pm_raw(cwd),
-        SessionTarget::Global | SessionTarget::Scratch => None,
-    };
-    compose_lifecycle_ua(declared, detected.map(|d| d.kind), &node_version)
+    match target {
+        SessionTarget::Project => compose_lifecycle_ua(
+            nub_core::pm::resolve::declared_pm_raw(cwd),
+            detected.map(|d| d.kind),
+            &node_version,
+        ),
+        SessionTarget::Scratch => run_lifecycle_ua_product(cwd, &node_version),
+        SessionTarget::Global => compose_lifecycle_ua(None, None, &node_version),
+    }
 }
 
 /// Role-aware lifecycle UA *product tokens* for the `nub run` / `nub exec`
