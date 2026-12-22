@@ -580,6 +580,7 @@ dependencies = [
  "napi-derive",
  "nub-cache-key",
  "nub-data-formats",
+ "nub-phantom-core",
  "nub-tsconfig",
  "oxc",
  "oxc_napi",
@@ -587,6 +588,17 @@ dependencies = [
  "oxc_traverse",
  "rustc-hash",
  "serde_json",
+]
+
+[[package]]
+name = "nub-phantom-core"
+version = "0.1.0"
+dependencies = [
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_parser",
+ "oxc_span",
 ]
 
 [[package]]

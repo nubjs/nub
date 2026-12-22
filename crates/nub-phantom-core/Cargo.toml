@@ -12,13 +12,22 @@
 # WITHOUT dragging the full-oxc compile into the shipped CLI + every CI leg. The
 # versions are pinned EXACT to the workspace's `oxc` pin (=0.140.0) and move in
 # lockstep with it — see the root Cargo.toml OXC_VERSION note.
+#
+# SELF-CONTAINED MANIFEST (no `*.workspace = true`): this crate is a member of the
+# ROOT workspace but is ALSO a cross-workspace path dependency of
+# `crates/nub-native` (its own panic=unwind workspace). The release `cross` build
+# runs `cd crates/nub-native && cross build`, where the repo-root manifest is
+# absent, so any inherited field would fail to resolve ("failed to find a
+# workspace root"). `scripts/cross-manifests.test.mts` holds every such crate to
+# this. The version is the crate's own and a release does not stamp it, so no lock
+# that records it moves. `rust-version` is the root workspace's, which oxc sets.
 [package]
 name = "nub-phantom-core"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/nubjs/nub"
 
 [lib]
 name = "nub_phantom_core"
@@ -31,5 +40,7 @@ oxc_ast_visit = "=0.140.0"
 oxc_parser = "=0.140.0"
 oxc_span = "=0.140.0"
 
-[lints]
-workspace = true
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
