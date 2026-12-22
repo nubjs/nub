@@ -1060,6 +1060,36 @@ fn test_parse_npmrc_comments_and_blanks() {
 }
 
 #[test]
+fn test_parse_npmrc_strips_inline_comments_like_npm() {
+    let dir = tempfile::tempdir().unwrap();
+    let rc = dir.path().join(".npmrc");
+    std::fs::write(
+        &rc,
+        concat!(
+            "registry=https://registry.example.com/ # mirror\n",
+            "@acme:registry=https://acme.example.com/npm/ ; acme\n",
+            "fetch-retries=5;retries\n",
+            "user-agent=\"ua # kept\"\n",
+            "_password=a\\#b\\;c\\\\d\\x\n",
+        ),
+    )
+    .unwrap();
+
+    let entries = parse_npmrc(&rc).unwrap();
+    let values: Vec<&str> = entries.iter().map(|(_, v)| v.as_str()).collect();
+    assert_eq!(
+        values,
+        [
+            "https://registry.example.com/",
+            "https://acme.example.com/npm/",
+            "5",
+            "ua # kept",
+            "a#b;c\\d\\x",
+        ]
+    );
+}
+
+#[test]
 fn test_substitute_env() {
     // Use a unique var name and unsafe block (required in edition 2024)
     unsafe { std::env::set_var("AUBE_TEST_TOKEN_CFG", "mytoken") };
