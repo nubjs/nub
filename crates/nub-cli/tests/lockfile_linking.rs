@@ -3755,6 +3755,9 @@ fn a_project_reads_the_lockfile_it_shares() {
         dir: project.dir.join("packages/a"),
         home: project.home.clone(),
     };
+    // Left from before the projects shared one.
+    let old = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n";
+    project.write("packages/a/nub.lock", old);
     for project in [&project, &member] {
         let out = project.run(&["peers", "check"]);
         let issues = String::from_utf8_lossy(&out.stdout);
@@ -3859,6 +3862,18 @@ fn a_project_reviews_and_reruns_the_builds_of_its_lockfile() {
         ] {
             project.nub(&command.split(' ').collect::<Vec<_>>());
         }
+        // Nor does it need a lockfile, where each project has its own.
+        if !shared {
+            std::fs::remove_file(project.dir.join("pnpm-lock.yaml")).unwrap();
+        }
+        let table = project.nub(&["outdated", "-r", "--long"]);
+        assert!(
+            table.contains("native-a") && table.contains("native-b"),
+            "shared={shared}: {table}"
+        );
+        project.nub(&["prune"]);
+        let kept = |name: &str| built(name).with_file_name("package.json").exists();
+        assert_eq!(["a", "b"].map(kept), [true, true], "shared={shared}");
     }
 }
 

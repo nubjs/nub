@@ -32,13 +32,20 @@ pub(crate) fn load_graph(
     }
 }
 
-/// The folder whose lockfile covers the project at `project_dir`: the root of its
-/// workspace, unless the project has a lockfile of its own.
-pub fn lockfile_project_dir(project_dir: &Path) -> PathBuf {
-    let own = aube_lockfile::lockfile_to_read(project_dir).is_some()
-        || super::install::unshared_lockfile_workspace_root(project_dir).is_some();
+/// The folder whose lockfile covers the project at `project_dir`, as an install picks
+/// it: the root of its workspace, unless each project has its own. A lockfile the
+/// project was left with loses to the one it shares.
+pub(crate) fn lockfile_project_dir(project_dir: &Path) -> PathBuf {
+    let has_lockfile = |dir: &Path| aube_lockfile::lockfile_to_read(dir).is_some();
+    let shares = |root: &PathBuf| {
+        super::install::unshared_lockfile_workspace_root(project_dir).is_none()
+            && (!has_lockfile(project_dir)
+                || has_lockfile(root)
+                    && aube_workspace::find_workspace_packages(root)
+                        .is_ok_and(|projects| projects.iter().any(|dir| dir == project_dir)))
+    };
     crate::dirs::find_workspace_root(project_dir)
-        .filter(|_| !own)
+        .filter(shares)
         .unwrap_or_else(|| project_dir.to_path_buf())
 }
 
