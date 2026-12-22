@@ -24,7 +24,7 @@ const sources = (entry: string): string[] => {
   return readdirSync(path.join(ROOT, entry)).flatMap((name) => sources(`${entry}/${name}`))
 }
 
-test('nothing that ships asks the GitHub API for a release', () => {
+void test('nothing that ships asks the GitHub API for a release', () => {
   assert.match('https://api.github.com/repos/{RELEASE_REPO}/releases/latest', API_LOOKUP)
   const files = SHIPPED.flatMap(sources)
   for (const file of ['install.sh', 'install.ps1', 'site/public/install.sh', 'setup-node/action.yml', 'crates/nub-cli/src/cli.rs']) {
