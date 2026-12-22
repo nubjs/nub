@@ -15,10 +15,11 @@
 //! - `aube store prune` — mark global virtual-store entries reachable from
 //!   registered projects, remove the rest, sweep the extracted-tree tier at
 //!   `<store>/v1/trees/` and the global virtual store's pre-`v1` layout the
-//!   same way, then remove unreferenced CAS files. CAS pruning uses hardlink
-//!   counts where available and cached package indexes on reflink
-//!   filesystems. `--dry-run` reports the same totals without deleting
-//!   anything.
+//!   same way, remove the builds in the side-effects cache that no install
+//!   has saved or restored for 30 days, then remove unreferenced CAS files.
+//!   CAS pruning uses hardlink counts where available and cached package
+//!   indexes on reflink filesystems. `--dry-run` reports the same totals
+//!   without deleting anything.
 //! - `aube store status` — verify every file referenced by a cached package
 //!   index still exists in the store and its BLAKE3 hash matches. Exits 0
 //!   when everything is consistent, 1 when any corruption is found.
@@ -63,8 +64,9 @@ pub enum StoreCommand {
     /// registered project. Entries older releases wrote outside the versioned
     /// namespace are swept too, against the project registry those releases
     /// kept, and held for a grace period first. It sweeps the extracted-tree
-    /// cache on the same evidence and with the same hold. It then prunes
-    /// content-store files.
+    /// cache on the same evidence and with the same hold, and removes the
+    /// builds in the side-effects cache that no install has saved or restored
+    /// for 30 days. It then prunes content-store files.
     ///
     /// On reflink filesystems such as APFS or btrfs, link counts cannot prove
     /// project reachability, so content-store pruning relies on cached package
@@ -108,6 +110,7 @@ struct PruneReport {
     global_virtual_store: GvsStats,
     legacy_global_virtual_store: LegacyGvsStats,
     extracted_trees: TreesStats,
+    side_effects_cache: BuildsStats,
     content_store: CasStats,
     reclaimable_bytes_upper_bound: u64,
     warnings: Vec<StructuredWarning>,
@@ -170,6 +173,15 @@ struct TreesStats {
     /// The registry named no project that still resolves while the tier holds
     /// entries, so it was not swept at all.
     skipped_no_projects: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildsStats {
+    entries: usize,
+    bytes_upper_bound: u64,
+    /// Saved or restored recently enough to keep.
+    held_entries: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -244,6 +256,16 @@ struct TreesPrunePlan {
     /// Reported, never acted on: the registry knows of no live project while
     /// the tier holds entries.
     skipped_no_projects: bool,
+}
+
+/// Plan for the side-effects cache, which holds packages as their build scripts
+/// left them.
+#[derive(Debug, Default)]
+struct BuildsPrunePlan {
+    entries: Vec<std::path::PathBuf>,
+    held: usize,
+    files: Vec<super::gvs_registry::CandidateFile>,
+    vanished_files: Vec<std::path::PathBuf>,
 }
 
 pub async fn run(args: StoreArgs) -> miette::Result<()> {
@@ -487,7 +509,16 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
     let cas_plan = plan_cas_prune(store.root(), &referenced, &gvs_plan, &legacy_plan)?;
     let trees = store.trees_dir();
     let trees_plan = plan_trees_prune(&trees, &store.virtual_store_dir(), &gvs_plan.live_projects);
-    let report = build_prune_report(&store, &gvs_plan, &legacy_plan, &trees_plan, &cas_plan);
+    let builds = super::install::side_effects_cache_root(&store);
+    let builds_plan = plan_builds_prune(&builds);
+    let report = build_prune_report(
+        &store,
+        &gvs_plan,
+        &legacy_plan,
+        &trees_plan,
+        &builds_plan,
+        &cas_plan,
+    );
 
     if json {
         let output = serde_json::to_string_pretty(&report).into_diagnostic()?;
@@ -502,6 +533,7 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
         super::gvs_registry::apply_prune(&store.virtual_store_dir(), &gvs_plan)?;
         apply_legacy_gvs_prune(&legacy_plan);
         apply_trees_prune(&trees, &trees_plan);
+        super::install::remove_cached_builds(&builds, &builds_plan.entries, GRACE);
         for path in &cas_plan.paths {
             std::fs::remove_file(path).map_err(|e| {
                 miette!(
@@ -549,6 +581,15 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
             candidate_bytes(&trees_plan.files) as f64 / 1_048_576.0
         );
     }
+    if !builds_plan.entries.is_empty() {
+        // A project that restored one of these has hard links to its files, and
+        // keeps them.
+        eprintln!(
+            "{verb} {} (up to {:.1} MB) from the side-effects cache",
+            pluralizer::pluralize("entry", builds_plan.entries.len() as isize, true),
+            candidate_bytes(&builds_plan.files) as f64 / 1_048_576.0
+        );
+    }
     if !cas_plan.files.is_empty() {
         let size_prefix = if args.dry_run { "up to " } else { "" };
         eprintln!(
@@ -561,6 +602,7 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
         && gvs_plan.stale_records.is_empty()
         && cas_plan.files.is_empty()
         && trees_plan.entries.is_empty()
+        && builds_plan.entries.is_empty()
         && legacy_plan.entries.is_empty()
         && legacy_plan.bookkeeping.is_empty()
     {
@@ -581,6 +623,13 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
         eprintln!(
             "No projects are registered against the store; skipping the extracted-tree cache.\n\
              Run an install in each project you want kept, then prune again."
+        );
+    }
+    if builds_plan.held > 0 {
+        eprintln!(
+            "Holding {} of the side-effects cache used in the last {} days.",
+            pluralizer::pluralize("entry", builds_plan.held as isize, true),
+            GRACE.as_secs() / 86_400,
         );
     }
     if !legacy_plan.deferred.is_empty() {
@@ -617,6 +666,13 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
             code = aube_codes::warnings::WARN_AUBE_STORE_PRUNE_ENTRY_DISAPPEARED,
             path = %path.display(),
             "extracted-tree file disappeared while building the prune plan"
+        );
+    }
+    for path in &builds_plan.vanished_files {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_STORE_PRUNE_ENTRY_DISAPPEARED,
+            path = %path.display(),
+            "side-effects cache file disappeared while building the prune plan"
         );
     }
     Ok(())
@@ -752,6 +808,7 @@ fn build_prune_report(
     gvs_plan: &super::gvs_registry::GvsPrunePlan,
     legacy_plan: &LegacyGvsPrunePlan,
     trees_plan: &TreesPrunePlan,
+    builds_plan: &BuildsPrunePlan,
     cas_plan: &CasPrunePlan,
 ) -> PruneReport {
     let mut mutation_roots = vec![
@@ -760,6 +817,10 @@ fn build_prune_report(
         mutation_root("packageIndex", store.index_dir()),
         mutation_root("globalVirtualStore", store.virtual_store_dir()),
         mutation_root("extractedTrees", store.trees_dir()),
+        mutation_root(
+            "sideEffectsCache",
+            super::install::side_effects_cache_root(store),
+        ),
         mutation_root(
             "projectRegistry",
             store
@@ -825,6 +886,12 @@ fn build_prune_report(
             count: trees_plan.entries.len(),
         },
         PlannedAction {
+            kind: "pruneSideEffectsCacheEntries",
+            from: None,
+            to: None,
+            count: builds_plan.entries.len(),
+        },
+        PlannedAction {
             kind: "pruneContentStoreFiles",
             from: None,
             to: None,
@@ -837,6 +904,7 @@ fn build_prune_report(
         .iter()
         .chain(&legacy_plan.files)
         .chain(&trees_plan.files)
+        .chain(&builds_plan.files)
         .chain(&cas_plan.files)
     {
         unique.entry(file.identity.clone()).or_insert(file.bytes);
@@ -864,6 +932,11 @@ fn build_prune_report(
             deferred_entries: trees_plan.deferred.len(),
             skipped_no_projects: trees_plan.skipped_no_projects,
         },
+        side_effects_cache: BuildsStats {
+            entries: builds_plan.entries.len(),
+            bytes_upper_bound: candidate_bytes(&builds_plan.files),
+            held_entries: builds_plan.held,
+        },
         content_store: CasStats {
             files: cas_plan.files.len(),
             bytes_upper_bound: candidate_bytes(&cas_plan.files),
@@ -884,6 +957,12 @@ fn build_prune_report(
                     .vanished_files
                     .iter()
                     .map(|path| ("extracted-tree file", path)),
+            )
+            .chain(
+                builds_plan
+                    .vanished_files
+                    .iter()
+                    .map(|path| ("side-effects cache file", path)),
             )
             .map(|(what, path)| StructuredWarning {
                 code: aube_codes::warnings::WARN_AUBE_STORE_PRUNE_ENTRY_DISAPPEARED,
@@ -1073,6 +1152,29 @@ fn apply_trees_prune(trees: &Path, plan: &TreesPrunePlan) {
     // `state` holds only entries still on disk and still unreferenced, so the
     // file cannot grow without bound.
     write_grace_state(trees, &state);
+}
+
+/// Plan the side-effects cache sweep.
+///
+/// Nothing refers to an entry: a project that restored one has its files, and an
+/// install looks it up by what the package holds. So an entry goes by its date alone,
+/// [`GRACE`] after an install last saved or restored it. Dropping one too early costs a
+/// build.
+fn plan_builds_prune(root: &Path) -> BuildsPrunePlan {
+    let mut plan = BuildsPrunePlan::default();
+    for (path, used) in super::install::cached_builds(root) {
+        if super::install::unused_for(used, GRACE) {
+            let _ = super::gvs_registry::collect_candidate_files(
+                &path,
+                &mut plan.files,
+                &mut plan.vanished_files,
+            );
+            plan.entries.push(path);
+        } else {
+            plan.held += 1;
+        }
+    }
+    plan
 }
 
 /// The global virtual store's pre-`v1` root: the parent of today's versioned
@@ -2164,6 +2266,42 @@ mod extracted_tree_prune_tests {
         sweep(&trees, &gvs, &live(&gvs));
 
         assert_eq!(names(&trees), vec![current]);
+    }
+
+    #[test]
+    fn a_cached_build_goes_once_no_install_used_it_for_30_days() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("side-effects-v1");
+        let build = |package: &str, days: u64| {
+            let dir = root
+                .join(package)
+                .join("linux-x64-node26")
+                .join("a".repeat(128));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("built.node"), "built").unwrap();
+            let used = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+            aube_util::fs::set_dir_date(&dir, used).unwrap();
+        };
+        build("used@1.0.0", 29);
+        build("unused@1.0.0", 31);
+
+        // A save that was cut short in a package that has no build.
+        let engine = root.join("cut@1.0.0").join("linux-x64-node26");
+        let staged = engine.join(".tmp-side-effects-0011223344556677-1");
+        std::fs::create_dir_all(&staged).unwrap();
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+        aube_util::fs::set_dir_date(&staged, long_ago).unwrap();
+
+        let plan = plan_builds_prune(&root);
+        assert_eq!((plan.entries.len(), plan.held), (1, 1));
+        assert_eq!(candidate_bytes(&plan.files), 5);
+        assert_eq!(
+            names(&root),
+            vec!["cut@1.0.0", "unused@1.0.0", "used@1.0.0"]
+        );
+
+        super::super::install::remove_cached_builds(&root, &plan.entries, GRACE);
+        assert_eq!(names(&root), vec!["used@1.0.0"]);
     }
 
     /// The registry is the only reachability evidence there is, so a registry

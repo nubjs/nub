@@ -20,7 +20,7 @@ The `nub node` subcommands cover the explicit steps: warming the cache, listing 
 
 A pin can be a `.node-version`, a `.nvmrc`, or an `engines.node` range in `package.json`. When that Node is already on your machine, Nub uses it. Otherwise Nub downloads the stock build from nodejs.org, verifies its SHA-256, and caches it under `~/.cache/nub/node`.
 
-With no pin, Nub uses the `node` on your `PATH`. On a machine with no Node at all, it provisions the latest release, reusing the newest cached version if there is one:
+With no pin, Nub uses the `node` on your `PATH`. On a machine with no Node, it reuses the newest cached version or provisions the latest release that can run there (on Linux, Node 25 and later need `libatomic`):
 
 ```console
 $ nub app.ts          # fresh machine: no pin, no Node on PATH
@@ -30,7 +30,7 @@ Installed in 5.1s
 # ...your script runs
 ```
 
-Each unpinned run there uses the latest release; [`nub node pin`](#nub-node-pin) makes it reproducible.
+Without a pin, the version depends on the machine; [`nub node pin`](#nub-node-pin) makes it reproducible.
 
 ## Version precedence
 
@@ -47,7 +47,7 @@ Nub walks up from your working directory to the nearest pin. Highest precedence 
 5. **`.nvmrc`**
 6. **`.tool-versions`** — the asdf/mise file
 7. **`package.json#/engines/node`**
-8. **No pin** — the `node` on `PATH`, else the newest cached version, else a download of the latest release
+8. **No pin** — the `node` on `PATH`, else the newest cached version, else a download of the latest release that can run on the machine
 
 The first two name a binary and skip version resolution entirely; see [`nodeExecutable`](/docs/config#nodeexecutable). Both `package.json` fields are read from the workspace root when there is one, so a monorepo pins its Node once. Dependency build scripts use that root pin during an install, while `nub run` inside a member uses the member's own pin.
 
@@ -60,7 +60,7 @@ Both fields take the `engines.node` grammar, so either can hold a range or an ex
 }
 ```
 
-An exact version pins the patch too. A range uses a Node already on your machine that satisfies it, otherwise the newest published release in it. The `onFail` policy does not apply to the `node` entry. A `devEngines.runtime` that names only another runtime, such as Bun, stops the run unless its `onFail` is `"warn"` or `"ignore"`.
+An exact version pins the patch too. A range uses a Node already on your machine that satisfies it, otherwise the newest published release in range that can run there. The `onFail` policy does not apply to the `node` entry. A `devEngines.runtime` that names only another runtime, such as Bun, stops the run unless its `onFail` is `"warn"` or `"ignore"`.
 
 <Callout>
 Read the [full docs](https://docs.npmjs.com/cli/v11/configuring-npm/package-json#devengines) for the `devEngines` and `engines` fields on docs.npmjs.com.

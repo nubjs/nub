@@ -7,8 +7,14 @@ use std::path::{Path, PathBuf};
 /// `node_modules` directories are skipped, non-files are ignored, and each
 /// relative path, content hash, and executable bit contributes to the result.
 /// The install freshness check uses it without writing the files to the CAS.
-pub fn directory_content_fingerprint(dir: &Path) -> Result<String, Error> {
-    let entries = collect_directory_fingerprints(dir, true)?;
+///
+/// `bundled` lists what is installed from below `node_modules` all the same,
+/// as for [`Store::import_files`].
+pub fn directory_content_fingerprint(
+    dir: &Path,
+    bundled: &[(PathBuf, String)],
+) -> Result<String, Error> {
+    let entries = collect_directory_fingerprints(dir, bundled, true)?;
     Ok(content_fingerprint(&entries))
 }
 
@@ -16,8 +22,11 @@ pub fn directory_content_fingerprint(dir: &Path) -> Result<String, Error> {
 /// [`directory_content_fingerprint`]. This stats every included file but does
 /// not read its contents, letting warm install checks avoid unbounded file I/O
 /// when the source tree is unchanged.
-pub fn directory_metadata_fingerprint(dir: &Path) -> Result<String, Error> {
-    let entries = collect_directory_fingerprints(dir, false)?;
+pub fn directory_metadata_fingerprint(
+    dir: &Path,
+    bundled: &[(PathBuf, String)],
+) -> Result<String, Error> {
+    let entries = collect_directory_fingerprints(dir, bundled, false)?;
     Ok(metadata_fingerprint(&entries))
 }
 
@@ -25,8 +34,11 @@ pub fn directory_metadata_fingerprint(dir: &Path) -> Result<String, Error> {
 ///
 /// State writes need both values. Combining them avoids a second traversal
 /// after reading the source files for the authoritative content fingerprint.
-pub fn directory_fingerprints(dir: &Path) -> Result<(String, String), Error> {
-    let entries = collect_directory_fingerprints(dir, true)?;
+pub fn directory_fingerprints(
+    dir: &Path,
+    bundled: &[(PathBuf, String)],
+) -> Result<(String, String), Error> {
+    let entries = collect_directory_fingerprints(dir, bundled, true)?;
     Ok((
         content_fingerprint(&entries),
         metadata_fingerprint(&entries),
@@ -82,20 +94,22 @@ fn metadata_fingerprint(entries: &[DirectoryFileFingerprint]) -> String {
 
 fn collect_directory_fingerprints(
     source: &Path,
+    bundled: &[(PathBuf, String)],
     hash_content: bool,
 ) -> Result<Vec<DirectoryFileFingerprint>, Error> {
+    let fingerprint = |path: &Path, rel: String| {
+        let metadata = std::fs::metadata(path)
+            .map_err(|e| Error::Tar(format!("metadata {}: {e}", path.display())))?;
+        fingerprint_file(path, rel, &metadata, hash_content)
+    };
     let mut entries = Vec::new();
     if source.is_file() {
-        let metadata = std::fs::metadata(source)
-            .map_err(|e| Error::Tar(format!("metadata {}: {e}", source.display())))?;
-        entries.push(fingerprint_file(
-            source,
-            String::new(),
-            &metadata,
-            hash_content,
-        )?);
+        entries.push(fingerprint(source, String::new())?);
     } else {
         collect_directory_fingerprints_recursive(source, source, hash_content, &mut entries)?;
+    }
+    for (path, rel) in bundled {
+        entries.push(fingerprint(path, rel.clone())?);
     }
     Ok(entries)
 }
@@ -882,28 +896,33 @@ mod directory_fingerprint_tests {
         let source = temp.path().join("source");
         std::fs::create_dir_all(source.join("lib")).unwrap();
         std::fs::create_dir_all(source.join("node_modules/ignored")).unwrap();
+        std::fs::create_dir_all(source.join("node_modules/bundled")).unwrap();
         std::fs::write(source.join("package.json"), br#"{"name":"local"}"#).unwrap();
         std::fs::write(source.join("lib/index.js"), b"module.exports = 'v1';\n").unwrap();
         std::fs::write(source.join("node_modules/ignored/index.js"), b"ignored\n").unwrap();
+        let rel = "node_modules/bundled/index.js";
+        std::fs::write(source.join(rel), b"bundled\n").unwrap();
+        let bundled = [(source.join(rel), rel.to_string())];
 
         let store = Store::at(temp.path().join("store"));
-        let index = store.import_directory(&source).unwrap();
-        let (content_hash, metadata_hash) = directory_fingerprints(&source).unwrap();
+        let mut index = store.import_directory(&source).unwrap();
+        index.extend(store.import_files(&bundled).unwrap());
+        let (content_hash, metadata_hash) = directory_fingerprints(&source, &bundled).unwrap();
         assert_eq!(content_hash, crate::index_content_fingerprint(&index));
         assert_eq!(
             metadata_hash,
-            directory_metadata_fingerprint(&source).unwrap()
+            directory_metadata_fingerprint(&source, &bundled).unwrap()
         );
 
         let before_content = content_hash;
         std::fs::write(source.join("lib/index.js"), b"module.exports = 'v2';\n").unwrap();
-        let after_content = directory_content_fingerprint(&source).unwrap();
+        let after_content = directory_content_fingerprint(&source, &bundled).unwrap();
         assert_ne!(before_content, after_content);
 
         std::fs::write(source.join("lib/added.js"), b"added\n").unwrap();
         assert_ne!(
             metadata_hash,
-            directory_metadata_fingerprint(&source).unwrap()
+            directory_metadata_fingerprint(&source, &bundled).unwrap()
         );
     }
 }

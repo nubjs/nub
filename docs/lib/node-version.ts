@@ -9,7 +9,9 @@ export async function getLatestNode(): Promise<NodeVersion> {
     });
     if (!res.ok) return FALLBACK;
     const all = (await res.json()) as { version: string }[];
-    const full = all[0]?.version?.replace(/^v/, '');
+    // nodejs.org lists the next major's alphas first.
+    const latest = all.find(({ version }) => !version.includes('-'));
+    const full = latest?.version.replace(/^v/, '');
     if (!full) return FALLBACK;
     return { full, major: full.split('.')[0]! };
   } catch {

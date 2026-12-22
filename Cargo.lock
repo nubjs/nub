@@ -208,7 +208,6 @@ dependencies = [
  "futures-util",
  "glob",
  "hex",
- "ignore",
  "is_ci",
  "libc",
  "miette",
@@ -291,6 +290,7 @@ dependencies = [
  "memchr",
  "miette",
  "node-semver",
+ "pathdiff",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -2059,22 +2059,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ignore"
-version = "0.4.26"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b915661dd01db3f05050265b2477bcc6527b3792388e2749b41623cc592be67d"
-dependencies = [
- "crossbeam-deque",
- "globset",
- "log",
- "memchr",
- "regex-automata",
- "same-file",
- "walkdir",
- "winapi-util",
-]
-
-[[package]]
 name = "image"
 version = "0.25.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2713,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "nub-cli"
-version = "0.11.5"
+version = "0.11.6"
 dependencies = [
  "anyhow",
  "aube",
@@ -2788,7 +2772,7 @@ dependencies = [
 
 [[package]]
 name = "nub-core"
-version = "0.11.5"
+version = "0.11.6"
 dependencies = [
  "anyhow",
  "aube-npmrc",
@@ -2846,7 +2830,7 @@ version = "0.1.0"
 
 [[package]]
 name = "nub-phantom-core"
-version = "0.11.5"
+version = "0.1.0"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -2857,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "nub-phantom-scan"
-version = "0.11.5"
+version = "0.11.6"
 dependencies = [
  "nub-phantom-core",
  "serde",

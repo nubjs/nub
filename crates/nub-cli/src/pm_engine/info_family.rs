@@ -260,7 +260,7 @@ verb_cli! {
         #[usage(subcommand)]
         command: aube::commands::peers::PeersCommand,
         /// Change to directory before running.
-        #[usage(short = 'C', long = "dir", value_name = "DIR")]
+        #[usage(short = 'C', long = "dir", value_name = "DIR", global)]
         dir: Option<PathBuf>,
     }
 }
@@ -751,9 +751,9 @@ mod tests {
         let query = parse!(QueryCli, &[":deprecated", "--parseable"]);
         assert_eq!(query.args.selector, ":deprecated");
 
-        let view = parse!(ViewCli, &["react@next", "dist.tarball"]);
+        let view = parse!(ViewCli, &["react@next", "name", "dist.tarball"]);
         assert_eq!(view.args.package.as_deref(), Some("react@next"));
-        assert_eq!(view.args.field.as_deref(), Some("dist.tarball"));
+        assert_eq!(view.args.fields, ["name", "dist.tarball"]);
 
         let check = parse!(CheckCli, &["--json"]);
         assert!(check.args.json);

@@ -375,6 +375,28 @@ YAML
 	assert_success
 }
 
+@test "aube update --interactive offers what a catalog entry admits" {
+	# the entry in the catalog | what a row's middle cell installs
+	while IFS='|' read -r declared installed; do
+		rm -rf node_modules ./*lock*
+		echo '{"name":"root","private":true,"dependencies":{"z-negative":"catalog:"}}' >package.json
+		# The lockfile keeps the version of the first install where the entry admits it.
+		for range in 1.0.0 "$declared"; do
+			printf 'packages:\n  - "."\ncatalog:\n  z-negative: npm:is-negative@%s\n' "$range" >pnpm-workspace.yaml
+			run aube install
+			assert_success
+		done
+		# Space moves the row to its middle cell, and Return confirms.
+		run bash -c "printf ' \r' | script -qec 'aube update --interactive' /dev/null"
+		assert_success
+		run node -p 'require("./node_modules/z-negative/package.json").version'
+		assert_output "$installed"
+	done <<-'CASES'
+		^1.0.0|1.0.1
+		1.0.0|1.0.1
+	CASES
+}
+
 @test "aube update: skips registry for package.json workspace deps" {
 	cat >package.json <<'EOF'
 {"workspaces":["sub"],"dependencies":{"happy-sunny-hippo":"workspace:"}}
@@ -708,6 +730,12 @@ EOF
 	run aube update nonexistent-pkg
 	assert_failure
 	assert_output --partial "not a dependency"
+
+	# So does a name the flags leave out, unless it is an optional one that is ignored.
+	printf 'packages: []\nignoredOptionalDependencies: [is-odd]\n' >pnpm-workspace.yaml
+	run aube update --dev is-odd
+	assert_failure
+	assert_output --partial "not a dependency"
 }
 
 @test "aube update: preserves package.json specifiers" {
@@ -774,10 +802,9 @@ EOF
 	run aube update --lockfile-only --latest is-odd
 	assert_success
 
-	# package.json gets the manifest rewrite (--latest flag).
-	run grep '"is-odd"' package.json
+	# The declared range admits the new version, so package.json keeps it.
+	run grep '"is-odd": ">=0.1.0"' package.json
 	assert_success
-	refute_output --partial '>=0.1.0'
 
 	# Lockfile is fresh, but no node_modules.
 	run grep 'is-odd@3' aube-lock.yaml
@@ -960,4 +987,127 @@ EOF
 	assert_success
 	run grep -E '^time:' aube-lock.yaml
 	assert_failure
+}
+
+@test "aube update saves a range that admits the version it installs" {
+	# declared range | what is updated | saved range | installed version
+	while IFS='|' read -r declared target saved installed; do
+		rm -rf node_modules ./*lock*
+		echo "{\"name\":\"root\",\"private\":true,\"dependencies\":{\"is-odd\":\"$declared\"}}" >package.json
+		run aube install
+		assert_success
+		# shellcheck disable=SC2086
+		run aube update --lockfile-only $target
+		assert_success
+		tr -d ' \n' <package.json >compact.json
+		run grep -F "\"is-odd\":\"$saved\"" compact.json
+		assert_success
+		run aube install --frozen-lockfile
+		assert_success
+		run node -p 'require("./node_modules/is-odd/package.json").version'
+		assert_output "$installed"
+	done <<-'CASES'
+		>0.1.0|is-odd@0.1.2|>0.1.0|0.1.2
+		<3.0.0|--latest is-odd|^3.0.1|3.0.1
+		<3.0.0|is-odd@3.0.0|3.0.0|3.0.0
+		0.x|--latest is-odd|~3.0.1|3.0.1
+	CASES
+}
+
+@test "aube update takes a catalog entry to the version it names" {
+	echo '{"name":"root","private":true,"dependencies":{"is-odd":"catalog:"}}' >package.json
+	# catalog range | version named | saved range
+	while IFS='|' read -r declared named saved; do
+		rm -rf node_modules ./*lock*
+		printf 'packages:\n  - "."\ncatalog:\n  is-odd: "%s"\n' "$declared" >pnpm-workspace.yaml
+		run aube install
+		assert_success
+		run aube update --lockfile-only "is-odd@$named"
+		assert_success
+		tr -d "\"'" <pnpm-workspace.yaml >plain.yaml
+		run grep -Fx "  is-odd: $saved" plain.yaml
+		assert_success
+		run aube install --frozen-lockfile
+		assert_success
+		run node -p 'require("./node_modules/is-odd/package.json").version'
+		assert_output "$named"
+	done <<-'CASES'
+		^0.1.0|3.0.0|^3.0.0
+		<3.0.0|3.0.0|3.0.0
+		npm:@pnpm.e2e/foo|100.0.0|npm:@pnpm.e2e/foo@100.0.0
+	CASES
+}
+
+@test "aube update tells an alias from a dependency on the package it names" {
+	# alias, itself a package too | its range | what is updated | saved range | installed version
+	while IFS='|' read -r alias declared target saved installed; do
+		for home in package.json pnpm-workspace.yaml; do
+			rm -rf node_modules ./*lock*
+			printf 'packages:\n  - "."\ncatalog:\n  %s: %s\n' "$alias" "$declared" >pnpm-workspace.yaml
+			spec=$declared
+			[ $home = package.json ] || spec=catalog:
+			echo "{\"name\":\"root\",\"private\":true,\"dependencies\":{\"is-odd\":\"0.1.2\",\"$alias\":\"$spec\"}}" >package.json
+			run aube install
+			assert_success
+			# shellcheck disable=SC2086
+			run aube update --lockfile-only $target
+			assert_success
+			run grep -F "npm:is-odd@$saved" $home
+			assert_success
+			run aube install --frozen-lockfile
+			assert_success
+			run node -p '["is-odd", process.argv[1]].map(name => require(`./node_modules/${name}/package.json`).version).join(" ")' "$alias"
+			assert_output "0.1.2 $installed"
+		done
+	done <<-'CASES'
+		z-odd|npm:is-odd@0.1.2|z-odd@3.0.0|3.0.0|3.0.0
+		z-odd|npm:is-odd@^3.0.0||^3.0.1|3.0.1
+		is-even|npm:is-odd@~3.0.0|--latest is-even|~3.0.1|3.0.1
+	CASES
+}
+
+@test "aube update goes by the section a repeated name is installed from" {
+	# other section | its range | overridden range | flag | what is saved
+	while IFS='|' read -r section range overridden flag saved; do
+		rm -rf node_modules ./*lock*
+		echo "{\"name\":\"root\",\"private\":true,\"dependencies\":{\"is-odd\":\"^0.1.0\"},\"$section\":{\"is-odd\":\"$range\"},\"overrides\":{\"is-odd@$overridden\":\"0.1.2\"}}" >package.json
+		run aube install
+		assert_success
+		run aube update --lockfile-only --latest "$flag" is-odd
+		assert_success
+		tr -d ' \n' <package.json >compact.json
+		run grep -F "$saved" compact.json
+		assert_success
+		run aube install --frozen-lockfile
+		assert_success
+		run node -p 'require("./node_modules/is-odd/package.json").version'
+		assert_output "3.0.1"
+	done <<-'CASES'
+		devDependencies|~2.0.0|~2.0.0|--prod|"dependencies":{"is-odd":"^3.0.1"}
+		devDependencies|~2.0.0|~2.0.0|--dev|"dependencies":{"is-odd":"^3.0.1"}
+		optionalDependencies|~0.1.0|^0.1.0|--prod|"optionalDependencies":{"is-odd":"~3.0.1"}
+		optionalDependencies|~0.1.0|^0.1.0|--no-optional|"optionalDependencies":{"is-odd":"~3.0.1"}
+	CASES
+}
+
+@test "aube update leaves an optional declaration that is not installed" {
+	# pnpm ignores the optional dependency; npm installs the other declaration.
+	for setup in ignored npm; do
+		rm -rf node_modules ./*lock* pnpm-workspace.yaml
+		if [ $setup = ignored ]; then
+			printf 'packages: []\nignoredOptionalDependencies: [is-odd]\n' >pnpm-workspace.yaml
+		else
+			printf '\ndefault-lockfile-format=npm\n' >>.npmrc
+		fi
+		echo '{"name":"root","private":true,"devDependencies":{"is-odd":"^0.1.0"},"optionalDependencies":{"is-odd":"~2.0.0"}}' >package.json
+		run aube update --lockfile-only --latest is-odd
+		assert_success
+		tr -d ' \n' <package.json >compact.json
+		run grep -F '"devDependencies":{"is-odd":"^3.0.1"},"optionalDependencies":{"is-odd":"~2.0.0"}' compact.json
+		assert_success
+		run aube install --frozen-lockfile
+		assert_success
+		run node -p 'require("./node_modules/is-odd/package.json").version'
+		assert_output "3.0.1"
+	done
 }
