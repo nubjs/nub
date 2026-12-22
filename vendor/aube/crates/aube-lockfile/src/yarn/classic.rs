@@ -766,7 +766,7 @@ pub(super) fn classic_local_source(
     let git = || {
         classic_git_source(resolved).map_or_else(
             || ClassicSource::Unsupported("git".to_string()),
-            ClassicSource::Local,
+            |source| ClassicSource::Local(crate::source::with_declared_subpath(source, range)),
         )
     };
     match range.split_once(':') {
@@ -894,11 +894,11 @@ fn note_git_range<'a>(name: &'a str, range: &'a str, map: &mut BTreeMap<&'a str,
 /// just where it resolves. Empirically (yarn 1.22), a hosted *shorthand*
 /// (`github:owner/repo#ref`, `owner/repo#ref`) resolves to the flat codeload
 /// tarball (`https://codeload.github.com/<owner>/<repo>/tar.gz/<sha>`), while
-/// a *URL* git spec (`git+https://…#<sha>`, `git+ssh://…`, `git://…`) is
-/// echoed back VERBATIM as the `resolved` URL, fragment and all. Emitting a
-/// codeload tarball for a `git+https` declaration makes yarn's GitFetcher
-/// fail `Invariant Violation: Commit hash required` on a frozen install,
-/// because it expects the commit on the URL fragment.
+/// a *URL* git spec (`git+https://…#v1`, `git+ssh://…`, `git://…`) keeps its
+/// URL as declared, with the commit as its fragment. Emitting a codeload
+/// tarball for a `git+https` declaration makes yarn's GitFetcher fail
+/// `Invariant Violation: Commit hash required` on a frozen install, because it
+/// expects the commit on the URL fragment.
 ///
 /// `declared` is the original descriptor recovered from the manifest (the
 /// block-header range). `None` only when there is no resolved commit to pin
@@ -907,7 +907,7 @@ fn yarn_git_resolved(git: &crate::GitSource, declared: &str) -> Option<String> {
     if git.resolved.is_empty() {
         return None;
     }
-    // A URL-form git declaration is echoed verbatim. `parse_git_spec`
+    // A URL-form git declaration keeps its URL. `parse_git_spec`
     // returns a URL only for genuine URL specs (it expands bare/`github:`
     // shorthands into a hosted URL but reports them here via the shorthand
     // check below), so gate on the literal declared prefix instead.
@@ -918,9 +918,8 @@ fn yarn_git_resolved(git: &crate::GitSource, declared: &str) -> Option<String> {
         || ((declared.starts_with("https://") || declared.starts_with("http://"))
             && declared.contains(".git"));
     if is_url_form {
-        // The declaration already carries the committish fragment yarn
-        // needs (`…#<sha>`); echo it unchanged.
-        return Some(declared.to_string());
+        let (url, _) = declared.split_once('#').unwrap_or((declared, ""));
+        return Some(format!("{url}#{}", git.resolved));
     }
     if let Some(hosted) = crate::parse_hosted_git(&git.url)
         && let Some(tarball) = hosted.tarball_url(&git.resolved)
@@ -1102,6 +1101,18 @@ pub fn write_classic(
                     ),
                 )
             })?;
+            if matches!(crate::parse_git_spec(range), Some((_, _, Some(_)))) {
+                return Err(Error::parse(
+                    path,
+                    format!(
+                        "dependency `{}` is a directory inside a git repository \
+                         (`{range}`), which yarn v1 can't install: it would install \
+                         the repository's root instead. Depend on a published \
+                         version of it before migrating to yarn.",
+                        pkg.name
+                    ),
+                ));
+            }
             git_resolved = yarn_git_resolved(git, range);
             format!("{}@{}", pkg.name, range)
         } else if let Some(src) = &pkg.local_source {

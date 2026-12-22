@@ -2196,6 +2196,86 @@ fn git_sourced_packages_are_emitted_with_bun_git_tuple_shape() {
     assert_eq!(git.resolved, short);
 }
 
+// bun clones every repository but a GitHub shorthand, and its install runs
+// `git ls-tree <tag>` in that clone, so the tag is the commit itself.
+#[test]
+fn a_cloned_git_repository_is_tagged_with_its_commit() {
+    let sha = "1c6264b795492e8fdecbc82cb8802fcfbfc08d26";
+    let rewrite = |graph: &LockfileGraph, declared: &str| {
+        let manifest = aube_manifest::PackageJson {
+            name: Some("test".to_string()),
+            dependencies: BTreeMap::from([("dep".to_string(), declared.to_string())]),
+            ..Default::default()
+        };
+        let out = tempfile::NamedTempFile::new().unwrap();
+        write(out.path(), graph, &manifest).unwrap();
+        let body = std::fs::read_to_string(out.path()).unwrap();
+        (body, parse(out.path()).unwrap())
+    };
+
+    for (declared, url) in [
+        (
+            "git+https://git.example.com/org/dep.git#v1",
+            "https://git.example.com/org/dep.git",
+        ),
+        ("gitlab:org/dep#v1", "https://gitlab.com/org/dep.git"),
+    ] {
+        let source = LocalSource::Git(crate::GitSource {
+            url: url.to_string(),
+            committish: Some("v1".to_string()),
+            resolved: sha.to_string(),
+            integrity: None,
+            subpath: None,
+        });
+        let dep_path = source.dep_path("dep");
+        let graph = LockfileGraph {
+            packages: BTreeMap::from([(
+                dep_path.clone(),
+                LockedPackage {
+                    name: "dep".to_string(),
+                    version: "1.0.0".to_string(),
+                    dep_path: dep_path.clone(),
+                    local_source: Some(source),
+                    ..Default::default()
+                },
+            )]),
+            importers: BTreeMap::from([(
+                ".".to_string(),
+                vec![DirectDep {
+                    name: "dep".to_string(),
+                    dep_path,
+                    dep_type: DepType::Production,
+                    specifier: Some(declared.to_string()),
+                }],
+            )]),
+            ..Default::default()
+        };
+        let (fresh, reread) = rewrite(&graph, declared);
+        let entry = format!("\"dep\": [\"dep@git+{url}#{sha}\", {{}}, \"{sha}\"]");
+        assert!(fresh.contains(&entry), "expected {entry} in:\n{fresh}");
+        assert_eq!(rewrite(&reread, declared).0, fresh);
+    }
+
+    // Older versions wrote a shorthand and a tag bun can't use.
+    let old = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        old.path(),
+        r#"{
+  "lockfileVersion": 1,
+  "workspaces": { "": { "name": "test", "dependencies": { "dep": "gitlab:org/dep#v1" } } },
+  "packages": { "dep": ["dep@gitlab:org/dep#1c6264b", {}, "org-dep-1c6264b"] }
+}"#,
+    )
+    .unwrap();
+    let (healed, _) = rewrite(&parse(old.path()).unwrap(), "gitlab:org/dep#v1");
+    assert!(
+        healed.contains(
+            r#""dep": ["dep@git+https://gitlab.com/org/dep.git#1c6264b", {}, "1c6264b"]"#
+        ),
+        "{healed}"
+    );
+}
+
 // A bun-authored git entry (short-sha ident, bun's own pack integrity)
 // must round-trip verbatim — bun verifies that integrity against the
 // artifact it fetches, so re-keying the ident or dropping the hash
@@ -2239,6 +2319,106 @@ fn bun_authored_git_entries_round_trip_with_their_integrity() {
         )),
         "bun-authored git entry must round-trip verbatim; got:\n{body}"
     );
+}
+
+// bun's ident names a repository but no directory inside it. The specifier
+// that declared the dependency does, wherever the lockfile keeps it, and two
+// directories of one repository are two packages.
+#[test]
+fn a_git_directory_is_read_from_the_specifier_that_declares_it() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "dirs",
+      "dependencies": {
+        "cataloged": "catalog:",
+        "host": "^1.0.0",
+        "overridden": "^9.0.0",
+        "root": "github:org/mono#main",
+        "ui": "github:org/mono#main&path:/packages/ui",
+      },
+    },
+  },
+  "overrides": {
+    "overridden": "github:org/mono#main&path:/packages/overridden",
+  },
+  "catalog": {
+    "cataloged": "github:org/mono#main&path:/packages/cataloged",
+  },
+  "packages": {
+    "cataloged": ["cataloged@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "host": ["host@1.0.0", "", { "dependencies": { "ui": "github:org/mono#main&path=packages/ui%26examples" } }, "SRI"],
+    "overridden": ["overridden@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "root": ["root@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "ui": ["ui@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "host/ui": ["ui@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+  }
+}"#
+    .replace("SRI", &fake_sri('c'));
+    std::fs::write(tmp.path(), content).unwrap();
+    let graph = parse(tmp.path()).unwrap();
+
+    let directory = |dep_path: &str| {
+        let pkg = &graph.packages[dep_path];
+        assert_eq!(pkg.version, "github:org/mono#1c6264b", "{dep_path}");
+        let Some(LocalSource::Git(git)) = &pkg.local_source else {
+            panic!("{dep_path} must be a git source, got {pkg:?}");
+        };
+        assert_eq!(git.resolved, "1c6264b", "{dep_path}");
+        git.subpath.clone()
+    };
+    let direct: BTreeMap<&str, Option<String>> = graph.importers["."]
+        .iter()
+        .filter(|dep| dep.name != "host")
+        .map(|dep| (dep.name.as_str(), directory(&dep.dep_path)))
+        .collect();
+    assert_eq!(
+        direct,
+        BTreeMap::from([
+            ("cataloged", Some("packages/cataloged".to_string())),
+            ("overridden", Some("packages/overridden".to_string())),
+            ("root", None),
+            ("ui", Some("packages/ui".to_string())),
+        ])
+    );
+    let nested = &graph.packages["host@1.0.0"].dependencies["ui"];
+    assert_eq!(
+        directory(&format!("ui@{nested}")).as_deref(),
+        Some("packages/ui&examples")
+    );
+
+    // Writing it back records each directory in its own entry. bun can't
+    // install one, and a tag it can't find stops it installing the root.
+    let manifest = aube_manifest::PackageJson {
+        name: Some("dirs".to_string()),
+        dependencies: graph.importers["."]
+            .iter()
+            .map(|dep| (dep.name.clone(), dep.specifier.clone().unwrap()))
+            .collect(),
+        ..Default::default()
+    };
+    let rewrite = |graph: &LockfileGraph| {
+        let out = tempfile::NamedTempFile::new().unwrap();
+        write(out.path(), graph, &manifest).unwrap();
+        let body = std::fs::read_to_string(out.path()).unwrap();
+        (body, parse(out.path()).unwrap())
+    };
+    let (body, reread) = rewrite(&graph);
+    for (entry, directory) in [
+        ("root", ""),
+        ("ui", "&path:/packages/ui"),
+        ("host/ui", "&path=packages/ui%26examples"),
+    ] {
+        let name = entry.trim_start_matches("host/");
+        let line = format!(
+            "\"{entry}\": [\"{name}@github:org/mono#1c6264b{directory}\", {{}}, \"org-mono-1c6264b{directory}\"]"
+        );
+        assert!(body.contains(&line), "missing {line} in:\n{body}");
+    }
+    assert_eq!(rewrite(&reread).0, body);
 }
 
 // A hosted-git dependency the resolver fetched through a codeload archive

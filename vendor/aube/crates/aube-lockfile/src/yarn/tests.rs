@@ -2739,6 +2739,12 @@ fn test_parse_berry_http_and_git_protocols() {
   resolution: "core-pkg@git+ssh://git@github.com/user/mono.git#deadbeef&path:/packages/core"
   languageName: node
   linkType: hard
+
+"cwd-pkg@https://github.com/user/mono.git#head=main&cwd=packages/ui":
+  version: 6.0.0
+  resolution: "cwd-pkg@https://github.com/user/mono.git#cwd=packages%2Fui&commit=abcdef0123456789abcdef0123456789abcdef01"
+  languageName: node
+  linkType: hard
 "#;
     std::fs::write(tmp.path(), content).unwrap();
     let manifest = make_manifest(&[], &[]);
@@ -2747,7 +2753,7 @@ fn test_parse_berry_http_and_git_protocols() {
     // Every package should be present — none silently
     // skipped as "unrecognized protocol". The `.values()` scan
     // below asserts the `LocalSource` shape for each.
-    assert_eq!(graph.packages.len(), 5);
+    assert_eq!(graph.packages.len(), 6);
     let by_name: BTreeMap<&str, &LockedPackage> = graph
         .packages
         .values()
@@ -2774,7 +2780,7 @@ fn test_parse_berry_http_and_git_protocols() {
     assert!(matches!(&ssh.local_source, Some(LocalSource::Git(_))));
 
     // A subpath Nub's writer recorded after the commit is read back,
-    // through either dispatch arm.
+    // through either dispatch arm, and so is Yarn's own `cwd=`.
     for (name, url, commit, subpath) in [
         (
             "ui-pkg",
@@ -2787,6 +2793,12 @@ fn test_parse_berry_http_and_git_protocols() {
             "git+ssh://git@github.com/user/mono.git",
             "deadbeef",
             "packages/core",
+        ),
+        (
+            "cwd-pkg",
+            "https://github.com/user/mono.git",
+            "abcdef0123456789abcdef0123456789abcdef01",
+            "packages/ui",
         ),
     ] {
         let Some(LocalSource::Git(git)) = &by_name[name].local_source else {
@@ -3464,6 +3476,58 @@ fn test_write_classic_git_dep_uses_declared_descriptor_and_codeload_resolved() {
     );
 }
 
+// Yarn 1 checks out whatever `resolved` names, so a URL declaration pinned by a
+// tag or a branch is recorded with its commit. It has no way to install a
+// directory of the repository, so a declaration that names one is refused: Yarn
+// would install the root under that package's name.
+#[test]
+fn write_classic_pins_a_git_url_to_its_commit_and_refuses_a_directory() {
+    let sha = "4ff48cec099f0514c3e9bbca18706c9c21122bfb";
+    let write = |declared: &str| {
+        let (url, committish, subpath) = crate::parse_git_spec(declared).unwrap();
+        let source = LocalSource::Git(crate::GitSource {
+            url,
+            committish,
+            resolved: sha.to_string(),
+            integrity: None,
+            subpath,
+        });
+        let graph = LockfileGraph {
+            packages: BTreeMap::from([(
+                source.dep_path("ui"),
+                LockedPackage {
+                    name: "ui".to_string(),
+                    version: "1.0.0".to_string(),
+                    dep_path: source.dep_path("ui"),
+                    local_source: Some(source),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let out = tempfile::NamedTempFile::new().unwrap();
+        write_classic(out.path(), &graph, &make_manifest(&[("ui", declared)], &[]))
+            .map(|()| std::fs::read_to_string(out.path()).unwrap())
+    };
+
+    let written = write("git+https://git.example.com/mono.git#v1").unwrap();
+    assert!(
+        written.contains(&format!(
+            "\"ui@git+https://git.example.com/mono.git#v1\":\n  version \"1.0.0\"\n  \
+             resolved \"git+https://git.example.com/mono.git#{sha}\"\n"
+        )),
+        "{written}"
+    );
+
+    for declared in [
+        "git+https://git.example.com/mono.git#v1&path:/packages/ui",
+        "github:org/mono#v1&path:/packages/ui",
+    ] {
+        let message = write(declared).unwrap_err().to_string();
+        assert!(message.contains(declared), "{message}");
+    }
+}
+
 // When a git dep's original descriptor can't be recovered from the
 // manifest (e.g. a transitive git dep absent from every package.json), the
 // writer must REFUSE rather than emit the unmatchable expanded-URL header
@@ -3819,6 +3883,14 @@ fn classic_git_deps_read_back_as_resolvable_git_sources() {
 \"ms@git+https://github.com/vercel/ms.git#1c6264b795492e8fdecbc82cb8802fcfbfc08d26\":
   version \"2.1.3\"
   resolved \"git+https://github.com/vercel/ms.git#1c6264b795492e8fdecbc82cb8802fcfbfc08d26\"
+
+\"cloned@git+https://github.com/org/mono.git#main&path:/packages/ui\":
+  version \"1.0.0\"
+  resolved \"git+https://github.com/org/mono.git#1c6264b795492e8fdecbc82cb8802fcfbfc08d26\"
+
+\"archived@github:org/mono#main&path:/packages/ui\":
+  version \"1.0.0\"
+  resolved \"https://codeload.github.com/org/mono/tar.gz/1c6264b795492e8fdecbc82cb8802fcfbfc08d26\"
 ";
     std::fs::write(tmp.path(), content).unwrap();
     let manifest = make_manifest(
@@ -3860,6 +3932,16 @@ fn classic_git_deps_read_back_as_resolvable_git_sources() {
         is_number.url,
         "https://codeload.github.com/jonschlinkert/is-number/tar.gz/98e8ff1da1a89f93d1397a24d7413ed15421c139"
     );
+
+    // Yarn 1 records no directory inside the repository, so it comes from the
+    // specifier in the block's key, for a clone and for an archive alike.
+    for name in ["cloned", "archived"] {
+        let Some(LocalSource::Git(git)) = &by_name[name].local_source else {
+            panic!("{name} must be a git source, got {:?}", by_name[name]);
+        };
+        assert_eq!(git.resolved, "1c6264b795492e8fdecbc82cb8802fcfbfc08d26");
+        assert_eq!(git.subpath.as_deref(), Some("packages/ui"), "{name}");
+    }
 
     // Both direct deps resolve (their manifest range matches the block spec key).
     for dep in ["ms", "is-number"] {

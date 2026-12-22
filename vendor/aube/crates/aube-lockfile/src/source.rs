@@ -842,6 +842,21 @@ pub fn parse_hosted_git_tarball(url: &str) -> Option<(HostedGit, String)> {
             }
             (HostedGitHost::GitHub, owner, repo, segs.next()?)
         }
+        // `gitlab.com/api/v4/projects/<owner>%2F<repo>/repository/archive.tar.gz?ref=<sha>`,
+        // pnpm 11's spelling
+        "gitlab.com" if path.starts_with("api/v4/projects/") => {
+            let project = path
+                .strip_prefix("api/v4/projects/")?
+                .strip_suffix("/repository/archive.tar.gz")?;
+            let (owner, repo) = project.rsplit_once("%2F")?;
+            let (_, query) = rest.split_once('?')?;
+            (
+                HostedGitHost::GitLab,
+                owner,
+                repo,
+                query.strip_prefix("ref=")?,
+            )
+        }
         // `gitlab.com/<owner>/<repo>/-/archive/<sha>/<repo>-<sha>.tar.gz`
         "gitlab.com" => {
             let (head, _file) = path.rsplit_once('/')?;
@@ -919,6 +934,28 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// `source` narrowed to the directory `spec` declares inside the repository.
+/// yarn.lock v1 has no field for that directory, and older Nub versions left it
+/// out of bun.lock, so the entry alone names the repository root. Both files
+/// keep the specifier that asked for the package beside it.
+pub(crate) fn with_declared_subpath(source: LocalSource, spec: &str) -> LocalSource {
+    let Some((url, _, Some(subpath))) = parse_git_spec(spec) else {
+        return source;
+    };
+    let git = source
+        .git_prepared_source()
+        .filter(|git| git.subpath.is_none())
+        .filter(|git| git_remote_urls(&git.url) == git_remote_urls(&url))
+        .map(Cow::into_owned);
+    match git {
+        Some(git) => LocalSource::Git(GitSource {
+            subpath: Some(subpath),
+            ..git
+        }),
+        None => source,
+    }
+}
+
 /// A git subpath as the fragment field `parse_git_fragment` reads back
 /// unchanged. pnpm's `path:` form is decoded before the fragment is split at
 /// `&`, so it cannot carry an `&`; a name holding `%`, `&` or `#` is written
@@ -964,7 +1001,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
             Some(("semver", range)) => {
                 parts.push(format!("semver={}", decode(&range.replace('+', " "))));
             }
-            Some(("commit" | "head" | "tag" | "workspace" | "path", _)) => {
+            Some(("commit" | "head" | "tag" | "workspace" | "cwd" | "path", _)) => {
                 parts.push(decode(field));
             }
             _ => parts.extend(decode(field).split('&').map(str::to_string)),
@@ -1039,27 +1076,26 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
             // Yarn's `workspace=<name>` picks a package inside the
             // repository and names no ref, so the ref stays HEAD.
             "workspace" => continue,
-            "path" => {
-                // Strip leading slashes (pnpm writes `path:/sub`) and
-                // reject any `..` / `.` component. Without this, a
-                // crafted spec like `&path:/../../etc` would let the
-                // resolver and installer escape the clone dir and
-                // import an arbitrary host directory into the store.
+            // `cwd=` is Yarn's name for the same directory.
+            "path" | "cwd" => {
+                // Drop empty and `.` components (pnpm writes `path:/sub`,
+                // and a trailing slash names the same directory) and
+                // reject any `..`. Without this, a crafted spec like
+                // `&path:/../../etc` would let the resolver and installer
+                // escape the clone dir and import an arbitrary host
+                // directory into the store.
                 if subpath.is_some() {
                     // First wins, as within each kind of ref.
                     continue;
                 }
-                let trimmed = value.trim_start_matches('/');
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed
+                let components: Vec<&str> = value
                     .split('/')
-                    .any(|c| c.is_empty() || c == "." || c == "..")
-                {
+                    .filter(|c| !c.is_empty() && *c != ".")
+                    .collect();
+                if components.is_empty() || components.contains(&"..") {
                     continue;
                 }
-                subpath = Some(trimmed.to_string());
+                subpath = Some(components.join("/"));
             }
             "" => offer(&mut selected, REF, value.into()),
             // Not a selector, so a ref whose name holds `=`: pnpm reads
@@ -1522,6 +1558,16 @@ mod tests {
         let (_, committish, subpath) = parse_git_spec("github:org/dep#v0.1.4&path:/a=b").unwrap();
         assert_eq!(committish.as_deref(), Some("v0.1.4"));
         assert_eq!(subpath.as_deref(), Some("a=b"));
+        // pnpm joins the path onto the clone, so these all name one directory.
+        for path in ["packages/ui/", "/./packages/ui", "/packages//ui"] {
+            let (_, _, subpath) = parse_git_spec(&format!("github:org/dep#path:{path}")).unwrap();
+            assert_eq!(subpath.as_deref(), Some("packages/ui"), "path:{path}");
+        }
+        // Yarn names the directory `cwd=`, in its query-string form.
+        let (_, committish, subpath) =
+            parse_git_spec("github:org/dep#cwd=packages%2Fui%26examples&commit=abc1234").unwrap();
+        assert_eq!(committish.as_deref(), Some("abc1234"));
+        assert_eq!(subpath.as_deref(), Some("packages/ui&examples"));
     }
 
     #[test]
@@ -1711,14 +1757,12 @@ mod tests {
 
     #[test]
     fn path_traversal_components_in_subpath_are_rejected() {
-        // `..` and `.` components would let a crafted spec escape the
-        // clone dir at install time. The parser drops them so the
+        // A `..` component would let a crafted spec escape the clone dir
+        // at install time. The parser drops such a path so the
         // resolver/installer never see a traversal-laden subpath.
         let cases = [
             "github:org/dep#main&path:/../../etc",
             "github:org/dep#main&path:/packages/../../../etc",
-            "github:org/dep#main&path:/./packages/foo",
-            "github:org/dep#main&path:/packages//foo",
         ];
         for spec in cases {
             let (_, _, subpath) = parse_git_spec(spec).unwrap();

@@ -4,11 +4,76 @@ use super::source::{
     bin_value_to_map, bun_key_to_alias_name, classify_bun_ident, rebase_member_tarball,
     resolve_nested_bun, resolve_workspace_dep, split_ident,
 };
+use crate::source::with_declared_subpath;
 use crate::{
-    DepType, DirectDep, Error, LockedPackage, LockfileGraph, PeerDepMeta, version_protocol,
+    DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, PeerDepMeta,
+    parse_git_spec, version_protocol,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+/// The specifiers that name a directory inside a git repository, by the key of
+/// the entry each resolves to. A `catalog:` specifier is followed to what it
+/// stands for, and an override of the package counts as its dependents' own.
+fn git_directory_specs<'a>(
+    raw: &'a RawBunLockfile,
+    entries: &'a BTreeMap<String, BunEntry>,
+) -> BTreeMap<String, &'a str> {
+    let names_directory =
+        |spec: &&str| spec.contains('#') && matches!(parse_git_spec(spec), Some((_, _, Some(_))));
+    let overrides: BTreeMap<String, &str> = raw
+        .overrides
+        .iter()
+        .map(|(key, value)| (key, value.as_str()))
+        .filter(|(_, value)| names_directory(value))
+        .filter_map(|(key, value)| Some((aube_util::overrides::target_name(key)?, value)))
+        .collect();
+    let declared = |name: &str, spec: &'a str| {
+        let cataloged = match spec.strip_prefix("catalog:") {
+            Some("" | "default") => raw.catalog.get(name),
+            Some(catalog) => raw.catalogs.get(catalog).and_then(|c| c.get(name)),
+            None => None,
+        };
+        Some(cataloged.map_or(spec, String::as_str))
+            .filter(names_directory)
+            .or_else(|| overrides.get(name).copied())
+    };
+
+    let is_entry = |key: &str| entries.contains_key(key);
+    let mut specs = BTreeMap::new();
+    for (ws_path, ws) in &raw.workspaces {
+        let ws_name = (!ws_path.is_empty())
+            .then(|| ws.extra.get("name").and_then(serde_json::Value::as_str))
+            .flatten();
+        for (name, spec) in ws
+            .dependencies
+            .iter()
+            .chain(&ws.dev_dependencies)
+            .chain(&ws.optional_dependencies)
+        {
+            if let Some(spec) = declared(name, spec)
+                && let Some(key) = resolve_workspace_dep(ws_path, ws_name, name, is_entry)
+            {
+                specs.entry(key).or_insert(spec);
+            }
+        }
+    }
+    for (key, entry) in entries {
+        for (name, spec) in entry
+            .meta
+            .dependencies
+            .iter()
+            .chain(&entry.meta.optional_dependencies)
+        {
+            if let Some(spec) = declared(name, spec)
+                && let Some(key) = resolve_nested_bun(key, name, is_entry)
+            {
+                specs.entry(key).or_insert(spec);
+            }
+        }
+    }
+    specs
+}
 
 /// Parse a bun.lock file into a LockfileGraph.
 pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
@@ -71,6 +136,8 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
         .filter(|ws_path| !ws_path.is_empty())
         .map(String::as_str)
         .collect();
+
+    let directory_specs = git_directory_specs(&raw, &entries);
 
     // First pass: parse (name, version) for each entry. bun.lock keys look
     // like the package name ("foo") for the hoisted version, or a nested
@@ -138,10 +205,22 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
             continue;
         }
         let local_source = local_source
-            .map(|local| rebase_member_tarball(key, local, &raw.workspaces, &workspace_scopes));
-        key_info.insert(key.clone(), (name.clone(), version.clone()));
-
-        let dep_path = format!("{name}@{version}");
+            .map(|local| rebase_member_tarball(key, local, &raw.workspaces, &workspace_scopes))
+            .map(|local| match directory_specs.get(key) {
+                Some(spec) => with_declared_subpath(local, spec),
+                None => local,
+            });
+        // The ident names only the repository, so a package taken from a
+        // directory inside it is keyed by its source instead. Two directories
+        // of one repository are then two packages, and neither is the root.
+        let pin = match &local_source {
+            Some(local @ LocalSource::Git(git)) if git.subpath.is_some() => {
+                crate::npm::dep_path_tail(&name, &local.dep_path(&name)).to_string()
+            }
+            _ => version.clone(),
+        };
+        let dep_path = format!("{name}@{pin}");
+        key_info.insert(key.clone(), (name.clone(), pin));
 
         // Skip duplicate entries pointing at the same resolved package.
         if packages.contains_key(&dep_path) {

@@ -1480,6 +1480,211 @@ snapshots:
     assert_eq!(pkg.tarball_url.as_deref(), Some(url));
 }
 
+/// pnpm records a directory of a hosted repository as the repository's archive
+/// plus a path, which some versions leave out of the resolution but never out of
+/// the key. A package declared under another name is recorded under its own
+/// (`version: ui@<archive>`).
+#[test]
+fn a_git_directory_is_read_from_the_key_that_names_it() {
+    const SHA: &str = "78e559baa908942097330f7967dfbf623ebc2529";
+    let dir = tempfile::tempdir().unwrap();
+    let lockfile_path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(
+        &lockfile_path,
+        r#"lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      aliased:
+        specifier: github:org/mono#path:/nested
+        version: nested@https://codeload.github.com/org/mono/tar.gz/SHA#path:nested
+      cloned:
+        specifier: git+ssh://git@git.example.com/org/tools.git#path:/cli
+        version: cli@git+ssh://git@git.example.com/org/tools.git#SHA&path:/cli
+      host:
+        specifier: ^1.0.0
+        version: 1.0.0
+      root:
+        specifier: github:org/mono
+        version: https://codeload.github.com/org/mono/tar.gz/SHA
+      ui:
+        specifier: github:org/mono#path:/packages/ui
+        version: https://codeload.github.com/org/mono/tar.gz/SHA#path:/packages/ui(react@18.2.0)
+
+packages:
+
+  cli@git+ssh://git@git.example.com/org/tools.git#SHA&path:/cli:
+    resolution: {commit: SHA, repo: ssh://git@git.example.com/org/tools.git, type: git}
+    version: 5.0.0
+
+  host@1.0.0:
+    resolution: {integrity: sha512-host}
+
+  lab@https://gitlab.com/api/v4/projects/org%2Fmono/repository/archive.tar.gz?ref=SHA#path:/packages/lab:
+    resolution: {gitHosted: true, path: /packages/lab, tarball: https://gitlab.com/api/v4/projects/org%2Fmono/repository/archive.tar.gz?ref=SHA}
+    version: 4.0.0
+
+  nested@https://codeload.github.com/org/mono/tar.gz/SHA#path:nested:
+    resolution: {gitHosted: true, tarball: https://codeload.github.com/org/mono/tar.gz/SHA}
+    version: 3.0.0
+
+  react@18.2.0:
+    resolution: {integrity: sha512-react}
+
+  root@https://codeload.github.com/org/mono/tar.gz/SHA:
+    resolution: {gitHosted: true, tarball: https://codeload.github.com/org/mono/tar.gz/SHA}
+    version: 0.0.1
+
+  ui@https://codeload.github.com/org/mono/tar.gz/SHA#path:/packages/ui:
+    resolution: {gitHosted: true, integrity: sha512-mono, path: /packages/ui, tarball: https://codeload.github.com/org/mono/tar.gz/SHA}
+    version: 2.0.0
+    peerDependencies:
+      react: '*'
+
+snapshots:
+
+  cli@git+ssh://git@git.example.com/org/tools.git#SHA&path:/cli: {}
+
+  host@1.0.0:
+    dependencies:
+      lab: https://gitlab.com/api/v4/projects/org%2Fmono/repository/archive.tar.gz?ref=SHA#path:/packages/lab
+      nested: https://codeload.github.com/org/mono/tar.gz/SHA#path:nested
+
+  lab@https://gitlab.com/api/v4/projects/org%2Fmono/repository/archive.tar.gz?ref=SHA#path:/packages/lab: {}
+
+  nested@https://codeload.github.com/org/mono/tar.gz/SHA#path:nested: {}
+
+  react@18.2.0: {}
+
+  root@https://codeload.github.com/org/mono/tar.gz/SHA: {}
+
+  ui@https://codeload.github.com/org/mono/tar.gz/SHA#path:/packages/ui(react@18.2.0):
+    dependencies:
+      react: 18.2.0
+"#
+        .replace("SHA", SHA),
+    )
+    .unwrap();
+    let written_path = dir.path().join("written.yaml");
+    write(
+        &written_path,
+        &parse(&lockfile_path).unwrap(),
+        &PackageJson::default(),
+    )
+    .unwrap();
+
+    for path in [&lockfile_path, &written_path] {
+        let graph = parse(path).unwrap();
+        let is_key = |key: &str| graph.packages.contains_key(key);
+        let direct = |name: &str| {
+            let dep = graph.importers["."]
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap();
+            &graph.packages[&dep.dep_path]
+        };
+        let ui = direct("ui");
+        assert_eq!(ui.dependencies["react"], "18.2.0", "{path:?}");
+        let host = direct("host");
+        let transitive = |name: &str| {
+            &graph.packages[&crate::resolve_dep_edge(name, &host.dependencies[name], is_key)
+                .unwrap_or_else(|| panic!("host's {name} edge must land on a package: {path:?}"))]
+        };
+        for (pkg, repo, subpath) in [
+            (
+                direct("aliased"),
+                "https://github.com/org/mono.git",
+                "nested",
+            ),
+            (
+                direct("cloned"),
+                "ssh://git@git.example.com/org/tools.git",
+                "cli",
+            ),
+            (ui, "https://github.com/org/mono.git", "packages/ui"),
+            (
+                transitive("nested"),
+                "https://github.com/org/mono.git",
+                "nested",
+            ),
+            (
+                transitive("lab"),
+                "https://gitlab.com/org/mono.git",
+                "packages/lab",
+            ),
+        ] {
+            let Some(LocalSource::Git(git)) = &pkg.local_source else {
+                panic!("{} must be a git source: {:?}", pkg.name, pkg.local_source);
+            };
+            assert_eq!(
+                (
+                    git.url.as_str(),
+                    git.resolved.as_str(),
+                    git.subpath.as_deref()
+                ),
+                (repo, SHA, Some(subpath)),
+                "{path:?}"
+            );
+        }
+        assert!(
+            matches!(
+                direct("root").local_source,
+                Some(LocalSource::RemoteTarball(_))
+            ),
+            "an archive with no path stays an archive: {path:?}"
+        );
+    }
+}
+
+proptest::proptest! {
+    /// pnpm writes the directory into the key as it is, so no character in it
+    /// is read as an escape or as the start of another field.
+    #[test]
+    fn an_archive_directory_is_read_as_pnpm_writes_it(
+        segments in proptest::collection::vec("[a-zA-Z0-9 _.&%#=+:@-]{1,6}", 1..4)
+    ) {
+        proptest::prop_assume!(segments.iter().all(|s| s != "." && s != ".."));
+        let subpath = segments.join("/");
+        let archive = "https://codeload.github.com/org/mono/tar.gz/78e559baa908942097330f7967dfbf623ebc2529";
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            format!(
+                r#"lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      ui:
+        specifier: github:org/mono
+        version: '{archive}#path:/{subpath}'
+
+packages:
+
+  'ui@{archive}#path:/{subpath}':
+    resolution: {{gitHosted: true, tarball: {archive}}}
+    version: 1.0.0
+
+snapshots:
+
+  'ui@{archive}#path:/{subpath}': {{}}
+"#
+            ),
+        )
+        .unwrap();
+        let graph = parse(file.path()).unwrap();
+        let ui = &graph.packages[&graph.importers["."][0].dep_path];
+        proptest::prop_assert!(
+            matches!(&ui.local_source, Some(LocalSource::Git(git)) if git.subpath.as_ref() == Some(&subpath)),
+            "{subpath:?} read as {:?}",
+            ui.local_source
+        );
+    }
+}
+
 /// Regression for the transitive remote-tarball "Cannot find module"
 /// crash. A *transitive* remote-tarball dep is recorded in the pnpm
 /// lockfile by its resolved URL — both as its own `packages:`/`snapshots:`

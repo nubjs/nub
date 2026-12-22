@@ -83,26 +83,12 @@ pub(super) fn classify_bun_ident(
             alias_of,
         ));
     }
-    if let Some(rest) = raw_version.strip_prefix("github:") {
-        let (url, committish) = split_committish(rest);
-        return Ok((
-            name,
-            raw_version.to_string(),
-            Some(LocalSource::Git(GitSource {
-                url: format!("https://github.com/{url}.git"),
-                committish: committish.clone(),
-                resolved: committish.unwrap_or_default(),
-                integrity: None,
-                subpath: None,
-            })),
-            alias_of,
-        ));
-    }
-    if (raw_version.starts_with("git+")
-        || raw_version.starts_with("git://")
-        || raw_version.starts_with("git@"))
-        && let Some((url, committish, subpath)) = crate::parse_git_spec(raw_version)
-    {
+    // bun itself writes no `gitlab:` or `bitbucket:` ident, but older nub
+    // versions did.
+    let is_git = ["github:", "git+", "git://", "git@", "gitlab:", "bitbucket:"]
+        .iter()
+        .any(|prefix| raw_version.starts_with(prefix));
+    if is_git && let Some((url, committish, subpath)) = crate::parse_git_spec(raw_version) {
         return Ok((
             name,
             raw_version.to_string(),
@@ -233,13 +219,6 @@ fn hoisted_tarball_member<'a>(
     pick(&concrete)
         .or_else(|| pick(&peer))
         .filter(|ws_path| !ws_path.is_empty())
-}
-
-pub(super) fn split_committish(spec: &str) -> (String, Option<String>) {
-    match spec.rfind('#') {
-        Some(i) => (spec[..i].to_string(), Some(spec[i + 1..].to_string())),
-        None => (spec.to_string(), None),
-    }
 }
 
 /// Normalize bun's `bin` meta (either a single-string form or a
