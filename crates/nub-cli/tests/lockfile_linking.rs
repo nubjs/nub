@@ -1634,6 +1634,47 @@ fn a_binding_in_both_dependency_maps_with_no_matching_version_is_skipped() {
     }
 }
 
+/// Every `bunfig.toml` outranks every `.npmrc` since Bun 1.4. Before, it was the other
+/// way around.
+#[test]
+fn a_bun_project_asks_the_registry_its_bun_asks() {
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    };
+    let npmrcs = Registry::start(&[leaf("leaf@1.0.0")]);
+    let bunfigs = Registry::start(&[leaf("leaf@2.0.0")]);
+    let bunfig = format!("[install]\nregistry = \"{}\"\n", bunfigs.url);
+    for (bun, asked, loaded) in [
+        ("bun@1.3.14", &npmrcs, "1.0.0"),
+        ("bun@1.5.0", &bunfigs, "2.0.0"),
+    ] {
+        for npmrc_is_the_users in [true, false] {
+            let project = npmrcs.project();
+            let manifest = json!({ "packageManager": bun, "dependencies": { "leaf": "*" } });
+            project.write("package.json", &manifest.to_string());
+            let users_bunfig = project.home.join("config/.bunfig.toml");
+            std::fs::create_dir_all(users_bunfig.parent().unwrap()).unwrap();
+            if npmrc_is_the_users {
+                let npmrc = project.dir.join(".npmrc");
+                std::fs::rename(npmrc, project.home.join(".npmrc")).unwrap();
+                project.write("bunfig.toml", &bunfig);
+            } else {
+                std::fs::remove_file(project.home.join(".npmrc")).unwrap();
+                std::fs::write(&users_bunfig, &bunfig).unwrap();
+            }
+            project.nub(&["install"]);
+            assert_eq!(project.load("leaf"), loaded, "{bun} {npmrc_is_the_users}");
+            if loaded == "2.0.0" {
+                let shown = project.nub(&["config", "get", "registry"]);
+                assert_eq!(shown.trim(), asked.url, "{bun} {npmrc_is_the_users}");
+            }
+            let _ = std::fs::remove_file(users_bunfig);
+        }
+    }
+}
+
 /// Bun also reads a workspace's catalogs at the top level of its `package.json`.
 /// No other package manager does.
 #[test]
