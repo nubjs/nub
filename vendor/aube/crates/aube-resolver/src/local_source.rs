@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 /// The part of a non-registry package's `package.json` the resolver
 /// acts on — the same fields the registry path reads off a packument
 /// version, so a git / tarball / directory package gets its optional
-/// deps, peers, bundled deps and platform constraints honored exactly
-/// like the registry copy of the same package would.
+/// deps, peers, bundled deps and platform constraints honored, and its
+/// commands recorded, exactly like the registry copy of the same package
+/// would.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocalManifest {
     pub version: String,
@@ -21,6 +22,7 @@ pub struct LocalManifest {
     pub os: Vec<String>,
     pub cpu: Vec<String>,
     pub libc: Vec<String>,
+    pub bin: BTreeMap<String, String>,
 }
 
 impl LocalManifest {
@@ -39,6 +41,20 @@ impl LocalManifest {
             }
         };
         let (os, cpu, libc) = (platform("os"), platform("cpu"), platform("libc"));
+        let bin = match pj.extra.get("bin") {
+            // One path is a command named after the package, without its scope.
+            Some(serde_json::Value::String(path)) if !path.is_empty() => {
+                let name = pj.name.as_deref().and_then(|name| name.rsplit('/').next());
+                name.map(|name| (name.to_string(), path.clone()))
+                    .into_iter()
+                    .collect()
+            }
+            Some(serde_json::Value::Object(commands)) => commands
+                .iter()
+                .filter_map(|(name, path)| Some((name.clone(), path.as_str()?.to_string())))
+                .collect(),
+            _ => BTreeMap::new(),
+        };
         let peer_dependencies_meta = pj
             .extra
             .get("peerDependenciesMeta")
@@ -75,6 +91,7 @@ impl LocalManifest {
             os,
             cpu,
             libc,
+            bin,
         }
     }
 

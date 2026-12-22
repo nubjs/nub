@@ -90,12 +90,12 @@ There is **no `nub build` command**.
 
 ## Step 3 — Run tests
 
-**Install-backed test files run on the builder, not here.** `install_engine`, `pm_verbs`, `info_engine`, `workspace_run`, `package_extensions`, `pm_publish_store_config` and the `*_config` files that seed a Verdaccio registry install real packages; run them as a `remote-build --job adhoc` script (or `--job test`), where the job's `__NUB_DISPOSABLE_HOST=1` lets the guarded debug build fetch. Locally, run only test files that stay offline and sandbox HOME. The invocations below are the same in either place.
+**Tests run on the builder, not here.** Put the invocation in a `remote-build --job adhoc` script (or use `--job test`), where the job's `__NUB_DISPOSABLE_HOST=1` lets the guarded debug build fetch for the suites that install packages. On the Mac the command hook (`scripts/host-guard-hook.mjs`) refuses `cargo test`, `cargo run` and any script under `tests/`, offline ones included. Every invocation below belongs in that script.
 
 ```bash
 # A specific integration-test file (file stem under crates/nub-cli/tests/):
-cargo test -p nub-cli --test pm_verbs          # install-backed: inside a builder adhoc script
-cargo test -p nub-cli --test install_engine    # install-backed: inside a builder adhoc script
+cargo test -p nub-cli --test pm_verbs
+cargo test -p nub-cli --test install_engine
 
 # A single test by name substring (across the crate):
 cargo test -p nub-cli <substring>
@@ -121,7 +121,7 @@ cargo test -p nub-core
 # cargo test --manifest-path vendor/aube/Cargo.toml -p aube-resolver
 #   ^ WRONG from the repo root: resolves the crate but drops the pin.
 
-# Everything — builder only (`nub scripts/remote-build.ts --job test --detach`):
+# Everything (`nub scripts/remote-build.ts --job test --detach`):
 cargo test          # or `make test`
 ```
 
@@ -158,7 +158,7 @@ Match `.github/workflows/ci.yml` exactly — a scoped `-p` without `--all-target
 ```bash
 NUB_ALLOW_INCOMPLETE_RUNTIME=1 cargo clippy --all-targets --all-features --profile fast -- -D warnings
 cargo fmt --check
-cargo test -p <crate>        # scoped to what you changed; DEFAULT profile, as CI runs it
+cargo test -p <crate>        # on the builder; scoped to what you changed; DEFAULT profile, as CI runs it
 ```
 
 `--all-features` turns on `embed-runtime`, which requires a fully staged `runtime/` — the addon plus the vendored `node_modules`. A lint ships nothing, so it opts out, exactly as CI's clippy job and `make verify` do. The `rust-build` skill carries the detail and the placeholder-addon recipe.
@@ -197,14 +197,13 @@ Then run the full [pre-push verification loop in AGENTS.md](../../../AGENTS.md).
 # fresh worktree (see the `worktree` skill: nub scripts/new-worktree.ts <slug>)
 cd ~/.cache/nub/worktrees/<slug>
 scripts/rust-build.sh build -p nub-cli --profile fast
-scripts/rust-build.sh test  -p nub-cli --test <file_stem>
 
 # build (fast profile)
 cargo build -p nub-cli --profile fast          # -> target/fast/nub  (~3 min cold, ~5s incremental)
 make install-dev                                # full binary + addon on PATH as nub-dev/nubx-dev
 make addon-fast                                 # native addon only
 
-# test
+# test (inside a builder adhoc script)
 cargo test -p nub-cli --test <file_stem>        # one file
 cargo test -p nub-cli <substring>               # one test by name
 

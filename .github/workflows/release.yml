@@ -202,7 +202,7 @@ jobs:
           FULL='[
             {"platform":"darwin-arm64","runner":"macos-15","target":"aarch64-apple-darwin","cross":false},
             {"platform":"darwin-x64","runner":"macos-15","target":"x86_64-apple-darwin","cross":false},
-            {"platform":"linux-x64","runner":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","cross":false},
+            {"platform":"linux-x64","runner":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","cross":true},
             {"platform":"linux-x64-musl","runner":"ubuntu-latest","target":"x86_64-unknown-linux-musl","cross":true},
             {"platform":"linux-arm64","runner":"ubuntu-latest","target":"aarch64-unknown-linux-gnu","cross":true},
             {"platform":"linux-arm64-musl","runner":"ubuntu-latest","target":"aarch64-unknown-linux-musl","cross":true},
@@ -968,42 +968,39 @@ jobs:
           path: npm/runner-${{ matrix.platform }}
 
   glibc-floor-guard:
-    # The real glibc-floor gate. test-install runs on glibc-2.39 hosts and would
-    # NOT catch a floor regression (0.0.44 shipped a GLIBC_2.39-requiring
-    # linux-x64 binary that failed on every node:*-slim — Debian bookworm =
-    # glibc 2.36 — and CI stayed green). This leg runs the FRESHLY-BUILT
-    # linux-x64 artifact (NOT the published package — it gates BEFORE publish)
-    # inside node:22-slim (bookworm / glibc 2.36) and asserts `nub --version`
-    # exits 0. A binary linked against a glibc newer than 2.36 fails the dynamic
-    # link here with the exact "GLIBC_2.xx not found" error a slim-image user
-    # would hit, blocking the release. `publish` needs: this job.
-    name: glibc floor guard (node:22-slim)
+    # Nub starts wherever the user's Node does, so no glibc build may ask for a version
+    # above the floor of Node's own builds, or for a library a stock image lacks. This
+    # reads both out of every glibc file about to ship, on both architectures. A start
+    # alone can't tell: the one on glibc 2.36 that stood here passed a linux-x64 build
+    # with a floor of 2.34. The start in almalinux:8, which has the floor's own glibc,
+    # shows that the number read is the one the loader goes by. compile-native.yml checks
+    # a pull request's build the same way.
+    name: glibc floor guard
     needs: build
     runs-on: ubuntu-latest
-    container: node:22-slim
+    permissions:
+      contents: read
     steps:
-      - name: Download linux-x64 platform package
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5 # zizmor: ignore[cache-poisoning] this job runs no package install, so the default cache is unused
+        with:
+          node-version: "24"
+      - name: Download the glibc packages
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
-          name: nub-linux-x64
-          path: nub-linux-x64
-      - name: Run the freshly-built binary on bookworm (glibc 2.36)
+          pattern: "{nub,runner}-linux-{x64,arm64}"
+          path: packages
+      - name: Read the glibc and the libraries each file needs
+        run: node scripts/elf-needs.mts packages/{nub,runner}-linux-{x64,arm64}
         shell: bash
+      - name: Start the linux-x64 binary on glibc 2.28
+        # The artifact round trip drops the +x bit.
         run: |
-          echo "=== environment ==="
-          echo "libc: $(ldd --version 2>&1 | head -1)"
-          BIN="nub-linux-x64/bin/nub"
-          # The upload→download artifact round-trip strips the +x mode bit (binaries
-          # arrive at 0644), so re-apply it before exec.
-          chmod +x "$BIN"
-          # The load-bearing assertion: if the binary links a glibc newer than
-          # bookworm's 2.36, this exec fails with "GLIBC_2.xx not found" and the
-          # job goes red — exactly the floor regression test-install can't see.
-          if ! "$BIN" --version; then
-            echo "::error::linux-x64 binary failed to run on node:22-slim (Debian bookworm, glibc 2.36) — a glibc-floor regression. The binary requires a newer glibc than slim images provide. Confirm the linux-x64 matrix leg builds on ubuntu-22.04 (glibc 2.35)."
-            exit 1
-          fi
-          echo "✓ linux-x64 binary runs on bookworm/glibc-2.36 — floor is low enough for slim images"
+          chmod +x packages/nub-linux-x64/bin/nub
+          docker run --rm -v "$PWD/packages/nub-linux-x64/bin:/nub:ro" almalinux:8 /nub/nub --version
+        shell: bash
 
   pre-publish-gate:
     # Smoke the FRESHLY-BUILT artifacts BEFORE anything is published, so a broken
@@ -2380,19 +2377,21 @@ jobs:
           gh release edit "$TAG" --draft=false --prerelease=false --latest
           gh release view "$TAG" --json isDraft,isPrerelease --jq 'if .isDraft or .isPrerelease then error("release \(env.TAG) is still draft/prerelease") else "✓ \(env.TAG) published as a stable release" end'
       - name: Assert the upgrade channel serves this release
-        # `nub upgrade`, install.sh, and install.ps1 all resolve the version from
-        # `releases/latest`, so a promotion that does not move the Latest pointer
-        # ships a release nobody is served. Read the pointer back rather than
-        # trusting the promote step's inputs.
+        # `nub upgrade`, install.sh, and install.ps1 all take the version from where
+        # `releases/latest` redirects, so a promotion that does not move the Latest
+        # pointer ships a release nobody is served. Read it as they do, from the
+        # public page and without a token, rather than trusting the promote step's
+        # inputs. The page may trail the promotion, so it gets a minute.
         env:
-          GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.verify.outputs.publish_tag }}
         run: |
           set -euo pipefail
-          LATEST=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
-          [ "$LATEST" = "$TAG" ] \
-            || { echo "::error::releases/latest is $LATEST, not $TAG — the upgrade channel is serving the wrong release"; exit 1; }
-          echo "✓ releases/latest serves $TAG"
+          for try in 1 2 3 4 5 6 7; do
+            [ "$try" = 1 ] || sleep 10
+            page="$(curl -sS --head --max-time 60 -o /dev/null -w '%{redirect_url}' "https://github.com/${GITHUB_REPOSITORY}/releases/latest")" || page=""
+            [ "${page##*/}" != "$TAG" ] || { echo "✓ releases/latest serves $TAG"; exit 0; }
+          done
+          echo "::error::releases/latest leads to '$page', not $TAG — the upgrade channel is serving the wrong release"; exit 1
       - name: Smoke the public cross-target launcher fetch
         # The anonymous user path: a copied `nub` with an empty cache compiles for
         # another platform and must fetch that platform's launcher template from

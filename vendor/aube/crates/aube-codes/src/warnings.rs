@@ -594,7 +594,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_INVALID_CLIENT_CERT,
         category: category::REGISTRY_TLS,
-        description: "Per-registry client `cert`/`key` PEM pair didn't parse.",
+        description: "Per-registry client `cert`/`key` PEM pair didn't parse, or its file couldn't be read.",
         exit_code: None,
     },
     // Resolver

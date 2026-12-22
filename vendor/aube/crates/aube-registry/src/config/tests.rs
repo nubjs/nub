@@ -57,6 +57,11 @@ fn isolated_npmrc_env(dir: &Path) -> Vec<(String, String)> {
     ]
 }
 
+/// The tests' own files name absolute paths, so the directory is never joined.
+fn translate_yarnrc_content(content: &str) -> Vec<(String, String)> {
+    yarnrc::translate_yarnrc_content(content, Path::new("/app"))
+}
+
 #[test]
 fn parse_npmrc_strips_utf8_bom() {
     let dir = tempfile::tempdir().unwrap();
@@ -318,6 +323,35 @@ fn yarnrc_translates_top_level_mtls_cert_and_key_paths() {
         entries
             .iter()
             .any(|(k, v)| k == "key" && v.contains("KEYBODY"))
+    );
+}
+
+#[test]
+fn yarnrc_certificate_paths_are_relative_to_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("client.pem"), "CERTBODY").unwrap();
+    std::fs::write(dir.path().join("client.key"), "KEYBODY").unwrap();
+    let entries = yarnrc::translate_yarnrc_content(
+        "httpsCaFilePath: ca.pem\n\
+         networkSettings:\n  registry.example.com:\n    httpsCertFilePath: client.pem\n    httpsKeyFilePath: client.key\n",
+        dir.path(),
+    );
+    assert_eq!(
+        entries,
+        [
+            (
+                "cafile".to_string(),
+                dir.path().join("ca.pem").display().to_string()
+            ),
+            (
+                "//registry.example.com/:cert".to_string(),
+                "CERTBODY".to_string()
+            ),
+            (
+                "//registry.example.com/:key".to_string(),
+                "KEYBODY".to_string()
+            ),
+        ]
     );
 }
 
@@ -2091,9 +2125,105 @@ fn per_registry_tls_config_is_parsed() {
     assert_eq!(tls.ca.len(), 1);
     assert!(tls.ca[0].contains("\nca\n"));
     assert!(!tls.ca[0].contains("\\n"));
-    assert_eq!(tls.cafile.as_deref(), Some(Path::new("corp-ca.pem")));
+    assert_eq!(tls.cafile, Some(dir.path().join("corp-ca.pem")));
     assert!(tls.cert.as_deref().unwrap().contains("\nclient\n"));
     assert!(tls.key.as_deref().unwrap().contains("\nkey\n"));
+}
+
+/// `certfile` / `keyfile` are the only per-registry client identity npm reads.
+/// A relative path is relative to the `.npmrc`, not to where the test runs.
+#[test]
+fn per_registry_client_cert_and_key_are_read_from_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let cert = "-----BEGIN CERTIFICATE-----\nclient\n-----END CERTIFICATE-----\n";
+    let key = "-----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----\n";
+    std::fs::write(dir.path().join("client.pem"), cert).unwrap();
+    std::fs::write(dir.path().join("client.key"), key).unwrap();
+    std::fs::write(
+        dir.path().join(".npmrc"),
+        format!(
+            "//registry.example.com/:certfile=client.pem\n\
+             //registry.example.com/:keyfile={}\n\
+             //mirror.example.com/:certfile=client.pem\n\
+             //mirror.example.com/:keyfile=absent.key\n",
+            dir.path().join("client.key").display()
+        ),
+    )
+    .unwrap();
+    let config = NpmConfig::load_isolated(dir.path());
+
+    let tls = |url: &str| config.registry_config_for(url).unwrap().tls.clone();
+    let registry = tls("https://registry.example.com/");
+    assert_eq!(registry.cert.as_deref(), Some(cert));
+    assert_eq!(registry.key.as_deref(), Some(key));
+    assert_eq!(tls("https://mirror.example.com/").key, None);
+}
+
+/// `~/` in a cloned repository's `.npmrc` would name the caller's own identity
+/// without knowing where it is. It means the home directory for a certificate
+/// authority, and in the user's own file.
+#[test]
+fn a_project_npmrc_cannot_name_a_client_certificate_in_the_home_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let rc = dir.path().join(".npmrc");
+    std::fs::write(
+        &rc,
+        "cafile=~/ca.pem\n\
+         //registry.example.com/:certfile=~/client.pem\n\
+         //registry.example.com/:keyfile=~/client.key\n",
+    )
+    .unwrap();
+    let home = load::home_dir().unwrap();
+    let in_home = |name: &str| home.join(name).display().to_string();
+    let in_project = |name: &str| dir.path().join(name).display().to_string();
+    let values = |entries: Vec<(String, String)>| {
+        entries
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        values(parse_npmrc_untrusted(&rc).unwrap()),
+        [
+            in_home("ca.pem"),
+            in_project("~/client.pem"),
+            in_project("~/client.key"),
+        ]
+    );
+    assert_eq!(
+        values(parse_npmrc(&rc).unwrap()),
+        ["ca.pem", "client.pem", "client.key"].map(in_home)
+    );
+}
+
+/// A registry whose certificate is replaced by a file that can't be read has no
+/// identity. The one it replaced must not come back, and a token set on a shorter
+/// prefix of the URL still applies.
+#[test]
+fn an_unreadable_client_cert_file_overrides_the_earlier_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(".npmrc"),
+        "//registry.example.com/:cert=OLDCERT\n\
+         //registry.example.com/:key=OLDKEY\n\
+         //registry.example.com/:certfile=absent.pem\n\
+         //registry.example.com/:keyfile=absent.key\n\
+         //registry.example.com/:_authToken=host-token\n\
+         //registry.example.com/npm/:certfile=absent.pem\n\
+         //registry.example.com/npm/:keyfile=absent.key\n",
+    )
+    .unwrap();
+    let config = NpmConfig::load_isolated(dir.path());
+    let tls = &config
+        .registry_config_for("https://registry.example.com/")
+        .unwrap()
+        .tls;
+    assert_eq!((&tls.cert, &tls.key), (&None, &None));
+    assert_eq!(
+        config.auth_token_for("https://registry.example.com/npm/"),
+        Some("host-token")
+    );
 }
 
 #[test]

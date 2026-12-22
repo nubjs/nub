@@ -9,6 +9,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'Cross.toml'
       - 'crates/**'
       - 'runtime/**'
       - 'vendor/aube/**'
@@ -22,6 +23,7 @@ on:
       - 'tests/compile-metadata/**'
       - 'tests/compile-hide-console/**'
       - 'tests/lib/**'
+      - 'scripts/elf-needs.mts'
       - '.github/workflows/compile-native.yml'
   pull_request:
     # Not part of plain `ci`: request a run with `gh pr edit <n> --add-label ci-full`. Rationale: ci.yml.
@@ -30,6 +32,7 @@ on:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'Cross.toml'
       - 'crates/**'
       - 'runtime/**'
       - 'vendor/aube/**'
@@ -43,6 +46,7 @@ on:
       - 'tests/compile-metadata/**'
       - 'tests/compile-hide-console/**'
       - 'tests/lib/**'
+      - 'scripts/elf-needs.mts'
       - '.github/workflows/compile-native.yml'
   workflow_dispatch:
 
@@ -67,7 +71,7 @@ jobs:
           - platform: darwin-arm64
             runner: macos-15
           - platform: linux-x64
-            runner: ubuntu-22.04
+            runner: ubuntu-latest
           - platform: win32-x64
             runner: windows-latest
           # The last triple with no coverage. Same reason macos-15 is pinned
@@ -101,6 +105,10 @@ jobs:
       - name: Install compiler bootstrap dependencies
         shell: bash
         run: nub install --frozen-lockfile --node-linker hoisted
+      - name: Install pinned cross tool
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo install cross --version 0.2.5 --locked
       - name: Build fresh native candidate and matching launcher
         shell: bash
         run: |
@@ -111,11 +119,17 @@ jobs:
           cp -R node_modules/@oxc-project/runtime runtime/node_modules/@oxc-project/
           cp -R node_modules/@petamoriken/float16 runtime/node_modules/@petamoriken/
           cp -R node_modules/jsbi node_modules/urlpattern-polyfill runtime/node_modules/
-          (cd crates/nub-native && cargo build --release)
+          # Linux goes through `cross`, as in release.yml: a build made directly on the
+          # runner asks for the runner's own glibc.
+          build=(cargo build) out=release
+          if [ "$RUNNER_OS" = Linux ]; then
+            build=(cross build --target x86_64-unknown-linux-gnu) out=x86_64-unknown-linux-gnu/release
+          fi
+          (cd crates/nub-native && "${build[@]}" --release)
           case "$RUNNER_OS" in
             Windows) cp target/release/nub_native.dll runtime/addons/nub-native.node ;;
             macOS) cp target/release/libnub_native.dylib runtime/addons/nub-native.node ;;
-            Linux) cp target/release/libnub_native.so runtime/addons/nub-native.node ;;
+            Linux) cp "target/$out/libnub_native.so" runtime/addons/nub-native.node ;;
             *) echo "::error::unsupported runner OS: $RUNNER_OS"; exit 1 ;;
           esac
           # On Windows, build the same LINKAGE the release ships: a dynamic MSVC CRT
@@ -126,9 +140,24 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then
             RUSTFLAGS="-C target-feature=+crt-static" cargo build -p nub-cli --release --features embed-runtime,compile
           else
-            cargo build -p nub-cli --release --features embed-runtime,compile
+            "${build[@]}" -p nub-cli --release --features embed-runtime,compile
           fi
-          (cd crates/nub-launcher && cargo build --locked --release)
+          (cd crates/nub-launcher && "${build[@]}" --locked --release)
+          if [ "$RUNNER_OS" = Linux ]; then
+            # Where the steps below look on every host.
+            mkdir -p target/release crates/nub-launcher/target/release
+            cp "target/$out/nub" target/release/nub
+            cp "crates/nub-launcher/target/$out/nub-launcher" crates/nub-launcher/target/release/nub-launcher
+          fi
+      # The check release.yml makes on the packages it is about to publish, so that a pull
+      # request finds a raised floor first.
+      - name: Check the glibc floor
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/elf-needs.mts target/release/nub crates/nub-launcher/target/release/nub-launcher runtime/addons
+          docker run --rm -v "$PWD/target/release:/nub:ro" almalinux:8 /nub/nub --version
       # This job is the only place BOTH MSVC targets are built on real hardware
       # (windows-latest for x64, windows-11-arm for arm64), so it is where the
       # self-contained linkage contract is checked for each of them. The runner

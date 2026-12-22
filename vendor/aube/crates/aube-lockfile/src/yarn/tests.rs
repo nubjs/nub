@@ -115,6 +115,78 @@ bar@^1.0.0:
     );
 }
 
+/// Yarn 1 records the SHA-1 of a dependency's own tarball URL the same way.
+#[test]
+fn a_classic_tarball_url_is_read_with_its_checksum() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"# yarn lockfile v1
+
+"foo@https://example.com/real.tgz":
+  version "1.2.3"
+  resolved "https://example.com/real.tgz#0123456789abcdef0123456789abcdef01234567"
+  dependencies:
+    bar "https://example.com/bar.tgz"
+
+"bar@https://example.com/bar.tgz":
+  version "2.0.0"
+  resolved "https://example.com/bar.tgz#0123456789abcdef0123456789abcdef01234567"
+  integrity sha512-bar
+"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let manifest = make_manifest(&[("foo", "https://example.com/real.tgz")], &[]);
+    let graph = parse(tmp.path(), &manifest).unwrap();
+
+    let foo = &graph.packages[&graph.importers["."][0].dep_path];
+    let bar = &graph.packages[&format!("bar@{}", foo.dependencies["bar"])];
+    for (package, version, url, integrity) in [
+        (
+            foo,
+            "1.2.3",
+            "https://example.com/real.tgz",
+            "sha1-ASNFZ4mrze8BI0VniavN7wEjRWc=",
+        ),
+        (bar, "2.0.0", "https://example.com/bar.tgz", "sha512-bar"),
+    ] {
+        assert_eq!(package.version, version);
+        assert_eq!(package.integrity.as_deref(), Some(integrity));
+        assert_eq!(
+            package.local_source,
+            Some(LocalSource::RemoteTarball(crate::RemoteTarballSource {
+                url: url.to_string(),
+                integrity: integrity.to_string(),
+                git_hosted: false,
+            }))
+        );
+    }
+}
+
+#[test]
+fn a_classic_repository_address_keeps_its_commit_in_package_lock_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let yarn_lock = dir.path().join("yarn.lock");
+    std::fs::write(
+        &yarn_lock,
+        r#"# yarn lockfile v1
+
+"foo@https://github.com/u/r#v1.0.0":
+  version "1.0.0"
+  resolved "https://github.com/u/r#0123456789abcdef0123456789abcdef01234567"
+"#,
+    )
+    .unwrap();
+    let manifest = make_manifest(&[("foo", "https://github.com/u/r#v1.0.0")], &[]);
+    let graph = parse(&yarn_lock, &manifest).unwrap();
+
+    let package_lock = dir.path().join("package-lock.json");
+    crate::npm::write(&package_lock, &graph, &manifest).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&package_lock).unwrap()).unwrap();
+    assert_eq!(
+        written["packages"]["node_modules/foo"]["resolved"],
+        "git+ssh://git@github.com/u/r.git#0123456789abcdef0123456789abcdef01234567"
+    );
+}
+
 /// A `resolved` fragment that is not 40 hex digits: one short or long, or one
 /// with a character that is not a hex digit, ASCII or otherwise.
 fn malformed_sha1_fragment() -> impl Strategy<Value = String> {
@@ -4203,6 +4275,24 @@ fn classic_local_source_classification() {
         is("foo@user/repo#7.0.0", Some(codeload.as_str())),
         ClassicSource::Local(LocalSource::RemoteTarball(_))
     ));
+    // Yarn clones a repository's web address and downloads a file in it, and
+    // writes 40 hex digits after either.
+    for (url, clones) in [
+        ("https://github.com/u/r", true),
+        ("https://GitHub.com/u/r", true),
+        ("https://me:token@gitlab.com/u/r/", true),
+        ("https://git.example.com:8443/u/r.git", true),
+        ("https://git.example.com/u/r", false),
+        ("https://github.com/u/r/archive/v1.0.0.tar.gz", false),
+    ] {
+        let source = is(&format!("foo@{url}"), Some(&format!("{url}#{sha}")));
+        let expected = if clones {
+            matches!(&source, ClassicSource::Local(LocalSource::Git(git)) if git.resolved == sha)
+        } else {
+            matches!(&source, ClassicSource::Local(LocalSource::RemoteTarball(t)) if t.url == url)
+        };
+        assert!(expected, "{url}: {source:?}");
+    }
     // A git spec whose `resolved` carries no pinned commit can't be
     // reproduced by a frozen install — it stays `Unsupported`, NOT a silent
     // registry reclassify that 404s at fetch.
@@ -4240,6 +4330,31 @@ proptest::proptest! {
             classic_local_source(&spec, "foo", None),
             ClassicSource::Registry
         ));
+    }
+}
+
+proptest::proptest! {
+    /// Any URL that names no repository is the tarball Yarn downloaded, with
+    /// or without a SHA-1 after it.
+    #[test]
+    fn a_url_without_a_repository_classifies_as_its_tarball(
+        url in r"https?://[a-z]{1,8}\.example(:[0-9]{2,5})?/[a-z0-9@/.-]{0,20}[a-z0-9]",
+        sha1 in "[0-9a-f]{40}",
+        declared in proptest::bool::ANY,
+    ) {
+        use super::classic::{ClassicSource, classic_local_source};
+        proptest::prop_assume!(!url.ends_with(".git"));
+        let resolved = format!("{url}#{sha1}");
+        let range = if declared { &resolved } else { &url };
+        let expected = LocalSource::RemoteTarball(crate::RemoteTarballSource {
+            url: url.clone(),
+            integrity: String::new(),
+            git_hosted: false,
+        });
+        proptest::prop_assert_eq!(
+            classic_local_source(&format!("foo@{range}"), "foo", Some(&resolved)),
+            ClassicSource::Local(expected)
+        );
     }
 }
 

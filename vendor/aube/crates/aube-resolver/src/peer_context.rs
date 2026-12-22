@@ -67,9 +67,7 @@ pub struct UnmetPeer {
 ///
 /// The "found" version for each package comes from its own
 /// `dependencies` map — the peer-context pass writes the resolved peer
-/// tail there, so we don't have to re-walk ancestors. Any peer suffix on
-/// the stored tail is stripped before the semver check so `18.2.0(foo@1)`
-/// is treated as `18.2.0`.
+/// tail there, so we don't have to re-walk ancestors.
 pub fn detect_unmet_peers(graph: &LockfileGraph) -> Vec<UnmetPeer> {
     let mut unmet = Vec::new();
     for pkg in graph.packages.values() {
@@ -84,7 +82,7 @@ pub fn detect_unmet_peers(graph: &LockfileGraph) -> Vec<UnmetPeer> {
             }
 
             let found_tail = pkg.dependencies.get(peer_name);
-            let found_version = found_tail.map(|t| canonical_tail(t).to_string());
+            let found_version = found_tail.map(|t| peer_provider(graph, peer_name, t).version);
 
             let satisfied = match &found_version {
                 Some(v) => version_satisfies(v, declared_range),
@@ -250,7 +248,12 @@ pub fn hoist_auto_installed_peers(
                         hoisting.takes_root_first(false, in_range)
                     });
                 let resolved_version = from_root
-                    .map(|p| p.version.clone())
+                    .map(|p| {
+                        // What follows the name in the key: a version, or the source
+                        // of a git or tarball package.
+                        let tail = p.dep_path.strip_prefix(&format!("{peer_name}@"));
+                        tail.unwrap_or(&p.version).to_string()
+                    })
                     .or_else(|| pkg.dependencies.get(peer_name).cloned())
                     .or_else(|| {
                         // Filter to parseable semver versions *before* the
@@ -605,6 +608,15 @@ fn hoistable_peers(
                 continue;
             }
             let in_range = |version: &str| ranges.iter().all(|r| version_satisfies(version, r));
+            let accepted = |candidate: &LockedPackage| {
+                in_range(&candidate.version)
+                    && (!optional
+                        || candidate.peer_dependencies.iter().all(|(name, range)| {
+                            provided
+                                .get(name)
+                                .is_none_or(|version| version_satisfies(version, range))
+                        }))
+            };
             // The root's version is hoisted into the member like any other, so that it
             // is also what provides the member's optional peers of that name.
             let from_root = root_deps
@@ -616,16 +628,14 @@ fn hoistable_peers(
                         .hoisting
                         .takes_root_first(optional, in_range(&p.version))
                 });
+            // Of the rest, a copy that some package takes from git or a tarball is that
+            // package's own, so it comes last.
             let provider = from_root.or_else(|| {
-                highest_version(providers.get(peer.as_str())?.iter().copied(), |candidate| {
-                    in_range(&candidate.version)
-                        && (!optional
-                            || candidate.peer_dependencies.iter().all(|(name, range)| {
-                                provided
-                                    .get(name)
-                                    .is_none_or(|version| version_satisfies(version, range))
-                            }))
+                let bucket = providers.get(peer.as_str())?;
+                highest_version(bucket.iter().copied(), |candidate| {
+                    !is_fetched_by_url(candidate) && accepted(candidate)
                 })
+                .or_else(|| highest_version(bucket.iter().copied(), accepted))
             });
             if let Some(provider) = provider {
                 additions
@@ -891,6 +901,16 @@ pub fn apply_peer_contexts(
     canonical: LockfileGraph,
     options: &PeerContextOptions,
 ) -> Result<LockfileGraph, crate::Error> {
+    // This pass joins `name@tail` by hand. That is the key, for a git or tarball
+    // package too: the resolver and the npm, yarn and bun readers store what
+    // follows the name in it. Only the pnpm reader stores a URL, and its graph
+    // has its peer contexts already.
+    debug_assert!(canonical.packages.values().all(|pkg| {
+        pkg.dependencies.iter().all(|(name, tail)| {
+            let key = canonical.edge_target(name, tail);
+            key.is_none_or(|key| key == format!("{name}@{tail}"))
+        })
+    }));
     let mut current = canonical;
     let mut converged = false;
     // Hash both keys and dependency tails. A peer-context iteration can
@@ -1472,30 +1492,41 @@ fn canonical_tail(s: &str) -> &str {
 
 /// A peer provider's graph target, semver identity and peer id.
 ///
-/// Those are normally the same tail. For local directories, the target
-/// remains the content-addressed local dep path while peer matching uses
-/// the target manifest's version. A `link:` provider is named in the
+/// Those are normally the same tail. For local directories, git and tarballs,
+/// the target remains the content-addressed local dep path while peer matching
+/// uses the target manifest's version. A `link:` provider is named in the
 /// suffix by its path, as pnpm names it.
 #[derive(Debug, Clone)]
 struct PeerProvider {
     /// Tail used to find and link the package in the graph.
     target_tail: String,
-    /// Tail used for semver checks.
+    /// The version, for semver checks.
+    version: String,
+    /// Tail used to find a peer cycle.
     context_tail: String,
     /// What the consumer's peer suffix names.
     suffix_tail: String,
 }
 
+/// Whether the package comes from git or a tarball, not from the registry or a
+/// directory.
+fn is_fetched_by_url(pkg: &LockedPackage) -> bool {
+    pkg.local_source.as_ref().is_some_and(|source| {
+        !matches!(
+            source,
+            LocalSource::Directory(_) | LocalSource::Link(_) | LocalSource::Portal(_)
+        )
+    })
+}
+
 fn peer_provider(graph: &LockfileGraph, name: &str, target_tail: &str) -> PeerProvider {
-    let local =
+    let from_a_source =
         aube_lockfile::resolve_dep_edge(name, target_tail, |key| graph.packages.contains_key(key))
             .and_then(|key| graph.packages.get(&key))
-            .filter(|pkg| {
-                matches!(
-                    pkg.local_source,
-                    Some(LocalSource::Directory(_) | LocalSource::Link(_) | LocalSource::Portal(_))
-                )
-            });
+            .filter(|pkg| pkg.local_source.is_some());
+    let local = from_a_source.filter(|pkg| !is_fetched_by_url(pkg));
+    // The tail may carry a nested peer suffix on fixed-point iterations 2+.
+    let version = from_a_source.map_or(canonical_tail(target_tail), |pkg| &pkg.version);
     let context_tail = local
         .map(|pkg| pkg.version.clone())
         .unwrap_or_else(|| target_tail.to_string());
@@ -1505,6 +1536,7 @@ fn peer_provider(graph: &LockfileGraph, name: &str, target_tail: &str) -> PeerPr
     };
     PeerProvider {
         target_tail: target_tail.to_string(),
+        version: version.to_string(),
         context_tail,
         suffix_tail,
     }
@@ -2646,10 +2678,7 @@ fn visit_peer_context<'g>(
     let mut peer_context: Vec<(String, PeerProvider)> = Vec::new();
     for (peer_name, declared_range) in &pkg.peer_dependencies {
         let satisfies_declared = |provider: &PeerProvider| -> bool {
-            // The tail may carry a nested peer suffix on fixed-point
-            // iterations 2+; strip it before checking the semver.
-            let canonical = canonical_tail(&provider.context_tail);
-            version_satisfies(canonical, declared_range)
+            version_satisfies(&provider.version, declared_range)
         };
 
         let from_ancestor = ancestor_scope
