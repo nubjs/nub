@@ -148,6 +148,36 @@ fn pack_writes_the_tarball_and_reports_it_as_json() {
     );
 }
 
+/// The tarball is written all the same, as npm does, so the warning is all that
+/// tells a broken package from a fresh clone apart.
+#[test]
+fn packing_without_the_bundled_dependencies_installed_warns() {
+    let ctx = Ctx::new(
+        "pack-bundle",
+        r#"{"name":"pmfam-bundle","version":"1.0.0","dependencies":{"here":"1","gone":"1"},"optionalDependencies":{"opt":"1"},"bundleDependencies":["here","gone","opt"]}"#,
+    );
+    let here = ctx.project.join("node_modules/here");
+    std::fs::create_dir_all(&here).unwrap();
+    std::fs::write(
+        here.join("package.json"),
+        r#"{"name":"here","version":"1.0.0","dependencies":{"nested":"1"}}"#,
+    )
+    .unwrap();
+
+    let publish = ["publish", "--dry-run", "--no-git-checks", "--json"];
+    for args in [&["pack", "--json"][..], &publish] {
+        let (stdout, stderr, code) = ctx.run(args);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert!(
+            stderr.contains("not installed, so the tarball lacks them: gone. Run `nub install`"),
+            "{args:?} must name what is missing: {stderr}"
+        );
+        assert_eq!(stderr.matches("tarball lacks").count(), 1, "{stderr}");
+        serde_json::from_str::<serde_json::Value>(&stdout)
+            .unwrap_or_else(|e| panic!("{args:?} stdout must stay JSON ({e}): {stdout}"));
+    }
+}
+
 /// `nub publish --dry-run` runs the full pre-publish chain (archive build
 /// included) without any network and exits 0; nothing is uploaded, no
 /// tarball is left behind.

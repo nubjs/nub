@@ -1453,7 +1453,7 @@ fn collect_package_license_state(
 /// fingerprints cover them.
 fn local_bundled_files(path: &Path) -> miette::Result<Vec<(PathBuf, String)>> {
     let manifest = pack::manifest_or_default(path)?;
-    pack::bundled_files(path, &manifest, pack::Purpose::Install)
+    pack::bundled_files(path, &manifest)
 }
 
 fn collect_local_directory_hashes(

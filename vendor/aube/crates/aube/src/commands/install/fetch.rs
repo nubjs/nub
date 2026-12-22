@@ -55,8 +55,7 @@ async fn import_package_directory(
             return store.import_files(&packed).map_err(|e| e.to_string());
         }
         let mut index = store.import_directory(&dir).map_err(|e| e.to_string())?;
-        let bundled = pack::bundled_files(&dir, &manifest, pack::Purpose::Install)
-            .map_err(|e| e.to_string())?;
+        let bundled = pack::bundled_files(&dir, &manifest).map_err(|e| e.to_string())?;
         index.extend(store.import_files(&bundled).map_err(|e| e.to_string())?);
         Ok(index)
     })

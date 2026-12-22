@@ -30,6 +30,7 @@ mod bundle;
 mod glob;
 mod ignore_rules;
 
+use self::bundle::BundledPackage;
 use self::glob::Glob;
 use self::ignore_rules::IgnoreRules;
 use super::LifecycleScripts;
@@ -234,7 +235,7 @@ struct PackedFile {
     rel: String,
     /// File size captured while collecting the packlist.
     size: u64,
-    /// Optional in-memory content used when publish normalizes package.json.
+    /// Optional in-memory content of a package.json that is exported.
     data_override: Option<Vec<u8>>,
 }
 
@@ -411,7 +412,7 @@ pub(crate) fn rewrite_catalog_dependencies(
 /// `publishConfig.main` that moves the entry point must pack the new entry.
 pub(crate) fn build_archive_with_package_json(
     project_dir: &Path,
-    mut package_json: Option<Vec<u8>>,
+    package_json: Option<Vec<u8>>,
     purpose: Purpose,
 ) -> miette::Result<BuiltArchive> {
     let manifest = match &package_json {
@@ -433,9 +434,15 @@ pub(crate) fn build_archive_with_package_json(
         .ok_or_else(|| miette!("pack: package.json has no `version` field"))?
         .to_string();
 
+    let mut bundled = bundle::bundled_packages(project_dir, &manifest, purpose)?;
+    let mut exported: BTreeMap<String, Vec<u8>> = bundled
+        .iter_mut()
+        .filter_map(|p| Some((format!("{}/package.json", p.rel), p.package_json.take()?)))
+        .chain(package_json.map(|bytes| ("package.json".to_string(), bytes)))
+        .collect();
     let mut files = Vec::new();
-    for (rel, abs) in collect_files(project_dir, &manifest, purpose)? {
-        let data_override = package_json.take_if(|_| rel == "package.json");
+    for (rel, abs) in collect_files(project_dir, &manifest, purpose, &bundled)? {
+        let data_override = exported.remove(&rel);
         let size = match &data_override {
             Some(data) => data.len() as u64,
             None => std::fs::metadata(&abs)
@@ -475,7 +482,8 @@ pub(crate) fn collect_package_files(
     project_dir: &Path,
     manifest: &PackageJson,
 ) -> miette::Result<Vec<(PathBuf, String)>> {
-    let files = collect_files(project_dir, manifest, Purpose::Install)?;
+    let bundled = bundle::bundled_packages(project_dir, manifest, Purpose::Install)?;
+    let files = collect_files(project_dir, manifest, Purpose::Install, &bundled)?;
     Ok(files.into_iter().map(|(rel, abs)| (abs, rel)).collect())
 }
 
@@ -484,26 +492,34 @@ fn collect_files(
     project_dir: &Path,
     manifest: &PackageJson,
     purpose: Purpose,
+    bundled: &[BundledPackage],
 ) -> miette::Result<BTreeMap<String, PathBuf>> {
     let own = own_files(project_dir, manifest, purpose)?.into_iter();
     let mut files: BTreeMap<_, _> = own
         .map(|rel| (rel.clone(), project_dir.join(rel)))
         .collect();
-    let bundled = bundled_files(project_dir, manifest, purpose)?;
-    files.extend(bundled.into_iter().map(|(abs, rel)| (rel, abs)));
+    let bundled = files_of(bundled)?.into_iter();
+    files.extend(bundled.map(|(abs, rel)| (rel, abs)));
     Ok(files)
 }
 
-/// The files of the packages that a package bundles, by their path in it.
-/// Whatever reads a package directory without choosing its files skips
+/// The files to install of the packages that a package bundles, by their path
+/// in it. Whatever reads a package directory without choosing its files skips
 /// `node_modules`, and has to add these.
 pub(crate) fn bundled_files(
     project_dir: &Path,
     manifest: &PackageJson,
-    purpose: Purpose,
 ) -> miette::Result<Vec<(PathBuf, String)>> {
+    files_of(&bundle::bundled_packages(
+        project_dir,
+        manifest,
+        Purpose::Install,
+    )?)
+}
+
+fn files_of(bundled: &[BundledPackage]) -> miette::Result<Vec<(PathBuf, String)>> {
     let mut files = Vec::new();
-    for package in bundle::bundled_packages(project_dir, manifest, purpose)? {
+    for package in bundled {
         let own = own_files(&package.dir, &package.manifest, package.purpose)?.into_iter();
         files.extend(own.map(|rel| (package.dir.join(&rel), format!("{}/{rel}", package.rel))));
     }
@@ -962,17 +978,21 @@ mod tests {
     use super::*;
 
     fn archived_package_json_bytes(archive: &BuiltArchive) -> Vec<u8> {
+        archived_bytes(archive, "package.json")
+    }
+
+    fn archived_bytes(archive: &BuiltArchive, rel: &str) -> Vec<u8> {
         let gz = flate2::read::GzDecoder::new(archive.tarball.as_slice());
         let mut tar = tar::Archive::new(gz);
         for entry in tar.entries().unwrap() {
             let mut entry = entry.unwrap();
-            if entry.path().unwrap() == Path::new("package/package.json") {
+            if entry.path().unwrap() == Path::new("package").join(rel) {
                 let mut contents = Vec::new();
                 std::io::Read::read_to_end(&mut entry, &mut contents).unwrap();
                 return contents;
             }
         }
-        panic!("package.json missing from archive");
+        panic!("{rel} missing from archive");
     }
 
     fn archived_package_json(archive: &BuiltArchive) -> serde_json::Value {
@@ -1016,7 +1036,7 @@ mod tests {
             ],
         );
         let files = |purpose| {
-            let files = collect_files(dir.path(), &PackageJson::default(), purpose).unwrap();
+            let files = collect_files(dir.path(), &PackageJson::default(), purpose, &[]).unwrap();
             Vec::from_iter(files.into_keys())
         };
 
@@ -1087,6 +1107,67 @@ mod tests {
         assert_eq!(package_json["dependencies"]["lib"], "1.2.3");
         assert_eq!(package_json["name"], "@acme/app");
         assert_eq!(archive.filename, "acme-app-1.0.0.tgz");
+    }
+
+    /// `config` has no version, so `ui` itself could not be published with its
+    /// `devDependencies`.
+    #[test]
+    fn a_bundled_workspace_member_has_the_manifest_it_would_be_published_with() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, contents) in [
+            (
+                "pnpm-workspace.yaml",
+                "packages:\n  - packages/*\ncatalog:\n  is-number: ^7.0.0\n",
+            ),
+            (
+                "packages/app/package.json",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"ui":"workspace:*"},"bundleDependencies":["ui"]}"#,
+            ),
+            (
+                "packages/ui/package.json",
+                r#"{"name":"ui","version":"1.2.0","main":"src/index.ts","files":["*.md"],"dependencies":{"leaf":"workspace:^","is-number":"catalog:"},"devDependencies":{"config":"workspace:*"},"publishConfig":{"main":"dist/index.js"}}"#,
+            ),
+            ("packages/ui/src/index.ts", ""),
+            ("packages/ui/dist/index.js", ""),
+            (
+                "packages/leaf/package.json",
+                r#"{"name":"leaf","version":"3.1.0"}"#,
+            ),
+            ("packages/config/package.json", r#"{"name":"config"}"#),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let app = dir.path().join("packages/app");
+        std::fs::create_dir_all(app.join("node_modules")).unwrap();
+        aube_linker::create_dir_link(
+            &dir.path().join("packages/ui"),
+            &app.join("node_modules/ui"),
+        )
+        .unwrap();
+
+        let archive = build_pack_archive(&app).unwrap();
+        let ui = archived_bytes(&archive, "node_modules/ui/package.json");
+
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&ui).unwrap(),
+            serde_json::json!({
+                "name": "ui",
+                "version": "1.2.0",
+                "main": "dist/index.js",
+                "files": ["*.md"],
+                "dependencies": { "leaf": "^3.1.0", "is-number": "^7.0.0" },
+            })
+        );
+        assert_eq!(
+            archive.files,
+            [
+                "node_modules/ui/dist/index.js",
+                "node_modules/ui/package.json",
+                "package.json"
+            ]
+        );
     }
 
     #[test]

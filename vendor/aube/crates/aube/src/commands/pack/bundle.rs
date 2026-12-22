@@ -1,10 +1,12 @@
 //! The packages that `bundleDependencies` puts in the tarball.
 
-use super::{Purpose, canonical_root};
+use super::{Purpose, canonical_root, rewritten_package_json};
+use crate::commands::exportable_manifest::export_manifest;
 use crate::commands::{
     global_virtual_store_dir_with_ctx, resolve_virtual_store_dir, with_settings_ctx,
 };
 use aube_manifest::PackageJson;
+use miette::{Context, IntoDiagnostic};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
@@ -17,6 +19,8 @@ pub(super) struct BundledPackage {
     /// Its directory, with symlinks resolved.
     pub(super) dir: PathBuf,
     pub(super) manifest: PackageJson,
+    /// Its exported `package.json`, when that isn't the one on disk.
+    pub(super) package_json: Option<Vec<u8>>,
     pub(super) purpose: Purpose,
     /// Its directory in the tarball, such as `node_modules/a/node_modules/b`.
     pub(super) rel: String,
@@ -45,6 +49,7 @@ pub(super) fn bundled_packages(
     let project = canonical_root(project_dir)?;
     let roots = package_roots(project_dir);
     let mut packages = Vec::new();
+    let mut missing = Vec::new();
     let mut slots: BTreeMap<Vec<String>, PathBuf> = BTreeMap::new();
     let mut queue: VecDeque<(String, Vec<String>, PathBuf)> = names
         .into_iter()
@@ -52,6 +57,9 @@ pub(super) fn bundled_packages(
         .collect();
     while let Some((name, parent, from)) = queue.pop_front() {
         let Some((dir, is_installed)) = find_package(&name, &from, &roots) else {
+            if parent.is_empty() && !manifest.optional_dependencies.contains_key(&name) {
+                missing.push(name);
+            }
             continue;
         };
         if dir == project {
@@ -65,8 +73,24 @@ pub(super) fn bundled_packages(
         let Some(slot) = free_slot(&slots, &name, &parent, &dir, on_disk, taken_by_project) else {
             continue;
         };
-        let mut bundled =
-            PackageJson::from_path(&dir.join("package.json")).map_err(miette::Report::new)?;
+        // An installed package was published before. A workspace member is packed
+        // like the project.
+        let purpose = if is_installed {
+            Purpose::Install
+        } else {
+            purpose
+        };
+        let package_json = match purpose {
+            Purpose::Publish => rewritten_package_json(&dir, export_member)?.map(|(json, _)| json),
+            Purpose::Install => None,
+        };
+        let path = dir.join("package.json");
+        let mut bundled = match &package_json {
+            Some(json) => PackageJson::from_slice(json)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("failed to parse the exported {}", path.display()))?,
+            None => PackageJson::from_path(&path).map_err(miette::Report::new)?,
+        };
         if slot.len() < MAX_DEPTH {
             queue.extend(
                 bundled
@@ -76,9 +100,8 @@ pub(super) fn bundled_packages(
                     .map(|name| (name.clone(), slot.clone(), dir.clone())),
             );
         }
-        // An installed package was published before, so npm packs all of it that
-        // `files` covers and doesn't read its ignore file. A workspace member
-        // is packed like the project.
+        // npm packs all of an installed package that `files` covers, and doesn't
+        // read its ignore file.
         if is_installed && !bundled.extra.get("files").is_some_and(|f| f.is_array()) {
             let everything = serde_json::json!(["."]);
             bundled.extra.insert("files".to_string(), everything);
@@ -90,16 +113,32 @@ pub(super) fn bundled_packages(
                 .collect::<Vec<_>>()
                 .join("/"),
             manifest: bundled,
-            purpose: if is_installed {
-                Purpose::Install
-            } else {
-                purpose
-            },
+            package_json,
+            purpose,
             dir: dir.clone(),
         });
         slots.insert(slot, dir);
     }
+    if purpose == Purpose::Publish && !missing.is_empty() {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED,
+            "{}: bundled dependencies are not installed, so the tarball lacks them: {}. Run `{}` and pack again",
+            manifest.name.as_deref().unwrap_or("package.json"),
+            missing.join(", "),
+            aube_util::cmd("install"),
+        );
+    }
     Ok(packages)
+}
+
+/// The manifest a workspace member is bundled with: the one it would be
+/// published with, except for `devDependencies`. Nobody installs those from a
+/// bundled package, so a range there that can't be exported does no harm.
+fn export_member(dir: &Path, manifest: &mut serde_json::Value) -> miette::Result<bool> {
+    let had_dev = manifest
+        .as_object_mut()
+        .is_some_and(|root| root.shift_remove("devDependencies").is_some());
+    Ok(export_manifest(dir, manifest)? || had_dev)
 }
 
 /// Where the package `name` goes in the tarball so that `parent`, the names on
@@ -201,6 +240,7 @@ fn package_names(rel: &Path) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::super::{Purpose, collect_files};
+    use super::bundled_packages;
     use serde_json::{Value, json};
     use std::path::Path;
 
@@ -214,7 +254,8 @@ mod tests {
         manifest["name"] = json!("fx");
         write(&project.join("package.json"), &manifest.to_string());
         let manifest = serde_json::from_value(manifest).unwrap();
-        collect_files(project, &manifest, Purpose::Publish)
+        let bundled = bundled_packages(project, &manifest, Purpose::Publish).unwrap();
+        collect_files(project, &manifest, Purpose::Publish, &bundled)
             .unwrap()
             .into_keys()
             .filter_map(|rel| Some(rel.strip_prefix("node_modules/")?.to_string()))
