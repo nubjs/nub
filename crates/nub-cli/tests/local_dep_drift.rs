@@ -619,6 +619,37 @@ fn an_overrides_workspace_path_starts_where_the_projects_pnpm_starts_it() {
     }
 }
 
+// The file from before the pin moved names the folder beside the project.
+#[test]
+fn an_overrides_workspace_path_moves_with_the_pinned_pnpm() {
+    let fixture = Fixture::new();
+    let pin = |pnpm: &str| {
+        let manifest = r#"{"name":"root","version":"1.0.0","packageManager":"pnpm@PIN"}"#;
+        fixture.write("app/package.json", &manifest.replace("PIN", pnpm));
+    };
+    fixture.write(
+        "app/pnpm-workspace.yaml",
+        "packages: [near, near/ui, ui]\noverrides:\n  ui: workspace:./ui\n",
+    );
+    fixture.write("app/ui/package.json", &local_package("ui", ""));
+    fixture.write("app/near/ui/package.json", &local_package("near-ui", ""));
+    fixture.write(
+        "app/near/package.json",
+        &local_package("near", r#""ui":"latest""#),
+    );
+    for (pnpm, linked) in [("11.28.6", "ui"), ("11.28.7", "../ui")] {
+        pin(pnpm);
+        fixture.succeeds("app", &["install"]);
+        let lock = fixture.read("app/pnpm-lock.yaml");
+        assert!(
+            lock.contains(&format!("version: link:{linked}\n")),
+            "pnpm {pnpm}: {lock}"
+        );
+    }
+    pin("11.28.6");
+    fixture.frozen_refuses();
+}
+
 // Bun links the member a dependency is named after, whatever the path says.
 #[test]
 fn an_overrides_workspace_path_is_the_member_of_that_name_in_a_bun_project() {

@@ -1075,7 +1075,7 @@ mod source_match_tests {
         ] {
             assert_eq!(importer_specifier(value, importer), recorded);
             assert!(
-                aube_util::overrides::records_override(recorded, value, importer),
+                aube_util::overrides::OverrideSelection::CURRENT.records(recorded, value, importer),
                 "{value} from {importer}"
             );
         }
