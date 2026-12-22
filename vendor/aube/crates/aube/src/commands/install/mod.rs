@@ -2301,6 +2301,7 @@ async fn run_inner(
                     miette::Result<(String, aube_store::PackageIndex, Option<String>)>,
                 > = tokio::task::JoinSet::new();
                 let mut indices: BTreeMap<String, aube_store::PackageIndex> = BTreeMap::new();
+                let mut computed_integrities: BTreeMap<String, String> = BTreeMap::new();
                 let mut cached_count = 0usize;
                 // Drives the resolving-phase denominator estimate.
                 // `received + pkg.pending` is a non-strict lower bound
@@ -2479,6 +2480,14 @@ async fn run_inner(
                             .map_err(|_| {
                                 miette!("materializer task exited before fetch finished")
                             })?;
+                        // What the lockfile records must not depend on the store
+                        // having the package.
+                        if let Some(integrity) = no_integrity_key {
+                            computed_integrities.insert(
+                                strip_peer_context_suffix(&pkg.dep_path).to_owned(),
+                                integrity,
+                            );
+                        }
                         indices.insert(pkg.dep_path, index);
                         cached_count += 1;
                         if let Some(p) = fetch_progress.as_ref() {
@@ -2683,7 +2692,6 @@ async fn run_inner(
                 // Collect all fetch results via JoinSet. Drop on
                 // error aborts outstanding siblings.
                 let fetch_count = handles.len();
-                let mut computed_integrities: BTreeMap<String, String> = BTreeMap::new();
                 while let Some(joined) = handles.join_next().await {
                     let (dep_path, index, computed_integrity) = joined.into_diagnostic()??;
                     materialize_tx
@@ -3035,7 +3043,17 @@ async fn run_inner(
             // only additional placements need to clone the PackageIndex.
             let mut indices = remap_indices_to_contextualized(canonical_indices, &graph);
             persist_no_integrity_index(&cwd, &graph, &computed_integrities);
-            apply_computed_integrities(&mut graph, &computed_integrities);
+            // npm and Bun leave a locked package without a checksum as it is, so for
+            // their lockfiles the graph gets the computed ones after it is written.
+            let records_computed_integrity = !matches!(
+                write_kind,
+                aube_lockfile::LockfileKind::Npm
+                    | aube_lockfile::LockfileKind::NpmShrinkwrap
+                    | aube_lockfile::LockfileKind::Bun
+            );
+            if records_computed_integrity {
+                apply_computed_integrities(&mut graph, &computed_integrities);
+            }
 
             // Write the lockfile in whatever format the project was already
             // using, or the configured creation default when none existed.
@@ -3145,7 +3163,11 @@ async fn run_inner(
             } else {
                 tracing::debug!("lockfile=false: skipping lockfile write");
             }
-            let mut lockfile_graph_for_integrity_rewrite = lockfile_enabled.then(|| graph.clone());
+            let mut lockfile_graph_for_integrity_rewrite =
+                (lockfile_enabled && records_computed_integrity).then(|| graph.clone());
+            if !records_computed_integrity {
+                apply_computed_integrities(&mut graph, &computed_integrities);
+            }
 
             // Trim the in-memory graph down to host-installable optionals
             // before it reaches the linker. When the resolver widened its

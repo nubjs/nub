@@ -1935,6 +1935,55 @@ fn a_yarn_1_entry_without_integrity_is_checked_against_its_resolved_sha1() {
     assert!(installed());
 }
 
+/// npm and Bun leave a locked package without a checksum as it is, and a pnpm
+/// lockfile gets the one that is missing. What the store holds changes neither.
+#[test]
+fn a_missing_checksum_is_filled_by_the_lockfiles_format_and_not_by_the_store() {
+    let specs = ["dep@1.0.0", "added@1.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let [checksum, added] = specs.map(|spec| &registry.integrity[spec]);
+    let url = format!("{}dep/-/dep-1.0.0.tgz", registry.url);
+    let locked = |kind| registry.lockfile(kind, &specs[..1], &specs[..1]);
+    let npm = locked(LockfileKind::Npm).replace(&format!(r#""integrity":"{checksum}","#), "");
+    let pnpm = locked(LockfileKind::Pnpm).replace(
+        &format!("integrity: {checksum}"),
+        &format!("tarball: {url}"),
+    );
+    let bun = json!({
+        "lockfileVersion": 1,
+        "workspaces": { "": { "name": "app", "dependencies": ranges(&specs[..1]) } },
+        "packages": { "dep": ["dep@1.0.0", url, {}, ""] },
+    });
+    for (file, lockfile, filled) in [
+        ("package-lock.json", npm, false),
+        ("bun.lock", bun.to_string(), false),
+        ("pnpm-lock.yaml", pnpm, true),
+    ] {
+        assert!(!lockfile.contains(checksum), "{file} starts without it");
+        let mut project = registry.project();
+        project.home = project.dir.with_extension("home");
+        let manifest = json!({ "name": "app", "version": "1.0.0", "dependencies": ranges(&specs) });
+        project.write("package.json", &manifest.to_string());
+        let [empty, warm] = ["empty", "warm"].map(|store| {
+            project.write(file, &lockfile);
+            project.nub_shared_store(&["install"]);
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            let written = std::fs::read_to_string(project.dir.join(file)).unwrap();
+            assert!(written.contains(added), "{store} store:\n{written}");
+            assert_eq!(
+                written.contains(checksum),
+                filled,
+                "{store} store:\n{written}"
+            );
+            written
+        });
+        assert_eq!(empty, warm, "{file}");
+    }
+}
+
 /// pnpm and Bun give a range their lockfile has no answer for the highest
 /// version it locks that satisfies the range. Dep-path order, and the order a
 /// resolve settles versions in, both put `7.3.8` first.

@@ -1432,6 +1432,16 @@ where
         }
     }
 
+    // Packages the store already had count as well, so that a lockfile written from
+    // the result doesn't depend on the store.
+    for pkg in packages.values().filter(|pkg| pkg.integrity.is_none()) {
+        if let Some(known) = warm_read_key(pkg, &no_integrity_index) {
+            computed_integrities
+                .entry(strip_peer_context_suffix(&pkg.dep_path).to_owned())
+                .or_insert_with(|| known.to_owned());
+        }
+    }
+
     Ok((indices, cached_count, fetch_count, computed_integrities))
 }
 
