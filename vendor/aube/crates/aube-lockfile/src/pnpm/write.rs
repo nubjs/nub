@@ -407,23 +407,20 @@ pub(super) fn build(
             }
         }
 
-        // Runtime pins render as synthetic deps on the root importer
-        // (pnpm 10.14+ shape): `node: {specifier: runtime:^24.4.0,
-        // version: runtime:24.4.1}`. Only the root carries them — the
-        // pin comes from the root manifest's devEngines.
-        if importer_path == "." {
-            for (name, pin) in &graph.runtimes {
-                let spec = WritableDepSpec {
-                    specifier: format!("runtime:{}", pin.specifier),
-                    version: format!("runtime:{}", pin.version),
-                };
-                let slot = if pin.dev {
-                    importer.dev_dependencies.get_or_insert_with(BTreeMap::new)
-                } else {
-                    importer.dependencies.get_or_insert_with(BTreeMap::new)
-                };
-                slot.insert(name.clone(), spec);
-            }
+        // Runtime pins render as synthetic deps of the importer whose
+        // manifest declares them (pnpm 10.14+ shape):
+        // `node: {specifier: runtime:^24.4.0, version: runtime:24.4.1}`.
+        for (name, pin) in graph.runtimes.get(importer_path).into_iter().flatten() {
+            let spec = WritableDepSpec {
+                specifier: format!("runtime:{}", pin.specifier),
+                version: format!("runtime:{}", pin.version),
+            };
+            let slot = if pin.dev {
+                importer.dev_dependencies.get_or_insert_with(BTreeMap::new)
+            } else {
+                importer.dependencies.get_or_insert_with(BTreeMap::new)
+            };
+            slot.insert(name.clone(), spec);
         }
 
         if let Some(skipped) = graph.skipped_optional_dependencies.get(importer_path)
@@ -737,7 +734,7 @@ pub(super) fn build(
     // `variations` resolution carrying one binary artifact per
     // platform (pnpm 10.14+ shape). The matching snapshot entry is
     // empty — runtimes have no dependencies.
-    for (name, pin) in &graph.runtimes {
+    for (name, pin) in graph.runtimes.values().flatten() {
         let variants: Vec<WritableRuntimeVariant> = pin
             .variants
             .iter()
@@ -893,7 +890,7 @@ pub(super) fn build(
 
     // Empty snapshot entries for runtime pins (`node@runtime:24.4.1: {}`),
     // matching pnpm's writer.
-    for (name, pin) in &graph.runtimes {
+    for (name, pin) in graph.runtimes.values().flatten() {
         snapshots.insert(
             format!("{name}@runtime:{}", pin.version),
             WritableSnapshot {

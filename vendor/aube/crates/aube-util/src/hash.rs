@@ -304,6 +304,13 @@ pub fn manifest_install_shape_digest(manifest: &serde_json::Value) -> [u8; 32] {
             hasher.update(b"\n");
         }
     }
+    // The one part of `devEngines` a lockfile records, pnpm's. The
+    // `packageManager` beside it changes with nothing to install.
+    if let Some(runtime) = obj.get("devEngines").and_then(|d| d.get("runtime")) {
+        hasher.update(b"devEngines.runtime=");
+        canonical_json(runtime, &mut hasher);
+        hasher.update(b"\n");
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -454,9 +461,12 @@ mod tests {
             r#""trustedDependencies":["a"]"#,
             r#""packageExtensions":{"a":{"peerDependencies":{"b":"*"}}}"#,
             r#""patchedDependencies":{"a@1.0.0":"patches/a.patch"}"#,
+            r#""devEngines":{"runtime":{"name":"node","version":"^24"}}"#,
         ] {
             assert_ne!(digest(""), digest(&format!(",{field}")), "{field}");
         }
+        let pinned = r#","devEngines":{"packageManager":{"name":"pnpm"}}"#;
+        assert_eq!(digest(""), digest(pinned));
     }
 
     #[test]

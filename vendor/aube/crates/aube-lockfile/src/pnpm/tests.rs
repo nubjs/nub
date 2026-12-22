@@ -1984,7 +1984,7 @@ fn test_write_and_reparse_roundtrip() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2402,7 +2402,7 @@ fn writer_preserves_workspace_importer_specifiers() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2444,7 +2444,7 @@ fn overrides_round_trip_through_pnpm_lock_yaml() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -2856,7 +2856,7 @@ fn empty_overrides_block_omitted_from_yaml() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -3044,7 +3044,7 @@ fn test_write_dev_and_optional_deps() {
         optional_dependencies: opt_deps,
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -3249,7 +3249,7 @@ fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
         optional_dependencies: BTreeMap::new(),
         update_config: None,
         scripts: BTreeMap::new(),
-        engines: BTreeMap::new(),
+        engines: Default::default(),
         dev_engines: None,
         workspaces: None,
         bundled_dependencies: None,
@@ -6098,7 +6098,7 @@ snapshots:
     assert!(graph.importers.get(".").unwrap().is_empty());
     assert!(graph.packages.is_empty());
 
-    let pin = graph.runtimes.get("node").expect("node pin parsed");
+    let pin = graph.runtimes["."].get("node").expect("node pin parsed");
     assert_eq!(pin.specifier, "^24.4.0");
     assert_eq!(pin.version, "24.4.1");
     assert!(pin.dev);
@@ -6135,7 +6135,7 @@ fn runtime_pin_round_trips_through_write() {
     let dir = tempfile::tempdir().unwrap();
     let mut graph = LockfileGraph::default();
     graph.importers.insert(".".to_string(), Vec::new());
-    graph.runtimes.insert(
+    graph.runtimes.entry(".".to_string()).or_default().insert(
         "node".to_string(),
         RuntimePin {
             specifier: "^24.4.0".to_string(),
@@ -6241,7 +6241,7 @@ fn runtime_pin_merge_unions_variants() {
     fn graph_with_pin(os: &str) -> LockfileGraph {
         let mut g = LockfileGraph::default();
         g.importers.insert(".".to_string(), Vec::new());
-        g.runtimes.insert(
+        g.runtimes.entry(".".to_string()).or_default().insert(
             "node".to_string(),
             RuntimePin {
                 specifier: "^1.0.0".to_string(),
@@ -6273,7 +6273,7 @@ fn runtime_pin_merge_unions_variants() {
     assert_eq!(report.merged_files.len(), 1);
 
     let merged = parse(&dir.path().join("aube-lock.yaml")).unwrap();
-    let pin = merged.runtimes.get("node").unwrap();
+    let pin = &merged.runtimes["."]["node"];
     let mut oses: Vec<&str> = pin
         .variants
         .iter()
@@ -6297,7 +6297,7 @@ fn runtime_pin_drift_detection() {
 
     let mut graph = LockfileGraph::default();
     graph.importers.insert(".".to_string(), Vec::new());
-    graph.runtimes.insert(
+    graph.runtimes.entry(".".to_string()).or_default().insert(
         "node".to_string(),
         RuntimePin {
             specifier: "^24.4.0".to_string(),
