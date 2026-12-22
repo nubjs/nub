@@ -2592,12 +2592,13 @@ pub(crate) fn engine_brand_preflight() {
 static CONFIG_POLICY_APPLIED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// The project's config policy for a package-manager download that runs
-/// before any engine verb (`nub pm which`, `nub pm update`, a cold shim): the
-/// same engine context [`engine_brand_preflight`] sets, so the download reads
-/// the registry and user rc an install in this project would, without the
-/// preflight's ignored-config warnings. A no-op once the policy is applied.
-fn ensure_engine_config_policy() {
+/// The project's config policy for a read outside any engine verb: a
+/// package-manager download (`nub pm which`, `nub pm update`, a cold shim), or
+/// the registry `nub run` hands a script. It sets the engine context
+/// [`engine_brand_preflight`] does, so the read takes the registry and user rc
+/// an install in this project would, without the preflight's ignored-config
+/// warnings. A no-op once the policy is applied.
+pub(crate) fn ensure_engine_config_policy() {
     if !CONFIG_POLICY_APPLIED.load(std::sync::atomic::Ordering::Acquire) {
         apply_engine_config_policy();
     }

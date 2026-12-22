@@ -1486,6 +1486,62 @@ fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
     assert!(!shown.contains("--max-old-space-size"), "{shown}");
 }
 
+/// A script gets the registry an install of its own project uses, so a file that
+/// belongs to pnpm counts only where pnpm reads it.
+#[test]
+fn a_script_gets_the_registry_its_package_manager_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let (config, app) = (temp.path().join("config"), temp.path().join("app"));
+    std::fs::create_dir_all(config.join("pnpm")).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        config.join("pnpm/auth.ini"),
+        "registry=https://auth-ini.test/\n",
+    )
+    .unwrap();
+    let registry = |manager: &str, yaml: &str| {
+        std::fs::write(
+            app.join("package.json"),
+            format!(
+                r#"{{"name":"app","version":"1.0.0","packageManager":"{manager}","scripts":{{"show":"node -p process.env.npm_config_registry"}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(app.join("pnpm-workspace.yaml"), yaml).unwrap();
+        let output = Command::new(nub_binary())
+            .current_dir(&app)
+            .args(["run", "show"])
+            .env("HOME", temp.path())
+            .env("USERPROFILE", temp.path())
+            .env("XDG_CONFIG_HOME", &config)
+            .env_remove("npm_config_registry")
+            .env_remove("NPM_CONFIG_REGISTRY")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stdout.lines().last().unwrap_or_default().to_string()
+    };
+
+    let (npm, yaml) = ("https://registry.npmjs.org/", "https://yaml.test/");
+    let (one, map) = (
+        "registry: https://yaml.test/\n",
+        "registries:\n  default: https://yaml.test/\n",
+    );
+    for (manager, text, expected) in [
+        ("npm@11.0.0", map, npm),
+        ("bun@1.5.0", map, npm),
+        ("nub@0.11.5", map, npm),
+        ("pnpm@10.34.10", map, yaml),
+        ("pnpm@10.34.10", one, npm),
+        ("pnpm@11.29.1", one, yaml),
+        ("pnpm@11.29.1", "{}\n", "https://auth-ini.test/"),
+    ] {
+        assert_eq!(registry(manager, text), expected, "{manager}: {text}");
+    }
+}
+
 /// npm/pnpm parity for the `node-options` npmrc field on `nub run`, plus the two
 /// places it is easy to get wrong. npm and pnpm ASSIGN `NODE_OPTIONS` from this
 /// field and destroy the ambient value; nub appends, so its own augmentation

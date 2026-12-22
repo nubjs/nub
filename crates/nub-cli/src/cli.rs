@@ -6592,8 +6592,11 @@ fn build_script_command(
     // script reading `$npm_config_registry` (publish wrappers, custom fetch
     // tooling) saw `undefined` under nub but a real URL under npm/pnpm. Read
     // the resolved registry from the project's `.npmrc`/config chain — the same
-    // `NpmConfig` the engine resolves installs against — and export it. Set
-    // before the `npm_env` loop so a user-set value still wins.
+    // `NpmConfig` the engine resolves installs against, under the same config
+    // policy: without one the loader reads as pnpm does, and an npm project
+    // would export the registry of a leftover `pnpm-workspace.yaml`. Set before
+    // the `npm_env` loop so a user-set value still wins.
+    crate::pm_engine::ensure_engine_config_policy();
     let registry = aube_registry::config::NpmConfig::load(&project.root)
         .registry_for("")
         .to_string();
