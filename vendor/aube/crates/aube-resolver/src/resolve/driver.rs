@@ -2341,6 +2341,7 @@ impl<'a> ResolveDriver<'a> {
             os,
             cpu,
             libc,
+            bin,
         } = manifest;
         // Same platform rule as a registry package: an optional that
         // cannot run here is dropped (a portable lockfile's accept-all
@@ -2474,6 +2475,7 @@ impl<'a> ResolveDriver<'a> {
                     os: os.clone(),
                     cpu: cpu.clone(),
                     libc: libc.clone(),
+                    bin,
                     bundled_dependencies,
                     declared_dependencies: declared,
                     declared_dependencies_known: true,
