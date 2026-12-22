@@ -83,6 +83,13 @@ test("a binary above the floor fails, naming the version and what needs it", () 
   assert.deepEqual(check([file]).errors, [`${file}: needs GLIBC_2.34, above 2.28: pthread_create, dlsym`]);
 });
 
+test("a libgcc_s newer than the floor's system has fails, while glibc is fine", () => {
+  const wanted = { "GLIBC_2.17": ["write"], "GCC_7.0.0": ["__divmodti4"] };
+  assert.deepEqual(check([elf("gcc7", wanted)]).errors, []);
+  const file = elf("gcc12", { ...wanted, "GCC_12.0.0": ["__truncdfhf2"] });
+  assert.deepEqual(check([file]).errors, [`${file}: needs GCC_12.0.0, above 8.0.0: __truncdfhf2`]);
+});
+
 test("a version without a number counts as above the floor", () => {
   const file = elf("relr", { "GLIBC_2.2.5": ["write"], GLIBC_ABI_DT_RELR: [] });
   assert.match(check([file]).errors.join(), /needs GLIBC_ABI_DT_RELR/);

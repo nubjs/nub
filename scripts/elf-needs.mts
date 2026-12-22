@@ -1,15 +1,17 @@
 // What a glibc binary we ship needs from the system it lands on: the oldest glibc it
 // starts on, and the libraries it links. Both are read out of the file, so the answer holds
 // for either architecture and doesn't depend on what this machine has installed. Fails above
-// the glibc that Node's own builds need (nodejs/node, BUILDING.md), and on a library that a
-// stock image may lack.
+// the glibc that Node's own builds need (nodejs/node, BUILDING.md), above the libgcc_s of a
+// system with that glibc, and on a library that a stock image may lack.
 //
 // Usage: node scripts/elf-needs.mts <file or directory>...
 import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const FLOOR = "2.28";
+/** The newest symbol version a file may ask for. AlmaLinux 8 has glibc 2.28 and GCC 8's libgcc_s. */
+const NEWEST = { GLIBC_: "2.28", GCC_: "8.0.0" };
+const newest = (version: string) => Object.entries(NEWEST).find(([prefix]) => version.startsWith(prefix))?.[1];
 
 /** glibc's own libraries, and the compiler's, which every distribution's base has. */
 const LIBRARIES = new Set([
@@ -31,7 +33,7 @@ const SHT_GNU_VERSYM = 0x6fffffff;
 
 const isElf = (head: Buffer) => head.toString("latin1", 0, 4) === "\x7fELF";
 
-/** The libraries an ELF file links, and every `GLIBC_…` version with the symbols that need it. */
+/** The libraries an ELF file links, and every `GLIBC_…` and `GCC_…` version with the symbols that need it. */
 function needs(elf: Buffer): { libraries: string[]; versions: Map<string, string[]> } {
   if (!isElf(elf) || elf[4] !== 2 || elf[5] !== 1) throw new Error("not a 64-bit little-endian ELF file");
   const u16 = (at: number) => elf.readUInt16LE(at);
@@ -63,7 +65,7 @@ function needs(elf: Buffer): { libraries: string[]; versions: Map<string, string
     let aux = entry + u32(entry + 8);
     for (let j = 0; j < u16(entry + 2); j++) {
       const name = text(sections[needed.link], u32(aux + 8));
-      if (name.startsWith("GLIBC_")) {
+      if (newest(name)) {
         byIndex.set(u16(aux + 6), name);
         if (!versions.has(name)) versions.set(name, []);
       }
@@ -84,7 +86,7 @@ function needs(elf: Buffer): { libraries: string[]; versions: Map<string, string
 }
 
 /** `GLIBC_2.9` as [2, 9]; a version with no number, such as GLIBC_ABI_DT_RELR, sorts above all. */
-const parts = (version: string) => /^(?:GLIBC_)?(\d+(?:\.\d+)*)$/.exec(version)?.[1].split(".").map(Number) ?? [Infinity];
+const parts = (version: string) => /^(?:GLIBC_|GCC_)?(\d+(?:\.\d+)*)$/.exec(version)?.[1].split(".").map(Number) ?? [Infinity];
 
 export function compare(a: string, b: string): number {
   const [x, y] = [parts(a), parts(b)];
@@ -104,8 +106,8 @@ function elfFiles(entry: string): string[] {
   return isElf(head) ? [entry] : [];
 }
 
-/** One line per binary, and what is wrong with it if it can't start on a stock system with `floor`. */
-export function check(entries: string[], floor = FLOOR): { report: string[]; errors: string[] } {
+/** One line per binary, and what is wrong with it if it can't start on a stock system. */
+export function check(entries: string[]): { report: string[]; errors: string[] } {
   const report: string[] = [];
   const errors: string[] = [];
   for (const entry of entries) {
@@ -113,14 +115,15 @@ export function check(entries: string[], floor = FLOOR): { report: string[]; err
     if (files.length === 0) errors.push(`${entry}: no ELF file here`);
     for (const file of files) {
       const { libraries, versions } = needs(readFileSync(file));
-      const highest = [...versions.keys()].sort(compare).at(-1);
+      const highest = [...versions.keys()].filter((version) => version.startsWith("GLIBC_")).sort(compare).at(-1);
       if (!highest) {
         errors.push(`${file}: asks for no glibc version, so it is static or built for another libc`);
         continue;
       }
       report.push(`${highest.replace("GLIBC_", "glibc ").padEnd(12)} ${file}`);
       for (const [version, symbols] of versions) {
-        if (compare(version, floor) > 0) errors.push(`${file}: needs ${version}, above ${floor}: ${symbols.join(", ")}`);
+        const limit = newest(version)!;
+        if (compare(version, limit) > 0) errors.push(`${file}: needs ${version}, above ${limit}: ${symbols.join(", ")}`);
       }
       for (const library of libraries) {
         if (!LIBRARIES.has(library)) errors.push(`${file}: links ${library}, which a stock image may not have`);
