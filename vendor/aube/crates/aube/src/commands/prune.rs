@@ -154,7 +154,8 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
     // place at the root, so what the other projects use doesn't count there.
     let mut used_by: BTreeMap<&str, BTreeMap<String, &LockedPackage>> = BTreeMap::new();
     if hoisted {
-        for (importer, deps) in &filtered.importers {
+        let selected = filtered.importers.iter().filter(|(it, _)| is_selected(it));
+        for (importer, deps) in selected {
             let roots = match importer.as_str() {
                 "." => filtered.packages.keys().cloned().collect(),
                 _ => deps.iter().map(|dep| dep.dep_path.clone()).collect(),

@@ -3524,6 +3524,17 @@ fn unlink_undoes_only_the_filtered_projects_links() {
             "the install linked {own} from the store at the workspace root"
         );
     }
+    // Left from before the projects shared one, when `b` was somewhere else.
+    let old = "\
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      b:
+        specifier: link:../old
+        version: link:../old
+";
+    project.write("packages/a/nub.lock", old);
     project.nub(&["-r", "unlink", "b"]);
     assert!(link(&a, "b").exists(), "the install linked b into a");
     for installed in ["only-a", "b"] {
@@ -3656,6 +3667,12 @@ fn commands_write_each_projects_own_lockfile() {
     let before = locked(&project);
     links(&before, "install");
     assert!(before[1].contains("dep@1.1.0"), "{}", before[1]);
+
+    // Without a lockfile of its own the root hides no other project's.
+    std::fs::remove_file(project.dir.join("nub.lock")).unwrap();
+    let why = project.nub(&["why", "dep"]);
+    assert!(why.contains("1.1.0"), "{why}");
+    project.write("nub.lock", &before[0]);
 
     // Only `a` has a duplicate, and `b` keeps the version that `a` drops.
     let report = project.nub_fails(&["dedupe", "--check"]);
@@ -4029,6 +4046,14 @@ fn import_writes_each_projects_own_lockfile() {
         "{a}"
     );
     assert!(b.contains("dep@1.0.0"), "{b}");
+
+    // A project that the imported lockfile doesn't know keeps the one it has.
+    std::fs::create_dir_all(project.dir.join("packages/new")).unwrap();
+    let manifest = r#"{ "name": "new", "version": "1.0.0" }"#;
+    project.write("packages/new/package.json", manifest);
+    project.write("packages/new/pnpm-lock.yaml", "kept");
+    project.nub(&["import", "--force"]);
+    assert_eq!(read("packages/new/"), "kept");
 }
 
 /// A plain range on the project at the root installs the published package, for the
