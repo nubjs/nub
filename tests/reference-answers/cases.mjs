@@ -35,7 +35,7 @@ const semver = {
 };
 
 const members = {
-  // Each holds a package.json; `links/b` is a symlink to `packages/b` besides.
+  // Each holds a package.json.
   tree: [
     "packages", "packages/a", "packages/b", "packages/ab", "packages/a-temp", "packages/b/nested", "packages/a/examples/x",
     "packages/a/dist", "packages/.hidden", "packages/test", "packages/a/node_modules/z", "node_modules/foo", ".config/x",
@@ -59,7 +59,7 @@ const members = {
     [".config/x"], [".config/*"], [".*/*"], [".github/actions/*"], ["packages/.hidden"], ["packages/.*"],
     ["{.config,packages}/*"], ["packages/{.hidden,a}"], ["packages/*", "packages/.hidden", "!packages/*"],
     ["../sibling"], ["{../sibling,packages/a}"], ["../*"], ["../**"], ["../sibling", "!../*"],
-    ["links/*"], ["links/b"], ["links/**"], ["**/b"],
+    ["**/b"],
   ],
   // Every text that can hold `packages:` a hand-written reader would trip on.
   yaml: [
@@ -74,64 +74,95 @@ const members = {
 };
 
 const dep = (spec, section = "dependencies", name = "ui") => ({ [section]: { [name]: spec } });
-const specCase = (spec, name) => ({
-  projects: { app: dep(spec, "dependencies", name), ui: { version: "1.2.3" }, other: { version: "2.0.0" } },
+const linked = (spec, yaml) => ({
+  projects: { app: dep(spec), ui: { version: "1.2.3" }, other: { version: "2.0.0" } },
   args: ["--filter", "app..."],
+  yaml,
 });
 const on = (...names) => ({ dependencies: Object.fromEntries(names.map((name) => [name, "workspace:*"])) });
 
-// A project's fields over `name` (its directory) and `version: 1.0.0`; `null` takes one away.
-const graph = [
-  // Which specs make one project depend on another.
-  ...[
-    "workspace:*", "workspace:^", "workspace:~", "workspace:^1.0.0", "workspace:^2.0.0", "workspace:ui@*", "workspace:other@*",
-    "workspace:other@^1.0.0", "workspace:../ui", "workspace:../other", "link:../ui", "link:../gone", "file:../ui", "file:../other",
-    "^1.0.0", "1.2.3", "^2.0.0", "*", "", "latest", "npm:ui@^1.0.0", "npm:ui@^2.0.0", "npm:other@^2.0.0", "npm:left-pad@1.3.0",
-    "git+https://example.com/acme/ui.git", "acme/ui", "https://example.com/ui.tgz",
-  ].map((spec) => specCase(spec)),
-  // pnpm's own default installs the registry's copy for a plain range.
-  { ...specCase("^1.0.0"), yaml: "" },
-  { ...specCase("workspace:*"), yaml: "" },
+// Workspaces by what each asks. A project's fields go over `name` (its directory)
+// and `version: 1.0.0`, and `null` takes one away.
+const graph = {
+  // Which specs make one project depend on another: `ui` is at 1.2.3, `other` at 2.0.0.
+  ...Object.fromEntries(
+    [
+      "workspace:*", "workspace:^", "workspace:~", "workspace:^1.0.0", "workspace:^2.0.0", "workspace:ui@*", "workspace:other@*",
+      "workspace:other@^1.0.0", "workspace:../ui", "workspace:../other", "link:../ui", "link:../gone", "file:../ui", "file:../other",
+      "^1.0.0", "1.2.3", "^2.0.0", "*", "", "latest", "npm:ui@^1.0.0", "npm:ui@^2.0.0", "npm:other@^2.0.0", "npm:left-pad@1.3.0",
+      "git+https://example.com/acme/ui.git", "acme/ui", "https://example.com/ui.tgz",
+    ].map((spec) => [`"ui": "${spec}"`, linked(spec)]),
+  ),
+  '"ui": "^1.0.0" by default': linked("^1.0.0", ""),
+  '"ui": "workspace:*" by default': linked("workspace:*", ""),
   // The section it is declared in.
-  ...["devDependencies", "optionalDependencies", "peerDependencies"].map((section) => ({
-    projects: { app: dep("workspace:*", section), ui: {} },
-    args: ["--filter", "app..."],
-  })),
-  { projects: { app: dep("workspace:*", "devDependencies"), ui: {} }, args: ["--filter-prod", "app..."] },
-  {
+  ...Object.fromEntries(
+    ["devDependencies", "optionalDependencies", "peerDependencies"].map((section) => [
+      section,
+      { projects: { app: dep("workspace:*", section), ui: {} }, args: ["--filter", "app..."] },
+    ]),
+  ),
+  "devDependencies under --filter-prod": {
+    projects: { app: dep("workspace:*", "devDependencies"), ui: {} },
+    args: ["--filter-prod", "app..."],
+  },
+  "a sibling in dependencies, a package in devDependencies": {
     projects: { app: { dependencies: { ui: "workspace:*" }, devDependencies: { ui: "npm:left-pad@1.3.0" } }, ui: {} },
     args: ["--filter", "app..."],
   },
-  {
+  "a package in dependencies, a sibling in devDependencies": {
     projects: { app: { dependencies: { ui: "npm:left-pad@1.3.0" }, devDependencies: { ui: "workspace:*" } }, ui: {} },
     args: ["--filter", "app..."],
   },
-  // Catalogs, a sibling with no version, two siblings of one name.
-  { projects: { app: dep("catalog:"), ui: {} }, yaml: "linkWorkspacePackages: true\ncatalog:\n  ui: ^1.0.0\n", args: ["--filter", "app..."] },
-  { projects: { app: dep("catalog:next"), ui: {} }, yaml: "linkWorkspacePackages: true\ncatalogs:\n  next:\n    ui: ^2.0.0\n", args: ["--filter", "app..."] },
-  { projects: { app: dep("workspace:^1.0.0"), ui: { version: null } }, args: ["--filter", "app..."] },
-  { projects: { app: dep("^1.0.0"), ui: { version: null } }, args: ["--filter", "app..."] },
-  {
+  "a catalog range the sibling meets": {
+    projects: { app: dep("catalog:"), ui: {} },
+    yaml: "linkWorkspacePackages: true\ncatalog:\n  ui: ^1.0.0\n",
+    args: ["--filter", "app..."],
+  },
+  "a named catalog's range the sibling does not meet": {
+    projects: { app: dep("catalog:next"), ui: {} },
+    yaml: "linkWorkspacePackages: true\ncatalogs:\n  next:\n    ui: ^2.0.0\n",
+    args: ["--filter", "app..."],
+  },
+  "workspace:^1.0.0 on a sibling with no version": {
+    projects: { app: dep("workspace:^1.0.0"), ui: { version: null } },
+    args: ["--filter", "app..."],
+  },
+  "^1.0.0 on a sibling with no version": {
+    projects: { app: dep("^1.0.0"), ui: { version: null } },
+    args: ["--filter", "app..."],
+  },
+  "three siblings of one name": {
     projects: { app: dep("workspace:^1.0.0"), "ui-1": { name: "ui", version: "1.1.0" }, "ui-19": { name: "ui", version: "1.9.0" }, "ui-2": { name: "ui", version: "2.0.0" } },
     args: ["--filter", "app..."],
   },
   // Which projects a `...` selector walks to.
-  ...[["a..."], ["...c"], ["a^..."], ["...^c"], ["...b..."], ["a...", "!b"]].map((filters) => ({
-    projects: { a: on("b"), b: on("c"), c: {}, d: on("c"), e: {} },
-    args: filters.flatMap((filter) => ["--filter", filter]),
-  })),
+  ...Object.fromEntries(
+    [["a..."], ["...c"], ["a^..."], ["...^c"], ["...b..."], ["a...", "!b"]].map((filters) => {
+      const args = filters.flatMap((filter) => ["--filter", filter]);
+      return [args.join(" "), { projects: { a: on("b"), b: on("c"), c: {}, d: on("c"), e: {} }, args }];
+    }),
+  ),
   // The order a recursive run takes.
-  { projects: { a: on("b", "c"), b: on("d"), c: on("d"), d: {}, e: {} }, args: ["-r"] },
-  { projects: { a: dep("workspace:*", "optionalDependencies", "b"), b: dep("workspace:*", "peerDependencies", "c"), c: {} }, args: ["-r"] },
-  { projects: { a: dep("npm:left-pad@1.3.0", "dependencies", "b"), b: {} }, args: ["-r"] },
-  // `b` is not selected, and `a` still waits for `c`, which it needs through it.
-  { projects: { a: on("b"), b: on("c"), c: {} }, args: ["--filter", "a", "--filter", "c"] },
-  { projects: { a: on("a", "b"), b: {} }, args: ["-r"] },
-  // Cycles: what the cycle needs runs before it, what needs the cycle after.
-  { projects: { a: on("b"), b: on("a") }, args: ["-r"] },
-  { projects: { a: on("b"), b: on("c"), c: on("b", "d"), d: {} }, args: ["-r"] },
-  { projects: { a: on("b"), b: on("c"), c: on("b", "d"), d: {} }, yaml: "ignoreWorkspaceCycles: true\n", args: ["-r"] },
-];
+  "a diamond": { projects: { a: on("b", "c"), b: on("d"), c: on("d"), d: {}, e: {} }, args: ["-r"] },
+  "optional and peer dependencies": {
+    projects: { a: dep("workspace:*", "optionalDependencies", "b"), b: dep("workspace:*", "peerDependencies", "c"), c: {} },
+    args: ["-r"],
+  },
+  "an alias keyed like a sibling": { projects: { a: dep("npm:left-pad@1.3.0", "dependencies", "b"), b: {} }, args: ["-r"] },
+  "a dependency reached through a project not selected": {
+    projects: { a: on("b"), b: on("c"), c: {} },
+    args: ["--filter", "a", "--filter", "c"],
+  },
+  "a project that depends on itself": { projects: { a: on("a", "b"), b: {} }, args: ["-r"] },
+  "a cycle of two": { projects: { a: on("b"), b: on("a") }, args: ["-r"] },
+  "a cycle in the middle": { projects: { a: on("b"), b: on("c"), c: on("b", "d"), d: {} }, args: ["-r"] },
+  "a cycle in the middle, ignored": {
+    projects: { a: on("b"), b: on("c"), c: on("b", "d"), d: {} },
+    yaml: "ignoreWorkspaceCycles: true\n",
+    args: ["-r"],
+  },
+};
 
 const env = [
   "A=1", "A = 1", "  A=1", "A=1  ", "A==1", "A=b=c", "A", "A\nB=1", "=1", "=1\nB=2", "A=", "A=\nB=1", "A= \nB=1", "A=\t\nB=1",

@@ -28,15 +28,12 @@
 //! matched as an ordinary globstar segment; picomatch drops its leading-dot
 //! guard and its match-nothing case in that one position.
 //!
-//! A wildcard does not match a segment's leading `.`, matching micromatch's
-//! default `dot: false`, unless the caller asks for [`Dots::Match`]; no
-//! wildcard ever stands for `.` or `..`. A character class is exempt from the
-//! first rule, as it is upstream:
+//! What matches a segment's leading `.` is the caller's to say ([`Dots`]); no
+//! wildcard ever stands for `.` or `..`. A directory selector follows
+//! micromatch's default `dot: false`, which exempts a character class:
 //! `[.]hidden` and `[a-z.]hidden` select `.hidden`, `?hidden` does not.
 //! Upstream drops that guard for a wildcard written inside a brace
-//! alternative, so `{*,x}` selects `.hidden` there and not here. A project
-//! directory whose name begins with a dot is outside what workspace globs
-//! pick up anyway.
+//! alternative, so `{*,x}` selects `.hidden` there and not here.
 //!
 //! Both the pattern and the candidate are normalized the same way before
 //! matching: backslashes become `/` and a trailing `/` is stripped. This
@@ -48,10 +45,14 @@
 
 use std::collections::BTreeSet;
 
-/// Whether a wildcard matches a name's leading `.`.
+/// What in a pattern matches a name's leading `.`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dots {
-    Skip,
+    /// A `.` and nothing else, as in npm and pnpm 12.
+    Spelled,
+    /// A character class too, as in micromatch.
+    SpelledOrClass,
+    /// Any wildcard.
     Match,
 }
 
@@ -121,7 +122,7 @@ impl DirGlob {
             || self
                 .alternatives
                 .iter()
-                .any(|glob| glob.is_match(&candidate, Dots::Skip))
+                .any(|glob| glob.is_match(&candidate, Dots::SpelledOrClass))
     }
 }
 
@@ -614,7 +615,7 @@ fn bracket_end(
 /// Whether a `**` may stand for a directory called `name`.
 pub(crate) fn globstar_spans(name: &str, dots: Dots) -> bool {
     match dots {
-        Dots::Skip => !name.starts_with('.'),
+        Dots::Spelled | Dots::SpelledOrClass => !name.starts_with('.'),
         Dots::Match => !matches!(name, "." | ".."),
     }
 }
@@ -638,6 +639,7 @@ fn tokens_match(pattern: &[Token], name: &str, dots: Dots) -> bool {
     let name = Name {
         chars: name.chars().collect(),
         hidden: !globstar_spans(name, dots),
+        class_opens: dots == Dots::SpelledOrClass,
     };
     name.ends(pattern, &BTreeSet::from([0]))
         .contains(&name.chars.len())
@@ -647,6 +649,8 @@ struct Name {
     chars: Vec<char>,
     /// The name's leading `.` must be spelled out.
     hidden: bool,
+    /// A character class may stand for that `.` as well.
+    class_opens: bool,
 }
 
 impl Name {
@@ -669,7 +673,11 @@ impl Name {
             Token::Char(pattern) => starts
                 .iter()
                 .filter(|&&at| at < len && pattern.matches(self.chars[at]))
-                .filter(|&at| !matches!(pattern, CharPattern::Any) || open(at))
+                .filter(|&at| match pattern {
+                    CharPattern::Literal(_) => true,
+                    CharPattern::Class(_) => self.class_opens || open(at),
+                    CharPattern::Any => open(at),
+                })
                 .map(|at| at + 1)
                 .collect(),
             Token::Group(GroupKind::AnythingBut, alternatives) => starts

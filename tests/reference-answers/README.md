@@ -9,7 +9,7 @@ What npm, pnpm and Node answer for the inputs in `cases.mjs`, recorded so that o
 | `graph.json` | pnpm 10, 11, 12: which specs link siblings, what `--filter` selects, the order of a recursive run | `aube-workspace` |
 | `env.json` | Node's `util.parseEnv` | `nub-core` |
 
-Where Nub answers differently on purpose, the test holds the input, Nub's answer and the reason. A difference that is in no such list fails the test.
+The tools do not always agree with each other. Where they differ, the test names the one Nub answers as and why; where Nub answers as none of them, it holds Nub's answer and the reason. A difference in no such list fails the test, and so does an entry that is no longer one.
 
 ## Recording
 

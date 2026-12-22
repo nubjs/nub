@@ -283,7 +283,7 @@ impl MemberPattern {
         let dots = if self.negated {
             Dots::Match
         } else {
-            Dots::Skip
+            Dots::Spelled
         };
         self.glob.is_match(path, dots)
     }
@@ -327,8 +327,8 @@ thread_local! {
 /// directories a match can be in: `packages/*` reads `packages` and nothing
 /// else, so a `target` or a home folder beside it costs nothing.
 ///
-/// A `**` does not follow a symlink, which keeps the walk finite; any other
-/// wildcard does. `opened` keeps a pattern with two `**` from reading a
+/// A `**` does not follow a symlink, as in npm: pnpm follows one and lists a
+/// member once more for each link to it. Any other wildcard does. `opened` keeps a pattern with two `**` from reading a
 /// directory twice for the same remainder.
 fn walk_members(
     dir: PathBuf,
@@ -376,10 +376,10 @@ fn walk_members(
             continue;
         };
         if globstar {
-            if globstar_spans(name, Dots::Skip) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if globstar_spans(name, Dots::Spelled) && entry.file_type().is_ok_and(|t| t.is_dir()) {
                 walk_members(entry.path(), segments, opened, found);
             }
-        } else if segment.matches(name, Dots::Skip) && entry.path().is_dir() {
+        } else if segment.matches(name, Dots::Spelled) && entry.path().is_dir() {
             walk_members(entry.path(), rest, opened, found);
         }
     }
@@ -1034,6 +1034,31 @@ mod tests {
     /// dedup, `link_workspace` later symlinks the same workspace dep
     /// twice into a downstream importer's `node_modules` and fails
     /// with EEXIST on the second write.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_member_needs_a_pattern_that_reaches_it_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("packages/b/package.json"), "{}");
+        std::fs::create_dir(dir.path().join("links")).unwrap();
+        std::os::unix::fs::symlink("../packages/b", dir.path().join("links/b")).unwrap();
+        for (pattern, member) in [
+            ("links/*", "links/b"),
+            ("links/b", "links/b"),
+            // Through a link, `**` would list `packages/b` a second time.
+            ("**", "packages/b"),
+        ] {
+            write(
+                &dir.path().join("package.json"),
+                &format!(r#"{{"workspaces":["{pattern}"]}}"#),
+            );
+            assert_eq!(
+                find_workspace_packages(dir.path()).unwrap(),
+                [dir.path().join(member)],
+                "{pattern}"
+            );
+        }
+    }
+
     #[test]
     fn overlapping_patterns_dedupe_matched_packages() {
         let dir = tempfile::tempdir().unwrap();

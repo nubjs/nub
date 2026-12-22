@@ -360,6 +360,9 @@ fn a_literal_dot_or_a_character_class_matches_a_hidden_segment() {
     assert!(is_match("/packages/.hidden", "/packages/.*"));
     assert!(is_match("/packages/.hidden", "/packages/[.]hidden"));
     assert!(is_match("/packages/.hidden", "/packages/[a-z.]hidden"));
+    // A class names no hidden member, so `packages/[!a]*` leaves it out.
+    let names = |pattern: &str| PathGlob::new(pattern).is_match(".hidden", Dots::Spelled);
+    assert!(names(".*") && !names("[.]hidden") && !names("[^a]*"));
 }
 
 #[test]

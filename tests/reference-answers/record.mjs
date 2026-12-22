@@ -117,8 +117,6 @@ async function memberAnswers() {
   const { tree, patterns, yaml } = cases.members;
   const plant = (root) => {
     for (const dir of tree) put(path.join(root, dir, "package.json"), JSON.stringify({ name: dir.replace(/\W/g, "_"), version: "1.0.0" }));
-    fs.mkdirSync(path.join(root, "links"), { recursive: true });
-    fs.symlinkSync("../packages/b", path.join(root, "links/b"));
   };
   const ask = async (root, text) => {
     put(path.join(root, "pnpm-workspace.yaml"), text);
@@ -149,7 +147,8 @@ async function memberAnswers() {
 }
 
 async function graphAnswers() {
-  const rows = await pool(cases.graph, async ({ projects, yaml = "linkWorkspacePackages: true\n", args }, i) => {
+  const rows = await pool(Object.entries(cases.graph), async ([name, workspace], i) => {
+    const { projects, yaml = "linkWorkspacePackages: true\n", args } = workspace;
     const root = path.join(tmp, `graph-${i}`, "root");
     put(path.join(root, "package.json"), JSON.stringify({ name: "root", version: "1.0.0", private: true }));
     put(path.join(root, "pnpm-workspace.yaml"), `packages: ["*"]\n${yaml}`);
@@ -159,7 +158,7 @@ async function graphAnswers() {
     }
     const answers = {};
     for (const version of PNPM) answers[version] = await pnpmRuns(version, root, args);
-    return { projects, yaml, args, ...answers };
+    return { name, projects, yaml, args, ...answers };
   });
   write("graph", { recorded: versions() }, { cases: rows });
 }

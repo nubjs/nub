@@ -481,7 +481,7 @@ fn a_recursive_run_finds_the_members_an_install_does() {
     write(&pnpm.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
     write(
         &pnpm.join("pnpm-workspace.yaml"),
-        "\u{feff}\"packages\" :\n  -\tpackages/@(a|b)\n  - .config/lint\n",
+        "\u{feff}\"packages\" :\n  - packages/@(a|b)\n  - .config/lint # last\n",
     );
     assert_eq!(ran(&pnpm, &["-r"]), ["lint", "a"]);
 }
