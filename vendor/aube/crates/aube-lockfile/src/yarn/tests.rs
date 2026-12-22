@@ -3780,6 +3780,79 @@ snapshots:
     );
 }
 
+/// pnpm keys a git repository or an archive by the name in its own
+/// `package.json`, whatever the project calls it. Yarn 1 keys it by the
+/// declaration, a repository's archive that is declared by its URL included.
+#[test]
+fn a_renamed_git_dependency_converts_from_pnpm_to_yarn_classic() {
+    let sha = "98e8ff1da1a89f93d1397a24d7413ed15421c139";
+    let archive = format!("https://codeload.github.com/jonschlinkert/is-number/tar.gz/{sha}");
+    let api =
+        format!("https://gitlab.com/api/v4/projects/u%2Fsvgs/repository/archive.tar.gz?sha={sha}");
+    let shorthand = format!("jonschlinkert/is-number#{sha}");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("pnpm-lock.yaml"),
+        format!(
+            r#"lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      api:
+        specifier: {api}
+        version: '@u/svgs@{api}'
+      archive:
+        specifier: {archive}
+        version: is-number@{archive}
+      repo:
+        specifier: {shorthand}
+        version: is-number@{archive}
+
+packages:
+
+  '@u/svgs@{api}':
+    resolution: {{tarball: {api}}}
+    version: 3.0.0
+
+  is-number@{archive}:
+    resolution: {{tarball: {archive}}}
+    version: 7.0.0
+
+snapshots:
+
+  '@u/svgs@{api}': {{}}
+
+  is-number@{archive}: {{}}
+"#
+        ),
+    )
+    .unwrap();
+    let graph = crate::pnpm::parse(&dir.path().join("pnpm-lock.yaml")).unwrap();
+    let manifest = make_manifest(
+        &[
+            ("api", api.as_str()),
+            ("archive", archive.as_str()),
+            ("repo", shorthand.as_str()),
+        ],
+        &[],
+    );
+    let written =
+        crate::write_lockfile_as(dir.path(), &graph, &manifest, crate::LockfileKind::Yarn).unwrap();
+    let written = std::fs::read_to_string(written).unwrap();
+    let headers: Vec<&str> = written.lines().filter(|line| line.ends_with(':')).collect();
+    assert_eq!(
+        headers,
+        [
+            format!("\"api@{api}\":"),
+            format!("\"archive@{archive}\":"),
+            format!("\"repo@{shorthand}\":"),
+        ],
+        "{written}"
+    );
+}
+
 /// A yarn v1 yarn.lock is a flat resolution list with no workspace
 /// structure — converting a yarn-SOURCE workspace must reconstruct each
 /// member importer from the root manifest's `workspaces` globs plus the

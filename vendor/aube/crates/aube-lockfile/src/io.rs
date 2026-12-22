@@ -378,7 +378,10 @@ fn write_lockfile_with(
     match kind {
         LockfileKind::Aube | LockfileKind::Pnpm => pnpm::write(&path, graph, manifest)?,
         LockfileKind::Npm | LockfileKind::NpmShrinkwrap => npm::write(&path, graph, manifest)?,
-        LockfileKind::Yarn => yarn::write_classic(&path, graph, manifest)?,
+        // The pnpm reader keeps a git or tarball package under its own name beside
+        // the copy under the name the project gives it. Yarn has a block only for
+        // what a project asks for, and the unused name matches no declaration.
+        LockfileKind::Yarn => yarn::write_classic(&path, &graph.reached(), manifest)?,
         LockfileKind::YarnBerry => yarn::write_berry(&path, graph, manifest)?,
         LockfileKind::Bun => bun::write(&path, graph, manifest)?,
     }
