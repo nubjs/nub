@@ -1,7 +1,7 @@
 ---
 title: "Introducing `nub compile` — single-file executables for Node.js"
 hnTitle: "Introducing `nub compile` — single-file executables for Node.js"
-description: Single-file executables on stock Node.js, with native addons, cross-compilation to eight targets from any machine, and a build under 1 MB that carries no runtime.
+description: Single-file executables on stock Node.js, with native addons, cross-compilation to eight targets from any machine, and a build of about 1 MB that carries no runtime.
 author: Colin
 date: 2026-11-04
 ---
@@ -99,13 +99,15 @@ $ tree -L 2
 .
 ├── __nub_code_cache.bin
 ├── __nub_compile_bootstrap.cjs
+├── __nub_worker_scope-code.mjs
+├── __nub_worker_scope.mjs
 ├── index.mjs
 ├── node_modules
 │   └── sharp
 └── package.json
 ```
 
-The `sharp` package can't be bundled, so it ships in its installed layout, with its platform addon nested under `sharp/node_modules/@img`. The addon is an ordinary file, and `dlopen` loads it the same way it does under plain `node`. The other entries are the bundled app, its package manifest, the bootstrap the launcher starts Node with, and V8 bytecode compiled during the build.
+The `sharp` package can't be bundled, so it ships in its installed layout, with its platform addon nested under `sharp/node_modules/@img`. The addon is an ordinary file, and `dlopen` loads it the same way it does under plain `node`. The other entries are the bundled app, its package manifest, the bootstrap the launcher starts Node with, the two modules a worker preloads, and V8 bytecode compiled during the build.
 
 The launcher verifies every file when it publishes a new extraction. Later runs check a completion marker instead of walking the tree again. Executables built against the same Node share one extracted copy of it, and on Unix the launcher replaces itself with Node rather than staying behind as a wrapper process.
 
@@ -124,7 +126,7 @@ const table = readFileSync(new URL("./table.bin", import.meta.url));
 Each kind of file has one rule.
 
 - **A text file** (`.md`, `.txt`) is inlined into the bundle. The import evaluates to its contents as a string.
-- **Any other file** — an image, a font, a database — ships inside the executable and is written out beside the bundle on first run. The import evaluates to that file's absolute path.
+- **A binary file with a known extension** — an image, a font, a PDF — ships inside the executable and is written out beside the bundle on first run. The import evaluates to that file's absolute path.
 - **A literal `new URL(..., import.meta.url)`** embeds the file it names, and the reference is rewritten to resolve from the extracted directory.
 - **Files nothing imports** — templates, migrations, a data directory — ship with `--include`.
 
@@ -137,7 +139,7 @@ const { instance } = await WebAssembly.instantiate(readFileSync(wasm));
 ```
 
 <Callout title="Computed paths">
-A CommonJS dependency bundled into the output keeps `__dirname` and `__filename`. Paths your own code computes from `import.meta.dirname` are the exception: bundling moves every module to the entry's location, so compute asset paths as the entry sees them.
+A CommonJS dependency bundled into the output keeps `__dirname` and `__filename`. Paths your own code computes from `import.meta.dirname` are the exception: a module whose directory holds no `--include`d file sees the entry's directory, so compute asset paths as the entry sees them.
 </Callout>
 
 ### Workers
@@ -151,7 +153,7 @@ import { Worker as NodeWorker } from "node:worker_threads";
 new NodeWorker(new URL("./worker.ts", import.meta.url));
 ```
 
-The worker chunk carries the same preamble as the main chunk, so the thread sees the same globals and reports the same `process.execPath`. The `new URL(..., import.meta.url)` pattern is what makes this static. Pointed at a data file, it embeds the file. Pointed at a module, it embeds a bundled entry. Either way the reference is rewritten to resolve from inside the executable, and a computed URL is left alone. A program whose workers are all static still builds as a SEA.
+The worker chunk carries the same preamble as the main chunk, so the thread sees the same globals and reports the same `process.execPath`. The `new URL(..., import.meta.url)` pattern is what makes this static. Pointed at a data file, it embeds the file. Pointed at a module, it embeds a bundled entry. Either way the reference is rewritten to resolve from inside the executable, and a computed URL is left alone. A worker started from a `data:` or `blob:` URL gets the same preamble, and its code runs as written. A program with workers still builds as a SEA when nothing else needs a file on disk.
 
 ### Native addons
 
@@ -213,7 +215,7 @@ An ejected package ships verbatim, but its dependencies do not inherit that. Nub
 | cssstyle | 86 | 2 |
 | tough-cookie | 41 | 2 |
 | entities, reached only through parse5 | 86 | 0, inlined into parse5's chunk |
-| the whole tree | 1,512 | 535 |
+| the whole tree | 1,512 | 537 |
 
 Fewer files make a smaller executable and a faster first run, which is when they are extracted.
 
@@ -348,7 +350,7 @@ A first run that has to download Node shows a progress box while it works, and `
   caption="A --smol executable, run twice against a cold cache. The first run downloads Node 24.13.0; the second starts immediately."
 />
 
-A machine with no Node and no network access exits with an error that points to the default build.
+A machine with no Node and no network access exits with an error that names the failed download.
 
 ## Flags
 

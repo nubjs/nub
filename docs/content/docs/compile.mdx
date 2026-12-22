@@ -74,7 +74,7 @@ nub compile app.ts --smol --target ">=22 <23" # a host Node in the range
 nub compile app.ts --smol --target 26.0.0     # exactly Node 26.0.0
 ```
 
-A machine with no Node and no way to download one exits with an error pointing at the default build. The default shape has no such dependency.
+A machine with no Node and no way to download one exits with an error naming the download that failed. The default shape has no such dependency.
 
 ## `--target`
 
@@ -100,7 +100,7 @@ The pin is resolved from `.node-version`, `.nvmrc`, `engines.node`, or `devEngin
 ```bash
 nub compile app.ts --target {{NODE_MAJOR}}       # newest {{NODE_MAJOR}}.x
 nub compile app.ts --target {{NODE_VERSION}}     # an exact version
-nub compile app.ts --target latest    # latest major ({{NODE_MAJOR}}), not LTS
+nub compile app.ts --target latest    # newest release, LTS or not
 ```
 
 The two shapes treat the version differently. The default shape bakes one **exact** version into the binary — a range resolves to the newest match at compile time. With `--smol`, an exact version such as `26.0.0` requires that exact Node at runtime. A range that names a lower bound is enforced **in full**, upper bound included; `24.x` counts, because fixing the major fixes the bottom of the range at `24.0.0`. Every other form resolves to a **floor** and accepts any Node at or above it — a major or minor pin, an alias, and a range that names only an upper bound such as `<23`, which has no lower bound to enforce. When no installed Node qualifies, Nub provisions the newest matching release resolved when the executable was compiled.
@@ -348,7 +348,7 @@ The extension decides which:
 | Extension | Import evaluates to |
 | --- | --- |
 | `.txt`, `.md` | The file's contents, as a string |
-| `.json` | The parsed value |
+| `.json`, `.jsonc`, `.json5`, `.yaml`, `.yml`, `.toml` | The parsed value |
 | `.wasm`, `.png`, `.mp3`, `.woff2`, `.bin`, and other binary formats | An absolute path to the file |
 
 A binary asset ships inside the executable and is written out beside the compiled entry, so the path points at a real file that every filesystem API works on:
@@ -415,15 +415,16 @@ The last two are also how a program names a file it *writes*, so neither is an e
 
 ## Asset paths keep their source-tree geometry
 
-The extracted app dir mirrors your source tree, and every module's `import.meta.dirname` — or `__dirname`, in CommonJS — points at its own place in that mirror. So a path a module computes at run time reaches the same file it reached before compiling:
+The extracted app dir mirrors your source tree. When a module's own directory holds an included file, at any depth, its `import.meta.dirname` — or `__dirname`, in CommonJS — points at its own place in that mirror. So a path it computes at run time reaches the same file it reached before compiling:
 
 ```ts
-// Entry src/index.ts, helper src/shapes/lib.ts, asset at assets/icons.xml.
+// Entry src/index.ts, helper src/shapes/lib.ts.
+// Included: assets/icons.xml and src/shapes/sizes.json.
 join(import.meta.dirname, "..", "assets", "icons.xml")       // from entry
 join(import.meta.dirname, "..", "..", "assets", "icons.xml") // from helper
 ```
 
-Both work, and each is the path you would write for plain `node`. Write them exactly as you would without compiling.
+Both work, and each is the path you would write for plain `node`. A module whose directory holds no included file sees the entry's directory instead.
 
 The mirror is rooted at the deepest directory holding the entry and everything you `--include`, so including a file from outside the entry's own directory roots it higher:
 
@@ -495,11 +496,11 @@ A path given as a plain string is a different case again: it neither bundles nor
 
 ```ts
 new Worker("./worker.js");                    // resolved against the cwd
-// a child process, not an import — never bundled
+// a child process, not an import — shipped as a file, never bundled
 fork(new URL("./child.js", import.meta.url));
 ```
 
-`child_process.fork` and `spawn` are the same story for the same reason: they start a new process rather than importing a module, so the build has nothing to follow. Ship those scripts alongside the binary, or make the work a worker with an inline `new URL` and let it travel inside.
+`child_process.fork` and `spawn` start a new process rather than importing a module, so the build does not bundle their scripts. A script named by a literal `new URL`, as above, ships inside the executable as written: it is not transpiled, and its own imports do not come with it. Embed a script named any other way with `--include`, or make the work a worker with an inline `new URL`.
 
 ## Native addons
 
@@ -592,20 +593,20 @@ $ nub compile app.ts \
 
 An option that takes a value needs an equals sign — a bare word after a space is a script path to Node, so the build refuses it rather than let the binary run something else. Quote a value containing a space, and repeat the flag to add more.
 
-Three sets of options reach the binary, and they are additive: the ones Nub injects for the target Node version, then yours, then whatever `NODE_OPTIONS` the person running the binary sets. Where they disagree, the later wins.
+Three sets of options reach the binary, and they are additive: the ones Nub injects for the target Node version, yours, and whatever `NODE_OPTIONS` the person running the binary sets. Yours win over Nub's, and both win over `NODE_OPTIONS`, because Node applies its command line last.
 
-Flags are not checked against the target's Node while building — a `--platform` you are cross-compiling for is not on this machine to ask — so a flag that Node rejects fails when the binary starts rather than when it is built.
+A single-executable application built for this machine is run once during the build, so a flag its Node rejects fails there. In a launcher executable or a cross-compiled one, that flag fails when the binary starts.
 
 ## `--install-message`
 
-The first run sets itself up before the app starts — extracting the embedded Node, or downloading one under `--smol`. On a terminal the launcher shows a centered box with a spinner while that runs:
+The first run of a launcher executable sets itself up before the app starts — extracting the embedded Node, or downloading one under `--smol`. A single-executable application has no setup step. On a terminal the launcher shows a centered box with a spinner while that runs:
 
 ```
-        ╭──────────────────────────╮
-        │                          │
-        │   ⠋ Initializing...      │
-        │                          │
-        ╰──────────────────────────╯
+        ╭───────────────────────╮
+        │                       │
+        │   ⠋ Initializing...   │
+        │                       │
+        ╰───────────────────────╯
 ```
 
 Pass your own text to replace the default:
@@ -702,7 +703,7 @@ error  1 import could not be resolved at build time:
   the package's ESM build or alias the specifier to it with --alias.
 ```
 
-Nub resolves a package's `module` field ahead of `main`, so a dual package reaches its ESM build and never hits this. A UMD-only package needs `--alias` pointed at an ESM entry. Guarded probes are left alone — a `require()` whose specifier is a variable is nearly always an optional loader inside a `try`/`catch`, and failing on those would break builds that work.
+Nub resolves a package's `module` field ahead of `main`, so a dual package reaches its ESM build and never hits this. A UMD-only package needs [`--unbundled`](#--unbundled), or `--alias` pointed at an ESM entry. Guarded probes are left alone — a `require()` whose specifier is a variable is nearly always an optional loader inside a `try`/`catch`, and failing on those would break builds that work.
 
 A local `require` returned by `createRequire()` is another ordinary function binding, so the compiler cannot follow relative calls through it. Replace a relative `createRequire()` call with a static import. Generated native-addon loaders use a narrower recognized pattern and are handled automatically.
 
@@ -726,7 +727,7 @@ Nearly always the cause is JSX under a tsconfig setting `"jsx": "preserve"`, whi
 
 ## Advanced options
 
-The bundler knobs, grouped under their own heading in `nub compile --help`. Most builds never need one.
+Most builds never need one of these.
 
 ### `--drop`
 
@@ -763,7 +764,7 @@ nub compile app.ts --ignore-annotations
 Resolve one specifier as another, repeatable:
 
 ```bash
-nub compile app.ts --alias lodash=lodash-es --alias '@/=./src/'
+nub compile app.ts --alias lodash=lodash-es --alias '@/*=./src/*'
 ```
 
 ### `--loader`
@@ -791,6 +792,16 @@ Reach for it when an extension nub doesn't map is a real asset — a web build's
 Extensions match exactly, case included, so a file named `PHOTO.PNG` needs `--loader .PNG=file`.
 
 Loaders are a compiler surface, and the binary asset extensions are compile-only. `import icon from "./icon.png"` yields a path inside a compiled binary but throws `ERR_UNKNOWN_FILE_EXTENSION` under `nub app.ts`: the runtime imports the data formats and text, not images, fonts, media or opaque payloads. To keep one source working both ways, read the file instead of importing it — `readFile(new URL("./icon.png", import.meta.url))` behaves the same in each, and [naming a file with a URL](#naming-a-file-with-a-url) is what embeds it in the binary.
+
+### `--icu`
+
+Keep only the named languages in the embedded Node's ICU data:
+
+```bash
+nub compile app.ts --icu=en,de,fr
+```
+
+The default keeps every locale. A language left out falls back silently, so name every one the app formats for. A launcher executable gets smaller. A single-executable application keeps its size on disk and compresses smaller. The flag is refused with `--smol`, which embeds no Node, and a macOS target needs `codesign` on the build machine.
 
 ### `--icon`
 
@@ -966,7 +977,7 @@ nub compile app.ts --sourcemap=external --sourcemap-exclude-sources
 
 ## Where the runtime is extracted
 
-SEA executables do not extract Node or the bundled application. A launcher with embedded Node extracts it under `compile-node/<version>-<hash>`, keyed by the runtime's content hash. Matching compiled binaries share that extraction; the launcher can also adopt a matching Node from Nub's ordinary store.
+SEA executables do not extract Node or the bundled application. Every executable lets Node keep V8's compile cache under `compile-v8/<hash>`, and runs without it when no location is writable. A launcher with embedded Node extracts it under `compile-node/<version>-<hash>`, keyed by the runtime's content hash. Matching compiled binaries share that extraction; the launcher can also adopt a matching Node from Nub's ordinary store.
 
 Cache locations are tried in order:
 
@@ -1027,13 +1038,13 @@ The embedded or provisioned runtime is official, unpatched Node. Both SEA and la
 
 ### Process identity
 
-The application sees the outer artifact as its executable while retaining Node's native process name:
+The application sees the outer artifact as its executable. A launcher executable retains Node's native process name:
 
 ```js
 process.execPath  // the outer compiled executable
 process.argv[0]   // the outer compiled executable
 process.argv[1]   // extracted entry, or outer executable for SEA/inline
-process.argv0     // the underlying Node argv0
+process.argv0     // "node" from a launcher; the name you ran in a SEA
 process.title     // the underlying Node process title
 process.execArgv  // the actual underlying Node CLI flags
 ```
