@@ -3538,12 +3538,10 @@ fn unlink_undoes_only_the_filtered_projects_links() {
     assert!(!link(&a, "b").exists());
 
     // A project beside the workspace root shares its store as well.
-    let settings = r#"["packages/*", "../beside"]"#;
     let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
-    project.write(
-        "package.json",
-        &manifest.replace(r#"["packages/*"]"#, settings),
-    );
+    let mut manifest: Value = serde_json::from_str(&manifest).unwrap();
+    manifest["workspaces"] = json!(["packages/*", "../beside"]);
+    project.write("package.json", &manifest.to_string());
     let beside = Project {
         dir: project.dir.with_file_name("beside"),
         home: project.home.clone(),
