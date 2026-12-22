@@ -673,8 +673,7 @@ runs:
     #    would shadow the shim. The verb also writes that dir into the user's shell
     #    profile, which would outlive the job on a self-hosted runner. So it looks for
     #    profiles in a scratch dir, with XDG_DATA_HOME pinned to where it already
-    #    resolved so the shims stay put (before 0.8.0 they live under HOME, so they
-    #    land in the scratch dir too). Its --no-modify-path cannot do this: a release
+    #    resolved so the shims stay put. Its --no-modify-path cannot do this: a release
     #    before 0.9.1 ignores the flag and edits the profile.
     - name: Link package-manager shims
       if: inputs.shim != 'false'
@@ -683,6 +682,9 @@ runs:
         set -euo pipefail
         scratch_home="$RUNNER_TEMP/nub-pm-shim-home"
         mkdir -p "$scratch_home"
+        # A ~/.nub/shims left by a release before 0.8.0 stays in reach, because the
+        # verb has to clear it: on PATH, those shims and the new ones call each other.
+        if [ "$RUNNER_OS" != Windows ] && [ -d "$HOME/.nub" ]; then ln -sfn "$HOME/.nub" "$scratch_home/.nub"; fi
         data_home="${XDG_DATA_HOME:-}"
         if [ -z "$data_home" ] && [ "$RUNNER_OS" != Windows ]; then data_home="$HOME/.local/share"; fi
         out="$(env HOME="$scratch_home" XDG_CONFIG_HOME="$scratch_home" ${data_home:+"XDG_DATA_HOME=$data_home"} nub pm shim)"
