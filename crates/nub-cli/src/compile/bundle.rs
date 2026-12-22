@@ -867,8 +867,11 @@ fn bundle_inner(
             &mut files,
             entry_abs,
             external.as_ref(),
-            opts.minify,
-            opts.keep_names,
+            super::closure::Shape {
+                minify: opts.minify,
+                keep_names: opts.keep_names,
+                target_node: opts.target_node,
+            },
         )?
     } else {
         native::PlannedNative::none()
@@ -3752,6 +3755,25 @@ fn is_unbound_global(
         .is_some_and(|id| semantic.scoping().get_reference(id).symbol_id().is_none())
 }
 
+/// Whether an import of this installed file can find CommonJS. One that doesn't parse
+/// can, since this parser is stricter than the scan that follows.
+pub(super) fn is_commonjs_file(path: &str) -> bool {
+    if matches!(
+        Path::new(path).extension().and_then(|ext| ext.to_str()),
+        Some("mjs" | "json" | "node")
+    ) {
+        return false;
+    }
+    let Ok(source) = std::fs::read(path) else {
+        return false;
+    };
+    let source = String::from_utf8_lossy(&source);
+    let allocator = oxc_allocator::Allocator::default();
+    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
+    let parsed = oxc_parser::Parser::new(&allocator, &source, source_type).parse();
+    parsed.panicked || node_classifies_as_commonjs(path, ModuleSyntax::of(&parsed.program))
+}
+
 /// Node's module kind for a file: its extension, then its package, then its syntax.
 pub(super) fn node_classifies_as_commonjs(path: &str, syntax: ModuleSyntax) -> bool {
     match Path::new(path).extension().and_then(|ext| ext.to_str()) {
@@ -5589,9 +5611,7 @@ fn external_matcher(packages: &[String]) -> Result<Option<IsExternal>> {
     type Answer = Pin<Box<dyn Future<Output = Result<bool>> + Send + 'static>>;
     Ok(Some(IsExternal::Fn(Some(Arc::new(
         move |specifier: &str, _importer: Option<&str>, _is_resolved: bool| -> Answer {
-            let matched = packages
-                .iter()
-                .any(|pkg| is_package_specifier(specifier, pkg));
+            let matched = flagged(&packages, specifier).is_some();
             Box::pin(async move { Ok(matched) })
         },
     )))))
@@ -5620,9 +5640,17 @@ fn validate_external_packages(packages: &[String]) -> Result<()> {
 }
 
 /// Does `specifier` name `pkg` or one of its subpaths?
-pub(super) fn is_package_specifier(specifier: &str, pkg: &str) -> bool {
+fn is_package_specifier(specifier: &str, pkg: &str) -> bool {
     specifier == pkg
         || (specifier.starts_with(pkg) && specifier.as_bytes().get(pkg.len()) == Some(&b'/'))
+}
+
+/// The value of a package flag (`--external`, `--unbundled`, `--bundled`) that covers
+/// `specifier`, which can be the package or any subpath of it.
+pub(super) fn flagged<'a>(packages: &'a [String], specifier: &str) -> Option<&'a String> {
+    packages
+        .iter()
+        .find(|package| is_package_specifier(specifier, package))
 }
 
 /// Compile-only externalization. Rolldown's `external` callback runs before
@@ -5674,11 +5702,7 @@ impl ExternalImports {
         }) {
             return None;
         }
-        let package = self
-            .packages
-            .iter()
-            .find(|pkg| is_package_specifier(specifier, pkg))?
-            .clone();
+        let package = flagged(&self.packages, specifier)?.clone();
         let importer = importer.and_then(|id| portable_importer(id, &self.launch_root));
         let mut hash = Sha256::new();
         for part in [
@@ -6275,7 +6299,7 @@ fn snippet(source: &str, start: usize, end: usize) -> String {
 /// a `PARSE_ERROR` with no indication of WHICH file failed — undebuggable on a
 /// real migration without reproducing each failure standalone. Rolldown carries
 /// the location already; `to_diagnostic_with` is what materializes it.
-fn render_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -> String {
+pub(super) fn render_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -> String {
     let opts = DiagnosticOptions::default();
     err.iter()
         .map(|d| {
