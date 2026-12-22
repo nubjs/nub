@@ -149,8 +149,8 @@ pub fn project_blocks(
     blocks
 }
 
-/// The directories `projects` link to that are none of them, and those that they
-/// link to in turn, by path as from [`directory`].
+/// The directories inside the workspace that `projects` link to and that are none of
+/// them, and those that they link to in turn, by path as from [`directory`].
 fn linked_directories(projects: Projects<'_>) -> Vec<(String, PackageJson)> {
     let Projects {
         root,
@@ -169,7 +169,8 @@ fn linked_directories(projects: Projects<'_>) -> Vec<(String, PackageJson)> {
         .collect();
     let mut linked = Vec::new();
     while let Some(path) = queue.pop() {
-        if !seen.insert(path.clone()) {
+        // npm installs nothing for a directory outside the project, whose path is in full.
+        if Path::new(&path).is_absolute() || !seen.insert(path.clone()) {
             continue;
         }
         if let Some(manifest) = read(&root.join(&path).join("package.json")) {
@@ -259,11 +260,12 @@ mod tests {
             project("beside", &[("other", "link:../inner")]),
             project("through", &[("folder", "file:../folder")]),
             project("in_full", &[("folder", "file:/work/folder")]),
+            project("beyond", &[("folder", "file:../../folder")]),
         ];
         // No project of the workspace, but on the way to one.
         let read = |path: &Path| {
-            let (_, folder) = project("folder", &[("inner", "file:../inner")]);
-            (path == Path::new("/work/folder/package.json")).then_some(folder)
+            let (_, folder) = project("folder", &[("inner", "file:/work/inner")]);
+            path.ends_with("folder/package.json").then_some(folder)
         };
         let holds_in = |keys: &[(&str, &str)]| -> Vec<&str> {
             let raw = keys.iter().map(|(k, v)| (k.to_string(), v.to_string()));
@@ -292,6 +294,7 @@ mod tests {
         assert_eq!(holds_in(&[("middle@2>**>leaf", "2")]), [""; 0]);
         assert_eq!(holds_in(&[("released>**>leaf", "2")]), ["released"]);
         assert_eq!(holds_in(&[("apart>**>leaf", "2")]), ["apart"]);
+        assert_eq!(holds_in(&[("beyond>**>leaf", "2")]), ["beyond"]);
         for parent in ["aliased", "renamed", "beside", "through", "in_full"] {
             let key = format!("{parent}>**>leaf");
             assert_eq!(holds_in(&[(&key, "2")]), [&linked[..], &[parent]].concat());
