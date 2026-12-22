@@ -378,6 +378,12 @@ impl ResolveTask {
         self.real_name.as_deref().unwrap_or(&self.name)
     }
 
+    /// The registry name to record beside the package's own. A dependency
+    /// aliased to its own name (`"foo": "npm:foo@^1"`) resolves to plain `foo`.
+    fn alias_of(&self) -> Option<String> {
+        self.real_name.clone().filter(|real| *real != self.name)
+    }
+
     fn lockfile_specifier(&self) -> Option<String> {
         self.lockfile_override_specifier
             .clone()

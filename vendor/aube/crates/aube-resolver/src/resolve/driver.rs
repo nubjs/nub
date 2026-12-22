@@ -1760,7 +1760,7 @@ impl<'a> ResolveDriver<'a> {
                     version: version.clone(),
                     integrity: integrity.clone(),
                     tarball_url: tarball_url.clone(),
-                    alias_of: task.real_name.clone(),
+                    alias_of: task.alias_of(),
                     local_source: None,
                     os: version_meta.os.iter().cloned().collect(),
                     cpu: version_meta.cpu.iter().cloned().collect(),
@@ -1854,7 +1854,7 @@ impl<'a> ResolveDriver<'a> {
                 // `alias_of` whenever they need to hit the
                 // registry, matching how the npm-lockfile
                 // reader populates this field.
-                alias_of: task.real_name.clone(),
+                alias_of: task.alias_of(),
                 yarn_checksum: None,
                 engines: version_meta.engines.clone(),
                 // Rehydrate a string-form bin (`"bin": "cli.js"`)

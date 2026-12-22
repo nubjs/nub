@@ -408,7 +408,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 ));
                 alias_dep_path
             } else {
-                version_to_dep_path(name, &info.version)
+                // Nub through 0.11.5 kept the name of a dependency aliased to
+                // itself (`version: foo@1.0.0`), which pnpm leaves out.
+                version_to_dep_path(name, dep_path_tail(&info.version, name))
             };
             deps.push(DirectDep {
                 name: name.to_string(),
@@ -865,7 +867,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         // — ordinary pnpm lockfiles never carry it, so this stays
         // `None` on pnpm-authored input and round-trips the resolver-
         // emitted value for aliased packages.
-        let alias_of = pkg_info.and_then(|p| p.alias_of.clone());
+        let alias_of = pkg_info
+            .and_then(|p| p.alias_of.clone())
+            .filter(|real| *real != name);
 
         // Reclassify transitive URL-keyed entries — github forks,
         // pkg.pr.new, `file:` targets — so they round-trip with the

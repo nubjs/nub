@@ -7473,6 +7473,29 @@ async fn fresh_resolve_preserves_npm_alias_as_folder_name() {
     assert_eq!(root[0].dep_path, "odd-alias@3.0.1");
 }
 
+// `"is-odd": "npm:is-odd@…"` names the package its key already does.
+#[tokio::test]
+async fn an_alias_to_its_own_name_is_a_plain_dependency() {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client);
+    let is_odd = make_packument("is-odd", &["3.0.1"], "3.0.1");
+    resolver.cache.insert("is-odd".to_string(), is_odd);
+    let mut manifest = PackageJson::default();
+    let spec = "npm:is-odd@^3.0.0";
+    manifest
+        .dependencies
+        .insert("is-odd".to_string(), spec.to_string());
+
+    let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+    assert_eq!(graph.packages["is-odd@3.0.1"].alias_of, None);
+    let direct = &graph.importers["."][0];
+    assert_eq!(direct.dep_path, "is-odd@3.0.1");
+    assert_eq!(direct.specifier.as_deref(), Some(spec));
+}
+
 // Catalog expansion happens before npm alias parsing. A versionless
 // scoped alias such as `npm:@popperjs/core` must treat the leading `@`
 // as the scope sigil and default its range to `latest`; otherwise the
