@@ -2323,7 +2323,8 @@ fn bun_authored_git_entries_round_trip_with_their_integrity() {
 
 // bun's ident names a repository but no directory inside it. The specifier
 // that declared the dependency does, wherever the lockfile keeps it, unless an
-// override replaced it. Two directories of one repository are two packages.
+// override replaced it. Two directories of one repository are two packages. An
+// optional peer isn't linked, so its specifier declares nothing.
 #[test]
 fn a_git_directory_is_read_from_the_specifier_that_declares_it() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -2344,6 +2345,13 @@ fn a_git_directory_is_read_from_the_specifier_that_declares_it() {
       "peerDependencies": {
         "peer": "github:org/mono#main&path:/packages/peer",
       },
+    },
+    "packages/app": {
+      "name": "app",
+      "peerDependencies": {
+        "root": "github:org/mono#main&path:/packages/unused",
+      },
+      "optionalPeers": ["root"],
     },
   },
   "overrides": {

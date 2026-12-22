@@ -47,21 +47,7 @@ fn git_directory_specs(
             .flatten();
         let ws_version = ws.extra.get("version").and_then(serde_json::Value::as_str);
         let parent = (ws_name.unwrap_or_default(), ws_version.unwrap_or_default());
-        let peers = ws
-            .extra
-            .get("peerDependencies")
-            .and_then(serde_json::Value::as_object)
-            .into_iter()
-            .flatten()
-            .filter_map(|(name, spec)| Some((name, spec.as_str()?)));
-        for (name, spec) in ws
-            .dependencies
-            .iter()
-            .chain(&ws.dev_dependencies)
-            .chain(&ws.optional_dependencies)
-            .map(|(name, spec)| (name, spec.as_str()))
-            .chain(peers)
-        {
+        for (name, spec, _) in ws.linked_dependencies() {
             if let Some(spec) = effective(name, spec, parent)
                 && let Some(key) = resolve_workspace_dep(ws_path, ws_name, name, is_entry)
             {
@@ -489,64 +475,8 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
             }
             Ok(())
         };
-        for (n, spec) in &ws_raw.dependencies {
-            push_dep(
-                n,
-                spec,
-                DepType::Production,
-                &mut direct,
-                &mut skipped_optional,
-            )?;
-        }
-        for (n, spec) in &ws_raw.dev_dependencies {
-            push_dep(n, spec, DepType::Dev, &mut direct, &mut skipped_optional)?;
-        }
-        for (n, spec) in &ws_raw.optional_dependencies {
-            push_dep(
-                n,
-                spec,
-                DepType::Optional,
-                &mut direct,
-                &mut skipped_optional,
-            )?;
-        }
-        // Required workspace peers. bun links a workspace's
-        // `peerDependencies` entry into that workspace's `node_modules`
-        // unless it's listed in `optionalPeers` — so a required peer
-        // resolves like a regular direct dep. Walking only
-        // dependencies/devDependencies/optionalDependencies above drops
-        // it, leaving `packages:` populated but `node_modules/<peer>`
-        // missing and downstream imports broken. Skip names already
-        // pushed as a regular dep (a dep that's also peer-declared is
-        // linked once) and optional peers (bun only links them when
-        // some other resolution supplies them, which the regular-dep
-        // walk already covers).
-        let optional_peers: std::collections::HashSet<&str> = ws_raw
-            .extra
-            .get("optionalPeers")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .collect();
-        if let Some(peers) = ws_raw
-            .extra
-            .get("peerDependencies")
-            .and_then(serde_json::Value::as_object)
-        {
-            for (n, spec) in peers {
-                if optional_peers.contains(n.as_str()) || direct.iter().any(|d| &d.name == n) {
-                    continue;
-                }
-                let spec = spec.as_str().unwrap_or_default();
-                push_dep(
-                    n,
-                    spec,
-                    DepType::Production,
-                    &mut direct,
-                    &mut skipped_optional,
-                )?;
-            }
+        for (name, spec, dep_type) in ws_raw.linked_dependencies() {
+            push_dep(name, spec, dep_type, &mut direct, &mut skipped_optional)?;
         }
         importers.insert(importer_path.clone(), direct);
         if !ws_raw.extra.is_empty() {
