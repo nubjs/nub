@@ -41,6 +41,7 @@ mod external;
 mod icu;
 mod inject;
 mod inline;
+mod known_imports;
 mod launcher;
 mod loaders;
 mod metafile;
