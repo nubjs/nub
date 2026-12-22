@@ -12,6 +12,7 @@ mod yarnrc;
 #[cfg(test)]
 mod tests;
 
+pub use apply::is_registry_npmrc_key;
 pub use fetch::FetchPolicy;
 pub use load::{
     SplitNpmrcEntries, env_config_entries, load_npmrc_entries, load_npmrc_entries_split,

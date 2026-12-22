@@ -11,6 +11,29 @@ use super::url::{
 };
 use super::util::{non_empty, pem_value, proxy_url};
 
+/// Whether an `.npmrc` key names a registry or how to authenticate to one:
+/// the keys [`NpmConfig::apply_tagged`] reads that are not engine settings.
+pub fn is_registry_npmrc_key(key: &str) -> bool {
+    key.starts_with('@')
+        || key.starts_with("//")
+        || matches!(
+            key,
+            "registry"
+                | "_auth"
+                | "_authToken"
+                | "_password"
+                | "username"
+                | "email"
+                | "always-auth"
+                | "always_auth"
+                | "ca"
+                | "cafile"
+                | "caFile"
+                | "cert"
+                | "key"
+        )
+}
+
 impl NpmConfig {
     /// Register default scope→registry mappings that aube ships with
     /// out of the box. Currently only `@jsr` → <https://npm.jsr.io/>,

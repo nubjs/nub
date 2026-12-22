@@ -459,37 +459,83 @@ fn dlx_install_options(allow_build: &[String]) -> InstallOptions {
     opts
 }
 
-/// Settings that say where a project keeps its own files, or whether it has
-/// them. In the scratch project a relative path names nothing, and an absolute
-/// one is still the caller's: installing into its `virtualStoreDir` would
-/// remove every package the scratch project does not use.
-const PROJECT_FILE_SETTINGS: [&str; 7] = [
-    "enableModulesDir",
-    "globalPnpmfile",
-    "lockfileDir",
-    "modulesDir",
-    "pnpmfile",
-    "virtualStoreDir",
-    "virtualStoreOnly",
+/// The project settings a scratch install takes, besides the registries and
+/// credentials [`is_registry_npmrc_key`] knows: how to reach a registry, and
+/// what may be installed from one. pnpm 11 draws the same line
+/// (`inheritDlxConfig` in its config reader).
+///
+/// Every other setting describes the project's own install (its files, layout,
+/// resolution, hooks), so a new setting stays out until it is added here. One
+/// that names a project file does worse than nothing in the scratch project:
+/// installing into the project's `virtualStoreDir` removes every package the
+/// scratch project does not use.
+///
+/// [`is_registry_npmrc_key`]: aube_registry::config::is_registry_npmrc_key
+const INHERITED_SETTINGS: [&str; 37] = [
+    // How to reach a registry.
+    "fetchMinSpeedKiBps",
+    "fetchRetries",
+    "fetchRetryFactor",
+    "fetchRetryMaxtimeout",
+    "fetchRetryMintimeout",
+    "fetchStallTimeout",
+    "fetchTimeout",
+    "fetchWarnTimeoutMs",
+    "httpProxy",
+    "httpsProxy",
+    "localAddress",
+    "maxsockets",
+    "networkConcurrency",
+    "noProxy",
+    "packumentMaxBytes",
+    "registrySupportsTimeField",
+    "strictSsl",
+    "tarballMaxBytes",
+    // What may be installed, and what an installed package may run.
+    "advisoryBloomCheck",
+    "advisoryCheck",
+    "advisoryCheckEveryInstall",
+    "advisoryCheckOnInstall",
+    "blockExoticSubdeps",
+    "ignoreScripts",
+    "jailBuildExclusions",
+    "jailBuilds",
+    "minimumReleaseAge",
+    "minimumReleaseAgeExclude",
+    "minimumReleaseAgeStrict",
+    "paranoid",
+    "securityScanner",
+    "strictStoreIntegrity",
+    "strictStorePkgContentCheck",
+    "trustPolicy",
+    "trustPolicyExclude",
+    "trustPolicyIgnoreAfter",
+    "verifyStoreIntegrity",
 ];
 
-/// Whether the project's `.npmrc` entry applies to the scratch project, which
-/// always has a `node_modules` of its own: not [`PROJECT_FILE_SETTINGS`], and
-/// not the Plug'n'Play linker, which has none.
-fn applies_to_scratch(key: &str, value: &str) -> bool {
-    let key = aube_settings::npmrc_base_key(key);
-    let sets = |name: &str| {
-        aube_settings::find(name).is_some_and(|setting| setting.npmrc_keys.contains(&key))
-    };
-    let plug_n_play = sets("nodeLinker") && value.trim().eq_ignore_ascii_case("pnp");
-    !plug_n_play && !PROJECT_FILE_SETTINGS.into_iter().any(sets)
+/// The value the scratch project gets for one of the project's `.npmrc`
+/// entries, or `None` for an entry it does not inherit. A relative certificate
+/// path is resolved against `user_cwd`, where the project's own install would
+/// look for it.
+fn inherited_value(key: &str, value: String, user_cwd: &std::path::Path) -> Option<String> {
+    let base = aube_settings::npmrc_base_key(key);
+    let inherited = aube_registry::config::is_registry_npmrc_key(base)
+        || INHERITED_SETTINGS
+            .into_iter()
+            .filter_map(aube_settings::find)
+            .any(|setting| setting.npmrc_keys.contains(&base));
+    let field = base.rsplit(':').next().unwrap_or(base);
+    inherited.then(|| match field {
+        "cafile" | "caFile" => user_cwd.join(&value).to_string_lossy().into_owned(),
+        _ => value,
+    })
 }
 
 /// Forward the user's project-scope `.npmrc` into the dlx scratch project so
 /// the transient install reads the same per-project config `npx` would: the
 /// project registry, scoped registries + auth, and supply-chain settings like
-/// `minimumReleaseAge`, where [`applies_to_scratch`]. Only the *project* scope
-/// is forwarded — user/global npmrc are read by `install::run` independent of
+/// `minimumReleaseAge` ([`INHERITED_SETTINGS`]). Only the *project* scope is
+/// forwarded — user/global npmrc are read by `install::run` independent of
 /// cwd, so re-emitting them would double-apply.
 ///
 /// Entries come back already normalized to `key=value` pairs from the same
@@ -504,8 +550,14 @@ fn write_project_npmrc_into_scratch(
     user_cwd: &std::path::Path,
     scratch_dir: &std::path::Path,
 ) -> miette::Result<()> {
-    let mut entries = aube_registry::config::load_project_npmrc_entries(user_cwd);
-    entries.retain(|(key, value)| applies_to_scratch(key, value));
+    let entries: Vec<(String, String)> =
+        aube_registry::config::load_project_npmrc_entries(user_cwd)
+            .into_iter()
+            .filter_map(|(key, value)| {
+                let value = inherited_value(&key, value, user_cwd)?;
+                Some((key, value))
+            })
+            .collect();
     if entries.is_empty() {
         return Ok(());
     }
@@ -843,7 +895,7 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         std::fs::write(
             user.path().join(".npmrc"),
-            "public-hoist-pattern[]=\" child \"\npublic-hoist-pattern[]=a,b\ntag=\"a#b;c\"\n",
+            "trustPolicyExclude[]=\" child \"\ntrustPolicyExclude[]=a,b\n_password=\"a#b;c\"\n",
         )
         .unwrap();
 
@@ -856,7 +908,7 @@ mod tests {
         let read = |dir: &std::path::Path| {
             let entries = aube_registry::config::load_project_npmrc_entries(dir);
             let (key, raw) =
-                aube_settings::values::npmrc_list_entry("publicHoistPattern", &entries).unwrap();
+                aube_settings::values::npmrc_list_entry("trustPolicyExclude", &entries).unwrap();
             aube_settings::values::npmrc_list_entry_items(key, raw, true)
         };
         assert_eq!(read(user.path()), [" child ", "a,b"]);
@@ -864,10 +916,10 @@ mod tests {
     }
 
     #[test]
-    fn write_project_npmrc_leaves_out_where_the_project_keeps_its_files() {
-        for name in PROJECT_FILE_SETTINGS {
+    fn write_project_npmrc_takes_only_registry_and_trust_settings() {
+        for name in INHERITED_SETTINGS {
             assert!(
-                aube_settings::find(name).is_some(),
+                aube_settings::meta::find_unfiltered(name).is_some(),
                 "unknown setting {name}"
             );
         }
@@ -875,15 +927,39 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         std::fs::write(
             user.path().join(".npmrc"),
-            "virtual-store-dir=/app/.store\nmodulesDir=/app/deps\npnpmfile[]=a.cjs\nnode-linker=pnp\nshamefully-hoist=true\n",
+            "@acme:registry=https://npm.acme.test/\n\
+             //npm.acme.test/:_authToken=abc\n\
+             //npm.acme.test/:cafile=certs/acme.pem\n\
+             fetch-timeout=9000\n\
+             trustPolicy=no-downgrade\n\
+             virtual-store-dir=/app/.store\n\
+             pnpmfile[]=a.cjs\n\
+             shamefully-hoist=true\n\
+             node-linker=hoisted\n\
+             some-new-setting=1\n",
         )
         .unwrap();
 
         write_project_npmrc_into_scratch(user.path(), scratch.path()).unwrap();
 
+        let cafile = user.path().join("certs/acme.pem");
+        let mut written = aube_registry::config::load_project_npmrc_entries(scratch.path());
+        written.sort();
         assert_eq!(
-            std::fs::read_to_string(scratch.path().join(".npmrc")).unwrap(),
-            "shamefully-hoist=true\n"
+            written,
+            [
+                ("//npm.acme.test/:_authToken".to_string(), "abc".to_string()),
+                (
+                    "//npm.acme.test/:cafile".to_string(),
+                    cafile.display().to_string()
+                ),
+                (
+                    "@acme:registry".to_string(),
+                    "https://npm.acme.test/".to_string()
+                ),
+                ("fetch-timeout".to_string(), "9000".to_string()),
+                ("trustPolicy".to_string(), "no-downgrade".to_string()),
+            ]
         );
     }
 
