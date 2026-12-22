@@ -73,36 +73,36 @@ function elf(name: string, wanted: Record<string, string[]>, libraries = ["libc.
   return file;
 }
 
-test("a binary at the floor passes, and its highest version is reported", () => {
+void test("a binary at the floor passes, and its highest version is reported", () => {
   const file = elf("ok", { "GLIBC_2.2.5": ["write"], "GLIBC_2.28": ["fcntl64"], "GLIBC_2.9": ["pipe2"] });
   assert.deepEqual(check([file]), { report: [`glibc 2.28   ${file}`], errors: [] });
 });
 
-test("a binary above the floor fails, naming the version and what needs it", () => {
+void test("a binary above the floor fails, naming the version and what needs it", () => {
   const file = elf("new", { "GLIBC_2.2.5": ["write"], "GLIBC_2.34": ["pthread_create", "dlsym"] });
   assert.deepEqual(check([file]).errors, [`${file}: needs GLIBC_2.34, above 2.28: pthread_create, dlsym`]);
 });
 
-test("a libgcc_s newer than the floor's system has fails, while glibc is fine", () => {
+void test("a libgcc_s newer than the floor's system has fails, while glibc is fine", () => {
   const wanted = { "GLIBC_2.17": ["write"], "GCC_7.0.0": ["__divmodti4"] };
   assert.deepEqual(check([elf("gcc7", wanted)]).errors, []);
   const file = elf("gcc12", { ...wanted, "GCC_12.0.0": ["__truncdfhf2"] });
   assert.deepEqual(check([file]).errors, [`${file}: needs GCC_12.0.0, above 8.0.0: __truncdfhf2`]);
 });
 
-test("a version without a number counts as above the floor", () => {
+void test("a version without a number counts as above the floor", () => {
   const file = elf("relr", { "GLIBC_2.2.5": ["write"], GLIBC_ABI_DT_RELR: [] });
   assert.match(check([file]).errors.join(), /needs GLIBC_ABI_DT_RELR/);
 });
 
-test("a library outside a stock image's own fails", () => {
+void test("a library outside a stock image's own fails", () => {
   const wanted = { "GLIBC_2.17": ["write"] };
   assert.deepEqual(check([elf("base", wanted, ["libgcc_s.so.1", "libm.so.6", "libc.so.6"])]).errors, []);
   const file = elf("extra", wanted, ["libatomic.so.1", "libc.so.6"]);
   assert.deepEqual(check([file]).errors, [`${file}: links libatomic.so.1, which a stock image may not have`]);
 });
 
-test("a directory is searched, and nothing to check is an error", () => {
+void test("a directory is searched, and nothing to check is an error", () => {
   elf("pkg/bin/a", { "GLIBC_2.17": ["clock_gettime"] });
   elf("pkg/b.node", { "GLIBC_2.30": ["gettid"] });
   fs.writeFileSync(path.join(dir, "pkg/README.md"), "text");
@@ -114,7 +114,7 @@ test("a directory is searched, and nothing to check is an error", () => {
   assert.match(check([elf("musl", {})]).errors.join(), /no glibc version/);
 });
 
-test("versions compare as numbers", () => {
+void test("versions compare as numbers", () => {
   assert.equal(compare("GLIBC_2.9", "2.28"), -1);
   assert.equal(compare("GLIBC_2.28", "2.28"), 0);
   assert.equal(compare("GLIBC_2.28.1", "2.28"), 1);
