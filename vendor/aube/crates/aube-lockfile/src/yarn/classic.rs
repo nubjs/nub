@@ -92,7 +92,7 @@ pub(super) fn parse_classic_str(
                 classic_src = classic_local_source(&format!("{name}@{target}"), &name, None);
             }
         }
-        let local_source = match classic_src {
+        let mut local_source = match classic_src {
             ClassicSource::Registry => None,
             ClassicSource::Local(src) => Some(src),
             ClassicSource::Unsupported(protocol) => {
@@ -133,6 +133,21 @@ pub(super) fn parse_classic_str(
                 Some((_, specs)) => specs.push(spec),
                 None => by_name.push((spec_name, vec![spec])),
             }
+        }
+        // What follows `#` in `resolved` is an archive's SHA-1, but a git
+        // source's commit.
+        let is_archive = match &local_source {
+            None => true,
+            Some(LocalSource::RemoteTarball(tarball)) => !tarball.git_hosted,
+            Some(_) => false,
+        };
+        let integrity = block.fields.get("integrity").cloned().or_else(|| {
+            is_archive
+                .then(|| resolved.and_then(resolved_sha1_integrity))
+                .flatten()
+        });
+        if let Some(LocalSource::RemoteTarball(tarball)) = &mut local_source {
+            tarball.integrity = integrity.clone().unwrap_or_default();
         }
         for (name, specs) in by_name {
             let alias_of = installed_specs(specs.clone(), &resolution_targets)
@@ -180,12 +195,7 @@ pub(super) fn parse_classic_str(
                     LockedPackage {
                         name: name.clone(),
                         version: version.clone(),
-                        integrity: block.fields.get("integrity").cloned().or_else(|| {
-                            local_source
-                                .is_none()
-                                .then(|| resolved.and_then(resolved_sha1_integrity))
-                                .flatten()
-                        }),
+                        integrity: integrity.clone(),
                         tarball_url,
                         // Store raw "name@range" pairs for now; resolve below.
                         dependencies: block
@@ -771,15 +781,15 @@ pub(super) enum ClassicSource {
     /// A registry-resolvable spec: a semver range, a dist-tag, or an `npm:`
     /// alias (the real name rides on `alias_of`). Resolves via `name@version`.
     Registry,
-    /// A local on-disk source (`link:`/`file:`/`portal:`) the linker
-    /// materializes directly.
+    /// A source outside the registry: a local one (`link:`/`file:`/`portal:`)
+    /// the linker materializes directly, a git dep, or a tarball URL.
     Local(LocalSource),
-    /// A source the classic reader cannot resolve from a yarn.lock — an
-    /// `http(s)` (non-git) tarball, `jsr:`, an unknown protocol, or a git
-    /// dep whose `resolved` URL carries no pinned commit. Reclassifying it to
-    /// `name@version` would 404 at fetch. Carries the protocol token for the
-    /// diagnostic. Git deps with a pinned `resolved` are NOT here — they
-    /// classify as [`ClassicSource::Local`] via [`classic_git_source`].
+    /// A source the classic reader cannot resolve from a yarn.lock — `jsr:`,
+    /// an unknown protocol, or a git dep whose `resolved` URL carries no
+    /// pinned commit. Reclassifying it to `name@version` would 404 at fetch.
+    /// Carries the protocol token for the diagnostic. Git deps with a pinned
+    /// `resolved` are NOT here — they classify as [`ClassicSource::Local`]
+    /// via [`classic_git_source`].
     Unsupported(String),
 }
 
@@ -805,6 +815,26 @@ fn classic_git_source(resolved: Option<&str>) -> Option<LocalSource> {
             git_hosted: true,
         })
     })
+}
+
+/// Whether Yarn 1 takes an `http(s)` range for a repository, whose `resolved`
+/// ends in the commit, and not for a tarball, whose `resolved` ends in its
+/// SHA-1. Nothing else in the block tells the two apart, so this is Yarn's own
+/// rule (`GitResolver.isVersion`): a path that ends in `.git`, or two segments
+/// on a host it knows.
+fn yarn_clones(range: &str) -> bool {
+    let url = strip_hash_fragment(range);
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let (authority, path) = after_scheme.split_once('/').unwrap_or((after_scheme, ""));
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split_once(':').map_or(host, |(host, _)| host);
+    url.ends_with(".git")
+        || (["github.com", "gitlab.com", "bitbucket.com", "bitbucket.org"].contains(&host)
+            && path
+                .split('/')
+                .filter(|segment| !segment.is_empty())
+                .count()
+                == 2)
 }
 
 /// Classify a yarn-classic spec's source. Classic encodes the protocol in
@@ -847,10 +877,18 @@ pub(super) fn classic_local_source(
         // `#semver:` colon, so its "protocol" carries the `/` — same git
         // source as the no-colon `user/repo#ref` form below.
         Some((protocol, _)) if protocol.contains('/') => git(),
+        Some(("http" | "https", _)) if yarn_clones(range) => git(),
+        Some(("http" | "https", _)) => {
+            ClassicSource::Local(LocalSource::RemoteTarball(RemoteTarballSource {
+                url: strip_hash_fragment(range).to_string(),
+                integrity: String::new(),
+                git_hosted: false,
+            }))
+        }
         // An explicit protocol that maps to a git spec (git+https/git+ssh/
-        // git/ssh/github:/gitlab:/bitbucket:/`.git` http) is a resolvable git
-        // source; anything else (jsr/http-non-git/unknown) the classic reader
-        // genuinely can't resolve from yarn.lock.
+        // git/ssh/github:/gitlab:/bitbucket:) is a resolvable git source;
+        // anything else (jsr/unknown) the classic reader genuinely can't
+        // resolve from yarn.lock.
         Some((_, _)) if crate::parse_git_spec(range).is_some() => git(),
         Some((protocol, _)) => ClassicSource::Unsupported(protocol.to_string()),
         // No protocol colon: a bare semver/dist-tag is registry-resolvable, but
