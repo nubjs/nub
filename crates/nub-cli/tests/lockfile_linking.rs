@@ -5879,17 +5879,16 @@ fn an_audit_fix_goes_where_the_project_reads_overrides() {
         },
     ]);
     let yaml = "overrides:\n  lib: 1.1.0\n";
+    let other = "overrides:\n  other: 1.0.0\n";
     let own = json!({ "overrides": { "other": "1.0.0" } });
     for (manager, pnpm, workspace, home) in [
         ("", None, None, "/overrides/lib"),
         ("npm@11.0.0", None, None, "/overrides/lib"),
         ("bun@1.3.0", None, None, "/overrides/lib"),
-        (
-            "pnpm@9.15.9",
-            None,
-            Some("saveExact: true\n"),
-            "/pnpm/overrides/lib",
-        ),
+        // Neither of these reads the map in the workspace file.
+        ("pnpm@9.15.9", None, Some(other), "/pnpm/overrides/lib"),
+        ("pnpm@10.5.0", None, Some(other), "/pnpm/overrides/lib"),
+        ("pnpm@10.5.1", None, Some("saveExact: true\n"), ""),
         ("pnpm@10.34.9", None, None, "/pnpm/overrides/lib"),
         ("pnpm@10.34.9", None, Some("saveExact: true\n"), ""),
         ("pnpm@10.34.9", Some(own), Some(yaml), "/pnpm/overrides/lib"),

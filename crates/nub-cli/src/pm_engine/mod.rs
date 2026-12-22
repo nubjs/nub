@@ -2759,7 +2759,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     };
     let pnpm_settings = if pnpm_v11_incumbent {
         PnpmSettings::Workspace
-    } else if pnpm_predates((10, 5, 0)) {
+    } else if pnpm_predates((10, 5, 1)) {
         PnpmSettings::Manifest
     } else {
         PnpmSettings::ManifestFirst

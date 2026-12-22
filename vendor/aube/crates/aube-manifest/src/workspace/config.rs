@@ -1083,9 +1083,9 @@ pub fn config_write_target(project_dir: &Path) -> ConfigWriteTarget {
     }
 }
 
-/// [`config_write_target`] for the map `name` in a pnpm project: the file that
-/// holds the map, or else one its pnpm reads. Before 10.5 that is
-/// `package.json`, although a workspace has the yaml for its members.
+/// [`config_write_target`] for the map `name` in a pnpm project: the file its
+/// pnpm takes the map from. Before 10.5.1 that is `package.json`, although a
+/// workspace has the yaml for its members and may hold a map there.
 pub(super) fn pnpm_setting_target(
     project_dir: &Path,
     name: &str,
@@ -1093,9 +1093,8 @@ pub(super) fn pnpm_setting_target(
     let manifest = project_dir.join("package.json");
     if manifest_settings_are_read() && manifest.exists() {
         let manifest = crate::PackageJson::from_path(&manifest)?;
-        let before_10_5 = aube_util::engine_context().pnpm_settings == PnpmSettings::Manifest;
-        if manifest.gives_pnpm_setting(name)
-            || before_10_5 && !load_raw(project_dir)?.contains_key(name)
+        if aube_util::engine_context().pnpm_settings == PnpmSettings::Manifest
+            || manifest.gives_pnpm_setting(name)
         {
             return Ok(ConfigWriteTarget::PackageJson);
         }
