@@ -133,8 +133,10 @@ async function memberAnswers() {
     const root = path.join(tmp, `members-${i}`, "root");
     plant(root);
     put(path.join(root, "package.json"), JSON.stringify({ name: "root", version: "1.0.0", workspaces: list }));
-    const found = await mapWorkspaces({ cwd: root, pkg: { workspaces: list } });
-    const npm = [...found.values()].map((dir) => path.relative(root, dir)).sort();
+    const npm = await mapWorkspaces({ cwd: root, pkg: { workspaces: list } }).then(
+      (found) => [...found.values()].map((dir) => path.relative(root, dir)).sort(),
+      (error) => error.code,
+    );
     return { patterns: list, npm, ...(await ask(root, `packages: ${JSON.stringify(list)}\n`)) };
   });
   const byYaml = await pool(yaml, async (text, i) => {
