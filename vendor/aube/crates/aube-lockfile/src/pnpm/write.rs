@@ -264,18 +264,8 @@ pub(super) fn build(
         };
 
         for dep in deps {
-            // `excludeLinksFromLockfile: true` drops `link:` entries
-            // from importer dep maps so a sibling-workspace symlink
-            // change doesn't churn the lockfile. We check the package
-            // table rather than `dep.specifier` because the importer's
-            // DirectDep only carries the manifest-written range, not
-            // the resolved source kind — the LocalSource lives on the
-            // LockedPackage the dep_path points to.
             // Workspace-linked deps carry no package entry — match
             // them by `name@version` against the sibling importers.
-            // Their importer line is `link:`-shaped like any other
-            // link, so `excludeLinksFromLockfile: true` drops them
-            // too (pnpm parity).
             let workspace_link_dir = (!graph.packages.contains_key(&dep.dep_path))
                 .then(|| workspace_member_dirs.get(&dep.dep_path))
                 .flatten();
@@ -310,18 +300,6 @@ pub(super) fn build(
             {
                 continue;
             }
-            if exclude_links
-                && (workspace_link_dir.is_some()
-                    || matches!(
-                        graph
-                            .packages
-                            .get(&dep.dep_path)
-                            .and_then(|p| p.local_source.as_ref()),
-                        Some(LocalSource::Link(_))
-                    ))
-            {
-                continue;
-            }
             // Specifier sources, in priority order:
             //   1. The specifier recorded on the DirectDep. Hoisted
             //      auto-installed peers also use this path.
@@ -344,6 +322,19 @@ pub(super) fn build(
                 .as_deref()
                 .or(manifest_specifier)
                 .unwrap_or("*");
+            if exclude_links
+                && !super::excluded_links::is_recorded(specifier)
+                && (workspace_link_dir.is_some()
+                    || matches!(
+                        graph
+                            .packages
+                            .get(&dep.dep_path)
+                            .and_then(|p| p.local_source.as_ref()),
+                        Some(LocalSource::Link(_))
+                    ))
+            {
+                continue;
+            }
 
             // Local deps render with the canonical `file:<path>` /
             // `link:<path>` specifier, not the FS-safe encoded form

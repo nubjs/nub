@@ -1464,7 +1464,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         );
     }
 
-    Ok(LockfileGraph {
+    let mut graph = LockfileGraph {
         importers,
         packages,
         settings,
@@ -1486,7 +1486,10 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         runtimes,
         extra_fields: BTreeMap::new(),
         workspace_extra_fields: BTreeMap::new(),
-    })
+    };
+    let lockfile_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    super::excluded_links::restore(&mut graph, lockfile_dir);
+    Ok(graph)
 }
 
 fn tarball_url_needs_preserve(url: &str) -> bool {

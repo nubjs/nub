@@ -3632,6 +3632,82 @@ fn audit_fix_applies_the_settings_of_the_workspace() {
     }
 }
 
+/// `excludeLinksFromLockfile` keeps every link but a `workspace:` one out of the
+/// lockfile, and an install links what the manifests declare.
+#[test]
+fn links_left_out_of_the_lockfile_are_installed() {
+    let registry = Registry::start(&[Package {
+        spec: "dep@1.0.0",
+        ..Default::default()
+    }]);
+    let project = registry.project();
+    let write = |file: &str, manifest: Value| {
+        std::fs::create_dir_all(project.dir.join(file).parent().unwrap()).unwrap();
+        project.write(file, &manifest.to_string());
+    };
+    let root = |deps: Value| {
+        let manifest = json!({ "name": "root", "version": "1.0.0",
+            "packageManager": "pnpm@11.0.0", "dependencies": deps });
+        write("package.json", manifest);
+    };
+    root(json!({ "dep": "1.0.0", "own": "link:./own" }));
+    for name in ["own", "added", "linked", "packages/b", "packages/c"] {
+        let base = name.rsplit('/').next().unwrap();
+        let manifest = json!({ "name": base, "version": "1.0.0" });
+        write(&format!("{name}/package.json"), manifest);
+    }
+    let a = json!({ "name": "a", "version": "1.0.0",
+        "dependencies": { "b": "workspace:*", "c": "^1.0.0", "linked": "^1.0.0" },
+        "devDependencies": { "own": "link:../../own" } });
+    write("packages/a/package.json", a);
+    project.write(
+        "pnpm-workspace.yaml",
+        "packages: [packages/*]\nexcludeLinksFromLockfile: true\nlinkWorkspacePackages: true\n\
+         overrides:\n  linked: link:./linked\n",
+    );
+    let lockfile = || std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+    let missing = || {
+        let links = [
+            "node_modules/own",
+            "packages/a/node_modules/b",
+            "packages/a/node_modules/c",
+            "packages/a/node_modules/linked",
+            "packages/a/node_modules/own",
+        ];
+        links
+            .into_iter()
+            .filter(|link| !project.dir.join(link).join("package.json").exists())
+            .collect::<Vec<_>>()
+    };
+
+    project.nub(&["install", "--lockfile-only"]);
+    let written = lockfile();
+    let a = written.split("  packages/a:\n").nth(1).unwrap();
+    let a = a.split("\n  packages/b:").next().unwrap().trim_end();
+    assert_eq!(
+        a,
+        "    dependencies:\n      b:\n        specifier: workspace:*\n        version: link:../b"
+    );
+    for args in [
+        &["install", "--frozen-lockfile"][..],
+        &["prune"],
+        &["update"],
+        &["dedupe"],
+        &["install", "--no-frozen-lockfile"],
+    ] {
+        project.nub(args);
+        assert_eq!(missing(), [""; 0], "after {args:?}");
+        assert_eq!(lockfile(), written, "after {args:?}");
+    }
+
+    // A new link needs no new lockfile. A new package does.
+    root(json!({ "dep": "1.0.0", "own": "link:./own", "added": "link:./added" }));
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert!(project.dir.join("node_modules/added/package.json").exists());
+    root(json!({ "dep": "1.0.0", "own": "link:./own", "other": "1.0.0" }));
+    project.nub_fails(&["install", "--frozen-lockfile"]);
+}
+
 /// `nub import` writes one lockfile per project too. npm links every project at the
 /// root, which the root's own manifest doesn't ask for.
 #[test]
