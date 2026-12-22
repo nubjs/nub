@@ -308,9 +308,12 @@ pub(crate) fn sweep_stale_top_level_entries(
         if preserve.contains(name_str.as_ref()) {
             continue;
         }
-        // Whose packages a scope holds shows only inside it.
+        // Whose packages a scope holds shows only inside it. A scope that is a
+        // link leads out of `node_modules`, to files no install put there, so
+        // the link goes and nothing behind it.
+        let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
         let looks_inside = name_str.starts_with('@') && !matches!(unlisted, Unlisted::Sweep);
-        if looks_inside || scope_prefixes.contains(name_str.as_ref()) {
+        if !is_link && (looks_inside || scope_prefixes.contains(name_str.as_ref())) {
             let scope_dir = entry.path();
             if let Ok(inner) = std::fs::read_dir(&scope_dir) {
                 for inner_entry in inner.flatten() {
@@ -562,6 +565,34 @@ mod tests {
         }
         for name in ["placed", "link", "@acme/placed", "@acme/link", "@gone"] {
             assert!(!at(name).exists(), "{name} should go");
+        }
+    }
+
+    #[test]
+    fn a_linked_scope_goes_and_what_it_leads_to_stays() {
+        for unlisted in [
+            Unlisted::Sweep,
+            Unlisted::KeepOwn {
+                placed: HashSet::new(),
+            },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = dir.path().join("packages");
+            std::fs::create_dir_all(outside.join("dir")).unwrap();
+            std::fs::write(outside.join("file"), "").unwrap();
+            crate::create_dir_link(&outside.join("dir"), &outside.join("link")).unwrap();
+            let nm = dir.path().join("node_modules");
+            std::fs::create_dir(&nm).unwrap();
+            for scope in ["@wanted", "@other"] {
+                crate::create_dir_link(&outside, &nm.join(scope)).unwrap();
+            }
+
+            sweep_stale_top_level_entries(&nm, &["@wanted/lib"].into(), None, &unlisted);
+
+            assert_eq!(std::fs::read_dir(&nm).unwrap().count(), 0, "{unlisted:?}");
+            for name in ["dir", "file", "link"] {
+                assert!(outside.join(name).exists(), "{unlisted:?}: {name}");
+            }
         }
     }
 
