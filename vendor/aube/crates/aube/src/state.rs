@@ -2740,6 +2740,13 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // installed dependency tree itself.
     let catalog_prune = crate::commands::install::resolve_catalog_prune(&ctx);
     hasher.update(format!("catalog_prune={catalog_prune}\0").as_bytes());
+    // The project's package manager says which of several overrides applies, so
+    // another pin can move a version. Hashed only for one that differs from the
+    // current pnpm.
+    let selection = aube_util::engine_context().override_selections[0];
+    if selection != aube_util::overrides::OverrideSelection::CURRENT {
+        hasher.update(format!("override_selection={selection:?}\0").as_bytes());
+    }
     // additional tree shape settings. cover enable_modules_dir flip
     // (pnpm equivalent of --lockfile-only persistent), virtual_store_only,
     // hoist_workspace_packages, dedupe_direct_deps, symlink,

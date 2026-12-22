@@ -703,7 +703,10 @@ fn test_write_byte_identical_top_level_block_order() {
       }},
     }},
   }},
-  "trustedDependencies": ["esbuild", "sharp"],
+  "trustedDependencies": [
+    "esbuild",
+    "sharp",
+  ],
   "patchedDependencies": {{
     "lodash@4.17.21": "patches/lodash@4.17.21.patch",
   }},
@@ -995,6 +998,14 @@ fn test_write_roundtrips_config_version() {
         written.contains("\"configVersion\": 42,"),
         "configVersion must round-trip verbatim, got:\n{written}"
     );
+
+    // Bun reads and writes a lockfile from before the field as 0.
+    let older = written.replace("  \"configVersion\": 42,\n", "");
+    std::fs::write(&lock_path, older).unwrap();
+    let graph = parse(&lock_path).unwrap();
+    write(&lock_path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(written.contains("\"configVersion\": 0,"), "{written}");
 }
 
 /// Hand-authored bun.lock with two workspace entries (root and

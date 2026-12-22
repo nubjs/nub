@@ -206,6 +206,32 @@ teardown() {
 	assert_success
 }
 
+@test "lockfileIncludeTarballUrl=true applies to a lockfile written before it" {
+	cat >package.json <<-'EOF'
+		{
+		  "name": "test-tarball-url-later",
+		  "version": "1.0.0",
+		  "dependencies": { "is-odd": "0.1.2" }
+		}
+	EOF
+	run aube install
+	assert_success
+	run grep -h "tarball:" ./*lock*
+	assert_failure
+
+	printf '\nlockfile-include-tarball-url=true\n' >>.npmrc
+	run aube install --no-frozen-lockfile
+	assert_success
+	run grep -h "is-odd-0.1.2.tgz" ./*lock*
+	assert_success
+
+	# A command that writes the lockfile itself records them too.
+	run aube update --latest is-odd
+	assert_success
+	run grep -h "is-odd-3.0.1.tgz" ./*lock*
+	assert_success
+}
+
 @test "lockfile tarball URLs are verified against registry metadata before fetch" {
 	cat >package.json <<-'EOF'
 		{
