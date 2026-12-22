@@ -70,8 +70,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AUBE_REQUIRE_PRIMER");
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-changed={}", popular_names_source.display());
+    // Not watched: it is read only while `source` is missing, which reruns the script by itself, and
+    // deleted once read. Cargo reruns a script for a watched file that does not exist, so watching it
+    // recompiled this crate and everything above it on every build.
     let json = source.with_extension("json");
-    println!("cargo:rerun-if-changed={}", json.display());
 
     if !source.is_file() {
         if std::env::var_os("AUBE_PRIMER_PATH").is_some() {
