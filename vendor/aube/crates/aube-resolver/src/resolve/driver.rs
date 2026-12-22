@@ -2230,7 +2230,10 @@ impl<'a> ResolveDriver<'a> {
             .map_err(|e| {
                 Error::Registry(
                     task.name.clone(),
-                    format!("git resolve {}: {e}", task.range),
+                    format!(
+                        "git resolve {}: {e}",
+                        aube_util::url::redact_url(&task.range)
+                    ),
                 )
             })?;
             let integrity = integrity.or_else(|| {

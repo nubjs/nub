@@ -2196,6 +2196,44 @@ fn git_sourced_packages_are_emitted_with_bun_git_tuple_shape() {
     assert_eq!(git.resolved, short);
 }
 
+/// The `github:` form has no room for a login, so bun clones the address itself,
+/// at the whole commit.
+#[test]
+fn a_git_address_bun_clones_is_written_as_bun_writes_it() {
+    let sha = "1c6264b795492e8fdecbc82cb8802fcfbfc08d26";
+    for url in [
+        "https://me:token@github.com/vercel/ms.git",
+        "ssh://git@github.com/vercel/ms.git",
+    ] {
+        let entry = format!(r#""ms": ["ms@git+{url}#{sha}", {{}}, "{sha}"]"#);
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            format!(
+                r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ "dependencies": {{ "ms": "git+{url}#2.1.3" }} }} }}, "packages": {{ {entry} }} }}"#
+            ),
+        )
+        .unwrap();
+        let mut graph = parse(tmp.path()).unwrap();
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert("ms".to_string(), format!("git+{url}#2.1.3"));
+        let written = |graph: &LockfileGraph| {
+            write(tmp.path(), graph, &manifest).unwrap();
+            std::fs::read_to_string(tmp.path()).unwrap()
+        };
+        let body = written(&graph);
+        assert!(body.contains(&entry), "read back: {body}");
+        // A resolve knows the package's own version instead of bun's ident.
+        for pkg in graph.packages.values_mut() {
+            pkg.version = "2.1.3".to_string();
+        }
+        let body = written(&graph);
+        assert!(body.contains(&entry), "resolved: {body}");
+    }
+}
+
 // A bun-authored git entry (short-sha ident, bun's own pack integrity)
 // must round-trip verbatim — bun verifies that integrity against the
 // artifact it fetches, so re-keying the ident or dropping the hash

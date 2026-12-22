@@ -53,6 +53,8 @@ pub fn write(
             .or_insert(pkg);
     }
 
+    let asked_over_ssh = asked_over_ssh(graph);
+
     // Build the hoist tree from every importer's direct deps (not just
     // the root's), so transitive deps declared only by a non-root
     // workspace still appear in the `packages` section. Skip
@@ -406,14 +408,29 @@ pub fn write(
             } else {
                 git.resolved.clone()
             };
-            let commit = if commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit()) {
+            // bun has the host's archive for a plain address, and clones one
+            // with a login or over SSH, by its URL and whole commit.
+            let hosted = crate::parse_hosted_git(&git.url);
+            let cloned = hosted.as_ref().and_then(|hosted| {
+                if !hosted.login.is_empty() {
+                    Some(hosted.https_url())
+                } else {
+                    asked_over_ssh
+                        .contains(canonical_key)
+                        .then(|| hosted.ssh_url())
+                }
+            });
+            let is_sha = commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit());
+            let commit = if is_sha && cloned.is_none() {
                 commit[..7].to_string()
             } else {
                 commit
             };
             let ident_tail = if version_is_git_ident {
                 pkg.version.clone()
-            } else if let Some(hosted) = crate::parse_hosted_git(&git.url) {
+            } else if let Some(url) = &cloned {
+                format!("git+{url}#{commit}")
+            } else if let Some(hosted) = &hosted {
                 let shorthand = match hosted.host {
                     crate::HostedGitHost::GitHub => "github",
                     crate::HostedGitHost::GitLab => "gitlab",
@@ -432,7 +449,8 @@ pub fn write(
                 .rsplit_once('#')
                 .map(|(_, c)| c.to_string())
                 .unwrap_or(commit);
-            let repo_tag = match crate::parse_hosted_git(&git.url) {
+            let repo_tag = match hosted {
+                _ if cloned.is_some() => tag_commit,
                 Some(hosted) => format!("{}-{}-{tag_commit}", hosted.owner, hosted.repo),
                 None => {
                     let stem = git
@@ -688,6 +706,27 @@ pub fn write(
     );
     crate::atomic_write_lockfile(path, body.as_bytes(), crate::LockfileKind::Bun)?;
     Ok(())
+}
+
+/// Canonical keys of the packages some dependent asks for over SSH.
+fn asked_over_ssh(graph: &LockfileGraph) -> BTreeSet<String> {
+    let direct = graph.importers.values().flatten().filter_map(|dep| {
+        let key = crate::npm::canonical_key_from_dep_path(&dep.dep_path);
+        Some((key, dep.specifier.as_ref()?))
+    });
+    let transitive = graph.packages.values().flat_map(|pkg| {
+        pkg.dependencies.iter().filter_map(|(name, value)| {
+            let key = crate::npm::child_canonical_key(name, value);
+            Some((key, pkg.declared_dependencies.get(name)?))
+        })
+    });
+    direct
+        .chain(transitive)
+        .filter(|(_, range)| {
+            crate::parse_git_spec(range).is_some_and(|(url, ..)| url.starts_with("ssh://"))
+        })
+        .map(|(key, _)| key)
+        .collect()
 }
 
 /// Hand-written JSONC emitter matching bun 1.2's `bun.lock` style.
