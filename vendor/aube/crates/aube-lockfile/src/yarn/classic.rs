@@ -914,15 +914,23 @@ fn classic_token(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 
-/// What each project asks yarn for, the root first: a name, the range the project
-/// declares, and the key of the package it got. The root's `manifest` may hold an unsaved
-/// edit. For a member that can't be read the lockfile's specifier stands in, which can be
-/// an override's.
+/// A lookup yarn makes, and the key of the package the lockfile has for it.
+struct Request {
+    /// The key of the package whose entry asks, `None` where a project's manifest does.
+    asker: Option<String>,
+    name: String,
+    range: String,
+    key: String,
+}
+
+/// What each project asks yarn for, the root first. The root's `manifest` may hold an
+/// unsaved edit. For a member that can't be read the lockfile's specifier stands in, which
+/// can be an override's.
 fn project_requests(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
     root: &Path,
-) -> VecDeque<(String, String, String)> {
+) -> VecDeque<Request> {
     let mut requests = VecDeque::new();
     for (importer, deps) in &graph.importers {
         let member = (importer != ".")
@@ -944,11 +952,12 @@ fn project_requests(
                 None => dep.specifier.as_deref(),
             };
             if let Some(range) = range {
-                requests.push_back((
-                    dep.name.clone(),
-                    super::classic_range(range, importer, root).into_owned(),
-                    crate::npm::canonical_key_from_dep_path(&dep.dep_path),
-                ));
+                requests.push_back(Request {
+                    asker: None,
+                    name: dep.name.clone(),
+                    range: super::classic_range(range, importer, root).into_owned(),
+                    key: crate::npm::canonical_key_from_dep_path(&dep.dep_path),
+                });
             }
         }
     }
@@ -1037,13 +1046,22 @@ pub fn write_classic(
 
     // The lookups yarn makes, from the projects down, and the entry that answers each. A
     // pattern has one version, so where two dependents got different ones the first
-    // stands, as in `yarn import`, and what only the other one needs is not looked up.
+    // stands. Another package's entry then asks for the version it got, which yarn
+    // follows. A project's manifest can't, so it gets the first one's, as in
+    // `yarn import`, and what only its own needs is not looked up.
     let mut requests = project_requests(graph, manifest, root);
     let mut answered: BTreeMap<String, String> = BTreeMap::new();
     let mut overruled: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut entries: BTreeMap<(String, Option<String>), BTreeSet<String>> = BTreeMap::new();
     let mut walked: BTreeSet<String> = BTreeSet::new();
-    while let Some((name, range, key)) = requests.pop_front() {
+    let mut exact: BTreeSet<(String, String)> = BTreeSet::new();
+    while let Some(request) = requests.pop_front() {
+        let Request {
+            asker,
+            name,
+            range,
+            key,
+        } = request;
         let Some(pkg) = canonical.get(&key) else {
             continue;
         };
@@ -1053,8 +1071,20 @@ pub fn write_classic(
         }
         let pattern = format!("{name}@{range}");
         if let Some(held) = answered.get(&pattern) {
-            if *held != key {
-                overruled.insert((pattern, held.clone(), key));
+            match asker {
+                _ if *held == key => {}
+                Some(asker) if range != pkg.exact_range() => {
+                    exact.insert((asker.clone(), name.clone()));
+                    requests.push_back(Request {
+                        asker: Some(asker),
+                        range: pkg.exact_range(),
+                        name,
+                        key,
+                    });
+                }
+                _ => {
+                    overruled.insert((pattern, held.clone(), key));
+                }
             }
             continue;
         }
@@ -1062,7 +1092,12 @@ pub fn write_classic(
         answered.insert(pattern.clone(), key.clone());
         if walked.insert(key.clone()) {
             let edges = classic_edges(pkg, &canonical, root).into_iter();
-            requests.extend(edges.map(|(name, (range, key))| (name.to_string(), range, key)));
+            requests.extend(edges.map(|(name, (range, to))| Request {
+                asker: Some(key.clone()),
+                name: name.to_string(),
+                range,
+                key: to,
+            }));
         }
         entries.entry((key, resolved)).or_default().insert(pattern);
     }
@@ -1119,7 +1154,11 @@ pub fn write_classic(
             if !edges.is_empty() {
                 out.push_str(&format!("  {section}:\n"));
             }
-            for (name, (range, _)) in edges {
+            for (name, (range, to)) in edges {
+                let range = match exact.contains(&(key.clone(), name.to_string())) {
+                    true => canonical[&to].exact_range(),
+                    false => range,
+                };
                 let (name, range) = (classic_token(name), classic_token(&range));
                 out.push_str(&format!("    {name} {range}\n"));
             }

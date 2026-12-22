@@ -3717,9 +3717,10 @@ fn test_write_classic_gives_each_git_specifier_its_own_commit() {
     assert_eq!(entries, expected);
 }
 
-/// yarn answers one pattern with one version, the first asked for, and what only another
-/// version needs is left out. It links a project itself unless it is asked for by its
-/// path, and refuses a version that is none.
+/// yarn answers one pattern with one version, the first asked for. A package that got
+/// another one asks for that exactly. A project can't, and what only its version needs is
+/// left out. yarn links a project itself unless it is asked for by its path, and refuses
+/// a version that is none.
 #[test]
 fn test_write_classic_lists_what_yarn_looks_up() {
     let locked = |name: &str, version: &str| LockedPackage {
@@ -3738,6 +3739,7 @@ fn test_write_classic_lists_what_yarn_looks_up() {
         integrity: String::new(),
         git_hosted: false,
     });
+    let leaf_range = BTreeMap::from([("leaf".to_string(), "^1.0.0".to_string())]);
     let packages = [
         locked("dup", "1.1.0"),
         LockedPackage {
@@ -3750,9 +3752,20 @@ fn test_write_classic_lists_what_yarn_looks_up() {
             ..locked("alias", "1.0.0")
         },
         LockedPackage {
-            dependencies: BTreeMap::from([("alias".to_string(), "1.0.0".to_string())]),
+            dependencies: BTreeMap::from([
+                ("alias".to_string(), "1.0.0".to_string()),
+                ("leaf".to_string(), "1.0.0".to_string()),
+            ]),
+            declared_dependencies: leaf_range.clone(),
             ..locked("parent", "1.0.0")
         },
+        LockedPackage {
+            dependencies: BTreeMap::from([("leaf".to_string(), "1.1.0".to_string())]),
+            declared_dependencies: leaf_range,
+            ..locked("second", "1.0.0")
+        },
+        locked("leaf", "1.0.0"),
+        locked("leaf", "1.1.0"),
         LockedPackage {
             local_source: Some(archive),
             ..locked("archive", url)
@@ -3763,6 +3776,7 @@ fn test_write_classic_lists_what_yarn_looks_up() {
     let root = [
         ("dup", "1.1.0", "^1.0.0"),
         ("parent", "1.0.0", "^1.0.0"),
+        ("second", "1.0.0", "^1.0.0"),
         ("archive", url, url),
         ("by-path", "1.0.0", "file:packages/by-path"),
     ];
@@ -3801,10 +3815,22 @@ fn test_write_classic_lists_what_yarn_looks_up() {
 dup@^1.0.0:
   version "1.1.0"
 
+leaf@1.1.0:
+  version "1.1.0"
+
+leaf@^1.0.0:
+  version "1.0.0"
+
 parent@^1.0.0:
   version "1.0.0"
   dependencies:
     alias "npm:real@1.0.0"
+    leaf "^1.0.0"
+
+second@^1.0.0:
+  version "1.0.0"
+  dependencies:
+    leaf "1.1.0"
 "#;
     assert_eq!(entries, expected);
 }
