@@ -1372,6 +1372,7 @@ async fn run_global(args: UpdateArgs) -> miette::Result<Option<i32>> {
                 &layout.pkg_dir,
                 &info.aliases,
                 shim_opts,
+                &old_bins,
                 &mut Vec::new(),
             )?;
             let linked_set: std::collections::BTreeSet<&str> =
