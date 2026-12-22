@@ -37,7 +37,8 @@ enum Segment {
     Literal(String),
     /// Any name with this start and this end, such as `*.js`.
     Affixes(String, String),
-    Pattern(Vec<Token>),
+    /// Any other name with this start.
+    Pattern(String, Vec<Token>),
 }
 
 enum Token {
@@ -122,20 +123,36 @@ impl PathPattern {
     /// Whether this matches all of the names in a path. `dir/**` matches `dir`
     /// too if that is a directory.
     pub(super) fn is_match(&self, names: &[&str], is_dir: bool) -> bool {
-        let mut segments = &self.0[..];
-        let mut rest = Starts::at_end(names.len());
-        if !is_dir && let [before @ .., Segment::Globstar] = segments {
-            segments = before;
-            rest = rest.one_before(|_| true).or_any_before();
+        let fits = |segments: &[Segment], names: &[&str]| {
+            let mut pairs = segments.iter().zip(names);
+            segments.len() == names.len() && pairs.all(|(segment, name)| segment.matches(name))
+        };
+        let mut runs = self.0.split(|segment| matches!(segment, Segment::Globstar));
+        let (Some(first), Some(last)) = (runs.next(), runs.next_back()) else {
+            return fits(&self.0, names);
+        };
+        // What is before the first `**` matches the first names, and what is
+        // after the last one the last names. Each run in between is found from
+        // left to right, as early as possible.
+        let Some((start, rest)) = names.split_at_checked(first.len()) else {
+            return false;
+        };
+        let contents = usize::from(last.is_empty() && !is_dir);
+        let Some(end) = rest.len().checked_sub(last.len() + contents) else {
+            return false;
+        };
+        let (mut rest, end) = rest.split_at(end);
+        if !fits(first, start) || !fits(last, &end[contents..]) {
+            return false;
         }
-        let starts = segments
-            .iter()
-            .rev()
-            .fold(rest, |rest, segment| match segment {
-                Segment::Globstar => rest.or_any_before(),
-                segment => rest.one_before(|at| segment.matches(names[at])),
-            });
-        starts.0[0]
+        for run in runs.filter(|run| !run.is_empty()) {
+            let mut places = rest.windows(run.len());
+            let Some(at) = places.position(|names| fits(run, names)) else {
+                return false;
+            };
+            rest = &rest[at + run.len()..];
+        }
+        true
     }
 
     /// Whether this can match something in the directory with these names.
@@ -158,24 +175,23 @@ impl Segment {
             return Self::Globstar;
         }
         let text: Vec<char> = text.chars().collect();
-        let (tokens, _) = parse_tokens(&text, 0, 0).unwrap_or_default();
-        let literal = |tokens: &[Token]| {
-            let chars = tokens.iter().map(|token| match token {
+        let (mut tokens, _) = parse_tokens(&text, 0, 0).unwrap_or_default();
+        let chars = |tokens: &[Token]| {
+            let chars = tokens.iter().map_while(|token| match token {
                 Token::Char(c) => Some(*c),
                 _ => None,
             });
-            chars.collect::<Option<String>>()
+            chars.collect::<Vec<_>>()
         };
-        if let Some(name) = literal(&tokens) {
-            return Self::Literal(name);
-        }
-        let mut around_star = tokens.splitn(2, |token| matches!(token, Token::Star));
-        match (
-            around_star.next().and_then(literal),
-            around_star.next().and_then(literal),
-        ) {
-            (Some(start), Some(end)) => Self::Affixes(start, end),
-            _ => Self::Pattern(tokens),
+        let start = chars(&tokens);
+        let tokens = tokens.split_off(start.len());
+        let start = String::from_iter(start);
+        match &tokens[..] {
+            [] => Self::Literal(start),
+            [Token::Star, end @ ..] if chars(end).len() == end.len() => {
+                Self::Affixes(start, String::from_iter(chars(end)))
+            }
+            _ => Self::Pattern(start, tokens),
         }
     }
 
@@ -186,10 +202,10 @@ impl Segment {
             Self::Affixes(start, end) => name
                 .strip_prefix(start.as_str())
                 .is_some_and(|rest| rest.ends_with(end.as_str())),
-            Self::Pattern(tokens) => {
-                let name: Vec<char> = name.chars().collect();
-                starts(tokens, &name, Starts::at_end(name.len())).0[0]
-            }
+            Self::Pattern(start, tokens) => name.strip_prefix(start.as_str()).is_some_and(|rest| {
+                let rest: Vec<char> = rest.chars().collect();
+                starts(tokens, &rest, Starts::at_end(rest.len())).0[0]
+            }),
         }
     }
 }

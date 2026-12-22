@@ -406,7 +406,7 @@ pub(crate) fn rewrite_catalog_dependencies(
 /// `publishConfig.main` that moves the entry point must pack the new entry.
 pub(crate) fn build_archive_with_package_json(
     project_dir: &Path,
-    package_json: Option<Vec<u8>>,
+    mut package_json: Option<Vec<u8>>,
     purpose: Purpose,
 ) -> miette::Result<BuiltArchive> {
     let manifest = match &package_json {
@@ -428,12 +428,23 @@ pub(crate) fn build_archive_with_package_json(
         .ok_or_else(|| miette!("pack: package.json has no `version` field"))?
         .to_string();
 
-    let mut files = collect_files(project_dir, &manifest, purpose)?;
-    if let Some(package_json) = package_json
-        && let Some(file) = files.iter_mut().find(|f| f.rel == "package.json")
-    {
-        file.size = package_json.len() as u64;
-        file.data_override = Some(package_json);
+    let mut files = Vec::new();
+    for rel in collect_files(project_dir, &manifest, purpose)? {
+        let abs = project_dir.join(&rel);
+        let data_override = package_json.take_if(|_| rel == "package.json");
+        let size = match &data_override {
+            Some(data) => data.len() as u64,
+            None => std::fs::metadata(&abs)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("pack: stat {}", abs.display()))?
+                .len(),
+        };
+        files.push(PackedFile {
+            abs,
+            rel,
+            size,
+            data_override,
+        });
     }
     let filename = tarball_filename(&name, &version);
     let unpacked_size = files.iter().map(|f| f.size).sum();
@@ -461,14 +472,17 @@ pub(crate) fn collect_package_files(
     manifest: &PackageJson,
 ) -> miette::Result<Vec<(PathBuf, String)>> {
     let files = collect_files(project_dir, manifest, Purpose::Install)?;
-    Ok(files.into_iter().map(|f| (f.abs, f.rel)).collect())
+    let files = files.into_iter();
+    Ok(files.map(|rel| (project_dir.join(&rel), rel)).collect())
 }
 
+/// The paths of the files to pack, relative to the project dir and with forward
+/// slashes.
 fn collect_files(
     project_dir: &Path,
     manifest: &PackageJson,
     purpose: Purpose,
-) -> miette::Result<Vec<PackedFile>> {
+) -> miette::Result<BTreeSet<String>> {
     let mut keep = match manifest.extra.get("files").and_then(|f| f.as_array()) {
         Some(entries) => {
             let bundled = manifest
@@ -485,57 +499,20 @@ fn collect_files(
     // or ignore rules. Skip silently when missing.
     for always in always_included_files(project_dir, manifest) {
         if project_dir.join(&always).is_file() {
-            keep.insert(always);
+            keep.extend(contained_rel(project_dir, Path::new(&always)));
         }
     }
-
-    // `package.json` is mandatory.
-    if !keep.contains("package.json") && project_dir.join("package.json").is_file() {
-        keep.insert("package.json".to_string());
-    }
-
-    // One containment gate for every source above: `files` globs, the
-    // walker, and the forced entries (README/LICENSE, `main`, `browser`,
-    // `bin`), whose paths come straight from the manifest.
-    let root = canonical_root(project_dir)?;
-    let keep: BTreeSet<String> = keep
-        .iter()
-        .filter_map(|rel| contained_rel(project_dir, &root, Path::new(rel)))
-        .collect();
-
-    let mut out: Vec<PackedFile> = Vec::with_capacity(keep.len());
-    for rel in keep {
-        let abs = project_dir.join(&rel);
-        let size = std::fs::metadata(&abs)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("pack: stat {}", abs.display()))?
-            .len();
-        out.push(PackedFile {
-            abs,
-            rel,
-            size,
-            data_override: None,
-        });
-    }
-    out.sort_by(|a, b| a.rel.cmp(&b.rel));
-    Ok(out)
+    Ok(keep)
 }
 
-fn canonical_root(project_dir: &Path) -> miette::Result<PathBuf> {
-    project_dir
-        .canonicalize()
-        .into_diagnostic()
-        .wrap_err_with(|| format!("pack: resolve {}", project_dir.display()))
-}
-
-/// The forward-slash, package-relative form of `rel` when it may be packed:
-/// still inside the package after `.` / `..` are resolved lexically, and
-/// still inside it once symlinks are followed (`root` is the canonical
-/// package directory). `None` for an absolute path, a `..` escape, or a
-/// symlink out of the package — the paths npm-packlist, and so pnpm, skips
-/// without a warning. Packing one would put a file from outside the package
-/// into the published tarball.
-fn contained_rel(project_dir: &Path, root: &Path, rel: &Path) -> Option<String> {
+/// The forward-slash, package-relative form of `rel`, a path from the
+/// manifest, when it may be packed: still inside the package after `.` / `..`
+/// are resolved lexically, and still inside it once symlinks are followed.
+/// `None` for an absolute path, a `..` escape, or a symlink out of the
+/// package, the paths npm-packlist, and so pnpm, skips without a warning.
+/// Packing one would put a file from outside the package into the published
+/// tarball. [`Walk`] keeps to the package by itself.
+fn contained_rel(project_dir: &Path, rel: &Path) -> Option<String> {
     use std::path::Component;
     let mut parts = Vec::new();
     for component in rel.components() {
@@ -553,6 +530,7 @@ fn contained_rel(project_dir: &Path, root: &Path, rel: &Path) -> Option<String> 
         return None;
     }
     let resolved = project_dir.join(&rel).canonicalize().ok()?;
+    let root = project_dir.canonicalize().ok()?;
     resolved.starts_with(root).then(|| normalize_rel(&rel))
 }
 
@@ -605,7 +583,7 @@ fn files_field_selection(
         if entry.exclude {
             keep.retain(|rel| entry.names_below(rel).is_none());
         } else if !is_never_packed(&entry.path, bundled) {
-            keep.insert(entry.path);
+            keep.extend(contained_rel(project_dir, Path::new(&entry.path)));
         }
     }
     Ok(keep)
@@ -696,7 +674,10 @@ impl<'a> Walk<'a> {
         purpose: Purpose,
     ) -> miette::Result<BTreeSet<String>> {
         let mut walk = Self {
-            root: canonical_root(project_dir)?,
+            root: project_dir
+                .canonicalize()
+                .into_diagnostic()
+                .wrap_err_with(|| format!("pack: resolve {}", project_dir.display()))?,
             entries,
             bundled,
             purpose,
@@ -717,7 +698,10 @@ impl<'a> Walk<'a> {
             let entry = entry
                 .into_diagnostic()
                 .wrap_err_with(|| format!("failed to read {}", dir.display()))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+            // The rest goes by paths as strings, which this name can't be in.
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
             let rel = if rel_dir.is_empty() {
                 name.clone()
             } else {
@@ -733,11 +717,11 @@ impl<'a> Walk<'a> {
                 .file_type()
                 .into_diagnostic()
                 .wrap_err_with(|| format!("failed to stat {}", path.display()))?;
-            // A symlinked file stands for the one it points to, unless
-            // `contained_rel` finds that outside the package. As in pnpm, an
+            // A symlink that leads out of the package is skipped, whether to a
+            // file or to a directory, which can be the whole disk. Any other
+            // symlinked file stands for the one it points to. As in pnpm, an
             // install gets all of them. A published package only gets those
-            // that an entry matches itself. A symlinked directory outside the
-            // package isn't read at all: it can be the whole disk.
+            // that an entry matches itself.
             let is_symlink = file_type.is_symlink();
             if file_type.is_dir() || is_symlink && path.is_dir() {
                 if !self.reaches(&rel, is_symlink)
@@ -749,8 +733,11 @@ impl<'a> Walk<'a> {
                 self.ignores.enter(&path, &rel);
                 self.read(&path, &rel)?;
                 self.ignores.leave();
-            } else if path.is_file()
-                && (!is_symlink || self.purpose == Purpose::Install || self.matches(&rel))
+            } else if (file_type.is_file()
+                || is_symlink
+                    && (self.purpose == Purpose::Install || self.matches(&rel))
+                    && self.is_inside(&path)
+                    && path.is_file())
                 && self.ignores.keeps_file(&rel)
                 && (self.purpose == Purpose::Install || !self.ignores.leaves_out_directory_of(&rel))
             {
@@ -1003,7 +990,7 @@ mod tests {
         );
         let files = |purpose| {
             let files = collect_files(dir.path(), &PackageJson::default(), purpose).unwrap();
-            files.into_iter().map(|file| file.rel).collect::<Vec<_>>()
+            Vec::from_iter(files)
         };
 
         assert_eq!(files(Purpose::Publish), kept[..3]);
@@ -1256,12 +1243,8 @@ mod tests {
                 "bundleDependencies": ["dep", "@s/dep"],
             }))
             .unwrap();
-            let packed: Vec<_> = collect_files(dir.path(), &manifest, Purpose::Publish)
-                .unwrap()
-                .into_iter()
-                .map(|file| file.rel)
-                .collect();
-            assert_eq!(packed, expected, "files: {files:?}");
+            let packed = collect_files(dir.path(), &manifest, Purpose::Publish).unwrap();
+            assert!(packed.iter().eq(expected), "{files:?} packs {packed:?}");
         }
     }
 
