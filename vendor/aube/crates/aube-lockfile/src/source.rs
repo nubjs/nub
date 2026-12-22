@@ -220,9 +220,11 @@ impl LocalSource {
     ///
     /// A `file:` or `link:` source is named as pnpm names it (`dep@file:dep`),
     /// which is also how the lockfile hands it back. `BuildPolicy` normalizes
-    /// the keys it is configured with, so any spelling of the path matches.
+    /// the keys it is configured with, so any spelling of the path matches, and
+    /// a key that holds a login, which none of these does.
     pub fn source_approval_keys(&self, name: &str) -> Vec<String> {
         let specifier = self.pnpm_specifier();
+        let specifier = aube_util::url::without_login(&specifier);
         let mut keys = vec![format!("{name}@{specifier}")];
         if matches!(self, LocalSource::Git(_)) && !specifier.starts_with("git+") {
             keys.push(format!("{name}@git+{specifier}"));
@@ -240,6 +242,7 @@ impl LocalSource {
             LocalSource::RemoteTarball(t) => t.as_hosted_git_source()?.url,
             _ => return None,
         };
+        let url = aube_util::url::without_login(&url);
         Some(format!(
             "{name}@git+{}",
             url.strip_prefix("git+").unwrap_or(&url)

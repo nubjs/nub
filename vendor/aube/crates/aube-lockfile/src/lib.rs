@@ -853,9 +853,7 @@ impl LockedPackage {
     /// approved by their source identity as pnpm records it in
     /// lockfile keys / `allowBuilds` placeholders.
     pub fn source_approval_key(&self) -> Option<String> {
-        self.local_source
-            .as_ref()
-            .map(|source| format!("{}@{}", self.registry_name(), source.pnpm_specifier()))
+        self.source_approval_keys().into_iter().next()
     }
 
     /// Every exact-source approval key: [`Self::source_approval_key`] first,
@@ -1097,6 +1095,29 @@ mod locked_package_tests {
                 "pkg@git+https://github.com/acme/pkg.git#0123456789012345678901234567890123456789",
             ]
         );
+    }
+
+    #[test]
+    fn approval_keys_hold_no_login() {
+        let git = |login: &str| {
+            LocalSource::Git(GitSource {
+                url: format!("https://{login}github.com/acme/pkg.git"),
+                committish: None,
+                resolved: "0123456789012345678901234567890123456789".to_string(),
+                integrity: None,
+                subpath: None,
+            })
+        };
+        let keys = |source: LocalSource| {
+            let mut pkg = pkg();
+            pkg.local_source = Some(source);
+            (
+                pkg.source_approval_key(),
+                pkg.source_approval_keys(),
+                pkg.git_repository_approval_key(),
+            )
+        };
+        assert_eq!(keys(git("me:token@")), keys(git("")));
     }
 
     #[test]

@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+use std::ops::Range;
+
 /**
  * Redact bearer credentials from a URL before it lands in error
  * messages, trace logs, or diagnostic output.
@@ -15,29 +18,39 @@ pub fn redact_url(url: &str) -> String {
     redact_query_tokens(&after_userinfo)
 }
 
+/// An HTTP(S) `url` without the login in it, which says how to reach a resource
+/// and not which one it is. SSH's `git@` is part of the address and stays.
+pub fn without_login(url: &str) -> Cow<'_, str> {
+    let scheme = url.strip_prefix("git+").unwrap_or(url);
+    match userinfo(url) {
+        Some(login) if scheme.starts_with("https:") || scheme.starts_with("http:") => {
+            Cow::Owned(format!("{}{}", &url[..login.start], &url[login.end..]))
+        }
+        _ => Cow::Borrowed(url),
+    }
+}
+
 /**
  * Redact only the `user:password@` portion of `url`, if any.
- *
- * Handles both fully-qualified (`scheme://user:pw@host`) and
- * scheme-relative (`//user:pw@host`) inputs.
  */
 fn redact_userinfo(url: &str) -> String {
-    let after = if let Some(scheme_end) = url.find("://") {
-        scheme_end + 3
-    } else if url.starts_with("//") {
-        2
-    } else {
-        return url.to_string();
-    };
-    let tail = &url[after..];
-    let Some(at) = tail.find('@') else {
-        return url.to_string();
-    };
-    let slash = tail.find('/').unwrap_or(tail.len());
-    if at >= slash {
-        return url.to_string();
+    match userinfo(url) {
+        Some(login) => format!("{}***@{}", &url[..login.start], &url[login.end..]),
+        None => url.to_string(),
     }
-    format!("{}***@{}", &url[..after], &tail[at + 1..])
+}
+
+/// Where `url` holds its `user:password@`, the `@` included, in both the
+/// fully-qualified (`scheme://user:pw@host`) and scheme-relative
+/// (`//user:pw@host`) forms.
+fn userinfo(url: &str) -> Option<Range<usize>> {
+    let start = match url.find("://") {
+        Some(scheme_end) => scheme_end + 3,
+        None if url.starts_with("//") => 2,
+        None => return None,
+    };
+    let authority = url[start..].split(['/', '?', '#']).next()?;
+    Some(start..start + authority.rfind('@')? + 1)
 }
 
 /**
@@ -85,7 +98,25 @@ fn redact_query_tokens(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::redact_url;
+    use super::{redact_url, without_login};
+
+    #[test]
+    fn a_login_is_dropped_from_a_web_address_alone() {
+        for (url, without) in [
+            ("https://me:token@github.com/o/r", "https://github.com/o/r"),
+            (
+                "git+http://me:p@ss@git.acme.dev/r#v1",
+                "git+http://git.acme.dev/r#v1",
+            ),
+            ("https://github.com/o/r@v1", "https://github.com/o/r@v1"),
+            (
+                "git+ssh://git@github.com/o/r",
+                "git+ssh://git@github.com/o/r",
+            ),
+        ] {
+            assert_eq!(without_login(url), without);
+        }
+    }
 
     #[test]
     fn passthrough_when_no_userinfo() {

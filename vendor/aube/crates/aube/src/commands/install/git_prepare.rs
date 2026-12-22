@@ -267,8 +267,8 @@ pub(super) fn checkout_build_allowed(
     let name = manifest.name.as_deref().unwrap_or("");
     let source = local.specifier();
     let repository_key = local.git_repository_approval_key(name);
-    let decisions: Vec<_> = local
-        .source_approval_keys(name)
+    let source_keys = local.source_approval_keys(name);
+    let decisions: Vec<_> = source_keys
         .iter()
         .map(|key| {
             policy.decide_package_with_git_repository(
@@ -287,9 +287,8 @@ pub(super) fn checkout_build_allowed(
     }
     let version = manifest.version.as_deref().unwrap_or("");
     let field = aube_manifest::allow_scripts_field_name();
-    // A source URL can carry `user:pass@` credentials; keep them out of the
-    // terminal and CI logs.
-    let key = format!("{name}@{}", aube_util::url::redact_url(&source));
+    // The keys hold no login; a token in the URL's query stays out of CI logs.
+    let key = aube_util::url::redact_url(source_keys.first().unwrap_or(&source));
     let example = if field == aube_manifest::ROOT_ALLOW_SCRIPTS_KEY {
         format!(
             "Add the package to \"{field}\" in your project's package.json to allow it to run scripts. For example:\n\"{field}\": {{ \"{key}\": true }}"
