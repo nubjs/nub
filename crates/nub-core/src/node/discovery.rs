@@ -1998,8 +1998,12 @@ fn windows_exe(path: PathBuf) -> PathBuf {
 /// platform-correct per-user store the service account can actually write. A
 /// normal Windows user profile keeps the established `~/.cache/nub` so existing
 /// caches aren't orphaned; an explicit `XDG_CACHE_HOME` still wins everywhere.
+///
+/// Spelled as Node's `path.resolve` spells it. Paths below this one reach Node, which
+/// reads `--require=.cache/…` as a package and shortens a `..` in a URL before it looks
+/// for a symlink, and children that start in another directory.
 pub fn cache_dir() -> Option<PathBuf> {
-    cache_dir_with(
+    let root = cache_dir_with(
         |name| {
             let value = env::var_os(name).filter(|v| !v.is_empty());
             #[cfg(windows)]
@@ -2010,7 +2014,22 @@ pub fn cache_dir() -> Option<PathBuf> {
         },
         dirs_next::home_dir(),
         cfg!(windows),
-    )
+    )?;
+    resolve_like_node(&root).ok()
+}
+
+/// `path.resolve(path)`: absolute, with each `..` taking the name before it, whatever that
+/// name links to. Windows already drops them in the system call behind `absolute`.
+fn resolve_like_node(path: &Path) -> std::io::Result<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for part in std::path::absolute(path)?.components() {
+        if part == std::path::Component::ParentDir {
+            resolved.pop();
+        } else {
+            resolved.push(part);
+        }
+    }
+    Ok(resolved)
 }
 
 /// [`cache_dir`]'s rule with its inputs passed in. runtime/cache-root.cjs is its
@@ -2771,6 +2790,29 @@ mod tests {
                 }
             });
             assert_eq!(root.as_deref(), case["root"].as_str(), "{case}");
+        }
+    }
+
+    /// What the root is resolved against is the host's, so each platform checks its own.
+    #[test]
+    fn a_relative_cache_root_resolves_as_the_shared_vectors_say() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("cache_root_vectors.json")).unwrap();
+        let cwd = env::current_dir().unwrap();
+        let cwd = cwd.to_str().unwrap();
+        let platform = if cfg!(windows) { "win32" } else { "posix" };
+        for case in vectors["resolved"].as_array().unwrap() {
+            if case["platform"] != platform {
+                continue;
+            }
+            // `{drive}` is `C:`; only the Windows cases name it.
+            let fill = |key: &str| {
+                let text = case[key].as_str().unwrap();
+                text.replace("{cwd}", cwd).replace("{drive}", &cwd[..2])
+            };
+            let var = |name: &str| (name == "XDG_CACHE_HOME").then(|| fill(name).into());
+            let root = resolve_like_node(&cache_dir_with(var, None, cfg!(windows)).unwrap());
+            assert_eq!(root.unwrap(), Path::new(&fill("root")), "{case}");
         }
     }
 

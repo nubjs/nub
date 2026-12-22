@@ -261,8 +261,19 @@ pub fn xdg_data_home() -> Option<PathBuf> {
     non_empty_path_var("XDG_DATA_HOME")
 }
 
+/// Every reader of the variable goes through here, so that they and nub-core's
+/// `cache_dir()` name one directory, whatever the value: relative, with `..` in it, or
+/// ending in a space.
 pub fn xdg_cache_home() -> Option<PathBuf> {
-    non_empty_path_var("XDG_CACHE_HOME")
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|path| !path.is_empty())
+        .map(|path| resolve_against_cwd(path.into()))
+}
+
+/// `path.resolve(path)`: absolute, with each `..` taking the name before it, whatever
+/// that name links to.
+fn resolve_against_cwd(path: PathBuf) -> PathBuf {
+    crate::path::normalize_lexical(&std::path::absolute(&path).unwrap_or(path))
 }
 
 /// Read `%LOCALAPPDATA%` (the Windows per-user, machine-local app-data
@@ -439,6 +450,29 @@ mod pnpm_config_dir_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// nub-core's `cache_dir()` and `runtime/cache-root.cjs` read the same list.
+    #[test]
+    fn a_relative_cache_home_resolves_as_the_shared_vectors_say() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../crates/nub-core/src/node/cache_root_vectors.json"
+        ))
+        .unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let cwd = cwd.to_str().unwrap();
+        let platform = if cfg!(windows) { "win32" } else { "posix" };
+        for case in vectors["resolved"].as_array().unwrap() {
+            if case["platform"] != platform {
+                continue;
+            }
+            let fill = |key: &str| {
+                let text = case[key].as_str().unwrap();
+                text.replace("{cwd}", cwd).replace("{drive}", &cwd[..2])
+            };
+            let root = resolve_against_cwd(fill("XDG_CACHE_HOME").into()).join("nub");
+            assert_eq!(root, PathBuf::from(fill("root")), "{case}");
+        }
+    }
 
     /// Under the default (AUBE) profile — `env_prefix = Some("AUBE")` — every
     /// settings env alias aube's table declares is honored: the branded

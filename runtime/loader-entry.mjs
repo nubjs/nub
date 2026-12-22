@@ -27,3 +27,4 @@ const loaderArm = createRequire(import.meta.url)("./loader-arm.cjs");
 export function arm(options) {
   loaderArm.arm(core, options);
 }
+//# sourceURL=nub-runtime/loader-entry.mjs

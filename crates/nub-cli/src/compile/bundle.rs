@@ -692,9 +692,7 @@ fn bundle_inner(
     // computed import anywhere else in the runtime must still fail the build, so
     // that whoever adds it decides what a compiled artifact should do rather than
     // having it absorbed silently here. Do NOT widen this to the runtime directory.
-    // Note the env var IS reachable in an artifact — `__NUB_RUNTIME_CONFIG` is
-    // inherited, not cleared by the launcher — so deadness rests on the missing
-    // caller, not on the chain being unset.
+    // Deadness rests on that missing caller, not on the chain being unset.
     let runtime_dir = compile_runtime_dir().ok();
     let sites: Vec<DynamicSite> = scan
         .take()
