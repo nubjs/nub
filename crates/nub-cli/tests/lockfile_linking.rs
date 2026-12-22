@@ -3524,6 +3524,17 @@ fn unlink_undoes_only_the_filtered_projects_links() {
             "the install linked {own} from the store at the workspace root"
         );
     }
+    // Left from before the projects shared one, when `b` was somewhere else.
+    let old = "\
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      b:
+        specifier: link:../old
+        version: link:../old
+";
+    project.write("packages/a/nub.lock", old);
     project.nub(&["-r", "unlink", "b"]);
     assert!(link(&a, "b").exists(), "the install linked b into a");
     for installed in ["only-a", "b"] {
