@@ -67,11 +67,17 @@ fn project(name: &str) -> PathBuf {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     };
+    // Each program as a script run by `node`, and by a nub inside the first.
+    let scripts: Vec<String> = ["server", "idle", "prompt", "release"]
+        .iter()
+        .map(|p| format!(r#""{p}":"node {p}.js","{p}-nub":"./nub {p}.js""#))
+        .collect();
     write(
         "package.json",
-        r#"{"name":"app","version":"1.0.0","workspaces":["packages/*"],"scripts":{
-            "server":"node server.js","prompt":"node prompt.js","release":"node release.js",
-            "idle":"node idle.js"}}"#,
+        &format!(
+            r#"{{"name":"app","version":"1.0.0","workspaces":["packages/*"],"scripts":{{{}}}}}"#,
+            scripts.join(",")
+        ),
     );
     for (package, after) in [("left", ""), ("right", r#","dependencies":{"left":"*"}"#)] {
         write(
@@ -106,12 +112,15 @@ fn project(name: &str) -> PathBuf {
     dir
 }
 
+const NUB_IN_NUB: &str = "nub run of nub <file>";
+
 /// Every way nub starts a program, as typed to run `program` in a [`project`].
-fn launches(program: &str) -> [(&'static str, String); 8] {
+fn launches(program: &str) -> [(&'static str, String); 9] {
     [
         ("node", format!("node {program}.js")),
         ("nub <file>", format!("./nub {program}.js")),
         ("nub run", format!("./nub run {program}")),
+        (NUB_IN_NUB, format!("./nub run {program}-nub")),
         ("nub exec", format!("./nub exec {program}")),
         ("nub exec, a Node bin", format!("./nub exec {program}-js")),
         ("nubx", format!("./nubx {program}")),
@@ -363,6 +372,11 @@ fn the_terminal_goes_to_whichever_program_reads_it() {
 fn a_tool_the_program_runs_is_in_the_foreground() {
     let dir = project("tool");
     each_launch("release", |how, command, _| {
+        // The inner nub shares its group with the script's shell where that shell stays
+        // (dash), so the terminal waits for the tool to read from it.
+        if how == NUB_IN_NUB {
+            return;
+        }
         let mut terminal = Terminal::open(&dir);
         terminal.press(&format!("{command}\n"));
         assert!(terminal.shows("tool:"), "{how}: {}", terminal.screen());
