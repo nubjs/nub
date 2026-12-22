@@ -5590,6 +5590,11 @@ fn a_pnpm_lockfile_names_local_packages_and_peers_as_pnpm_does() {
             dependencies: &["plugin@1.0.0"],
             ..Default::default()
         },
+        Package {
+            spec: "bundler-plugin@1.0.0",
+            peers: &["bundler@1.0.0"],
+            ..Default::default()
+        },
     ]);
     let project = registry.project();
     std::fs::create_dir_all(project.dir.join("packages/database")).unwrap();
@@ -5598,8 +5603,9 @@ fn a_pnpm_lockfile_names_local_packages_and_peers_as_pnpm_does() {
         r#"{"name":"@acme/database","version":"1.0.0"}"#,
     );
     project.write("packages/database/index.js", "module.exports = 'db'");
-    let mut dependencies = ranges(&["core@1.0.0", "preset@1.0.0"]);
+    let mut dependencies = ranges(&["core@1.0.0", "preset@1.0.0", "bundler-plugin@1.0.0"]);
     dependencies.insert("db".to_string(), json!("file:./packages/database"));
+    dependencies.insert("bundler".to_string(), json!("npm:core@1.0.0"));
     let manifest = json!({
         "name": "app", "version": "1.0.0", "private": true, "packageManager": "pnpm@11.29.1",
         "dependencies": dependencies,
@@ -5612,6 +5618,7 @@ fn a_pnpm_lockfile_names_local_packages_and_peers_as_pnpm_does() {
         "        version: '@acme/database@file:packages/database'\n",
         "  '@acme/database@file:packages/database':\n    resolution:",
         "  preset@1.0.0(core@1.0.0):\n    dependencies:\n      plugin: 1.0.0(core@1.0.0)\n    transitivePeerDependencies:\n      - core\n",
+        "  bundler-plugin@1.0.0(core@1.0.0):\n    dependencies:\n      bundler: core@1.0.0\n",
     ] {
         assert!(lockfile.contains(part), "lacks {part}\n{lockfile}");
     }

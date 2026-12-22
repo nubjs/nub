@@ -2284,13 +2284,21 @@ fn propagate_peer_suffixes_to_ancestors(
             // with `eslint-plugin-import`, all show it bare. The cycle is over
             // contextualized keys: two contexts of one `name@version` on an
             // acyclic chain both expand.
-            if on_cycle.contains(provider) {
-                return format!("({})", canonical_tail(provider));
-            }
-            format!(
-                "({})",
+            let peer_key = if on_cycle.contains(provider) {
+                canonical_tail(provider).to_string()
+            } else {
                 propagated_key(provider, graph, segments_of, options, on_cycle, memo)
-            )
+            };
+            // pnpm names the package, not the alias it is installed under. The
+            // writer finds a local one by that alias.
+            let renamed = graph.packages.get(provider).and_then(|peer| {
+                let name = peer.alias_of.as_ref()?;
+                let version = peer_key.strip_prefix(&peer.name)?;
+                peer.local_source
+                    .is_none()
+                    .then(|| format!("({name}{version})"))
+            });
+            renamed.unwrap_or_else(|| format!("({peer_key})"))
         }));
         let effective_suffix = effective_peer_suffix(&suffix, options.peers_suffix_max_length);
         let new_key = format!("{canonical}{effective_suffix}");
