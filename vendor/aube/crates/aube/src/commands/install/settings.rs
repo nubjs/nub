@@ -1382,14 +1382,26 @@ pub(crate) fn configure_resolver(
 /// mismatches by default, matching bun/npm/yarn. Peers that match one
 /// of the `PeerDependencyRules` escape hatches (`ignoreMissing`,
 /// `allowAny`, `allowedVersions`) are filtered out before the check,
-/// same as pnpm.
+/// same as pnpm. So is a git or tarball package whose version a graph
+/// `from_lockfile` lacks, as one from Nub's own lockfile does.
 pub(super) fn check_unmet_peers(
     graph: &aube_lockfile::LockfileGraph,
+    from_lockfile: bool,
     rules: &PeerDependencyRules,
 ) -> miette::Result<()> {
+    let has_version = |u: &aube_resolver::UnmetPeer| {
+        let from = graph.packages.get(&u.from_dep_path);
+        from.and_then(|pkg| pkg.dependencies.get(&u.peer_name))
+            .and_then(|tail| graph.edge_target(&u.peer_name, tail))
+            .and_then(|key| graph.packages.get(&key))
+            .is_none_or(|pkg| {
+                pkg.local_source.is_none()
+                    || pkg.version != "0.0.0" && node_semver::Version::parse(&pkg.version).is_ok()
+            })
+    };
     let unmet: Vec<_> = aube_resolver::detect_unmet_peers(graph)
         .into_iter()
-        .filter(|u| !rules.silences(u))
+        .filter(|u| !rules.silences(u) && (!from_lockfile || has_version(u)))
         .collect();
     if unmet.is_empty() {
         return Ok(());

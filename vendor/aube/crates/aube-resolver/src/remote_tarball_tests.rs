@@ -346,15 +346,16 @@ async fn a_peer_the_parent_takes_from_a_url_is_provided() {
     assert!(!below("right", "needs-a", "peer-a"));
     assert!(!below("right", "also-needs-a", "peer-a"));
 
-    // Nub's lockfile leaves the version of such a package out.
     assert_eq!(crate::detect_unmet_peers(&graph), []);
     let mut graph = graph;
     for pkg in graph.packages.values_mut() {
-        if pkg.local_source.is_some() {
-            pkg.version = "0.0.0".to_string();
+        if pkg.name == "peer-u" {
+            pkg.version = "2.0.0".to_string();
         }
     }
-    assert_eq!(crate::detect_unmet_peers(&graph), []);
+    let unmet = crate::detect_unmet_peers(&graph);
+    let found: Vec<_> = unmet.iter().map(|peer| peer.found.as_deref()).collect();
+    assert_eq!(found, [Some("2.0.0")]);
     fx.server.abort();
 }
 

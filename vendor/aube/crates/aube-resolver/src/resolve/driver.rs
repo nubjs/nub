@@ -3636,7 +3636,12 @@ impl<'a> ResolveDriver<'a> {
             edge.and_then(|tail| self.resolved.get(&format!("{}@{tail}", task.name)))
                 .is_some_and(|provider| provider.local_source.is_some())
         };
-        if !self.resolved.values().any(from_a_source) {
+        let prefix = format!("{}@", task.name);
+        let copies = self.resolved.range(prefix.clone()..);
+        if !copies
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .any(|(_, pkg)| pkg.local_source.is_some())
+        {
             return false;
         }
         let mut dependents: FxHashMap<String, Vec<&str>> = FxHashMap::default();

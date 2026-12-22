@@ -81,11 +81,7 @@ pub fn detect_unmet_peers(graph: &LockfileGraph) -> Vec<UnmetPeer> {
             }
 
             let found_tail = pkg.dependencies.get(peer_name);
-            let found_version = match found_tail.map(|t| peer_provider(graph, peer_name, t)) {
-                // Nothing says that a version the lockfile leaves out is wrong.
-                Some(provider) if provider.version.is_none() => continue,
-                found => found.and_then(|provider| provider.version),
-            };
+            let found_version = found_tail.map(|t| peer_provider(graph, peer_name, t).version);
 
             let satisfied = match &found_version {
                 Some(v) => version_satisfies(v, declared_range),
@@ -1446,9 +1442,8 @@ fn canonical_tail(s: &str) -> &str {
 struct PeerProvider {
     /// Tail used to find and link the package in the graph.
     target_tail: String,
-    /// The version, for semver checks. `None` for a git or tarball package read
-    /// from a lockfile that records none, as Nub's own does.
-    version: Option<String>,
+    /// The version, for semver checks.
+    version: String,
     /// Tail used to find a peer cycle.
     context_tail: String,
     /// What the consumer's peer suffix names.
@@ -1472,13 +1467,8 @@ fn peer_provider(graph: &LockfileGraph, name: &str, target_tail: &str) -> PeerPr
             .and_then(|key| graph.packages.get(&key))
             .filter(|pkg| pkg.local_source.is_some());
     let local = from_a_source.filter(|pkg| !is_fetched_by_url(pkg));
-    let version = match from_a_source {
-        Some(pkg) if is_fetched_by_url(pkg) => Some(pkg.version.as_str())
-            .filter(|v| *v != "0.0.0" && node_semver::Version::parse(v).is_ok()),
-        Some(pkg) => Some(pkg.version.as_str()),
-        // The tail may carry a nested peer suffix on fixed-point iterations 2+.
-        None => Some(canonical_tail(target_tail)),
-    };
+    // The tail may carry a nested peer suffix on fixed-point iterations 2+.
+    let version = from_a_source.map_or(canonical_tail(target_tail), |pkg| &pkg.version);
     let context_tail = local
         .map(|pkg| pkg.version.clone())
         .unwrap_or_else(|| target_tail.to_string());
@@ -1488,7 +1478,7 @@ fn peer_provider(graph: &LockfileGraph, name: &str, target_tail: &str) -> PeerPr
     };
     PeerProvider {
         target_tail: target_tail.to_string(),
-        version: version.map(str::to_string),
+        version: version.to_string(),
         context_tail,
         suffix_tail,
     }
@@ -2630,8 +2620,7 @@ fn visit_peer_context<'g>(
     let mut peer_context: Vec<(String, PeerProvider)> = Vec::new();
     for (peer_name, declared_range) in &pkg.peer_dependencies {
         let satisfies_declared = |provider: &PeerProvider| -> bool {
-            let version = provider.version.as_deref();
-            version.is_some_and(|version| version_satisfies(version, declared_range))
+            version_satisfies(&provider.version, declared_range)
         };
 
         let from_ancestor = ancestor_scope

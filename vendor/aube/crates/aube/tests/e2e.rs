@@ -2282,7 +2282,7 @@ fn a_git_package_under_another_is_found_and_stays_linked() {
     ));
     sbx.write_file(
         ".npmrc",
-        "enableGlobalVirtualStore=true\nhoist=false\nblockExoticSubdeps=false\n",
+        "enableGlobalVirtualStore=true\nhoist=false\nblockExoticSubdeps=false\nstrictPeerDependencies=true\n",
     );
     sbx.write_file(
         "extra/package.json",
