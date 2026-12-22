@@ -4633,10 +4633,21 @@ impl TsconfigGate {
                 Self::Deferred
             };
         };
-        let joined = cwd.join(&args[at]);
-        let real = std::fs::canonicalize(&joined)
-            .map(|p| PathBuf::from(strip_windows_verbatim_prefix(&p.to_string_lossy())))
-            .unwrap_or_else(|_| joined.clone());
+        let real_path = |path: &Path| {
+            std::fs::canonicalize(path)
+                .map(|p| PathBuf::from(strip_windows_verbatim_prefix(&p.to_string_lossy())))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
+        let mut joined = cwd.join(&args[at]);
+        let mut real = real_path(&joined);
+        // `nub .` runs the directory's `main`, which may sit under a config of its own.
+        let package = std::fs::read(real.join("package.json")).unwrap_or_default();
+        if let Ok(package) = serde_json::from_slice::<serde_json::Value>(&package)
+            && let Some(main) = package["main"].as_str()
+        {
+            real = real_path(&real.join(main));
+            joined.push(main);
+        }
         if real.components().any(|c| c.as_os_str() == "node_modules") {
             return Self::Deferred;
         }
@@ -4649,7 +4660,7 @@ impl TsconfigGate {
             "--preserve-symlinks-main",
         );
         let entry = if preserve_main { joined } else { real };
-        // `nub .` runs the directory's own `main` or index.
+        // Still a directory when its index is what runs.
         if entry.is_dir() {
             return Self::Entry(entry);
         }

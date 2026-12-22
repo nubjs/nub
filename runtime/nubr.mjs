@@ -264,7 +264,8 @@ const VALUE_OPTIONS = new Set([
   "--heapsnapshot-near-heap-limit", "--heapsnapshot-signal", "--icu-data-dir", "--import",
   "--input-type", "--inspect-port", "--inspect-publish-uid", "--loader", "--localstorage-file",
   "--max-http-header-size", "--max-old-space-size-percentage",
-  "--network-family-autoselection-attempt-timeout", "--openssl-config", "--policy-integrity",
+  "--network-family-autoselection-attempt-timeout", "--no-print", "--openssl-config",
+  "--policy-integrity",
   "--print", "--process-timeout", "--redirect-warnings", "--report-dir", "--report-directory",
   "--report-filename",
   "--report-signal", "--require", "--run", "--secure-heap", "--secure-heap-min",
@@ -297,7 +298,10 @@ function childSafeModes(argv) {
       out[at] = arg.replace("--watch_path", "--watch-path");
     }
     const next = argv[at + 1];
-    const takesValue = !arg.includes("=") && VALUE_OPTIONS.has(nodeOptions.optionName(arg));
+    const name = nodeOptions.optionName(arg);
+    // `--print` is a boolean, so a `=value` of its own fills nothing: the code follows.
+    const takesValue =
+      VALUE_OPTIONS.has(name) && (!arg.includes("=") || name === "--print" || name === "--no-print");
     at += takesValue && next !== undefined && !next.startsWith("-") ? 2 : 1;
   }
   return out;

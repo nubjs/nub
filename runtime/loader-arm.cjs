@@ -113,28 +113,39 @@ function governedDir(core) {
   const entry = entryPath();
   if (entry === null) return optionEnabled(startupArgs(), "--test", false) ? process.cwd() : null;
   if (core.isDependency(pathToFileURL(entry).href)) return null;
-  // `node .` runs the directory's own `main` or index.
+  // Still a directory when its index is what runs.
   const isDirectory = require("node:fs").statSync(entry, { throwIfNoEntry: false })?.isDirectory();
   return isDirectory ? entry : dirname(entry);
 }
 
-// The file entry as the transform will see it: Node has already resolved
-// `argv[1]`, and follows a symlink to it unless `--preserve-symlinks-main` is set.
-// Null when Node runs no file: stdin, and an eval string without `-i`, where
-// `argv[1]` is an argument handed to the code. That is Node's own dispatch
-// (`has_eval_string && !force_repl`), which it mirrors onto `process._eval` and
-// `process._forceRepl` before any preload runs; `-p -- file` sets no eval string
-// and `-i -e code file` forces the REPL, and both run the file. Were those
-// properties ever gone, the check would run and refuse rather than skip.
+// The file entry as the transform will see it: Node follows a symlink to it unless
+// `--preserve-symlinks-main` is set, and runs a directory's package.json `main`, which
+// may sit under a config of its own. Resolved here because the test runner's own
+// process leaves `argv[1]` the way it was typed. Null when Node runs no file:
+// stdin, and an eval string without `-i`, where `argv[1]` is an argument handed to the
+// code. That is Node's own dispatch (`has_eval_string && !force_repl`), which it mirrors
+// onto `process._eval` and `process._forceRepl` before any preload runs; `-p -- file`
+// sets no eval string and `-i -e code file` forces the REPL, and both run the file. Were
+// those properties ever gone, the check would run and refuse rather than skip.
 function entryPath() {
   if (typeof process._eval === "string" && !process._forceRepl) return null;
   const main = process.argv[1];
-  if (typeof main !== "string" || main === "-" || !isAbsolute(main)) return null;
-  if (optionEnabled(startupArgs(), "--preserve-symlinks-main", false)) return main;
+  if (!main || main === "-") return null;
+  const fs = require("node:fs");
+  const preserve = optionEnabled(startupArgs(), "--preserve-symlinks-main", false);
+  const real = (path) => {
+    try {
+      return preserve ? path : fs.realpathSync(path);
+    } catch {
+      return path;
+    }
+  };
+  const entry = real(resolvePath(main));
   try {
-    return require("node:fs").realpathSync(main);
+    const pkg = JSON.parse(fs.readFileSync(join(entry, "package.json"), "utf8"));
+    return real(resolvePath(entry, pkg.main));
   } catch {
-    return main;
+    return entry;
   }
 }
 

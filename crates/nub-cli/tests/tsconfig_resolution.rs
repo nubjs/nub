@@ -382,6 +382,16 @@ impl FreshClone {
         );
         // Not `.ts`: only a Node that strips types looks for those by itself.
         write(root, "clone/a.test.mjs", "console.log('test-ran');\n");
+        // A member whose config reads, and whose `main` sits under one that does not.
+        write(root, "clone/app/tsconfig.json", "{}");
+        write(root, "clone/app/check.mjs", "console.log('check-ran');\n");
+        write(root, "clone/app/package.json", r#"{"main":"deep/main.ts"}"#);
+        write(root, "clone/app/deep/main.ts", "console.log('deep-ran');\n");
+        write(
+            root,
+            "clone/app/deep/tsconfig.json",
+            &format!(r#"{{"extends":"{MISSING_TARGET}"}}"#),
+        );
         let tool = "#!/usr/bin/env node\nconsole.log('tool-ran');\n";
         write(root, "clone/node_modules/tool/cli.js", tool);
         write(root, "opt/pm/cli.js", tool);
@@ -396,7 +406,7 @@ impl FreshClone {
             "clone/node_modules/pm/cli.js",
             r#"const { spawnSync } = require("node:child_process");
 const [npm_lifecycle_event, file] = process.argv.slice(2);
-const preload = process.execArgv.filter((arg) => arg.startsWith("--import="));
+const preload = process.execArgv.filter((arg) => /^--(import|require)=/.test(arg));
 const env = { ...process.env, npm_lifecycle_event };
 process.exit(spawnSync("node", [...preload, file], { env, stdio: "inherit" }).status);
 "#,
@@ -433,16 +443,22 @@ process.exit(spawnSync("node", args, { cwd, stdio: "inherit" }).status);
         )
     }
 
-    /// `node --import <the standalone loader> <args>` in the clone.
-    #[cfg(unix)]
-    fn loader(&self, args: &[&str]) -> Output {
-        loader(
-            None,
-            "loader-register.mjs",
-            &self.dir.path().join("clone"),
-            &self.dir.path().join("cache"),
-            args,
-        )
+    /// `args` to Node in the clone by every route that augments it: the CLI, its `node`
+    /// shim, and the standalone loader's two preloads. Only the `--require` one runs in
+    /// the test runner's own process.
+    fn every_way(&self, args: &[&str]) -> Vec<(String, Output)> {
+        let mut outputs = vec![
+            (format!("nub {args:?}"), self.nub(args)),
+            (format!("node {args:?}, the shim"), self.step(args)),
+        ];
+        #[cfg(unix)]
+        for preload in ["loader-register.mjs", "loader-register.cjs"] {
+            let cwd = self.dir.path().join("clone");
+            let cache = self.dir.path().join("cache");
+            let out = loader(None, preload, &cwd, &cache, args);
+            outputs.push((format!("node {args:?}, {preload}"), out));
+        }
+        outputs
     }
 }
 
@@ -464,21 +480,30 @@ fn a_tsconfig_that_cannot_be_read_stops_no_run_that_starts_no_project_file() {
         (&["-p", "1 + 1"], "2"),
         // What follows the code is its argument, not a file to run.
         (&["-e", "console.log(process.argv.length)", "main.ts"], "2"),
-        (&["--print", "'x'", "main.ts"], "x"),
+        (&["--print=1", "'x'", "main.ts"], "x"),
     ];
     for (args, want) in node_runs {
-        ran(&format!("nub {args:?}"), clone.nub(args), want);
-        ran(&format!("node {args:?}, the shim"), clone.step(args), want);
-        #[cfg(unix)]
-        ran(
-            &format!("node {args:?}, the loader"),
-            clone.loader(args),
-            want,
-        );
+        for (what, out) in clone.every_way(args) {
+            ran(&what, out, want);
+        }
     }
     let version = clone.step(&["--version"]);
     assert!(stdout(&version, "node --version, the shim").starts_with('v'));
     ran("nub run echo", clone.nub(&["run", "echo"]), "script-ran");
+}
+
+/// Nor does it stop a project file whose own config reads, named to the test runner or not.
+#[test]
+fn a_project_file_answers_to_its_own_tsconfig() {
+    let clone = FreshClone::new();
+    let runs: [&[&str]; 2] = [&["app/check.mjs"], &["--test", "app/check.mjs"]];
+    for args in runs {
+        for (what, out) in clone.every_way(args) {
+            assert!(stdout(&out, &what).contains("check-ran"), "{what}: {out:?}");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains("tsconfig"), "{what}: {stderr}");
+        }
+    }
 }
 
 /// The other side: a run that does start a project file, or the test runner over them,
@@ -498,17 +523,17 @@ fn a_tsconfig_that_cannot_be_read_stops_every_run_of_a_project_file() {
             "{what}: {output}"
         );
     };
-    let node_runs: [&[&str]; 4] = [
+    let node_runs: [&[&str]; 5] = [
         &["main.ts"],
         &["."],
+        &["./app"],
         &["--test"],
         &["-i", "-e", "0", "main.ts"],
     ];
     for args in node_runs {
-        stopped(&format!("nub {args:?}"), clone.nub(args));
-        stopped(&format!("node {args:?}, the shim"), clone.step(args));
-        #[cfg(unix)]
-        stopped(&format!("node {args:?}, the loader"), clone.loader(args));
+        for (what, out) in clone.every_way(args) {
+            stopped(&what, out);
+        }
     }
     stopped("nub watch main.ts", clone.nub(&["watch", "main.ts"]));
     stopped("nub run start", clone.nub(&["run", "start"]));
@@ -534,16 +559,10 @@ fn an_install_script_runs_before_the_tsconfig_can_be_read() {
         "prepare",
         "postprepare",
     ] {
-        let args = ["node_modules/pm/cli.js", stage, "main.ts"];
-        let outputs = [
-            ("the shim", clone.step(&args)),
-            #[cfg(unix)]
-            ("the loader", clone.loader(&args)),
-        ];
-        for (what, out) in outputs {
+        for (what, out) in clone.every_way(&["node_modules/pm/cli.js", stage, "main.ts"]) {
             let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-            assert_eq!(stdout(&out, &format!("{stage}, {what}")), "main-ran");
-            assert!(stderr.contains(MISSING_TARGET), "{stage}, {what}: {stderr}");
+            assert_eq!(stdout(&out, &what), "main-ran");
+            assert!(stderr.contains(MISSING_TARGET), "{what}: {stderr}");
         }
     }
 }
@@ -552,16 +571,9 @@ fn an_install_script_runs_before_the_tsconfig_can_be_read() {
 #[test]
 fn a_tool_that_loads_a_project_file_reports_the_tsconfig_it_cannot_read() {
     let clone = FreshClone::new();
-    let args = ["node_modules/tool/load.js"];
-    let outputs = [
-        ("nub", clone.nub(&args)),
-        ("the shim", clone.step(&args)),
-        #[cfg(unix)]
-        ("the loader", clone.loader(&args)),
-    ];
-    for (what, out) in outputs {
+    for (what, out) in clone.every_way(&["node_modules/tool/load.js"]) {
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert_eq!(stdout(&out, what), "main-ran");
+        assert_eq!(stdout(&out, &what), "main-ran");
         assert_eq!(
             stderr.matches(MISSING_TARGET).count(),
             1,
