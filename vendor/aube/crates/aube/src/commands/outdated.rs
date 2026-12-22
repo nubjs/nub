@@ -14,6 +14,7 @@
 //!
 //! Pure read: no state changes, no `node_modules/` writes, no project lock.
 
+use super::package_query::NamePatterns;
 use super::{DepFilter, make_client, packument_cache_dir, packument_full_cache_dir};
 use aube_lockfile::{DepType, DirectDep, dep_type_label};
 use aube_registry::Packument;
@@ -40,8 +41,8 @@ Examples:
     lodash (dependencies): ^4.17.20
     typescript (devDependencies): ^5.3.0
 
-  # Filter by prefix
-  $ aube outdated '@babel/*'
+  # Check some packages, by name or glob
+  $ aube outdated zod '@babel/*'
 
   # Machine-readable (pnpm-compatible shape)
   $ aube outdated --json
@@ -60,8 +61,8 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct OutdatedArgs {
-    /// Optional package name (prefix match) to filter the report
-    pub pattern: Option<String>,
+    /// Check only these packages (`react`, `@babel/*`)
+    pub packages: Vec<String>,
 
     /// Show only devDependencies
     #[usage(short = 'D', long, conflicts = "--prod")]
@@ -341,6 +342,8 @@ async fn run_filtered(
         }
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
     };
+    let manifests = matched.iter().map(|pkg| &pkg.manifest);
+    require_matches(&args, manifests.flat_map(|it| declared_names(it, &args)))?;
     let mut any_drift = false;
     let mut printed_table = false;
     let root_files = super::FileSources::load(&root);
@@ -421,19 +424,20 @@ async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
         return Ok(None);
     }
 
+    require_matches(
+        &args,
+        packages
+            .iter()
+            .flat_map(|info| info.aliases.iter().map(String::as_str)),
+    )?;
+    let patterns = NamePatterns::new(&args.packages);
     let mut rows = Vec::new();
     let mut matched_any = false;
     let mut matched_install = false;
     let mut parsed_install = false;
     let mut skipped_lockfile = false;
     for info in packages {
-        let matched_aliases: Option<Vec<&str>> = args.pattern.as_deref().map(|pattern| {
-            info.aliases
-                .iter()
-                .filter_map(|alias| alias.starts_with(pattern).then_some(alias.as_str()))
-                .collect()
-        });
-        if matched_aliases.as_ref().is_some_and(Vec::is_empty) {
+        if !args.packages.is_empty() && !info.aliases.iter().any(|name| patterns.matches(name)) {
             continue;
         }
         matched_install = true;
@@ -460,26 +464,12 @@ async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
             }
         };
         parsed_install = true;
-        let mut collect_args = args.clone_for_fanout();
-        collect_args.pattern = None;
-        let selected_roots;
-        let roots = if let Some(aliases) = matched_aliases {
-            selected_roots = graph
-                .root_deps()
-                .iter()
-                .filter(|dep| aliases.iter().any(|alias| dep.name == *alias))
-                .cloned()
-                .collect::<Vec<_>>();
-            selected_roots.as_slice()
-        } else {
-            graph.root_deps()
-        };
         let gate = age_gate_for(&info.install_dir);
         let (mut package_rows, matched) = collect_rows(
             &info.install_dir,
-            collect_args,
+            args.clone_for_fanout(),
             &graph,
-            roots,
+            graph.root_deps(),
             gate.as_ref(),
         )
         .await?;
@@ -512,6 +502,7 @@ async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
 
 async fn run_one(cwd: &Path, args: OutdatedArgs, importer: Option<String>) -> miette::Result<bool> {
     let manifest = super::load_manifest(&cwd.join("package.json"))?;
+    require_matches(&args, declared_names(&manifest, &args))?;
     let ignored = super::update::ignored_update_dependencies(cwd, &manifest)?;
 
     let graph = match aube_lockfile::parse_lockfile(cwd, &manifest) {
@@ -533,6 +524,49 @@ async fn run_one(cwd: &Path, args: OutdatedArgs, importer: Option<String>) -> mi
         .collect();
     let gate = age_gate_for(cwd);
     run_graph(cwd, args, &graph, &roots, importer, gate.as_ref()).await
+}
+
+/// The dependencies of `manifest` that `--prod` and `--dev` leave.
+fn declared_names<'a>(
+    manifest: &'a aube_manifest::PackageJson,
+    args: &OutdatedArgs,
+) -> Vec<&'a str> {
+    let filter = DepFilter::from_flags(args.prod, args.dev);
+    [
+        (DepType::Production, &manifest.dependencies),
+        (DepType::Dev, &manifest.dev_dependencies),
+        (DepType::Optional, &manifest.optional_dependencies),
+    ]
+    .into_iter()
+    .filter(|(dep_type, _)| filter.keeps(*dep_type))
+    .flat_map(|(_, section)| section.keys().map(String::as_str))
+    .collect()
+}
+
+/// A package named on the command line that is no dependency is an error, as in
+/// pnpm: nothing to report would read as up to date.
+fn require_matches<'a>(
+    args: &OutdatedArgs,
+    names: impl IntoIterator<Item = &'a str>,
+) -> miette::Result<()> {
+    let names: Vec<&str> = names.into_iter().collect();
+    let missing: Vec<String> = args
+        .packages
+        .iter()
+        .filter(|arg| {
+            let pattern = NamePatterns::new(std::slice::from_ref(*arg));
+            !arg.starts_with('!') && !names.iter().any(|name| pattern.matches(name))
+        })
+        .map(|arg| format!("`{arg}`"))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(miette::miette!(
+        "{}: no dependency matches {}",
+        aube_util::cmd("outdated"),
+        missing.join(", ")
+    ))
 }
 
 fn direct_manifest_deps<'a>(
@@ -589,13 +623,10 @@ async fn collect_rows(
     gate: Option<&aube_resolver::MinimumReleaseAge>,
 ) -> miette::Result<(Vec<Row>, bool)> {
     let filter = DepFilter::from_flags(args.prod, args.dev);
+    let patterns = NamePatterns::new(&args.packages);
     let roots: Vec<&DirectDep> = roots
         .iter()
-        .filter(|d| filter.keeps(d.dep_type))
-        .filter(|d| match args.pattern.as_deref() {
-            None => true,
-            Some(p) => d.name.starts_with(p),
-        })
+        .filter(|d| filter.keeps(d.dep_type) && patterns.matches(&d.name))
         .collect();
 
     if roots.is_empty() {
@@ -805,7 +836,7 @@ fn has_drift(rows: &[Row]) -> bool {
 impl OutdatedArgs {
     fn clone_for_fanout(&self) -> Self {
         Self {
-            pattern: self.pattern.clone(),
+            packages: self.packages.clone(),
             dev: self.dev,
             global: self.global,
             json: self.json,
