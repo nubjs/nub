@@ -560,24 +560,26 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
         with:
           persist-credentials: false
-      - name: an existing user .npmrc with always-auth=true, and the input left at its default
+      - name: an existing user .npmrc with always-auth=true and another scope, and the input left at its default
         shell: bash
-        run: printf 'always-auth=true\n' > "${RUNNER_TEMP}/.npmrc"
+        run: printf 'always-auth=true\n@my-org:registry=https://other.example.com/\n' > "${RUNNER_TEMP}/.npmrc"
       - uses: ./setup-node
         with:
           # bare scope (no leading @, mixed case) against a path-bearing private
           # registry — exercises authutil's scope normalization (prepend @,
           # lowercase whole) and full-path auth key.
           registry-url: "https://reg.example.com/npm/"
-          scope: "My-Org"
+          scope: "My.Org"
       - name: assert normalized scope + path-preserving auth key; a stale always-auth is gone
         shell: bash
         run: |
           set -euo pipefail
           npmrc="${RUNNER_TEMP}/.npmrc"
           cat "$npmrc"
-          # bare "My-Org" -> "@my-org" (prepend @, lowercase whole)
-          grep -q '@my-org:registry=https://reg.example.com/npm/' "$npmrc"
+          # bare "My.Org" -> "@my.org" (prepend @, lowercase whole)
+          grep -qF '@my.org:registry=https://reg.example.com/npm/' "$npmrc"
+          # another scope's line stays: the `.` is not a pattern
+          grep -q '^@my-org:registry=https://other.example.com/' "$npmrc"
           # auth key keeps the full registry path, not just the host
           grep -q '//reg.example.com/npm/:_authToken=${NODE_AUTH_TOKEN}' "$npmrc"
           # the default always-auth: false wins over the line the file started with
@@ -597,6 +599,15 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
         with:
           persist-credentials: false
+      # A user of the test's own, so a failure cannot edit the runner's profiles.
+      - if: runner.os != 'Windows' # where nub edits none
+        shell: bash
+        run: |
+          u="$RUNNER_TEMP/user"
+          mkdir -p "$u/config/fish"
+          for f in .bashrc .bash_profile .zshrc .zshenv config/fish/config.fish; do echo '# mine' > "$u/$f"; done
+          printf '%s\n' "HOME=$u" "USERPROFILE=$u" "ZDOTDIR=$u" "XDG_CONFIG_HOME=$u/config" \
+            "XDG_DATA_HOME=$u/data" "XDG_CACHE_HOME=$u/cache" "XDG_STATE_HOME=$u/state" >> "$GITHUB_ENV"
       - uses: ./setup-node
         id: nub
         with:
@@ -608,6 +619,73 @@ jobs:
           [[ "$out" =~ ^v0\.8\.[0-9]+ ]] || { echo "::error::expected a v0.8.x for ^0.8.0, got $out"; exit 1; }
         env:
           STEPS_NUB_OUTPUTS_NUB_VERSION: ${{ steps.nub.outputs.nub-version }}
+      # Before 0.8.0 the shims lived in ~/.nub/shims, which a later release has to
+      # clear: on PATH, they and the new ones call each other.
+      - if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.nub/shims"
+          cp -L "$(command -v nub)" "$HOME/.nub/shims/npm"
+      # fish keeps its profile under XDG_CONFIG_HOME.
+      - uses: ./setup-node
+        env:
+          SHELL: /usr/bin/fish
+      - name: the old shims are gone, and no shell profile was edited
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ ! -e "$HOME/.nub/shims" ] || { echo "::error::nub pm shim left the old shims in ~/.nub/shims"; exit 1; }
+          edits="$(grep -rIs 'nub.*shims' "$HOME"/.[a-z]*rc "$HOME/.zshenv" "$HOME"/.*profile "$XDG_CONFIG_HOME" || true)"
+          [ -z "$edits" ] || { echo "::error::nub pm shim edited a shell profile: ${edits}"; exit 1; }
+
+  node-version-file:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
+    permissions:
+      contents: read
+    name: node-version-file shapes (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          mkdir ci=1 # awk takes an operand with a `=` in it for an assignment
+          printf '# tools\npython 3.12.1\nnodejs v20.19.0 18.20.0 # maintenance\n' > ci=1/.tool-versions
+          printf '\357\273\277# the line we support\r\n>=22.1 <22.3 # not newer\r\n' > ci=1/.nvmrc
+      - uses: ./setup-node
+        id: tools
+        with:
+          node-version-file: ci=1/.tool-versions
+          cache: false
+      - uses: ./setup-node
+        id: range
+        with:
+          node-version-file: ci=1/.nvmrc
+          cache: false
+      - uses: ./setup-node
+        id: missing
+        continue-on-error: true
+        with:
+          node-version-file: .node-versoin
+          cache: false
+      - name: each file's version is the one installed, and a missing file is an error
+        shell: bash
+        run: |
+          set -euo pipefail
+          check() { echo "$1: '$2'"; [ "$2" = "$3" ] || { echo "::error::$1: '$2', expected '$3'"; exit 1; }; }
+          check .tool-versions "$TOOLS" v20.19.0
+          check .nvmrc "$RANGE" v22.2.0
+          check "missing file" "$MISSING" failure
+        env:
+          TOOLS: ${{ steps.tools.outputs.node-version }}
+          RANGE: ${{ steps.range.outputs.node-version }}
+          MISSING: ${{ steps.missing.outcome }}
 
   shim-default:
     if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'

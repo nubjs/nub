@@ -305,11 +305,33 @@ impl From<PackageJsonRaw> for PackageJson {
 /// either an array of dep names or a boolean (`true` meaning "bundle
 /// everything in `dependencies`"). We preserve both so the resolver
 /// can compute the exact name set.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum BundledDependencies {
     List(Vec<String>),
     All(bool),
+}
+
+/// Any other shape is read as npm reads it, so that it can't fail the whole
+/// manifest: an object names its keys, and the rest name nothing.
+impl<'de> Deserialize<'de> for BundledDependencies {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde_json::Value;
+        Ok(match Value::deserialize(deserializer)? {
+            Value::Bool(all) => Self::All(all),
+            Value::Array(names) => Self::List(
+                names
+                    .into_iter()
+                    .filter_map(|name| match name {
+                        Value::String(name) => Some(name),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            Value::Object(names) => Self::List(names.into_iter().map(|(name, _)| name).collect()),
+            Value::Null | Value::Number(_) | Value::String(_) => Self::List(Vec::new()),
+        })
+    }
 }
 
 impl BundledDependencies {
@@ -738,6 +760,23 @@ impl PackageJson {
             flatten_json_env("npm_package_bin", bin, &mut out);
         }
         out
+    }
+
+    /// The top-level `catalog` and `catalogs`, which bun reads as the ones of
+    /// `workspaces` where that has neither. No other package manager does.
+    pub fn top_level_catalogs(&self) -> Option<Workspaces> {
+        let in_workspaces = match self.workspaces.as_ref()? {
+            Workspaces::Object {
+                catalog, catalogs, ..
+            } => catalog.is_some() || catalogs.is_some(),
+            Workspaces::String(_) | Workspaces::Array(_) => false,
+        };
+        if in_workspaces {
+            return None;
+        }
+        let field = |key: &str| Some((key.to_string(), self.extra.get(key)?.clone()));
+        let fields = ["catalog", "catalogs"].into_iter().filter_map(field);
+        serde_json::from_value(serde_json::Value::Object(fields.collect())).ok()
     }
 
     /// Extract `pnpm.catalog` / `aube.catalog` — a default catalog
@@ -2861,6 +2900,30 @@ ignoredOptionalDependencies:
         assert_eq!(default.get("vite").unwrap(), "^5.0.0");
         let legacy = cats.get("legacy").expect("legacy catalog preserved");
         assert_eq!(legacy.get("webpack").unwrap(), "^4.0.0");
+    }
+
+    // As bun reads them: beside a `workspaces` that has neither field.
+    #[test]
+    fn top_level_catalogs_stand_in_for_the_ones_workspaces_lacks() {
+        let fields = r#""catalog": {"a": "^1.0.0"}, "catalogs": {"old": {"a": "^0.9.0"}}"#;
+        for (workspaces, read) in [
+            (r#""workspaces": ["packages/*"],"#, true),
+            (r#""workspaces": {"packages": ["packages/*"]},"#, true),
+            (r#""workspaces": {"packages": [], "catalogs": {}},"#, false),
+            ("", false),
+        ] {
+            let catalogs = parse(&format!("{{{workspaces} {fields}}}")).top_level_catalogs();
+            assert_eq!(catalogs.is_some(), read, "{workspaces}");
+            if let Some(catalogs) = catalogs {
+                assert_eq!(catalogs.catalog()["a"], "^1.0.0", "{workspaces}");
+                assert_eq!(catalogs.catalogs()["old"]["a"], "^0.9.0", "{workspaces}");
+            }
+        }
+        assert!(
+            parse(r#"{"workspaces": ["a"]}"#)
+                .top_level_catalogs()
+                .is_none()
+        );
     }
 
     #[test]

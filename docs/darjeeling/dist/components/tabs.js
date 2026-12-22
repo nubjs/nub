@@ -107,11 +107,11 @@ export function BaseTabsContent({ value, ref, ...props }) {
 const ItemsContext = createContext(null);
 const escapeValue = (v) => v.toLowerCase().replace(/\s/, '-');
 export function TabsList({ className, ...props }) {
-    return _jsx(Primitive.List, { ...props, className: ['flex gap-3.5 text-fd-secondary-foreground overflow-x-auto px-4 not-prose', className].filter(Boolean).join(' ') });
+    return _jsx(Primitive.List, { ...props, className: ['flex gap-1 text-fd-secondary-foreground overflow-x-auto px-2 py-1 not-prose', className].filter(Boolean).join(' ') });
 }
 export function TabsTrigger({ className, ...props }) {
     return (_jsx(Primitive.Trigger, { ...props, className: [
-            'inline-flex items-center gap-2 whitespace-nowrap text-fd-muted-foreground border-b border-transparent py-2 text-sm font-medium transition-colors [&_svg]:size-4 hover:text-fd-accent-foreground disabled:pointer-events-none disabled:opacity-50 data-[state=active]:border-fd-primary data-[state=active]:text-fd-primary',
+            'inline-flex items-center gap-2 whitespace-nowrap text-fd-muted-foreground py-1.5 px-2 text-sm font-medium transition-colors [&_svg]:size-4 hover:text-fd-accent-foreground disabled:pointer-events-none disabled:opacity-50 data-[state=active]:text-fd-primary',
             className,
         ]
             .filter(Boolean)
@@ -120,7 +120,7 @@ export function TabsTrigger({ className, ...props }) {
 export function Tabs({ className, items, label, defaultIndex = 0, defaultValue = items ? escapeValue(items[defaultIndex]) : undefined, ...props }) {
     const [value, setValue] = useState(defaultValue);
     const collection = useMemo(() => [], []);
-    return (_jsxs(BaseTabs, { className: ['flex flex-col overflow-hidden rounded-xl border bg-fd-secondary my-4', className].filter(Boolean).join(' '), value: value, onValueChange: (v) => {
+    return (_jsxs(BaseTabs, { className: ['dk-tabs flex flex-col border bg-fd-secondary my-4', className].filter(Boolean).join(' '), value: value, onValueChange: (v) => {
             if (items && !items.some((item) => escapeValue(item) === v))
                 return;
             setValue(v);
@@ -139,7 +139,7 @@ export function Tab({ value, ...props }) {
 }
 export function TabsContent({ className, ...props }) {
     return (_jsx(BaseTabsContent, { className: [
-            'p-4 text-[0.9375rem] bg-fd-background rounded-xl outline-none prose-no-margin data-[state=inactive]:hidden [&>figure:only-child]:-m-4 [&>figure:only-child]:border-none',
+            'p-4 text-[0.9375rem] bg-fd-background outline-none prose-no-margin data-[state=inactive]:hidden [&>figure:only-child]:-m-4 [&>figure:only-child]:border-none',
             className,
         ]
             .filter(Boolean)

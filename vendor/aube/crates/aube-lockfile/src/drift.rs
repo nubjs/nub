@@ -317,6 +317,12 @@ impl LockfileGraph {
                 stale => return stale,
             }
         }
+        if kind == Some(LockfileKind::Bun)
+            && let Some(reason) =
+                self.unasked_version(manifests, &effective_overrides, workspace_catalogs)
+        {
+            return DriftStatus::Stale { reason };
+        }
         // Stale-importer pass: in a workspace install, lockfile
         // importer entries for workspace projects that no longer
         // exist on disk must invalidate the lockfile. Without this
@@ -1206,6 +1212,86 @@ fn retained_peer_spec_is_compatible(peer_range: &str, locked_spec: &str) -> bool
         .ok()
         .zip(aube_semver::parse_range(normalized_range).ok())
         .is_some_and(|(version, range)| range.satisfies_node(&version))
+}
+
+impl LockfileGraph {
+    /// The first dependency locked to a version that no declaration of its project
+    /// asks for.
+    ///
+    /// Nub used to write a workspace's `bun.lock` with one version of each package for
+    /// all its projects, which bun refuses. Only a declared range can say so: a tag,
+    /// a URL or a path names no version, and an override names another on purpose.
+    fn unasked_version(
+        &self,
+        manifests: &[(String, aube_manifest::PackageJson)],
+        overrides: &OverrideMap,
+        catalogs: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Option<String> {
+        let rules = aube_util::overrides::compile(overrides);
+        // An override below a parent reaches the dependencies of that one project.
+        let overridden = |project: &aube_manifest::PackageJson, name: &str| {
+            rules.iter().any(|rule| {
+                let parent = rule.parents.iter().rfind(|parent| !parent.is_wildcard());
+                rule.target.name == name
+                    && parent.is_none_or(|parent| project.name.as_ref() == Some(&parent.name))
+            })
+        };
+        let mut rows = manifests.iter().flat_map(|(path, manifest)| {
+            let deps = self.importers.get(path).into_iter().flatten();
+            deps.map(move |dep| (path, manifest, dep))
+        });
+        rows.find_map(|(path, manifest, dep)| {
+            let locked = self.packages.get(&dep.dep_path)?;
+            let (name, version) = (&dep.name, &locked.version);
+            let real_name = locked.registry_name();
+            if locked.local_source.is_some()
+                || [name.as_str(), real_name]
+                    .iter()
+                    .any(|name| overridden(manifest, name))
+            {
+                return None;
+            }
+            let sections = [
+                &manifest.dependencies,
+                &manifest.dev_dependencies,
+                &manifest.optional_dependencies,
+            ];
+            let mut declared = sections.iter().filter_map(|section| section.get(name));
+            let spec = declared.next()?;
+            let asks_for_it = |spec: &String| {
+                let spec = catalog_range(spec, name, catalogs).unwrap_or(spec);
+                match spec
+                    .strip_prefix("npm:")
+                    .map(aube_util::pkg::split_name_spec)
+                {
+                    // The resolver can give an alias the package of its own name.
+                    Some((name, range)) => {
+                        name != real_name || range.is_none_or(|range| may_admit(range, version))
+                    }
+                    None => may_admit(spec, version),
+                }
+            };
+            if asks_for_it(spec) || declared.any(asks_for_it) {
+                return None;
+            }
+            let project = match path.as_str() {
+                "." => String::new(),
+                path => format!("{path}: "),
+            };
+            Some(format!(
+                "{project}{name}: manifest says {spec}, lockfile has {real_name}@{version}"
+            ))
+        })
+    }
+}
+
+/// Whether `range` could have picked `version`. A range no release is in takes a
+/// prerelease, and what is no range at all could have picked anything.
+fn may_admit(range: &str, version: &str) -> bool {
+    let release = version.split(['-', '+']).next().unwrap_or(version);
+    aube_semver::parse_range(range).map_or(true, |range| {
+        range.satisfies_str(version) || range.satisfies_str(release)
+    })
 }
 
 /// Merge `pnpm-workspace.yaml` overrides on top of the manifest's
@@ -3961,5 +4047,94 @@ mod required_entries_tests {
                 "{file} must report child as missing"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod unasked_version_tests {
+    use super::*;
+    use crate::LockedPackage;
+
+    /// Nub used to give every project of a `bun.lock` the root's version. A version is
+    /// refused where the project's own range rules it out, and stands where something
+    /// else may have picked it.
+    #[test]
+    fn a_bun_lockfile_has_a_version_each_project_asks_for() {
+        let catalogs = BTreeMap::from([(
+            "default".to_string(),
+            BTreeMap::from([("leaf".to_string(), "^6.0.0".to_string())]),
+        )]);
+        let check = |spec: &str, locked: &str, override_key: &str, kind| {
+            let (real_name, version) = locked.rsplit_once('@').unwrap();
+            let dep_path = format!("leaf@{version}");
+            let package = LockedPackage {
+                name: "leaf".to_string(),
+                version: version.to_string(),
+                dep_path: dep_path.clone(),
+                alias_of: (real_name != "leaf").then(|| real_name.to_string()),
+                ..Default::default()
+            };
+            let overrides: OverrideMap = [(override_key.to_string(), version.to_string())].into();
+            let graph = LockfileGraph {
+                importers: BTreeMap::from([(
+                    "a".to_string(),
+                    vec![DirectDep {
+                        name: "leaf".to_string(),
+                        dep_path: dep_path.clone(),
+                        dep_type: DepType::Production,
+                        specifier: Some(spec.to_string()),
+                    }],
+                )]),
+                packages: BTreeMap::from([(dep_path, package)]),
+                overrides: overrides.clone(),
+                ..Default::default()
+            };
+            let manifest = aube_manifest::PackageJson {
+                name: Some("a".to_string()),
+                dependencies: [("leaf".to_string(), spec.to_string())].into(),
+                ..Default::default()
+            };
+            let manifests = [
+                (".".to_string(), aube_manifest::PackageJson::default()),
+                ("a".to_string(), manifest),
+            ];
+            graph.check_drift_workspace_for_kind(&manifests, &overrides, &[], &catalogs, true, kind)
+        };
+
+        for (spec, locked, refused) in [
+            ("^6.0.0", "leaf@6.3.2", false),
+            ("^6.0.0", "leaf@7.8.6", true),
+            ("^7.0.0", "leaf@7.0.0-rc.1", false),
+            ("latest", "leaf@7.8.6", false),
+            ("github:acme/leaf", "leaf@7.8.6", false),
+            ("catalog:", "leaf@6.3.2", false),
+            ("catalog:", "leaf@7.8.6", true),
+            ("npm:other@^6.0.0", "other@6.3.2", false),
+            ("npm:other@^6.0.0", "other@7.8.6", true),
+            // bun answers a plain range with whatever holds the name.
+            ("^6.0.0", "other@6.3.2", false),
+        ] {
+            // Below another package, an override reaches none of the project's own.
+            let status = check(spec, locked, "other>leaf", LockfileKind::Bun);
+            let expected = match refused {
+                false => DriftStatus::Fresh,
+                true => DriftStatus::Stale {
+                    reason: format!("a: leaf: manifest says {spec}, lockfile has {locked}"),
+                },
+            };
+            assert_eq!(status, expected, "{spec} with {locked}");
+            for key in ["leaf", "a>leaf"] {
+                assert_eq!(
+                    check(spec, locked, key, LockfileKind::Bun),
+                    DriftStatus::Fresh,
+                    "{spec} with {locked} for {key}"
+                );
+            }
+        }
+        // npm keeps a version its range no longer admits, and accepts it.
+        assert_eq!(
+            check("^6.0.0", "leaf@7.8.6", "other>leaf", LockfileKind::Npm),
+            DriftStatus::Fresh
+        );
     }
 }

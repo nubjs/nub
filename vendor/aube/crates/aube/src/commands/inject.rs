@@ -194,11 +194,7 @@ pub(crate) fn apply_injected(
                 root_dir.join(importer_path)
             };
             let top_link = consumer_dir.join(modules_dir_name).join(dep_name);
-            // `remove_file` works for symlinks; fall back to
-            // `remove_dir_all` if the linker somehow left a real dir.
-            if top_link.symlink_metadata().is_ok() && std::fs::remove_file(&top_link).is_err() {
-                let _ = std::fs::remove_dir_all(&top_link);
-            }
+            super::remove_existing(&top_link)?;
             if let Some(parent) = top_link.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| miette!("inject: mkdir {}: {e}", parent.display()))?;
@@ -236,10 +232,7 @@ fn create_symlink(parent: &Path, name: &str, target: &Path) -> miette::Result<()
     if let Some(p) = link_path.parent() {
         std::fs::create_dir_all(p).map_err(|e| miette!("inject: mkdir {}: {e}", p.display()))?;
     }
-    if link_path.symlink_metadata().is_ok() {
-        std::fs::remove_file(&link_path)
-            .map_err(|e| miette!("inject: remove {}: {e}", link_path.display()))?;
-    }
+    super::remove_existing(&link_path)?;
     create_symlink_exact(&link_path, target)
 }
 

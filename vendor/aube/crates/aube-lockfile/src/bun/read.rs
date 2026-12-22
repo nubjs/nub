@@ -1,8 +1,9 @@
 use super::jsonc::strip_jsonc;
+use super::projects;
 use super::raw::{BunEntry, RawBunLockfile};
 use super::source::{
     bin_value_to_map, bun_key_to_alias_name, classify_bun_ident, rebase_member_tarball,
-    resolve_nested_bun, resolve_workspace_dep, split_ident,
+    resolve_nested_bun, split_ident,
 };
 use crate::{
     DepType, DirectDep, Error, LockedPackage, LockfileGraph, PeerDepMeta, version_protocol,
@@ -49,18 +50,24 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
         let entry = BunEntry::from_array(key, value).map_err(|e| Error::parse(path, e))?;
         entries.insert(key.clone(), entry);
     }
-    let mut workspace_scopes: Vec<(&str, &str)> = raw
+    // The path of each project but the root, by what its entries are listed under.
+    let workspace_scopes: BTreeMap<String, &str> = raw
         .workspaces
         .iter()
         .filter(|(ws_path, _)| !ws_path.is_empty())
-        .filter_map(|(ws_path, ws)| {
-            ws.extra
-                .get("name")
-                .and_then(serde_json::Value::as_str)
-                .map(|name| (name, ws_path.as_str()))
+        .map(|(ws_path, ws)| {
+            let name = ws.extra.get("name").and_then(serde_json::Value::as_str);
+            // A lockfile an older Nub wrote may have no entry for the project.
+            let holds_its_name = name.and_then(|name| entries.get(name)).is_none_or(|entry| {
+                split_ident(&entry.ident)
+                    .is_some_and(|(_, tail)| tail.strip_prefix("workspace:") == Some(ws_path))
+            });
+            (
+                projects::scope(name, ws_path, holds_its_name),
+                ws_path.as_str(),
+            )
         })
         .collect();
-    workspace_scopes.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
     // Member directories, verbatim. `classify_bun_ident` needs this to
     // tell `workspace:<dir>` from `workspace:<selector>` — the tail of
     // a top-level member carries no separator, so its shape alone is
@@ -137,8 +144,20 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
             );
             continue;
         }
-        let local_source = local_source
-            .map(|local| rebase_member_tarball(key, local, &raw.workspaces, &workspace_scopes));
+        let (version, local_source) = match local_source {
+            Some(local) => {
+                let rebased =
+                    rebase_member_tarball(key, local.clone(), &raw.workspaces, &workspace_scopes);
+                // Two projects can spell two archives alike.
+                let version = if rebased == local {
+                    version
+                } else {
+                    rebased.path_posix()
+                };
+                (version, Some(rebased))
+            }
+            None => (version, None),
+        };
         key_info.insert(key.clone(), (name.clone(), version.clone()));
 
         let dep_path = format!("{name}@{version}");
@@ -339,15 +358,10 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
 
     // Workspace importers. bun.lock keys workspace paths as `""` for
     // the root and relative paths (`packages/app`, etc.) for each
-    // workspace package. Each importer's direct deps resolve first
-    // to a name-scoped override (`app/foo`) or path-scoped override
-    // (`packages/app/foo`) when one exists, falling back to the
-    // hoisted entry (`foo`). We don't walk intermediate ancestors
-    // like `packages/foo` the way `resolve_nested_bun` does for
-    // package-nesting — workspace path segments are directories, not
-    // package-nesting scopes, so a partial walk could wrongly match a
-    // literal npm package named `packages` that has its own nested
-    // `foo` entry.
+    // workspace package. Each importer's direct deps resolve to the
+    // entry under its own scope (`app/foo`) when one exists, falling
+    // back to the hoisted entry (`foo`). Its path is no scope: an entry
+    // `packages/foo` is nested in the npm package named `packages`.
     let mut importers: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
     let mut workspace_extra_fields: BTreeMap<String, BTreeMap<String, serde_json::Value>> =
         BTreeMap::new();
@@ -357,9 +371,9 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
         } else {
             ws_path.clone()
         };
-        let ws_name = (!ws_path.is_empty())
-            .then(|| ws_raw.extra.get("name").and_then(serde_json::Value::as_str))
-            .flatten();
+        let scope = workspace_scopes
+            .iter()
+            .find_map(|(scope, path)| (*path == ws_path).then_some(scope));
         let mut direct: Vec<DirectDep> = Vec::new();
         let push_dep = |name: &str,
                         specifier: &str,
@@ -375,9 +389,12 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
             // install's drift check tolerates the absent dep (same as a
             // platform-filtered optional). Inert unless strict — the
             // unsupported map is empty otherwise.
-            if let Some(target_key) = resolve_workspace_dep(ws_path, ws_name, name, |k| {
-                key_info.contains_key(k) || unsupported.contains_key(k)
-            }) {
+            let nested = scope.map(|scope| format!("{scope}/{name}"));
+            let target_key = nested
+                .into_iter()
+                .chain([name.to_string()])
+                .find(|key| key_info.contains_key(key) || unsupported.contains_key(key));
+            if let Some(target_key) = target_key {
                 if let Some((dname, dver)) = key_info.get(&target_key) {
                     direct.push(DirectDep {
                         name: dname.clone(),
