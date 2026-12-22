@@ -839,6 +839,11 @@ impl LockfileGraph {
             .collect();
 
         let override_rules = aube_util::overrides::compile(effective_overrides);
+        // pnpm applies `parent>child` to a project named `parent` as well.
+        let importer = manifest
+            .name
+            .clone()
+            .map(|name| (name, manifest.version.clone().unwrap_or_default()));
 
         // Optionals the previous resolve recorded as intentionally
         // skipped on this importer's platform — keyed by name, value
@@ -978,11 +983,13 @@ impl LockfileGraph {
                         name,
                         spec,
                         range,
+                        importer.as_slice(),
                         aube_util::engine_context().override_selections,
                     )
                     .iter()
-                    .any(|s| s == locked_spec)
-                    {
+                    .any(|value| {
+                        aube_util::overrides::records_override(locked_spec, value, importer_path)
+                    }) {
                         continue;
                     }
                     // A pnpmfile `readPackage` hook can rewrite an
@@ -2474,6 +2481,12 @@ mod drift_tests {
         let chain = [("semver@^7", "6.3.1"), ("semver@^6", "6.3.2")];
         assert_eq!(
             drift(&chain, "6.3.2", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
+        // pnpm applies `test>semver` to the project `test`.
+        let scoped = [("semver", "6.3.1"), ("test>semver", "7.7.0")];
+        assert_eq!(
+            drift(&scoped, "7.7.0", "^7.0.0", &no_catalogs),
             DriftStatus::Fresh
         );
         // For a `catalog:` dependency, resolution and pnpm through 11.28 take

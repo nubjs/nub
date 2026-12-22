@@ -179,13 +179,14 @@ fn frozen_accepts_the_override_the_pinned_pnpm_selects() {
                 );
                 fixture.write("app/bare/package.json", &local_package("dep", ""));
                 fixture.write("app/ranged/package.json", &local_package("dep", ""));
+                // pnpm records `file:./bare` as `file:bare`.
                 let dir = locked.trim_start_matches("file:./");
                 fixture.write(
                     "app/pnpm-lock.yaml",
                     &format!(
                         "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
                          excludeLinksFromLockfile: false\n\noverrides:\n{overrides}\nimporters:\n\n  \
-                         .:\n    dependencies:\n      dep:\n        specifier: {locked}\n        \
+                         .:\n    dependencies:\n      dep:\n        specifier: file:{dir}\n        \
                          version: file:{dir}\n\npackages:\n\n  dep@file:{dir}:\n    \
                          resolution: {{directory: {dir}, type: directory}}\n\nsnapshots:\n\n  \
                          dep@file:{dir}: {{}}\n"

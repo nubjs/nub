@@ -75,17 +75,16 @@ impl Segment {
             }
     }
 
-    /// Whether some version could be in both segments' ranges.
-    fn intersects(&self, other: &Segment) -> bool {
-        match (&self.version_req, &other.version_req) {
-            (Some(a), Some(b)) => {
-                a == b
-                    || aube_semver::Range::parse(a)
-                        .zip(aube_semver::Range::parse(b))
-                        .is_some_and(|(a, b)| a.intersects(&b))
-            }
-            _ => true,
-        }
+    /// pnpm's `isIntersectingRange`: whether the selector claims a dependency
+    /// declared as `declared`. What npm cannot parse as a range, such as a tag,
+    /// an alias or a `catalog:` reference, meets only the same text.
+    fn claims_range(&self, declared: &str) -> bool {
+        self.version_req.as_deref().is_none_or(|req| {
+            req == declared
+                || aube_semver::Range::parse(declared)
+                    .zip(aube_semver::Range::parse(req))
+                    .is_some_and(|(declared, req)| declared.intersects(&req))
+        })
     }
 }
 
@@ -487,7 +486,8 @@ impl OverrideSelection {
     }
 
     /// The replacement for a dependency `name` declared as `spec`, whose
-    /// `catalog:` reference, if it is one, names `range`.
+    /// `catalog:` reference, if it is one, names `range`. A direct dependency's
+    /// one ancestor is its importer.
     fn pick<'a>(
         self,
         rules: &'a [OverrideRule],
@@ -496,17 +496,11 @@ impl OverrideSelection {
         range: &str,
         ancestors: &[(String, String)],
     ) -> Option<&'a str> {
-        // pnpm compares anything that is no plain range, an alias a catalog
-        // holds included, by its text.
-        let by_text = crate::pkg::is_catalog_spec(spec)
-            && (!self.catalog_ranges || aube_semver::parse_range(range).is_err());
-        let text = if self.catalog_ranges { range } else { spec };
+        let declared = if self.catalog_ranges { range } else { spec };
         let matching = most_named_parents(rules, ancestors, |r, frames| {
-            if by_text {
-                matches_catalog_reference(r, name, text, frames)
-            } else {
-                matches(r, name, range, frames)
-            }
+            r.target.name == name
+                && r.target.claims_range(declared)
+                && match_parent_chain(&r.parents, frames)
         });
         self.order.pick(&matching).map(|r| r.replacement.as_str())
     }
@@ -529,8 +523,10 @@ impl SelectionOrder {
             // each rule goes before the last. Binary search places the rest.
             Self::LastDeclared { node_26 } => {
                 let mut sorted = matching.to_vec();
-                let goes_before =
-                    |a: &OverrideRule, b: &OverrideRule| a.target.intersects(&b.target);
+                let goes_before = |a: &OverrideRule, b: &OverrideRule| {
+                    let a = a.target.version_req.as_deref().unwrap_or_default();
+                    b.target.claims_range(a)
+                };
                 let reversed = matches!(sorted[..], [a, b, ..] if goes_before(b, a));
                 let run = 1 + sorted
                     .windows(2)
@@ -576,12 +572,13 @@ fn most_named_parents<'a>(
 /// dependency declared as `spec`, which an override rewrote. `range` is
 /// what resolution starts from: `spec`, or for a `catalog:` reference the
 /// catalog's range. `by_pnpm` is every way the project's pnpm may have
-/// selected the override.
+/// selected the override, for the importer `importer` names with its version.
 pub fn root_override_specs(
     rules: &[OverrideRule],
     name: &str,
     spec: &str,
     range: &str,
+    importer: &[(String, String)],
     by_pnpm: &[OverrideSelection],
 ) -> Vec<String> {
     let first = if crate::pkg::is_catalog_spec(spec) {
@@ -599,10 +596,29 @@ pub fn root_override_specs(
     };
     by_pnpm
         .iter()
-        .filter_map(|selection| selection.pick(rules, name, spec, range, &[]))
+        .filter_map(|selection| selection.pick(rules, name, spec, range, importer))
         .map(str::to_string)
         .chain(resolved)
         .collect()
+}
+
+/// Whether the specifier `recorded` for a dependency of the importer at
+/// `importer_path` is the override value `value`. An override takes a relative
+/// `file:` or `link:` path from the project root, and pnpm records it from the
+/// importer, normalized.
+pub fn records_override(recorded: &str, value: &str, importer_path: &str) -> bool {
+    let same_path = |protocol: &str| {
+        let (recorded, value) = recorded
+            .strip_prefix(protocol)
+            .zip(value.strip_prefix(protocol))?;
+        let recorded = std::path::Path::new(importer_path).join(recorded);
+        let normalize = crate::path::normalize_dep_path;
+        Some(normalize(&recorded.to_string_lossy()) == normalize(value))
+    };
+    recorded == value
+        || same_path("file:")
+            .or_else(|| same_path("link:"))
+            .unwrap_or_default()
 }
 
 /// The package an override key targets, ancestor chains included
@@ -769,6 +785,10 @@ mod tests {
         const LOW: (&str, &str) = ("semver@>=7.0.0 <7.7.0", "low");
         const DISJOINT: (&str, &str) = ("semver@>=7.0.0 <7.2.0", "disjoint");
         const BARE: (&str, &str) = ("semver", "bare");
+        const TAG: (&str, &str) = ("semver@latest", "tag");
+        const REFERENCE: (&str, &str) = ("semver@catalog:", "reference");
+        const ANY: (&str, &str) = ("semver@*", "any");
+        const EXACT: (&str, &str) = ("semver@7.6.0-rc.1", "exact");
         const PARENT: (&str, &str) = ("make-dir>semver", "parent");
         const PARENT_RANGE: (&str, &str) = ("make-dir@^4>semver", "parent range");
         const CHILD_RANGE: (&str, &str) = ("make-dir>semver@^7.5.0", "child range");
@@ -830,8 +850,24 @@ mod tests {
                 &[BARE, WIDE],
                 [Some("bare"), Some("bare"), Some("wide"), Some("wide")],
             ),
+            // npm's `intersects` reads the declared range first.
+            ("*", &[EXACT], [Some("exact"); 4]),
+            ("7.6.0-rc.1", &[ANY], [None; 4]),
             ("catalog:alias", &[WIDE], [None; 4]),
             ("catalog:alias", &[WIDE, BARE], [Some("bare"); 4]),
+            (
+                "catalog:",
+                &[REFERENCE, BARE],
+                [
+                    Some("reference"),
+                    Some("reference"),
+                    Some("bare"),
+                    Some("bare"),
+                ],
+            ),
+            ("^7", &[TAG, WIDE], [Some("wide"); 4]),
+            ("latest", &[WIDE, TAG], [Some("tag"); 4]),
+            ("npm:other@7.6.0", &[WIDE], [None; 4]),
         ];
         let parent = [("make-dir".to_string(), "4.0.0".to_string())];
         for (spec, overrides, want) in rows {
@@ -872,6 +908,17 @@ mod tests {
             .map(|selection| selection.pick(&rules, "semver", "^7", "^7", &[]))
             .collect();
         assert_eq!(picks, [Some("narrow"), Some("bare")]);
+    }
+
+    #[test]
+    fn a_recorded_local_path_starts_from_its_importer() {
+        let records = |recorded, value, importer| records_override(recorded, value, importer);
+        assert!(records("file:bare", "file:./bare", "."));
+        assert!(records("link:../../libs/x", "link:./libs/x", "packages/a"));
+        assert!(records("link:../../../x", "link:../x", "packages/a"));
+        assert!(!records("link:libs/x", "link:./libs/y", "packages/a"));
+        assert!(!records("link:bare", "file:./bare", "."));
+        assert!(records("7.6.0", "7.6.0", "packages/a"));
     }
 
     #[test]

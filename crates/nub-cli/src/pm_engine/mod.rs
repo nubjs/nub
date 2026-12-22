@@ -1709,9 +1709,8 @@ fn predates_pnpm_11_28_7(version: &str) -> bool {
 /// How the exact pnpm pin `version` selects among overlapping overrides, or
 /// `None` for a range, which pins no one release.
 fn override_selections_of(version: &str) -> Option<&'static [OverrideSelection]> {
-    let mut parts = version.split('.').map(|part| part.parse::<u64>().ok());
-    let (major, minor) = (parts.next()??, parts.next()??);
-    Some(OverrideSelection::of_pnpm(major, minor))
+    let version = node_semver::Version::parse(version).ok()?;
+    Some(OverrideSelection::of_pnpm(version.major, version.minor))
 }
 
 /// The declared incumbent pnpm major, or `None` when the project does not
@@ -3878,6 +3877,17 @@ pub(crate) fn with_fd_captured<T>(_fd: i32, f: impl FnOnce() -> T) -> (T, String
 mod tests {
     use super::*;
     use crate::project_config::{Hoist, InstallConfig, LinkerConfig};
+
+    #[test]
+    fn only_an_exact_pnpm_pin_names_an_override_selection() {
+        assert_eq!(
+            override_selections_of("11.28.10"),
+            Some(OverrideSelection::of_pnpm(11, 28))
+        );
+        for range in ["11.28.10 || 11.29.1", "^11.28.0", "11.28", "11"] {
+            assert_eq!(override_selections_of(range), None, "{range}");
+        }
+    }
 
     fn get<'a>(defaults: &'a [(String, String)], key: &str) -> Option<&'a str> {
         defaults
