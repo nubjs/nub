@@ -22,9 +22,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::node_index;
-use super::{HostTarget, provision_node, resolve_mirror_base, version_dir_has_node};
-use crate::node::discovery;
+use super::{
+    HostTarget, node_binary_path, provision_node, resolve_mirror_base, version_dir_has_node,
+};
 use crate::node::version::{NodeVersion, VersionPin};
+use crate::node::{discovery, startup};
 
 /// The concrete versions currently in `store` (`<store>/<version>/`), each dir
 /// name parsed as a version and confirmed to carry a Node binary. Newest first.
@@ -99,14 +101,26 @@ pub fn install_one(spec: &str, store: &Path, cwd: &Path) -> Result<InstallOutcom
     if let Ok(exact) = spec.trim().parse::<NodeVersion>()
         && version_dir_has_node(&store.join(exact.to_string()))
     {
-        return Ok(InstallOutcome::AlreadyCached(exact));
+        return in_store(InstallOutcome::AlreadyCached(exact), store);
     }
 
     let host = HostTarget::detect()
         .ok_or_else(|| anyhow::anyhow!("this host is not a platform nodejs.org publishes"))?;
 
     let concrete = resolve_to_concrete(spec, store, &host)?;
-    install_concrete(concrete, &host, store, cwd)
+    install_concrete(concrete, &host, store, cwd, None)
+}
+
+/// An install is done once the version starts here. When it can't, the download stays,
+/// so that installing what it needs is all that is left to do.
+fn in_store(outcome: InstallOutcome, store: &Path) -> Result<InstallOutcome> {
+    if let InstallOutcome::AlreadyCached(version) | InstallOutcome::Installed(version) = &outcome
+        && let Some(host) = HostTarget::detect()
+    {
+        let bin = node_binary_path(&store.join(version.to_string()), &host);
+        discovery::check_starts(version, &bin, None)?;
+    }
+    Ok(outcome)
 }
 
 /// The install body once a CONCRETE version is known: cache no-op → PATH skip →
@@ -117,10 +131,11 @@ fn install_concrete(
     host: &HostTarget,
     store: &Path,
     cwd: &Path,
+    resolved_from: Option<&str>,
 ) -> Result<InstallOutcome> {
     // Already in nub's cache → no-op.
     if version_dir_has_node(&store.join(concrete.to_string())) {
-        return Ok(InstallOutcome::AlreadyCached(concrete));
+        return in_store(InstallOutcome::AlreadyCached(concrete), store);
     }
 
     // Already available on PATH (system / nvm) at the exact version → skip + report.
@@ -142,9 +157,9 @@ fn install_concrete(
         return Ok(InstallOutcome::AlreadyOnPath(concrete));
     }
 
-    provision_node(&concrete, host, store_root_of(store), None)
+    provision_node(&concrete, host, store_root_of(store), resolved_from)
         .with_context(|| format!("installing Node {concrete}"))?;
-    Ok(InstallOutcome::Installed(concrete))
+    in_store(InstallOutcome::Installed(concrete), store)
 }
 
 /// `provision_node` takes the cache *root* (it appends `node/` itself), whereas
@@ -183,7 +198,8 @@ pub fn install_from_pin(store: &Path, cwd: &Path) -> Result<InstallOutcome> {
     };
     match &pin {
         // A range pin (devEngines.runtime / engines.node) resolves to the newest
-        // published version satisfying it — resolve_spec only knows the nvm grammar.
+        // published version satisfying it that starts here, as it does on a run —
+        // resolve_spec only knows the nvm grammar.
         VersionPin::Range(alternatives) => {
             let host = HostTarget::detect().ok_or_else(|| {
                 anyhow::anyhow!("this host is not a platform nodejs.org publishes")
@@ -191,10 +207,13 @@ pub fn install_from_pin(store: &Path, cwd: &Path) -> Result<InstallOutcome> {
             let mirror = resolve_mirror_base(&host);
             let index = node_index::load_index(store_root_of(store), &mirror)
                 .with_context(|| "fetching the Node release index")?;
-            let concrete = node_index::resolve_range(alternatives, &index).ok_or_else(|| {
+            let resolve = |index: &[_]| node_index::resolve_range(alternatives, index);
+            let choice = node_index::newest_that_starts(&index, startup::lacked_library, resolve)
+                .ok_or_else(|| {
                 anyhow::anyhow!("no published Node version satisfies \"{raw}\" (from {source})")
             })?;
-            install_concrete(concrete, &host, store, cwd)
+            let resolved_from = format!("{source}{}", choice.note());
+            install_concrete(choice.version, &host, store, cwd, Some(&resolved_from))
         }
         _ => install_one(&raw, store, cwd),
     }
