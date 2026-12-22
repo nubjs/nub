@@ -1569,6 +1569,16 @@ mod member_graph_merge_tests {
         let pinned =
             aube_lockfile::parse_lockfile(&root.path().join("packages/a"), &manifests[0].1)
                 .unwrap();
+        // Earlier writers copied the root's pin into every member's lockfile.
+        let mut graph = LockfileGraph {
+            runtimes: pinned.runtimes.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            merge_member_lockfile_graphs(root.path(), &mut graph, &manifests[1..]),
+            None
+        );
+
         let full = LockfileGraph {
             importers: BTreeMap::from([("packages/b".to_string(), Vec::new())]),
             runtimes: pinned.runtimes,

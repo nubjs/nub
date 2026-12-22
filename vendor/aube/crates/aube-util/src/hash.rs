@@ -465,6 +465,11 @@ mod tests {
         ] {
             assert_ne!(digest(""), digest(&format!(",{field}")), "{field}");
         }
+        let runtime = |range: &str| {
+            let entry = format!(r#"{{"name":"node","version":"{range}"}}"#);
+            digest(&format!(r#","devEngines":{{"runtime":{entry}}}"#))
+        };
+        assert_ne!(runtime("^24"), runtime("^26"));
         let pinned = r#","devEngines":{"packageManager":{"name":"pnpm"}}"#;
         assert_eq!(digest(""), digest(pinned));
     }
