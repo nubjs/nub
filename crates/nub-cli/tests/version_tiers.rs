@@ -1313,6 +1313,180 @@ fn cjs_preload_runs_once_after_hooks_on_both_tiers() {
     }
 }
 
+/// `NODE_OPTIONS` reaches every process below, so a Node older than the one nub runs has to
+/// start with what nub puts there: an Electron that embeds one, or a path a tool was given.
+/// Node aborts on a flag it does not know (exit 9).
+#[test]
+fn an_older_node_started_by_path_takes_nubs_node_options() {
+    let (outer, inner) = ((24, 4, 0), (20, 11, 0));
+    let Some(inner_dir) = find_node_bin_dir(inner) else {
+        eprintln!("skipping: Node 20.11.0 is not installed");
+        return;
+    };
+    let node = inner_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+    let start = format!(
+        "process.exitCode = require('node:child_process')\
+         .spawnSync({node:?}, ['-e', 'process.exit(7)'], {{ stdio: 'inherit' }}).status"
+    );
+    let Some((_, stderr, code)) = run_nub_args_against_node(
+        outer,
+        "vanilla-ts",
+        &["-e", &start],
+        Duration::from_secs(30),
+    ) else {
+        eprintln!("skipping: Node 24.4.0 is not installed");
+        return;
+    };
+    assert_eq!(code, Some(7), "the older Node did not start: {stderr}");
+}
+
+/// A process below another tier's Node loads its own Nub preload alone. The outer
+/// launch's is still in the inherited `NODE_OPTIONS`, and a process that loaded both
+/// died with ERR_REQUIRE_CYCLE_MODULE.
+///
+/// A nested `nub` normally sheds what its parent added, so two routes get there: a bare
+/// `node` that resolves to the other tier (a package with a pin of its own), and a `nub`
+/// whose `__NUB_*` markers a task runner filtered out (Turborepo's strict mode).
+#[test]
+fn a_launch_below_the_other_tier_loads_one_nub_preload() {
+    let (compat, fast) = ((22, 13, 0), (22, 15, 0));
+    let (Some(compat_dir), Some(fast_dir)) = (find_node_bin_dir(compat), find_node_bin_dir(fast))
+    else {
+        eprintln!("skipping: Node 22.13.0 and 22.15.0 are not both installed");
+        return;
+    };
+    let node = |dir: &Path| dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+    let fixture = fixtures_dir().join("tier-switch");
+    let user_preload = format!("--require={}", fixture.join("user-preload.cjs").display());
+    for (outer, inner, version) in [
+        (&fast_dir, &compat_dir, "v22.13.0"),
+        (&compat_dir, &fast_dir, "v22.15.0"),
+    ] {
+        // A file launch and `nub run` each build the child's NODE_OPTIONS themselves.
+        // The outer launch folds the user's preload into its own, so it has to come across
+        // the switch, once.
+        for inner_command in ["node report.ts", "nub report.ts", "nub run report"] {
+            let output = Command::new(nub_binary())
+                .args(["run", "relay"])
+                .current_dir(&fixture)
+                .env("NODE_EXECUTABLE", node(outer))
+                .env("NODE_OPTIONS", &user_preload)
+                .env("INNER_NODE", node(inner))
+                .env("INNER_NUB", nub_binary())
+                .env("INNER_COMMAND", inner_command)
+                .output()
+                .expect("failed to spawn nub");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "`{inner_command}` on {version}: stderr={stderr}"
+            );
+            let report = stderr.lines().find(|line| line.starts_with("report:"));
+            assert_eq!(
+                report,
+                Some(format!("report:{version} nub-preloads=1 user-preloads=1").as_str()),
+                "`{inner_command}`: stdout={stdout} stderr={stderr}"
+            );
+        }
+    }
+
+    // `nub watch` puts its own NODE_OPTIONS together, and never exits by itself, so it
+    // gets the outer tier's preload directly.
+    let runtime = nub_core::node::spawn::find_public_preload(&nub_binary()).expect("a runtime");
+    for (inner, inherited) in [
+        (
+            compat,
+            format!("--require={}", runtime.replace(".mjs", ".cjs")),
+        ),
+        (
+            fast,
+            format!(
+                "--import={}",
+                nub_core::node::spawn::file_url_for_path(&runtime)
+            ),
+        ),
+    ] {
+        let (report, stdout) = run_nub_args_until_with_env(
+            inner,
+            "tier-switch",
+            &["watch", "report.ts"],
+            &[("NODE_OPTIONS", &inherited)],
+            "report:",
+            Duration::from_secs(30),
+            |line| line.to_string(),
+        )
+        .expect("both versions were found above");
+        assert!(
+            report.is_some_and(|line| line.contains("nub-preloads=1 user-preloads=0")),
+            "`nub watch` on {inner:?} below {inherited}: stdout={stdout}"
+        );
+    }
+}
+
+/// The preloads of a `NODE_OPTIONS` that Nub folded into its own files still run, once and
+/// in order, in a process that got `NODE_OPTIONS` and none of Nub's variables. A task
+/// runner that passes on only what it knows leaves that (Turborepo's strict mode), and a
+/// monitoring agent loaded by `NODE_OPTIONS=--require` was missing from every task below it.
+#[test]
+fn folded_preloads_survive_an_environment_without_nubs_variables() {
+    let fixture = fixtures_dir().join("filtered-env");
+    let require = format!("--require={}", fixture.join("ambient.cjs").display());
+    let import = format!(
+        "--import={}",
+        nub_core::node::spawn::file_url_for_path(&fixture.join("ambient.mjs").to_string_lossy())
+    );
+    for want in [(22, 13, 0), (22, 15, 0)] {
+        let (maj, min, pat) = want;
+        let Some(bin_dir) = find_node_bin_dir(want) else {
+            eprintln!("skipping: Node {maj}.{min}.{pat} is not installed");
+            continue;
+        };
+        let node = bin_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+        for (node_options, ambient) in [
+            (require.clone(), "require"),
+            (import.clone(), "import"),
+            (format!("{import} {require}"), "require,import"),
+        ] {
+            let output = Command::new(nub_binary())
+                .args(["run", "relay"])
+                .current_dir(&fixture)
+                .env("NODE_EXECUTABLE", &node)
+                .env("NODE_OPTIONS", &node_options)
+                .env("NUB", nub_binary())
+                .output()
+                .expect("failed to spawn nub");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let reports: Vec<&str> = stdout
+                .lines()
+                .filter(|line| line.starts_with("report "))
+                .collect();
+            let expected: Vec<String> = [
+                ("node", "config,", "single"),
+                ("nub", "config,", "single"),
+                ("nub-run", "config,", "single"),
+                ("execPath", "config,", "single"),
+                // A package with a `nub.jsonc` of its own gets that one's preloads.
+                ("member", "member,", "single"),
+                // `--node` turns off what Nub adds, `nub.jsonc` preloads included.
+                ("compat", "", "vanilla"),
+                ("compat-run", "", "vanilla"),
+            ]
+            .iter()
+            .map(|(label, config, options)| {
+                format!("report {label} v{maj}.{min}.{pat} {config}{ambient} {options}")
+            })
+            .collect();
+            assert_eq!(
+                reports,
+                expected,
+                "NODE_OPTIONS={node_options}: stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
 /// A configured ESM preload whose top-level `await` crosses an event-loop turn
 /// still finishes before the entry starts, on both tiers.
 ///

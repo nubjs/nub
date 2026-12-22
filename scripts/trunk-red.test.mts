@@ -248,6 +248,38 @@ void test("a superseded cancelled run, or one whose annotations cannot be read, 
   assert.match(unreadable.log, /::warning::could not read/);
 });
 
+// The workflow's expressions use only operators JavaScript shares, so they run as they are.
+void test("only an event that can change the issue takes a place in the shared queue", () => {
+  const yml = readFileSync(join(WORKFLOWS, "trunk-red.yml"), "utf8");
+  const expression = (key: string) => {
+    const source = yml.match(new RegExp(`^ +${key}: \\$\\{\\{ (.*) \\}\\}$`, "m"))?.[1];
+    assert.ok(source, `trunk-red.yml has no ${key} expression`);
+    return new Function("github", "contains", "fromJSON", "format", `return ${source}`);
+  };
+  const [reports, group] = [expression("if"), expression("group")];
+  const cases: [conclusion: string, event: string, head: string, counts: boolean][] = [
+    ["failure", "push", "old", true],
+    ["success", "push", "old", true],
+    ["cancelled", "push", "old", false],
+    ["cancelled", "push", "newest", true],
+    ["cancelled", "schedule", "old", true],
+    ["skipped", "push", "newest", false],
+    ["failure", "pull_request", "newest", false],
+  ];
+  for (const [conclusion, event, head_sha, counts] of cases) {
+    const github = { sha: "newest", run_id: 7, event: { workflow_run: { conclusion, event, head_sha } } };
+    const args = [
+      github,
+      (list: string[], item: string) => list.includes(item),
+      JSON.parse,
+      (text: string, value: number) => text.replace("{0}", String(value)),
+    ];
+    const label = `${conclusion} ${event} on the ${head_sha} commit`;
+    assert.equal(reports(...args), counts, `${label}: reported`);
+    assert.equal(group(...args), counts ? "trunk-red" : "trunk-red-ignored-7", `${label}: queue`);
+  }
+});
+
 // Workflows that run on main but whose result is not a verdict on the code. Every other one
 // must be watched: Node flag drift failed every night from August to November because it was
 // never added to trunk-red's list, so nothing reported it.

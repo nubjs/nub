@@ -55,21 +55,24 @@ permissions:
 
 # Serialize so two failing workflows finishing together can't both create the
 # tracking issue (the find-or-create below is read-then-write, not atomic). `queue: max`
-# because a newer pending run otherwise replaces the older one, and a merge cancels every
-# watched workflow at once: that burst of no-op events could drop a queued failure report.
+# because a newer pending run otherwise replaces the older one. That queue holds 100 runs and
+# GitHub fails any past it, so an event with nothing to report gets a group of its own:
+# twenty merges in a row cancel about 300 runs, which filled the queue on 2026-12-22.
 concurrency:
-  group: trunk-red
+  group: ${{ github.event.workflow_run.event != 'pull_request' && (contains(fromJSON('["failure", "success"]'), github.event.workflow_run.conclusion) || (github.event.workflow_run.conclusion == 'cancelled' && (github.event.workflow_run.event != 'push' || github.event.workflow_run.head_sha == github.sha))) && 'trunk-red' || format('trunk-red-ignored-{0}', github.run_id) }}
   cancel-in-progress: false
   queue: max
 
 jobs:
   report:
     # `skipped` is not signal, and neither is a superseded `cancelled`: main's CI
-    # concurrency group is cancel-in-progress, so a merge burst routinely cancels runs.
-    # A job that ran past its `timeout-minutes` also ends `cancelled`, so the step tells
-    # the two apart. A pull-request run is not trunk either, but `branches: [main]`
-    # matches a fork PR opened from the fork's own main branch, so it is excluded by event.
-    if: ${{ github.event.workflow_run.event != 'pull_request' && contains(fromJSON('["failure", "success", "cancelled"]'), github.event.workflow_run.conclusion) }}
+    # concurrency group is cancel-in-progress, so a merge cancels the push runs of the
+    # commit before it. `github.sha` is main's newest commit in this event, so a push run
+    # cancelled on an older one was superseded. A job that ran past its `timeout-minutes`
+    # also ends `cancelled`; the step tells that from the rest. A pull-request run is not
+    # trunk either, but `branches: [main]` matches a fork PR opened from the fork's own
+    # main branch, so it is excluded by event. The concurrency group repeats this condition.
+    if: ${{ github.event.workflow_run.event != 'pull_request' && (contains(fromJSON('["failure", "success"]'), github.event.workflow_run.conclusion) || (github.event.workflow_run.conclusion == 'cancelled' && (github.event.workflow_run.event != 'push' || github.event.workflow_run.head_sha == github.sha))) }}
     runs-on: ubuntu-latest
     steps:
       - name: File / update / resolve the trunk-red tracking issue
