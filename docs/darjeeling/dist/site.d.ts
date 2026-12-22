@@ -27,6 +27,15 @@ export type Site = {
         creator?: string;
         site?: string;
     };
+    /** Top-bar links shown on the right of the desktop bar (`DocsShell` with `pages`). */
+    nav?: readonly {
+        label: string;
+        href: string;
+    }[];
+    /** Base URL for per-page "Edit page ↗" links in the footer (e.g. `https://github.com/org/repo/blob/main/site/content/docs`). */
+    editBase?: string;
+    /** Whether the minimal footer includes the Variadic project mark and link. */
+    variadic?: boolean;
     /** The line at the foot of the page's column: the licence and the copyright. */
     footer?: string;
     /** The web app manifest's background and theme colour. */

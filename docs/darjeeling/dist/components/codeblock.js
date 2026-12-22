@@ -16,32 +16,33 @@ export function Pre({ className, ...props }) {
 export function CodeBlock({ ref, title, keepBackground = false, icon, Actions = () => null, children, className, ...props }) {
     const inTab = use(InTabsContext);
     return (_jsxs("figure", { ref: ref, dir: "ltr", ...props, tabIndex: -1, className: [
-            inTab ? 'bg-fd-secondary -mx-px -mb-px last:rounded-b-xl' : 'my-4 bg-fd-card rounded-xl',
+            inTab ? 'bg-fd-secondary -mx-px -mb-px' : 'my-4 bg-fd-card',
             keepBackground && 'bg-(--shiki-light-bg) dark:bg-(--shiki-dark-bg)',
-            'shiki relative border shadow-sm not-prose overflow-hidden text-sm',
+            'shiki relative border not-prose text-sm',
             className,
         ]
             .filter(Boolean)
-            .join(' '), children: [title ? (_jsxs("div", { className: "flex text-fd-muted-foreground items-center gap-2 h-9.5 border-b px-4", children: [typeof icon === 'string' ? _jsx("div", { className: "[&_svg]:size-3.5", dangerouslySetInnerHTML: { __html: icon } }) : icon, _jsx("figcaption", { className: "flex-1 truncate", children: title }), Actions({ className: '-me-2' })] })) : (Actions({ className: 'absolute top-3 right-2 z-2 backdrop-blur-lg rounded-lg text-fd-muted-foreground' })), _jsx("div", { role: "region", tabIndex: 0, className: "text-[0.8125rem] py-3.5 overflow-auto max-h-[600px] fd-scroll-container focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-fd-ring", style: {
+            .join(' '), children: [title ? (_jsxs("div", { className: "flex text-fd-muted-foreground items-center gap-2 h-9.5 border-b px-4", children: [typeof icon === 'string' ? _jsx("div", { className: "[&_svg]:size-3.5", dangerouslySetInnerHTML: { __html: icon } }) : icon, _jsx("figcaption", { className: "flex-1 truncate", children: title }), Actions({ className: '-me-2' })] })) : (Actions({ className: 'absolute top-3 right-2 z-2 backdrop-blur-lg text-fd-muted-foreground' })), _jsx("div", { role: "region", tabIndex: 0, className: "text-[0.8125rem] py-3.5 overflow-auto max-h-[600px] fd-scroll-container focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-fd-ring", style: {
                     '--padding-right': !title ? 'calc(var(--spacing) * 8)' : undefined,
+                    maxHeight: props['data-max-lines'] ? `calc(${Number(props['data-max-lines'])} * 1.7 * var(--dk-code-size, 13px) + 1.75rem)` : undefined,
                     counterSet: props['data-line-numbers'] ? `line ${Number(props['data-line-numbers-start'] ?? 1) - 1}` : undefined,
                 }, children: children })] }));
 }
 /** A group of code tabs (remark-code-tab writes one for consecutive blocks with a `tab`). */
 export function CodeBlockTabs({ className, children, ...props }) {
     const nested = use(InTabsContext);
-    return (_jsx(BaseTabs, { ...props, className: ['bg-fd-card rounded-xl border', !nested && 'my-4', className].filter(Boolean).join(' '), children: _jsx(InTabsContext, { value: true, children: children }) }));
+    return (_jsx(BaseTabs, { ...props, className: ['bg-fd-card border', !nested && 'my-4', className].filter(Boolean).join(' '), children: _jsx(InTabsContext, { value: true, children: children }) }));
 }
 export function CodeBlockTabsList({ className, ...props }) {
     return _jsx(BaseTabsList, { ...props, className: ['flex flex-row px-2 overflow-x-auto text-fd-muted-foreground', className].filter(Boolean).join(' ') });
 }
 export function CodeBlockTabsTrigger({ children, className, ...props }) {
-    return (_jsxs(BaseTabsTrigger, { ...props, className: [
+    return (_jsx(BaseTabsTrigger, { ...props, className: [
             'relative group inline-flex text-sm font-medium text-nowrap items-center transition-colors gap-2 px-2 py-1.5 hover:text-fd-accent-foreground data-[state=active]:text-fd-primary [&_svg]:size-3.5',
             className,
         ]
             .filter(Boolean)
-            .join(' '), children: [_jsx("div", { className: "absolute inset-x-2 bottom-0 h-px group-data-[state=active]:bg-fd-primary" }), children] }));
+            .join(' '), children: children }));
 }
 export function CodeBlockTab(props) {
     return _jsx(BaseTabsContent, { ...props });

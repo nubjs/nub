@@ -8,11 +8,14 @@ export type PageListEntry = {
     badge?: string;
     external?: boolean;
 };
-/** A page of a group. `items` are the pages under it, listed after it a level in. */
-export type PageListItem = PageListEntry & {
+/** A page of a group, or a pure collapsible folder when `href` is omitted. `items` are the pages under it, listed after it a level in. `expandable` draws a right-aligned disclosure chevron even while collapsed. */
+export type PageListItem = (PageListEntry | (Omit<PageListEntry, 'href'> & {
+    href?: undefined;
+})) & {
     items?: PageListEntry[];
+    expandable?: boolean;
 };
-/** Every page of the list in reading order: each page, then the pages under it. */
+/** Every page of the list in reading order: each linked page, then the pages under it. */
 export declare const pagesOf: (groups: PageListGroup[]) => PageListEntry[];
 /** A group of pages, under a label or, with none, the list's main run. */
 export type PageListGroup = {
@@ -37,10 +40,11 @@ export type PageList = {
  * Collapsing sets `data-dk-sidebar-collapsed` on `<html>` (persisted in `localStorage`) and
  * reveals a quiet top-left reopen button so the reader can bring the column back at any time.
  */
-export declare function PageListColumn({ list, brand, github }: {
+export declare function PageListColumn({ list, brand, github, hasTopbar }: {
     list: PageList;
     brand: ReactNode;
     github: string;
+    hasTopbar?: boolean;
 }): import("react").JSX.Element;
 /**
  * Below 64rem, where the left column is gone: the left end of the sticky strip above the page, the

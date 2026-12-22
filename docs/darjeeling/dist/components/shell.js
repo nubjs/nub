@@ -1,5 +1,5 @@
 import { jsx as _jsx, jsxs as _jsxs, Fragment as _Fragment } from "react/jsx-runtime";
-import { TocFooter, TocHeader, TocStar, TopRow } from './chrome';
+import { DocsTopbar, MinimalFooter, TocFooter, TocHeader, TocStar, TopRow } from './chrome';
 import { Link } from './link';
 import { DocsBody, DocsLayout, DocsPage, DocsTitle } from './layout';
 import { TocFollow } from './toc-follow';
@@ -49,24 +49,35 @@ function Pager({ list }) {
     const name = (p) => (p.code ? _jsx("code", { children: p.title }) : p.title);
     return (_jsxs("nav", { className: "dk-pager", "aria-label": "Previous and next pages", children: [prev ? (_jsxs(Link, { href: prev.href, className: "dk-pager-prev", rel: "prev", children: [_jsxs("span", { className: "dk-pager-label", children: [_jsx("svg", { viewBox: "0 0 16 16", "aria-hidden": "true", children: _jsx("path", { d: "M13.5 8h-11M7 3.5 2.5 8 7 12.5" }) }), "Previous"] }), _jsx("span", { className: "dk-pager-title", children: name(prev) })] })) : null, next ? (_jsxs(Link, { href: next.href, className: "dk-pager-next", rel: "next", children: [_jsxs("span", { className: "dk-pager-label", children: ["Next", _jsx("svg", { viewBox: "0 0 16 16", "aria-hidden": "true", children: _jsx("path", { d: "M2.5 8h11M9 3.5 13.5 8 9 12.5" }) })] }), _jsx("span", { className: "dk-pager-title", children: name(next) })] })) : null] }));
 }
-export function DocsShell({ tree, eyebrow, title, description, headerAfter, toc, fold, centered, pages, pageTitle, brand, github, star = true, before, titleAside, footer, children, }) {
-    const body = (_jsxs(_Fragment, { children: [before, eyebrow ? _jsx("div", { className: "dk-eyebrow", children: eyebrow }) : null, titleAside ? (_jsxs("div", { className: "dk-title-row", children: [_jsx(DocsTitle, { children: title }), titleAside] })) : (_jsx(DocsTitle, { children: title })), description ? _jsx("p", { className: "dk-description", children: description }) : null, headerAfter, _jsx(DocsBody, { children: children }), pages ? _jsx(Pager, { list: pages }) : null, footer ? _jsx("footer", { className: "dk-footer", children: footer }) : null] }));
+export function DocsShell({ tree, eyebrow, title, description, headerAfter, toc, hideToc = false, fold, centered, pages, pageTitle, brand, github, topbar = true, nav, editUrl, variadic, stars, star, before, titleAside, footer, children, }) {
+    const showTopbar = Boolean(topbar && (pages || !centered));
+    const showTocStar = star ?? !showTopbar;
+    const resolvedFooter = showTopbar && (typeof footer === 'string' || footer === undefined) && (footer || github || editUrl || variadic) ? (_jsx(MinimalFooter, { legal: footer, github: github, editUrl: editUrl, variadic: variadic, stars: stars })) : (footer);
+    const renderedEyebrow = Array.isArray(eyebrow) && eyebrow.every((seg) => typeof seg === 'string')
+        ? eyebrow.map((seg, i) => (_jsxs("span", { className: "dk-eyebrow-seg", children: [i > 0 ? (_jsx("span", { className: "dk-eyebrow-sep", "aria-hidden": "true", children: "/" })) : null, _jsx("span", { children: seg })] }, `${seg}-${i}`)))
+        : eyebrow;
+    const body = (_jsxs(_Fragment, { children: [before, renderedEyebrow ? _jsx("div", { className: "dk-eyebrow", children: renderedEyebrow }) : null, titleAside ? (_jsxs("div", { className: "dk-title-row", children: [_jsx(DocsTitle, { children: title }), titleAside] })) : (_jsx(DocsTitle, { children: title })), description ? _jsx("p", { className: "dk-description", children: description }) : null, headerAfter, _jsx(DocsBody, { children: children }), pages ? _jsx(Pager, { list: pages }) : null, resolvedFooter ? _jsx("footer", { className: "dk-footer", children: resolvedFooter }) : null] }));
     // The entries the table of contents lists. A page with none has no column for it, not one that
     // says "No headings": its room stays, so the page's column sits where every other page's does.
-    const listed = centered ? [] : foldToc(toc, fold);
+    const listed = centered || hideToc ? [] : foldToc(toc, fold);
     if (pages) {
-        return (_jsxs(DocsLayout, { tree: tree, "data-dk-pages": "", "data-dk-wide": centered ? '' : undefined, style: centered ? { '--dk-column': centered } : undefined, children: [_jsx(PageListColumn, { list: pages, brand: brand, github: github }), _jsx(TopRow, { brand: brand, github: github, paged: true }), _jsx(PageListMenu, { list: pages, brand: brand, github: github, title: pageTitle ?? '' }), _jsx(DocsPage, { toc: listed, column: listed.length
-                        ? {
-                            className: 'ps-4 pt-8',
-                            footer: (_jsxs(_Fragment, { children: [_jsx(TocFollow, {}), star && toc.length ? _jsx(TocStar, { github: github }) : null] })),
-                        }
-                        : undefined, popover: listed.length > 0, children: body })] }));
+        const wideStyle = centered ? { '--dk-column': centered } : undefined;
+        return (_jsxs("div", { className: showTopbar ? 'dk-shell-bp' : undefined, style: showTopbar ? wideStyle : undefined, children: [showTopbar ? _jsx(DocsTopbar, { brand: brand, github: github, nav: nav }) : null, _jsxs(DocsLayout, { tree: tree, "data-dk-pages": "", "data-dk-topbar": showTopbar ? '' : undefined, "data-dk-wide": centered ? '' : undefined, style: showTopbar ? undefined : wideStyle, children: [_jsx(PageListColumn, { list: pages, brand: brand, github: github, hasTopbar: showTopbar }), _jsx(TopRow, { brand: brand, github: github, paged: true }), _jsx(PageListMenu, { list: pages, brand: brand, github: github, title: pageTitle ?? '' }), _jsx(DocsPage, { toc: listed, column: listed.length
+                                ? {
+                                    className: 'ps-4 pt-8',
+                                    footer: (_jsxs(_Fragment, { children: [_jsx(TocFollow, {}), showTocStar && toc.length ? _jsx(TocStar, { github: github }) : null] })),
+                                }
+                                : undefined, popover: listed.length > 0, children: body })] })] }));
     }
-    return (_jsxs(DocsLayout, { tree: tree, style: centered ? { '--dk-column': centered, '--fd-layout-width': 'calc(var(--dk-column) + 4rem)' } : LEFT_TOC, children: [_jsx(TopRow, { brand: brand, github: github, centered: centered !== undefined }), _jsx(DocsPage, { toc: listed, column: centered
+    const singleLayout = (_jsxs(DocsLayout, { tree: tree, "data-dk-topbar": showTopbar ? '' : undefined, style: centered ? { '--dk-column': centered, '--fd-layout-width': 'calc(var(--dk-column) + 4rem)' } : LEFT_TOC, children: [_jsx(TopRow, { brand: brand, github: github, centered: centered !== undefined }), _jsx(DocsPage, { toc: listed, column: centered
                     ? undefined
                     : {
-                        header: _jsx(TocHeader, { brand: brand }),
-                        footer: (_jsxs(_Fragment, { children: [_jsx(TocFollow, {}), _jsx(TocFooter, { github: github })] })),
-                        className: 'justify-self-end ps-4 pt-8',
+                        header: showTopbar ? undefined : _jsx(TocHeader, { brand: brand }),
+                        footer: (_jsxs(_Fragment, { children: [_jsx(TocFollow, {}), showTopbar ? null : _jsx(TocFooter, { github: github })] })),
+                        className: showTopbar ? 'justify-self-end' : 'justify-self-end ps-4 pt-8',
                     }, popover: !centered && listed.length > 0, children: body })] }));
+    if (showTopbar) {
+        return (_jsxs("div", { className: "dk-shell-bp", "data-dk-single": "", children: [_jsx(DocsTopbar, { brand: brand, github: github, nav: nav }), singleLayout] }));
+    }
+    return singleLayout;
 }

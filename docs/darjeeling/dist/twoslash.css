@@ -31,7 +31,7 @@
     0 4px 6px -1px rgb(0 0 0 / 0.1),
     0 2px 4px -2px rgb(0 0 0 / 0.1);
   border: 1px solid var(--color-fd-border);
-  border-radius: 6px;
+  border-radius: 0;
   padding: 8px;
   z-index: 8;
   color: var(--color-fd-popover-foreground);
@@ -57,7 +57,7 @@
   height: 6px;
   border-top-width: 1px;
   border-right-width: 1px;
-  border-color: var(--color-fd-primary);
+  border-color: var(--color-fd-border);
   background-color: var(--color-fd-popover);
 }
 
@@ -205,7 +205,7 @@
   max-width: min(450px, 96vw);
   max-height: 400px;
   overflow: auto;
-  border-radius: var(--radius-xl);
+  border-radius: 0;
   border: 1px solid var(--color-fd-border);
   background-color: var(--color-fd-popover);
   padding: calc(var(--spacing) * 3);

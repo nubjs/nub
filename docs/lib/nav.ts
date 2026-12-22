@@ -1,7 +1,8 @@
 import type { PageList } from 'darjeeling/shell';
 
-type PageListGroup = PageList['groups'][number];
-type PageListItem = PageListGroup['items'][number];
+// Every entry in Nub's list is a page, so its items keep `href` required where Darjeeling's allow a bare folder.
+type NavItem = PageList['groups'][number]['items'][number] & { href: string };
+type NavGroup = Omit<PageList['groups'][number], 'items'> & { items: NavItem[] };
 
 export const ORIGIN = 'https://nubjs.com';
 export const GITHUB_URL = 'https://github.com/nubjs/nub';
@@ -10,7 +11,7 @@ export const GITHUB_URL = 'https://github.com/nubjs/nub';
  * The sidebar hierarchy for Nub's docs and guides, matching each page's frontmatter title
  * verbatim and carrying right-aligned mono command/file chips on command pages.
  */
-export const ALL_PAGE_GROUPS: PageListGroup[] = [
+export const ALL_PAGE_GROUPS: NavGroup[] = [
   {
     items: [
       { title: 'Introduction', href: '/docs' },
@@ -90,7 +91,7 @@ export const ALL_PAGE_GROUPS: PageListGroup[] = [
   },
 ];
 
-export const PAGE_LINKS: PageListItem[] = [
+export const PAGE_LINKS: NavItem[] = [
   { title: 'Home', href: ORIGIN },
   { title: 'Blog', href: `${ORIGIN}/blog` },
 ];
@@ -113,7 +114,7 @@ export function ogImageUrl(title: string, eyebrow: string): string {
 }
 
 /** Filters `ALL_PAGE_GROUPS` to pages that exist in the published `urls` set (hiding `unpublished: true` entries in production). */
-export function filterPageGroups(publishedUrls: ReadonlySet<string>): PageListGroup[] {
+export function filterPageGroups(publishedUrls: ReadonlySet<string>): NavGroup[] {
   return ALL_PAGE_GROUPS.map((group) => ({
     ...group,
     items: group.items

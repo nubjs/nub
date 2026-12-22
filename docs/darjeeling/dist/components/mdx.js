@@ -1,11 +1,13 @@
 import { jsx as _jsx } from "react/jsx-runtime";
 import { Accordion, Accordions } from './accordion';
 import { Callout } from './callout';
+import { Compare, CompareCell, CompareEntry, CompareList, CompareRow } from './compare';
 import { CodeBlock, CodeBlockTab, CodeBlockTabsList, CodeBlockTabsTrigger, Pre } from './codeblock';
 import { CodeCopyButton } from './code-copy';
 import { CodeTabs } from './code-tabs';
 import { Details } from './details';
 import { Heading } from './heading';
+import { LinkCard, LinkCards } from './link-cards';
 import { defaultMdxComponents } from './mdx-defaults';
 import { Tab, Tabs } from './tabs';
 import * as Twoslash from './twoslash';
@@ -32,7 +34,14 @@ export function docsMdxComponents(components) {
         Accordion,
         Accordions,
         Callout,
+        Compare,
+        CompareRow,
+        CompareCell,
+        CompareList,
+        CompareEntry,
         Details,
+        LinkCard,
+        LinkCards,
         Tab: (props) => _jsx(Tab, { forceMount: true, ...props }),
         Tabs,
         CodeBlockTabs: CodeTabs,

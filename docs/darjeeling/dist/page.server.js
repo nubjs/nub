@@ -74,6 +74,48 @@ export function ogAltOf(slug = '') {
         return site.ogAlt;
     return `${site.name}: ${page.data.title ?? ''}`;
 }
+let cachedStars = null;
+function formatStarCount(count) {
+    return count >= 1000 ? `${(count / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(count);
+}
+/**
+ * Fetch the repository's GitHub star count at build/prerender time (cached for 15 minutes in the
+ * process, with a Shields.io fallback if unauthenticated GitHub API rate-limits). Never runs in the
+ * browser, preserving Darjeeling's zero-offsite-request guarantee.
+ */
+export async function fetchGitHubStars(repoUrl = site.repo) {
+    const slug = repoUrl.replace(/^https?:\/\/github\.com\//, '').replace(/\/$/, '');
+    if (!slug || !slug.includes('/'))
+        return null;
+    if (cachedStars && cachedStars.repo === slug && Date.now() - cachedStars.at < 15 * 60 * 1000) {
+        return cachedStars.value;
+    }
+    let value = null;
+    try {
+        const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'darjeeling-docs' };
+        if (process.env.GITHUB_TOKEN)
+            headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+        const res = await fetch(`https://api.github.com/repos/${slug}`, { headers, signal: AbortSignal.timeout(4000) });
+        if (res.ok) {
+            const json = (await res.json());
+            if (typeof json.stargazers_count === 'number')
+                value = formatStarCount(json.stargazers_count);
+        }
+        if (!value) {
+            const shields = await fetch(`https://img.shields.io/github/stars/${slug}.json`, { signal: AbortSignal.timeout(4000) });
+            if (shields.ok) {
+                const json = (await shields.json());
+                if (typeof json.value === 'string' && json.value.trim())
+                    value = json.value.trim();
+            }
+        }
+    }
+    catch {
+        value = null;
+    }
+    cachedStars = { repo: slug, value, at: Date.now() };
+    return value;
+}
 /**
  * A page's loader, for the site's `app/routes/page.tsx`: run at build time only, when the page is
  * rendered to a file, it gives the page as its meta tags and its shell need it, without its content,

@@ -3,9 +3,11 @@ import type React from 'react';
 import type { ComponentProps } from 'react';
 import { Accordion, Accordions } from './accordion';
 import { Callout } from './callout';
+import { Compare, CompareCell, CompareEntry, CompareList, CompareRow } from './compare';
 import { CodeBlock, CodeBlockTab, CodeBlockTabsList, CodeBlockTabsTrigger } from './codeblock';
 import { CodeTabs } from './code-tabs';
 import { Details } from './details';
+import { LinkCard, LinkCards } from './link-cards';
 import { Tab, Tabs } from './tabs';
 import * as Twoslash from './twoslash';
 declare module 'mdx/types.js' {
@@ -218,7 +220,14 @@ export declare function docsMdxComponents(components?: MDXComponents): {
     Accordion: typeof Accordion;
     Accordions: typeof Accordions;
     Callout: typeof Callout;
+    Compare: typeof Compare;
+    CompareRow: typeof CompareRow;
+    CompareCell: typeof CompareCell;
+    CompareList: typeof CompareList;
+    CompareEntry: typeof CompareEntry;
     Details: typeof Details;
+    LinkCard: typeof LinkCard;
+    LinkCards: typeof LinkCards;
     Tab: (props: ComponentProps<typeof Tab>) => React.JSX.Element;
     Tabs: typeof Tabs;
     CodeBlockTabs: typeof CodeTabs;

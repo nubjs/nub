@@ -25,7 +25,7 @@ type NubPageData = PageData & {
   eyebrow: string;
   pageUrl: string;
   markdownPath: string;
-  stars: number | null;
+  starCount: number | null;
 };
 
 export async function loader({ params }: Route.LoaderArgs): Promise<NubPageData> {
@@ -58,7 +58,7 @@ export async function loader({ params }: Route.LoaderArgs): Promise<NubPageData>
     publishedUrls,
     eyebrow,
     pageUrl,
-    stars,
+    starCount: stars,
   };
 }
 
@@ -91,12 +91,13 @@ export default function DocsRoute({ loaderData }: Route.ComponentProps<typeof lo
       data={loaderData}
       brand={<Brand />}
       components={mdxComponents}
+      topbar={false}
       pages={buildPageList(loaderData.pageUrl, published)}
       pageTitle={pageTitleFor(loaderData.pageUrl, loaderData.title)}
       eyebrow={eyebrowNode}
       description={loaderData.description || undefined}
       headerAfter={<AIActions markdownUrl={loaderData.markdownPath} githubUrl={GITHUB_URL} />}
-      footer={<PageStarFooter stars={loaderData.stars} />}
+      footer={<PageStarFooter stars={loaderData.starCount} />}
     />
   );
 }

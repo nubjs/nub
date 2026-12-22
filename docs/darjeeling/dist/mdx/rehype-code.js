@@ -24,9 +24,9 @@ function parsePre(node) {
     };
 }
 const textOf = (node) => node.children ? node.children.map(textOf).join('') : typeof node.value === 'string' ? node.value : '';
-/** A code fence's attributes, as `title="…"`, `tab='…'`, `lineNumbers=10`, or bare `noCopy` / `full`. */
+/** A code fence's attributes, as `title="…"`, `tab='…'`, `lineNumbers=10`, `maxLines=20`, or bare `noCopy` / `full` / `maxLines`. */
 const attributeRegex = /(?<=^|\s)(?<name>[a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|(\d+)))?/g;
-const attributeNames = ['title', 'tab', 'noCopy', 'lineNumbers', 'full'];
+const attributeNames = ['title', 'tab', 'noCopy', 'lineNumbers', 'full', 'maxLines'];
 /** What a code block's meta string gives Shiki's `meta`, which `CodeBlock` gets as props. */
 function parseMeta(meta) {
     const data = {};
@@ -38,6 +38,9 @@ function parseMeta(meta) {
             data.allowCopy = 'false';
         else if (name === 'full')
             data['data-full'] = true;
+        // A bare `maxLines` is 13 lines, which a long output (a schema, generated code, a terminal dump) scrolls past.
+        else if (name === 'maxLines')
+            data['data-max-lines'] = typeof value === 'number' && value > 0 ? value : 13;
         else if (name === 'lineNumbers') {
             data['data-line-numbers'] = true;
             if (typeof value === 'number')

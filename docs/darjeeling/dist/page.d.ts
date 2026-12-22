@@ -18,6 +18,8 @@ export type PageData = {
     imageAlt?: string;
     /** The address of the page's Markdown: its `.md` on a site of several pages, `/llms.txt` on a site of one. */
     markdown: string;
+    /** Optional build-time formatted GitHub star count for `MinimalFooter`. */
+    stars?: string | null;
 };
 /** A compiled MDX file of a page. */
 export type PageFile = Pick<MdxModule, 'default' | 'toc'>;

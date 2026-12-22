@@ -180,6 +180,14 @@
   box-shadow: 0 18px 45px -34px rgb(0 0 0 / 0.85), 0 1px 2px rgb(0 0 0 / 0.24);
 }
 
+/* Darjeeling draws code plates in the page's own ground; Nub's stay on the always-dark panel, so
+   the plate and its title bar take the panel's colours in both themes. */
+#nd-page figure.shiki,
+#nd-page .dk-code-tabs {
+  --dk-plate: var(--nub-code-background);
+  --dk-plate-bar: color-mix(in srgb, var(--nub-code-foreground) 5%, var(--nub-code-background));
+}
+
 #nd-page figure.shiki > div:first-child:has(figcaption) {
   border-color: var(--nub-code-border);
   color: var(--nub-code-muted);
@@ -289,6 +297,9 @@
 }
 #nd-page .dk-pager-label svg {
   translate: 0 0;
+}
+#nd-page .dk-callout-head svg {
+  transform: translateY(0.5px);
 }
 .dk-toc-star-link svg {
   translate: 0 1px;

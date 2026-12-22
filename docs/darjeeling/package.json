@@ -116,7 +116,7 @@
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "tailwindcss": "^4.1.0",
-    "vite": "^8.3.4"
+    "vite": "^8.3.7"
   },
   "scripts": {
     "build": "node build.mjs",
@@ -143,7 +143,7 @@
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "tailwindcss": "^4.1.0",
-    "vite": "8.3.4"
+    "vite": "8.3.8"
   },
   "sideEffects": [
     "./dist/style.css"
