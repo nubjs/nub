@@ -180,8 +180,7 @@ pub(crate) fn write_and_log_lockfile(
     // a fresh project; fall back to the configured
     // `defaultLockfileFormat` (aube-lock.yaml unless overridden) only
     // when neither pins one.
-    let kind = super::resolve_lockfile_kind_for_write(cwd)?
-        .unwrap_or_else(|| super::default_lockfile_kind_for_cwd(cwd));
+    let kind = super::lockfile_kind_for_write(cwd)?;
     let written_path = aube_lockfile::write_lockfile_as(cwd, graph, manifest, kind)
         .into_diagnostic()
         .wrap_err("failed to write lockfile")?;
