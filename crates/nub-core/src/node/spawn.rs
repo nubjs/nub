@@ -3168,10 +3168,10 @@ pub unsafe fn restore_fresh_invocation_environment() {
         }
     }
 
-    // Finding the preload can extract the runtime, so only for a value that may name it.
+    // Finding the preload can extract the runtime, so only for a value that names one.
     let Some(inherited) = env::var("NODE_OPTIONS")
         .ok()
-        .filter(|value| value.contains("preload"))
+        .filter(|value| names_nub_preload(value))
     else {
         return;
     };
@@ -3849,6 +3849,14 @@ pub fn without_ancestor_preloads(value: &str, own_preload: &str) -> String {
     };
     replace_preload_options(value, |_, value| before_nub(value))
         .unwrap_or_else(|| value.to_string())
+}
+
+/// Whether a `NODE_OPTIONS` loads a preload of any Nub's, going by its path alone.
+fn names_nub_preload(value: &str) -> bool {
+    replace_preload_options(value, |_, value| {
+        is_nub_preload_entry(&value.replace('\\', "/")).then(Vec::new)
+    })
+    .is_some()
 }
 
 /// `value` with each preload option `replace` answers for swapped for what it returns, or
@@ -4928,6 +4936,8 @@ mod tests {
             "--title=x --require=\"/agents/one two.cjs\" --conditions=nub \
              --import=file:///agents/three.mjs --no-warnings"
         );
+        assert!(names_nub_preload(&inherited));
+        assert!(!names_nub_preload("--require=/app/preload.cjs"));
 
         // Gone, or written by a nub that kept no record: Node answers for the file.
         fs::remove_file(&launch).unwrap();
