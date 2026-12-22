@@ -69,7 +69,7 @@ use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::names::{ReservedNames, generated_base};
 use super::program_path::{ProgramPath, Role, Roles};
-use super::{known_imports, loaders, metafile, native, native_layout};
+use super::{absent, known_imports, loaders, metafile, native, native_layout};
 use nub_core::compile::{NameRules, is_safe_relative_name_for};
 
 /// Where the source map goes. `Linked` and `External` both emit a real `.map`;
@@ -581,7 +581,19 @@ fn bundle_once(
         ..Default::default()
     };
 
-    let scan = Arc::new(DynamicImportScan::default());
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let guards = absent::Guards::default();
+    let scan = Arc::new(DynamicImportScan {
+        guards: Arc::clone(&guards),
+        ..Default::default()
+    });
+    let absent_plugin = Arc::new(absent::AbsentImports::new(
+        guards,
+        opts.alias
+            .iter()
+            .filter_map(|entry| split_once_eq(entry).map(|(from, _)| from))
+            .collect(),
+    ));
     // One collector behind both emitting plugins, so a file reached by an
     // `import` AND by a `new URL(…)` ships once.
     let collected = Arc::new(loaders::Assets::default());
@@ -684,6 +696,8 @@ fn bundle_once(
     if let Some(plugin) = &native_plugin {
         plugins.push(Arc::clone(plugin) as SharedPluginable);
     }
+    // Behind every other resolver, so it is asked only about what none of them claimed.
+    plugins.push(Arc::clone(&absent_plugin) as SharedPluginable);
     // Last, and observation-only: it never rewrites a module, so where it sits
     // among the transforms decides only whether the source length it records is
     // the authored text or the rewritten one. Last means what the bundler parsed.
@@ -791,15 +805,30 @@ fn bundle_once(
     // The anchor for the `--allow-dynamic-import` globs. Read once: a pattern must
     // mean the same thing for every site, and `current_dir` can in principle move
     // under a build.
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let emitted: BTreeSet<&str> = output
+        .assets
+        .iter()
+        .filter_map(|asset| match asset {
+            Output::Chunk(chunk) => Some(chunk.modules.keys.iter().map(|id| id.as_str())),
+            Output::Asset(_) => None,
+        })
+        .flatten()
+        .collect();
+    let survivors = absent_plugin.survivors(&emitted);
+    let fatal = absent_plugin.required_at_startup(COMPILE_ROOT_ID, &survivors);
     reject_unresolved(
         &sites,
         &output.warnings,
+        &fatal,
         &opts.allow_dynamic_import,
-        &cwd,
+        &working_dir,
         uses_plug_n_play(entry_abs),
         nothing_installed(entry_abs),
     )?;
+    let left_out = survivors
+        .into_values()
+        .chain(scan.take_left(&emitted))
+        .collect();
     // Every `import()` shape is excused by the flag and served by the same runtime
     // hook, so all are counted — omitting the variable-held one would ship an
     // artifact whose hook the build decided it did not need.
@@ -957,6 +986,7 @@ fn bundle_once(
     } else {
         BTreeSet::new()
     };
+    absent::report(&left_out);
     if !deferred.is_empty() {
         warn_deferred_imports(&deferred);
     }
@@ -1916,6 +1946,9 @@ const COMPILE_COMMONJS_REQUIRE_MARKER: &str = "var __nubRequireCache; function _
 fn is_node_commonjs_module(module: &rolldown_common::ModuleInfo) -> bool {
     if !module.input_format.is_commonjs() {
         return false;
+    }
+    if absent::is_generated(module.id.as_str()) {
+        return true;
     }
     let id = clean_url(module.id.as_str());
     match Path::new(id).extension().and_then(|ext| ext.to_str()) {
@@ -5947,6 +5980,10 @@ struct DynamicSite {
 #[derive(Debug, Default)]
 struct DynamicImportScan {
     sites: Mutex<Vec<DynamicSite>>,
+    guards: absent::Guards,
+    /// A `require` or a probe bound by the module itself, of a package that is not
+    /// installed, let through instead of refused. Keyed by the module it was found in.
+    left: Mutex<BTreeMap<String, Vec<absent::Absent>>>,
 }
 
 impl DynamicImportScan {
@@ -5955,6 +5992,100 @@ impl DynamicImportScan {
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default()
+    }
+
+    /// The packages left out by modules that reached the output.
+    fn take_left(&self, emitted: &BTreeSet<&str>) -> Vec<absent::Absent> {
+        self.left
+            .lock()
+            .map(|mut left| std::mem::take(&mut *left))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(id, _)| emitted.contains(id.as_str()))
+            .flat_map(|(_, records)| records)
+            .collect()
+    }
+
+    /// Decide each site the scan found: a dependency's optional import of a package that
+    /// is not installed is let through, and everything else stays in `scan.sites` to be
+    /// refused. Returns the text to splice in for the ones let through.
+    fn let_through(&self, id: &str, scan: &mut UnresolvableScan) -> Vec<(u32, String)> {
+        if absent::owning_package(id).is_none() {
+            return Vec::new();
+        }
+        let mut edits = Vec::new();
+        // Node links a module's whole graph before it evaluates any of it, so an absent
+        // package stops the imports written above it from running. Importing it first keeps
+        // that. JavaScript only: TypeScript drops an import used as a type, and this would
+        // bring it back.
+        if matches!(
+            Path::new(clean_url(id))
+                .extension()
+                .and_then(|ext| ext.to_str()),
+            Some("js" | "mjs")
+        ) {
+            for specifier in &scan.static_imports {
+                if absent::package_of(specifier).is_some()
+                    && absent::tolerates(id, specifier, false)
+                {
+                    let specifier = serde_json::to_string(specifier).expect("a string serializes");
+                    edits.push((0, format!("import {specifier};")));
+                }
+            }
+        }
+        let mut left = Vec::new();
+        // The probe gets the build's answer too. Left alone it would ask the machine, and a
+        // copy there would send the program on to an import that always fails.
+        for probe in &scan.probes {
+            if absent::package_of(&probe.specifier).is_some()
+                && !nub_phantom_core::builtins::is_builtin(&probe.specifier)
+                && absent::tolerates(id, &probe.specifier, probe.guarded)
+                && let Some(record) = absent::Absent::new(&probe.specifier, probe.form, id)
+            {
+                edits.push((
+                    probe.argument,
+                    format!("(()=>{{throw {}}})()||", record.error_expression()),
+                ));
+                left.push(record);
+            }
+        }
+        let marks = std::mem::take(&mut scan.marks);
+        let mut keep = marks.into_iter();
+        scan.sites.retain(|_| {
+            let Some(Some(mark)) = keep.next() else {
+                return true;
+            };
+            let specifier = &mark.specifier;
+            if absent::package_of(specifier).is_none()
+                || !absent::tolerates(id, specifier, mark.guarded)
+            {
+                return true;
+            }
+            let Some(record) = absent::Absent::new(specifier, absent::Form::Require, id) else {
+                return true;
+            };
+            // A `require` that is a function PARAMETER may be a bundle's own loader, which
+            // has the module; one the module bound itself is Node's.
+            if mark.module_require {
+                edits.push((
+                    mark.argument,
+                    format!("(()=>{{throw {}}})()||", record.error_expression()),
+                ));
+            }
+            left.push(record);
+            false
+        });
+        if !left.is_empty()
+            && let Ok(mut all) = self.left.lock()
+        {
+            all.insert(id.to_string(), left);
+        }
+        if !scan.named.is_empty()
+            && let Ok(mut guards) = self.guards.lock()
+        {
+            guards.insert(id.to_string(), std::mem::take(&mut scan.named));
+        }
+        edits
     }
 }
 
@@ -5968,9 +6099,12 @@ impl Plugin for DynamicImportScan {
         _ctx: SharedTransformPluginContext,
         args: &HookTransformArgs<'_>,
     ) -> impl std::future::Future<Output = HookTransformReturn> + Send {
-        let scan = scan_unresolvable_with_rewrites(args.id, args.code);
-        let rewritten = (!scan.dynamic_import_ignores.is_empty()).then(|| {
-            let magic = dynamic_import_magic_string(args.code, &scan.dynamic_import_ignores);
+        let mut scan = scan_unresolvable_with_rewrites(args.id, args.code);
+        let edits = self.let_through(args.id, &mut scan);
+        let changed = !scan.dynamic_import_ignores.is_empty() || !edits.is_empty();
+        let rewritten = changed.then(|| {
+            let magic =
+                dynamic_import_magic_string(args.code, &scan.dynamic_import_ignores, &edits);
             let code = magic.to_string();
             let map = magic.source_map(SourceMapOptions {
                 hires: Hires::Boundary,
@@ -6012,13 +6146,44 @@ fn scan_unresolvable(id: &str, source: &str) -> Vec<DynamicSite> {
 #[derive(Debug, Default)]
 struct UnresolvableScan {
     sites: Vec<DynamicSite>,
+    /// Parallel to `sites`. `None` for an `import()`.
+    marks: Vec<Option<RequireMark>>,
     dynamic_import_ignores: Vec<usize>,
+    /// Every literal specifier, and whether all the sites naming it are guarded.
+    named: BTreeMap<(absent::Form, String), bool>,
+    /// Specifiers of `import … from` and `export … from`, types excluded.
+    static_imports: BTreeSet<String>,
+    probes: Vec<Probe>,
+}
+
+/// `require.resolve("pkg")` or `import.meta.resolve("pkg")`: how a package asks whether an
+/// optional one is there before it imports it.
+#[derive(Debug, Clone)]
+struct Probe {
+    form: absent::Form,
+    specifier: String,
+    guarded: bool,
+    argument: u32,
+}
+
+/// What [`DynamicImportScan::let_through`] needs to know about a `require` that the
+/// diagnostic does not print.
+#[derive(Debug, Clone)]
+struct RequireMark {
+    guarded: bool,
+    argument: u32,
+    specifier: String,
+    /// `require` is bound at the module's top level rather than by a function parameter.
+    module_require: bool,
 }
 
 fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
     use oxc_allocator::Allocator;
     use oxc_ast::AstKind;
-    use oxc_ast::ast::{BindingPattern, CallExpression, Expression, FormalParameters, Statement};
+    use oxc_ast::ast::{
+        BindingPattern, CallExpression, ExportAllDeclaration, ExportNamedDeclaration, Expression,
+        FormalParameters, ImportDeclaration, Statement, TryStatement,
+    };
     use oxc_ast_visit::{Visit, walk};
     use oxc_parser::Parser;
     use oxc_span::{GetSpan, SourceType, Span};
@@ -6034,7 +6199,15 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
         /// Module-scope `const` specifiers this pass could read. See
         /// [`literal_consts`].
         consts: BTreeMap<String, Vec<String>>,
-        found: Vec<(SiteKind, Span, Vec<String>)>,
+        found: Vec<(SiteKind, Span, Vec<String>, Option<RequireMark>)>,
+        /// Per enclosing function, how many `try` blocks with a `catch` hold this node. A
+        /// function runs when it is called, so its caller's `try` says nothing here.
+        try_stack: Vec<usize>,
+        /// Starts of the `import()`s whose promise has a rejection handler attached.
+        handled: BTreeSet<u32>,
+        named: BTreeMap<(absent::Form, String), bool>,
+        static_imports: BTreeSet<String>,
+        probes: Vec<Probe>,
         /// Byte offsets at the start of every non-literal import argument.
         /// Rolldown's `/* @vite-ignore */` marker deliberately keeps the
         /// operation in the emitted JavaScript instead of making it a module
@@ -6045,6 +6218,14 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
     }
 
     impl Visitor<'_> {
+        fn in_try(&self) -> bool {
+            self.try_stack.last().is_some_and(|depth| *depth > 0)
+        }
+
+        fn name(&mut self, form: absent::Form, specifier: String, guarded: bool) {
+            *self.named.entry((form, specifier)).or_insert(true) &= guarded;
+        }
+
         fn require_is_local(&self) -> bool {
             self.module_binds_require || self.fn_stack.iter().any(|shadows| *shadows)
         }
@@ -6083,7 +6264,7 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
                 return None;
             };
             let renamed = callee.name == known_imports::OWN_REQUIRE;
-            if callee.name != "require" && !renamed {
+            if !names_require(&callee.name) {
                 return None;
             }
             let spec = static_specifier(call.arguments.first()?.as_expression()?)?;
@@ -6101,8 +6282,9 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
             match kind {
                 AstKind::Function(f) => self.fn_stack.push(binds_require(&f.params)),
                 AstKind::ArrowFunctionExpression(a) => self.fn_stack.push(binds_require(&a.params)),
-                _ => {}
+                _ => return,
             }
+            self.try_stack.push(0);
         }
 
         fn leave_node(&mut self, kind: AstKind<'a>) {
@@ -6111,6 +6293,46 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
                 AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
             ) {
                 self.fn_stack.pop();
+                self.try_stack.pop();
+            }
+        }
+
+        fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+            if !it.import_kind.is_type() {
+                self.static_imports.insert(it.source.value.to_string());
+            }
+        }
+
+        fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
+            if !it.export_kind.is_type() {
+                self.static_imports.insert(it.source.value.to_string());
+            }
+        }
+
+        fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
+            if let Some(source) = &it.source
+                && !it.export_kind.is_type()
+            {
+                self.static_imports.insert(source.value.to_string());
+            }
+            walk::walk_export_named_declaration(self, it);
+        }
+
+        fn visit_try_statement(&mut self, it: &TryStatement<'a>) {
+            // Only the block is covered: a throw in the handler or the finalizer leaves.
+            let caught = usize::from(it.handler.is_some());
+            if let Some(depth) = self.try_stack.last_mut() {
+                *depth += caught;
+            }
+            self.visit_block_statement(&it.block);
+            if let Some(depth) = self.try_stack.last_mut() {
+                *depth -= caught;
+            }
+            if let Some(handler) = &it.handler {
+                self.visit_catch_clause(handler);
+            }
+            if let Some(finalizer) = &it.finalizer {
+                self.visit_block_statement(finalizer);
             }
         }
 
@@ -6123,7 +6345,7 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
                     Some(literal) => (SiteKind::Attributed, vec![literal]),
                     None => self.classify_import(&imp.source),
                 };
-                self.found.push((kind, imp.span, resolves_to));
+                self.found.push((kind, imp.span, resolves_to, None));
                 let argument_start = imp.source.span().start as usize;
                 let import_start = imp.span.start as usize;
                 // Do not duplicate an author-supplied marker. Rolldown has
@@ -6133,14 +6355,98 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
                     self.dynamic_import_ignores.push(argument_start);
                 }
             }
+            if let Expression::ImportExpression(imp) = expr
+                && let Some(specifier) = static_specifier(&imp.source)
+            {
+                let guarded = self.in_try() || self.handled.contains(&imp.span.start);
+                self.name(absent::Form::DynamicImport, specifier, guarded);
+            }
             walk::walk_expression(self, expr);
         }
 
         fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-            if let Some(kind) = self.classify_require(call) {
-                self.found.push((kind, call.span, Vec::new()));
+            if let Some(import) = handled_import(call) {
+                self.handled.insert(import);
+            }
+            // One argument only: a second names where to look.
+            if let [argument] = call.arguments.as_slice()
+                && let Some(argument) = argument.as_expression()
+                && let Some(specifier) = static_specifier(argument)
+                && let Expression::StaticMemberExpression(member) = &call.callee
+                && member.property.name == "resolve"
+                && let Some(form) = match &member.object {
+                    Expression::Identifier(object)
+                        if names_require(&object.name)
+                            && !self.fn_stack.iter().any(|shadows| *shadows) =>
+                    {
+                        Some(absent::Form::Require)
+                    }
+                    Expression::MetaProperty(meta) if meta.property.name == "meta" => {
+                        Some(absent::Form::DynamicImport)
+                    }
+                    _ => None,
+                }
+            {
+                self.probes.push(Probe {
+                    form,
+                    specifier,
+                    guarded: self.in_try(),
+                    argument: argument.span().start,
+                });
+            }
+            if let Expression::Identifier(callee) = &call.callee
+                && names_require(&callee.name)
+                && let Some(argument) = call.arguments.first().and_then(|a| a.as_expression())
+                && let Some(specifier) = static_specifier(argument)
+            {
+                let guarded = self.in_try();
+                if let Some(kind) = self.classify_require(call) {
+                    let mark = RequireMark {
+                        guarded,
+                        argument: argument.span().start,
+                        specifier,
+                        module_require: !self.fn_stack.iter().any(|shadows| *shadows),
+                    };
+                    self.found.push((kind, call.span, Vec::new(), Some(mark)));
+                } else {
+                    self.name(absent::Form::Require, specifier, guarded);
+                }
             }
             walk::walk_call_expression(self, call);
+        }
+    }
+
+    /// `require`, or what [`known_imports`] renamed the module's own binding of it to.
+    fn names_require(name: &str) -> bool {
+        name == "require" || name == known_imports::OWN_REQUIRE
+    }
+
+    /// The start of the `import()` whose rejection `call` handles: `import(x).catch(f)`,
+    /// `import(x).then(f, g)`, and either at the end of a longer chain.
+    fn handled_import(call: &CallExpression<'_>) -> Option<u32> {
+        fn link<'e, 'a>(call: &'e CallExpression<'a>) -> Option<(&'e str, &'e Expression<'a>)> {
+            let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression()
+            else {
+                return None;
+            };
+            Some((member.property.name.as_str(), &member.object))
+        }
+        let (name, mut object) = link(call)?;
+        if !matches!((name, call.arguments.len()), ("catch", 1..) | ("then", 2..)) {
+            return None;
+        }
+        loop {
+            match object.get_inner_expression() {
+                Expression::ImportExpression(import) => return Some(import.span.start),
+                Expression::CallExpression(inner) => {
+                    let (name, next) = link(inner)?;
+                    if !matches!(name, "then" | "catch" | "finally") {
+                        return None;
+                    }
+                    object = next;
+                }
+                _ => return None,
+            }
         }
     }
 
@@ -6180,27 +6486,37 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
             BTreeMap::new()
         },
         found: Vec::new(),
+        try_stack: vec![0],
+        handled: BTreeSet::new(),
+        named: BTreeMap::new(),
+        static_imports: BTreeSet::new(),
+        probes: Vec::new(),
         dynamic_import_ignores: Vec::new(),
     };
     visitor.visit_program(&parsed.program);
 
-    let sites = visitor
+    let (sites, marks) = visitor
         .found
         .into_iter()
-        .map(|(kind, span, resolves_to)| {
+        .map(|(kind, span, resolves_to, mark)| {
             let (line, column) = line_col(source, span.start as usize);
-            DynamicSite {
+            let site = DynamicSite {
                 kind,
                 module: module.to_string(),
                 line,
                 column,
                 snippet: snippet(source, span.start as usize, span.end as usize),
                 resolves_to,
-            }
+            };
+            (site, mark)
         })
-        .collect();
+        .unzip();
     UnresolvableScan {
         sites,
+        marks,
+        named: visitor.named,
+        static_imports: visitor.static_imports,
+        probes: visitor.probes,
         dynamic_import_ignores: visitor.dynamic_import_ignores,
     }
 }
@@ -6213,20 +6529,30 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
 /// inserted text does not change JavaScript's runtime value or control flow.
 #[cfg(test)]
 fn ignore_dynamic_imports(source: &str, offsets: &[usize]) -> String {
-    dynamic_import_magic_string(source, offsets).to_string()
+    dynamic_import_magic_string(source, offsets, &[]).to_string()
 }
 
 /// Make the scanner escape rewrite together with a source map that accounts
 /// for every inserted marker. `prepend_right` fixes each insertion at the
 /// original source offset, so no reverse-order string mutation can shift a
 /// later insertion's location.
-fn dynamic_import_magic_string(source: &str, offsets: &[usize]) -> MagicString<'static> {
+///
+/// `edits` are texts to put at an offset. They go in first, so a marker sharing an offset
+/// lands ahead of them.
+fn dynamic_import_magic_string(
+    source: &str,
+    offsets: &[usize],
+    edits: &[(u32, String)],
+) -> MagicString<'static> {
     const MARKER: &str = "/* @vite-ignore */ ";
     let mut offsets = offsets.to_vec();
     offsets.sort_unstable();
     offsets.dedup();
 
     let mut magic = MagicString::new(source.to_owned());
+    for (offset, text) in edits {
+        magic.prepend_right(*offset, text.clone());
+    }
     for offset in offsets {
         // Every offset originates from an oxc span into `source`, so it is a
         // UTF-8 boundary. Re-check to keep this helper total if a future caller
@@ -6461,6 +6787,7 @@ pub(super) fn dynamic_import_allowed(patterns: &[String], cwd: &Path, module: &s
 fn reject_unresolved(
     sites: &[DynamicSite],
     warnings: &[BuildDiagnostic],
+    fatal: &[absent::Absent],
     allow_dynamic: &[String],
     cwd: &Path,
     pnp: bool,
@@ -6522,6 +6849,13 @@ fn reject_unresolved(
         let message = w.to_message_with(&diag_opts);
         any_in_dependency |= unresolved_importer_is_dependency(&message);
         lines.push(format!("\x20\x20{message}"));
+    }
+    for record in fatal {
+        any_in_dependency = true;
+        lines.push(format!(
+            "\x20\x20Could not resolve '{}' in {}\n\x20\x20\x20\x20imported before the program starts, so the program cannot run without it",
+            record.specifier, record.importer
+        ));
     }
     if lines.is_empty() {
         return Ok(());
@@ -8820,6 +9154,37 @@ mod tests {
             expected.contains("1.2.3 a required"),
             "the fixture itself, under Node: {expected}"
         );
+        assert_eq!(actual, expected);
+    }
+
+    /// Following one call renames the binding, and what the build settles about an absent
+    /// package still has to reach the calls that kept it.
+    #[test]
+    fn a_dependencys_optional_package_is_settled_beside_a_call_that_is_followed() {
+        let Some((expected, actual)) = run_source_and_bundle(
+            "create-require-optional",
+            &[
+                ("entry.mjs", r#"import "dep";"#),
+                (
+                    "node_modules/dep/package.json",
+                    r#"{ "version": "1.2.3", "type": "module",
+                        "peerDependenciesMeta": { "absent": { "optional": true } } }"#,
+                ),
+                (
+                    "node_modules/dep/index.js",
+                    r#"import { createRequire } from "node:module";
+                    const require = createRequire(import.meta.url);
+                    console.log(require("./package.json").version);
+                    for (const ask of [() => require("absent"), () => require.resolve("absent")]) {
+                        try { ask(); } catch (e) { console.log(e.code); }
+                    }
+                    try { require("absent"); } catch (e) { console.log(e.code); }
+                    try { require.resolve("absent"); } catch (e) { console.log(e.code); }"#,
+                ),
+            ],
+        ) else {
+            return;
+        };
         assert_eq!(actual, expected);
     }
 
@@ -11132,6 +11497,174 @@ globalThis.value = read();
     }
 
     #[test]
+    fn an_import_is_guarded_only_where_its_failure_is_caught() {
+        use absent::Form::{DynamicImport, Require};
+        let source = r#"
+            try { require("in-try"); } catch {}
+            try { require("no-catch"); } finally {}
+            try { x(); } catch { require("in-handler"); }
+            try { later(() => require("other-function")); } catch {}
+            import("caught").catch(() => {});
+            import("two-handlers").then(use, () => {});
+            import("chained").then(use).finally(done).catch(() => {});
+            import("one-handler").then(use);
+            Promise.all([import("not-its-own")]).catch(() => {});
+            async function f() { try { await import("awaited"); } catch {} }
+            try { require("both"); } catch {}
+            require("both");
+        "#;
+        let named = scan_unresolvable_with_rewrites("/p/x.js", source).named;
+        let guarded = |form, name: &str| named[&(form, name.to_string())];
+        for name in ["caught", "two-handlers", "chained", "awaited"] {
+            assert!(guarded(DynamicImport, name), "{name} is guarded");
+        }
+        for name in ["one-handler", "not-its-own"] {
+            assert!(!guarded(DynamicImport, name), "{name} is not guarded");
+        }
+        assert!(guarded(Require, "in-try"));
+        for name in ["no-catch", "in-handler", "other-function", "both"] {
+            assert!(!guarded(Require, name), "{name} is not guarded");
+        }
+    }
+
+    /// Lay out `files` as a project, bundle its `entry.mjs`, and return the emitted
+    /// code or the refusal.
+    fn bundle_project(name: &str, files: &[(&str, &str)]) -> std::result::Result<String, String> {
+        let dir = fixture_dir(name);
+        for (path, body) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let out = bundle(&dir.join("entry.mjs"), &opts())
+            .map(|bundled| emitted_chunk_code(&bundled))
+            .map_err(|err| err.to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    #[test]
+    fn a_dependencys_absent_optional_import_becomes_the_error_node_throws() {
+        const HOST: &str = r#"{ "name": "host", "main": "index.js", "optionalDependencies": { "listed": "1" },
+            "peerDependenciesMeta": { "peer": { "optional": true } } }"#;
+        for (name, body, code) in [
+            (
+                "try",
+                "try { require('gone'); } catch {}",
+                "MODULE_NOT_FOUND",
+            ),
+            (
+                "listed",
+                "exports.load = () => require('listed');",
+                "MODULE_NOT_FOUND",
+            ),
+            (
+                "resolve",
+                "try { require.resolve('gone'); } catch {}",
+                "MODULE_NOT_FOUND",
+            ),
+            (
+                "peer",
+                "exports.load = () => import('peer/sub.js');",
+                "ERR_MODULE_NOT_FOUND",
+            ),
+        ] {
+            let emitted = bundle_project(
+                &format!("absent-{name}"),
+                &[
+                    (
+                        "entry.mjs",
+                        "import * as host from 'host'; console.log(host);",
+                    ),
+                    ("node_modules/host/package.json", HOST),
+                    ("node_modules/host/index.js", body),
+                ],
+            )
+            .unwrap_or_else(|err| panic!("{name} must build: {err}"));
+            assert!(
+                emits_literal(&emitted, code) || emitted.contains(&format!("`{code}`")),
+                "{name} must carry Node's code {code}: {emitted}"
+            );
+            assert!(
+                !emitted.contains("require(\"gone\")")
+                    && !emitted.contains("resolve(\"gone\")")
+                    && !emitted.contains("resolve(`gone`)")
+                    && !emitted.contains("import(\"peer"),
+                "{name} must leave nothing to resolve where the program runs: {emitted}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_absent_import_stays_refused_where_it_is_the_authors_or_not_optional() {
+        const HOST: &str = r#"{ "name": "host", "main": "index.js" }"#;
+        let guarded = "try { require('gone'); } catch {} import('gone').catch(() => {});";
+        for (name, files) in [
+            (
+                "own-file",
+                vec![
+                    ("entry.mjs", "import('gone').catch(() => {});"),
+                    ("node_modules/other/package.json", "{}"),
+                ],
+            ),
+            (
+                "unguarded",
+                vec![
+                    ("entry.mjs", "import 'host';"),
+                    ("node_modules/host/package.json", HOST),
+                    (
+                        "node_modules/host/index.js",
+                        "exports.load = () => require('gone');",
+                    ),
+                ],
+            ),
+            // The package it names may be installed, which nothing here can tell.
+            (
+                "computed",
+                vec![
+                    ("entry.mjs", "import 'host';"),
+                    ("node_modules/host/package.json", HOST),
+                    (
+                        "node_modules/host/index.js",
+                        "exports.load = (gone) => import(gone).catch(() => {});",
+                    ),
+                ],
+            ),
+            (
+                "installed",
+                vec![
+                    ("entry.mjs", "import 'host';"),
+                    ("node_modules/host/package.json", HOST),
+                    ("node_modules/host/index.js", guarded),
+                    (
+                        "node_modules/gone/package.json",
+                        r#"{ "main": "missing.js" }"#,
+                    ),
+                ],
+            ),
+            (
+                "startup",
+                vec![
+                    ("entry.mjs", "import 'host';"),
+                    (
+                        "node_modules/host/package.json",
+                        r#"{ "name": "host", "type": "module", "exports": "./index.js",
+                            "peerDependenciesMeta": { "gone": { "optional": true } } }"#,
+                    ),
+                    (
+                        "node_modules/host/index.js",
+                        "import gone from 'gone'; gone();",
+                    ),
+                ],
+            ),
+        ] {
+            let refusal = bundle_project(&format!("absent-refused-{name}"), &files)
+                .expect_err(&format!("{name} must be refused"));
+            assert!(refusal.contains("gone"), "{name}: {refusal}");
+        }
+    }
+
+    #[test]
     fn bundled_dependencies_do_not_inherit_the_entry_import_meta_main_value() {
         let dir = fixture_dir("import-meta-main-dependency");
         let entry = dir.join("entry.mjs");
@@ -11915,7 +12448,7 @@ await import("./data.json", { with: { type: "json" } });
 
         // The refusal itself, and the flag that excuses it — the specifier is
         // path-like, so the runtime hook can serve it from the launch directory.
-        let err = reject_unresolved(&scan.sites, &[], &[], Path::new("/p"), false, false)
+        let err = reject_unresolved(&scan.sites, &[], &[], &[], Path::new("/p"), false, false)
             .expect_err("must refuse")
             .to_string();
         assert!(
@@ -11924,7 +12457,16 @@ await import("./data.json", { with: { type: "json" } });
              a literal to write a literal: {err}"
         );
         assert!(
-            reject_unresolved(&scan.sites, &[], ALLOW_ALL, Path::new("/p"), false, false).is_ok(),
+            reject_unresolved(
+                &scan.sites,
+                &[],
+                &[],
+                ALLOW_ALL,
+                Path::new("/p"),
+                false,
+                false
+            )
+            .is_ok(),
             "--allow-dynamic-import must still excuse it"
         );
     }
@@ -11934,7 +12476,7 @@ await import("./data.json", { with: { type: "json" } });
         const MARKER: &str = "/* @vite-ignore */ ";
         let source = "const loaded = import(name);\nconst after = 1;\n";
         let argument_start = source.find("name").expect("the import argument exists");
-        let magic = dynamic_import_magic_string(source, &[argument_start]);
+        let magic = dynamic_import_magic_string(source, &[argument_start], &[]);
         let rewritten = magic.to_string();
         let map = magic.source_map(SourceMapOptions {
             hires: Hires::Boundary,
@@ -12178,22 +12720,22 @@ const pkg = require("./package.json");
         let site = dynamic_site(); // /p/src/plugins.ts
 
         let scoped = [String::from("src/plugins/**")];
-        reject_unresolved(&[dynamic_site()], &[], &scoped, cwd, false, false)
+        reject_unresolved(&[dynamic_site()], &[], &[], &scoped, cwd, false, false)
             .expect_err("a site outside the glob stays refused");
 
         let hits = [String::from("src/*.ts")];
-        reject_unresolved(&[dynamic_site()], &[], &hits, cwd, false, false)
+        reject_unresolved(&[dynamic_site()], &[], &[], &hits, cwd, false, false)
             .expect("a site the glob names is excused");
 
         // Repeatable, and any pattern matching is enough.
         let several = [String::from("nope/**"), String::from("src/plugins.ts")];
-        reject_unresolved(&[dynamic_site()], &[], &several, cwd, false, false)
+        reject_unresolved(&[dynamic_site()], &[], &[], &several, cwd, false, false)
             .expect("one matching pattern out of several is enough");
 
         // The pattern is anchored at the working directory, the same anchor
         // --include resolves against, so an absolute-looking glob does NOT match.
         let absolute = [String::from("/p/src/*.ts")];
-        reject_unresolved(&[dynamic_site()], &[], &absolute, cwd, false, false)
+        reject_unresolved(&[dynamic_site()], &[], &[], &absolute, cwd, false, false)
             .expect_err("globs are project-relative, not absolute");
 
         // A module outside the working directory can be named by no relative
@@ -12201,7 +12743,7 @@ const pkg = require("./package.json");
         // for by typing a path.
         let mut outside = site;
         outside.module = "/elsewhere/node_modules/x/index.js".into();
-        reject_unresolved(&[outside], &[], &hits, cwd, false, false)
+        reject_unresolved(&[outside], &[], &[], &hits, cwd, false, false)
             .expect_err("a module outside the cwd matches no relative pattern");
     }
 
@@ -12221,8 +12763,16 @@ const pkg = require("./package.json");
             snippet: "require('mdn-data/css/properties.json')".into(),
             ..dynamic_site()
         };
-        let err = reject_unresolved(&[in_dependency], &[], &[], Path::new("/p"), false, false)
-            .expect_err("must fail");
+        let err = reject_unresolved(
+            &[in_dependency],
+            &[],
+            &[],
+            &[],
+            Path::new("/p"),
+            false,
+            false,
+        )
+        .expect_err("must fail");
         let msg = err.to_string();
         assert!(msg.contains("--unbundled"), "got: {msg}");
         assert!(
@@ -12230,9 +12780,16 @@ const pkg = require("./package.json");
             "the partial-unbundling trap must be named: {msg}"
         );
 
-        let own_source =
-            reject_unresolved(&[dynamic_site()], &[], &[], Path::new("/p"), false, false)
-                .expect_err("must fail");
+        let own_source = reject_unresolved(
+            &[dynamic_site()],
+            &[],
+            &[],
+            &[],
+            Path::new("/p"),
+            false,
+            false,
+        )
+        .expect_err("must fail");
         assert!(
             !own_source.to_string().contains("--unbundled"),
             "the author's own site must not be sent to --unbundled: {own_source}"
@@ -12250,7 +12807,7 @@ const pkg = require("./package.json");
                 kind,
                 ..dynamic_site()
             };
-            reject_unresolved(&[site], &[], &[], Path::new("/p"), false, false)
+            reject_unresolved(&[site], &[], &[], &[], Path::new("/p"), false, false)
                 .expect_err("must fail")
                 .to_string()
         };
@@ -12295,7 +12852,7 @@ const pkg = require("./package.json");
             snippet: "require('./build/Release/binding.node')".into(),
             ..dynamic_site()
         };
-        let err = reject_unresolved(&[native], &[], &[], Path::new("/p"), false, false)
+        let err = reject_unresolved(&[native], &[], &[], &[], Path::new("/p"), false, false)
             .expect_err("must fail");
         let msg = err.to_string();
         assert!(
@@ -12322,8 +12879,16 @@ const pkg = require("./package.json");
     // scanner instead.
     #[test]
     fn rejection_names_the_site_the_fix_and_the_flag() {
-        let err = reject_unresolved(&[dynamic_site()], &[], &[], Path::new("/p"), false, false)
-            .expect_err("must fail");
+        let err = reject_unresolved(
+            &[dynamic_site()],
+            &[],
+            &[],
+            &[],
+            Path::new("/p"),
+            false,
+            false,
+        )
+        .expect_err("must fail");
         let msg = err.to_string();
         assert!(msg.contains("/p/src/plugins.ts:12:20"), "got: {msg}");
         assert!(msg.contains("import(pluginPath)"), "got: {msg}");
@@ -12359,6 +12924,7 @@ const pkg = require("./package.json");
             reject_unresolved(
                 &[dynamic_site()],
                 &[],
+                &[],
                 ALLOW_ALL,
                 Path::new("/p"),
                 false,
@@ -12378,6 +12944,7 @@ const pkg = require("./package.json");
         };
         let err = reject_unresolved(
             &[dynamic_site(), indirect],
+            &[],
             &[],
             ALLOW_ALL,
             Path::new("/p"),
@@ -12420,6 +12987,7 @@ const pkg = require("./package.json");
             std::slice::from_ref(&site),
             &[],
             &[],
+            &[],
             Path::new("/p"),
             false,
             false,
@@ -12434,7 +13002,7 @@ const pkg = require("./package.json");
         );
         assert!(msg.contains("--allow-dynamic-import"), "got: {msg}");
 
-        reject_unresolved(&[site], &[], ALLOW_ALL, Path::new("/p"), false, false)
+        reject_unresolved(&[site], &[], &[], ALLOW_ALL, Path::new("/p"), false, false)
             .expect("the flag must excuse a variable specifier exactly as it does a computed one");
     }
 
