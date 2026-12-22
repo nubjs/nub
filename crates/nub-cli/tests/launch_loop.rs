@@ -61,9 +61,27 @@ enum Hop {
     AnswerProbes,
 }
 
+/// A PATH dir holding only what the wrapper and a lifecycle script run. The system
+/// dirs won't do: Nub rightly falls through to a `/usr/bin/node`, and these tests
+/// are about having no other Node.
+fn tools(root: &Path) -> PathBuf {
+    let dir = root.join("tools");
+    std::fs::create_dir_all(&dir).unwrap();
+    for tool in ["sh", "wc"] {
+        let target = ["/bin", "/usr/bin"]
+            .map(|system| Path::new(system).join(tool))
+            .into_iter()
+            .find(|path| path.exists())
+            .unwrap_or_else(|| panic!("no `{tool}` in /bin or /usr/bin"));
+        std::os::unix::fs::symlink(target, dir.join(tool)).unwrap();
+    }
+    dir
+}
+
 struct Fixture {
     root: PathBuf,
     bin: PathBuf,
+    tools: PathBuf,
 }
 
 impl Fixture {
@@ -95,7 +113,8 @@ impl Fixture {
         );
         let node = bin.join("node");
         nub_core::test_support::write_executable(&node, &script);
-        Self { root, bin }
+        let tools = tools(&root);
+        Self { root, bin, tools }
     }
 
     fn log(&self) -> String {
@@ -106,13 +125,14 @@ impl Fixture {
         self.log().lines().count()
     }
 
-    /// Runs nub in the fixture with `bin/` first on PATH, then `later` dirs.
+    /// Runs nub in the fixture with `bin/` first on PATH, then `later` dirs,
+    /// so the only other Node it can reach is one `later` names.
     fn run(&self, later: &[PathBuf], args: &[&str], manifest: &str) -> Output {
         std::fs::write(self.root.join("package.json"), manifest).unwrap();
         let path = std::env::join_paths(
             std::iter::once(self.bin.clone())
                 .chain(later.iter().cloned())
-                .chain([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]),
+                .chain([self.tools.clone()]),
         )
         .unwrap();
         Command::new(nub_binary())
