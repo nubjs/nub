@@ -11136,6 +11136,10 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     }
     alignment.apply(&root, name)?;
 
+    if name == "bun" && crate::pm_engine::use_nub::move_yarnrc_catalogs_to_manifest(&root)? {
+        println!("  .yarnrc.yml: catalogs moved to package.json#workspaces");
+    }
+
     // `use pnpm` regenerates pnpm-workspace.yaml from the nub-mode package.json
     // homes (workspaces + catalogs, top-level overrides/patchedDependencies/
     // allowScripts) — the reverse of `use nub`'s migration, plus a legacy

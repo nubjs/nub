@@ -823,18 +823,25 @@ fn fill_in(into: &mut Map<String, Value>, from: &Map<String, Value>) {
     }
 }
 
-fn add_yarnrc_catalogs(manifest: &mut Map<String, Value>, catalogs: &Map<String, Value>) {
+/// Move `.yarnrc.yml`'s catalogs to `workspaces` in `package.json`, where both
+/// Nub and Bun read them, and say whether there were any.
+pub(crate) fn move_yarnrc_catalogs_to_manifest(root: &Path) -> Result<bool> {
+    let catalogs = yarnrc_catalogs(root);
     if catalogs.is_empty() {
-        return;
+        return Ok(false);
     }
-    let workspaces = manifest.entry("workspaces").or_insert(Value::Null);
-    if !workspaces.is_object() {
-        *workspaces = match workspaces.take() {
-            Value::Array(packages) => json!({ "packages": packages }),
-            _ => json!({}),
-        };
-    }
-    fill_in(workspaces.as_object_mut().unwrap(), catalogs);
+    nub_core::pm::resolve::edit_root_manifest(root, |manifest| {
+        let workspaces = manifest.entry("workspaces").or_insert(Value::Null);
+        if !workspaces.is_object() {
+            *workspaces = match workspaces.take() {
+                Value::Array(packages) => json!({ "packages": packages }),
+                _ => json!({}),
+            };
+        }
+        fill_in(workspaces.as_object_mut().unwrap(), &catalogs);
+    })?;
+    remove_yarnrc_catalogs(root)?;
+    Ok(true)
 }
 
 /// Take the moved catalogs out of `.yarnrc.yml`, whose comments and other
@@ -966,7 +973,6 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
     let yaml = read_workspace_yaml(root)?;
     let had_yaml = yaml.is_some();
     let (source, mut merge_notes) = merged_source(yaml.as_ref(), pnpm_ns.as_ref(), precedence);
-    let yarn_catalogs = yarnrc_catalogs(root);
     let mut migration = plan_migration(&source)?;
     migration.notes.append(&mut merge_notes);
 
@@ -1001,7 +1007,6 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
     nub_core::pm::resolve::edit_root_manifest(root, |obj| {
         nested = from_bun && nest_bun_catalogs(obj);
         manifest_notes = apply_manifest_edits(obj, &migration, exact_pin, range_version);
-        add_yarnrc_catalogs(obj, &yarn_catalogs);
     })?;
 
     println!("using nub@{running_version}");
@@ -1048,8 +1053,7 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
             .context("removing pnpm-workspace.yaml")?;
         println!("  pnpm-workspace.yaml: deleted (all keys migrated or named below)");
     }
-    if !yarn_catalogs.is_empty() {
-        remove_yarnrc_catalogs(root)?;
+    if move_yarnrc_catalogs_to_manifest(root)? {
         println!("  .yarnrc.yml: catalogs moved to package.json#workspaces");
     }
 

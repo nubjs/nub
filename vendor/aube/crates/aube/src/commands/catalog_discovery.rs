@@ -123,7 +123,7 @@ pub(crate) fn discover_catalogs_for_install(
     if let Some(dir) = left_over {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_CATALOG_IN_YARNRC,
-            "{} has catalog entries, which only Yarn reads from there. `nub pm use nub` moves them to package.json, and `nub pm use pnpm` to pnpm-workspace.yaml.",
+            "{} has catalog entries, which only Yarn reads. `nub pm use nub` or `nub pm use bun` moves them to package.json; `nub pm use pnpm` moves them to pnpm-workspace.yaml.",
             dir.join(".yarnrc.yml").display()
         );
     }
