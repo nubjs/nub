@@ -207,7 +207,7 @@ pub(super) async fn import_local_source(
             // twice.
             let url = g.url.clone();
             let resolved = g.resolved.clone();
-            let spec = local.specifier();
+            let spec = aube_util::url::redact_url(&local.specifier());
             let hosted = aube_lockfile::parse_hosted_git(&url);
             let remotes = aube_lockfile::git_remote_urls(&url);
             let codeload_url = hosted.as_ref().and_then(|h| h.tarball_url(&resolved));
@@ -349,7 +349,7 @@ pub(super) async fn import_local_source(
 
             let index = import_package_directory(store, &pkg_root, deploy_all_files)
                 .await
-                .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
+                .map_err(|e| miette!("failed to import {spec}: {e}{chain}"))?;
             Ok(Some(index))
         }
         LocalSource::RemoteTarball(t) => {
@@ -363,16 +363,29 @@ pub(super) async fn import_local_source(
             let integrity = (!t.integrity.is_empty()).then_some(t.integrity.as_str());
             let cached = integrity
                 .and_then(|i| super::warm_load_index(store, pkg_name, pkg_version, Some(i)));
-            let (index, fetched) = match cached {
-                Some(index) => (index, None),
+            let git = local
+                .git_prepared_source()
+                .map(std::borrow::Cow::into_owned);
+            let (index, archive) = match cached {
+                Some(index) => {
+                    let archive = integrity
+                        .filter(|_| git.is_some())
+                        .and_then(|i| store.load_checkout_archive(pkg_name, pkg_version, i));
+                    (index, archive.map(bytes::Bytes::from))
+                }
                 None => {
                     let bytes = fetch_remote_tarball(client, t, local, &chain).await?;
                     let index = store.import_tarball(&bytes).map_err(|e| {
                         miette!("failed to import {}: {e}{chain}", local.specifier())
                     })?;
-                    if let Some(i) = integrity
-                        && let Err(e) = store.save_index(pkg_name, pkg_version, Some(i), &index)
-                    {
+                    let saved = match integrity {
+                        Some(i) if git.is_some() => {
+                            store.save_checkout_index(pkg_name, pkg_version, i, &index, &bytes)
+                        }
+                        Some(i) => store.save_index(pkg_name, pkg_version, Some(i), &index),
+                        None => Ok(()),
+                    };
+                    if let Err(e) = saved {
                         tracing::debug!("failed to cache index for {pkg_name}@{pkg_version}: {e}");
                     }
                     (index, Some(bytes))
@@ -387,10 +400,7 @@ pub(super) async fn import_local_source(
             // files `pack` would publish, as the `Git` arm and pnpm's
             // git-hosted tarball fetcher do. The cached index stays the
             // raw archive, which a later build needs.
-            let Some(g) = local
-                .git_prepared_source()
-                .map(std::borrow::Cow::into_owned)
-            else {
+            let Some(g) = git else {
                 return Ok(Some(index));
             };
             let manifest = if scripts.ignored() {
@@ -409,7 +419,7 @@ pub(super) async fn import_local_source(
             let spec = format!("{}#{}", g.url, g.resolved);
             let integrity = (!t.integrity.is_empty()).then(|| t.integrity.clone());
             let checkout = codeload_checkout(
-                client, t, local, &g, integrity, fetched, &index, &spec, &chain,
+                client, t, local, &g, integrity, archive, &index, &spec, &chain,
             )
             .await?;
             if !build {
@@ -545,9 +555,10 @@ impl CodeloadCheckout {
 }
 
 /// The archive's files on disk: the extracted checkout if it is still
-/// cached, else the downloaded bytes extracted into that cache, else the
-/// store's copy, so a restored store alone still installs offline, else
-/// a fresh download.
+/// cached, else `archive` extracted into that cache, where it was just
+/// downloaded or the store kept it for its links, else the store's copy of
+/// the files, so a restored store alone still installs offline, else a
+/// fresh download.
 #[allow(clippy::too_many_arguments)]
 async fn codeload_checkout(
     client: Option<&std::sync::Arc<aube_registry::client::RegistryClient>>,
@@ -555,7 +566,7 @@ async fn codeload_checkout(
     local: &aube_lockfile::LocalSource,
     g: &aube_lockfile::GitSource,
     integrity: Option<String>,
-    fetched: Option<bytes::Bytes>,
+    archive: Option<bytes::Bytes>,
     index: &aube_store::PackageIndex,
     spec: &str,
     chain: &str,
@@ -565,7 +576,7 @@ async fn codeload_checkout(
     {
         return Ok(CodeloadCheckout::Cached(dir));
     }
-    let bytes = match fetched {
+    let bytes = match archive {
         Some(bytes) => bytes,
         None => match scratch_from_index_off_worker(index.clone(), spec.to_string()).await {
             Ok(scratch) => return Ok(CodeloadCheckout::Scratch(scratch)),

@@ -215,10 +215,13 @@ pub struct InstallState {
     /// for a local package. The next one must not warm-skip, so that it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_drift_accepted: bool,
-    /// `local_directory_hashes` covers `file:` tarballs. Older state covers
-    /// only directories, so it cannot tell a rebuilt archive apart.
-    #[serde(default)]
-    pub local_archives_hashed: bool,
+    /// The checksum each `file:` tarball was installed at, keyed like
+    /// `local_directory_hashes`: the integrity the lockfile records for it,
+    /// which the install verified or computed. A rebuild can keep the size,
+    /// mtime and mode, so the warm path hashes the bytes rather than stat
+    /// them. `None` means older state, which the install path checks once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_archive_integrity: Option<BTreeMap<String, String>>,
     /// Whether the install handed its git dependencies' nested installs an
     /// explicit `--ignore-scripts=false`, or `None` with no git dependency.
     /// See [`git_prepare_flag`].
@@ -281,8 +284,8 @@ struct FreshnessState {
     workspace_selection_recorded: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_drift_accepted: bool,
-    #[serde(default)]
-    local_archives_hashed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_archive_integrity: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_prepare_forced: Option<bool>,
 }
@@ -432,7 +435,7 @@ impl From<&InstallState> for FreshnessState {
             workspace_selection: state.workspace_selection.clone(),
             workspace_selection_recorded: state.workspace_selection_recorded,
             local_drift_accepted: state.local_drift_accepted,
-            local_archives_hashed: state.local_archives_hashed,
+            local_archive_integrity: state.local_archive_integrity.clone(),
             git_prepare_forced: state.git_prepare_forced,
         }
     }
@@ -900,11 +903,6 @@ fn check_needs_install_compute(
         return Some("no lockfile found".into());
     }
 
-    // Which packages are archives is only known from the lockfile, so every
-    // older state is checked once. Install path only, as above.
-    if cli_flags.is_some() && !state.local_archives_hashed {
-        return Some("local archive fingerprints not recorded".to_string());
-    }
     let Some(local_directory_hashes) = state.local_directory_hashes.as_mut() else {
         return Some("local dependency fingerprints not recorded".to_string());
     };
@@ -941,6 +939,33 @@ fn check_needs_install_compute(
                 return Some(format!("local dependency {rel} is unreadable"));
             }
         }
+    }
+    // Archives are hashed, not stat'd: a rebuild can keep the size, mtime and
+    // mode. Last, so the hash runs only when it decides the answer. Which
+    // packages are archives is only known from the lockfile, so older state,
+    // which records none, is checked once on the install path.
+    match &state.local_archive_integrity {
+        Some(archives) => {
+            for (rel, integrity) in archives {
+                let path = project_dir.join(rel);
+                match aube_store::local_archive_matches(&path, integrity) {
+                    Ok(true) => {}
+                    Ok(false) => return Some(format!("local dependency {rel} has changed")),
+                    Err(err) => {
+                        tracing::debug!(
+                            path = %path.display(),
+                            error = %err,
+                            "local archive read failed"
+                        );
+                        return Some(format!("local dependency {rel} is unreadable"));
+                    }
+                }
+            }
+        }
+        None if cli_flags.is_some() => {
+            return Some("local archive checksums not recorded".to_string());
+        }
+        None => {}
     }
     if (refreshed_metadata || refreshed_lockfile_meta)
         && let Err(err) = write_fresh_state(&state_path, &state)
@@ -1353,6 +1378,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
     // to verify; empty for the default shared layout.
     let (member_lockfile_hashes, member_lockfile_meta) = collect_member_lockfile_state(project_dir);
     let local_directory_hashes = collect_local_directory_hashes(project_dir, layout.graph)?;
+    let local_archive_integrity = collect_local_archive_integrity(project_dir, layout.graph)?;
     let license_fingerprint = license_state_fingerprint(&graph_lthash, &package_content_hashes);
 
     let state = InstallState {
@@ -1380,7 +1406,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         workspace_selection,
         workspace_selection_recorded: true,
         local_drift_accepted,
-        local_archives_hashed: true,
+        local_archive_integrity: Some(local_archive_integrity),
         git_prepare_forced,
     };
 
@@ -1472,7 +1498,6 @@ fn collect_local_directory_hashes(
     for pkg in graph.packages.values() {
         let rel = match pkg.local_source.as_ref() {
             Some(aube_lockfile::LocalSource::Directory(rel))
-            | Some(aube_lockfile::LocalSource::Tarball(rel))
             | Some(aube_lockfile::LocalSource::Portal(rel)) => rel,
             _ => continue,
         };
@@ -1493,6 +1518,30 @@ fn collect_local_directory_hashes(
         );
     }
     Ok(hashes)
+}
+
+/// What [`InstallState::local_archive_integrity`] records. An entry that
+/// came from a lockfile with no checksum yet is hashed here.
+fn collect_local_archive_integrity(
+    project_dir: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+) -> Result<BTreeMap<String, String>, std::io::Error> {
+    let mut archives = BTreeMap::new();
+    for pkg in graph.packages.values() {
+        let Some(aube_lockfile::LocalSource::Tarball(rel)) = &pkg.local_source else {
+            continue;
+        };
+        let key = rel.to_string_lossy().replace('\\', "/");
+        if archives.contains_key(&key) {
+            continue;
+        }
+        let integrity = match &pkg.integrity {
+            Some(integrity) => integrity.clone(),
+            None => aube_store::sha512_integrity(&std::fs::read(project_dir.join(rel))?),
+        };
+        archives.insert(key, integrity);
+    }
+    Ok(archives)
 }
 
 fn snapshot_active_lockfile(
@@ -3261,7 +3310,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
 
@@ -3835,7 +3884,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
@@ -3894,7 +3943,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
@@ -3948,7 +3997,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
         let json = serde_json::to_string(&state).expect("state should serialize");
@@ -4241,7 +4290,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
         let reformatted = r#"{
@@ -4311,7 +4360,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
 
@@ -4396,7 +4445,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
 
@@ -4460,7 +4509,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
-            local_archives_hashed: true,
+            local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
 
@@ -4782,7 +4831,7 @@ mod tests {
                 workspace_selection: None,
                 workspace_selection_recorded: true,
                 local_drift_accepted: false,
-                local_archives_hashed: true,
+                local_archive_integrity: Some(BTreeMap::new()),
                 git_prepare_forced: None,
             }
         }

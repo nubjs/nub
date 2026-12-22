@@ -208,6 +208,23 @@ pub fn verify_integrity(data: &[u8], expected: &str) -> Result<(), Error> {
     }
 }
 
+/// Whether the `file:` tarball at `path` still matches `integrity`, the
+/// checksum its lockfile entry records. A rebuild can keep the archive's size,
+/// mtime and mode, so this reads and hashes the bytes. The warm-install check
+/// and the lockfile comparison both ask it, so they agree on what a changed
+/// archive is.
+pub fn local_archive_matches(path: &std::path::Path, integrity: &str) -> std::io::Result<bool> {
+    let _diag = aube_util::diag::Span::new(aube_util::diag::Category::Frozen, "local_archive_hash")
+        .with_meta(|| {
+            format!(
+                r#"{{"path":{}}}"#,
+                aube_util::diag::jstr(&path.to_string_lossy())
+            )
+        });
+    let bytes = std::fs::read(path)?;
+    Ok(verify_integrity(&bytes, integrity).is_ok())
+}
+
 /// Return the npm Subresource Integrity string for `data` using SHA-512.
 pub fn sha512_integrity(data: &[u8]) -> String {
     let digest = SHA512_HASHER.with(|cell| {
