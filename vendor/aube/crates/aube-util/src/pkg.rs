@@ -43,9 +43,9 @@ pub fn is_link_spec(spec: &str) -> bool {
 }
 
 /// Whether `spec` is a path without `file:` or `link:` in front: `./dir`,
-/// `../lib.tgz`, `/dir`, `C:\dir`, `lib.tgz`. It names the folder or the tarball
-/// to install. `acme/lib.tgz` is also a repository on GitHub, which wins, so ask
-/// about git first.
+/// `../lib.tgz`, `/dir`, `C:\dir`, `lib.tgz`, `vendor/deep/lib`. It names the folder
+/// or the tarball to install. `acme/lib.tgz` is also a repository on GitHub, which
+/// wins, so ask about git first.
 pub fn is_path_spec(spec: &str) -> bool {
     let rooted = |spec: &str| spec.starts_with(['/', '\\']);
     if rooted(spec) || matches!(spec, "." | "..") {
@@ -62,7 +62,12 @@ pub fn is_path_spec(spec: &str) -> bool {
         Some((drive, rest)) => {
             drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() && rooted(rest)
         }
-        None => !spec.contains('#') && is_tarball_name(spec),
+        // A repository has one slash. A locked package's key can have more, in the
+        // peers it names: `1.0.0(@acme/a@1.0.0(@acme/b@1.0.0))`.
+        None => {
+            let nested = spec.matches('/').count() > 1 && !spec.contains('@');
+            !spec.contains('#') && (nested || is_tarball_name(spec))
+        }
     }
 }
 
@@ -241,6 +246,7 @@ mod tests {
             "lib.tgz",
             "lib-1.0.0.TAR.GZ",
             "vendor/deep/lib.tar",
+            "vendor/deep/lib",
         ] {
             assert!(is_path_spec(path), "{path}");
         }
@@ -253,6 +259,7 @@ mod tests {
             "latest",
             "acme/lib",
             "@acme/lib",
+            "1.0.0(@acme/a@1.0.0(@acme/b@1.0.0))",
             "a:1.0.0",
             "npm:lib@1",
             "file:./lib",

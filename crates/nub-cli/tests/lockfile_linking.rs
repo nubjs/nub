@@ -2199,10 +2199,12 @@ fn a_dependency_a_linked_directory_adds_while_it_builds_is_installed_next() {
     assert!(two.exists(), "the next install installs it");
 }
 
-/// `"lib": "./lib"` is the folder, and `"packed": "packed.tgz"` the tarball, to
-/// every package manager. A frozen install took them from the lockfile while
-/// anything that resolved asked the registry for both. `update --latest` and
-/// `outdated` did that for every local dependency, `file:` ones too.
+/// `"lib": "./lib"` is the folder to every package manager. So is
+/// `"deep": "vendor/deep/lib"` to npm and pnpm, and `"packed": "packed.tgz"` is
+/// the tarball to npm and Bun; the others look for a dist-tag of that name and
+/// find none. A frozen install took them from the lockfile while anything that
+/// resolved asked the registry for each. `update --latest` and `outdated` did
+/// that for every local dependency, `file:` ones too.
 #[test]
 fn a_bare_path_is_installed_from_disk() {
     let registry = Registry::start(&[
@@ -2227,8 +2229,13 @@ fn a_bare_path_is_installed_from_disk() {
         ("bun.lock", "bun@1.3.0", "file:"),
     ] {
         let project = registry.project();
-        for name in ["lib", "packed", "protocol"] {
-            let source = project.dir.join(name);
+        for (name, dir) in [
+            ("lib", "lib"),
+            ("deep", "vendor/deep/lib"),
+            ("packed", "packed"),
+            ("protocol", "protocol"),
+        ] {
+            let source = project.dir.join(dir);
             std::fs::create_dir_all(&source).unwrap();
             let manifest = json!({
                 "name": name, "version": "1.2.3", "dependencies": { "dep": "^1.0.0" },
@@ -2243,6 +2250,7 @@ fn a_bare_path_is_installed_from_disk() {
         assert!(status.success());
         let local = [
             ("lib", "./lib"),
+            ("deep", "vendor/deep/lib"),
             ("packed", "packed.tgz"),
             ("protocol", "file:./protocol"),
         ];
