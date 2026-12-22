@@ -227,15 +227,11 @@ pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
     } else {
         Vec::new()
     };
-    let synthetic_wins = aube_util::engine_context().synthetic_npmrc_wins;
     let mut split = SplitNpmrcEntries::default();
     for (src, k, v) in tagged {
-        // The user's synthetic entries outrank the project's `.npmrc` then.
-        if synthetic_wins && !split.project.is_empty() {
-            split.project.push((k, v));
-            continue;
-        }
         match src {
+            // Placed above the project's `.npmrc`, they outrank it here too.
+            NpmrcSource::UserSynthetic if !split.project.is_empty() => split.project.push((k, v)),
             // Builtin + global sit below user in precedence but are
             // still non-project (locality: project wins over all of
             // them). They're emitted ahead of user by the walker, so
@@ -620,16 +616,16 @@ pub(super) fn load_npmrc_entries_tagged_with_globals(
 /// [`synthetic_npmrc_wins`](aube_util::EngineContext::synthetic_npmrc_wins) picks.
 fn synthetic_entries(above: bool, sources: &[NpmrcSource]) -> Vec<(NpmrcSource, String, String)> {
     let ctx = aube_util::engine_context();
-    if ctx.synthetic_npmrc_wins != above {
-        return Vec::new();
-    }
+    // Bun knows no release age in `.npmrc`, so its order says nothing about one
+    // set there: that one keeps its rank.
+    let wins = |key: &str| ctx.synthetic_npmrc_wins && !key.starts_with("minimumReleaseAge");
     let tagged = |&source: &NpmrcSource| {
         let entries = match source {
             NpmrcSource::UserSynthetic => &ctx.synthetic_user_npmrc_entries,
             _ => &ctx.synthetic_project_npmrc_entries,
         };
-        let entries = entries.iter().cloned();
-        entries.map(move |(key, value)| (source, key, value))
+        let entries = entries.iter().filter(|(key, _)| wins(key) == above);
+        entries.map(move |(key, value)| (source, key.clone(), value.clone()))
     };
     sources.iter().flat_map(tagged).collect()
 }
