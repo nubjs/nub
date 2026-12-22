@@ -6,12 +6,15 @@
 //! `pnpm-lock.yaml` (the engine reads the graph straight from the lockfile).
 //! `outdated`/`audit` need registry data and follow the two conventions from
 //! `install_engine.rs`: a test whose packages are seeded in the offline test
-//! registry runs under `NUB_TEST_REGISTRY` (`source tests/registry/start.bash`),
+//! registry runs against it (`source tests/registry/start.bash`),
 //! and the rest are `#[ignore]` + self-skip — run via
 //! `cargo test -p nub-cli --test info_engine -- --ignored`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod registry;
+use registry::{apply_test_registry, registry_or_skip};
 
 fn nub_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nub"))
@@ -30,38 +33,6 @@ fn pm_tmpdir(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-/// The Verdaccio offline test registry URL (set by `tests/registry/start.bash`
-/// via `NUB_TEST_REGISTRY`). When set, tests run against the pre-seeded
-/// offline registry instead of registry.npmjs.org.
-fn test_registry() -> Option<String> {
-    std::env::var("NUB_TEST_REGISTRY")
-        .ok()
-        .filter(|s| !s.is_empty())
-}
-
-/// Point a `Command` at the offline Verdaccio registry when
-/// `NUB_TEST_REGISTRY` is set: writes a project `.npmrc` + bypasses any
-/// inherited HTTP_PROXY for localhost. No-op when the env var is unset.
-fn apply_test_registry(cmd: &mut Command, dir: &Path) {
-    if let Some(registry) = test_registry() {
-        let npmrc = dir.join(".npmrc");
-        let existing = std::fs::read_to_string(&npmrc).unwrap_or_default();
-        if !existing
-            .lines()
-            .any(|l| l.trim_start().starts_with("registry="))
-        {
-            let prefix = if existing.is_empty() || existing.ends_with('\n') {
-                ""
-            } else {
-                "\n"
-            };
-            std::fs::write(&npmrc, format!("{existing}{prefix}registry={registry}\n")).unwrap();
-        }
-        cmd.env("NO_PROXY", "localhost,127.0.0.1")
-            .env("no_proxy", "localhost,127.0.0.1");
-    }
 }
 
 /// Spawn `nub <args>` in `dir` with the engine store/cache isolated to fresh
@@ -386,9 +357,7 @@ snapshots:
     );
 }
 
-/// The no-lockfile pre-flight: the engine's own handling of this case is a
-/// direct branded eprintln, so nub short-circuits it — same message shape,
-/// nub spelling, exit 0 (matching the engine's exit behavior).
+/// Without a lockfile there is nothing to report, which is no failure.
 #[test]
 fn missing_lockfile_reports_the_nub_install_hint_and_exits_zero() {
     let dir = pm_tmpdir("nolock");
@@ -429,14 +398,6 @@ fn filter_workspace_root_error_is_brand_clean() {
         r#"{"name":"app","version":"1.0.0"}"#,
     )
     .unwrap();
-    // A lockfile so the no-lockfile pre-flight doesn't short-circuit before the
-    // --filter workspace-root check fires.
-    std::fs::write(
-        dir.join("pnpm-lock.yaml"),
-        "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies: {}\n",
-    )
-    .unwrap();
-
     for verb in [
         vec!["list", "--filter", "foo"],
         vec!["list", "-r", "--filter", "foo"],
@@ -548,8 +509,8 @@ fn tag_leaf(dir: &Path) -> String {
 /// the workspace-root walk — from a member directory with no lockfile of
 /// its own, `nub list` resolves the workspace root (which holds a lockfile)
 /// only if the yaml is honored. With the toggle, the member is a standalone
-/// project and the no-lockfile short-circuit fires; an identical fixture
-/// keyed by `pnpm-workspace.yaml` resolves the root and runs the engine.
+/// project without a lockfile; an identical fixture keyed by
+/// `pnpm-workspace.yaml` resolves the root.
 #[test]
 fn aube_workspace_yaml_is_not_consulted_for_workspace_discovery() {
     let fixture = |yaml_name: &str| {
@@ -688,8 +649,7 @@ fn audit_fix_update_refuses_to_touch_yarn_lock() {
 /// latest has been 3.1.0 for years — stable fixture data.
 #[test]
 fn outdated_reports_registry_drift_and_exits_one() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let dir = lockfile_fixture(

@@ -316,11 +316,12 @@ pub async fn run(
     // exited in place, keeping the command embed-safe.
     let manifest = super::load_manifest_or_default(&cwd)?;
     require_matches(&args, declared_names(&manifest, &args))?;
+    let json = args.json;
     match run_project(&cwd, &manifest, args, None, &mut HashMap::new()).await? {
         Some(true) => Ok(Some(1)),
         Some(false) => Ok(None),
         None => {
-            no_lockfile();
+            no_lockfile(json);
             Ok(None)
         }
     }
@@ -360,7 +361,7 @@ async fn run_filtered(
         any_drift |= drifted;
     }
     if !printed_table {
-        no_lockfile();
+        no_lockfile(args.json);
     }
     if any_drift {
         // Return the code for the binary's single `std::process::exit`
@@ -460,7 +461,10 @@ async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
     if has_drift { Ok(Some(1)) } else { Ok(None) }
 }
 
-fn no_lockfile() {
+fn no_lockfile(json: bool) {
+    if json {
+        return println!("{{}}");
+    }
     eprintln!(
         "No lockfile found. Run `{}` first.",
         aube_util::cmd("install")

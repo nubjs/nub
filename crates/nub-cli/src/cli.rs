@@ -8456,13 +8456,11 @@ const RELEASE_REPO: &str = "nubjs/nub";
 /// a fixture must reproduce that path shape.
 const RELEASE_DOWNLOAD_BASE_ENV: &str = "NUB_RELEASE_BASE_URL";
 
-/// Internal, test-only override for the "resolve `latest`" endpoint
-/// (default: GitHub's `…/releases/latest` API). When set, `resolve_version`
-/// fetches the JSON `{ "tag_name": "v<X.Y.Z>" }` from here instead. Same
-/// contract as [`RELEASE_DOWNLOAD_BASE_ENV`]: unset in normal operation, never a
-/// documented user surface, present only to make the upgrade resolve path
-/// testable against a `file://` fixture.
-const RELEASE_LATEST_API_ENV: &str = "NUB_RELEASE_LATEST_URL";
+/// Internal, test-only override for the page that redirects to the newest release
+/// ([`latest_release_page`]). Same contract as [`RELEASE_DOWNLOAD_BASE_ENV`]: unset
+/// in normal operation, never a documented user surface, present only to make the
+/// upgrade resolve path testable against a local server.
+const RELEASE_LATEST_PAGE_ENV: &str = "NUB_RELEASE_LATEST_URL";
 
 /// The releases-download base URL — the test seam's override if set, else the
 /// canonical github.com path. Centralized so the override is read in exactly one
@@ -8474,11 +8472,22 @@ pub(crate) fn release_download_base() -> String {
         .unwrap_or_else(|_| format!("https://github.com/{RELEASE_REPO}/releases/download"))
 }
 
-/// The "resolve latest" API URL — the test seam's override if set, else GitHub's
-/// `releases/latest` endpoint.
-fn release_latest_api() -> String {
-    std::env::var(RELEASE_LATEST_API_ENV)
-        .unwrap_or_else(|_| format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest"))
+/// The page that redirects to the newest release's, `…/releases/tag/v<X.Y.Z>`, or the
+/// test seam's override. GitHub's API knows the version too, but refuses an address
+/// after 60 anonymous calls in an hour, and an office, a CI provider or a Docker host
+/// is one address. install.sh and install.ps1 ask the same page.
+fn latest_release_page() -> String {
+    std::env::var(RELEASE_LATEST_PAGE_ENV)
+        .unwrap_or_else(|_| format!("https://github.com/{RELEASE_REPO}/releases/latest"))
+}
+
+/// The version in the last `…/releases/tag/v<X.Y.Z>` a response's headers redirect to.
+fn redirected_release(headers: &str) -> Option<&str> {
+    headers.lines().rev().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        let (_, version) = value.trim().rsplit_once("/releases/tag/v")?;
+        name.eq_ignore_ascii_case("location").then_some(version)
+    })
 }
 
 /// The npm package users `npm install -g`. The bare `nub` name is an unrelated
@@ -8888,7 +8897,7 @@ fn run_upgrade(version: Option<&str>, dry_run: bool, _yes: bool) -> Result<i32> 
                     Some(plat) => {
                         // Resolve `latest` to a concrete tag so the printed URL is
                         // the real artifact, not a bogus `vlatest`. A dry-run is an
-                        // explicit user action where one GitHub API call is fine;
+                        // explicit user action where one lookup is fine;
                         // if it fails (offline), fall back to the literal spec and
                         // say so rather than fabricate a version.
                         let resolved = resolve_version(target);
@@ -8995,27 +9004,19 @@ fn run_upgrade(version: Option<&str>, dry_run: bool, _yes: bool) -> Result<i32> 
     }
 }
 
-/// Resolve a `latest`/explicit version spec to a concrete `X.Y.Z` string via the
-/// GitHub releases API. `latest` is the dist-tag-equivalent; an explicit version
-/// passes through (callers strip a leading `v`). Network-hard: see the
-/// manual-verification note on [`perform_selfowned_upgrade`].
+/// Resolve a `latest`/explicit version spec to a concrete `X.Y.Z` string. `latest` is
+/// the dist-tag-equivalent; an explicit version passes through (callers strip a
+/// leading `v`).
 fn resolve_version(spec: &str) -> Result<String> {
     if spec != "latest" {
         return Ok(spec.trim_start_matches('v').to_string());
     }
-    let api = release_latest_api();
-    // GitHub requires a User-Agent; curl supplies one. Parse the tag_name out of
-    // the JSON the same way install.sh does (no full JSON parse needed for one
-    // field, but serde_json is already a dep so use it for robustness).
-    let body = curl_fetch(&api)
-        .with_context(|| format!("nub upgrade: failed to query latest release from {api}"))?;
-    let body: serde_json::Value = serde_json::from_slice(&body)
-        .context("nub upgrade: could not parse GitHub releases API response")?;
-    let tag = body
-        .get("tag_name")
-        .and_then(|t| t.as_str())
-        .ok_or_else(|| anyhow::anyhow!("nub upgrade: no tag_name in latest release response"))?;
-    Ok(tag.trim_start_matches('v').to_string())
+    let page = latest_release_page();
+    let headers = curl_fetch(&["--head"], &page)
+        .with_context(|| format!("nub upgrade: failed to look up the latest release at {page}"))?;
+    redirected_release(&String::from_utf8_lossy(&headers))
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("nub upgrade: {page} led to no release"))
 }
 
 /// Whether the resolved release is the one already running, so the upgrade can
@@ -9447,8 +9448,13 @@ fn extract_release_archive(archive: &Path, target: &str, dest: &Path) -> Result<
 /// works for both. Every curl this binary runs is this one, so none can be
 /// without the limits that stop it waiting on a stalled connection forever.
 pub(crate) fn curl_download(url: &str, dest: &Path) -> Result<()> {
+    curl_to_file(&[], url, dest)
+}
+
+fn curl_to_file(args: &[&str], url: &str, dest: &Path) -> Result<()> {
     let mut curl = std::process::Command::new("curl");
     curl.args(["--fail", "--silent", "--show-error", "--location"])
+        .args(args)
         .arg("--output")
         .arg(dest)
         .arg(url);
@@ -9460,19 +9466,19 @@ pub(crate) fn curl_download(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// [`curl_download`] into memory, by way of a file, which a retried transfer
-/// starts over. A pipe would keep the first attempt's half.
-fn curl_fetch(url: &str) -> Result<Vec<u8>> {
+/// [`curl_download`] into memory, with `args` added, by way of a file, which a retried
+/// transfer starts over. A pipe would keep the first attempt's half.
+fn curl_fetch(args: &[&str], url: &str) -> Result<Vec<u8>> {
     let dir = tempfile::tempdir().context("creating a temp directory")?;
     let file = dir.path().join("body");
-    curl_download(url, &file)?;
+    curl_to_file(args, url, &file)?;
     std::fs::read(&file).with_context(|| format!("reading {}", file.display()))
 }
 
 /// Fetch the `.sha256` sidecar and parse out the hex digest. The sidecar is the
 /// `shasum`/`sha256sum` format: `<hex>␠␠<filename>`; we take the first field.
 pub(crate) fn fetch_expected_sha256(sha_url: &str) -> Result<String> {
-    let body = curl_fetch(sha_url)?;
+    let body = curl_fetch(&[], sha_url)?;
     let body = String::from_utf8_lossy(&body);
     let hex = body
         .split_whitespace()
@@ -13984,7 +13990,7 @@ mod tests {
     // was untestable, so we shipped a broken one" gap. Drives the real self-owned
     // path (`perform_selfowned_upgrade`) — resolve `latest`, download, verify the
     // SHA-256, extract, atomic-swap, +x, recreate the nubx alias — entirely
-    // against `file://` fixtures via the internal `NUB_RELEASE_*` seams, so it
+    // against local fixtures via the internal `NUB_RELEASE_*` seams, so it
     // touches NO network. Asserts: (a) `latest` resolves to the tag the fake
     // channel advertises, (b) the swapped-in binary is the fixture's bytes,
     // executable, with the nubx alias present, and (c) the npm-channel install
@@ -14049,9 +14055,25 @@ mod tests {
         )
         .unwrap();
 
-        // 2. The fake "latest" API response: `latest` must resolve to v9.9.9.
-        let latest_json = fixture.path().join("latest.json");
-        std::fs::write(&latest_json, format!(r#"{{"tag_name":"v{FAKE_VERSION}"}}"#)).unwrap();
+        // 2. The fake "latest" page: it redirects to the release's own, as GitHub's does.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let latest_url = format!("http://{}/releases/latest", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut socket in listener.incoming().flatten() {
+                let mut request = [0u8; 4096];
+                let read = socket.read(&mut request).unwrap_or(0);
+                let head = if request[..read].starts_with(b"HEAD /releases/latest ") {
+                    format!("302 Found\r\nlocation: /releases/tag/v{FAKE_VERSION}")
+                } else {
+                    "200 OK".to_string()
+                };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {head}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+            }
+        });
 
         // 3. A self-owned install with a DIFFERENT old binary in place, so the swap
         //    has something to replace and we can prove the bytes changed. The stale
@@ -14064,21 +14086,20 @@ mod tests {
         std::fs::create_dir_all(install.join("runtime")).unwrap();
         std::fs::write(install.join("runtime").join("VERSION"), "0.0.1").unwrap();
 
-        // 4. Point the seams at the fixtures and run the REAL upgrade path. `file://`
-        //    URLs (curl supports them) keep this entirely off the network. SAFETY:
-        //    serialized by RELEASE_ENV_LOCK; restored in this same scope below.
+        // 4. Point the seams at the fixtures and run the REAL upgrade path. A `file://`
+        //    URL (curl supports them) and a loopback one keep this off the network.
+        //    SAFETY: serialized by RELEASE_ENV_LOCK; restored in this same scope below.
         let base_url = format!("file://{}/releases/download", fixture.path().display());
-        let latest_url = format!("file://{}", latest_json.display());
         unsafe {
             std::env::set_var(RELEASE_DOWNLOAD_BASE_ENV, &base_url);
-            std::env::set_var(RELEASE_LATEST_API_ENV, &latest_url);
+            std::env::set_var(RELEASE_LATEST_PAGE_ENV, &latest_url);
         }
 
-        // (a) `latest` resolves to the fake channel's advertised tag.
+        // (a) `latest` resolves to the tag the fake channel redirects to.
         let resolved = resolve_version("latest").expect("resolve latest from fake channel");
         assert_eq!(
             resolved, FAKE_VERSION,
-            "`latest` must resolve to the tag the fake channel advertises, got {resolved}"
+            "`latest` must resolve to the tag the fake channel redirects to, got {resolved}"
         );
 
         // The full download→verify→extract→swap→chmod→symlink path.
@@ -14101,7 +14122,7 @@ mod tests {
         // Restore env BEFORE asserting so a failed assertion can't leak the seam.
         unsafe {
             std::env::remove_var(RELEASE_DOWNLOAD_BASE_ENV);
-            std::env::remove_var(RELEASE_LATEST_API_ENV);
+            std::env::remove_var(RELEASE_LATEST_PAGE_ENV);
         }
 
         // (b) The happy path installed the fixture's bytes, executable, with nubx.

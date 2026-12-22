@@ -1203,6 +1203,21 @@ pub(crate) struct ResolverConfigInputs<'a> {
     pub(crate) cache_full_packuments: bool,
 }
 
+/// The projects this install links to a plain range, for the lockfile's reader.
+/// `linkWorkspacePackages: false` is what makes a range without a row a package that
+/// the lockfile lacks, as in pnpm.
+pub(super) fn plain_range_links(
+    settings_ctx: &aube_settings::ResolveCtx<'_>,
+) -> aube_lockfile::PlainRangeLinks {
+    use aube_lockfile::PlainRangeLinks as Links;
+    use aube_settings::resolved::{LinkWorkspacePackages, link_workspace_packages_explicit};
+    match link_workspace_packages_explicit(settings_ctx) {
+        Some(LinkWorkspacePackages::False) => Links::Never,
+        Some(_) => Links::Every,
+        None => Links::Members,
+    }
+}
+
 /// The workspace root for `Resolver::with_unlinked_workspace_root`, from the project
 /// at `cwd` and its `manifest`. pnpm's `linkWorkspacePackages` links the root like any
 /// other project.

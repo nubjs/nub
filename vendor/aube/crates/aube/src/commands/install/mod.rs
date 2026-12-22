@@ -74,7 +74,9 @@ pub(crate) use workspace::{
     order_lifecycle_manifests, parse_installed_graph, parse_member_lockfile_with_kind,
     parse_project_lockfile, per_project_lockfile_root, project_lockfile_graph,
 };
-pub use workspace::{unshared_lockfile_workspace_root, write_imported_lockfile};
+pub use workspace::{
+    import_destinations, unshared_lockfile_workspace_root, write_imported_lockfile,
+};
 
 /// Record the project's pnpm pin in `pnpm-lock.yaml`'s env document after
 /// the lockfile is written (pnpm 11+ parity; see
@@ -883,6 +885,7 @@ async fn run_inner(
     let strict_store_integrity_setting = settings::resolve_strict_store_integrity(&settings_ctx);
     let lockfile_parse_options = aube_lockfile::ParseOptions {
         strict_store_integrity: strict_store_integrity_setting,
+        plain_range_links: settings::plain_range_links(&settings_ctx),
     };
     // An embedding host (mise, or a wrapper) can describe how Node is
     // invoked for lifecycle scripts. Seed it into the scoped runtime slot
@@ -3056,32 +3059,8 @@ async fn run_inner(
             let persist_times = settings::resolve_resolution_mode(&settings_ctx)
                 == aube_resolver::ResolutionMode::TimeBased;
             if lockfile_enabled {
-                // When `lockfileIncludeTarballUrl=true`, record the
-                // registry tarball URL on every registry-sourced
-                // package so the writer can embed it in
-                // `resolution.tarball:`. The client's `tarball_url`
-                // helper honors per-scope registry overrides read
-                // from `.npmrc`, so a `@mycorp:registry=...` override
-                // still routes scoped packages through the right host.
-                // Non-registry packages (local_source Some) already
-                // carry their own URL and are left alone.
                 if lockfile_include_tarball_url {
-                    graph.settings.lockfile_include_tarball_url = true;
-                    for pkg in graph.packages.values_mut() {
-                        if pkg.local_source.is_some() {
-                            continue;
-                        }
-                        // Preserve any URL already present — the npm
-                        // lockfile reader stashes the `resolved:` URL
-                        // for aliased entries at parse time because
-                        // `(alias, version)` doesn't resolve against
-                        // the registry.
-                        if pkg.tarball_url.is_none() {
-                            pkg.tarball_url = Some(
-                                post_fetch_client.tarball_url(pkg.registry_name(), &pkg.version),
-                            );
-                        }
-                    }
+                    crate::commands::record_tarball_urls(&post_fetch_client, &mut graph);
                 }
                 let write_kind = source_kind_before
                     .unwrap_or_else(|| super::default_lockfile_kind(&settings_ctx));

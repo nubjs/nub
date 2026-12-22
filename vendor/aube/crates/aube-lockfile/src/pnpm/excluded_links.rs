@@ -1,7 +1,9 @@
 //! `excludeLinksFromLockfile`: which links a lockfile leaves out, and how a reader
 //! gets them back.
 
-use crate::{DirectDep, LocalSource, LockedPackage, LockfileGraph, SectionPrecedence};
+use crate::{
+    DirectDep, LocalSource, LockedPackage, LockfileGraph, PlainRangeLinks, SectionPrecedence,
+};
 use aube_manifest::PackageJson;
 use aube_util::path::normalize_lexical;
 use std::path::{Path, PathBuf};
@@ -16,7 +18,11 @@ pub(super) fn is_recorded(specifier: &str) -> bool {
 /// Adds the links the lockfile leaves out, from the manifests of the projects under
 /// `lockfile_dir`, as if it had recorded them. pnpm adds them to a frozen install the
 /// same way (`addLinkedDependenciesToLockfile`).
-pub(super) fn restore(graph: &mut LockfileGraph, lockfile_dir: &Path) {
+pub(super) fn restore(
+    graph: &mut LockfileGraph,
+    lockfile_dir: &Path,
+    plain_range_links: PlainRangeLinks,
+) {
     if !graph.settings.exclude_links_from_lockfile {
         return;
     }
@@ -30,12 +36,16 @@ pub(super) fn restore(graph: &mut LockfileGraph, lockfile_dir: &Path) {
         .collect();
     let overrides = aube_util::overrides::compile(&graph.overrides);
     let selections = aube_util::engine_context().override_selections;
-    // The project a plain range was linked to: a published package has a row. The
-    // root never is one.
-    let member = |name: &str, range: &str| {
-        let (dir, project) = manifests
-            .iter()
-            .find(|(dir, it)| dir != "." && it.name.as_deref() == Some(name))?;
+    // The project a plain range was linked to: a published package has a row.
+    let linked = |name: &str, range: &str| {
+        let (dir, project) = manifests.iter().find(|(dir, it)| {
+            let links = match plain_range_links {
+                PlainRangeLinks::Never => false,
+                PlainRangeLinks::Members => dir != ".",
+                PlainRangeLinks::Every => true,
+            };
+            links && it.name.as_deref() == Some(name)
+        })?;
         let version = project.version.as_deref().unwrap_or("0.0.0");
         (range.is_empty() || range == "*" || crate::yarn::version_satisfies(version, range))
             .then(|| PathBuf::from(dir))
@@ -70,7 +80,7 @@ pub(super) fn restore(graph: &mut LockfileGraph, lockfile_dir: &Path) {
                 (target.into(), format!("link:{link}"))
             } else if let Some(path) = specifier.strip_prefix("link:") {
                 (Path::new(importer).join(path), specifier.clone())
-            } else if let Some(dir) = member(name, specifier) {
+            } else if let Some(dir) = linked(name, specifier) {
                 (dir, specifier.clone())
             } else {
                 continue;

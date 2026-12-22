@@ -303,10 +303,6 @@ fn generate_resolved_accessors(settings: &BTreeMap<String, SettingDef>) -> Strin
                 "{name}: explicitAccessor is redundant when the default is undefined — the \
                  normal accessor already returns Option<T>"
             );
-            assert!(
-                kind != Kind::Enum,
-                "{name}: explicitAccessor is not supported for enum settings"
-            );
         }
         let (npmrc_call, ws_call, env_call, cli_call) = match kind {
             Kind::Bool => (
@@ -421,6 +417,15 @@ fn generate_resolved_accessors(settings: &BTreeMap<String, SettingDef>) -> Strin
                 }
             }
             writeln!(out, "}}\n").unwrap();
+            if def.explicit_accessor {
+                emit_explicit_header(&mut out, name, &fn_name, &value_ty);
+                emit_raw_resolution(&mut out, &source_exprs);
+                writeln!(
+                    out,
+                    "    super::apply_managed_string({name:?}, raw, ctx.managed_aube_config).and_then(|s| {value_ty}::from_str_normalized(&s))\n}}\n"
+                )
+                .unwrap();
+            }
             continue;
         }
 
@@ -461,17 +466,9 @@ fn generate_resolved_accessors(settings: &BTreeMap<String, SettingDef>) -> Strin
         // managed finalizer, but WITHOUT `.or(Some(default))`, so it returns
         // `None` when only the built-in default would apply. Lets a caller tell
         // "explicitly configured (cli/env/npmrc/yaml/embedderDefaults)" from
-        // "defaulted." Guarded above to non-enum settings with a concrete
-        // default.
+        // "defaulted." Guarded above to settings with a concrete default.
         if def.explicit_accessor {
-            writeln!(
-                out,
-                "/// Resolved `{name}` WITHOUT the built-in default folded in —\n\
-                 /// `Some` iff set at some source tier, else `None`. Companion to\n\
-                 /// [`{fn_name}`] (see `explicitAccessor` in settings.toml).\n\
-                 pub fn {fn_name}_explicit(ctx: &ResolveCtx<'_>) -> Option<{value_ty}> {{"
-            )
-            .unwrap();
+            emit_explicit_header(&mut out, name, &fn_name, &value_ty);
             emit_resolution(&mut out, &source_exprs);
             writeln!(
                 out,
@@ -483,6 +480,17 @@ fn generate_resolved_accessors(settings: &BTreeMap<String, SettingDef>) -> Strin
     }
 
     out
+}
+
+fn emit_explicit_header(out: &mut String, name: &str, fn_name: &str, value_ty: &str) {
+    writeln!(
+        out,
+        "/// Resolved `{name}` WITHOUT the built-in default folded in —\n\
+         /// `Some` iff set at some source tier, else `None`. Companion to\n\
+         /// [`{fn_name}`] (see `explicitAccessor` in settings.toml).\n\
+         pub fn {fn_name}_explicit(ctx: &ResolveCtx<'_>) -> Option<{value_ty}> {{"
+    )
+    .unwrap();
 }
 
 fn emit_resolution(out: &mut String, source_exprs: &[String]) {

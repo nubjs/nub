@@ -32,13 +32,20 @@ pub(crate) fn load_graph(
     }
 }
 
-/// The folder whose lockfile covers the project at `project_dir`: the root of its
-/// workspace, unless the project has a lockfile of its own.
-pub fn lockfile_project_dir(project_dir: &Path) -> PathBuf {
-    let own = aube_lockfile::lockfile_to_read(project_dir).is_some()
-        || super::install::unshared_lockfile_workspace_root(project_dir).is_some();
+/// The folder whose lockfile covers the project at `project_dir`, as an install picks
+/// it: the root of its workspace, unless each project has its own. A lockfile the
+/// project was left with loses to the one it shares.
+pub(crate) fn lockfile_project_dir(project_dir: &Path) -> PathBuf {
+    let has_lockfile = |dir: &Path| aube_lockfile::lockfile_to_read(dir).is_some();
+    let shares = |root: &PathBuf| {
+        super::install::unshared_lockfile_workspace_root(project_dir).is_none()
+            && (!has_lockfile(project_dir)
+                || has_lockfile(root)
+                    && aube_workspace::find_workspace_packages(root)
+                        .is_ok_and(|projects| projects.iter().any(|dir| dir == project_dir)))
+    };
     crate::dirs::find_workspace_root(project_dir)
-        .filter(|_| !own)
+        .filter(shares)
         .unwrap_or_else(|| project_dir.to_path_buf())
 }
 
@@ -180,6 +187,22 @@ pub(crate) fn resolution_mode_for_cwd(cwd: &Path) -> aube_resolver::ResolutionMo
     crate::commands::install::settings::resolve_resolution_mode(&ctx)
 }
 
+/// Give every registry package its tarball URL, for the lockfile to record under
+/// `lockfileIncludeTarballUrl`. The client applies the `.npmrc` registry of a
+/// package's scope. A URL that is there already stays: npm's reader keeps an
+/// aliased package's `resolved:`, which the alias would not lead back to.
+pub(crate) fn record_tarball_urls(
+    client: &aube_registry::client::RegistryClient,
+    graph: &mut aube_lockfile::LockfileGraph,
+) {
+    graph.settings.lockfile_include_tarball_url = true;
+    for pkg in graph.packages.values_mut() {
+        if pkg.local_source.is_none() && pkg.tarball_url.is_none() {
+            pkg.tarball_url = Some(client.tarball_url(pkg.registry_name(), &pkg.version));
+        }
+    }
+}
+
 /// Write a lockfile preserving an existing format, or using the configured
 /// creation default, and log the file name.
 pub(crate) fn write_and_log_lockfile(
@@ -187,8 +210,8 @@ pub(crate) fn write_and_log_lockfile(
     graph: &aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> miette::Result<PathBuf> {
-    // Same patch-config recording as install's write path: these
-    // commands (update / remove / dedupe / audit --fix) rewrite the
+    // Same patch-config and tarball-URL recording as install's write path:
+    // these commands (update / remove / dedupe / audit --fix) rewrite the
     // lockfile from a fresh graph, and dropping the patch block here
     // would desync the lockfile from the manifest's
     // `patchedDependencies` until the next `install`.
@@ -201,9 +224,14 @@ pub(crate) fn write_and_log_lockfile(
     // block (incl. a stray one carried in from the prior lockfile),
     // matching pnpm and the install write path.
     let persist_times = resolution_mode_for_cwd(cwd) == aube_resolver::ResolutionMode::TimeBased;
+    let include_tarball_url =
+        super::with_settings_ctx(cwd, aube_settings::resolved::lockfile_include_tarball_url);
     let graph = &{
         let mut g = graph.clone();
         crate::patches::record_patches_on_graph(cwd, &mut g)?;
+        if include_tarball_url {
+            record_tarball_urls(&super::make_client(cwd), &mut g);
+        }
         if !persist_times {
             g.times.clear();
         }
