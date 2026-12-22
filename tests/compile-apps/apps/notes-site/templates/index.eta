@@ -1,0 +1,2 @@
+<% layout("./layout", { title: "Notes" }) %>
+<ol><% it.pages.forEach((p) => { %><li><a href="<%= p.slug %>.html"><%= p.title %></a></li><% }) %></ol>

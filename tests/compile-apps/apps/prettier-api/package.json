@@ -1,0 +1,9 @@
+{
+  "name": "app-prettier-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "main.js",
+  "dependencies": { "prettier": "3.10.3" },
+  "devDependencies": {}
+}

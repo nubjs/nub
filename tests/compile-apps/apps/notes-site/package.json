@@ -1,0 +1,19 @@
+{
+  "name": "app-notes-site",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "main.js",
+  "dependencies": {
+    "gray-matter": "4.0.3",
+    "unified": "11.0.5",
+    "remark-parse": "11.0.0",
+    "remark-gfm": "4.0.1",
+    "remark-rehype": "11.1.2",
+    "rehype-stringify": "10.0.1",
+    "eta": "4.6.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

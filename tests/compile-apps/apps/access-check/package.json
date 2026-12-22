@@ -1,0 +1,13 @@
+{
+  "name": "app-access-check",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": {
+    "casbin": "5.51.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

@@ -1,0 +1,5 @@
+p, admin, /reports/*, GET
+p, guest, /public/*, GET
+g, alice, admin
+g, admin, guest
+g, bob, guest

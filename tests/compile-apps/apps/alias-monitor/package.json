@@ -1,0 +1,16 @@
+{
+  "name": "app-alias-monitor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "dist/src/main.js",
+  "dependencies": {
+    "ts-pattern": "5.9.2",
+    "valibot": "1.6.0",
+    "@date-fns/tz": "1.5.0",
+    "date-fns": "4.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

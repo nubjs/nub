@@ -1,0 +1,14 @@
+{
+  "name": "app-hash-pool",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": {
+    "workerpool": "10.0.3",
+    "p-map": "7.1.2"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

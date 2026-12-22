@@ -1,0 +1,9 @@
+{
+  "name": "app-fastify-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "dist/main.js",
+  "dependencies": { "fastify": "5.12.10" },
+  "devDependencies": { "@types/node": "26.6.12" }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "app-better-sqlite3",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "main.js",
+  "dependencies": { "better-sqlite3": "13.2.0" },
+  "devDependencies": {}
+}

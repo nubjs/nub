@@ -1,0 +1,9 @@
+{
+  "name": "app-sibling-files",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "main.mjs",
+  "dependencies": {},
+  "devDependencies": {}
+}

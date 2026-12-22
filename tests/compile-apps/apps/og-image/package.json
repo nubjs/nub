@@ -1,0 +1,15 @@
+{
+  "name": "app-og-image",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "main.js",
+  "dependencies": {
+    "satori": "0.67.1",
+    "@resvg/resvg-js": "2.6.2",
+    "@fontsource/inter": "5.3.2"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

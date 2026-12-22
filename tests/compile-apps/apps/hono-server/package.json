@@ -1,0 +1,9 @@
+{
+  "name": "app-hono-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "dist/main.js",
+  "dependencies": { "hono": "5.0.4", "@hono/node-server": "2.1.13" },
+  "devDependencies": { "@types/node": "26.6.12" }
+}

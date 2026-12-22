@@ -1,0 +1,9 @@
+{
+  "name": "app-sharp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": { "sharp": "0.35.6" },
+  "devDependencies": {}
+}

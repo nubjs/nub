@@ -1,0 +1,9 @@
+{
+  "name": "app-pino-transport",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": { "pino": "10.4.0", "pino-pretty": "13.2.0" },
+  "devDependencies": {}
+}

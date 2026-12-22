@@ -1,0 +1,33 @@
+openapi: 3.0.3
+info: { title: Pets, version: 1.0.0 }
+servers: [{ url: / }]
+paths:
+  /pets/{id}:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        "200": { description: A pet, content: { application/json: { schema: { $ref: "#/components/schemas/Pet" } } } }
+        "404": { description: None, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /pets:
+    post:
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/NewPet" } } }
+      responses:
+        "201": { description: Added, content: { application/json: { schema: { $ref: "#/components/schemas/Pet" } } } }
+components:
+  schemas:
+    NewPet:
+      type: object
+      required: [name, kind]
+      properties:
+        name: { type: string, minLength: 2 }
+        kind: { type: string, enum: [dog, cat] }
+    Pet:
+      allOf:
+        - $ref: "#/components/schemas/NewPet"
+        - { type: object, required: [id], properties: { id: { type: integer } } }
+    Error:
+      type: object
+      properties: { message: { type: string } }

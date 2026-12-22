@@ -1,0 +1,9 @@
+{
+  "name": "app-typescript-native-cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "node_modules/typescript/lib/tsc.js",
+  "dependencies": { "typescript": "7.1.2" },
+  "devDependencies": {}
+}

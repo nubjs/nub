@@ -1,0 +1,14 @@
+{
+  "name": "app-libsql-bookmarks",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": {
+    "@libsql/client": "0.18.0",
+    "nanoid": "6.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

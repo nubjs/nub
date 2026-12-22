@@ -1,0 +1,9 @@
+{
+  "name": "app-prettier-cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "node_modules/prettier/bin/prettier.cjs",
+  "dependencies": { "prettier": "3.10.3" },
+  "devDependencies": {}
+}

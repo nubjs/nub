@@ -1,0 +1,9 @@
+{
+  "name": "app-worker-threads",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "dist/main.js",
+  "dependencies": {},
+  "devDependencies": { "@types/node": "26.6.12" }
+}

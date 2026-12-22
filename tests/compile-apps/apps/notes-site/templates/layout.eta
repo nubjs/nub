@@ -1,0 +1,3 @@
+<!doctype html>
+<title><%= it.title %></title>
+<main><%~ it.body %></main>

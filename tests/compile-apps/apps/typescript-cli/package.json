@@ -1,0 +1,9 @@
+{
+  "name": "app-typescript-cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "node_modules/typescript/lib/tsc.js",
+  "dependencies": { "typescript": "6.0.3" },
+  "devDependencies": {}
+}

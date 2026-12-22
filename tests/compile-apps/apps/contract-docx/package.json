@@ -1,0 +1,14 @@
+{
+  "name": "app-contract-docx",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": {
+    "docxtemplater": "3.71.3",
+    "pizzip": "3.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

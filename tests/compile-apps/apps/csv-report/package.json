@@ -1,0 +1,15 @@
+{
+  "name": "app-csv-report",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": {
+    "papaparse": "5.7.2",
+    "simple-statistics": "8.0.1",
+    "pdfmake": "0.3.16"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

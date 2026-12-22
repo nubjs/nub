@@ -1,0 +1,8 @@
+{
+  "name": "app-eslint-cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "node_modules/eslint/bin/eslint.js",
+  "dependencies": { "eslint": "10.17.0" }
+}

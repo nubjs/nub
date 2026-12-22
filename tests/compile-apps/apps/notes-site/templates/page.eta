@@ -1,0 +1,4 @@
+<% layout("./layout") %>
+<h1><%= it.title %></h1>
+<%~ it.html %>
+<ul><% it.tags.forEach((tag) => { %><li><%= tag %></li><% }) %></ul>

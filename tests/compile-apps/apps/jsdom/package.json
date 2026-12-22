@@ -1,0 +1,9 @@
+{
+  "name": "app-jsdom",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": { "jsdom": "31.3.0" },
+  "devDependencies": {}
+}

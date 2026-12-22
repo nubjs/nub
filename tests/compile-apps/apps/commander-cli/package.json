@@ -1,0 +1,9 @@
+{
+  "name": "app-commander-cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "dist/main.js",
+  "dependencies": { "commander": "15.1.0", "chalk": "6.0.1", "zod": "4.6.7" },
+  "devDependencies": { "@types/node": "26.6.12" }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "app-svgo-cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "node_modules/svgo/bin/svgo.js",
+  "dependencies": { "svgo": "4.1.0" }
+}

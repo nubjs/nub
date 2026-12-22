@@ -1,0 +1,9 @@
+{
+  "name": "app-piscina",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "main.mjs",
+  "dependencies": { "piscina": "5.4.0" },
+  "devDependencies": {}
+}

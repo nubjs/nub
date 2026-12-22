@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "paths": { "@/*": ["./src/*"], "@config": ["./src/config.ts"] },
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src"]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "app-autoload-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "main.js",
+  "dependencies": {
+    "fastify": "5.12.10",
+    "@fastify/autoload": "6.6.0",
+    "@fastify/sensible": "6.0.8",
+    "fastify-plugin": "5.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

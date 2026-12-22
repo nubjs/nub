@@ -1,0 +1,9 @@
+{
+  "name": "app-bcrypt",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": { "bcrypt": "6.0.0" },
+  "devDependencies": {}
+}

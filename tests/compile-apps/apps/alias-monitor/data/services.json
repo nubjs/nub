@@ -1,0 +1,5 @@
+[
+  { "name": "api", "kind": "http", "url": "https://example.com/health" },
+  { "name": "db", "kind": "tcp", "port": 5432 },
+  { "name": "nightly", "kind": "cron", "at": "2026-07-01T02:30:00Z" }
+]

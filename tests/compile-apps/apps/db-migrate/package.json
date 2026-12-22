@@ -1,0 +1,13 @@
+{
+  "name": "app-db-migrate",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": {
+    "umzug": "3.8.3"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

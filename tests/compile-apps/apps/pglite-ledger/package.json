@@ -1,0 +1,13 @@
+{
+  "name": "app-pglite-ledger",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "dist/main.js",
+  "dependencies": {
+    "@electric-sql/pglite": "0.6.4"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

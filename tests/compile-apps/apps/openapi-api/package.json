@@ -1,0 +1,14 @@
+{
+  "name": "app-openapi-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": {
+    "express": "5.3.0",
+    "express-openapi-validator": "5.9.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

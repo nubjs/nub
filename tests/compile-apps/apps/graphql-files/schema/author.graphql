@@ -1,0 +1,9 @@
+type Author {
+  id: ID!
+  name: String!
+  books: [Book!]!
+}
+
+extend type Query {
+  author(id: ID!): Author
+}

@@ -1,0 +1,1 @@
+{ "greeting": { "hello": "Hello, {{name}}!" }, "inbox": { "one": "%s new message", "other": "%s new messages" } }

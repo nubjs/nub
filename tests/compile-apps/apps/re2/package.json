@@ -1,0 +1,8 @@
+{
+  "name": "app-re2",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": { "re2": "1.27.2" }
+}

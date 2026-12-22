@@ -1,0 +1,9 @@
+{
+  "name": "app-opentelemetry",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": { "@opentelemetry/api": "1.10.0", "@opentelemetry/auto-instrumentations-node": "0.85.0", "@opentelemetry/core": "3.2.0", "@opentelemetry/sdk-node": "0.303.0", "@opentelemetry/sdk-trace": "3.2.0" },
+  "devDependencies": {}
+}

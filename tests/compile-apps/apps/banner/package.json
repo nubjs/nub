@@ -1,0 +1,15 @@
+{
+  "name": "app-banner",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": {
+    "figlet": "1.13.1",
+    "gradient-string": "3.0.0",
+    "boxen": "9.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

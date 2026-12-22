@@ -1,0 +1,14 @@
+{
+  "name": "app-repo-digest",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": "dist/main.js",
+  "dependencies": {
+    "@octokit/rest": "22.0.1",
+    "@slack/web-api": "8.10.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}

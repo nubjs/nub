@@ -1,0 +1,14 @@
+{
+  "name": "app-job-runner",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "bin": "main.js",
+  "dependencies": {
+    "p-queue": "10.0.0",
+    "bunyan": "1.8.15"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12"
+  }
+}
