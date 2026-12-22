@@ -44,6 +44,12 @@ process.stdin.once("data", (key) => {
 /// does while more is still coming.
 const PAGER: &str = "#!/bin/sh\ncat >/dev/null &\nread line </dev/tty\necho \"pager:$line\"\n";
 
+/// Runs a tool that looks whether it is in the foreground, as git, rsync and wget
+/// do before they show progress.
+const RELEASE: &str = r#"require("child_process").spawnSync("./tool", { stdio: "inherit" });
+"#;
+const TOOL: &str = "#!/bin/sh\nset -- $(ps -o pgid= -o tpgid= -p $$)\n[ \"$1\" = \"$2\" ] && echo tool:front || echo tool:back\n";
+
 /// Two servers sharing the terminal, as `make -j` and `run-p` start theirs.
 const PARALLEL: &str = r#"for (const name of ["left", "right"])
   require("child_process").spawn(process.argv[2], ["server.js", name], { stdio: "inherit" });
@@ -64,7 +70,7 @@ fn project(name: &str) -> PathBuf {
     write(
         "package.json",
         r#"{"name":"app","version":"1.0.0","workspaces":["packages/*"],"scripts":{
-            "server":"node server.js","prompt":"node prompt.js"}}"#,
+            "server":"node server.js","prompt":"node prompt.js","release":"node release.js"}}"#,
     );
     for (package, after) in [("left", ""), ("right", r#","dependencies":{"left":"*"}"#)] {
         write(
@@ -76,13 +82,15 @@ fn project(name: &str) -> PathBuf {
     }
     write("server.js", SERVER);
     write("prompt.js", PROMPT);
+    write("release.js", RELEASE);
     write("parallel.js", PARALLEL);
     let executable = |file: &str, text: &str| {
         nub_core::test_support::write_executable(&dir.join(file), text);
     };
     executable("pager", PAGER);
+    executable("tool", TOOL);
     // The two kinds of entry an install leaves in `.bin`.
-    for program in ["server", "prompt"] {
+    for program in ["server", "prompt", "release"] {
         let script = dir.join(format!("{program}.js"));
         let (script, bin) = (script.display(), format!("node_modules/.bin/{program}"));
         executable(&bin, &format!("#!/bin/sh\nexec node \"{script}\" \"$@\"\n"));
@@ -343,6 +351,22 @@ fn the_terminal_goes_to_whichever_program_reads_it() {
         assert!(
             terminal.shows("pager:q"),
             "{how} kept the terminal from the pager: {}",
+            terminal.screen()
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_tool_the_program_runs_is_in_the_foreground() {
+    let dir = project("tool");
+    each_launch("release", |how, command, _| {
+        let mut terminal = Terminal::open(&dir);
+        terminal.press(&format!("{command}\n"));
+        assert!(terminal.shows("tool:"), "{how}: {}", terminal.screen());
+        assert!(
+            terminal.shows("tool:front"),
+            "{how} left the tool in the background: {}",
             terminal.screen()
         );
     });
