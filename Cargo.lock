@@ -207,6 +207,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "glob",
+ "globset",
  "hex",
  "ignore",
  "is_ci",
