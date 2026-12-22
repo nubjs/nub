@@ -2377,19 +2377,21 @@ jobs:
           gh release edit "$TAG" --draft=false --prerelease=false --latest
           gh release view "$TAG" --json isDraft,isPrerelease --jq 'if .isDraft or .isPrerelease then error("release \(env.TAG) is still draft/prerelease") else "✓ \(env.TAG) published as a stable release" end'
       - name: Assert the upgrade channel serves this release
-        # `nub upgrade`, install.sh, and install.ps1 all resolve the version from
-        # `releases/latest`, so a promotion that does not move the Latest pointer
-        # ships a release nobody is served. Read the pointer back rather than
-        # trusting the promote step's inputs.
+        # `nub upgrade`, install.sh, and install.ps1 all take the version from where
+        # `releases/latest` redirects, so a promotion that does not move the Latest
+        # pointer ships a release nobody is served. Read it as they do, from the
+        # public page and without a token, rather than trusting the promote step's
+        # inputs. The page may trail the promotion, so it gets a minute.
         env:
-          GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.verify.outputs.publish_tag }}
         run: |
           set -euo pipefail
-          LATEST=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
-          [ "$LATEST" = "$TAG" ] \
-            || { echo "::error::releases/latest is $LATEST, not $TAG — the upgrade channel is serving the wrong release"; exit 1; }
-          echo "✓ releases/latest serves $TAG"
+          for try in 1 2 3 4 5 6 7; do
+            [ "$try" = 1 ] || sleep 10
+            page="$(curl -sS --head --max-time 60 -o /dev/null -w '%{redirect_url}' "https://github.com/${GITHUB_REPOSITORY}/releases/latest")" || page=""
+            [ "${page##*/}" != "$TAG" ] || { echo "✓ releases/latest serves $TAG"; exit 0; }
+          done
+          echo "::error::releases/latest leads to '$page', not $TAG — the upgrade channel is serving the wrong release"; exit 1
       - name: Smoke the public cross-target launcher fetch
         # The anonymous user path: a copied `nub` with an empty cache compiles for
         # another platform and must fetch that platform's launcher template from
