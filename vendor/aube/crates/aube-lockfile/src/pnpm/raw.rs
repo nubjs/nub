@@ -1,5 +1,6 @@
 use crate::{GitSource, LocalSource, RemoteTarballSource};
 use aube_manifest::BundledDependencies;
+use aube_util::overrides::OverrideMap;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -182,7 +183,7 @@ pub(super) struct RawPnpmLockfile {
     #[serde(default)]
     pub(super) settings: Option<RawSettings>,
     #[serde(default)]
-    pub(super) overrides: Option<BTreeMap<String, String>>,
+    pub(super) overrides: Option<OverrideMap>,
     /// `sha256-` prefixed `object-hash` of the effective
     /// `packageExtensions`. Round-tripped verbatim so a parse/write
     /// cycle preserves the value pnpm wrote and drift detection can

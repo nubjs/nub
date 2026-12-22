@@ -60,6 +60,7 @@ napi-build = "2"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+indexmap = { version = "2", features = ["serde"] }
 spdx = "0.13"
 yaml_serde = "0.10"
 # Finds the source span of a value in a YAML file. aube-manifest uses it to

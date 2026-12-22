@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 
 use aube_manifest::PackageJson;
+use aube_util::overrides::OverrideMap;
 use aube_util::update_engine_context;
 
 fn manifest(json: &str) -> PackageJson {
@@ -45,7 +46,7 @@ fn embedder_overrides_and_trusted_deps_gates_route_through_engine_context() {
     assert!(pe.contains_key("foo@*") && pe.contains_key("baz@*"));
 
     // --- embedder_overrides: a scoped map replaces the fold verbatim ---
-    let scoped: BTreeMap<String, String> = [("only-this".to_string(), "9.9.9".to_string())]
+    let scoped: OverrideMap = [("only-this".to_string(), "9.9.9".to_string())]
         .into_iter()
         .collect();
     update_engine_context(|c| c.embedder_overrides = Some(scoped.clone()));

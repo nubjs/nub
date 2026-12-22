@@ -1,7 +1,7 @@
 use crate::{
-    DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, SectionPrecedence,
-    dep_type_label, override_match,
+    DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, SectionPrecedence, dep_type_label,
 };
+use aube_util::overrides::OverrideMap;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Record that `name` is declared in `dep_type`'s section.
@@ -87,7 +87,7 @@ impl LockfileGraph {
         &self,
         project_root: &std::path::Path,
         root_manifest: &aube_manifest::PackageJson,
-        workspace_overrides: &BTreeMap<String, String>,
+        workspace_overrides: &OverrideMap,
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         read: &(dyn Fn(&std::path::Path) -> Option<aube_manifest::PackageJson> + Sync),
     ) -> DriftStatus {
@@ -111,6 +111,7 @@ impl LockfileGraph {
                 importer,
                 &manifest,
                 &effective,
+                workspace_catalogs,
                 &no_members,
                 Some(LockfileKind::Npm),
             ) {
@@ -161,7 +162,7 @@ impl LockfileGraph {
     pub fn check_drift(
         &self,
         manifest: &aube_manifest::PackageJson,
-        workspace_overrides: &BTreeMap<String, String>,
+        workspace_overrides: &OverrideMap,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> DriftStatus {
@@ -177,7 +178,7 @@ impl LockfileGraph {
     pub fn check_drift_for_kind(
         &self,
         manifest: &aube_manifest::PackageJson,
-        workspace_overrides: &BTreeMap<String, String>,
+        workspace_overrides: &OverrideMap,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         kind: LockfileKind,
@@ -204,7 +205,7 @@ impl LockfileGraph {
     pub fn check_drift_workspace(
         &self,
         manifests: &[(String, aube_manifest::PackageJson)],
-        workspace_overrides: &BTreeMap<String, String>,
+        workspace_overrides: &OverrideMap,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         is_workspace_install: bool,
@@ -222,7 +223,7 @@ impl LockfileGraph {
     pub fn check_drift_workspace_for_kind(
         &self,
         manifests: &[(String, aube_manifest::PackageJson)],
-        workspace_overrides: &BTreeMap<String, String>,
+        workspace_overrides: &OverrideMap,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         is_workspace_install: bool,
@@ -241,7 +242,7 @@ impl LockfileGraph {
     fn check_drift_with_options(
         &self,
         manifest: &aube_manifest::PackageJson,
-        workspace_overrides: &BTreeMap<String, String>,
+        workspace_overrides: &OverrideMap,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         kind: Option<LockfileKind>,
@@ -261,13 +262,13 @@ impl LockfileGraph {
         {
             return DriftStatus::Stale { reason };
         }
-        self.check_drift_for_importer(".", manifest, &effective, kind)
+        self.check_drift_for_importer(".", manifest, &effective, workspace_catalogs, kind)
     }
 
     fn check_drift_workspace_with_options(
         &self,
         manifests: &[(String, aube_manifest::PackageJson)],
-        workspace_overrides: &BTreeMap<String, String>,
+        workspace_overrides: &OverrideMap,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         is_workspace_install: bool,
@@ -296,7 +297,7 @@ impl LockfileGraph {
                 }
                 effective
             }
-            None => BTreeMap::new(),
+            None => OverrideMap::new(),
         };
         let workspace_link_names: std::collections::HashSet<&str> = manifests
             .iter()
@@ -308,6 +309,7 @@ impl LockfileGraph {
                 importer_path,
                 manifest,
                 &effective_overrides,
+                workspace_catalogs,
                 &workspace_link_names,
                 kind,
             ) {
@@ -355,7 +357,7 @@ impl LockfileGraph {
     fn resolution_metadata_drift_reason(
         &self,
         manifest: &aube_manifest::PackageJson,
-        workspace_overrides: &BTreeMap<String, String>,
+        workspace_overrides: &OverrideMap,
         workspace_ignored_optional: &[String],
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Option<String> {
@@ -754,13 +756,15 @@ impl LockfileGraph {
         &self,
         importer_path: &str,
         manifest: &aube_manifest::PackageJson,
-        effective_overrides: &BTreeMap<String, String>,
+        effective_overrides: &OverrideMap,
+        workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         kind: Option<LockfileKind>,
     ) -> DriftStatus {
         self.check_drift_for_importer_with_workspace_links(
             importer_path,
             manifest,
             effective_overrides,
+            workspace_catalogs,
             &std::collections::HashSet::new(),
             kind,
         )
@@ -770,7 +774,8 @@ impl LockfileGraph {
         &self,
         importer_path: &str,
         manifest: &aube_manifest::PackageJson,
-        effective_overrides: &BTreeMap<String, String>,
+        effective_overrides: &OverrideMap,
+        workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
         workspace_link_names: &std::collections::HashSet<&str>,
         kind: Option<LockfileKind>,
     ) -> DriftStatus {
@@ -833,7 +838,13 @@ impl LockfileGraph {
             })
             .collect();
 
-        let override_rules = override_match::compile(effective_overrides);
+        let override_rules = aube_util::overrides::compile(effective_overrides);
+        // pnpm applies `parent>child` to a project named `parent` as well.
+        let importer = manifest
+            .name
+            .clone()
+            .map(|name| (name, manifest.version.clone().unwrap_or_default()));
+        let selections = aube_util::engine_context().override_selections;
 
         // Optionals the previous resolve recorded as intentionally
         // skipped on this importer's platform — keyed by name, value
@@ -912,6 +923,29 @@ impl LockfileGraph {
                 Some((installed, range)) if *installed == section => *range,
                 _ => spec.as_str(),
             };
+            // What the project's pnpm records for this dependency when an
+            // override replaces it, for each way it may have selected one.
+            let range = catalog_range(spec, name, workspace_catalogs).unwrap_or(spec);
+            let overridden = selections.iter().map(|selection| {
+                selection.pick(&override_rules, name, spec, range, importer.as_slice())
+            });
+            // A lockfile written under another selection may keep a declaration
+            // that every way this project selects one replaces or removes.
+            if matches!(kind, Some(LockfileKind::Aube | LockfileKind::Pnpm))
+                && resolved.contains_key(name.as_str())
+                && lockfile_specs_by_section.get(&(name.as_str(), section)) == Some(&spec)
+                && overridden.clone().all(|value| {
+                    value.is_some_and(|value| {
+                        !aube_util::overrides::records_override(spec, value, importer_path)
+                    })
+                })
+            {
+                return DriftStatus::Stale {
+                    reason: format!(
+                        "{label}{name}: an override replaces {spec}, lockfile keeps it"
+                    ),
+                };
+            }
             // A name declared in several sections has a row per section; match
             // this declaration against ITS row before falling back.
             match lockfile_specs_by_section.get(&(name.as_str(), section)) {
@@ -928,6 +962,10 @@ impl LockfileGraph {
             }
             match lockfile_specs.get(name.as_str()) {
                 None => {
+                    // An override of `-` removes the dependency.
+                    if overridden.flatten().any(|value| value == "-") {
+                        continue;
+                    }
                     // A *missing* optional dep is only "fresh" if the
                     // previous resolve recorded it as intentionally
                     // skipped (platform mismatch or
@@ -963,14 +1001,13 @@ impl LockfileGraph {
                     // a direct dep, so a pnpm-generated lockfile shows
                     // `specifier: ">=3.0.5"` even though `package.json`
                     // still reads `^3.0.4`. Accept that as fresh when
-                    // an override for this name (bare or version-keyed)
-                    // resolves to the lockfile's recorded spec —
-                    // otherwise any pnpm-written lockfile with
-                    // overrides reads stale on every frozen install.
-                    if let Some(override_spec) =
-                        override_match::apply(&override_rules, name.as_str(), spec)
-                        && override_spec == *locked_spec
-                    {
+                    // the recorded spec is what resolution or pnpm writes
+                    // for this dependency under these overrides —
+                    // otherwise any lockfile with overrides reads stale
+                    // on every frozen install.
+                    if overridden.flatten().any(|value| {
+                        aube_util::overrides::records_override(locked_spec, value, importer_path)
+                    }) {
                         continue;
                     }
                     // A pnpmfile `readPackage` hook can rewrite an
@@ -1178,8 +1215,8 @@ fn retained_peer_spec_is_compatible(peer_range: &str, locked_spec: &str) -> bool
 /// so the drift check sees the same effective map the resolver used.
 fn merge_manifest_and_workspace_overrides(
     manifest: &aube_manifest::PackageJson,
-    workspace_overrides: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
+    workspace_overrides: &OverrideMap,
+) -> OverrideMap {
     let mut out = manifest.overrides_map();
     for (k, v) in workspace_overrides {
         out.insert(k.clone(), v.clone());
@@ -1197,25 +1234,37 @@ fn merge_manifest_and_workspace_overrides(
 /// would have errored at resolve time if this ever reached a real install,
 /// so a drift-mismatch here is fine.
 fn resolve_catalog_refs_in_overrides(
-    overrides: &BTreeMap<String, String>,
+    overrides: &OverrideMap,
     workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
-) -> BTreeMap<String, String> {
+) -> OverrideMap {
     overrides
         .iter()
         .map(|(k, v)| {
-            let resolved = v
-                .strip_prefix("catalog:")
-                .map(|tail| if tail.is_empty() { "default" } else { tail })
-                .and_then(|cat_name| workspace_catalogs.get(cat_name))
-                .and_then(|cat| {
-                    override_match::target_package_name(k)
-                        .and_then(|package_name| cat.get(&package_name))
-                })
-                .cloned()
-                .unwrap_or_else(|| v.clone());
-            (k.clone(), resolved)
+            let resolved = aube_util::overrides::target_name(k)
+                .and_then(|package_name| catalog_range(v, &package_name, workspace_catalogs))
+                .unwrap_or(v);
+            (k.clone(), resolved.to_string())
         })
         .collect()
+}
+
+/// The range `catalog:` / `catalog:<name>` names for `package`, as resolution
+/// reads it; `None` for any other spec or a missing entry.
+fn catalog_range<'a>(
+    spec: &str,
+    package: &str,
+    workspace_catalogs: &'a BTreeMap<String, BTreeMap<String, String>>,
+) -> Option<&'a str> {
+    let catalog = spec.strip_prefix("catalog:")?;
+    let catalog = if catalog.is_empty() {
+        "default"
+    } else {
+        catalog
+    };
+    workspace_catalogs
+        .get(catalog)?
+        .get(package)
+        .map(String::as_str)
 }
 
 /// Compare two override maps and return a human-readable reason
@@ -1223,10 +1272,7 @@ fn resolve_catalog_refs_in_overrides(
 /// Drift messages cite the offending key by name so users can act on
 /// them — `(lockfile: N entries, manifest: M entries)` is useless
 /// when N == M but a value changed.
-fn overrides_drift_reason(
-    lockfile: &BTreeMap<String, String>,
-    manifest: &BTreeMap<String, String>,
-) -> Option<String> {
+fn overrides_drift_reason(lockfile: &OverrideMap, manifest: &OverrideMap) -> Option<String> {
     for (k, v) in manifest {
         match lockfile.get(k) {
             None => return Some(format!("overrides: manifest adds {k}@{v}")),
@@ -1444,7 +1490,7 @@ mod drift_tests {
             .unwrap()
             .iter_mut()
             .for_each(|d| d.dep_type = DepType::Production);
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => {
                 assert!(reason.contains("msw"), "reason: {reason}");
                 assert!(reason.contains("devDependencies"), "reason: {reason}");
@@ -1458,7 +1504,7 @@ mod drift_tests {
         let manifest = make_manifest(&[("lodash", "^4.17.0")]);
         let graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -1501,7 +1547,7 @@ mod drift_tests {
     fn stale_when_specifier_changes() {
         let manifest = make_manifest(&[("lodash", "^4.18.0")]);
         let graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("lodash")),
             DriftStatus::Fresh => panic!("expected Stale"),
         }
@@ -1511,7 +1557,7 @@ mod drift_tests {
     fn stale_when_manifest_adds_dep() {
         let manifest = make_manifest(&[("lodash", "^4.17.0"), ("express", "^4.18.0")]);
         let graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("express")),
             DriftStatus::Fresh => panic!("expected Stale"),
         }
@@ -1524,7 +1570,7 @@ mod drift_tests {
             ("lodash", "^4.17.0", "lodash@4.17.21"),
             ("express", "^4.18.0", "express@4.18.0"),
         ]);
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("express")),
             DriftStatus::Fresh => panic!("expected Stale"),
         }
@@ -1548,7 +1594,7 @@ mod drift_tests {
         )]);
         graph.pnpmfile_checksum = Some("sha256-deadbeef".into());
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -1566,7 +1612,7 @@ mod drift_tests {
             "@scope/api@link:../api/dist",
         )]);
         assert!(matches!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Stale { .. }
         ));
     }
@@ -1586,7 +1632,7 @@ mod drift_tests {
         )]);
         graph.pnpmfile_checksum = Some("sha256-deadbeef".into());
         assert!(matches!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Stale { .. }
         ));
     }
@@ -1600,7 +1646,7 @@ mod drift_tests {
         let graph = make_graph(&[("zod", "^3.22.0", "zod@3.22.0")]);
 
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -1615,7 +1661,7 @@ mod drift_tests {
             .insert("zod".into(), "^3.22.0".into());
         let graph = make_graph(&[("left-pad", "^1.0.0", "left-pad@1.3.0")]);
         let check = |kind| {
-            graph.check_drift_for_kind(&manifest, &BTreeMap::new(), &[], &BTreeMap::new(), kind)
+            graph.check_drift_for_kind(&manifest, &OverrideMap::new(), &[], &BTreeMap::new(), kind)
         };
         assert_eq!(check(LockfileKind::Yarn), DriftStatus::Fresh);
         assert_eq!(check(LockfileKind::YarnBerry), DriftStatus::Fresh);
@@ -1639,7 +1685,7 @@ mod drift_tests {
         let mut graph = make_graph(&[("zod", "^3.22.0", "zod@3.22.0")]);
         graph.settings.auto_install_peers = false;
 
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("zod")),
             DriftStatus::Fresh => panic!("expected Stale"),
         }
@@ -1665,7 +1711,7 @@ mod drift_tests {
         let graph = make_graph(&[("zod", "^3.22.0", "zod@3.22.0")]);
 
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -1692,7 +1738,7 @@ mod drift_tests {
         let graph = make_graph(&[("zod", "^3.22.0", "zod@3.22.0")]);
 
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -1713,7 +1759,7 @@ mod drift_tests {
         let mut graph = make_graph(&[("zod", "^3.22.0", "zod@3.22.0")]);
         graph.settings.auto_install_peers = false;
 
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("zod")),
             DriftStatus::Fresh => panic!("expected Stale"),
         }
@@ -1748,7 +1794,7 @@ mod drift_tests {
             .packages
             .insert("use-sync-external-store@1.2.0".into(), declaring_pkg);
 
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("react")),
             DriftStatus::Fresh => panic!("dependency peer must not remain in the importer"),
         }
@@ -1763,7 +1809,7 @@ mod drift_tests {
         let graph = make_graph(&[("react", "19.2.0", "react@19.2.0")]);
 
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -1781,7 +1827,7 @@ mod drift_tests {
         )]);
 
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -1795,7 +1841,7 @@ mod drift_tests {
         let graph = make_graph(&[("react-router-dom", "5.3.4", "react-router-dom@5.3.4")]);
 
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -1810,7 +1856,7 @@ mod drift_tests {
             let graph = make_graph(&[("react-router-dom", "5.3.4", "react-router-dom@5.3.4")]);
 
             assert_eq!(
-                graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+                graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
                 DriftStatus::Fresh
             );
         }
@@ -1824,7 +1870,7 @@ mod drift_tests {
             .insert("react-router-dom".into(), "^6".into());
         let graph = make_graph(&[("react-router-dom", "5.3.4", "react-router-dom@5.3.4")]);
 
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("react-router-dom")),
             DriftStatus::Fresh => panic!("an incompatible retained peer must be stale"),
         }
@@ -1868,7 +1914,7 @@ mod drift_tests {
             .packages
             .insert("use-sync-external-store@1.2.0".into(), consumer);
 
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("react")),
             DriftStatus::Fresh => panic!(
                 "drift check should flag a removed user-pinned dep as stale, \
@@ -1886,7 +1932,7 @@ mod drift_tests {
             ("lodash", "^4.17.0", "lodash@4.17.21"),
             ("chalk", "^5.0.0", "chalk@5.0.0"),
         ]);
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("chalk")),
             DriftStatus::Fresh => panic!("expected Stale"),
         }
@@ -1918,7 +1964,7 @@ mod drift_tests {
                     (".".to_string(), root_manifest),
                     ("packages/app".to_string(), app_manifest),
                 ],
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
                 true,
@@ -1949,7 +1995,7 @@ mod drift_tests {
         assert_eq!(
             graph.check_drift(
                 &make_manifest(&[("is-odd", "3.0.1")]),
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
             ),
@@ -1961,7 +2007,12 @@ mod drift_tests {
         // there is nothing to add, so this must not force a re-resolve on
         // every install of a dependency-free project.
         assert_eq!(
-            graph.check_drift(&make_manifest(&[]), &BTreeMap::new(), &[], &BTreeMap::new(),),
+            graph.check_drift(
+                &make_manifest(&[]),
+                &OverrideMap::new(),
+                &[],
+                &BTreeMap::new(),
+            ),
             DriftStatus::Fresh
         );
     }
@@ -1989,7 +2040,7 @@ mod drift_tests {
             ..Default::default()
         };
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -2004,7 +2055,7 @@ mod drift_tests {
             .extra
             .insert("overrides".into(), serde_json::json!({"lodash": "4.17.21"}));
         let graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("overrides")),
             DriftStatus::Fresh => panic!("expected Stale"),
         }
@@ -2040,7 +2091,7 @@ mod drift_tests {
         assert_eq!(
             graph.check_drift_for_kind(
                 &manifest,
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
                 LockfileKind::Npm,
@@ -2074,7 +2125,7 @@ mod drift_tests {
         };
         match graph.check_drift_for_kind(
             &manifest,
-            &BTreeMap::new(),
+            &OverrideMap::new(),
             &[],
             &BTreeMap::new(),
             LockfileKind::Bun,
@@ -2095,7 +2146,7 @@ mod drift_tests {
             .insert("overrides".into(), serde_json::json!({"lodash": "5.0.0"}));
         let mut graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
         graph.overrides.insert("lodash".into(), "4.17.21".into());
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => {
                 assert!(reason.contains("lodash"), "expected key in: {reason}");
                 assert!(
@@ -2113,7 +2164,7 @@ mod drift_tests {
         let manifest = make_manifest(&[("lodash", "^4.17.0")]);
         let mut graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
         graph.overrides.insert("lodash".into(), "4.17.21".into());
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => {
                 assert!(reason.contains("removes"));
                 assert!(reason.contains("lodash"));
@@ -2131,7 +2182,7 @@ mod drift_tests {
         let mut graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
         graph.overrides.insert("lodash".into(), "4.17.21".into());
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -2146,7 +2197,7 @@ mod drift_tests {
         let manifest = make_manifest(&[("semver", "^7.5.0")]);
         let mut graph = make_graph(&[("semver", "^7.5.0", "semver@7.7.1")]);
         graph.overrides.insert("semver".into(), "7.7.1".into());
-        let mut ws_overrides = BTreeMap::new();
+        let mut ws_overrides = OverrideMap::new();
         ws_overrides.insert("semver".into(), "7.7.1".into());
         assert_eq!(
             graph.check_drift(&manifest, &ws_overrides, &[], &BTreeMap::new()),
@@ -2166,7 +2217,7 @@ mod drift_tests {
             .insert("overrides".into(), serde_json::json!({"semver": "7.0.0"}));
         let mut graph = make_graph(&[("semver", "^7.5.0", "semver@7.7.1")]);
         graph.overrides.insert("semver".into(), "7.7.1".into());
-        let mut ws_overrides = BTreeMap::new();
+        let mut ws_overrides = OverrideMap::new();
         ws_overrides.insert("semver".into(), "7.7.1".into());
         assert_eq!(
             graph.check_drift(&manifest, &ws_overrides, &[], &BTreeMap::new()),
@@ -2184,7 +2235,7 @@ mod drift_tests {
         let manifest = make_manifest(&[("lodash", "^4.17.0")]);
         let mut graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
         graph.overrides.insert("lodash".into(), "4.17.21".into());
-        let mut ws_overrides = BTreeMap::new();
+        let mut ws_overrides = OverrideMap::new();
         ws_overrides.insert("lodash".into(), "catalog:".into());
         let mut catalogs = BTreeMap::new();
         let mut default_cat = BTreeMap::new();
@@ -2203,7 +2254,7 @@ mod drift_tests {
         let manifest = make_manifest(&[("lodash", "^4.17.0")]);
         let mut graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
         graph.overrides.insert("lodash".into(), "4.17.21".into());
-        let mut ws_overrides = BTreeMap::new();
+        let mut ws_overrides = OverrideMap::new();
         ws_overrides.insert("lodash".into(), "catalog:evens".into());
         let mut catalogs = BTreeMap::new();
         let mut evens = BTreeMap::new();
@@ -2222,7 +2273,8 @@ mod drift_tests {
         graph
             .overrides
             .insert("parent/lodash".into(), "4.17.21".into());
-        let ws_overrides = BTreeMap::from([("parent/lodash".to_string(), "catalog:".to_string())]);
+        let ws_overrides =
+            OverrideMap::from([("parent/lodash".to_string(), "catalog:".to_string())]);
         let catalogs = BTreeMap::from([(
             "default".to_string(),
             BTreeMap::from([("lodash".to_string(), "4.17.21".to_string())]),
@@ -2236,7 +2288,7 @@ mod drift_tests {
 
     #[test]
     fn catalog_overrides_resolve_slash_targets_with_comparators() {
-        let overrides = BTreeMap::from([
+        let overrides = OverrideMap::from([
             ("parent/lodash@>=4.0.0".to_string(), "catalog:".to_string()),
             (
                 "parent/@scope/pkg@>1.0.0".to_string(),
@@ -2255,7 +2307,7 @@ mod drift_tests {
 
         assert_eq!(
             resolve_catalog_refs_in_overrides(&overrides, &catalogs),
-            BTreeMap::from([
+            OverrideMap::from([
                 ("parent/lodash@>=4.0.0".to_string(), "4.17.21".to_string(),),
                 ("parent/@scope/pkg@>1.0.0".to_string(), "2.0.0".to_string(),),
                 ("parent@^1>123numeric".to_string(), "1.0.0".to_string()),
@@ -2271,7 +2323,7 @@ mod drift_tests {
         let manifest = make_manifest(&[("lodash", "^4.17.0")]);
         let mut graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
         graph.overrides.insert("lodash".into(), "4.17.21".into());
-        let mut ws_overrides = BTreeMap::new();
+        let mut ws_overrides = OverrideMap::new();
         ws_overrides.insert("lodash".into(), "catalog:".into());
         let mut catalogs = BTreeMap::new();
         let mut default_cat = BTreeMap::new();
@@ -2299,7 +2351,7 @@ mod drift_tests {
         let mut graph = make_graph(&[("zod", "^4.3.5", "zod@4.3.5")]);
         graph.overrides.insert("some-dep".into(), "^4.3.5".into());
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh,
         );
     }
@@ -2316,7 +2368,7 @@ mod drift_tests {
         );
         let mut graph = make_graph(&[("zod", "^4.4.0", "zod@4.4.0")]);
         graph.overrides.insert("some-dep".into(), "^4.3.5".into());
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => {
                 assert!(reason.contains("some-dep"), "reason: {reason}")
             }
@@ -2348,7 +2400,7 @@ mod drift_tests {
             ..Default::default()
         };
         graph.overrides.insert("lodash".into(), "4.17.21".into());
-        let mut ws_overrides = BTreeMap::new();
+        let mut ws_overrides = OverrideMap::new();
         ws_overrides.insert("lodash".into(), "4.17.21".into());
         assert_eq!(
             graph.check_drift(&manifest, &ws_overrides, &[], &BTreeMap::new()),
@@ -2382,12 +2434,120 @@ mod drift_tests {
         graph
             .overrides
             .insert("plist@<3.0.5".into(), ">=3.0.5".into());
-        let mut ws_overrides = BTreeMap::new();
+        let mut ws_overrides = OverrideMap::new();
         ws_overrides.insert("plist@<3.0.5".into(), ">=3.0.5".into());
         assert_eq!(
             graph.check_drift(&manifest, &ws_overrides, &[], &BTreeMap::new()),
             DriftStatus::Fresh,
         );
+    }
+
+    #[test]
+    fn override_rewritten_spec_reads_fresh_only_where_a_pnpm_writes_it() {
+        let no_catalogs = BTreeMap::new();
+        let drift = |overrides: &[(&str, &str)],
+                     locked: &str,
+                     declared: &str,
+                     catalogs: &BTreeMap<String, BTreeMap<String, String>>| {
+            let mut graph = make_graph(&[("semver", locked, &format!("semver@{locked}"))]);
+            for (k, v) in overrides {
+                graph.overrides.insert((*k).into(), (*v).into());
+            }
+            let overrides = graph.overrides.clone();
+            graph.check_drift_for_kind(
+                &make_manifest(&[("semver", declared)]),
+                &overrides,
+                &[],
+                catalogs,
+                LockfileKind::Pnpm,
+            )
+        };
+        let stale = |status: DriftStatus| matches!(status, DriftStatus::Stale { .. });
+        // Resolution applies `semver@>=7.5.0` to `^7.0.0`, which it
+        // intersects, and records `7.6.0`; moving the manifest to `<7`
+        // takes the override off, so that pin is stale.
+        let one = [("semver@>=7.5.0", "7.6.0")];
+        assert_eq!(
+            drift(&one, "7.6.0", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
+        assert!(stale(drift(&one, "7.6.0", "<7", &no_catalogs)));
+        // A range-keyed rule declared after a bare one outranks it in every
+        // pnpm, so the bare rule's pin from before the manifest moved to
+        // `^7.0.0` is stale.
+        let bare = [("semver", "6.3.1"), ("semver@^7", "7.7.0")];
+        assert_eq!(
+            drift(&bare, "7.7.0", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
+        assert!(stale(drift(&bare, "6.3.1", "^7.0.0", &no_catalogs)));
+        // Declared before it, pnpm through 11.28.12 takes the bare rule.
+        assert_eq!(
+            drift(&[bare[1], bare[0]], "6.3.1", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
+        // An override applies once, so one that matches only the value
+        // another wrote never comes into it.
+        let chain = [("semver@^7", "6.3.1"), ("semver@^6", "6.3.2")];
+        assert_eq!(
+            drift(&chain, "6.3.1", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
+        assert!(stale(drift(&chain, "6.3.2", "^7.0.0", &no_catalogs)));
+        // Nor does a declaration that every pnpm removes stay. One taking the
+        // bare rule, declared last, keeps this one.
+        let gone = [("semver@^7", "-"), ("semver", "^7.0.0")];
+        assert!(stale(drift(&gone[..1], "^7.0.0", "^7.0.0", &no_catalogs)));
+        assert_eq!(
+            drift(&gone, "^7.0.0", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
+        // pnpm applies `test>semver` to the project `test`.
+        let scoped = [("semver", "6.3.1"), ("test>semver", "7.7.0")];
+        assert_eq!(
+            drift(&scoped, "7.7.0", "^7.0.0", &no_catalogs),
+            DriftStatus::Fresh
+        );
+        assert!(stale(drift(&scoped, "6.3.1", "^7.0.0", &no_catalogs)));
+        // For a `catalog:` dependency, pnpm through 11.28.11 takes the bare
+        // rule's `6.3.1`. From 11.28.12 it matches `semver@^6` to the catalog's
+        // own `6.3.1`, and writes `6.3.0`.
+        let catalogs = BTreeMap::from([(
+            "default".to_string(),
+            BTreeMap::from([("semver".to_string(), "6.3.1".to_string())]),
+        )]);
+        let catalog = [("semver", "6.3.1"), ("semver@^6", "6.3.0")];
+        assert_eq!(
+            drift(&catalog, "6.3.1", "catalog:", &catalogs),
+            DriftStatus::Fresh
+        );
+        assert_eq!(
+            drift(&catalog, "6.3.0", "catalog:", &catalogs),
+            DriftStatus::Fresh
+        );
+        // Every pnpm applies a bare rule to the reference. A range-keyed one
+        // leaves it to pnpm through 11.28.11.
+        assert!(stale(drift(&catalog, "catalog:", "catalog:", &catalogs)));
+        assert_eq!(
+            drift(&catalog[1..], "catalog:", "catalog:", &catalogs),
+            DriftStatus::Fresh
+        );
+    }
+
+    #[test]
+    fn a_dependency_an_override_removes_is_not_missing() {
+        for (key, removes) in [("test>semver", true), ("semver@^6", false)] {
+            let mut graph = make_graph(&[]);
+            graph.overrides.insert(key.into(), "-".into());
+            let status = graph.check_drift_for_kind(
+                &make_manifest(&[("semver", "^7.0.0")]),
+                &graph.overrides.clone(),
+                &[],
+                &BTreeMap::new(),
+                LockfileKind::Pnpm,
+            );
+            assert_eq!(status == DriftStatus::Fresh, removes, "{key}: {status:?}");
+        }
     }
 
     #[test]
@@ -2405,7 +2565,12 @@ mod drift_tests {
             .insert("fsevents".to_string());
         let ws_ignored = vec!["fsevents".to_string()];
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &ws_ignored, &BTreeMap::new()),
+            graph.check_drift(
+                &manifest,
+                &OverrideMap::new(),
+                &ws_ignored,
+                &BTreeMap::new()
+            ),
             DriftStatus::Fresh,
         );
     }
@@ -2427,7 +2592,7 @@ mod drift_tests {
             .skipped_optional_dependencies
             .insert(".".to_string(), inner);
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -2444,7 +2609,7 @@ mod drift_tests {
             .optional_dependencies
             .insert("fsevents".into(), "^2.3.0".into());
         let graph = make_graph(&[("lodash", "^4.17.0", "lodash@4.17.21")]);
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("fsevents"), "{reason}"),
             DriftStatus::Fresh => panic!("expected Stale on new optional dep"),
         }
@@ -2465,7 +2630,7 @@ mod drift_tests {
         graph
             .skipped_optional_dependencies
             .insert(".".to_string(), inner);
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("fsevents"), "{reason}"),
             DriftStatus::Fresh => panic!("expected Stale on skipped optional spec change"),
         }
@@ -2488,7 +2653,7 @@ mod drift_tests {
         graph
             .skipped_optional_dependencies
             .insert(".".to_string(), inner);
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("fsevents"), "{reason}"),
             DriftStatus::Fresh => {
                 panic!("expected Stale: skipped-optional exemption must not apply to required deps")
@@ -2511,7 +2676,7 @@ mod drift_tests {
             dep_type: DepType::Optional,
             specifier: Some("^2.3.0".into()),
         });
-        match graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()) {
+        match graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()) {
             DriftStatus::Stale { reason } => assert!(reason.contains("fsevents"), "{reason}"),
             DriftStatus::Fresh => panic!("expected Stale on optional spec change"),
         }
@@ -2522,7 +2687,7 @@ mod drift_tests {
         let manifest = make_manifest(&[]);
         let graph = make_graph(&[]);
         assert_eq!(
-            graph.check_drift(&manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -2561,7 +2726,7 @@ mod drift_tests {
         ];
         match graph.check_drift_workspace(
             &workspace_manifests,
-            &BTreeMap::new(),
+            &OverrideMap::new(),
             &[],
             &BTreeMap::new(),
             true,
@@ -2575,7 +2740,7 @@ mod drift_tests {
 
         // Single-importer check_drift on root only would say Fresh.
         assert_eq!(
-            graph.check_drift(&root_manifest, &BTreeMap::new(), &[], &BTreeMap::new()),
+            graph.check_drift(&root_manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
             DriftStatus::Fresh
         );
     }
@@ -2996,7 +3161,7 @@ mod drift_tests {
         assert_eq!(
             graph.check_drift_workspace(
                 &[(".".to_string(), manifest)],
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
                 true,
@@ -3031,7 +3196,7 @@ mod drift_tests {
         assert!(matches!(
             graph.check_drift_workspace(
                 &[(".".to_string(), manifest)],
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
                 true,
@@ -3071,7 +3236,7 @@ mod drift_tests {
             into.insert("foo".into(), spec.into());
             graph.check_drift_workspace_for_kind(
                 &[(".".to_string(), manifest)],
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
                 true,
@@ -3130,7 +3295,7 @@ mod drift_tests {
         let check = |manifests: &[(String, PackageJson)]| {
             graph.check_drift_workspace_for_kind(
                 manifests,
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
                 true,
@@ -3153,7 +3318,7 @@ mod drift_tests {
                     (".".to_string(), manifest),
                     ("packages/foo".to_string(), member)
                 ],
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
                 true,
@@ -3203,7 +3368,7 @@ mod drift_tests {
         assert_eq!(
             graph.check_drift_workspace(
                 &[(".".to_string(), manifest)],
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
                 true,
@@ -3239,7 +3404,7 @@ mod drift_tests {
                     ".".to_string(),
                     make_manifest(&[("workers-types", "^4.0.0")])
                 )],
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
                 true,
@@ -3281,7 +3446,7 @@ mod drift_tests {
         assert_eq!(
             graph.check_drift_workspace(
                 &workspace_manifests,
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
                 true,
@@ -3327,7 +3492,7 @@ mod drift_tests {
                         make_manifest(&[("react", "^19.0.0")]),
                     ),
                 ],
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
                 true,
@@ -3342,7 +3507,7 @@ mod drift_tests {
         assert_eq!(
             graph.check_drift_workspace(
                 &[root, ("packages/web".to_string(), make_manifest(&[]))],
-                &BTreeMap::new(),
+                &OverrideMap::new(),
                 &[],
                 &BTreeMap::new(),
                 true,

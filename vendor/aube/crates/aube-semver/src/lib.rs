@@ -809,6 +809,48 @@ impl Range {
         })
     }
 
+    /// Whether this range admits every version `other` does, by npm's
+    /// `satisfies`, prerelease rule included.
+    ///
+    /// Each range is a union of intervals, so what it admits changes only at
+    /// a comparator's version: asking about each one, and about the versions
+    /// that begin the intervals after it, decides every version there is.
+    pub fn covers(&self, other: &Range) -> bool {
+        let release = |v: &Version, patch: u64| Version {
+            patch,
+            prerelease: Vec::new(),
+            ..v.clone()
+        };
+        let zero = || vec![Identifier::Numeric("0".into())];
+        let bounds = self.sets.iter().chain(&other.sets).flatten();
+        let probes = bounds.filter_map(|c| c.0.as_ref()).flat_map(|(_, v)| {
+            let first_prerelease = Version {
+                prerelease: zero(),
+                ..v.clone()
+            };
+            let next_prerelease = Version {
+                prerelease: [v.prerelease.clone(), zero()].concat(),
+                ..v.clone()
+            };
+            [
+                v.clone(),
+                release(v, v.patch),
+                release(v, v.patch + 1),
+                first_prerelease,
+                next_prerelease,
+            ]
+        });
+        let lowest = Version {
+            major: 0,
+            minor: 0,
+            patch: 0,
+            prerelease: Vec::new(),
+        };
+        std::iter::once(lowest)
+            .chain(probes)
+            .all(|v| !other.satisfies(&v) || self.satisfies(&v))
+    }
+
     /// The range both admit: every set of one joined with every set of the
     /// other, each joined set needing all comparators of both.
     pub fn intersect(&self, other: &Range) -> Range {
@@ -877,17 +919,21 @@ impl Range {
 }
 
 impl Comparator {
-    /// npm's `Comparator#intersects` with `includePrerelease: false`.
+    /// npm's `Comparator#intersects` with `includePrerelease: false`, its
+    /// branches in npm's order. That order is not symmetric: this side is
+    /// read first, so `1.2.3-beta` is tested against `*` as a range and
+    /// fails the prerelease rule, while `*` meets `1.2.3-beta` outright.
     fn intersects(&self, other: &Comparator) -> bool {
-        let (Some((a_op, a)), Some((b_op, b))) = (&self.0, &other.0) else {
-            return true;
+        let (a_op, a) = match &self.0 {
+            None => return true,
+            Some((Op::Eq, a)) => return other.test_alone(a),
+            Some((op, a)) => (op, a),
         };
-        if *a_op == Op::Eq {
-            return Comparator(Some((*b_op, b.clone()))).test_alone(a);
-        }
-        if *b_op == Op::Eq {
-            return Comparator(Some((*a_op, a.clone()))).test_alone(b);
-        }
+        let (b_op, b) = match &other.0 {
+            None => return true,
+            Some((Op::Eq, b)) => return self.test_alone(b),
+            Some((op, b)) => (op, b),
+        };
         // `value.startsWith('<0.0.0')`: below every release.
         let below_zero =
             |op: Op, v: &Version| op == Op::Lt && (v.major, v.minor, v.patch) == (0, 0, 0);

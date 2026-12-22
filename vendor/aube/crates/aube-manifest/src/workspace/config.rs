@@ -270,7 +270,7 @@ pub struct WorkspaceConfig {
     // -- Dependency Resolution --
     /// Override any dependency in the dependency graph.
     #[serde(default)]
-    pub overrides: BTreeMap<String, String>,
+    pub overrides: aube_util::overrides::OverrideMap,
 
     /// `name@version` → patch-file-path map. pnpm v10 moved this out
     /// of `package.json`'s `pnpm.patchedDependencies` so users can

@@ -7,23 +7,26 @@
 // generated nub.cmd / nubx.cmd invoke `node bin/nub`, which spawns the platform
 // .exe (no shebang/symlink fast path on Windows).
 //
-// On its FIRST POSIX invocation this launcher SELF-HEALS: it rewrites the on-PATH
-// entry that dispatched it — the package manager's bin shim (pnpm cmd-shim) or
-// symlink (npm/bun/yarn) — into a tiny `#!/bin/sh` sh/node POLYGLOT trampoline that
-// exec's the native binary. Every later call then resolves PATH -> that trampoline
-// -> native, skipping Node entirely (~native cold-start; the sh hop is ~1-2ms on
-// Linux dash/busybox, ~4ms on macOS bash — vs ~50ms for this Node launcher).
+// On its FIRST POSIX invocation this launcher SELF-HEALS into a tiny `#!/bin/sh`
+// sh/node POLYGLOT trampoline that exec's the native binary. Under pnpm it rewrites the
+// on-PATH cmd-shim that dispatched it; under npm/bun/yarn, whose on-PATH entry is a
+// symlink to this package's `bin/<verb>`, it rewrites that `bin/<verb>` (an installed
+// copy only, see healPathEntry) and leaves the symlink alone. Every later call then
+// resolves PATH -> trampoline -> native, skipping Node entirely (~native cold-start; the
+// sh hop is ~1-2ms on Linux dash/busybox, ~4ms on macOS bash — vs ~50ms for this Node
+// launcher).
 //
 // CRITICAL: the heal target is a SCRIPT, never a native binary (a script->binary swap
 // has an irreducible exec-format TOCTOU race), AND it is an sh/node polyglot so the
-// swap is safe under concurrency on every PM. Two race classes are closed: (1) pnpm's
-// entry is an sh cmd-shim, so sh->sh is race-free by construction; (2) npm/bun/yarn's
-// entry is a symlink to this #!node launcher, so a concurrent Node that already passed
-// the shebang and re-reads the swapped file would parse sh-as-JS and die — UNLESS the
-// new file is also valid JS, which the polyglot is (it runs a JS fallback that spawns
-// native). Measured: pure-sh heal ~6%/200 concurrent first-call failures on npm/bun;
-// polyglot 0/600. So the heal needs no lock: it is best-effort, atomic (write temp +
-// rename), verify-before-clobber, and a no-op on Windows.
+// swap is safe under concurrency on every PM. Three race classes are closed: (1) pnpm's
+// entry is an sh cmd-shim, so sh->sh is race-free by construction; (2) a concurrent
+// Node that already passed the `#!node` shebang and then reads the swapped file would
+// parse sh-as-JS and die — UNLESS the new file is also valid JS, which the polyglot is
+// (it runs a JS fallback that spawns native); (3) no on-PATH entry ever changes TYPE,
+// which is why a symlink is healed through rather than replaced (see healPathEntry).
+// Measured on npm/bun: pure-sh heal ~6%/200 concurrent first-call failures. So the heal
+// needs no lock: it is best-effort, atomic (write temp + rename), verify-before-clobber,
+// and a no-op on Windows.
 //
 // VERB SELECTION. The platform package ships ONE binary, `bin/nub` — shipping a
 // byte-identical second copy under the name `nubx` doubled every platform package
@@ -330,22 +333,22 @@ function healWindowsBinDir(verb, nativePath) {
   } catch {}
 }
 
-// Best-effort, never throws. Rewrite the on-PATH `<verb>` entry that dispatched us
-// into a minimal sh trampoline -> the native binary. POSIX only.
+// Best-effort, never throws. Turn the on-PATH `<verb>` entry that dispatched us into a
+// minimal sh trampoline -> the native binary. POSIX only.
 function healPathEntry(verb, nativePath) {
   if (process.platform === "win32") return;
   try {
     const ourBin = path.join(__dirname, verb); // .../@nubjs/nub/bin/<verb>
     let ourReal; try { ourReal = fs.realpathSync(ourBin); } catch { ourReal = ourBin; }
     let nativeReal; try { nativeReal = fs.realpathSync(nativePath); } catch { nativeReal = nativePath; }
-    // The healed entry is an sh/node POLYGLOT. A fresh exec reads `#!/bin/sh` and sh
+    // The healed file is an sh/node POLYGLOT. A fresh exec reads `#!/bin/sh` and sh
     // runs line 2 (`exec native`, the fast path). But a concurrent Node that already
     // spawned through the pre-heal node shim — passing the `#!node` shebang BEFORE the
     // heal renamed this file in — then re-opens this path as its "script" and reads
     // line 2 as a `":"` string statement + a `//` comment (no-op), running line 3's JS
     // fallback (spawn native) instead of choking on sh-as-JS. So the heal is race-free
     // on symlink-to-node-shim PMs (npm/bun/yarn) too, the guarantee pnpm gets for free.
-    // Measured: pure-sh heal ~6%/200 concurrent first-call failures; polyglot 0/600.
+    // Measured: pure-sh heal ~6%/200 concurrent first-call failures.
     //
     // Both branches carry the verb in `__NUB_ARGV0`. The platform package ships ONE
     // binary, so `nativeReal` is `bin/nub` for BOTH verbs and its basename can no
@@ -360,22 +363,39 @@ function healPathEntry(verb, nativePath) {
       `":" //# nub launcher; ${envAssign}exec ${shq(nativeReal)} "$@"\n` +
       `var r=require("child_process").spawnSync(${JSON.stringify(nativeReal)},process.argv.slice(2),{stdio:"inherit",env:Object.assign({},process.env,{__NUB_ARGV0:${JSON.stringify(verb)}})});process.exit(r.status==null?1:r.status)\n`;
 
+    // Atomic replace: write a unique temp in the SAME dir, then rename over the target
+    // (rename is atomic on POSIX; script->script means no exec-format race).
+    const replace = (target) => {
+      const tmp = path.join(path.dirname(target), `.${verb}.nub.${process.pid}.${Date.now()}.tmp`);
+      try {
+        fs.writeFileSync(tmp, content, { mode: 0o755 });
+        fs.chmodSync(tmp, 0o755);
+        fs.renameSync(tmp, target);
+      } catch {
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+    };
+
     for (const dir of (process.env.PATH || "").split(path.delimiter)) {
       if (!dir) continue;
       const entry = path.join(dir, verb);
       let st;
       try { st = fs.lstatSync(entry); } catch { continue; }
       if (!leadsToUs(entry, st, ourReal)) continue;
-      // Atomic replace: write a unique temp in the SAME dir, then rename over the
-      // entry (rename is atomic on POSIX; script->script means no exec-format race).
-      const tmp = path.join(dir, `.${verb}.nub.${process.pid}.${Date.now()}.tmp`);
-      try {
-        fs.writeFileSync(tmp, content, { mode: 0o755 });
-        fs.chmodSync(tmp, 0o755);
-        fs.renameSync(tmp, entry);
-      } catch {
-        try { fs.unlinkSync(tmp); } catch {}
-      }
+      // A symlink entry (npm/bun/yarn) stays a symlink: we rewrite the file it resolves
+      // to, our own bin/<verb>, as esbuild's install script rewrites its own bin/esbuild.
+      // Renaming a regular file over the symlink changed the entry's TYPE mid-resolve:
+      // Node resolves its main script with realpath (lstat, then readlink, no retry), so
+      // a concurrent first call that had lstat'd the symlink got EINVAL from readlink and
+      // died before any of this code ran — 1 of 200 concurrent first calls on CI. So a
+      // symlink is never replaced. We write through only to an INSTALLED copy, one under
+      // node_modules: every package manager's store and global dir is, while a linked
+      // source checkout (`npm link`, a workspace or `file:` dependency) is not, and
+      // rewriting it would edit a tracked file that `npm pack` then ships. A read-only
+      // package dir or a linked checkout keeps the Node launcher on every call.
+      // pnpm's cmd-shim is a regular file, replaced file for file.
+      if (!st.isSymbolicLink()) replace(entry);
+      else if (ourReal.split(path.sep).includes("node_modules")) replace(ourReal);
       break; // the first matching PATH entry is the one that dispatched us
     }
   } catch {}

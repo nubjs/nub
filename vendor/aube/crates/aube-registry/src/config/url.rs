@@ -9,57 +9,57 @@ pub(super) fn package_scope(name: &str) -> Option<&str> {
     }
 }
 
-/// Convert a registry URL to the URI key used in .npmrc for auth lookup.
-/// "https://registry.example.com/" -> "//registry.example.com/"
-///
-/// Strips *only the scheme's own default port* (`:443` for https, `:80`
-/// for http) so `https://host:443/x/` collapses to the same key as
-/// `https://host/x/`, matching npm's nerf-dart behavior. The unusual
-/// case of `https://host:80/` (https on the http default port) is
-/// deliberately *not* collapsed — that's a different server.
+/// The key `.npmrc` files `url`'s settings under, keeping its trailing
+/// slash: `https://Registry.Example.com:443/` keys as
+/// `//registry.example.com/`. The rules are [`aube_npmrc::registry_key`]'s.
+/// Only the scheme's own default port is dropped, so `https://host:80/`
+/// (https on the http default port) stays a different server.
 pub(super) fn registry_uri_key(url: &str) -> String {
-    let (rest, default_port) = if let Some(rest) = url.strip_prefix("https:") {
-        (rest, ":443")
-    } else if let Some(rest) = url.strip_prefix("http:") {
-        (rest, ":80")
-    } else {
-        return url.to_string();
-    };
-    strip_authority_port_suffix(rest, default_port)
+    aube_npmrc::registry_key(url)
 }
 
-/// Normalize an `//host[:port]/path...` key from `.npmrc` so it matches
-/// what `registry_uri_key` produces on the lookup side.
+/// Split an `.npmrc` per-registry key (`//host/:_authToken`,
+/// `//host/:@scope:_authToken`) into the registry key it files under, its
+/// scope and its field.
 ///
-/// Ingest can't know the scheme the user intended (`.npmrc` keys are
-/// scheme-less), so we strip both `:443` and `:80` — in practice
-/// nobody writes either explicitly unless they meant the default for
-/// the corresponding scheme. The lookup side is stricter: it only
-/// strips the matching default, so an `//host:80/x/` key will still
-/// not authenticate an `https://host:80/x/` request, and vice versa.
-pub(super) fn normalize_npmrc_uri_key(key: &str) -> String {
-    let stripped = strip_authority_port_suffix(key, ":443");
-    if stripped != key {
-        return stripped;
+/// A key carries no scheme, so both `:443` and `:80` are dropped: nobody
+/// writes either unless they meant the default for its scheme. The lookup
+/// side ([`registry_uri_key`]) drops only the URL's own default, so an
+/// `//host:80/x/` key still does not authenticate `https://host:80/x/`.
+pub(super) fn npmrc_uri_key_parts(key: &str) -> Option<(String, Option<&str>, &str)> {
+    if !key.starts_with("//") {
+        return None;
     }
-    strip_authority_port_suffix(key, ":80")
+    let (uri, field) = key.rsplit_once(':')?;
+    let (uri, scope) = match uri.rsplit_once(':') {
+        Some((base, scope))
+            if scope.len() > 1 && scope.starts_with('@') && !scope.contains('/') =>
+        {
+            (base, Some(scope))
+        }
+        _ => (uri, None),
+    };
+    let uri = aube_npmrc::credential_key(uri, &[":443", ":80"]);
+    Some((uri, scope, field))
 }
 
-/// Strip a trailing `:N` from the authority of an `//host[:N]/path...`
-/// key. Returns the key unchanged when the prefix isn't `//` or the
-/// authority doesn't end with the requested port suffix.
-fn strip_authority_port_suffix(key: &str, port_suffix: &str) -> String {
-    let Some(after) = key.strip_prefix("//") else {
-        return key.to_string();
-    };
-    let (authority, path) = match after.find('/') {
-        Some(idx) => (&after[..idx], &after[idx..]),
-        None => (after, ""),
-    };
-    let Some(authority) = authority.strip_suffix(port_suffix) else {
-        return key.to_string();
-    };
-    format!("//{authority}{path}")
+/// The scope of `key` when it is an `_authToken` entry the config reader files
+/// and looks up as `registry_key` (a [`registry_uri_key_pub`] result), however
+/// the key is spelled (`//Host:443/`, no trailing slash): `Some(None)` for the
+/// unscoped token, `Some(Some(scope))` for a scoped one. `login` replaces and
+/// `logout` removes entries by this, so neither leaves behind a token the
+/// reader would still send, nor touches one it would send elsewhere.
+pub fn npmrc_token_key_scope<'k>(key: &'k str, registry_key: &str) -> Option<Option<&'k str>> {
+    let (uri, scope, field) = npmrc_uri_key_parts(key)?;
+    (field == "_authToken" && exact_uri_key_spellings(registry_key).any(|exact| exact == uri))
+        .then_some(scope)
+}
+
+/// The spellings of `key` that [`lookup_by_uri_prefix`] matches before it walks
+/// up the path: as given, and without its trailing slashes.
+fn exact_uri_key_spellings(key: &str) -> impl Iterator<Item = &str> {
+    let trimmed = key.trim_end_matches('/');
+    std::iter::once(key).chain((!trimmed.is_empty() && trimmed != key).then_some(trimmed))
 }
 
 /// Look up `key` in `map`, falling back to longest-prefix matching by
@@ -72,17 +72,10 @@ pub(crate) fn lookup_by_uri_prefix<'a, V>(
     map: &'a BTreeMap<String, V>,
     key: &str,
 ) -> Option<&'a V> {
-    if let Some(v) = map.get(key) {
+    if let Some(v) = exact_uri_key_spellings(key).find_map(|exact| map.get(exact)) {
         return Some(v);
     }
-    let trimmed = key.trim_end_matches('/');
-    if !trimmed.is_empty()
-        && trimmed != key
-        && let Some(v) = map.get(trimmed)
-    {
-        return Some(v);
-    }
-    let mut cursor = trimmed;
+    let mut cursor = key.trim_end_matches('/');
     while let Some(idx) = cursor.rfind('/') {
         cursor = &cursor[..idx];
         // Stop at or before the leading "//" — anything that short is a
