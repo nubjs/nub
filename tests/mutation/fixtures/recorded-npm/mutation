@@ -1,0 +1,8 @@
+# What npm records of each package: licenses, funding, a deprecation notice, an
+# install script, the systems an optional package runs on.
+keep: install
+keep: install --no-frozen-lockfile
+keep: install --lockfile-only --no-frozen-lockfile
+keep: update
+keep: dedupe
+remove: ms

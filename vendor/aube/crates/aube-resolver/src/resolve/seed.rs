@@ -34,7 +34,7 @@ pub(super) fn seed_direct_deps(
         for (name, range, dep_type) in aube_lockfile::declared_dependencies(
             manifest,
             ignored_optional_dependencies,
-            precedence,
+            precedence.for_importer(importer_path),
             move |name| member(name).is_some(),
         ) {
             let mut task =

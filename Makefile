@@ -176,7 +176,10 @@ verify:
 	tests/brand-lint/check-env-reads.sh
 	tests/brand-lint/check-path-literals.sh
 	@tests/target-gc/run.sh
-	NUB_SHARED_TARGET="$(CURDIR)/target" "$(RUST_BUILD)" test
+	@# The registry runs on CI and the builder. The tests that need it skip themselves elsewhere.
+	bash -c '. tests/lib/host-guard.sh; if nub_host_is_disposable; then \
+		(cd tests/registry && npm ci --no-audit --no-fund) && source tests/registry/start.bash && trap stop_registry EXIT; \
+		fi && NUB_SHARED_TARGET="$(CURDIR)/target" "$(RUST_BUILD)" test'
 
 # Apply Clippy's machine-applicable autofixes in the root and nub-native
 # workspaces, matching `verify`. The separate nub-launcher workspace is out of
@@ -234,10 +237,10 @@ version:
 	@# nub-launcher is also its own workspace and records nub-core's inlined
 	@# version, so every version bump must refresh its lock before --locked builds.
 	@cd crates/nub-launcher && cargo update -p nub-core --precise $(V)
-	@# nub-phantom is the fourth workspace: it depends on nub-phantom-core and
-	@# nub-phantom-scan by path, and ci.yml checks it --locked, so its lock must
-	@# record the stamped versions too (v0.9.1 shipped without this line and went red).
-	@cd crates/nub-phantom && cargo update -p nub-phantom-core -p nub-phantom-scan --precise $(V)
+	@# nub-phantom is the fourth workspace: it depends on nub-phantom-scan by path,
+	@# and ci.yml checks it --locked, so its lock must record the stamped version
+	@# too (v0.9.1 shipped without this line and went red).
+	@cd crates/nub-phantom && cargo update -p nub-phantom-scan --precise $(V)
 	@echo "✓ All packages, Cargo.toml and all four Cargo.lock files set to $(V)"
 
 # Verify version consistency across npm packages and Cargo.toml,

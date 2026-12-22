@@ -398,9 +398,7 @@ fn test_parse_github_dep() {
 
     // The vfs package parsed with its github: version and picked up
     // the transitive dep declared in the metadata slot.
-    let vfs_key = "vfs@github:collinstevens/vfs#0b6ea53abcdef";
-    assert!(graph.packages.contains_key(vfs_key));
-    let vfs = &graph.packages[vfs_key];
+    let vfs = graph.packages.values().find(|p| p.name == "vfs").unwrap();
     assert_eq!(
         vfs.dependencies.get("dep").map(String::as_str),
         Some("1.0.0")
@@ -437,7 +435,7 @@ fn test_parse_prefixless_local_tarball() {
     std::fs::write(tmp.path(), &content).unwrap();
 
     let graph = parse(tmp.path()).unwrap();
-    let pkg = &graph.packages["local-helper@tarballs/local-helper-1.0.0.tgz"];
+    let pkg = graph.packages.values().next().unwrap();
     assert!(
         matches!(pkg.local_source, Some(LocalSource::Tarball(_))),
         "prefixless bun tarball ident must be LocalSource::Tarball, got {:?}",
@@ -558,6 +556,122 @@ fn test_write_byte_identical_to_native_bun() {
     }
 }
 
+/// What bun 1.5.0 wrote for a workspace: projects on their own version of the
+/// root's dependency and of one another's, one that links a sibling, one with a
+/// peer the root serves, and two named like a package the root installs or that
+/// one depends on.
+#[test]
+fn test_write_byte_identical_for_a_workspace() {
+    let original = written_by_bun("bun-native-workspace.lock");
+
+    // The lockfile records what each `package.json` declares.
+    let project = tempfile::tempdir().unwrap();
+    let recorded: serde_json::Value = serde_json::from_str(&strip_jsonc(&original)).unwrap();
+    for (path, manifest) in recorded["workspaces"].as_object().unwrap() {
+        let dir = project.path().join(path);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+    }
+    let lock_path = project.path().join("bun.lock");
+    std::fs::write(&lock_path, &original).unwrap();
+
+    let graph = parse(&lock_path).unwrap();
+    let version = |project: &str, name: &str| {
+        let deps = graph.importers[project].iter();
+        let dep = deps.clone().find(|dep| dep.name == name).unwrap();
+        graph.packages[&dep.dep_path].version.as_str()
+    };
+    for (project, semver) in [
+        (".", "7.8.6"),
+        ("packages/app", "6.3.2"),
+        ("packages/lib", "5.7.3"),
+        ("packages/number", "6.0.0"),
+        ("packages/odd", "6.3.2"),
+    ] {
+        assert_eq!(version(project, "semver"), semver, "{project}");
+    }
+    assert_writes_back(project.path(), &graph, &original);
+}
+
+fn written_by_bun(fixture: &str) -> String {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::read_to_string(fixtures.join(fixture))
+        .unwrap()
+        .replace("\r\n", "\n")
+        // Nub writes the first version that has the format.
+        .replace("\"lockfileVersion\": 2", "\"lockfileVersion\": 1")
+}
+
+fn assert_writes_back(project: &Path, graph: &LockfileGraph, original: &str) {
+    let lock_path = project.join("bun.lock");
+    let manifest = aube_manifest::PackageJson::from_path(&project.join("package.json")).unwrap();
+    write(&lock_path, graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(
+        written == original,
+        "--- expected ---\n{original}\n--- got ---\n{written}"
+    );
+}
+
+/// Bun 1.5.0's lockfile for a root and a member with the same declarations, at
+/// another version in each section. An optional declaration replaces one of the
+/// others in the root alone. The member shares the version of the range that
+/// counts with the root, and has an entry of its own for the version of another of
+/// its sections. That one is what Bun's frozen install gives it.
+#[test]
+fn a_name_in_several_sections_is_read_and_written_as_bun_does() {
+    let original = written_by_bun("bun-native-repeated-names.lock");
+    let project = tempfile::tempdir().unwrap();
+    let mut manifests = Vec::new();
+    for (importer, head) in [
+        (".", r#""name":"x","workspaces":["packages/*"]"#),
+        ("packages/a", r#""name":"a","version":"1.0.0""#),
+    ] {
+        let manifest = format!(
+            r#"{{{head},
+            "dependencies": {{"is-number": "5.0.0", "ms": "2.0.0", "picocolors": "1.0.0"}},
+            "devDependencies": {{"is-number": "6.0.0", "isarray": "1.0.0", "ms": "2.1.2"}},
+            "optionalDependencies": {{"is-number": "7.0.0", "isarray": "2.0.5", "picocolors": "1.1.1"}}}}"#
+        );
+        let dir = project.path().join(importer);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), &manifest).unwrap();
+        manifests.push((
+            importer.to_string(),
+            serde_json::from_str::<aube_manifest::PackageJson>(&manifest).unwrap(),
+        ));
+    }
+    let lock_path = project.path().join("bun.lock");
+    std::fs::write(&lock_path, &original).unwrap();
+
+    let graph = parse(&lock_path).unwrap();
+    for (importer, expected) in [
+        (".", ["6.0.0", "2.0.5", "2.1.2", "1.1.1"]),
+        ("packages/a", ["7.0.0", "1.0.0", "2.0.0", "1.0.0"]),
+    ] {
+        let installed: BTreeMap<&str, &str> = graph.importers[importer]
+            .iter()
+            .map(|dep| {
+                let version = graph.packages[&dep.dep_path].version.as_str();
+                (dep.name.as_str(), version)
+            })
+            .collect();
+        let names = ["is-number", "isarray", "ms", "picocolors"];
+        let expected = BTreeMap::from_iter(names.into_iter().zip(expected));
+        assert_eq!(installed, expected, "{importer}");
+    }
+    let drift = graph.check_drift_workspace_for_kind(
+        &manifests,
+        &Default::default(),
+        &[],
+        &BTreeMap::new(),
+        true,
+        crate::LockfileKind::Bun,
+    );
+    assert_eq!(drift, crate::DriftStatus::Fresh);
+    assert_writes_back(project.path(), &graph, &original);
+}
+
 /// RT-1: the top-level metadata blocks must round-trip
 /// byte-identically in bun's native order — `trustedDependencies →
 /// patchedDependencies → overrides → catalog` (between `workspaces`
@@ -589,7 +703,10 @@ fn test_write_byte_identical_top_level_block_order() {
       }},
     }},
   }},
-  "trustedDependencies": ["esbuild", "sharp"],
+  "trustedDependencies": [
+    "esbuild",
+    "sharp",
+  ],
   "patchedDependencies": {{
     "lodash@4.17.21": "patches/lodash@4.17.21.patch",
   }},
@@ -881,6 +998,14 @@ fn test_write_roundtrips_config_version() {
         written.contains("\"configVersion\": 42,"),
         "configVersion must round-trip verbatim, got:\n{written}"
     );
+
+    // Bun reads and writes a lockfile from before the field as 0.
+    let older = written.replace("  \"configVersion\": 42,\n", "");
+    std::fs::write(&lock_path, older).unwrap();
+    let graph = parse(&lock_path).unwrap();
+    write(&lock_path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(written.contains("\"configVersion\": 0,"), "{written}");
 }
 
 /// Hand-authored bun.lock with two workspace entries (root and
@@ -1118,12 +1243,8 @@ fn test_write_emits_workspace_link_packages() {
     assert!(ws.contains_key("packages/app"));
 }
 
-/// Workspace-to-workspace deps must survive emission. When `app`
-/// depends on `lib` via `workspace:*`, `app`'s `packages:` entry
-/// has to carry that dep edge in its meta or bun's frozen-install
-/// pass can't wire it up. The dep target is another `LocalSource::Link`
-/// package, not a registry one, so the membership check has to
-/// accept workspace dep_paths in addition to canonical entries.
+/// An edge between two projects is under `workspaces`, and the entries under
+/// `packages` are the projects' paths alone, as bun writes them.
 #[test]
 fn test_write_preserves_workspace_to_workspace_dep_edge() {
     use crate::LocalSource;
@@ -1190,17 +1311,16 @@ fn test_write_preserves_workspace_to_workspace_dep_edge() {
 
     let raw = std::fs::read_to_string(&lock_path).unwrap();
     let v: serde_json::Value = serde_json::from_str(&strip_jsonc(&raw)).unwrap();
-    let app_entry = v["packages"]["app"].as_array().unwrap();
     assert_eq!(
-        app_entry.len(),
-        2,
-        "workspace entry with deps must be `[ident, {{ meta }}]`"
+        v["workspaces"]["packages/app"]["dependencies"]["lib"],
+        "workspace:*"
     );
-    assert_eq!(app_entry[0].as_str(), Some("app@workspace:packages/app"));
     assert_eq!(
-        app_entry[1]["dependencies"]["lib"].as_str(),
-        Some("workspace:*"),
-        "workspace-to-workspace dep edge dropped"
+        v["packages"],
+        serde_json::json!({
+            "app": ["app@workspace:packages/app"],
+            "lib": ["lib@workspace:packages/lib"],
+        })
     );
 }
 
@@ -1253,17 +1373,11 @@ fn test_roundtrip_workspace_entry_in_packages_section() {
     assert_eq!(arr[0].as_str(), Some("app@workspace:packages/app"));
 }
 
-/// When the root and a non-root workspace declare the same dep
-/// name at *different* versions, the writer must emit a
-/// consistent top-level `packages` entry and still walk the
-/// chosen version's transitive deps. Regression test for a
-/// corruption in `build_hoist_tree`'s root-seeding loop: without
-/// name-dedupe, the second version would overwrite the first in
-/// `placed` but never get queued, so neither version's
-/// transitive deps were walked correctly and the top-level entry
-/// pointed at a package whose deps were never expanded.
+/// Where a project declares another version of the root's dependency, the
+/// root's keeps the top-level entry, its dependencies are walked, and the
+/// project's own is nested under the project.
 #[test]
-fn test_write_dedupes_duplicate_direct_deps_across_workspaces() {
+fn test_write_nests_a_projects_own_version() {
     use tempfile::TempDir;
 
     let project = TempDir::new().unwrap();
@@ -1341,20 +1455,172 @@ fn test_write_dedupes_duplicate_direct_deps_across_workspaces() {
     let lock_path = project_dir.join("bun.lock");
     write(&lock_path, &graph, &manifest).unwrap();
 
+    let raw = std::fs::read_to_string(&lock_path).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&strip_jsonc(&raw)).unwrap();
+    assert_eq!(v["packages"]["foo"][0], "foo@1.0.0");
+    assert_eq!(v["packages"]["app/foo"][0], "foo@2.0.0");
+    // Only the root's `foo` depends on it.
+    assert_eq!(v["packages"]["bar"][0], "bar@2.0.0");
+
     let reparsed = parse(&lock_path).unwrap();
-    // The root's version wins the hoisted `foo` slot (BTreeMap
-    // iteration puts `.` before `packages/app`), and `bar` — only
-    // reachable by walking root-foo's transitive deps — must be
-    // present. Before the fix, `foo@2.0.0` would overwrite
-    // `foo@1.0.0` in `placed` but never get queued, and neither
-    // version's transitive deps (including `bar`) would make it
-    // into the output.
-    let foo = reparsed.packages.get("foo@1.0.0").expect("foo@1.0.0");
-    assert_eq!(foo.version, "1.0.0");
-    assert!(
-        reparsed.packages.contains_key("bar@2.0.0"),
-        "root foo's transitive `bar` was dropped: {:?}",
-        reparsed.packages.keys().collect::<Vec<_>>()
+    assert_eq!(reparsed.importers["."][0].dep_path, "foo@1.0.0");
+    assert_eq!(reparsed.importers["packages/app"][0].dep_path, "foo@2.0.0");
+}
+
+/// What each project asks for is placed where Bun 1.5.0 hoists it, and spelled so
+/// that it reads back as the same.
+#[test]
+fn test_write_places_what_projects_ask_for_as_bun_does() {
+    type Rows<'a> = &'a [(&'a str, &'a str)];
+    let place = |projects: &[(&str, &str, Rows)], packages: &[(&str, Rows)]| -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut graph = LockfileGraph::default();
+        for (path, manifest, resolved) in projects {
+            std::fs::create_dir_all(dir.path().join(path)).unwrap();
+            std::fs::write(dir.path().join(path).join("package.json"), manifest).unwrap();
+            let manifest: serde_json::Value = serde_json::from_str(manifest).unwrap();
+            let deps = resolved.iter().map(|(name, to)| DirectDep {
+                name: name.to_string(),
+                dep_path: format!("{name}@{to}"),
+                dep_type: match manifest["devDependencies"].get(name) {
+                    Some(_) => DepType::Dev,
+                    None => DepType::Production,
+                },
+                specifier: ["dependencies", "devDependencies", "peerDependencies"]
+                    .iter()
+                    .find_map(|section| Some(manifest[section].get(name)?.as_str()?.to_string())),
+            });
+            graph.importers.insert(path.to_string(), deps.collect());
+        }
+        for (dep_path, dependencies) in packages {
+            let (name, version) = dep_path.split_once('@').unwrap();
+            let archive = version.strip_prefix("file:");
+            let package = LockedPackage {
+                name: name.to_string(),
+                version: archive.map_or(version, |_| "1.0.0").to_string(),
+                dep_path: dep_path.to_string(),
+                local_source: archive.map(|path| LocalSource::Tarball(path.into())),
+                dependencies: { dependencies.iter() }
+                    .map(|(name, version)| (name.to_string(), version.to_string()))
+                    .collect(),
+                ..Default::default()
+            };
+            graph.packages.insert(dep_path.to_string(), package);
+        }
+        let lock = dir.path().join("bun.lock");
+        let root = aube_manifest::PackageJson::from_path(&dir.path().join("package.json"));
+        write(&lock, &graph, &root.unwrap()).unwrap();
+        let written = strip_jsonc(&std::fs::read_to_string(&lock).unwrap());
+        let written: serde_json::Value = serde_json::from_str(&written).unwrap();
+        let entries = written["packages"].as_object().unwrap().iter();
+        let entries = entries.filter(|(_, it)| !it[0].as_str().unwrap().contains("@workspace:"));
+        entries
+            .map(|(key, it)| format!("{key}: {}", it[0].as_str().unwrap()))
+            .collect()
+    };
+
+    // The root's copy serves a peer in any range, an earlier project's one in range.
+    let peers = place(
+        &[
+            (
+                ".",
+                r#"{"dependencies":{"own":"^1.0.0"}}"#,
+                &[("own", "1.0.0")],
+            ),
+            (
+                "a",
+                r#"{"name":"a","dependencies":{"leaf":"^1.0.0"}}"#,
+                &[("leaf", "1.0.0")],
+            ),
+            (
+                "b",
+                r#"{"name":"b","peerDependencies":{"leaf":"^2.0.0","own":"^2.0.0"}}"#,
+                &[("leaf", "2.0.0"), ("own", "2.0.0")],
+            ),
+            (
+                "c",
+                r#"{"name":"c","peerDependencies":{"leaf":"^1.0.0"}}"#,
+                &[("leaf", "1.1.0")],
+            ),
+        ],
+        &[
+            ("leaf@1.0.0", &[]),
+            ("leaf@1.1.0", &[]),
+            ("leaf@2.0.0", &[]),
+            ("own@1.0.0", &[]),
+            ("own@2.0.0", &[]),
+        ],
+    );
+    assert_eq!(
+        peers,
+        ["leaf: leaf@1.0.0", "own: own@1.0.0", "b/leaf: leaf@2.0.0"]
+    );
+
+    // The root's dev dependencies hoist theirs first.
+    let sections = place(
+        &[(
+            ".",
+            r#"{"dependencies":{"alpha":"1.0.0"},"devDependencies":{"zeta":"1.0.0"}}"#,
+            &[("alpha", "1.0.0"), ("zeta", "1.0.0")],
+        )],
+        &[
+            ("alpha@1.0.0", &[("leaf", "2.0.0")]),
+            ("zeta@1.0.0", &[("leaf", "1.0.0")]),
+            ("leaf@1.0.0", &[]),
+            ("leaf@2.0.0", &[]),
+        ],
+    );
+    let expected = ["alpha: alpha@1.0.0", "leaf: leaf@1.0.0", "zeta: zeta@1.0.0"];
+    assert_eq!(
+        sections,
+        [&expected[..], &["alpha/leaf: leaf@2.0.0"]].concat()
+    );
+
+    // Two projects of one name, which bun itself refuses, stay apart.
+    let twins = place(
+        &[
+            (".", "{}", &[]),
+            (
+                "x",
+                r#"{"name":"a","dependencies":{"leaf":"^1.0.0"}}"#,
+                &[("leaf", "1.0.0")],
+            ),
+            (
+                "y",
+                r#"{"name":"a","dependencies":{"leaf":"^2.0.0"}}"#,
+                &[("leaf", "2.0.0")],
+            ),
+        ],
+        &[("leaf@1.0.0", &[]), ("leaf@2.0.0", &[])],
+    );
+    assert_eq!(twins, ["leaf: leaf@1.0.0", "./a/leaf: leaf@2.0.0"]);
+
+    // An archive is spelled from the project its entry is read against.
+    let archives = place(
+        &[
+            (".", "{}", &[]),
+            (
+                "a",
+                r#"{"name":"a","dependencies":{"foo":"file:../one.tgz"}}"#,
+                &[("foo", "file:one.tgz")],
+            ),
+            (
+                "b",
+                r#"{"name":"b","dependencies":{"foo":"file:../two.tgz"}}"#,
+                &[("foo", "file:two.tgz")],
+            ),
+            (
+                "deep/c",
+                r#"{"name":"c","dependencies":{"foo":"file:../../two.tgz"}}"#,
+                &[("foo", "file:two.tgz")],
+            ),
+        ],
+        &[("foo@file:one.tgz", &[]), ("foo@file:two.tgz", &[])],
+    );
+    let expected = ["foo: foo@../one.tgz", "b/foo: foo@../two.tgz"];
+    assert_eq!(
+        archives,
+        [&expected[..], &["c/foo: foo@../../two.tgz"]].concat()
     );
 }
 
@@ -1480,7 +1746,7 @@ fn test_parse_rebases_workspace_scoped_local_tarball() {
         .values()
         .find(|p| p.name == "local-tar")
         .expect("local-tar package");
-    assert_eq!(local_tar.version, "../../vendor/local-tar-1.0.0.tgz");
+    assert_eq!(local_tar.version, "vendor/local-tar-1.0.0.tgz");
     assert_eq!(
         local_tar.local_source,
         Some(LocalSource::Tarball(PathBuf::from(
@@ -1541,6 +1807,78 @@ fn test_parse_reads_each_local_path_from_the_base_bun_wrote_it_against() {
     assert_eq!(source("hoisted-tar"), tar("vendor/hoisted-tar-1.0.0.tgz"));
     assert_eq!(source("peer-tar"), tar("apps/a/peer-tar-1.0.0.tgz"));
     assert_eq!(source("root-tar"), tar("../out/root-tar-1.0.0.tgz"));
+}
+
+/// bun spells an archive as the project that declares it, so two can be spelled alike.
+/// Each stays its own package, and rewriting the lockfile changes no spelling.
+#[test]
+fn test_roundtrip_keeps_each_projects_archives() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifests = [
+        (
+            ".",
+            r#"{ "name": "root", "dependencies": { "own": "file:./own.tgz" },
+                "peerDependencies": { "pin": "file:pin.tgz" } }"#,
+        ),
+        (
+            "apps/a",
+            r#"{ "name": "a", "dependencies": { "foo": "file:./foo.tgz", "bar": "../../bar.tgz",
+                "pin": "file:pin.tgz", "same": "file:./same.tgz" } }"#,
+        ),
+        (
+            "apps/b",
+            r#"{ "name": "b", "dependencies": { "foo": "file:./foo.tgz" } }"#,
+        ),
+    ];
+    for (project, manifest) in manifests {
+        std::fs::create_dir_all(dir.path().join(project)).unwrap();
+        std::fs::write(dir.path().join(project).join("package.json"), manifest).unwrap();
+    }
+    let packages = serde_json::json!({
+        "a": ["a@workspace:apps/a"],
+        "b": ["b@workspace:apps/b"],
+        "bar": ["bar@../../bar.tgz", {}],
+        "foo": ["foo@./foo.tgz", {}],
+        "own": ["own@./own.tgz", {}],
+        "pin": ["pin@./pin.tgz", {}],
+        "same": ["same@./same.tgz", {}],
+        "b/foo": ["foo@./foo.tgz", {}],
+    });
+    let workspaces = manifests.map(|(project, manifest)| {
+        let path = project.trim_start_matches('.').to_string();
+        (path, serde_json::from_str(manifest).unwrap())
+    });
+    let lockfile = serde_json::json!({
+        "lockfileVersion": 1,
+        "workspaces": serde_json::Map::from_iter(workspaces),
+        "overrides": { "pin": "file:./pin.tgz", "same": "file:./same.tgz" },
+        "packages": packages,
+    });
+    let path = dir.path().join("bun.lock");
+    std::fs::write(&path, lockfile.to_string()).unwrap();
+
+    let graph = parse(&path).unwrap();
+    for (project, dep, archive) in [
+        (".", "own", "./own.tgz"),
+        ("apps/a", "bar", "bar.tgz"),
+        ("apps/a", "foo", "apps/a/foo.tgz"),
+        ("apps/a", "pin", "./pin.tgz"),
+        ("apps/a", "same", "apps/a/same.tgz"),
+        ("apps/b", "foo", "apps/b/foo.tgz"),
+    ] {
+        let mut deps = graph.importers[project].iter();
+        let dep = deps.find(|d| d.name == dep).unwrap();
+        assert_eq!(
+            graph.packages[&dep.dep_path].local_source,
+            Some(LocalSource::Tarball(PathBuf::from(archive)))
+        );
+    }
+
+    let manifest = aube_manifest::PackageJson::from_path(&dir.path().join("package.json")).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    let written = strip_jsonc(&std::fs::read_to_string(&path).unwrap());
+    let written: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(written["packages"], packages);
 }
 
 /// Two manifests spelling one path can mean different archives. bun installs
@@ -1655,6 +1993,61 @@ fn test_write_renders_a_fresh_local_package_in_buns_form() {
     assert_eq!(
         tar.local_source,
         Some(LocalSource::Tarball(PathBuf::from("vendor/tar-1.0.0.tgz")))
+    );
+}
+
+/// A tarball URL is written as bun writes it, after a read of bun's own entry
+/// and after a fresh resolve, which has the real version and not the name the
+/// package gives itself.
+#[test]
+fn test_write_renders_a_tarball_url_in_buns_form() {
+    let sri = fake_sri('u');
+    let entry =
+        |name: &str| format!(r#""packed": ["{name}@https://example.com/real.tgz", {{}}, "{sri}"]"#);
+    let content = format!(
+        r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{ "packed": "https://example.com/real.tgz" }},
+    }},
+  }},
+  "packages": {{
+    {},
+  }}
+}}"#,
+        entry("real")
+    );
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), content).unwrap();
+    let manifest = aube_manifest::PackageJson {
+        name: Some("root".to_string()),
+        dependencies: BTreeMap::from([(
+            "packed".to_string(),
+            "https://example.com/real.tgz".to_string(),
+        )]),
+        ..Default::default()
+    };
+    let mut graph = parse(tmp.path()).unwrap();
+    let source = graph.packages.values().next().unwrap().local_source.clone();
+    let rewrite = |graph: &LockfileGraph| {
+        write(tmp.path(), graph, &manifest).unwrap();
+        std::fs::read_to_string(tmp.path()).unwrap()
+    };
+
+    let written = rewrite(&graph);
+    assert!(written.contains(&entry("real")), "{written}");
+
+    let pkg = graph.packages.values_mut().next().unwrap();
+    pkg.version = "1.2.3".to_string();
+    pkg.alias_of = None;
+    let written = rewrite(&graph);
+    assert!(written.contains(&entry("packed")), "{written}");
+    let reread = parse(tmp.path()).unwrap();
+    assert_eq!(
+        reread.packages.values().next().unwrap().local_source,
+        source
     );
 }
 
@@ -1874,6 +2267,13 @@ fn test_parse_routes_non_registry_specs_to_localsource() {
         "https://*.tgz must be LocalSource::RemoteTarball, got {:?}",
         remote.local_source
     );
+
+    // Each has the key a fresh resolve gives it, so the two graphs of one
+    // project name one store entry.
+    for pkg in [vfs, localdir, localtgz, remote] {
+        let source = pkg.local_source.as_ref().unwrap();
+        assert_eq!(pkg.dep_path, source.dep_path(&pkg.name));
+    }
 }
 
 #[test]

@@ -25,53 +25,44 @@ pub(crate) fn format_virtual_store_display_prefix(
     format!("{}/", aube_dir.display())
 }
 
-/// Whether metadata describes a POSIX symlink, Windows symlink, or NTFS
-/// junction. Rust reports junctions as directories rather than symlinks, so
-/// Windows callers must also inspect the reparse-point attribute before
-/// traversing a path.
-pub(crate) fn is_link_or_junction_metadata(metadata: &std::fs::Metadata) -> bool {
-    metadata.file_type().is_symlink() || is_reparse_point(metadata)
-}
-
-#[cfg(windows)]
-fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse_point(_metadata: &std::fs::Metadata) -> bool {
-    false
-}
-
-/// Remove an existing file/dir/symlink at the given path, if present.
-///
-/// Windows quirk: directory symlinks report as symlinks, while NTFS junctions
-/// report as directories. `remove_dir_all` handles the latter without
-/// traversing the reparse point. For directory symlinks, `remove_file` may
-/// return `Access is denied (os error 5)` because Win32 requires
-/// `RemoveDirectory` for directory-shaped links, so fall back to
-/// `std::fs::remove_dir`.
+/// Remove an existing file/dir/symlink at the given path, if present. A link
+/// goes alone, its target untouched.
 pub(crate) fn remove_existing(path: &std::path::Path) -> miette::Result<()> {
-    let Ok(md) = path.symlink_metadata() else {
+    let Ok(metadata) = path.symlink_metadata() else {
         return Ok(());
     };
-    let file_type = md.file_type();
-    if file_type.is_dir() {
-        return std::fs::remove_dir_all(path)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to remove {}", path.display()));
+    if metadata.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        aube_util::fs::remove_link(path)
     }
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(_) if file_type.is_symlink() => std::fs::remove_dir(path)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to remove {}", path.display())),
-        Err(e) => Err(e)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to remove {}", path.display())),
+    .into_diagnostic()
+    .wrap_err_with(|| format!("failed to remove {}", path.display()))
+}
+
+/// Remove the directory link at `path` without touching its target, and refuse
+/// anything that is not a link.
+pub(crate) fn remove_dir_link(path: &std::path::Path) -> miette::Result<()> {
+    let metadata = path
+        .symlink_metadata()
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to read {}", path.display()))?;
+    if !metadata.file_type().is_symlink() {
+        return Err(miette::miette!(
+            "{} is not a link; refusing to remove it",
+            path.display()
+        ));
     }
+    aube_util::fs::remove_link(path)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to remove {}", path.display()))
+}
+
+/// Refuse a package name that is not `name` or `@scope/name` before it is
+/// joined onto a links or `node_modules` directory: a name from a manifest or
+/// the command line must not reach a path outside it.
+pub(crate) fn validate_link_name(name: &str) -> miette::Result<()> {
+    aube_linker::validate_package_link_name(name).map_err(miette::Report::new)
 }
 
 /// Create a directory link (symlink on Unix, NTFS junction on
@@ -97,20 +88,32 @@ mod tests {
         std::fs::write(&canary, b"keep me").unwrap();
 
         let link = dir.path().join("link");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        #[cfg(windows)]
-        aube_linker::create_dir_link(&target, &link).unwrap();
+        symlink_dir(&target, &link).unwrap();
 
-        assert!(is_link_or_junction_metadata(
-            &link.symlink_metadata().unwrap()
-        ));
+        // Every caller's link test, so it must hold for a Windows junction.
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
         remove_existing(&link).unwrap();
         assert!(!link.exists());
         assert!(
             canary.exists(),
             "remove_existing must not recurse into the symlink's target"
         );
+    }
+
+    #[test]
+    fn remove_dir_link_removes_only_the_link_and_refuses_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), b"keep me").unwrap();
+        let link = dir.path().join("link");
+        symlink_dir(&target, &link).unwrap();
+
+        assert!(remove_dir_link(&target).is_err());
+        assert!(target.join("keep.txt").exists());
+        remove_dir_link(&link).unwrap();
+        assert!(link.symlink_metadata().is_err());
+        assert!(target.join("keep.txt").exists());
     }
 
     #[test]

@@ -153,3 +153,4 @@ export function commandLine(commandPath, args, shell = effectiveShell()) {
   const esc = (s, dbl) => (useCmd ? cmdEscape(String(s), dbl) : shEscape(String(s)));
   return [esc(commandPath, false), ...args.map((a) => esc(a, doubleEscape))].join(" ");
 }
+//# sourceURL=nub-runtime/nubr-escape.mjs

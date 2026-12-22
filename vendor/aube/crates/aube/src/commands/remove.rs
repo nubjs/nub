@@ -134,6 +134,7 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
         &manifest,
         workspace_catalogs.clone(),
         args.ignore_scripts,
+        super::lockfile_kind_for_write(&cwd)?,
     )?;
 
     if uninstall_hooks {
@@ -399,15 +400,9 @@ fn prune_removed_dependencies(
             && let Some((dep_type, specifier)) = manifest_direct_dep(manifest, &dep.name)
         {
             let range = specifier.strip_prefix("workspace:").unwrap_or(specifier);
-            let range = range.strip_prefix("npm:").map_or(range, |alias| {
-                alias.rsplit_once('@').map_or("", |(_, range)| range)
-            });
-            let locked_version = pruned.packages.get(&dep.dep_path).map(|pkg| &pkg.version);
-            let compatible = locked_version
-                .and_then(|version| node_semver::Version::parse(version).ok())
-                .zip(aube_semver::parse_range(range).ok())
-                .is_some_and(|(version, range)| range.satisfies_node(&version));
-            if !compatible {
+            let range = super::specifier::range_of(range);
+            let locked = pruned.packages.get(&dep.dep_path);
+            if !locked.is_some_and(|pkg| super::specifier::admits(range, &pkg.version)) {
                 return None;
             }
             dep.dep_type = dep_type;

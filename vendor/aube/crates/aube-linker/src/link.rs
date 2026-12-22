@@ -458,7 +458,7 @@ impl Linker {
         // transitive deps via its normal directory walk.
         use rayon::prelude::*;
 
-        let root_deps: Vec<_> = graph.root_deps().to_vec();
+        let root_deps: Vec<_> = one_per_name(graph.root_deps()).collect();
         let link_parallelism = self.link_parallelism();
         let step2_timer = std::time::Instant::now();
         let results: Vec<Result<bool, Error>> = with_link_pool(link_parallelism, || {
@@ -1105,7 +1105,7 @@ impl Linker {
                         &root_dir.join(importer_path).join(&self.modules_dir_name),
                     )
                 };
-                deps.iter().map(move |dep| Step2Task {
+                one_per_name(deps).map(move |dep| Step2Task {
                     importer_path: importer_path.as_str(),
                     nm: nm.clone(),
                     dep,
@@ -1474,7 +1474,7 @@ impl Linker {
             if project_local {
                 self.reconcile_aube_dir_entry(aube_dir, dep_path, graph, pkg, nested_link_targets)?;
             } else {
-                self.reconcile_virtual_store_entry(dep_path, pkg, nested_link_targets)?;
+                self.reconcile_virtual_store_entry(dep_path, graph, pkg, nested_link_targets)?;
             }
             local_stats.packages_cached += 1;
             return Ok(local_stats);
@@ -1885,10 +1885,9 @@ impl Linker {
 /// "already in place", which silently leaves the project unresolvable.
 ///
 /// `sys::create_dir_link` produces a Unix symlink on Unix and an NTFS
-/// junction on Windows. A junction's `file_type().is_symlink()` is
-/// `false`, so we trust the `symlink_metadata().is_ok() && !exists()`
-/// pair to identify "something is at `path` but its target is gone",
-/// and use the same `remove_dir().or_else(remove_file())` fallback
+/// junction on Windows. The `symlink_metadata().is_ok() && !exists()`
+/// pair identifies "something is at `path` but its target is gone",
+/// and the removal uses the same `remove_dir().or_else(remove_file())` fallback
 /// used elsewhere in this file to unlink both shapes.
 /// Reconcile a top-level `node_modules/<name>` entry against the
 /// expected symlink target. Compares the link's *target* — a version
@@ -2032,4 +2031,14 @@ pub fn build_nested_link_targets(
         })
         .collect();
     if map.is_empty() { None } else { Some(map) }
+}
+
+/// The rows of a project's dependencies that get a link in its `node_modules`.
+/// `bun.lock` has a row for every section that declares a name, and tasks that
+/// make one link in parallel can each remove what the other just made.
+fn one_per_name(
+    deps: &[aube_lockfile::DirectDep],
+) -> impl Iterator<Item = &aube_lockfile::DirectDep> {
+    let mut names = std::collections::HashSet::new();
+    deps.iter().filter(move |dep| names.insert(&dep.name))
 }

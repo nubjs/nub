@@ -1,0 +1,15 @@
+{
+  "name": "a",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "isarray": "2.0.5"
+  },
+  "engines": {
+    "runtime": {
+      "name": "node",
+      "version": "^22.19.0",
+      "onFail": "download"
+    }
+  }
+}

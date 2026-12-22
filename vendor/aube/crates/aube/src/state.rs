@@ -1,4 +1,5 @@
 use crate::commands::install::DepSelection;
+use crate::commands::pack;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +12,7 @@ const LINKED_GRAPH_FILE_NAME: &str = "linked-graph.json";
 const LICENSE_STATE_FILE_NAME: &str = "licenses.json";
 const HOISTED_PLACEMENTS_FILE_NAME: &str = "hoisted-placements.json";
 const DEP_SELECTION_FILE_NAME: &str = "dep-selection.json";
+const BUILD_KEYS_FILE_NAME: &str = "build-keys.json";
 const LINKED_IMPORTERS_FILE_NAME: &str = "linked-importers.json";
 const UNFINISHED_FILE_NAME: &str = "link-in-progress";
 
@@ -542,9 +544,9 @@ pub(crate) fn install_settings_changed_since_last_run(
 }
 
 /// Raised when a change to how a lockfile is read links a different tree from
-/// the same bytes. [`required_links_revision`] then says which formats it
+/// the same bytes. [`links_outdated`] then says which formats it
 /// changed, and their installed trees are linked again.
-const LINKS_REVISION: u32 = 3;
+const LINKS_REVISION: u32 = 5;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
 /// lockfile's, `None` when only the members have lockfiles.
@@ -561,14 +563,21 @@ fn links_outdated(
     if revision < 1 && kind.is_some_and(|kind| !kind.records_peer_contexts()) {
         return true;
     }
-    // 3: a git dependency in a directory of its repository was read from some
+    // 3: a workspace's bun.lock was written with one version of each package
+    // for all its projects, and the next install writes it again.
+    if revision < 3 && kind == Some(aube_lockfile::LockfileKind::Bun) {
+        return true;
+    }
+    // 5: a git dependency in a directory of its repository was read from some
     // lockfiles as the repository's root.
-    if revision < 3 && locks_git_subpath(project_dir, member_lockfiles) {
+    if revision < 5 && locks_git_subpath(project_dir, member_lockfiles) {
         return true;
     }
     // 2: a package in the shared store is linked to the optional peers it
     // declares that the lockfile leaves unresolved.
-    revision < 2 && installed_in_shared_store(project_dir)
+    // 4: a package there that this project builds, and one in a dependency
+    // cycle with it, no longer shares its path with a project that does not.
+    revision < 4 && installed_in_shared_store(project_dir)
 }
 
 /// Whether the project's lockfile, or one a member has of its own, names a
@@ -931,7 +940,10 @@ fn check_needs_install_compute(
     let mut refreshed_metadata = false;
     for (rel, stored) in local_directory_hashes {
         let path = project_dir.join(rel);
-        let current_metadata = match aube_store::directory_metadata_fingerprint(&path) {
+        let Ok(bundled) = local_bundled_files(&path) else {
+            return Some(format!("local dependency {rel} is unreadable"));
+        };
+        let current_metadata = match aube_store::directory_metadata_fingerprint(&path, &bundled) {
             Ok(current) if current == stored.metadata_hash => continue,
             Ok(current) => current,
             Err(err) => {
@@ -943,7 +955,7 @@ fn check_needs_install_compute(
                 return Some(format!("local dependency {rel} is unreadable"));
             }
         };
-        match aube_store::directory_content_fingerprint(&path) {
+        match aube_store::directory_content_fingerprint(&path, &bundled) {
             Ok(current_hash) if current_hash == stored.content_hash => {
                 stored.metadata_hash = current_metadata;
                 refreshed_metadata = true;
@@ -1474,6 +1486,13 @@ fn collect_package_license_state(
     }
 }
 
+/// The packages a `file:` dependency bundles are installed with it, so its
+/// fingerprints cover them.
+fn local_bundled_files(path: &Path) -> miette::Result<Vec<(PathBuf, String)>> {
+    let manifest = pack::manifest_or_default(path)?;
+    pack::bundled_files(path, &manifest)
+}
+
 fn collect_local_directory_hashes(
     project_dir: &Path,
     graph: &aube_lockfile::LockfileGraph,
@@ -1490,9 +1509,10 @@ fn collect_local_directory_hashes(
         if hashes.contains_key(&key) {
             continue;
         }
+        let path = project_dir.join(rel);
+        let bundled = local_bundled_files(&path).map_err(std::io::Error::other)?;
         let (content_hash, metadata_hash) =
-            aube_store::directory_fingerprints(&project_dir.join(rel))
-                .map_err(std::io::Error::other)?;
+            aube_store::directory_fingerprints(&path, &bundled).map_err(std::io::Error::other)?;
         hashes.insert(
             key,
             LocalDirectoryFingerprint {
@@ -1642,6 +1662,25 @@ pub fn read_dep_selection(project_dir: &Path) -> DepSelection {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+/// Record what the build policy added to the shared store's paths when the
+/// install linked the tree. A sidecar for [`write_dep_selection`]'s reason.
+pub(crate) fn write_build_keys(
+    project_dir: &Path,
+    keys: &crate::commands::install::BuildKeys,
+) -> Result<(), std::io::Error> {
+    let state_path = state_dir(project_dir);
+    remove_legacy_state_file(&state_path)?;
+    std::fs::create_dir_all(&state_path)?;
+    let json = serde_json::to_vec(keys)?;
+    aube_util::fs_atomic::atomic_write(&state_path.join(BUILD_KEYS_FILE_NAME), &json)
+}
+
+/// `None` when no install recorded any, an older version's included.
+pub(crate) fn read_build_keys(project_dir: &Path) -> Option<crate::commands::install::BuildKeys> {
+    let bytes = std::fs::read(state_dir(project_dir).join(BUILD_KEYS_FILE_NAME)).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// The `modules_dir_name` directories an install of `project_dir` links
@@ -2730,6 +2769,13 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // installed dependency tree itself.
     let catalog_prune = crate::commands::install::resolve_catalog_prune(&ctx);
     hasher.update(format!("catalog_prune={catalog_prune}\0").as_bytes());
+    // The project's package manager says which of several overrides applies, so
+    // another pin can move a version. Hashed only for one that differs from the
+    // current pnpm.
+    let selection = aube_util::engine_context().override_selections[0];
+    if selection != aube_util::overrides::OverrideSelection::CURRENT {
+        hasher.update(format!("override_selection={selection:?}\0").as_bytes());
+    }
     // additional tree shape settings. cover enable_modules_dir flip
     // (pnpm equivalent of --lockfile-only persistent), virtual_store_only,
     // hoist_workspace_packages, dedupe_direct_deps, symlink,
@@ -3301,10 +3347,11 @@ mod tests {
     }
 
     /// A tree linked before the peer pass from a format without peer contexts
-    /// must be linked again, and one in the shared store before the optional
-    /// peer fallback, with or without a root lockfile, and one whose lockfile
-    /// names a directory of a git repository; any other project-local tree from
-    /// a format that records peer contexts must not be.
+    /// must be linked again, one in the shared store before the optional
+    /// peer fallback, with or without a root lockfile, one from a bun.lock
+    /// that had no version of a project's own, and one whose lockfile names a
+    /// directory of a git repository; any other project-local tree from a
+    /// format that records peer contexts must not be.
     #[cfg(unix)]
     #[test]
     fn a_tree_from_before_the_links_revision_is_outdated() {
@@ -3328,9 +3375,9 @@ mod tests {
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
 
-        // Revision 3 changed only what is read for a git dependency in a
+        // Revision 5 changed only what is read for a git dependency in a
         // directory, which the project's lockfile or a member's own says.
-        layout.links_revision = 2;
+        layout.links_revision = 4;
         let own_lockfiles = ["packages/a/pnpm-lock.yaml", "pnpm-lock.yaml"];
         std::fs::create_dir_all(project_dir.join("packages/a")).expect("member should write");
         let lock = |path, specifier| {
@@ -3347,21 +3394,26 @@ mod tests {
             std::fs::remove_file(project_dir.join(path)).expect("lockfile should remove");
         }
 
-        // Revision 2 changed only trees in the shared store, which the
-        // virtual store's entries say.
-        layout.links_revision = 1;
+        // Revision 3 changed only what is installed from a bun.lock.
+        layout.links_revision = 2;
+        assert!(outdated(Some(LockfileKind::Bun), &layout));
+        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+
+        // Revision 4 changed only trees in the shared store, which the virtual
+        // store's entries say.
+        layout.links_revision = 3;
         let virtual_store = crate::commands::resolve_virtual_store_dir_for_cwd(&project_dir);
         let entry = virtual_store.join("a@1.0.0");
         std::fs::create_dir_all(&entry).expect("entry should write");
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
-        assert!(!outdated(Some(LockfileKind::Yarn), &layout));
+        assert!(!outdated(Some(LockfileKind::Bun), &layout));
 
         let shared = temp_project_dir("links-revision-store");
         std::fs::remove_dir(&entry).expect("entry should remove");
         std::os::unix::fs::symlink(&shared, &entry).expect("entry should link");
         assert!(outdated(Some(LockfileKind::Pnpm), &layout));
-        assert!(outdated(Some(LockfileKind::Yarn), &layout));
+        assert!(outdated(Some(LockfileKind::Bun), &layout));
         assert!(outdated(None, &layout));
         assert_eq!(
             outdated_links_lockfile(&project_dir, Some(&layout), &member_lockfiles).as_deref(),
@@ -3369,6 +3421,7 @@ mod tests {
         );
 
         layout.links_revision = LINKS_REVISION;
+        assert!(!outdated(Some(LockfileKind::Bun), &layout));
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
     }
 

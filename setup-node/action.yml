@@ -8,14 +8,14 @@ branding:
 
 inputs:
   nub-version:
-    description: "Version of nub to install — any semver range npm understands (0.0.47, ^0.1.0, latest). Default: latest."
+    description: "Nub version for the whole job: any version, range, or tag npm understands, such as 0.11.6, ^0.11, or latest. Overrides the project's pin. Default: the project's pin, an exact version in package.json's packageManager field such as nub@0.11.6, else latest. Ranges there don't count, and devEngines.packageManager isn't read."
     required: false
-    default: "latest"
+    default: ""
   node-version:
-    description: "Provision this Node version and front its bin dir on PATH for the rest of the job, as actions/setup-node does. Any range npm understands, or an nvm alias (lts/*, lts/<codename>, node). Default: the project's own pin (package.json#devEngines.runtime, .node-version, .nvmrc, .tool-versions, package.json#engines.node); the runner's Node stays when it satisfies the pin or the project has none. nub itself still runs the project's pin at its own invocation; the action warns if the two differ."
+    description: "Provision this Node version and run the rest of the job on it, nub included, whatever the project pins. Any range npm understands, or an nvm alias such as lts/*, lts/<codename>, or node. Default: the project's own pin (package.json#devEngines.runtime, .node-version, .nvmrc, .tool-versions, package.json#engines.node); the runner's Node stays when it satisfies the pin or the project has none."
     required: false
   node-version-file:
-    description: "Read a Node version from this file (.node-version, .nvmrc, .tool-versions, package.json), provision it, and front it on PATH. An explicit alternative to node-version; the file must exist."
+    description: "Read the Node version from this file (.node-version, .nvmrc, .tool-versions, package.json) and treat it as node-version. The file must exist."
     required: false
   cache:
     description: "Cache nub's global store and provisioned Node toolchains across runs. A boolean (true/false); for setup-node drop-in compatibility a PM name (npm/yarn/pnpm/bun) is also accepted and treated as truthy. Leave UNSET to auto-enable when a lockfile or a package.json packageManager/devEngines field is present (mirrors setup-node). Set false to disable."
@@ -32,7 +32,7 @@ inputs:
     description: "Prefix injected into the cache key (nub-<os>-<arch>-<prefix>-<hash>), letting you scope or bust caches independently of the lockfile. Default: none."
     required: false
   working-directory:
-    description: "Directory to resolve the project's Node pin and lockfile from. Default: the checkout root. Use for monorepos where package.json/.node-version live in a subdirectory."
+    description: "Directory to resolve the project's Node pin, Nub pin, and lockfile from. Default: the checkout root. Use for monorepos where package.json/.node-version live in a subdirectory."
     required: false
   registry-url:
     description: "Registry to set up for auth. Writes a temporary user-level .npmrc (via NPM_CONFIG_USERCONFIG; the neutral file nub's PM reads) and wires auth to env.NODE_AUTH_TOKEN."
@@ -44,10 +44,6 @@ inputs:
     description: "Write always-auth=true into the temporary user-level .npmrc."
     required: false
     default: "false"
-  token:
-    description: "Token for GitHub-API rate-limit relief when resolving nub's version range (and Node downloads on GHES). Defaults to github.token on github.com."
-    required: false
-    default: ${{ github.server_url == 'https://github.com' && github.token || '' }}
   provision-node:
     description: "Set to false to leave Node alone: nothing installed, nothing fronted on PATH, and the node-version output empty. For a job where actions/setup-node already put the wanted Node on PATH. nub still resolves the project's pin at its own invocation. Default: true."
     required: false
@@ -68,6 +64,9 @@ inputs:
     required: false
   mirror-token:
     description: "Accepted for setup-node compatibility; ignored in v1."
+    required: false
+  token:
+    description: "Accepted for setup-node compatibility; ignored. Neither Nub nor Node is looked up through GitHub's API."
     required: false
 
 outputs:
@@ -101,9 +100,39 @@ runs:
       shell: bash
       env:
         NUB_VERSION: ${{ inputs.nub-version }}
+        WORKDIR: ${{ inputs.working-directory }}
       run: |
         set -euo pipefail
-        spec="${NUB_VERSION#v}"
+        spec="$NUB_VERSION"
+        # One nub runs the whole job: the workflow's version, else the one the project
+        # pins, else the latest.
+        if [ -n "$spec" ]; then
+          # Without this, `nub install` hands over to the pinned version.
+          echo "NUB_SELF_SHIM=0" >> "$GITHUB_ENV"
+        else
+          # The pin `nub install` follows, or two versions would run: an exact version
+          # in `packageManager`, not a range and not devEngines, read from the workspace
+          # root above the working directory, else from the nearest package.json. sed,
+          # because a container that gets its Node from nub has none yet.
+          pin='s/.*"packageManager"[[:space:]]*:[[:space:]]*"nub@([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)["+].*/\1/p'
+          dir="$(cd "${WORKDIR:-.}" 2>/dev/null && pwd || pwd)"
+          manifest=""
+          while :; do
+            if [ -f "$dir/package.json" ]; then
+              manifest="${manifest:-$dir/package.json}"
+              if grep -Eq '"workspaces"[[:space:]]*:[[:space:]]*[[{]' "$dir/package.json" || { [ -f "$dir/pnpm-workspace.yaml" ] && [ -f "$dir/pnpm-lock.yaml" ]; }; then
+                manifest="$dir/package.json"
+                break
+              fi
+            fi
+            if [ "$dir" = "$PWD" ] || [ "$dir" = / ]; then break; fi
+            dir="$(dirname "$dir")"
+          done
+          [ -z "$manifest" ] || spec="$(sed -nE "$pin" "$manifest")"
+          [ -z "$spec" ] || echo "${manifest} pins nub ${spec}"
+          spec="${spec:-latest}"
+        fi
+        spec="${spec#v}"
         if [ "$spec" = latest ]; then
           # The installer resolves this itself (releases/latest).
           resolved="$spec"
@@ -149,7 +178,6 @@ runs:
       env:
         VERSION: ${{ steps.resolve.outputs.version }}
         SPEC: ${{ steps.resolve.outputs.spec }}
-        GITHUB_TOKEN: ${{ inputs.token }}
       run: |
         set -euo pipefail
         root="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/nub/${VERSION}/${RUNNER_ARCH}"
@@ -183,7 +211,6 @@ runs:
       env:
         VERSION: ${{ steps.resolve.outputs.version }}
         SPEC: ${{ steps.resolve.outputs.spec }}
-        GITHUB_TOKEN: ${{ inputs.token }}
       run: |
         $ErrorActionPreference = "Stop"
         $cacheRoot = if ($env:RUNNER_TOOL_CACHE) { $env:RUNNER_TOOL_CACHE } else { $env:RUNNER_TEMP }
@@ -415,7 +442,8 @@ runs:
         auth_prefix="${url#*://}"
         keep=""
         if [ -f "$npmrc" ]; then
-          keep="$(grep -iv -e "^${scope:+${scope}:}registry" -e '^always-auth=' "$npmrc" || true)"
+          # Compared as text: a scope may hold a `.`, which a pattern would match loosely.
+          keep="$(LINE="${scope:+${scope}:}registry" awk '{ l = tolower($0) } index(l, ENVIRON["LINE"]) != 1 && index(l, "always-auth=") != 1' "$npmrc")"
         fi
         {
           [ -n "$keep" ] && printf '%s\n' "$keep"
@@ -489,17 +517,18 @@ runs:
             # asdf/mise: `<tool> <version...>` lines, `#` comments. The first
             # nodejs (asdf) or node (mise) line's first version, as Nub's own pin walk reads it.
             *.tool-versions)
-              want="$(LC_ALL=C awk 'NR == 1 { sub(/^\357\273\277/, "") } { sub(/#.*/, ""); gsub(/\r/, "") } $1 == "nodejs" || $1 == "node" { v = $2; sub(/^v/, "", v); print v; exit }' "$NODE_VERSION_FILE")"
+              want="$(LC_ALL=C awk 'NR == 1 { sub(/^\357\273\277/, "") } { sub(/#.*/, ""); gsub(/\r/, "") } $1 == "nodejs" || $1 == "node" { v = $2; sub(/^v/, "", v); print v; exit }' < "$NODE_VERSION_FILE")"
               if [ -z "$want" ]; then
                 echo "::error::node-version-file '${NODE_VERSION_FILE}' has no nodejs or node line with a version."
                 exit 1
               fi ;;
             # LC_ALL=C on both awk calls so the byte-order mark matches as three bytes
-            # under every awk.
+            # under every awk. On stdin, because awk reads an operand with a `=` in it
+            # as a variable to set.
             # .nvmrc and .node-version, read as nvm reads them: `#` starts a comment
             # anywhere, and the version is the first line with anything left on it.
             # Only a leading `v` goes, so a range such as `>=20 <23` keeps its space.
-            *)      want="$(LC_ALL=C awk 'NR == 1 { sub(/^\357\273\277/, "") } { sub(/#.*/, ""); gsub(/\r/, ""); gsub(/^[ \t]+|[ \t]+$/, "") } $0 != "" { sub(/^v/, ""); print; exit }' "$NODE_VERSION_FILE")" ;;
+            *)      want="$(LC_ALL=C awk 'NR == 1 { sub(/^\357\273\277/, "") } { sub(/#.*/, ""); gsub(/\r/, ""); gsub(/^[ \t]+|[ \t]+$/, "") } $0 != "" { sub(/^v/, ""); print; exit }' < "$NODE_VERSION_FILE")" ;;
           esac
         fi
         # A version input can carry whitespace a YAML block scalar or a file adds
@@ -507,6 +536,12 @@ runs:
         # single spaces and trim, so the pin written below is one clean line.
         want="$(printf '%s' "$want" | tr '\t\r\n' '   ' | tr -s ' ')"
         want="${want# }"; want="${want% }"
+
+        # An earlier call in this job may have exported NODE_EXECUTABLE (below). It
+        # outranks every pin, the throwaway one included, so with a version of its own
+        # this call must not see it. With no input it stands: an explicit version
+        # holds for the job.
+        if [ -n "$want" ]; then unset NODE_EXECUTABLE; fi
 
         # nvm-style aliases, as setup-node reads them: lts/*, lts/<codename>, node,
         # latest and current resolve through the dist index to a version nub pins.
@@ -571,8 +606,10 @@ runs:
         # fails with EACCES; setup-node always fronts its own copy. So an explicit
         # version resolves and installs on a PATH with every dir holding a `node`
         # removed, and only nub's cache can answer. The project's pin keeps
-        # taking a satisfying runner Node, as documented.
+        # taking a satisfying runner Node, as documented. On Windows the `nub` that
+        # npm installs is a script that needs a node; the .exe beside it does not.
         nub_bin="$(command -v nub)"
+        [ ! -f "$nub_bin.exe" ] || nub_bin="$nub_bin.exe"
         nub_pin() { "$nub_bin" "$@"; }
         if [ -n "$want" ]; then
           nodeless_path=""
@@ -588,8 +625,9 @@ runs:
         resolve() {
           resolved="$( (cd "$pin_dir" && nub_pin node which) 2>"$why" )" || resolved=""
           reason="$(tr -d '\r' < "$why" 2>/dev/null || true)"
-          # Windows prints backslashes and CRLF.
+          # Windows prints backslashes and CRLF. NODE_EXECUTABLE keeps the native path.
           resolved="$(printf '%s' "$resolved" | tr -d '\r')"
+          node_executable="$resolved"
           resolved="${resolved//\\//}"
         }
         resolve
@@ -646,20 +684,18 @@ runs:
             fi ;;
         esac
 
-        # An explicit input governs PATH, but `nub` runs the project's own pin
-        # when invoked; say so when the two disagree.
+        # An explicit version also binds later nub invocations and the shims: nub
+        # otherwise resolves the project's pin, even when PATH already fronts a
+        # different Node. NODE_EXECUTABLE is nub's per-job override and outranks pin
+        # files without rewriting them. Heredoc form so a Windows path with
+        # backslashes cannot corrupt $GITHUB_ENV.
         if [ -n "$want" ]; then
-          proj="$(nub node which 2>"$why" || true)"
-          proj_why="$(tr -d '\r' < "$why" 2>/dev/null || true)"; rm -f "$why"
-          proj="$(printf '%s' "$proj" | tr -d '\r')"; proj="${proj//\\//}"
-          proj_ver=""
-          case "$proj_why" in
-            *"from node on PATH"* | *"from nub's cache"*) ;;
-            *) if [ -n "$proj" ]; then proj_ver="$("$proj" --version 2>/dev/null | tr -d 'v\r' || true)"; fi ;;
-          esac
-          if [ -n "$proj_ver" ] && [ "$proj_ver" != "$on_path" ]; then
-            echo "::warning::node-version (${want}) put Node ${on_path} on PATH, but the project pins ${proj_ver}; nub runs the project's pin when invoked."
-          fi
+          {
+            echo "NODE_EXECUTABLE<<NUBEOF"
+            printf '%s\n' "$node_executable"
+            echo "NUBEOF"
+          } >> "$GITHUB_ENV"
+          echo "Exporting NODE_EXECUTABLE=${node_executable} so later nub invocations use Node ${on_path}"
         fi
         echo "node-version=${on_path:+v$on_path}" >> "$GITHUB_OUTPUT"
 
@@ -668,30 +704,24 @@ runs:
     #    the project pins, provisioned on demand, and falls through to the runner's
     #    own tool when nothing is pinned. Added to PATH last so the shim dir fronts
     #    the Node bin dir the previous step exported — otherwise Node's bundled npm
-    #    would shadow the shim. --no-modify-path because GITHUB_PATH below is what
-    #    puts the dir on PATH; a shell-profile edit would outlive the job on a
-    #    self-hosted runner.
+    #    would shadow the shim. The verb also writes that dir into the user's shell
+    #    profile, which would outlive the job on a self-hosted runner. So it looks for
+    #    profiles in a scratch dir, with XDG_DATA_HOME pinned to where it already
+    #    resolved so the shims stay put. Its --no-modify-path cannot do this: a release
+    #    before 0.9.1 ignores the flag and edits the profile.
     - name: Link package-manager shims
       if: inputs.shim != 'false'
       shell: bash
       run: |
         set -euo pipefail
-        err="$RUNNER_TEMP/nub-pm-shim.stderr"
-        if ! out="$(nub pm shim --no-modify-path 2>"$err")"; then
-          cat "$err" >&2
-          grep -q 'unexpected argument' "$err" || exit 1
-          # A nub-version older than the flag also records the shim dir in the
-          # shell profile under HOME, so it runs with HOME in a scratch dir. Pinning
-          # XDG_DATA_HOME to where it already resolved keeps the shims in place.
-          echo "::warning::nub-version $(nub --version 2>/dev/null || true) predates 'nub pm shim --no-modify-path'; its shell-profile edit goes to a scratch HOME."
-          scratch_home="$RUNNER_TEMP/nub-pm-shim-home"
-          mkdir -p "$scratch_home"
-          data_home="${XDG_DATA_HOME:-}"
-          if [ -z "$data_home" ] && [ "$RUNNER_OS" != Windows ]; then data_home="$HOME/.local/share"; fi
-          out="$(env HOME="$scratch_home" ZDOTDIR="$scratch_home" ${data_home:+"XDG_DATA_HOME=$data_home"} nub pm shim 2>"$err")" || { cat "$err" >&2; exit 1; }
-        fi
-        cat "$err" >&2
-        printf '%s\n' "$out"
+        scratch_home="$RUNNER_TEMP/nub-pm-shim-home"
+        mkdir -p "$scratch_home"
+        # A ~/.nub/shims left by a release before 0.8.0 stays in reach, because the
+        # verb has to clear it: on PATH, those shims and the new ones call each other.
+        if [ "$RUNNER_OS" != Windows ] && [ -d "$HOME/.nub" ]; then ln -sfn "$HOME/.nub" "$scratch_home/.nub"; fi
+        data_home="${XDG_DATA_HOME:-}"
+        if [ -z "$data_home" ] && [ "$RUNNER_OS" != Windows ]; then data_home="$HOME/.local/share"; fi
+        out="$(env HOME="$scratch_home" XDG_CONFIG_HOME="$scratch_home" ${data_home:+"XDG_DATA_HOME=$data_home"} nub pm shim)"
         dir="$(printf '%s\n' "$out" | sed -n 's/^[0-9][0-9]* entries in \(.*\) (.*$/\1/p' | head -n1)"
         if [ -z "$dir" ]; then
           # Mirror nub's own resolution: XDG_DATA_HOME first on every OS, then

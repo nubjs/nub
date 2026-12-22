@@ -401,14 +401,14 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         let graph_hashes = if let Some(arc) = cached_hashes {
             arc.as_ref().clone()
         } else {
-            let engine = node_version.map(aube_lockfile::graph_hash::engine_name_default);
+            let engine = aube_lockfile::graph_hash::engine_name(node_version);
             let allow = |pkg: &aube_lockfile::LockedPackage| {
                 super::build_may_key_engine(build_policy, pkg, default_trust_enabled)
             };
             aube_lockfile::graph_hash::compute_graph_hashes_full(
                 graph_for_link,
                 &allow,
-                engine.as_ref(),
+                Some(&engine),
                 &patch_hash_fn,
                 &content_hash_fn,
             )

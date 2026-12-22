@@ -60,7 +60,9 @@ pub(super) fn tarball_url_is_hosted_git(url: &str) -> bool {
     };
     match host.as_str() {
         "codeload.github.com" | "npm.pkg.github.com" => true,
-        "gitlab.com" => path.contains("/-/archive/"),
+        "gitlab.com" => {
+            path.contains("/-/archive/") || crate::parse_hosted_git_tarball(url).is_some()
+        }
         "bitbucket.org" => path.contains("/get/"),
         _ => false,
     }

@@ -248,6 +248,10 @@ Confirmed end-to-end on a real `next@16.3.0` build (two identical runs, stable),
 
 Filed as [vercel/next.js#96582](https://github.com/vercel/next.js/issues/96582) with a [hosted reproduction](https://github.com/colinhacks/nextjs-node-options-repro). Two prior reports exist: [#77550](https://github.com/vercel/next.js/issues/77550) (open, covers only the crash variant) and [#67286](https://github.com/vercel/next.js/issues/67286) (the same bug, closed by a stale bot with no human response, then locked).
 
+Nub emits at most one token per flag name. A user's entries, from `nub.jsonc` or an inherited `NODE_OPTIONS`, are folded into a generated file that Nub's own token loads ([[design/architecture#Architecture#Composition]]).
+
+The fold has to be recoverable from `NODE_OPTIONS` itself. Measured with Turborepo 2.10.3 in its default strict env mode, on Node 22.13.0 and 24.24.0: `NODE_OPTIONS` reaches a task and a variable Turborepo does not know does not, so a preload recorded anywhere else runs in the first process and in none of the tasks below it.
+
 ### 5. Package managers clobber the variable outright
 
 How each injector treats a `NODE_OPTIONS` that is already set. npm, pnpm, Renovate and Electron destroy what is there; Yarn PnP and the fleet-scale k8s injectors append to it.
@@ -348,7 +352,7 @@ The survey's coexistence playbook, checked against the code:
 
 | Pattern found in the wild | Nub's existing implementation |
 |---|---|
-| `tsx` reads **both** `NODE_OPTIONS` and `execArgv` to pick its tier | `shouldAutoAsyncTierAtPreload()` = `nodeHookComposeBroken() && (foreignAsyncLoaderFlagPresent() || foldedImportPresent())` ([`preload-common.cjs:555`](../../runtime/preload-common.cjs)), reading both channels plus the inherited `--import`s Nub folded into its preload chainer (recorded in the runtime snapshot), and the launcher's predictive argv scan |
+| `tsx` reads **both** `NODE_OPTIONS` and `execArgv` to pick its tier | `shouldAutoAsyncTierAtPreload()` = `nodeHookComposeBroken() && (foreignAsyncLoaderFlagPresent() || foldedImportPresent())` ([`preload-common.cjs:555`](../../runtime/preload-common.cjs)), reading both channels plus the inherited `--import`s Nub folded into its preload chainer (the file's name says it holds one), and the launcher's predictive argv scan |
 | Sentinel env var rather than stripping `NODE_OPTIONS` (dd-trace's forced retreat) | `is_reentrant_in`, keying on Nub's own token ([`spawn.rs:809`](../../crates/nub-core/src/node/spawn.rs)). The env-owner path reads two: `__NUB_ENV_OWNER_WRAPPED` on a chain Nub builds, and Varlock's own `__VARLOCK_ENV` for one it did not — a sentinel the *other* tool already publishes also covers launchers you never see |
 | Absolute paths only, never bare/relative specifiers | Nub emits absolute paths and `file://` URLs |
 | Append to a pre-existing `NODE_OPTIONS`, never assign | Nub appends ([`spawn.rs:1086`](../../crates/nub-core/src/node/spawn.rs)) |
@@ -393,3 +397,4 @@ Every revision to this document, with the date and what changed.
 - 2026-08-28 — Trimmed to the measured findings and current behavior.
 - 2026-12-14 — The tier rule also counts an inherited `--import` Nub folded into its preload chainer, which takes the flag out of `NODE_OPTIONS`.
 - 2026-12-14 — `--no-experimental-require-module` no longer moves Nub onto `module.register()`: the preloads load the transform core as CommonJS and keep `registerHooks`.
+- 2026-12-22 — Recorded why a folded preload has to stay reachable from `NODE_OPTIONS`, with the Turborepo strict-mode measurement.
