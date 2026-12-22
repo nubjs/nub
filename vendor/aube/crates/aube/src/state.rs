@@ -544,7 +544,7 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// Raised when a change to how a lockfile is read links a different tree from
 /// the same bytes. [`required_links_revision`] then says which formats it
 /// changed, and their installed trees are linked again.
-const LINKS_REVISION: u32 = 2;
+const LINKS_REVISION: u32 = 3;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
 /// lockfile's, `None` when only the members have lockfiles.
@@ -560,9 +560,30 @@ fn links_outdated(
     if revision < 1 && kind.is_some_and(|kind| !kind.records_peer_contexts()) {
         return true;
     }
+    // 3: a git dependency in a directory of its repository was read from some
+    // lockfiles as the repository's root.
+    if revision < 3 && locks_git_subpath(project_dir) {
+        return true;
+    }
     // 2: a package in the shared store is linked to the optional peers it
     // declares that the lockfile leaves unresolved.
     revision < 2 && installed_in_shared_store(project_dir)
+}
+
+/// Whether the project's lockfile, or a member's when there is none, names a
+/// package inside a git repository.
+fn locks_git_subpath(project_dir: &Path) -> bool {
+    let names_one = |dir: &Path| {
+        aube_lockfile::lockfile_to_read(dir).map(|(path, _)| {
+            std::fs::read_to_string(path).is_ok_and(|text| aube_lockfile::names_git_subpath(&text))
+        })
+    };
+    names_one(project_dir).unwrap_or_else(|| {
+        aube_workspace::find_workspace_packages(project_dir)
+            .unwrap_or_default()
+            .iter()
+            .any(|member| names_one(member) == Some(true))
+    })
 }
 
 /// Whether the installed packages live in the shared store, read from the
@@ -3273,8 +3294,9 @@ mod tests {
 
     /// A tree linked before the peer pass from a format without peer contexts
     /// must be linked again, and one in the shared store before the optional
-    /// peer fallback, with or without a root lockfile; a project-local tree
-    /// from a format that records peer contexts must not be.
+    /// peer fallback, with or without a root lockfile, and one whose lockfile
+    /// names a directory of a git repository; any other project-local tree from
+    /// a format that records peer contexts must not be.
     #[cfg(unix)]
     #[test]
     fn a_tree_from_before_the_links_revision_is_outdated() {
@@ -3295,6 +3317,30 @@ mod tests {
         }
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
+
+        // Revision 3 changed only what is read for a git dependency in a
+        // directory, which the lockfile says, or a member's without one.
+        let member = project_dir.join("packages/a");
+        std::fs::create_dir_all(&member).expect("member dir should write");
+        for (path, text) in [
+            ("package.json", r#"{"workspaces":["packages/*"]}"#),
+            ("packages/a/package.json", r#"{"name":"a"}"#),
+        ] {
+            std::fs::write(project_dir.join(path), text).expect("manifest should write");
+        }
+        layout.links_revision = 2;
+        for dir in [&member, &project_dir] {
+            let lockfile = dir.join("pnpm-lock.yaml");
+            for (specifier, relinks) in [
+                ("github:org/mono#main", false),
+                ("github:org/mono#main&path:/packages/ui", true),
+            ] {
+                std::fs::write(&lockfile, format!("ui:\n  specifier: {specifier}\n"))
+                    .expect("lockfile should write");
+                assert_eq!(outdated(None, &layout), relinks, "{dir:?}: {specifier}");
+            }
+            std::fs::remove_file(&lockfile).expect("lockfile should remove");
+        }
 
         // Revision 2 changed only trees in the shared store, which the
         // virtual store's entries say.

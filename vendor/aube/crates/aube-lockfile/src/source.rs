@@ -1120,6 +1120,18 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
     )
 }
 
+/// Whether the `lockfile` text holds a git specifier that names a package
+/// inside its repository.
+pub fn names_git_subpath(lockfile: &str) -> bool {
+    lockfile.match_indices('#').any(|(at, _)| {
+        let fragment = lockfile[at + 1..]
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+            .next()
+            .unwrap_or_default();
+        parse_git_fragment(fragment).1.is_some()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
