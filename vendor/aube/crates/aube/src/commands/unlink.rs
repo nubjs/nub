@@ -1,4 +1,5 @@
 use miette::{Context, IntoDiagnostic, miette};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -205,25 +206,30 @@ fn is_linked(project: &Path, root: &Path, name: &str) -> bool {
 }
 
 /// What tells a link made by hand from one an install makes.
-struct Links {
+struct Links<'a> {
+    project: &'a Path,
+    root: &'a Path,
     /// The virtual stores an install links the project into: its own, and the one
     /// at the workspace root that every project shares.
     stores: Vec<PathBuf>,
-    /// The folder of each dependency that an install links to a folder.
-    installed: HashMap<String, PathBuf>,
+    /// The folder of each dependency that an install links to a folder. Read when a
+    /// link leads elsewhere than into a store, since it takes the lockfile.
+    installed: OnceCell<HashMap<String, PathBuf>>,
 }
 
-impl Links {
+impl<'a> Links<'a> {
     /// Of `project`, in the workspace at `root`. A `packages` entry like
     /// `../sibling` names a project that its own path doesn't lead back from.
-    fn of(project: &Path, root: &Path) -> Self {
+    fn of(project: &'a Path, root: &'a Path) -> Self {
         let mut stores: Vec<PathBuf> = [project, root]
             .map(super::resolve_virtual_store_dir_for_cwd)
             .into();
         stores.dedup();
         Self {
+            project,
+            root,
             stores,
-            installed: installed_links(project, root),
+            installed: OnceCell::new(),
         }
     }
 
@@ -239,8 +245,15 @@ impl Links {
         // A relative target starts at the link's parent.
         let target = std::fs::read_link(path).into_diagnostic()?;
         let target = path.parent().map_or(target.clone(), |dir| dir.join(target));
-        let installed = self.installed.get(name);
-        Ok(!installed.is_some_and(|dir| is_same_dir(&target, dir)) && !self.in_store(&target))
+        if self.in_store(&target) {
+            return Ok(false);
+        }
+        let installed = self
+            .installed
+            .get_or_init(|| installed_links(self.project, self.root));
+        Ok(!installed
+            .get(name)
+            .is_some_and(|dir| is_same_dir(&target, dir)))
     }
 
     /// Whether `target` is in one of the virtual stores.
@@ -326,12 +339,15 @@ fn installed_links(project: &Path, root: &Path) -> HashMap<String, PathBuf> {
                 .collect(),
         )
     };
-    // The project's own lockfile, or the one the workspace shares.
-    let mut links: HashMap<String, PathBuf> = locked(project, ".")
-        .or_else(|| locked(root, &super::workspace_importer_path(root, project).ok()?))
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    // The lockfile the workspace shares, unless each project has its own. One that a
+    // project was left with doesn't say what the install linked.
+    let own = || locked(project, ".");
+    let shared = || locked(root, &super::workspace_importer_path(root, project).ok()?);
+    let links = match super::install::unshared_lockfile_workspace_root(project) {
+        Some(_) => own(),
+        None => shared().or_else(own),
+    };
+    let mut links: HashMap<String, PathBuf> = links.unwrap_or_default().into_iter().collect();
     if root == project {
         for name in super::hoisted_workspace_members(root) {
             if let Some(dir) = members.get(&name) {
