@@ -380,7 +380,10 @@ impl Reach {
         };
         if is(program.file_stem(), &["cmd"]) || is(program.extension(), &["cmd", "bat"]) {
             Self::Batch
-        } else if is(program.file_stem(), &["powershell", "pwsh"]) {
+        } else if is(
+            program.file_stem(),
+            &["powershell", "pwsh", "sh", "bash", "busybox", "busybox64"],
+        ) {
             Self::Tree
         } else {
             Self::Child

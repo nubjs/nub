@@ -42,6 +42,7 @@ static MYTOOL: Embedder = Embedder {
     gvs_over_default_hoist: false,
     primer_ttl: None,
     cpu_budget: None,
+    run_child: None,
     tty_progress: false,
     rich_update_picker: false,
     strict_unsupported_source: false,

@@ -53,6 +53,7 @@ static MYTOOL_NO_BRANDED_ENV: Embedder = Embedder {
     no_churn_lockfile_write: false,
     primer_ttl: None,
     cpu_budget: None,
+    run_child: None,
     tty_progress: false,
     rich_update_picker: false,
     strict_unsupported_source: false,

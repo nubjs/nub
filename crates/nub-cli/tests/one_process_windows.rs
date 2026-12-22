@@ -24,7 +24,8 @@ use windows_sys::Win32::System::Threading::{
 };
 
 /// Reports its pid in `<name>.pid`. On Ctrl+Break it shuts down the way a server
-/// does, through the event loop, then leaves `<name>.closed` and exits 7.
+/// does, through the event loop, then leaves `<name>.closed` and exits 7. As
+/// `bin` it also leaves a detached helper running, as a build daemon does.
 const SERVER: &str = r#"const fs = require("fs");
 const name = process.argv[2];
 process.on("SIGBREAK", () => setTimeout(() => {
@@ -32,6 +33,12 @@ process.on("SIGBREAK", () => setTimeout(() => {
   process.exit(7);
 }, 500));
 setTimeout(() => {}, 120000);
+if (name === "bin") {
+  const helper = "setTimeout(process.exit, 60000);" +
+    "setInterval(() => fs.existsSync(process.argv[1]) || process.exit(), 100)";
+  require("child_process").spawn(process.execPath, ["-e", helper, __filename],
+    { detached: true, stdio: "ignore", cwd: require("os").tmpdir() }).unref();
+}
 fs.writeFileSync(`${name}.pid`, String(process.pid));
 "#;
 
@@ -96,6 +103,7 @@ fn nub(exe: &Path, dir: &Path, args: &[&str]) -> Command {
 /// The same server, started each way a Windows user can reach it. Every entry puts
 /// different processes between the one that gets killed and Node.
 fn launches(dir: &Path) -> Vec<(&'static str, Command)> {
+    write(dir.join("node_modules/.bin/serve"), "#!/bin/sh\n");
     write(dir.join("node_modules/.bin/serve.cmd"), CMD_SHIM);
 
     // As `npm i -g @nubjs/nub` lays it out, with the release zip's `nubx.exe` stub
@@ -133,6 +141,8 @@ fn launches(dir: &Path) -> Vec<(&'static str, Command)> {
             "nubx.exe",
             nub(&bin.join("nubx.exe"), dir, &["serve", "bin"]),
         ),
+        // The engine's own launch path, which a tool fetched for one run shares.
+        ("nub dlx", nub(exe, dir, &["dlx", "serve", "dlx"])),
         (
             "the npm launcher",
             nub(
@@ -145,7 +155,7 @@ fn launches(dir: &Path) -> Vec<(&'static str, Command)> {
 }
 
 /// The name each of [`launches`] gives its server, in order.
-const SERVERS: [&str; 4] = ["file", "script", "bin", "npm"];
+const SERVERS: [&str; 5] = ["file", "script", "bin", "dlx", "npm"];
 
 /// A program known by the pid it reported. The open handle keeps that pid from
 /// being reused, and dropping it ends the program, so a failure leaks nothing.
@@ -242,10 +252,9 @@ fn an_interrupted_program_finishes_shutting_down() {
         );
         // Behind a `.cmd` the program's status can be lost to `cmd`'s "Terminate
         // batch job (Y/N)?", which nub does not wait for.
-        let expected: &[i32] = if name == "bin" {
-            &[7, CTRL_C_EXIT]
-        } else {
-            &[7]
+        let expected: &[i32] = match name {
+            "bin" | "dlx" => &[7, CTRL_C_EXIT],
+            _ => &[7],
         };
         assert!(expected.contains(&code), "{how}: nub exited {code}");
     }

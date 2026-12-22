@@ -20,15 +20,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, STATUS_CONTROL_C_EXIT, WAIT_TIMEOUT};
-use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::Win32::System::Console::{GetConsoleProcessList, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT,
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, TerminateProcess, WaitForSingleObject,
+};
 
 use super::spawn::Reach;
 
@@ -137,40 +138,53 @@ fn set_limits(job: &OwnedHandle, limits: JOB_OBJECT_LIMIT) -> bool {
 
 impl JobGuard {
     /// Return once `child` has exited. A batch file is ended early when Ctrl+C has
-    /// arrived and `cmd` is all that is left: the program it ran is gone, and `cmd`
-    /// only waits for an answer to its own prompt.
+    /// arrived and the program it ran is gone: `cmd` then only waits for an answer
+    /// to its own prompt.
     pub(super) fn end_interrupted_batch(&self, child: &Child) {
         if self.reach != Reach::Batch {
             return;
         }
+        let cmd = child.as_raw_handle() as HANDLE;
         // The timeout only paces the check. An exit returns at once.
         // SAFETY: the handle is live.
-        while unsafe { WaitForSingleObject(child.as_raw_handle() as HANDLE, 200) } == WAIT_TIMEOUT {
-            if INTERRUPTED.load(Ordering::SeqCst) && self.live_processes() == Some(1) {
-                // SAFETY: the job handle is live.
-                unsafe {
-                    TerminateJobObject(
-                        self.job.as_raw_handle() as HANDLE,
-                        STATUS_CONTROL_C_EXIT as u32,
-                    )
-                };
+        while unsafe { WaitForSingleObject(cmd, 200) } == WAIT_TIMEOUT {
+            if INTERRUPTED.load(Ordering::SeqCst) && self.only_cmd_on_console() {
+                // Not the job: a helper the program detached is meant to stay.
+                // SAFETY: the handle is live.
+                unsafe { TerminateProcess(cmd, STATUS_CONTROL_C_EXIT as u32) };
             }
         }
     }
 
-    fn live_processes(&self) -> Option<u32> {
-        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: `info` is live and its exact size is passed with it.
+    /// Whether `cmd` is the job's last process on nub's console. A detached helper
+    /// is still in the job but has left the console, so it does not hold up `cmd`.
+    fn only_cmd_on_console(&self) -> bool {
+        let mut pids = [0u32; 256];
+        // SAFETY: the buffer is live and its exact length is passed with it.
+        let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) } as usize;
+        // A longer list than the buffer is reported by length alone.
+        pids.get(..count)
+            .is_some_and(|pids| pids.iter().filter(|&&pid| self.contains(pid)).count() == 1)
+    }
+
+    fn contains(&self, pid: u32) -> bool {
+        // SAFETY: plain call; the handle is checked before it is owned.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        // SAFETY: a fresh handle nothing else owns.
+        let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut inside = 0;
+        // SAFETY: both handles and the out-pointer are live.
         let ok = unsafe {
-            QueryInformationJobObject(
+            IsProcessInJob(
+                process.as_raw_handle() as HANDLE,
                 self.job.as_raw_handle() as HANDLE,
-                JobObjectBasicAccountingInformation,
-                std::ptr::from_mut(&mut info).cast(),
-                std::mem::size_of_val(&info) as u32,
-                std::ptr::null_mut(),
+                &mut inside,
             )
         };
-        (ok != 0).then_some(info.ActiveProcesses)
+        ok != 0 && inside != 0
     }
 }
 
