@@ -1732,7 +1732,18 @@ fn preloads_run_where_nub_cannot_write() {
         // included, on any platform.
         std::fs::write(root.join("node_modules"), "").unwrap();
         match state {
-            "a relative cache" => cache = "cache".into(),
+            // Through a link where a user can make one, since Node drops the `..` first.
+            #[cfg(unix)]
+            "a relative cache" => {
+                std::fs::create_dir(&cache).unwrap();
+                std::os::unix::fs::symlink(&cache, root.join("link")).unwrap();
+                cache = "link/../cache".into();
+            }
+            #[cfg(windows)]
+            "a relative cache" => {
+                let drive = cache.components().next().unwrap().as_os_str().to_owned();
+                cache = PathBuf::from(drive).join("cache");
+            }
             "a cache below a file" => std::fs::write(&cache, "").unwrap(),
             #[cfg(unix)]
             "a cache it may not enter" => {

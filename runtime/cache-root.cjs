@@ -2,8 +2,8 @@
 // Nub's cache root, decided as the launcher decides it (`cache_dir` in
 // crates/nub-core/src/node/discovery.rs): `$XDG_CACHE_HOME/nub`, else
 // `<home>/.cache/nub`, and on Windows `%LOCALAPPDATA%\nub` when the home directory is
-// the system root's, as a service or SYSTEM account's is. A relative path counts from
-// the current directory. The launcher creates the V8 compile cache there and the runtime
+// the system root's, as a service or SYSTEM account's is. Both spell it as
+// `path.resolve` does. The launcher creates the V8 compile cache there and the runtime
 // keeps the transpile cache beside it and sweeps both, so the two must name the same
 // directory: reading `HOME` alone found nothing on Windows, which sets no `HOME`.
 // crates/nub-core/src/node/cache_root_vectors.json holds the cases both are checked
@@ -18,14 +18,6 @@ const { homedir: osHomedir } = require("node:os");
 function homedirOrNull() {
   try {
     return osHomedir() || null;
-  } catch {
-    return null;
-  }
-}
-
-function cwdOrNull() {
-  try {
-    return process.cwd();
   } catch {
     return null;
   }
@@ -46,14 +38,17 @@ function launcherRoot(env) {
   }
 }
 
-function nubCacheRoot({ env = process.env, platform = process.platform, homedir = homedirOrNull, cwd = cwdOrNull } = {}) {
+function nubCacheRoot({ env = process.env, platform = process.platform, homedir = homedirOrNull } = {}) {
   const launched = launcherRoot(env);
   if (launched !== null) return launched;
-  const { isAbsolute, join, resolve } = platform === "win32" ? win32 : posix;
+  const { join, resolve } = platform === "win32" ? win32 : posix;
   const root = chosenRoot(env, platform, homedir, join);
-  if (root === null || isAbsolute(root)) return root;
-  const from = cwd();
-  return from === null ? null : resolve(from, root);
+  try {
+    return root === null ? null : resolve(root);
+  } catch {
+    // The current directory is gone, and `root` was relative to it.
+    return null;
+  }
 }
 
 function chosenRoot(env, platform, homedir, join) {
