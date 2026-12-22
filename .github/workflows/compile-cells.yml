@@ -56,7 +56,8 @@ jobs:
       - name: Unit tests
         if: always() && env.NUB != ''
         shell: bash
-        run: cargo test -p nub-cli --features compile --bin nub compile::
+        run: |
+          cargo test -p nub-cli --features compile --bin nub compile::
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         if: always()
         with:
