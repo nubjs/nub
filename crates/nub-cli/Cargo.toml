@@ -99,7 +99,7 @@ oxc_resolver = "=11.24.2"
 libsui = { version = "0.16", optional = true }
 # zstd-19 compression of the embedded Node (encode side; the launcher decodes with
 # pure-Rust ruzstd).
-zstd = { version = "0.13", optional = true }
+zstd = { version = "0.13", features = ["zstdmt"], optional = true }
 # The inline (`no-extract`) payload's codec. Brotli rather than the zstd beside it
 # because the artifact's own JavaScript is what decompresses those bytes, and
 # `zlib.zstdDecompressSync` is absent on Node 23.5 and 23.6.

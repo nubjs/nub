@@ -28,6 +28,7 @@ use nub_core::compile::{
 use nub_core::node::discovery;
 use nub_core::node::version::{NodeVersion, VersionPin};
 use nub_core::version_management::{self, NodeArch, NodeOs};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
@@ -578,9 +579,13 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
             })
             .collect()
     } else {
+        // One compressor per thread, reused across the files it takes, and always the
+        // one-shot call. `zstd::encode_all` is the STREAMING encoder: it cannot see the
+        // input's length, so at level 19 every call sets up tables for the largest one,
+        // tens of megabytes, and a package shipped as files paid that once per file.
         app_files
-            .into_iter()
-            .map(|file| {
+            .into_par_iter()
+            .map_init(zstd::bulk::Compressor::default, |compressor, file| {
                 // The length the LAUNCHER will find on disk, so it is read before
                 // anything below can compress or move these bytes.
                 let plain_size = file.bytes.len() as u64;
@@ -603,7 +608,9 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
                     } else {
                         19
                     };
-                    zstd::encode_all(&file.bytes[..], level)
+                    compressor
+                        .set_compression_level(level)
+                        .and_then(|()| compressor.compress(&file.bytes))
                         .with_context(|| format!("zstd-compressing {}", file.name))?
                 };
                 Ok::<_, anyhow::Error>(nub_core::compile::AppFile {
@@ -2755,13 +2762,13 @@ fn build_node_blob(
     // Retained as manifest format headroom; `sha` stays the cache key. Both are
     // over the same decompressed bytes.
     let b3 = blake3::hash(&bytes).to_hex().to_string();
-    // Compressing a ~113 MB Node at zstd-19 takes ~20 s, and it was paid on every
-    // single compile even though the input never changes for a given Node and
+    // Compressing a ~113 MB Node at zstd-19 costs a minute of CPU, and it was paid on
+    // every single compile even though the input never changes for a given Node and
     // target. Keyed by the hash of the bytes being compressed, so a stale entry
     // is not expressible: different bytes are a different key.
     // A single-executable artifact IS this binary, so there is nothing to
     // compress and nothing to decompress at start — which is also what removes
-    // the ~20 s zstd-19 pass on a cache miss below.
+    // the zstd-19 pass on a cache miss below.
     if delivery == NodeDelivery::Verbatim {
         return Ok(EmbeddedNode {
             path: Some(node_bin),
@@ -2779,14 +2786,14 @@ fn build_node_blob(
     let blob = match std::fs::read(&cached) {
         Ok(blob) => blob,
         Err(_) => {
-            // Only on a cache MISS, which is the slow path — ~20 s for a
-            // ~113 MB Node. Worth a line of its own rather than a phase alone,
-            // because it names WHY this build is slower than the last one.
+            // Only on a cache MISS, which is the slow path. Worth a line of its own
+            // rather than a phase alone, because it names WHY this build is slower
+            // than the last one.
             note(&format!(
                 "Compressing Node ({:.0} MB) with zstd-19 …",
                 bytes.len() as f64 / 1_000_000.0
             ));
-            let blob = zstd::encode_all(&bytes[..], 19).context("zstd-19 compressing Node")?;
+            let blob = compress_node(&bytes).context("zstd-19 compressing Node")?;
             // Written through a temporary so a killed compile cannot leave a
             // truncated blob behind for the next one to read as complete.
             if let Some(dir) = cached.parent() {
@@ -2809,6 +2816,17 @@ fn build_node_blob(
         license,
         icu: icu.map(|l| l.join(",")).unwrap_or_default(),
     })
+}
+
+/// Zstd-19 over the whole Node binary, across every core. The frame does not depend on
+/// how many workers wrote it, so two machines still produce the same artifact.
+fn compress_node(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 19)?;
+    encoder.multithread(workers as u32)?;
+    encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
+    std::io::Write::write_all(&mut encoder, bytes)?;
+    encoder.finish()
 }
 
 /// The store root a target's Node is provisioned into. A NON-host Node must not
