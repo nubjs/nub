@@ -11,6 +11,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import vm from "node:vm";
 
 // Line-oriented, like ci-optin.test.mts: the repo has no YAML parser dependency.
 function reportStep() {
@@ -246,6 +247,32 @@ void test("a superseded cancelled run, or one whose annotations cannot be read, 
   const unreadable = trigger({ event: CI_CANCELLED, reports: [["CI", 200]] });
   assert.deepEqual(unreadable.actions, [], unreadable.log);
   assert.match(unreadable.log, /::warning::could not read/);
+});
+
+// The condition uses only operators JavaScript shares, so it runs as it is.
+void test("only an event that can change the issue joins the queue", () => {
+  const yml = readFileSync(join(WORKFLOWS, "trunk-red.yml"), "utf8");
+  const condition = yml.match(/^    if: \$\{\{ (!cancelled\(\).*) \}\}$/m)?.[1];
+  assert.ok(condition, "trunk-red.yml's report job has no condition");
+  const cases: [conclusion: string, event: string, head: string, issue: string, joins: boolean][] = [
+    ["failure", "push", "old", "", true],
+    ["success", "push", "newest", "", false],
+    ["success", "push", "old", "977", true],
+    ["cancelled", "push", "old", "", false],
+    ["cancelled", "push", "newest", "", true],
+    ["cancelled", "schedule", "old", "", true],
+    ["skipped", "push", "newest", "", false],
+    ["failure", "pull_request", "newest", "", false],
+  ];
+  for (const [conclusion, event, head_sha, issue, joins] of cases) {
+    const context = {
+      github: { sha: "newest", event: { workflow_run: { conclusion, event, head_sha } } },
+      needs: { tracked: { outputs: { issue } } },
+      cancelled: () => false,
+    };
+    const label = `${conclusion} ${event} on the ${head_sha} commit, issue ${issue || "not open"}`;
+    assert.equal(vm.runInNewContext(condition, context), joins, label);
+  }
 });
 
 // Workflows that run on main but whose result is not a verdict on the code. Every other one

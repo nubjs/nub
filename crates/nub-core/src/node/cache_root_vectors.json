@@ -42,5 +42,14 @@
       "home": "d:\\win\\profiles\\svc",
       "root": "D:\\svc\\AppData\\Local\\nub"
     }
+  ],
+  "resolved": [
+    { "platform": "posix", "XDG_CACHE_HOME": ".cache", "root": "{cwd}/.cache/nub" },
+    { "platform": "posix", "XDG_CACHE_HOME": "link/../.cache", "root": "{cwd}/.cache/nub" },
+    { "platform": "posix", "XDG_CACHE_HOME": "/srv/link/../cache", "root": "/srv/cache/nub" },
+    { "platform": "win32", "XDG_CACHE_HOME": ".cache", "root": "{cwd}\\.cache\\nub" },
+    { "platform": "win32", "XDG_CACHE_HOME": "link\\..\\.cache", "root": "{cwd}\\.cache\\nub" },
+    { "platform": "win32", "XDG_CACHE_HOME": "{drive}.cache", "root": "{cwd}\\.cache\\nub" },
+    { "platform": "win32", "XDG_CACHE_HOME": "\\cache", "root": "{drive}\\cache\\nub" }
   ]
 }

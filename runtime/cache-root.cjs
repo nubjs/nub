@@ -1,15 +1,15 @@
 "use strict";
 // Nub's cache root, decided as the launcher decides it (`cache_dir` in
 // crates/nub-core/src/node/discovery.rs): `$XDG_CACHE_HOME/nub`, else
-// `<home>/.cache/nub`, and on Windows `%LOCALAPPDATA%\nub` when the home directory
-// is the system root's, as a service or SYSTEM account's is. The launcher creates
-// the V8 compile cache there and the runtime keeps the transpile cache beside it and
-// sweeps both, so the two must name the same directory: reading `HOME` alone found
-// nothing on Windows, which sets no `HOME`. crates/nub-core/src/node/cache_root_vectors.json
-// holds the cases both are checked against. A process the launcher spawned takes the
-// launcher's answer from its runtime config (`cacheRoot`), since on Windows it can come
-// from the known-folder API, which JavaScript cannot call; the rule serves the
-// standalone runner.
+// `<home>/.cache/nub`, and on Windows `%LOCALAPPDATA%\nub` when the home directory is
+// the system root's, as a service or SYSTEM account's is. Both spell it as
+// `path.resolve` does. The launcher creates the V8 compile cache there and the runtime
+// keeps the transpile cache beside it and sweeps both, so the two must name the same
+// directory: reading `HOME` alone found nothing on Windows, which sets no `HOME`.
+// crates/nub-core/src/node/cache_root_vectors.json holds the cases both are checked
+// against. A process the launcher spawned takes the launcher's answer from its runtime
+// config (`cacheRoot`), since on Windows it can come from the known-folder API, which
+// JavaScript cannot call; the rule serves the standalone runner.
 
 const { JSONParse, StringPrototypeStartsWith, StringPrototypeToLowerCase } = require("./primordials.cjs");
 const { posix, win32 } = require("node:path");
@@ -41,7 +41,17 @@ function launcherRoot(env) {
 function nubCacheRoot({ env = process.env, platform = process.platform, homedir = homedirOrNull } = {}) {
   const launched = launcherRoot(env);
   if (launched !== null) return launched;
-  const { join } = platform === "win32" ? win32 : posix;
+  const { join, resolve } = platform === "win32" ? win32 : posix;
+  const root = chosenRoot(env, platform, homedir, join);
+  try {
+    return root === null ? null : resolve(root);
+  } catch {
+    // The current directory is gone, and `root` was relative to it.
+    return null;
+  }
+}
+
+function chosenRoot(env, platform, homedir, join) {
   if (env.XDG_CACHE_HOME) return join(env.XDG_CACHE_HOME, "nub");
   const home = homedir();
   if (platform === "win32") {
@@ -52,3 +62,4 @@ function nubCacheRoot({ env = process.env, platform = process.platform, homedir 
 }
 
 module.exports = { nubCacheRoot };
+//# sourceURL=nub-runtime/cache-root.cjs
