@@ -839,6 +839,15 @@ mod option_tests {
             };
             assert_eq!((get.json, get.global, left), (true, true, false), "{line}");
         }
+        for line in ["get key --json=false", "get key --no-json"] {
+            let line = format!("--json {line}");
+            let ConfigRoute::Engine(mut parsed) = route(&line) else {
+                panic!("nub config {line} is not the engine's");
+            };
+            inherit_parent_options(&mut parsed);
+            let text = matches!(parsed.command, Some(ConfigCommand::Get(get)) if !get.json);
+            assert!(text, "nub config {line} prints JSON");
+        }
         for line in ["init --global", "--global init"] {
             let init = matches!(route(line), ConfigRoute::Init(init) if init.global);
             assert!(init, "nub config {line} creates the project's file");

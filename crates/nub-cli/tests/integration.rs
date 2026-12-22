@@ -6243,11 +6243,18 @@ fn npm_config_reporter_silent_suppresses_run_preamble() {
         .current_dir(&dir)
         .output()
         .expect("spawn nub");
+    let explicit = Command::new(nub_binary())
+        .args(["run", "--reporter=append-only", "a"])
+        .env("npm_config_reporter", "silent")
+        .current_dir(&dir)
+        .output()
+        .expect("spawn nub");
     let _ = std::fs::remove_dir_all(&dir);
 
     let silent_err = String::from_utf8_lossy(&silent.stderr);
     let loud_err = String::from_utf8_lossy(&loud.stderr);
     let loglevel_err = String::from_utf8_lossy(&loglevel.stderr);
+    let explicit_err = String::from_utf8_lossy(&explicit.stderr);
 
     // The script still runs in every case (the var only gates the preamble).
     assert!(String::from_utf8_lossy(&silent.stdout).contains("RAN_A"));
@@ -6263,6 +6270,10 @@ fn npm_config_reporter_silent_suppresses_run_preamble() {
     assert!(
         loglevel_err.contains("$ echo"),
         "npm_config_loglevel=silent must NOT suppress the preamble (pnpm parity); stderr: {loglevel_err:?}"
+    );
+    assert!(
+        explicit_err.contains("$ echo"),
+        "--reporter overrides npm_config_reporter; stderr: {explicit_err:?}"
     );
 }
 

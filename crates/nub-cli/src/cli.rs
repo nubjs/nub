@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use anyhow::{Context, Result, bail};
 
 use crate::leading::{OwnOption, command_table};
+use crate::pm_engine::output::Reporter;
 use crate::switches::option_width;
 
 /// Stable, branded error codes for nub-cli's own (non-engine) failure paths.
@@ -107,16 +108,6 @@ fn parse_cli_or_exit(argv: &[String]) -> Cli {
             std::process::exit(exit.code)
         }
     }
-}
-
-/// `--reporter <MODE>` for `nub run`. `default` is the existing prefixed /
-/// streamed / aggregated human output; `silent` is `-s`; `ndjson` is machine
-/// output (see [`emit_ndjson`]).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, usage_rs::ValueEnum)]
-pub enum ReporterMode {
-    Default,
-    Silent,
-    Ndjson,
 }
 
 fn reporter_is_ndjson() -> bool {
@@ -969,10 +960,10 @@ pub enum Command {
         #[usage(long)]
         stream: bool,
 
-        /// Output reporter: `default` (prefixed/aggregated), `silent` (= `-s`),
-        /// or `ndjson` (one JSON object per line for CI parsing).
+        /// Output reporter: `default` or `append-only` (prefixed/aggregated),
+        /// `silent` (= `-s`), or `ndjson` (one JSON object per line for CI parsing).
         #[usage(long, value_enum, value_name = "MODE")]
-        reporter: Option<ReporterMode>,
+        reporter: Option<Reporter>,
 
         /// Drop the `<dir> <script>:` prefix from each streamed output line so CI
         /// annotation matchers see the child's raw output. Pairs with `--stream`.
@@ -2093,8 +2084,7 @@ fn run_nub() -> Result<i32> {
     // them (per-verb always wins). Without these arms a leading `--reporter`/
     // `--loglevel` falls through to the file-run path and is shipped to Node
     // (`node: bad option`). `--silent`/`-s` is already captured above.
-    let mut reporter_val: Option<String> = None;
-    let mut loglevel_val: Option<String> = None;
+    let mut output_words: Vec<String> = Vec::new();
     // Top-level `--node`: provision the project's Node (version management stays
     // on) but run with zero augmentation — the compat escape hatch. Routed to
     // `run_file_with_compat(_, true)`. See internal/commands/node.md.
@@ -2181,8 +2171,10 @@ fn run_nub() -> Result<i32> {
                 // Pre-verb PM output flags, recorded as process defaults below,
                 // where the value is validated (clean usage error on a bad
                 // spelling). After the verb they belong to its own parser.
-                OwnOption::Reporter => reporter_val = value.map(str::to_string).or(reporter_val),
-                OwnOption::LogLevel => loglevel_val = value.map(str::to_string).or(loglevel_val),
+                OwnOption::Reporter | OwnOption::LogLevel => {
+                    let name = arg.split('=').next().unwrap_or(arg);
+                    output_words.extend(value.map(|value| format!("{name}={value}")));
+                }
                 OwnOption::EnvFile | OwnOption::EnvFileIfExists => {
                     // `--env-file-if-exists` mirrors Node v22: load the file if present,
                     // skip SILENTLY when it is absent — vs `--env-file`, which errors on
@@ -2362,24 +2354,10 @@ fn run_nub() -> Result<i32> {
     // simply doesn't read these defaults (run carries its own `--reporter`), so
     // they're inert there. Invalid `--reporter`/`--loglevel` values get the same
     // clean usage error the parser gives for the per-verb form.
-    if silent {
-        crate::pm_engine::output::set_global_silent();
-    }
-    if let Some(ref value) = reporter_val
-        && let Err(bad) = crate::pm_engine::output::set_global_reporter_str(value)
+    if (silent || !output_words.is_empty())
+        && let Err(code) = crate::pm_engine::output::set_ahead(silent, &output_words)
     {
-        bail!(
-            "invalid value '{bad}' for '--reporter <NAME>'\n  \
-             [possible values: default, append-only, silent]"
-        );
-    }
-    if let Some(ref value) = loglevel_val
-        && let Err(bad) = crate::pm_engine::output::set_global_loglevel_str(value)
-    {
-        bail!(
-            "invalid value '{bad}' for '--loglevel <LEVEL>'\n  \
-             [possible values: silent, error, warn, info, debug]"
-        );
+        return Ok(code);
     }
 
     if let Some(ref dir) = cwd {
@@ -2880,11 +2858,12 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             // `--reporter`: `silent` is `-s`; `ndjson` switches every output site to
             // machine JSON (set the global once, read at each emission site).
             match reporter {
-                Some(ReporterMode::Silent) => SILENT.store(true, Ordering::Relaxed),
-                Some(ReporterMode::Ndjson) => REPORTER_NDJSON.store(true, Ordering::Relaxed),
+                Some(Reporter::Silent) => SILENT.store(true, Ordering::Relaxed),
+                Some(Reporter::Ndjson) => REPORTER_NDJSON.store(true, Ordering::Relaxed),
+                Some(Reporter::Default | Reporter::AppendOnly) => {}
                 // No explicit `--reporter` flag: honor `npm_config_reporter=silent`
                 // from the environment (pnpm parity — suppresses the run preamble).
-                Some(ReporterMode::Default) | None => {
+                None => {
                     if npm_config_reporter_is_silent() {
                         SILENT.store(true, Ordering::Relaxed);
                     }

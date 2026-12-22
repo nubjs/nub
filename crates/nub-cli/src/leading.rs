@@ -338,7 +338,7 @@ mod tests {
                 "--frozen-lockfile --help install",
                 "--help install --frozen-lockfile",
             ),
-            // `run` has reporters of its own.
+            // `run` has a reporter that the other commands lack.
             ("--reporter=ndjson run build", "run --reporter=ndjson build"),
             ("--reporter silent add pkg", "add --reporter silent pkg"),
             // The command refuses an option it doesn't have.
@@ -474,6 +474,24 @@ mod tests {
             "stayed ahead:\n{}",
             problems.join("\n")
         );
+    }
+
+    /// Commands that each had a list of their own drifted apart, and a value that
+    /// worked ahead of `run` was refused by it.
+    #[test]
+    fn every_reporter_option_reads_the_same_list() {
+        let list = std::any::type_name::<crate::pm_engine::output::Reporter>();
+        let mut checked = 0;
+        for (command, table) in commands() {
+            for flag in table.flags {
+                if flag.longs.contains(&"reporter") {
+                    let read = flag.binding_type.map(|ty| ty.name());
+                    assert_eq!(read, Some(list), "nub {command} --reporter");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 10, "only {checked} commands have a reporter");
     }
 
     /// A long option Node shares with a command takes a value in both or neither,

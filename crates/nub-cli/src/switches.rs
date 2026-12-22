@@ -12,7 +12,8 @@
 //! `every_switch_takes_pnpms_value_grammar` enforces. A switch declared only as
 //! `--no-x` takes `--x[=BOOL]` the same way, with absence as its true. As in
 //! nopt the last spelling of a switch decides, so each one drops the earlier
-//! spellings of the same switch and of its negative.
+//! spellings of the same switch and of its negative. The switch of a group and that
+//! of its subcommand are the same one, as in `config --json get key --json=false`.
 //!
 //! Each word is classified in the scope the parser itself would use for it: the
 //! words kept so far are replayed through the real parser, so a value, a
@@ -99,7 +100,7 @@ pub(crate) fn normalize(
         let family = [Some(flag), partner(&scope.flags, flag)];
         out.retain(|w| {
             !w.flag
-                .is_some_and(|f| family.iter().flatten().any(|&g| std::ptr::eq(f, g)))
+                .is_some_and(|f| family.iter().flatten().any(|&g| same_option(f, g)))
         });
         if let Some(text) = render(&scope.flags, flag, &typed, on) {
             keep(
@@ -300,6 +301,12 @@ pub(crate) fn negative(flags: &[Switch], flag: Switch) -> Option<String> {
         };
         named(&opposite).then(|| format!("--{opposite}"))
     })
+}
+
+/// Whether two flags are one option: the same flag, or a group's and that of its
+/// subcommand.
+fn same_option(a: Switch, b: Switch) -> bool {
+    std::ptr::eq(a, b) || a.longs.iter().any(|long| b.longs.contains(long))
 }
 
 /// The other switch of a `--x`/`--no-x` (or enable/disable) pair.
