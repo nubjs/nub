@@ -19,6 +19,7 @@ mod env_owner;
 mod init;
 mod install_engine;
 mod jsonc;
+mod leading;
 mod nubx_consent;
 mod phantom_scan;
 mod pm_engine;

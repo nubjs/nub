@@ -15,6 +15,8 @@ export type CodeBlockProps = Omit<ComponentProps<'figure'>, 'title'> & {
     'data-line-numbers'?: boolean;
     'data-line-numbers-start'?: number;
     'data-full'?: boolean;
+    /** Show this many lines, then scroll (a fence's `maxLines`, or `maxLines=20`). */
+    'data-max-lines'?: number;
 };
 export declare function CodeBlock({ ref, title, keepBackground, icon, Actions, children, className, ...props }: CodeBlockProps): import("react").JSX.Element;
 /** A group of code tabs (remark-code-tab writes one for consecutive blocks with a `tab`). */

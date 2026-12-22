@@ -28,14 +28,6 @@ pub(super) fn lockfile_graph_for_write(
     }
 }
 
-fn remap_lockfile_importer(graph: &mut aube_lockfile::LockfileGraph, importer_key: &str) {
-    if importer_key != "."
-        && let Some(deps) = graph.importers.remove(importer_key)
-    {
-        graph.importers.insert(".".to_string(), deps);
-    }
-}
-
 /// Read a lockfile from `lockfile_dir`, preserve the detected kind,
 /// and remap its importer key for the current project from the
 /// project's relative-path key to `"."`. No-op when
@@ -48,7 +40,7 @@ pub(super) fn parse_lockfile_dir_remapped_with_kind_and_options(
 ) -> Result<(aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind), aube_lockfile::Error> {
     let (mut graph, kind) =
         aube_lockfile::parse_lockfile_with_kind_and_options(lockfile_dir, manifest, options)?;
-    remap_lockfile_importer(&mut graph, importer_key);
+    graph.rename_importer(importer_key, ".");
     Ok((graph, kind))
 }
 
@@ -112,15 +104,14 @@ pub(super) fn write_lockfile_dir_remapped(
         return write(lockfile_dir, graph, manifest, kind);
     }
     let mut remapped = graph.clone();
-    let deps = remapped.importers.remove(".").ok_or_else(|| {
-        aube_lockfile::Error::Parse(
+    if !remapped.rename_importer(".", importer_key) {
+        return Err(aube_lockfile::Error::Parse(
             lockfile_dir.to_path_buf(),
             format!(
                 "in-memory lockfile graph missing `.` importer; cannot write under key `{importer_key}`"
             ),
-        )
-    })?;
-    remapped.importers.insert(importer_key.to_string(), deps);
+        ));
+    }
     write(lockfile_dir, &remapped, manifest, kind)
 }
 

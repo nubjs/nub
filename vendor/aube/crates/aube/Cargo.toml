@@ -94,7 +94,6 @@ tracing-subscriber = { workspace = true }
 # Rust: the speed the C backend was chosen for, with no toolchain attached.
 flate2 = { workspace = true, features = ["zlib-rs"] }
 glob = { workspace = true }
-ignore = { workspace = true }
 node-semver = { workspace = true }
 rayon = { workspace = true }
 tar = { workspace = true }

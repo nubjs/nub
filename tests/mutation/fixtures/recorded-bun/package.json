@@ -1,0 +1,30 @@
+{
+  "name": "recorded-bun",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": {
+    "packages": [],
+    "catalog": {
+      "is-odd": "3.0.1"
+    }
+  },
+  "dependencies": {
+    "is-odd": "catalog:",
+    "isarray": "2.0.5",
+    "ms": "2.1.3"
+  },
+  "optionalDependencies": {
+    "fsevents": "2.3.3"
+  },
+  "overrides": {
+    "is-number": "6.0.0",
+    "left-pad": "1.3.0"
+  },
+  "patchedDependencies": {
+    "isarray@2.0.5": "patches/isarray@2.0.5.patch"
+  },
+  "trustedDependencies": [
+    "fsevents",
+    "is-odd"
+  ]
+}

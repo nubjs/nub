@@ -3,7 +3,8 @@ name: Docker install smoke
 # Verifies the built Linux nub binary in clean containers — the glibc (node:22-slim)
 # and musl (node:22-alpine) environments that the dev box (macOS) and `cargo test`
 # cannot exercise. Covers: binary starts, TS transpile, nub run, PM install + module
-# load, and the brand-boundary check.
+# load, and the brand-boundary check. The same binary then does a first run on a stock
+# Debian or Alpine image, which has no Node.
 #
 # Why a separate workflow (not a job in ci.yml): the Docker builds compile Rust from
 # scratch inside the container and are slow (~10 min each). A path filter here ensures
@@ -78,9 +79,8 @@ jobs:
           # Written from main only: a PR's cache is visible to that PR alone but counts
           # against the repo's 10 GB cache limit.
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=docker-smoke-glibc' || '' }}
-      # smoke.sh refuses to run unless it sees GITHUB_ACTIONS (tests/lib/host-guard.sh).
       - name: Run glibc smoke
-        run: docker run --rm -e GITHUB_ACTIONS nub-smoke:glibc
+        run: tests/docker-smoke/run.sh glibc
 
   musl:
     name: Docker smoke (musl, node:22-alpine)
@@ -110,4 +110,4 @@ jobs:
           # against the repo's 10 GB cache limit.
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=docker-smoke-musl' || '' }}
       - name: Run musl smoke
-        run: docker run --rm -e GITHUB_ACTIONS nub-smoke:musl
+        run: tests/docker-smoke/run.sh musl

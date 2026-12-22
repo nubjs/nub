@@ -831,7 +831,7 @@ pub(crate) fn lockfile_node_pin(
     let (graph, _) =
         aube_lockfile::parse_lockfile_with_kind_and_options(project_dir, manifest, parse_options)
             .ok()?;
-    graph.runtimes.get("node").cloned()
+    graph.runtimes.get(".")?.get("node").cloned()
 }
 
 /// [`ensure`] for commands that haven't loaded settings/manifests yet
@@ -1085,12 +1085,12 @@ fn pinned_from_lockfile(
     Ok(aube_runtime::PinnedNode { version, variants })
 }
 
-/// Bring `graph.runtimes["node"]` in line with the manifest's
+/// Bring the root's `node` pin in line with the manifest's
 /// `devEngines.runtime` and the resolved runtime context. Called by
 /// the install pipeline right before the lockfile is written.
 ///
-/// - devEngines absent → any stale pin is dropped (version-file pins
-///   are never recorded; pnpm parity).
+/// - devEngines absent → nothing to record (version-file pins never
+///   are; pnpm parity). The writer drops a pin no manifest asks for.
 /// - Foreign lockfile formats (npm/yarn/bun) have no runtime shape:
 ///   warn once and leave the graph alone.
 /// - Pin current (same range, same resolved version) → no-op.
@@ -1109,14 +1109,14 @@ pub async fn refresh_lockfile_pin(
         .and_then(|d| d.node_runtime())
         .and_then(|r| r.version.clone());
     let Some(range) = declared else {
-        graph.runtimes.remove("node");
         return Ok(());
     };
+    let recorded = graph.runtimes.get(".").and_then(|pins| pins.get("node"));
     if !matches!(
         write_kind,
         aube_lockfile::LockfileKind::Aube | aube_lockfile::LockfileKind::Pnpm
     ) {
-        if !graph.runtimes.contains_key("node") {
+        if recorded.is_none() {
             tracing::warn!(
                 code = aube_codes::warnings::WARN_AUBE_RUNTIME_PIN_NOT_RECORDED,
                 format = ?write_kind,
@@ -1130,11 +1130,7 @@ pub async fn refresh_lockfile_pin(
         // never ran — nothing concrete to pin.
         return Ok(());
     };
-    if graph
-        .runtimes
-        .get("node")
-        .is_some_and(|p| p.specifier == range && p.version == version)
-    {
+    if recorded.is_some_and(|p| p.specifier == range && p.version == version) {
         return Ok(());
     }
     let fresh = current().and_then(|c| c.fresh_pin.clone());
@@ -1168,9 +1164,8 @@ pub async fn refresh_lockfile_pin(
             }
         }
     };
-    graph
-        .runtimes
-        .insert("node".to_string(), lockfile_pin_from(&pin, &range));
+    let own = graph.runtimes.entry(".".to_string()).or_default();
+    own.insert("node".to_string(), lockfile_pin_from(&pin, &range));
     Ok(())
 }
 
