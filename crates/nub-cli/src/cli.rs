@@ -1328,6 +1328,8 @@ pub enum Command {
         ignore_annotations: bool,
 
         /// Resolve one specifier as another, repeatable: `--alias lodash=lodash-es`.
+        /// A `./` or `../` target is relative to the current directory:
+        /// `--alias '@/*=./src/*'`.
         #[usage(long, value_name = "FROM=TO", help_heading = "Advanced options")]
         alias: Vec<String>,
 

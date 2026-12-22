@@ -482,7 +482,7 @@ fn bundle_inner(
             external_matcher(&opts.external)?
         },
         resolve: Some(ResolveOptions {
-            alias: alias_entries(&opts.alias)?,
+            alias: alias_entries(&opts.alias, launch_root)?,
             // The `nub` condition leads the set, so a package resolves to the same
             // branch here as it does on a `nub <file>` run. `exports` is resolved
             // at BUILD time in a compiled binary, so a bundler that omitted the
@@ -5321,7 +5321,17 @@ pub(crate) fn swallowed_define_outcome(s: &SwallowedDefine) -> String {
 /// single concrete target per alias.
 type AliasEntries = Vec<(String, Vec<Option<String>>)>;
 
-fn alias_entries(raw: &[String]) -> Result<Option<AliasEntries>> {
+/// Parse `--alias`, anchoring a `./` or `../` target at `launch_root`.
+///
+/// Rolldown resolves a relative target against the directory of whichever module
+/// wrote the import, so `@/*=./src/*` would name a different file for every
+/// directory that uses it. A path on this command line means the directory the
+/// command ran in, as `--include` already reads one. Anything else is a package or
+/// an absolute path and passes through untouched.
+///
+/// A key ending in `/` stays an exact match for that spelling (`punycode/`), which
+/// is what the resolver gives it. Prefix rewriting is `@` or `@/*`.
+fn alias_entries(raw: &[String], launch_root: Option<&Path>) -> Result<Option<AliasEntries>> {
     if raw.is_empty() {
         return Ok(None);
     }
@@ -5332,9 +5342,43 @@ fn alias_entries(raw: &[String]) -> Result<Option<AliasEntries>> {
         if from.is_empty() || to.is_empty() {
             bail!("--alias expects FROM=TO with both sides non-empty, got {item:?}");
         }
+        let to = match launch_root {
+            Some(root) if is_relative_target(&to) => anchor_alias_target(root, &to),
+            _ => to,
+        };
         out.push((from, vec![Some(to)]));
     }
     Ok(Some(out))
+}
+
+/// Whether an alias target is a path relative to somewhere, by the rule a module
+/// specifier follows. A dotted name such as `.config` is not one.
+fn is_relative_target(to: &str) -> bool {
+    matches!(
+        Path::new(to).components().next(),
+        Some(std::path::Component::CurDir | std::path::Component::ParentDir)
+    )
+}
+
+/// `to` under `root`, with its `.` and `..` steps applied. Lexical, because the
+/// target can hold a `*` and then names no file until an import fills it in.
+fn anchor_alias_target(root: &Path, to: &str) -> String {
+    let mut path = root.to_path_buf();
+    for component in Path::new(to).components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            other => path.push(other),
+        }
+    }
+    let mut path = path.to_string_lossy().into_owned();
+    // `./dir/` names only a directory, where `./dir` may also be `dir.ts`.
+    if to.ends_with('/') {
+        path.push('/');
+    }
+    path
 }
 
 /// Build the `--external` predicate.
@@ -7080,6 +7124,63 @@ mod tests {
         );
     }
 
+    /// A relative target means the directory the command ran in, whichever module
+    /// wrote the import. Each decoy sits where a target read from its importer would
+    /// land, so a wrong anchor bundles the decoy instead of failing.
+    #[test]
+    fn a_relative_alias_target_is_read_from_the_launch_directory() {
+        const FILES: &[(&str, &str)] = &[
+            (
+                "src/entry.ts",
+                "import './deep/nested.ts';\nimport { WHO } from '@/lib.ts';\nglobalThis.TOP = WHO;\n",
+            ),
+            (
+                "src/deep/nested.ts",
+                "import { WHO } from '@/lib.ts';\nimport { SHIM } from 'shim';\n\
+                 globalThis.NESTED = [WHO, SHIM];\n",
+            ),
+            ("src/lib.ts", "export const WHO = 'ROOT_LIB';\n"),
+            ("src/src/lib.ts", "export const WHO = 'DECOY_LIB';\n"),
+            ("src/deep/src/lib.ts", "export const WHO = 'DECOY_LIB';\n"),
+            ("shim.ts", "export const SHIM = 'ROOT_SHIM';\n"),
+            ("src/deep/shim.ts", "export const SHIM = 'DECOY_SHIM';\n"),
+        ];
+        for prefix in ["@/*=./src/*", "@=./src", "@/*=../{dir}/src/*"] {
+            let dir = fixture_dir("alias-relative");
+            for (name, source) in FILES {
+                let path = dir.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, source).unwrap();
+            }
+            let name = dir.file_name().unwrap().to_string_lossy();
+            let mut o = opts();
+            o.minify = false;
+            o.alias = vec![prefix.replace("{dir}", &name), "shim=./shim.ts".to_string()];
+            let result = bundle_for_compile(&dir.join("src/entry.ts"), &o, &dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            let code = emitted_chunk_code(&result.unwrap_or_else(|e| panic!("{prefix}: {e:#}")));
+            for (wanted, decoy) in [("ROOT_LIB", "DECOY_LIB"), ("ROOT_SHIM", "DECOY_SHIM")] {
+                assert!(
+                    emits_literal(&code, wanted) && !emits_literal(&code, decoy),
+                    "{prefix}: expected {wanted} and no {decoy}; got:\n{code}"
+                );
+            }
+        }
+    }
+
+    /// Only a `.` or `..` step makes a target relative. A package keeps resolving
+    /// from the module that imports it, and an absolute path is already anchored.
+    #[test]
+    fn a_package_or_absolute_alias_target_is_left_as_written() {
+        let root = Path::new("/work");
+        for to in ["lodash-es", "@scope/pkg/sub", ".config/x", "/abs/src/*"] {
+            assert_eq!(
+                alias_entries(&[format!("a={to}")], Some(root)).unwrap(),
+                Some(vec![("a".to_string(), vec![Some(to.to_string())])]),
+            );
+        }
+    }
+
     fn emitted_entry_code(result: &BundleResult) -> String {
         let entry = result
             .files
@@ -7314,13 +7415,13 @@ mod tests {
     #[test]
     fn alias_requires_both_sides() {
         assert!(
-            alias_entries(&["a=b".to_string()])
+            alias_entries(&["a=b".to_string()], None)
                 .expect("valid")
                 .is_some()
         );
-        assert!(alias_entries(&["a=".to_string()]).is_err());
-        assert!(alias_entries(&["=b".to_string()]).is_err());
-        assert!(alias_entries(&["ab".to_string()]).is_err());
+        assert!(alias_entries(&["a=".to_string()], None).is_err());
+        assert!(alias_entries(&["=b".to_string()], None).is_err());
+        assert!(alias_entries(&["ab".to_string()], None).is_err());
     }
 
     // The whole point of taking a PACKAGE rather than a specifier: a package
