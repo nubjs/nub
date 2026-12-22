@@ -928,8 +928,8 @@ mod tests {
         let scratch = tempfile::tempdir().unwrap();
         std::fs::write(
             user.path().join(".npmrc"),
-            "@acme:registry=https://npm.acme.test/\n\
-             //npm.acme.test/:_authToken=abc\n\
+            "npmrc-auth-file=auth.npmrc\n\
+             @acme:registry=https://npm.acme.test/\n\
              //npm.acme.test/:cafile=certs/acme.pem\n\
              fetch-timeout=9000\n\
              trustPolicy=no-downgrade\n\
@@ -938,6 +938,11 @@ mod tests {
              shamefully-hoist=true\n\
              node-linker=hoisted\n\
              some-new-setting=1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            user.path().join("auth.npmrc"),
+            "//npm.acme.test/:_authToken=abc\nenableModulesDir=false\n",
         )
         .unwrap();
 

@@ -1,6 +1,7 @@
-//! A global install and the global-links commands act on directories Nub owns,
-//! so the project they run from neither blocks them nor shapes what they
-//! install. Offline by construction: the registry is in-process.
+//! A global install, a `dlx` scratch project and the global-links commands act on
+//! directories Nub owns, so the project they run from neither blocks them nor
+//! shapes what they install. Offline by construction: the registry is
+//! in-process.
 
 use base64::Engine as _;
 use sha2::{Digest, Sha512};
@@ -174,7 +175,7 @@ fn serve_one(mut stream: TcpStream, responses: &HashMap<String, Vec<u8>>) -> std
 fn tmpdir() -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "nub-global-scope-{}-{}",
+        "nub-detached-scope-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
@@ -182,24 +183,38 @@ fn tmpdir() -> PathBuf {
     dir
 }
 
-/// Every root a global command writes under (data, bins, profiles, user
-/// config) points into `home`, so nothing reaches the real user environment.
 fn nub(project: &Path, home: &Path, args: &[&str]) -> Output {
     nub_command(project, home, args)
         .output()
         .expect("spawn nub")
 }
 
+/// Every root a global command writes under (data, bins, profiles, user
+/// config) points into `home`, so nothing reaches the real user environment.
+/// None of the caller's package manager config comes in either: a variable like
+/// `NPM_CONFIG_USERCONFIG` outranks `home` and names a real registry.
 fn nub_command(project: &Path, home: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(nub_binary());
+    for (name, _) in std::env::vars_os() {
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        if [
+            "npm_config_",
+            "pnpm_config_",
+            "yarn_",
+            "bun_config_",
+            "nub_",
+        ]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        {
+            command.env_remove(&name);
+        }
+    }
     command
         .args(args)
         .current_dir(project)
         .env_remove("CI")
         .env_remove("NODE_COMPAT")
-        .env_remove("NUB_HOME")
-        .env_remove("npm_config_registry")
-        .env_remove("NPM_CONFIG_REGISTRY")
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("LOCALAPPDATA", home.join("local"))
