@@ -533,9 +533,10 @@ pub(crate) fn parse_installed_graph(
     {
         Some((root, importer)) => parse_member_lockfile_with_kind(root, &importer, manifest)?,
         None => match aube_lockfile::parse_lockfile_with_kind(project_dir, manifest) {
-            // A root that has no `package.json` is no project, and has none.
+            // A root that has no `package.json` is no project, and has none. Another
+            // lacks one after an install of other projects alone, and isn't installed.
             Err(aube_lockfile::Error::NotFound(_))
-                if per_project && !project_dir.join("package.json").exists() =>
+                if per_project && (!host_only || !project_dir.join("package.json").exists()) =>
             {
                 let kind = first_member_lockfile_kind(project_dir)?;
                 (aube_lockfile::LockfileGraph::default(), kind)
