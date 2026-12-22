@@ -424,10 +424,11 @@ pub fn write(
         } else if let Some(local @ (LocalSource::Directory(_) | LocalSource::Tarball(_))) =
             pkg.local_source.as_ref()
         {
-            let workspace_manifests = projects.declaring(segs);
+            let declaring = projects.declaring(segs);
+            let overriding = graph.overrides.get(&pkg.name).map(String::as_str);
             // bun's local tuple has no registry slot, and a registry-shaped
             // entry sends bun to the registry for a package that is not there.
-            let tail = bun_local_ident_tail(pkg, local, manifest, &workspace_manifests);
+            let tail = bun_local_ident_tail(pkg, local, overriding, manifest, &declaring);
             let mut elems = vec![
                 Value::String(format!("{ident_name}@{tail}")),
                 Value::Object(meta),
@@ -868,6 +869,51 @@ fn inline_json(value: &serde_json::Value, _base_indent: usize) -> String {
     }
 }
 
+/// The text after `name@` in a local package's ident: bun writes a directory from
+/// the workspace root and an archive as the override or the manifest that asks for it
+/// spells it. Only an archive none of them names keeps the text that was read.
+fn bun_local_ident_tail(
+    pkg: &LockedPackage,
+    local: &LocalSource,
+    overriding: Option<&str>,
+    manifest: &aube_manifest::PackageJson,
+    workspace_manifests: &[(&str, &aube_manifest::PackageJson)],
+) -> String {
+    if pkg.version.starts_with("file:") {
+        return pkg.version.clone();
+    }
+    if matches!(local, LocalSource::Directory(_)) {
+        return format!("file:{}", local.pnpm_path());
+    }
+    let target = local.path().map(normalize_lexical);
+    let declared = std::iter::once((".", manifest))
+        .chain(workspace_manifests.iter().copied())
+        .filter_map(|(importer, m)| {
+            let deps = [
+                &m.dependencies,
+                &m.dev_dependencies,
+                &m.optional_dependencies,
+                &m.peer_dependencies,
+            ];
+            let spec = deps.iter().find_map(|deps| deps.get(&pkg.name))?;
+            Some((importer, spec.as_str()))
+        });
+    (overriding.map(|spec| (".", spec)).into_iter())
+        .chain(declared)
+        .find_map(|(importer, spec)| {
+            let rest = spec.strip_prefix("file:").unwrap_or(spec);
+            (Some(normalize_lexical(&Path::new(importer).join(rest))) == target)
+                .then(|| rest.to_string())
+        })
+        .unwrap_or_else(|| {
+            if LocalSource::path_looks_like_tarball(Path::new(&pkg.version)) {
+                pkg.version.clone()
+            } else {
+                local.pnpm_path()
+            }
+        })
+}
+
 /// Whether a package's edge to `dep_name` exists only because it declares
 /// `dep_name` as a peer.
 ///
@@ -877,43 +923,6 @@ fn inline_json(value: &serde_json::Value, _base_indent: usize) -> String {
 /// it apart from a dependency that is also a peer needs the package's
 /// declared ranges, which the pnpm and nub.lock readers never record, so
 /// without them the edge is kept and an optional one stays optional.
-/// The text after `name@` in a local package's ident. A bun-authored entry
-/// keeps it in `version`. A fresh resolve holds the real version there and a
-/// project-relative path in the source: bun writes a directory from the
-/// workspace root and a tarball as its declaring manifest spells it.
-fn bun_local_ident_tail(
-    pkg: &LockedPackage,
-    local: &LocalSource,
-    manifest: &aube_manifest::PackageJson,
-    workspace_manifests: &[(&str, &aube_manifest::PackageJson)],
-) -> String {
-    if pkg.version.starts_with("file:")
-        || LocalSource::path_looks_like_tarball(Path::new(&pkg.version))
-    {
-        return pkg.version.clone();
-    }
-    if matches!(local, LocalSource::Directory(_)) {
-        return format!("file:{}", local.pnpm_path());
-    }
-    let target = local.path().map(normalize_lexical);
-    std::iter::once((".", manifest))
-        .chain(workspace_manifests.iter().copied())
-        .find_map(|(importer, m)| {
-            let spec = [
-                &m.dependencies,
-                &m.dev_dependencies,
-                &m.optional_dependencies,
-                &m.peer_dependencies,
-            ]
-            .iter()
-            .find_map(|deps| deps.get(&pkg.name))?;
-            let rest = spec.strip_prefix("file:")?;
-            (Some(normalize_lexical(&Path::new(importer).join(rest))) == target)
-                .then(|| rest.to_string())
-        })
-        .unwrap_or_else(|| local.pnpm_path())
-}
-
 fn is_peer_only_edge(pkg: &LockedPackage, dep_name: &str) -> bool {
     pkg.declared_dependencies_known
         && pkg.peer_dependencies.contains_key(dep_name)

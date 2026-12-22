@@ -1227,10 +1227,15 @@ impl LockfileGraph {
         overrides: &OverrideMap,
         catalogs: &BTreeMap<String, BTreeMap<String, String>>,
     ) -> Option<String> {
-        let overridden: BTreeSet<String> = overrides
-            .keys()
-            .filter_map(|key| aube_util::overrides::target_name(key))
-            .collect();
+        let rules = aube_util::overrides::compile(overrides);
+        // An override below a parent reaches the dependencies of that one project.
+        let overridden = |project: &aube_manifest::PackageJson, name: &str| {
+            rules.iter().any(|rule| {
+                let parent = rule.parents.iter().rfind(|parent| !parent.is_wildcard());
+                rule.target.name == name
+                    && parent.is_none_or(|parent| project.name.as_ref() == Some(&parent.name))
+            })
+        };
         let mut rows = manifests.iter().flat_map(|(path, manifest)| {
             let deps = self.importers.get(path).into_iter().flatten();
             deps.map(move |dep| (path, manifest, dep))
@@ -1242,7 +1247,7 @@ impl LockfileGraph {
             if locked.local_source.is_some()
                 || [name.as_str(), real_name]
                     .iter()
-                    .any(|name| overridden.contains(*name))
+                    .any(|name| overridden(manifest, name))
             {
                 return None;
             }
@@ -4059,7 +4064,7 @@ mod unasked_version_tests {
             "default".to_string(),
             BTreeMap::from([("leaf".to_string(), "^6.0.0".to_string())]),
         )]);
-        let check = |spec: &str, locked: &str, overridden: bool, kind| {
+        let check = |spec: &str, locked: &str, override_key: &str, kind| {
             let (real_name, version) = locked.rsplit_once('@').unwrap();
             let dep_path = format!("leaf@{version}");
             let package = LockedPackage {
@@ -4069,10 +4074,7 @@ mod unasked_version_tests {
                 alias_of: (real_name != "leaf").then(|| real_name.to_string()),
                 ..Default::default()
             };
-            let overrides: OverrideMap = overridden
-                .then(|| ("leaf".to_string(), version.to_string()))
-                .into_iter()
-                .collect();
+            let overrides: OverrideMap = [(override_key.to_string(), version.to_string())].into();
             let graph = LockfileGraph {
                 importers: BTreeMap::from([(
                     "a".to_string(),
@@ -4088,6 +4090,7 @@ mod unasked_version_tests {
                 ..Default::default()
             };
             let manifest = aube_manifest::PackageJson {
+                name: Some("a".to_string()),
                 dependencies: [("leaf".to_string(), spec.to_string())].into(),
                 ..Default::default()
             };
@@ -4111,7 +4114,8 @@ mod unasked_version_tests {
             // bun answers a plain range with whatever holds the name.
             ("^6.0.0", "other@6.3.2", false),
         ] {
-            let status = check(spec, locked, false, LockfileKind::Bun);
+            // Below another package, an override reaches none of the project's own.
+            let status = check(spec, locked, "other>leaf", LockfileKind::Bun);
             let expected = match refused {
                 false => DriftStatus::Fresh,
                 true => DriftStatus::Stale {
@@ -4119,15 +4123,17 @@ mod unasked_version_tests {
                 },
             };
             assert_eq!(status, expected, "{spec} with {locked}");
-            assert_eq!(
-                check(spec, locked, true, LockfileKind::Bun),
-                DriftStatus::Fresh,
-                "{spec} with an override to {locked}"
-            );
+            for key in ["leaf", "a>leaf"] {
+                assert_eq!(
+                    check(spec, locked, key, LockfileKind::Bun),
+                    DriftStatus::Fresh,
+                    "{spec} with {locked} for {key}"
+                );
+            }
         }
         // npm keeps a version its range no longer admits, and accepts it.
         assert_eq!(
-            check("^6.0.0", "leaf@7.8.6", false, LockfileKind::Npm),
+            check("^6.0.0", "leaf@7.8.6", "other>leaf", LockfileKind::Npm),
             DriftStatus::Fresh
         );
     }
