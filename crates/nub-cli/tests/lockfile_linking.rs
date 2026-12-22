@@ -5600,7 +5600,7 @@ fn a_pnpm_lockfile_names_local_packages_and_peers_as_pnpm_does() {
     std::fs::create_dir_all(project.dir.join("packages/database")).unwrap();
     project.write(
         "packages/database/package.json",
-        r#"{"name":"@acme/database","version":"1.0.0"}"#,
+        r#"{"name":"@acme/database","version":"1.0.0","bin":"cli.js","engines":{"node":">=10"}}"#,
     );
     project.write("packages/database/index.js", "module.exports = 'db'");
     let mut dependencies = ranges(&["core@1.0.0", "preset@1.0.0", "bundler-plugin@1.0.0"]);
@@ -5616,7 +5616,7 @@ fn a_pnpm_lockfile_names_local_packages_and_peers_as_pnpm_does() {
     let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
     for part in [
         "        version: '@acme/database@file:packages/database'\n",
-        "  '@acme/database@file:packages/database':\n    resolution:",
+        "  '@acme/database@file:packages/database':\n    resolution: {directory: packages/database, type: directory}\n    engines: {node: '>=10'}\n    hasBin: true\n",
         "  preset@1.0.0(core@1.0.0):\n    dependencies:\n      plugin: 1.0.0(core@1.0.0)\n    transitivePeerDependencies:\n      - core\n",
         "  bundler-plugin@1.0.0(core@1.0.0):\n    dependencies:\n      bundler: core@1.0.0\n",
     ] {

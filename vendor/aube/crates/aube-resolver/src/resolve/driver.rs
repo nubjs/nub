@@ -2439,6 +2439,7 @@ impl<'a> ResolveDriver<'a> {
             os,
             cpu,
             libc,
+            engines,
             bin,
         } = manifest;
         // Same platform rule as a registry package: an optional that
@@ -2585,6 +2586,7 @@ impl<'a> ResolveDriver<'a> {
                     os: os.clone(),
                     cpu: cpu.clone(),
                     libc: libc.clone(),
+                    engines: engines.clone(),
                     bin,
                     bundled_dependencies,
                     declared_dependencies: declared,
@@ -2611,7 +2613,7 @@ impl<'a> ResolveDriver<'a> {
                         os,
                         cpu,
                         libc,
-                        engines: BTreeMap::new(),
+                        engines,
                         deprecated: None,
                         unpacked_size: None,
                         pending,

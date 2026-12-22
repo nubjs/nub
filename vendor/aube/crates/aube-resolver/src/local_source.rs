@@ -26,6 +26,7 @@ pub struct LocalManifest {
     pub os: Vec<String>,
     pub cpu: Vec<String>,
     pub libc: Vec<String>,
+    pub engines: BTreeMap<String, String>,
     pub bin: BTreeMap<String, String>,
 }
 
@@ -96,6 +97,7 @@ impl LocalManifest {
             os,
             cpu,
             libc,
+            engines: (*pj.engines).clone(),
             bin,
         }
     }
@@ -105,6 +107,7 @@ impl LocalManifest {
         let bundled = meta.bundled_dependencies.as_ref();
         let peers = meta.peer_dependencies_meta.iter();
         Self {
+            name: Some(meta.name.clone()),
             version: meta.version.clone(),
             dependencies: meta.dependencies.clone(),
             optional_dependencies: meta.optional_dependencies.clone(),
@@ -124,6 +127,7 @@ impl LocalManifest {
             os: meta.os.clone(),
             cpu: meta.cpu.clone(),
             libc: meta.libc.clone(),
+            engines: meta.engines.clone(),
             bin: meta.bin.clone(),
         }
     }
