@@ -59,13 +59,7 @@ fn merge_manifest_catalogs(out: &mut CatalogMap, manifest: &aube_manifest::Packa
 /// A malformed or catalog-less `.yarnrc.yml` is a no-op: `.yarnrc.yml`
 /// carries unrelated yarn config (registries, plugins, …), and a parse
 /// failure must not abort catalog discovery for the rest of the sources.
-///
-/// Read only where Yarn config counts: a `.yarnrc.yml` left behind in another
-/// package manager's project names no versions there.
 fn merge_yarnrc_catalogs(out: &mut CatalogMap, dir: &std::path::Path) {
-    if !aube_util::engine_context().read_yarn_config {
-        return;
-    }
     let path = dir.join(".yarnrc.yml");
     let Ok(content) = std::fs::read_to_string(&path) else {
         return;
@@ -338,8 +332,7 @@ mod tests {
     /// `.yarnrc.yml`'s default + named catalogs (yarn 4.10+) are discovered,
     /// keyed identically to the pnpm dialect (`default` for the unnamed
     /// catalog), so the resolver resolves `catalog:` / `catalog:<name>` deps
-    /// in a yarn project without a `pnpm-workspace.yaml` in sight. Anywhere else
-    /// the file is a leftover and names none.
+    /// in a yarn project without a `pnpm-workspace.yaml` in sight.
     #[test]
     fn discovers_yarnrc_default_and_named_catalogs() {
         let dir = tempfile::tempdir().unwrap();
@@ -354,9 +347,6 @@ mod tests {
         )
         .unwrap();
 
-        let _gate = ContextGate::set(|c| c.read_yarn_config = false);
-        assert!(discover_catalogs(dir.path()).unwrap().is_empty());
-        aube_util::update_engine_context(|c| c.read_yarn_config = true);
         let cats = discover_catalogs(dir.path()).unwrap();
         assert_eq!(
             cats.get("default").unwrap().get("react").unwrap(),
@@ -380,46 +370,37 @@ mod tests {
         )
         .unwrap();
 
-        let _gate = ContextGate::set(|c| c.read_yarn_config = true);
         assert!(discover_catalogs(dir.path()).unwrap().is_empty());
     }
 
-    /// A change to the process-global engine context, undone on drop. Holding
-    /// one keeps this file's other tests from observing it under cargo's
-    /// parallel runner.
-    struct ContextGate {
-        named_registries: bool,
-        yarn_config: bool,
-        _serial: std::sync::MutexGuard<'static, ()>,
+    /// Serializes the tests that toggle the process-global
+    /// `named_registries_enabled` gate so they can't observe each other's
+    /// setting under cargo's parallel runner.
+    static NAMED_REGISTRY_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct NamedRegistryGate {
+        old: bool,
     }
 
-    impl ContextGate {
-        fn set(change: impl FnOnce(&mut aube_util::EngineContext)) -> Self {
-            static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-            let old = aube_util::engine_context();
-            aube_util::update_engine_context(change);
-            Self {
-                named_registries: old.named_registries_enabled,
-                yarn_config: old.read_yarn_config,
-                _serial: serial,
-            }
+    impl NamedRegistryGate {
+        fn set(enabled: bool) -> Self {
+            let old = aube_util::engine_context().named_registries_enabled;
+            aube_util::update_engine_context(|c| c.named_registries_enabled = enabled);
+            Self { old }
         }
     }
 
-    impl Drop for ContextGate {
+    impl Drop for NamedRegistryGate {
         fn drop(&mut self) {
-            let (named_registries, yarn_config) = (self.named_registries, self.yarn_config);
-            aube_util::update_engine_context(|c| {
-                c.named_registries_enabled = named_registries;
-                c.read_yarn_config = yarn_config;
-            });
+            let old = self.old;
+            aube_util::update_engine_context(|c| c.named_registries_enabled = old);
         }
     }
 
     #[test]
     fn named_registries_empty_when_gate_off() {
-        let _gate = ContextGate::set(|c| c.named_registries_enabled = false);
+        let _serial = NAMED_REGISTRY_GATE.lock().unwrap();
+        let _gate = NamedRegistryGate::set(false);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("pnpm-workspace.yaml"),
@@ -431,7 +412,8 @@ mod tests {
 
     #[test]
     fn named_registries_builtin_gh_workspace_override_and_validation() {
-        let _gate = ContextGate::set(|c| c.named_registries_enabled = true);
+        let _serial = NAMED_REGISTRY_GATE.lock().unwrap();
+        let _gate = NamedRegistryGate::set(true);
         let dir = tempfile::tempdir().unwrap();
         // Workspace yaml overrides the built-in `gh` (GHES repoint), adds a
         // valid alias, and carries an invalid URL that must be warn-dropped.
@@ -460,7 +442,8 @@ mod tests {
 
     #[test]
     fn named_registries_builtin_gh_present_without_workspace_config() {
-        let _gate = ContextGate::set(|c| c.named_registries_enabled = true);
+        let _serial = NAMED_REGISTRY_GATE.lock().unwrap();
+        let _gate = NamedRegistryGate::set(true);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("package.json"), r#"{"name":"x"}"#).unwrap();
         // No project namedRegistries → the built-in gh default is still seeded.

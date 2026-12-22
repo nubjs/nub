@@ -109,9 +109,10 @@ impl LockfileKind {
         }
     }
 
-    /// Whether the format's own tool leaves an optional dependency out when the
-    /// running Node doesn't meet its `engines.node`. npm and pnpm do; Bun and
-    /// Yarn install it.
+    /// Whether an optional dependency is left out when the running Node doesn't
+    /// meet its `engines.node`. npm and pnpm do it; Bun and Yarn 2 and later
+    /// install the package. Yarn 1 leaves it out too, unless `.yarnrc` sets
+    /// `ignore-engines`, which isn't read here, so it is installed.
     pub fn skips_optional_by_engine(self) -> bool {
         match self {
             LockfileKind::Aube

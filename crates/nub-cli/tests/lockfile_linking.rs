@@ -1794,6 +1794,38 @@ fn engines_are_checked_against_a_pinned_node_that_is_not_here_yet() {
     }
 }
 
+/// `engines` leave out optional dependencies alone. A local package has no
+/// tarball to fetch, so a resolve and a frozen install bring it in differently.
+#[test]
+fn a_required_local_package_is_installed_whatever_its_engines() {
+    let registry = Registry::start(&[Package {
+        spec: "leaf@1.0.0",
+        ..Default::default()
+    }]);
+    let project = registry.project();
+    let local = r#"{ "name": "local", "version": "1.0.0", "engines": { "node": ">=99" } }"#;
+    std::fs::create_dir(project.dir.join("local")).unwrap();
+    project.write("local/package.json", local);
+    project.write("local/index.js", "module.exports = 'local';");
+    let depend = |dependencies: Value| {
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "pnpm@10.34.10", "dependencies": dependencies,
+        });
+        project.write("package.json", &manifest.to_string());
+    };
+
+    depend(json!({ "local": "file:./local" }));
+    project.nub(&["install"]);
+    assert_eq!(project.load("local"), "local");
+    depend(json!({ "local": "file:./local", "leaf": "1.0.0" }));
+    project.nub(&["install"]);
+    assert_eq!(project.load("local"), "local", "after an unrelated edit");
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("local"), "local", "from the lockfile");
+}
+
 /// pnpm 11 reads both settings from this file alone.
 #[test]
 fn engine_strict_is_read_from_the_workspace_yaml() {
