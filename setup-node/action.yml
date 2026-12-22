@@ -415,7 +415,8 @@ runs:
         auth_prefix="${url#*://}"
         keep=""
         if [ -f "$npmrc" ]; then
-          keep="$(grep -iv -e "^${scope:+${scope}:}registry" -e '^always-auth=' "$npmrc" || true)"
+          # Compared as text: a scope may hold a `.`, which a pattern would match loosely.
+          keep="$(LINE="${scope:+${scope}:}registry" awk '{ l = tolower($0) } index(l, ENVIRON["LINE"]) != 1 && index(l, "always-auth=") != 1' "$npmrc")"
         fi
         {
           [ -n "$keep" ] && printf '%s\n' "$keep"
@@ -489,17 +490,18 @@ runs:
             # asdf/mise: `<tool> <version...>` lines, `#` comments. The first
             # nodejs (asdf) or node (mise) line's first version, as Nub's own pin walk reads it.
             *.tool-versions)
-              want="$(LC_ALL=C awk 'NR == 1 { sub(/^\357\273\277/, "") } { sub(/#.*/, ""); gsub(/\r/, "") } $1 == "nodejs" || $1 == "node" { v = $2; sub(/^v/, "", v); print v; exit }' "$NODE_VERSION_FILE")"
+              want="$(LC_ALL=C awk 'NR == 1 { sub(/^\357\273\277/, "") } { sub(/#.*/, ""); gsub(/\r/, "") } $1 == "nodejs" || $1 == "node" { v = $2; sub(/^v/, "", v); print v; exit }' < "$NODE_VERSION_FILE")"
               if [ -z "$want" ]; then
                 echo "::error::node-version-file '${NODE_VERSION_FILE}' has no nodejs or node line with a version."
                 exit 1
               fi ;;
             # LC_ALL=C on both awk calls so the byte-order mark matches as three bytes
-            # under every awk.
+            # under every awk. On stdin, because awk reads an operand with a `=` in it
+            # as a variable to set.
             # .nvmrc and .node-version, read as nvm reads them: `#` starts a comment
             # anywhere, and the version is the first line with anything left on it.
             # Only a leading `v` goes, so a range such as `>=20 <23` keeps its space.
-            *)      want="$(LC_ALL=C awk 'NR == 1 { sub(/^\357\273\277/, "") } { sub(/#.*/, ""); gsub(/\r/, ""); gsub(/^[ \t]+|[ \t]+$/, "") } $0 != "" { sub(/^v/, ""); print; exit }' "$NODE_VERSION_FILE")" ;;
+            *)      want="$(LC_ALL=C awk 'NR == 1 { sub(/^\357\273\277/, "") } { sub(/#.*/, ""); gsub(/\r/, ""); gsub(/^[ \t]+|[ \t]+$/, "") } $0 != "" { sub(/^v/, ""); print; exit }' < "$NODE_VERSION_FILE")" ;;
           esac
         fi
         # A version input can carry whitespace a YAML block scalar or a file adds
@@ -668,30 +670,24 @@ runs:
     #    the project pins, provisioned on demand, and falls through to the runner's
     #    own tool when nothing is pinned. Added to PATH last so the shim dir fronts
     #    the Node bin dir the previous step exported — otherwise Node's bundled npm
-    #    would shadow the shim. --no-modify-path because GITHUB_PATH below is what
-    #    puts the dir on PATH; a shell-profile edit would outlive the job on a
-    #    self-hosted runner.
+    #    would shadow the shim. The verb also writes that dir into the user's shell
+    #    profile, which would outlive the job on a self-hosted runner. So it looks for
+    #    profiles in a scratch dir, with XDG_DATA_HOME pinned to where it already
+    #    resolved so the shims stay put. Its --no-modify-path cannot do this: a release
+    #    before 0.9.1 ignores the flag and edits the profile.
     - name: Link package-manager shims
       if: inputs.shim != 'false'
       shell: bash
       run: |
         set -euo pipefail
-        err="$RUNNER_TEMP/nub-pm-shim.stderr"
-        if ! out="$(nub pm shim --no-modify-path 2>"$err")"; then
-          cat "$err" >&2
-          grep -q 'unexpected argument' "$err" || exit 1
-          # A nub-version older than the flag also records the shim dir in the
-          # shell profile under HOME, so it runs with HOME in a scratch dir. Pinning
-          # XDG_DATA_HOME to where it already resolved keeps the shims in place.
-          echo "::warning::nub-version $(nub --version 2>/dev/null || true) predates 'nub pm shim --no-modify-path'; its shell-profile edit goes to a scratch HOME."
-          scratch_home="$RUNNER_TEMP/nub-pm-shim-home"
-          mkdir -p "$scratch_home"
-          data_home="${XDG_DATA_HOME:-}"
-          if [ -z "$data_home" ] && [ "$RUNNER_OS" != Windows ]; then data_home="$HOME/.local/share"; fi
-          out="$(env HOME="$scratch_home" ZDOTDIR="$scratch_home" ${data_home:+"XDG_DATA_HOME=$data_home"} nub pm shim 2>"$err")" || { cat "$err" >&2; exit 1; }
-        fi
-        cat "$err" >&2
-        printf '%s\n' "$out"
+        scratch_home="$RUNNER_TEMP/nub-pm-shim-home"
+        mkdir -p "$scratch_home"
+        # A ~/.nub/shims left by a release before 0.8.0 stays in reach, because the
+        # verb has to clear it: on PATH, those shims and the new ones call each other.
+        if [ "$RUNNER_OS" != Windows ] && [ -d "$HOME/.nub" ]; then ln -sfn "$HOME/.nub" "$scratch_home/.nub"; fi
+        data_home="${XDG_DATA_HOME:-}"
+        if [ -z "$data_home" ] && [ "$RUNNER_OS" != Windows ]; then data_home="$HOME/.local/share"; fi
+        out="$(env HOME="$scratch_home" XDG_CONFIG_HOME="$scratch_home" ${data_home:+"XDG_DATA_HOME=$data_home"} nub pm shim)"
         dir="$(printf '%s\n' "$out" | sed -n 's/^[0-9][0-9]* entries in \(.*\) (.*$/\1/p' | head -n1)"
         if [ -z "$dir" ]; then
           # Mirror nub's own resolution: XDG_DATA_HOME first on every OS, then
