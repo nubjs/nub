@@ -202,7 +202,17 @@ The chunk is also shaped for Node's compile cache. Node serializes a module's V8
 
 Runtime resolution is limited to deliberate exceptions. Packages named by `--external` and computed imports retained by `--allow-dynamic-import` use a bundled `module.registerHooks` shim. Path-like specifiers try the artifact first, while bare package specifiers try the launch directory first.
 
-CommonJS and ESM modules can participate in immediate and lazy cycles in the bundled output. A local function returned by `createRequire()` is not compiler syntax, however, so relative calls through it cannot be followed and must become static imports. The native-addon transform recognizes only the narrow generated-loader rebinding it can prove safe to remove.
+A specifier with a value in it is still settled at build time when it fixes the folder and the extension, as `` import(`./locales/${lang}.js`) `` does. Every file it can name is bundled, and the call becomes a lookup among them; a name with no file rejects with Node's `ERR_MODULE_NOT_FOUND`. `require` of the same shape works the same way in CommonJS, and falls back to the ordinary `require` for a name that is not in the table. [[crates/nub-cli/src/compile/known_imports.rs#Pattern]] holds the limits:
+
+- It starts with `./` or `../` and names a folder, or the start of a file name, before the first value. `` `./${name}.js` `` would take in every script beside the module.
+- It ends in a fixed extension, which `import()` needs anyway and which keeps a folder's other files out. `.node` is excluded, because one addon per platform is on disk and only one can ship.
+- A value that follows a `/` can contain a `/`, so files in subfolders match. Any other value stays within one name. `node_modules`, names starting with a dot, linked directories and `.d.ts` files never match.
+
+A fixed name called through `createRequire(import.meta.url)`, directly or through a variable, is resolved as a plain `require` of it is. When every use of the function was such a call, the call to `createRequire` and its import are taken out as well, because a module that still names it counts as one that can load anything by name, and that rules out the single-executable shape. One that resolves to nothing stays refused, and so does a relative call through any other local function named `require`. The native-addon transform separately removes the narrow generated-loader rebinding it can prove safe to remove.
+
+A computed `require`, and a `createRequire` function under another name, are not refused as written, so following them must not fail a build. If the files they lead to do not bundle, the build runs again without following them, and those calls are resolved where the program runs.
+
+CommonJS and ESM modules can participate in immediate and lazy cycles in the bundled output.
 
 ## Implementation invariants
 

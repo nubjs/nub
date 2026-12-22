@@ -69,7 +69,7 @@ use string_wizard::{Hires, MagicString, SourceMapOptions};
 
 use super::names::{ReservedNames, generated_base};
 use super::program_path::{ProgramPath, Role, Roles};
-use super::{loaders, metafile, native, native_layout};
+use super::{known_imports, loaders, metafile, native, native_layout};
 use nub_core::compile::{NameRules, is_safe_relative_name_for};
 
 /// Where the source map goes. `Linked` and `External` both emit a real `.map`;
@@ -392,6 +392,56 @@ fn bundle_inner(
     own_installs: &BTreeMap<PathBuf, String>,
     ships_files: bool,
 ) -> Result<BundleResult> {
+    let known = known_imports_plugin(entry_abs, opts, known_imports::Scope::All);
+    let built = bundle_once(
+        entry_abs,
+        opts,
+        launch_root,
+        own_installs,
+        ships_files,
+        &known,
+    );
+    // See `known_imports`: what it follows beyond the refused forms builds as written.
+    if built.is_err() && known.followed_optional.load(AtomicOrdering::Relaxed) {
+        let known = known_imports_plugin(entry_abs, opts, known_imports::Scope::Refused);
+        return bundle_once(
+            entry_abs,
+            opts,
+            launch_root,
+            own_installs,
+            ships_files,
+            &known,
+        );
+    }
+    built
+}
+
+fn known_imports_plugin(
+    entry_abs: &Path,
+    opts: &BundleOptions,
+    scope: known_imports::Scope,
+) -> Arc<known_imports::KnownImports> {
+    Arc::new(known_imports::KnownImports {
+        scope,
+        allow_dynamic: opts.allow_dynamic_import.clone(),
+        working_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        external: opts.external.clone(),
+        root: canonicalize_for_bundler(entry_abs.parent().unwrap_or(Path::new("."))),
+        runtime_dir: compile_runtime_dir()
+            .ok()
+            .map(|dir| canonicalize_for_bundler(&dir)),
+        followed_optional: false.into(),
+    })
+}
+
+fn bundle_once(
+    entry_abs: &Path,
+    opts: &BundleOptions,
+    launch_root: Option<&Path>,
+    own_installs: &BTreeMap<PathBuf, String>,
+    ships_files: bool,
+    known: &Arc<known_imports::KnownImports>,
+) -> Result<BundleResult> {
     let cwd = entry_abs
         .parent()
         .map(Path::to_path_buf)
@@ -608,6 +658,8 @@ fn bundle_inner(
         plugins.push(Arc::clone(plugin) as SharedPluginable);
     }
     plugins.extend([
+        // Ahead of the scan, which refuses the forms this turns into plain imports.
+        Arc::clone(known) as SharedPluginable,
         Arc::clone(&scan) as SharedPluginable,
         Arc::clone(&files_plugin) as SharedPluginable,
         // After the file loader, which a `--loader .yaml=file` moves the
@@ -694,7 +746,14 @@ fn bundle_inner(
         if !moved.is_empty() {
             let mut own_installs = own_installs.clone();
             own_installs.extend(moved);
-            return bundle_inner(entry_abs, opts, launch_root, &own_installs, ships_files);
+            return bundle_once(
+                entry_abs,
+                opts,
+                launch_root,
+                &own_installs,
+                ships_files,
+                known,
+            );
         }
     }
 
@@ -891,7 +950,7 @@ fn bundle_inner(
     let module_dirs = mirror.claimed();
     let ships = !assets.is_empty() || !planned_native.files.is_empty();
     if ships && !mirror.ships_files && !module_dirs.is_empty() {
-        return bundle_inner(entry_abs, opts, launch_root, own_installs, true);
+        return bundle_once(entry_abs, opts, launch_root, own_installs, true, known);
     }
     let module_dirs = if mirror.ships_files {
         module_dirs
@@ -1264,7 +1323,7 @@ impl ModuleMirror {
 }
 
 /// A relative path as the payload spells it: `/`-separated, whatever the host uses.
-fn slash_path(rel: &Path) -> String {
+pub(super) fn slash_path(rel: &Path) -> String {
     rel.components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
@@ -2521,7 +2580,7 @@ fn strip_regions(source: &str, prefix: &str, drop: &[&str]) -> String {
 /// spelling out: the sequence occurs in PROSE, and one zod comment reading "an
 /// inline `import()` of an ESM path" was enough to keep both eager loads for every
 /// artifact depending on zod.
-fn argument_is_one_static_string(after_paren: &str) -> bool {
+pub(super) fn argument_is_one_static_string(after_paren: &str) -> bool {
     let arg = after_paren.trim_start();
     let bytes = arg.as_bytes();
     let quote = match bytes.first() {
@@ -5001,7 +5060,7 @@ fn has_url_scheme(spec: &str) -> bool {
 /// to hide the site from the scanner instead. `get_inner_expression` unwraps
 /// exactly the set oxc's own transform drops: `as`, `satisfies`, `!`, `<T>`,
 /// instantiation, and parentheses.
-fn static_specifier(expr: &Expression<'_>) -> Option<String> {
+pub(super) fn static_specifier(expr: &Expression<'_>) -> Option<String> {
     match expr.get_inner_expression() {
         Expression::StringLiteral(s) => Some(s.value.to_string()),
         Expression::TemplateLiteral(t) if t.expressions.is_empty() => t
@@ -5643,7 +5702,7 @@ fn validate_external_packages(packages: &[String]) -> Result<()> {
 }
 
 /// Does `specifier` name `pkg` or one of its subpaths?
-fn is_package_specifier(specifier: &str, pkg: &str) -> bool {
+pub(super) fn is_package_specifier(specifier: &str, pkg: &str) -> bool {
     specifier == pkg
         || (specifier.starts_with(pkg) && specifier.as_bytes().get(pkg.len()) == Some(&b'/'))
 }
@@ -6026,7 +6085,8 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
             let Expression::Identifier(callee) = &call.callee else {
                 return None;
             };
-            if callee.name != "require" {
+            let renamed = callee.name == known_imports::OWN_REQUIRE;
+            if callee.name != "require" && !renamed {
                 return None;
             }
             let spec = static_specifier(call.arguments.first()?.as_expression()?)?;
@@ -6035,7 +6095,7 @@ fn scan_unresolvable_with_rewrites(id: &str, source: &str) -> UnresolvableScan {
             if nub_phantom_core::builtins::is_builtin(&spec) {
                 return None;
             }
-            self.require_is_local().then_some(SiteKind::Indirect)
+            (renamed || self.require_is_local()).then_some(SiteKind::Indirect)
         }
     }
 
@@ -6285,6 +6345,7 @@ fn snippet(source: &str, start: usize, end: usize) -> String {
     let text = source
         .get(start..end.min(source.len()))
         .unwrap_or_default()
+        .replace(known_imports::OWN_REQUIRE, "require")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -6373,7 +6434,7 @@ fn uses_plug_n_play(entry: &Path) -> bool {
 /// `node_modules` — matches no relative pattern and stays refused. That is the
 /// intended reading rather than a gap: a scoped escape hatch names the code you
 /// are vouching for, and you cannot vouch for a path you cannot write down.
-fn dynamic_import_allowed(patterns: &[String], cwd: &Path, module: &str) -> bool {
+pub(super) fn dynamic_import_allowed(patterns: &[String], cwd: &Path, module: &str) -> bool {
     // The bare flag: allow-everything, and the behavior this flag had before it
     // could be scoped.
     if patterns.iter().any(|p| p.is_empty()) {
@@ -6466,9 +6527,10 @@ fn reject_unresolved(
     // the resolver picked — so the hint is only shown when it applies.
     let indirect_hint = if any_indirect && !any_native {
         "\n\x20\x20A require() whose `require` is a local binding (a UMD factory parameter or a\n\
-         \x20\x20createRequire result) is an ordinary call the bundler cannot rewrite. Replace a\n\
-         \x20\x20relative createRequire call with a static import. For a UMD dependency, depend on\n\
-         \x20\x20the package's ESM build or alias the specifier to it with --alias."
+         \x20\x20createRequire result) is an ordinary call the bundler cannot rewrite. One made by\n\
+         \x20\x20createRequire(import.meta.url) is followed when the file it names exists. For a UMD\n\
+         \x20\x20dependency, depend on the package's ESM build or alias the specifier to it with\n\
+         \x20\x20--alias."
     } else {
         ""
     };
@@ -6494,11 +6556,12 @@ fn reject_unresolved(
     // an indirect require or an UNRESOLVED_IMPORT would send the user to a
     // switch that changes nothing about their failure.
     let dynamic_hint = if any_dynamic {
-        "\n\x20\x20Make the specifier a static string so the bundler can follow it. A specifier\n\
-         \x20\x20your program computes at run time — a plugin path, a config module — cannot\n\
-         \x20\x20be made static. Pass --allow-dynamic-import to keep it, and the binary will\n\
-         \x20\x20resolve it from the directory it is started in. What it loads then depends\n\
-         \x20\x20on the machine you ship to."
+        "\n\x20\x20Make the specifier a static string so the bundler can follow it, or give it a\n\
+         \x20\x20fixed folder and extension, as in `./locales/${name}.js`, and every file that\n\
+         \x20\x20matches is bundled. A specifier your program computes at run time — a plugin\n\
+         \x20\x20path, a config module — cannot be made static. Pass --allow-dynamic-import to\n\
+         \x20\x20keep it, and the binary will resolve it from the directory it is started in.\n\
+         \x20\x20What it loads then depends on the machine you ship to."
     } else {
         ""
     };
@@ -8580,45 +8643,250 @@ mod tests {
         );
     }
 
-    /// A `require` bound to a local — a `createRequire` result, a UMD factory
-    /// parameter — is a call the bundler cannot rewrite, so the specifier stays
-    /// unresolved and compilation refuses the build.
-    ///
-    /// Worth pinning on its own, and it is NOT the whole story for the metafile:
-    /// an UNBOUND `require()` in the same module resolves fine. See
-    /// `an_unbound_require_in_an_esm_module_is_the_known_edge_kind_gap`.
+    /// A name `createRequire` cannot reach at build time is refused like any other, and
+    /// the message has to say which call it was and that its `require` is a variable.
     #[test]
-    fn a_locally_bound_require_is_refused_rather_than_left_unresolved() {
+    fn a_create_require_of_a_missing_file_is_refused() {
         let files: &[(&str, &str)] = &[
             (
                 "entry.ts",
                 "import { createRequire } from 'node:module';\n\
-                 import { A } from './esm-dep.mjs';\n\
-                 const require = createRequire(import.meta.url);\n\
-                 globalThis.OUT = [A, require('./cjs-dep.cjs')];\n",
+             const require = createRequire(import.meta.url);\n\
+             globalThis.OUT = [require('./there.json'), require('./gone.cjs')];\n",
             ),
-            ("esm-dep.mjs", "export const A = 1;\n"),
-            ("cjs-dep.cjs", "module.exports = 41;\n"),
+            ("there.json", "{}"),
         ];
-        let mut o = opts();
-        o.metafile = true;
-        let err = match bundle_module_graph_with("esm-require", "entry.ts", files, &o) {
-            Ok(_) => panic!("an ESM module holding a require must not bundle"),
+        let err = match bundle_module_graph_with("create-require-gone", "entry.ts", files, &opts())
+        {
+            Ok(_) => panic!("a file that is not there must not bundle"),
             Err(err) => err.to_string(),
         };
-        // Both halves matter. The site pins WHICH import was refused — a generic
-        // "could not be resolved" would also match an unrelated failure and the
-        // test would pass while proving nothing. The hint pins WHY: that the
-        // `require` was a local binding, which is the mechanism the exactness
-        // argument rests on.
         assert!(
-            err.contains("require('./cjs-dep.cjs')"),
-            "the refusal must name the require site: {err}"
+            err.contains("require('./gone.cjs')")
+                && !err.contains("there.json")
+                && err.contains("`require` is a local binding"),
+            "the refusal must name the call and the reason: {err}"
         );
+    }
+
+    /// Lay out `files`, run `entry.mjs` under Node, then run its bundle from another
+    /// directory with the sources gone. Both outputs, source first.
+    fn run_source_and_bundle(tag: &str, files: &[(&str, &str)]) -> Option<(String, String)> {
+        host_node_version()?;
+        let dir = fixture_dir(tag);
+        let source = dir.join("source");
+        for (name, body) in files {
+            let path = source.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let run = |script: &Path, bootstrap: Option<PathBuf>| {
+            let mut node = std::process::Command::new("node");
+            node.arg(script).current_dir(&dir);
+            if let Some(bootstrap) = bootstrap {
+                node.env("__NUB_COMPILED_BOOTSTRAP", bootstrap);
+            }
+            let run = node.output().expect("spawn node");
+            assert!(
+                run.status.success(),
+                "{} must run:\n{}",
+                script.display(),
+                String::from_utf8_lossy(&run.stderr)
+            );
+            String::from_utf8(run.stdout).unwrap()
+        };
+        let expected = run(&source.join("entry.mjs"), None);
+        let res = bundle(&source.join("entry.mjs"), &opts())
+            .unwrap_or_else(|err| panic!("{tag} must build: {err:#}"));
+        std::fs::remove_dir_all(&source).unwrap();
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        for file in res
+            .files
+            .iter()
+            .chain(&res.root_support_files)
+            .chain(&res.support_files)
+        {
+            std::fs::write(out.join(&file.name), &file.bytes).unwrap();
+        }
+        let actual = run(
+            &out.join(&res.entry),
+            Some(out.join(nub_core::compile::COMPILE_BOOTSTRAP_NAME)),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Some((expected, actual))
+    }
+
+    #[test]
+    fn a_template_specifier_loads_every_file_it_can_name() {
+        let Some((expected, actual)) = run_source_and_bundle(
+            "template-import",
+            &[
+                (
+                    "entry.mjs",
+                    r#"import dep from "dep";
+                    const load = (name) =>
+                        import(`./locales/${name}.js`).then((m) => m.default, (e) => e.code);
+                    for (const name of ["en", "old/fr", "./en", "xx"]) console.log(await load(name));
+                    const data = (name) => import("./data/" + name + ".json", { with: { type: "json" } });
+                    console.log((await data("a")).default.a);
+                    console.log(dep("one"), dep("two"));"#,
+                ),
+                ("locales/en.js", "export default 'hello';"),
+                ("locales/old/fr.js", "export default 'bonjour';"),
+                ("package.json", r#"{ "type": "module" }"#),
+                ("data/a.json", r#"{ "a": 1 }"#),
+                ("node_modules/dep/package.json", "{}"),
+                (
+                    "node_modules/dep/index.js",
+                    r#"module.exports = (name) => {
+                        try { return require(`./parts/part-${name}.js`); } catch (e) { return e.code; }
+                    };"#,
+                ),
+                ("node_modules/dep/parts/part-one.js", "module.exports = 1;"),
+            ],
+        ) else {
+            return;
+        };
+        assert_eq!(
+            expected, "hello\nbonjour\nhello\nERR_MODULE_NOT_FOUND\n1\n1 MODULE_NOT_FOUND\n",
+            "the fixture itself, under Node"
+        );
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn a_fixed_name_is_followed_through_create_require() {
+        let Some((expected, actual)) = run_source_and_bundle(
+            "create-require",
+            &[
+                (
+                    "entry.mjs",
+                    r#"import { createRequire } from "node:module";
+                    import * as module from "module";
+                    const require = createRequire(import.meta.url);
+                    const load = createRequire(import.meta.url);
+                    const tools = { require };
+                    console.log(require("./package.json").version, load("./a.cjs"), require("dep"));
+                    console.log(createRequire(import.meta.url)("./package.json").version);
+                    console.log(module.createRequire(import.meta.filename)("./a.cjs"));
+                    console.log(tools.require("node:path").sep, require("node:path").sep);
+                    for (const name of ["a", "b"]) {
+                        try { console.log(require(`./parts/${name}.json`)); } catch (e) { console.log(e.code); }
+                    }
+                    { const require = (name) => name; console.log(require("./mine.js")); }
+                    function probe() {
+                        const require = createRequire(import.meta.url)
+                        const dep = require("dep")
+                        try { require("absent") } catch (e) { return [dep, e.code] }
+                    }
+                    console.log(probe());"#,
+                ),
+                ("package.json", r#"{ "version": "1.2.3" }"#),
+                ("a.cjs", "module.exports = 'a';"),
+                ("parts/a.json", r#"{ "part": "a" }"#),
+                (
+                    "node_modules/dep/package.json",
+                    r#"{ "exports": { "require": "./r.cjs", "import": "./i.mjs" } }"#,
+                ),
+                ("node_modules/dep/r.cjs", "module.exports = 'required';"),
+                ("node_modules/dep/i.mjs", "export default 'imported';"),
+            ],
+        ) else {
+            return;
+        };
         assert!(
-            err.contains("`require` is a local binding"),
-            "the refusal must be the local-binding one, not another unresolved import: {err}"
+            expected.contains("1.2.3 a required"),
+            "the fixture itself, under Node: {expected}"
         );
+        assert_eq!(actual, expected);
+    }
+
+    /// What is left of `createRequire` decides how the program starts: see
+    /// [`has_computed_module_access`].
+    #[test]
+    fn a_followed_create_require_leaves_nothing_behind() {
+        for (body, computes) in [
+            (
+                "const require = createRequire(import.meta.url); out(require('./a.json'));",
+                false,
+            ),
+            (
+                "out(createRequire(import.meta.url)('./a.json'), isBuiltin('fs'));",
+                false,
+            ),
+            (
+                "const a = 1, load = createRequire(import.meta.url), b = 2; out(a, b, load('./a.json'));",
+                false,
+            ),
+            (
+                "const require = createRequire(import.meta.url); out(require('./a.json'), require.resolve('x'));",
+                true,
+            ),
+            (
+                "const require = createRequire(import.meta.url); out(require('./a.json'), require('fs'));",
+                true,
+            ),
+            (
+                "const require = createRequire(import.meta.url); out(require('./a.json'), createRequire);",
+                true,
+            ),
+        ] {
+            let entry = format!(
+                "import {{ createRequire, isBuiltin }} from 'node:module';\n\
+                 const out = (...a) => console.log(a);\n{body}"
+            );
+            let files = [("entry.mjs", entry.as_str()), ("a.json", "{}")];
+            let res = bundle_module_graph_with("create-require-left", "entry.mjs", &files, &opts())
+                .unwrap_or_else(|err| panic!("{body} must build: {err:#}"));
+            assert_eq!(res.bootstrap_optional, !computes, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_template_specifier_stays_refused_where_its_files_are_not_known() {
+        for specifier in [
+            "`./${x}.js`",
+            "`./parts/${x}`",
+            "`./parts/${x}.${x}`",
+            "`${x}/a.js`",
+            "`pkg/${x}.js`",
+            "`./parts/${x}.js?v=1`",
+            "`./parts/${x}.node`",
+            "`./none/${x}.js`",
+        ] {
+            let entry = format!("export const load = (x) => import({specifier});");
+            let files = [
+                ("entry.mjs", entry.as_str()),
+                ("parts/a.js", ""),
+                ("parts/a.node", ""),
+            ];
+            let err = bundle_module_graph_with("template-refused", "entry.mjs", &files, &opts())
+                .err()
+                .unwrap_or_else(|| panic!("{specifier} must be refused"));
+            assert!(err.to_string().contains(specifier), "{specifier}: {err}");
+        }
+    }
+
+    /// Neither of these is refused as written, so neither may start failing a build.
+    #[test]
+    fn a_call_that_builds_as_written_still_builds_when_its_files_do_not() {
+        for (tag, body) in [
+            (
+                "template",
+                "module.exports = (x) => require(`./parts/${x}.js`);",
+            ),
+            (
+                "renamed",
+                "const { createRequire } = require('module');\n\
+                 const load = createRequire(__filename);\n\
+                 module.exports = () => load('./parts/broken.js');",
+            ),
+        ] {
+            let files = [("entry.cjs", body), ("parts/broken.js", "not a program")];
+            bundle_module_graph_with(tag, "entry.cjs", &files, &opts())
+                .unwrap_or_else(|err| panic!("{tag} must build: {err:#}"));
+        }
     }
 
     /// The case the module format alone cannot get right, and the reason the kind
@@ -12071,7 +12339,7 @@ const pkg = require("./package.json");
         assert!(msg.contains("1 import could not"), "got: {msg}");
         assert!(msg.contains("UMD factory parameter"), "got: {msg}");
         assert!(msg.contains("createRequire result"), "got: {msg}");
-        assert!(msg.contains("static import"), "got: {msg}");
+        assert!(msg.contains("when the file it names exists"), "got: {msg}");
         assert!(
             !msg.contains("--allow-dynamic-import"),
             "a flag that cannot help this site must not be offered: {msg}"
