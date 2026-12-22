@@ -107,6 +107,7 @@ use materialize::{
     plan_virtual_store, spawn_gvs_prewarm_unless_reset_pending,
 };
 pub(crate) use settings::PeerDependencyRules;
+pub(crate) use settings::declared_overrides;
 pub(crate) use settings::resolve_catalog_prune;
 pub(crate) use settings::resolve_minimum_release_age;
 pub(crate) use settings::{

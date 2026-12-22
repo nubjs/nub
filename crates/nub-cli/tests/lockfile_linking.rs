@@ -1819,7 +1819,7 @@ fn a_required_local_package_is_installed_whatever_its_engines() {
     project.nub(&["install"]);
     assert_eq!(project.load("local"), "local");
     depend(json!({ "local": "file:./local", "leaf": "1.0.0" }));
-    project.nub(&["install"]);
+    project.nub(&["install", "--no-frozen-lockfile"]);
     assert_eq!(project.load("local"), "local", "after an unrelated edit");
     std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
     project.nub(&["install", "--frozen-lockfile"]);

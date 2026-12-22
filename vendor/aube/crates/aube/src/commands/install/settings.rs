@@ -859,6 +859,17 @@ fn merge_string_map_setting(
     }
 }
 
+/// The overrides of the project at the workspace root, from every place that sets
+/// them, `$` references as written.
+pub(crate) fn declared_overrides(
+    ctx: &aube_settings::ResolveCtx<'_>,
+    manifest: &aube_manifest::PackageJson,
+) -> OverrideMap {
+    let mut overrides = manifest.overrides_map();
+    merge_string_map_setting(ctx, "overrides", &mut overrides);
+    overrides
+}
+
 fn deprecated_dollar_override_refs(overrides: &OverrideMap) -> Vec<(&str, &str)> {
     overrides
         .iter()
@@ -1313,8 +1324,7 @@ pub(crate) fn configure_resolver(
             ..Default::default()
         }
     };
-    let mut effective_overrides = manifest.overrides_map();
-    merge_string_map_setting(settings_ctx, "overrides", &mut effective_overrides);
+    let mut effective_overrides = declared_overrides(settings_ctx, manifest);
     for (key, dep) in deprecated_dollar_override_refs(&effective_overrides) {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED,

@@ -3,6 +3,7 @@
 //! The answers are recorded by tests/reference-answers/record.mjs.
 
 use aube_manifest::WorkspaceConfig;
+use aube_workspace::graph::{Linking, Overrides};
 use aube_workspace::{EffectiveFilter, RootSelection, SelectOptions, find_workspace_packages};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -326,10 +327,18 @@ fn run_order(root: &Path, args: &[&str]) -> Vec<String> {
         .entry("default".into())
         .or_insert_with(BTreeMap::new)
         .extend(config.catalog);
+    let linking = Linking {
+        catalogs,
+        overrides: Overrides {
+            rules: aube_util::overrides::compile(&config.overrides),
+            root: root.to_path_buf(),
+            ..Overrides::default()
+        },
+    };
     let options = SelectOptions {
         prefix: root,
         root: RootSelection::AutoExclude,
-        catalogs: &catalogs,
+        linking: &linking,
     };
     let members = find_workspace_packages(root).unwrap();
     aube_workspace::selector::select_workspace_projects(root, &members, &filter, options)

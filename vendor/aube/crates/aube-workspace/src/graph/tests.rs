@@ -2,7 +2,7 @@ use super::*;
 
 /// One graph over `(dir, manifest)` projects under `/ws`, printed as
 /// `project -> dependency` by directory.
-fn edges(projects: &[(&str, &str)], catalogs: &Catalogs, sections: Sections) -> Vec<String> {
+fn edges(projects: &[(&str, &str)], linking: &Linking, sections: Sections) -> Vec<String> {
     let parsed: Vec<(PathBuf, PackageJson)> = projects
         .iter()
         .map(|(dir, manifest)| {
@@ -13,7 +13,7 @@ fn edges(projects: &[(&str, &str)], catalogs: &Catalogs, sections: Sections) -> 
         })
         .collect();
     let borrowed: Vec<_> = parsed.iter().map(|(d, m)| (d.as_path(), m)).collect();
-    let graph = ProjectGraph::new(&borrowed, catalogs, sections);
+    let graph = ProjectGraph::new(&borrowed, linking, sections);
     (0..projects.len())
         .flat_map(|idx| {
             graph
@@ -32,7 +32,7 @@ fn one(spec: &str) -> bool {
         ("ui", r#"{"name":"ui","version":"1.2.3"}"#),
         ("other", r#"{"name":"other","version":"2.0.0"}"#),
     ];
-    !edges(&projects, &Catalogs::default(), Sections::All).is_empty()
+    !edges(&projects, &Linking::default(), Sections::All).is_empty()
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn an_edge_goes_to_what_the_spec_names_rather_than_to_its_key() {
         ("other", r#"{"name":"other"}"#),
     ];
     assert_eq!(
-        edges(&projects, &Catalogs::default(), Sections::All),
+        edges(&projects, &Linking::default(), Sections::All),
         ["app -> ui", "app -> other"]
     );
 }
@@ -111,7 +111,7 @@ fn every_section_counts_and_production_leaves_out_dev() {
             r#"{"name":"self","devDependencies":{"self":"link:."}}"#,
         ),
     ];
-    let none = Catalogs::default();
+    let none = Linking::default();
     assert_eq!(
         edges(&projects, &none, Sections::All),
         [
@@ -140,11 +140,72 @@ fn a_catalog_entry_stands_in_for_the_spec() {
         ("kit", r#"{"name":"kit","version":"1.0.0"}"#),
     ];
     let catalog = |name: &str, spec: &str| (name.to_string(), spec.to_string());
-    let catalogs = Catalogs::from([
-        ("default".into(), BTreeMap::from([catalog("ui", "^1.0.0")])),
-        ("next".into(), BTreeMap::from([catalog("kit", "^2.0.0")])),
-    ]);
-    assert_eq!(edges(&projects, &catalogs, Sections::All), ["app -> ui"]);
+    let linking = Linking {
+        catalogs: Catalogs::from([
+            ("default".into(), BTreeMap::from([catalog("ui", "^1.0.0")])),
+            ("next".into(), BTreeMap::from([catalog("kit", "^2.0.0")])),
+        ]),
+        ..Linking::default()
+    };
+    assert_eq!(edges(&projects, &linking, Sections::All), ["app -> ui"]);
+}
+
+/// The install links what an override names, so the graph does too.
+#[test]
+fn an_override_stands_in_for_the_spec() {
+    let projects = [
+        ("", r#"{"name":"root","version":"1.0.0"}"#),
+        (
+            "packages/app",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"ui":"latest","root":"latest"}}"#,
+        ),
+        (
+            "packages/docs",
+            r#"{"name":"docs","version":"1.0.0","dependencies":{"ui":"^1.0.0"}}"#,
+        ),
+        ("packages/ui", r#"{"name":"ui","version":"1.0.0"}"#),
+    ];
+    let under = |overrides: &[(&str, &str)]| {
+        let overrides = overrides
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        let linking = Linking {
+            catalogs: Catalogs::from([(
+                "default".into(),
+                BTreeMap::from([("ui".to_string(), "workspace:*".to_string())]),
+            )]),
+            overrides: Overrides {
+                rules: aube_util::overrides::compile(&overrides),
+                root: "/ws".into(),
+                ..Overrides::default()
+            },
+        };
+        edges(&projects, &linking, Sections::All)
+    };
+    let (app, docs) = (
+        "packages/app -> packages/ui",
+        "packages/docs -> packages/ui",
+    );
+    assert_eq!(under(&[]), [docs]);
+    for value in [
+        "workspace:*",
+        "link:packages/ui",
+        "file:./packages/ui",
+        "catalog:",
+    ] {
+        assert_eq!(under(&[("ui", value)]), [app, docs], "{value}");
+    }
+    assert_eq!(
+        under(&[("root", "workspace:*")]),
+        ["packages/app -> ", docs]
+    );
+    for value in ["-", "2.0.0", "npm:other@1.0.0"] {
+        assert_eq!(under(&[("ui", value)]), [""; 0], "{value}");
+    }
+    assert_eq!(under(&[("app>ui", "workspace:*")]), [app, docs]);
+    assert_eq!(under(&[("app@2>ui", "workspace:*")]), [docs]);
+    assert_eq!(under(&[("ui@^1.0.0", "2.0.0")]), [""; 0]);
 }
 
 #[test]
@@ -159,7 +220,7 @@ fn the_highest_matching_version_wins_among_projects_of_one_name() {
         ("ui-1.9", r#"{"name":"ui","version":"1.9.0"}"#),
     ];
     assert_eq!(
-        edges(&projects, &Catalogs::default(), Sections::All),
+        edges(&projects, &Linking::default(), Sections::All),
         ["app -> ui-1.9"]
     );
 }
@@ -214,7 +275,7 @@ fn order_reaches_through_projects_outside_the_selection() {
             (Path::new("/ws/mid"), &mid),
             (Path::new("/ws/base"), &base),
         ],
-        &Catalogs::default(),
+        &Linking::default(),
         Sections::All,
     );
     assert_eq!(

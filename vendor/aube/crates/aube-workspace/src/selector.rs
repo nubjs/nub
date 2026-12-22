@@ -22,7 +22,7 @@ mod project_selector;
 
 pub use project_selector::{DependencyTraversal, ProjectSelector, parse_project_selector};
 
-use crate::graph::{Catalogs, ProjectGraph, Sections, lexical_normalize, waves};
+use crate::graph::{Linking, ProjectGraph, Sections, lexical_normalize, waves};
 use crate::path_glob::DirGlob;
 use aube_manifest::PackageJson;
 use std::cell::OnceCell;
@@ -97,8 +97,7 @@ pub struct SelectOptions<'a> {
     /// one the command runs in.
     pub prefix: &'a Path,
     pub root: RootSelection,
-    /// What a `catalog:` dependency on a sibling resolves through.
-    pub catalogs: &'a Catalogs,
+    pub linking: &'a Linking,
 }
 
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
@@ -181,7 +180,7 @@ impl Selection {
 /// A workspace's projects with their graphs, each built when first asked for.
 struct Projects {
     list: Vec<SelectedPackage>,
-    catalogs: Catalogs,
+    linking: Linking,
     all: OnceCell<ProjectGraph>,
     production: OnceCell<ProjectGraph>,
 }
@@ -192,7 +191,7 @@ impl Projects {
             Sections::All => &self.all,
             Sections::Production => &self.production,
         };
-        graph.get_or_init(|| ProjectGraph::new(&manifests(&self.list), &self.catalogs, sections))
+        graph.get_or_init(|| ProjectGraph::new(&manifests(&self.list), &self.linking, sections))
     }
 }
 
@@ -216,7 +215,7 @@ pub fn select_workspace_projects(
     let root_idx = index_root(workspace_root, &mut list)?;
     let projects = Projects {
         list,
-        catalogs: opts.catalogs.clone(),
+        linking: opts.linking.clone(),
         all: OnceCell::new(),
         production: OnceCell::new(),
     };
@@ -689,7 +688,7 @@ mod tests {
             SelectOptions {
                 prefix: root,
                 root: mode,
-                catalogs: &Catalogs::default(),
+                linking: &Linking::default(),
             },
         )
         .unwrap()

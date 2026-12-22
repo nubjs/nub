@@ -129,6 +129,13 @@ const graph = {
     yaml: "linkWorkspacePackages: true\ncatalogs:\n  next:\n    ui: ^2.0.0\n",
     args: ["--filter", "app..."],
   },
+  // An override stands in for the spec.
+  ...Object.fromEntries(
+    [
+      ["latest", "ui: workspace:*"], ["^2.0.0", "ui: workspace:*"], ["workspace:*", "ui: 9.0.0"], ["workspace:*", "ui: '-'"],
+      ["latest", "app>ui: workspace:*"], ["latest", "other>ui: workspace:*"], ["latest", "ui: link:ui"],
+    ].map(([spec, rule]) => [`"ui": "${spec}" where overrides say ${rule}`, linked(spec, `overrides:\n  ${rule}\n`)]),
+  ),
   "workspace:^1.0.0 on a sibling with no version": {
     projects: { app: dep("workspace:^1.0.0"), ui: { version: null } },
     args: ["--filter", "app..."],

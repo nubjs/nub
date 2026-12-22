@@ -103,7 +103,7 @@ pub(super) fn discover_workspace_plan(
                 .filter(|(importer, _)| aube_linker::is_physical_importer(importer))
                 .cloned()
                 .collect(),
-            &crate::commands::discover_catalogs(cwd)?,
+            &crate::commands::workspace_linking(cwd, Path::new("."))?,
         )
     } else {
         vec![(".".to_string(), root_manifest.clone())]
@@ -686,7 +686,7 @@ fn member_config_mismatch(
 /// it depends on.
 pub(crate) fn order_lifecycle_manifests(
     manifests: Vec<(String, aube_manifest::PackageJson)>,
-    catalogs: &aube_workspace::graph::Catalogs,
+    linking: &aube_workspace::graph::Linking,
 ) -> Vec<(String, aube_manifest::PackageJson)> {
     let projects: Vec<_> = manifests
         .iter()
@@ -694,7 +694,7 @@ pub(crate) fn order_lifecycle_manifests(
         .collect();
     let graph = aube_workspace::graph::ProjectGraph::new(
         &projects,
-        catalogs,
+        linking,
         aube_workspace::graph::Sections::All,
     );
     let order = aube_workspace::graph::waves(

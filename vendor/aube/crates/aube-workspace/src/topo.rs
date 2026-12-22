@@ -1,12 +1,12 @@
 //! The order `aube run -r` and `aube exec -r` run a list of packages in, over
 //! the edges between the listed ones (see [`crate::graph`]).
 
-use crate::graph::{Catalogs, ProjectGraph, Sections, components, waves};
+use crate::graph::{Linking, ProjectGraph, Sections, components, waves};
 use crate::selector::{SelectedPackage, manifests};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn dependencies(packages: &[SelectedPackage]) -> BTreeMap<usize, BTreeSet<usize>> {
-    let graph = ProjectGraph::new(&manifests(packages), &Catalogs::default(), Sections::All);
+    let graph = ProjectGraph::new(&manifests(packages), &Linking::default(), Sections::All);
     (0..packages.len())
         .map(|idx| (idx, graph.dependencies(idx).clone()))
         .collect()

@@ -14,6 +14,7 @@
 //! rule.
 
 use aube_manifest::PackageJson;
+use aube_util::overrides::{OverrideRule, OverrideSelection};
 use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, range_binds_member, split_name_spec};
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -21,6 +22,35 @@ use std::path::{Component, Path, PathBuf};
 
 /// Catalog name (`default` for the unnamed one) → package → spec.
 pub type Catalogs = BTreeMap<String, BTreeMap<String, String>>;
+
+/// How an install links the projects of a workspace to each other.
+#[derive(Clone, Debug, Default)]
+pub struct Linking {
+    /// What a `catalog:` dependency on a sibling resolves through.
+    pub catalogs: Catalogs,
+    pub overrides: Overrides,
+}
+
+/// What an install replaces the spec of a dependency with. `ui: workspace:*`
+/// makes every project that asks for `ui` depend on the sibling, whatever it
+/// asks for.
+#[derive(Clone, Debug)]
+pub struct Overrides {
+    pub rules: Vec<OverrideRule>,
+    pub selection: OverrideSelection,
+    /// The workspace root, where a relative `link:` or `file:` value starts.
+    pub root: PathBuf,
+}
+
+impl Default for Overrides {
+    fn default() -> Self {
+        Overrides {
+            rules: Vec::new(),
+            selection: OverrideSelection::CURRENT,
+            root: PathBuf::new(),
+        }
+    }
+}
 
 /// The dependency sections a graph follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,15 +72,11 @@ struct Siblings<'a> {
     projects: &'a [(&'a Path, &'a PackageJson)],
     by_name: HashMap<&'a str, Vec<usize>>,
     by_dir: HashMap<PathBuf, usize>,
-    catalogs: &'a Catalogs,
+    linking: &'a Linking,
 }
 
 impl ProjectGraph {
-    pub fn new(
-        projects: &[(&Path, &PackageJson)],
-        catalogs: &Catalogs,
-        sections: Sections,
-    ) -> Self {
+    pub fn new(projects: &[(&Path, &PackageJson)], linking: &Linking, sections: Sections) -> Self {
         let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
         for (idx, (_, manifest)) in projects.iter().enumerate() {
             if let Some(name) = &manifest.name {
@@ -65,14 +91,14 @@ impl ProjectGraph {
                 .enumerate()
                 .map(|(idx, (dir, _))| (lexical_normalize(dir), idx))
                 .collect(),
-            catalogs,
+            linking,
         };
         let dependencies = projects
             .iter()
             .map(|(dir, manifest)| {
                 declared(manifest, sections)
                     .into_iter()
-                    .filter_map(|(name, spec)| siblings.resolve(dir, name, spec))
+                    .filter_map(|(name, spec)| siblings.resolve(dir, manifest, name, spec))
                     .collect()
             })
             .collect();
@@ -139,19 +165,61 @@ fn declared(manifest: &PackageJson, sections: Sections) -> BTreeMap<&str, &str> 
 }
 
 impl Siblings<'_> {
-    /// The project a dependency declared in `dir` resolves to.
-    fn resolve(&self, dir: &Path, name: &str, spec: &str) -> Option<usize> {
-        let spec = match spec.strip_prefix("catalog:") {
-            Some(catalog) => {
-                let catalog = if catalog.is_empty() {
-                    "default"
-                } else {
-                    catalog
-                };
-                self.catalogs.get(catalog)?.get(name)?
+    /// The project a dependency that `manifest`, in `dir`, declares resolves to.
+    fn resolve(&self, dir: &Path, manifest: &PackageJson, name: &str, spec: &str) -> Option<usize> {
+        let from_catalog = self.from_catalog(name, spec);
+        match self.overridden(dir, manifest, name, spec, from_catalog.unwrap_or(spec)) {
+            Some("-") => None,
+            Some(value) => {
+                let root = &self.linking.overrides.root;
+                self.target(root, name, self.from_catalog(name, value)?)
             }
-            None => spec,
+            None => self.target(dir, name, from_catalog?),
+        }
+    }
+
+    /// The value an override gives the dependency, whose range is `range`.
+    fn overridden(
+        &self,
+        dir: &Path,
+        manifest: &PackageJson,
+        name: &str,
+        spec: &str,
+        range: &str,
+    ) -> Option<&str> {
+        let Overrides {
+            rules,
+            selection,
+            root,
+        } = &self.linking.overrides;
+        if rules.is_empty() {
+            return None;
+        }
+        // To npm the root project is no parent in a `parent>child` selector.
+        let parent = (*selection != OverrideSelection::NPM || dir != root)
+            .then(|| {
+                let version = manifest.version.clone().unwrap_or_default();
+                Some((manifest.name.clone()?, version))
+            })
+            .flatten();
+        selection.pick(rules, name, spec, range, parent.as_slice())
+    }
+
+    /// `spec`, or the catalog entry it refers to.
+    fn from_catalog<'s>(&'s self, name: &str, spec: &'s str) -> Option<&'s str> {
+        let Some(catalog) = spec.strip_prefix("catalog:") else {
+            return Some(spec);
         };
+        let catalog = if catalog.is_empty() {
+            "default"
+        } else {
+            catalog
+        };
+        Some(self.linking.catalogs.get(catalog)?.get(name)?)
+    }
+
+    /// The project a spec for `name` stands for, a relative path starting at `dir`.
+    fn target(&self, dir: &Path, name: &str, spec: &str) -> Option<usize> {
         match parse_workspace_spec(spec) {
             Some(WorkspaceSpec::Alias { name, range }) => self.named(name, range, true),
             Some(WorkspaceSpec::Path(path)) => self.at(dir, path),
