@@ -39,6 +39,7 @@ pub use phantom_hook::set_extract_hook;
 pub(crate) use tarball::normalize_tar_entry_path;
 pub(crate) use tarball::{
     CappedReader, MAX_TARBALL_DECOMPRESSED_BYTES, MAX_TARBALL_ENTRIES, MAX_TARBALL_ENTRY_BYTES,
+    archive_has_links,
 };
 pub use tarball::{
     directory_content_fingerprint, directory_fingerprints, directory_metadata_fingerprint,

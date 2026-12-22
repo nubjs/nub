@@ -2118,24 +2118,43 @@ fn a_hosted_git_dep_prepare_reads_through_a_tracked_link() {
         ],
         &[("build/shared", "../src/shared"), ("home", "/etc")],
     );
-    let (proxy, _) = serve_through_proxy(tarball);
+    let (proxy, requests) = serve_through_proxy(tarball);
     sbx.write_manifest(&format!(
         r#"{{ "name": "consumer", "version": "0.0.0",
              "dependencies": {{ "demo": "http://codeload.github.com/acme/demo/tar.gz/{sha}" }},
              "pnpm": {{ "allowBuilds": {{ "demo@git+https://github.com/acme/demo.git": true }} }} }}"#
     ));
-    install_through_proxy(&sbx, proxy).assert().success();
     let installed = sbx.project.join("node_modules/demo");
-    assert_eq!(
-        fs::read_to_string(installed.join("dist/index.js")).unwrap(),
-        "module.exports = 7;\n"
-    );
-    for link in ["build/shared", "home"] {
-        assert!(
-            fs::symlink_metadata(installed.join(link)).is_err(),
-            "{link}"
+    let is_built_without_links = |when: &str| {
+        assert_eq!(
+            fs::read_to_string(installed.join("dist/index.js")).unwrap(),
+            "module.exports = 7;\n",
+            "{when}"
         );
-    }
+        for link in ["build/shared", "home"] {
+            assert!(
+                fs::symlink_metadata(installed.join(link)).is_err(),
+                "{link} {when}"
+            );
+        }
+    };
+    install_through_proxy(&sbx, proxy).assert().success();
+    is_built_without_links("on the first install");
+
+    // A CI runner restores the store and nothing else.
+    fs::remove_dir_all(sbx.project.join("node_modules")).unwrap();
+    fs::remove_dir_all(&sbx.cache).unwrap();
+    requests.lock().unwrap().clear();
+    install_through_proxy(&sbx, proxy)
+        .arg("--frozen-lockfile")
+        .assert()
+        .success();
+    is_built_without_links("from the store alone");
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "the store has the archive: {:?}",
+        requests.lock().unwrap()
+    );
 }
 
 /// A member's lockfile records a `file:` dep relative to the member, which

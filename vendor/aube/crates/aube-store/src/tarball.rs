@@ -598,6 +598,18 @@ pub fn is_package_file<R: std::io::Read>(entry: &tar::Entry<'_, R>) -> bool {
     false
 }
 
+/// Whether an archive that was imported holds a symlink.
+pub(crate) fn archive_has_links(archive: &[u8]) -> Result<bool, Error> {
+    let tar_error = |e: std::io::Error| Error::Tar(e.to_string());
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    for entry in archive.entries().map_err(tar_error)? {
+        if entry.map_err(tar_error)?.header().entry_type().is_symlink() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Strip the wrapper directory from `raw` and return a safe POSIX-style
 /// index key, or refuse the entry outright.
 ///
