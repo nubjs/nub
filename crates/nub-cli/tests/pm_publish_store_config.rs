@@ -148,6 +148,84 @@ fn pack_writes_the_tarball_and_reports_it_as_json() {
     );
 }
 
+/// The tarball is written all the same, as npm does, so the warning is all that
+/// tells a broken package from a fresh clone apart.
+#[test]
+fn packing_without_the_bundled_dependencies_installed_warns() {
+    let ctx = Ctx::new(
+        "pack-bundle",
+        r#"{"name":"pmfam-bundle","version":"1.0.0","dependencies":{"here":"1","gone":"1"},"optionalDependencies":{"opt":"1"},"bundleDependencies":["here","gone","opt"]}"#,
+    );
+    let here = ctx.project.join("node_modules/here");
+    std::fs::create_dir_all(&here).unwrap();
+    std::fs::write(
+        here.join("package.json"),
+        r#"{"name":"here","version":"1.0.0","dependencies":{"nested":"1"}}"#,
+    )
+    .unwrap();
+
+    let publish = ["publish", "--dry-run", "--no-git-checks", "--json"];
+    for args in [&["pack", "--json"][..], &publish] {
+        let (stdout, stderr, code) = ctx.run(args);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert!(
+            stderr.contains("not installed, so the tarball lacks them: gone. Run `nub install`"),
+            "{args:?} must name what is missing: {stderr}"
+        );
+        assert_eq!(stderr.matches("tarball lacks").count(), 1, "{stderr}");
+        serde_json::from_str::<serde_json::Value>(&stdout)
+            .unwrap_or_else(|e| panic!("{args:?} stdout must stay JSON ({e}): {stdout}"));
+    }
+}
+
+/// An install copies an injected workspace member into the virtual store, by the
+/// manifest it is developed with. The tarball gets the same member either way.
+#[test]
+fn an_injected_workspace_member_is_bundled_like_a_linked_one() {
+    let packed = |injected: bool| {
+        let (ctx, app) = workspace("pack-injected");
+        let app_manifest = format!(
+            r#"{{"name":"app","version":"1.0.0","dependencies":{{"ui":"workspace:*"}},"bundleDependencies":["ui"],"dependenciesMeta":{{"ui":{{"injected":{injected}}}}}}}"#
+        );
+        for (path, contents) in [
+            ("app/package.json", app_manifest.as_str()),
+            (
+                "ui/package.json",
+                r#"{"name":"ui","version":"1.2.0","main":"src/index.js","files":["*.md"],"dependencies":{"leaf":"workspace:^"},"publishConfig":{"main":"dist/index.js"}}"#,
+            ),
+            ("ui/src/index.js", ""),
+            ("ui/dist/index.js", ""),
+            ("leaf/package.json", r#"{"name":"leaf","version":"3.1.0"}"#),
+        ] {
+            let path = ctx.project.join("packages").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let (stdout, stderr, code) = ctx.run(&["install"]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        let installed = app.join("node_modules/ui").canonicalize().unwrap();
+        let source = ctx.project.join("packages/ui").canonicalize().unwrap();
+        assert_eq!(installed != source, injected, "{}", installed.display());
+
+        let (stdout, stderr, code) = ctx.run_in(&app, &["pack", "--json"]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let files = json[0]["files"].as_array().expect("the packed files");
+        files
+            .iter()
+            .map(|file| file["path"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        "node_modules/leaf/package.json",
+        "node_modules/ui/dist/index.js",
+        "node_modules/ui/package.json",
+        "package.json",
+    ];
+    assert_eq!(packed(false), expected);
+    assert_eq!(packed(true), expected);
+}
+
 /// `nub publish --dry-run` runs the full pre-publish chain (archive build
 /// included) without any network and exits 0; nothing is uploaded, no
 /// tarball is left behind.
@@ -1153,6 +1231,19 @@ fn pkg_and_set_script_edit_the_manifest_in_place() {
     assert_eq!(code, 0);
     let (stdout, _, code) = ctx.run(&["pkg", "get", "scripts.test"]);
     assert_eq!((stdout.trim(), code), ("vitest", 0));
+
+    // An option after the fields is an option, not one more field.
+    let (_, stderr, code) = ctx.run(&["pkg", "set", "private=true", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let (stdout, _, _) = ctx.run(&["pkg", "get", "private"]);
+    assert_eq!(stdout.trim(), "true");
+    let (stdout, _, _) = ctx.run(&["pkg", "get", "name", "--json"]);
+    assert_eq!(stdout.trim(), "\"pmfam-fixture\"");
+    let sub = ctx.project.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("package.json"), r#"{"name":"inner"}"#).unwrap();
+    let (stdout, _, _) = ctx.run(&["pkg", "get", "name", "-C", "sub"]);
+    assert_eq!(stdout.trim(), "inner");
 
     // set-script is the scripts-map sugar.
     let (_, _, code) = ctx.run(&["set-script", "build", "tsc", "-p", "."]);

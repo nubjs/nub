@@ -28,7 +28,6 @@ pub struct PkgArgs {
 
     /// Arguments for the subcommand: keys for `get`/`delete`, `key=value`
     /// pairs for `set`, none for `fix`.
-    #[usage(arg, double_dash = "automatic")]
     pub args: Vec<String>,
 
     /// For `set`, parse each value as JSON. For `get` of a single key,

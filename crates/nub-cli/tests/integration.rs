@@ -6360,11 +6360,18 @@ fn npm_config_reporter_silent_suppresses_run_preamble() {
         .current_dir(&dir)
         .output()
         .expect("spawn nub");
+    let explicit = Command::new(nub_binary())
+        .args(["run", "--reporter=append-only", "a"])
+        .env("npm_config_reporter", "silent")
+        .current_dir(&dir)
+        .output()
+        .expect("spawn nub");
     let _ = std::fs::remove_dir_all(&dir);
 
     let silent_err = String::from_utf8_lossy(&silent.stderr);
     let loud_err = String::from_utf8_lossy(&loud.stderr);
     let loglevel_err = String::from_utf8_lossy(&loglevel.stderr);
+    let explicit_err = String::from_utf8_lossy(&explicit.stderr);
 
     // The script still runs in every case (the var only gates the preamble).
     assert!(String::from_utf8_lossy(&silent.stdout).contains("RAN_A"));
@@ -6380,6 +6387,10 @@ fn npm_config_reporter_silent_suppresses_run_preamble() {
     assert!(
         loglevel_err.contains("$ echo"),
         "npm_config_loglevel=silent must NOT suppress the preamble (pnpm parity); stderr: {loglevel_err:?}"
+    );
+    assert!(
+        explicit_err.contains("$ echo"),
+        "--reporter overrides npm_config_reporter; stderr: {explicit_err:?}"
     );
 }
 
@@ -7565,6 +7576,19 @@ fn typeless_package_ts_with_esm_syntax_loads_as_esm() {
     assert!(
         stdout.contains("typeof require=undefined"),
         "no CJS require in ESM: {stdout}"
+    );
+}
+
+#[test]
+fn typeless_package_ts_with_only_a_type_import_and_await_loads_as_esm() {
+    // Node drops the `import type` and then finds a top-level `await`, which CommonJS
+    // can't express. Nub took the erased import as its answer and compiled the file as
+    // CommonJS, which failed on the `await`.
+    let (stdout, stderr, code) = run_nub("module-format", "notype/await.ts");
+    assert_eq!(code, 0, "a top-level await makes the file ESM: {stderr}");
+    assert!(
+        stdout.contains("value=7 typeof require=undefined"),
+        "detected as ESM: {stdout}"
     );
 }
 
@@ -10617,6 +10641,24 @@ fn single_package_run_echoes_command_to_stderr_unless_silent() {
         "the script must still run under --silent"
     );
 
+    // Ahead of the command a switch takes a value too, and the last one decides.
+    for (switches, silent) in [
+        (&["--silent=false"][..], false),
+        (&["-s", "--silent=false"], false),
+        (&["--silent=false", "-s=true"], true),
+        (&["--reporter=silent"], true),
+    ] {
+        let out = Command::new(nub_binary())
+            .args(switches)
+            .args(["run", "greet"])
+            .current_dir(&fixture)
+            .output()
+            .expect("failed to spawn nub");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{switches:?}: {stderr}");
+        assert_eq!(!stderr.contains("$ echo"), silent, "{switches:?}: {stderr}");
+    }
+
     // #146: forwarded CLI args appear in the echoed preamble, spliced + escaped
     // exactly as executed, so the displayed command matches the effective one. A
     // metachar arg is shell-quoted in the echo (and reaches the script as one
@@ -12007,8 +12049,7 @@ fn run_resume_from_keeps_co_wave_peers_on_a_diamond() {
 /// pnpm's `--workspace-root`). It desugars to a name filter. The load-bearing
 /// part is the value-consuming coupling: `--workspace @mono/utils build` must
 /// bind `@mono/utils` as the member and `build` as the script — NOT mis-bind
-/// `@mono/utils` as the script name (which the positional-split would do if the
-/// flag were missing from `value_consuming_flags`).
+/// `@mono/utils` as the script name.
 #[test]
 fn run_workspace_selects_member_and_does_not_steal_the_script_positional() {
     let (stdout, stderr, code) = run_in("monorepo-deps", &["--workspace", "@mono/utils", "build"]);

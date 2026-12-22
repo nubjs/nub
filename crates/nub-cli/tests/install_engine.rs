@@ -491,6 +491,43 @@ fn pre_verb_output_flags_reach_install_not_node() {
     }
 }
 
+/// pnpm takes its four reporters on either side of any command. `install` refuses
+/// `ndjson`, since it has no JSON to write.
+#[test]
+fn a_reporter_means_the_same_on_either_side_of_a_command() {
+    let dir = pm_tmpdir("reporter-sides");
+    let manifest = r#"{"name":"q","version":"1.0.0","scripts":{"hi":"echo hi"}}"#;
+    std::fs::write(dir.join("package.json"), manifest).unwrap();
+    for reporter in ["default", "append-only", "silent", "ndjson"] {
+        let option = &*format!("--reporter={reporter}");
+        for line in [[option, "run", "hi"], ["run", option, "hi"]] {
+            let (stdout, stderr, code) = run_install(&dir, &line);
+            assert_eq!(code, 0, "nub {line:?}: {stderr}");
+            assert!(stdout.contains("hi"), "nub {line:?}: {stdout}");
+        }
+        for line in [[option, "install"], ["install", option]] {
+            let (_, stderr, code) = run_install(&dir, &line);
+            let json = reporter == "ndjson";
+            assert_eq!(code, if json { 2 } else { 0 }, "nub {line:?}: {stderr}");
+            assert_eq!(
+                stderr.contains("only command that writes"),
+                json,
+                "{stderr}"
+            );
+        }
+    }
+    // A command without the option reads the same list.
+    for (line, want) in [
+        (["--reporter=append-only", "list"], 0),
+        (["--reporter=ndjson", "list"], 2),
+        (["--reporter=other", "list"], 2),
+        (["--loglevel=other", "list"], 2),
+    ] {
+        let (_, stderr, code) = run_install(&dir, &line);
+        assert_eq!(code, want, "nub {line:?}: {stderr}");
+    }
+}
+
 /// Precedence (non-network): a per-verb `--reporter` overrides a PRE-verb
 /// `--silent`. `--silent` folds into the same `--reporter=silent` process
 /// default as a pre-verb `--reporter`, so the "per-verb always wins" invariant
