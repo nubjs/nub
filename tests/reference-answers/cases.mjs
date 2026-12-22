@@ -160,6 +160,7 @@ const graph = {
     args: ["--filter", "a", "--filter", "c"],
   },
   "a project that depends on itself": { projects: { a: on("a", "b"), b: {} }, args: ["-r"] },
+  "the dependencies of a project that depends on itself": { projects: { a: on("a", "b"), b: {} }, args: ["--filter", "a^..."] },
   "a cycle of two": { projects: { a: on("b"), b: on("a") }, args: ["-r"] },
   "a cycle in the middle": { projects: { a: on("b"), b: on("c"), c: on("b", "d"), d: {} }, args: ["-r"] },
   "a cycle in the middle, ignored": {

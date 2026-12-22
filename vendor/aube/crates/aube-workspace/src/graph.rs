@@ -31,7 +31,8 @@ pub enum Sections {
 }
 
 /// `dependencies(i)` are the projects project `i` depends on, by position in
-/// the list the graph was built from. A project is never its own dependency.
+/// the list the graph was built from. A project that depends on itself is in its
+/// own, as in pnpm, so that `a^...` selects it.
 #[derive(Clone, Debug)]
 pub struct ProjectGraph {
     dependencies: Vec<BTreeSet<usize>>,
@@ -68,12 +69,10 @@ impl ProjectGraph {
         };
         let dependencies = projects
             .iter()
-            .enumerate()
-            .map(|(idx, (dir, manifest))| {
+            .map(|(dir, manifest)| {
                 declared(manifest, sections)
                     .into_iter()
                     .filter_map(|(name, spec)| siblings.resolve(dir, name, spec))
-                    .filter(|&dependency| dependency != idx)
                     .collect()
             })
             .collect();

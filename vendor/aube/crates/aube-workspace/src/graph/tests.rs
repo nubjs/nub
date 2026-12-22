@@ -114,7 +114,14 @@ fn every_section_counts_and_production_leaves_out_dev() {
     let none = Catalogs::default();
     assert_eq!(
         edges(&projects, &none, Sections::All),
-        ["app -> a", "app -> b", "app -> c", "app -> d", "app -> e"]
+        [
+            "app -> a",
+            "app -> b",
+            "app -> c",
+            "app -> d",
+            "app -> e",
+            "self -> self"
+        ]
     );
     assert_eq!(
         edges(&projects, &none, Sections::Production),
