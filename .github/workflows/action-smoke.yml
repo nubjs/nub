@@ -428,9 +428,10 @@ jobs:
           set -euo pipefail
           rm -rf seen.txt node_modules
           nub ver.cjs file; nub run ver; nub install
-          npm_node="$(npm version --json | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).node.split(".")[0]')"
-          got="$(tr '\n' ' ' < seen.txt)npm $npm_node node $(node -p 'process.versions.node.split(".")[0]')"
-          want="file $1 run $1 install $1 npm $1 node $1"
+          # The pinned npm, which only the shim runs: every Node brings an npm of its own.
+          npm="$(npm version --json | node -p 'const v = JSON.parse(require("fs").readFileSync(0,"utf8")); v.npm + " on " + v.node.split(".")[0]')"
+          got="$(tr '\n' ' ' < seen.txt)npm $npm node $(node -p 'process.versions.node.split(".")[0]')"
+          want="file $1 run $1 install $1 npm 10.9.2 on $1 node $1"
           [ "$got" = "$want" ] || { echo "::error::ran on '$got', expected '$want'"; exit 1; }
           echo "$got"
           SH
