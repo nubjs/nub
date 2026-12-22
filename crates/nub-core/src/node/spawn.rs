@@ -1173,6 +1173,8 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     #[cfg(unix)]
     if config.hands_over && !sets_up {
         use std::os::unix::process::CommandExt;
+        #[cfg(feature = "embed-runtime")]
+        super::runtime_cache::keep_across_exec();
         // Returns only on failure.
         let error = cmd.exec();
         return Err(error).with_context(|| format!("failed to run {}", config.node.path));
