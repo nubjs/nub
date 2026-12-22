@@ -948,7 +948,8 @@ fn classic_token(text: &str) -> String {
 
 /// A lookup yarn makes, and the key of the package the lockfile has for it.
 struct Request {
-    /// The key of the package whose entry asks, `None` where a project's manifest does.
+    /// The key of the package whose entry asks, `None` where the manifest of a project or
+    /// of a linked or copied folder does.
     asker: Option<String>,
     name: String,
     range: String,
@@ -1023,6 +1024,19 @@ fn classic_edges<'a>(
         .collect()
 }
 
+/// Whether yarn takes `pkg` from its entry. That of a folder has no archive to name.
+fn resolved_by_entry(pkg: &LockedPackage) -> bool {
+    !matches!(
+        pkg.local_source,
+        Some(
+            LocalSource::Directory(_)
+                | LocalSource::Link(_)
+                | LocalSource::Portal(_)
+                | LocalSource::Exec(_)
+        )
+    )
+}
+
 /// The `resolved` value of the entry that answers `range` with `pkg`. One git source can
 /// have two, since the spelling of `range` decides where yarn fetches it from.
 fn classic_resolved(
@@ -1038,6 +1052,14 @@ fn classic_resolved(
             Some(git) if range != archive.url => git,
             _ => return Ok(Some(archive.url.clone())),
         },
+        Some(archive @ LocalSource::Tarball(_)) => {
+            return Ok(Some(
+                match super::is_path(range) || range.starts_with('.') {
+                    true => range.to_string(),
+                    false => archive.specifier(),
+                },
+            ));
+        }
         Some(_) => return Ok(None),
     };
     if is_git_range(range) {
@@ -1124,8 +1146,10 @@ pub fn write_classic(
         answered.insert(pattern.clone(), key.clone());
         if walked.insert(key.clone()) {
             let edges = classic_edges(pkg, &canonical, root).into_iter();
+            // yarn reads a folder's own manifest again, not its entry.
+            let asker = resolved_by_entry(pkg).then(|| key.clone());
             requests.extend(edges.map(|(name, (range, to))| Request {
-                asker: Some(key.clone()),
+                asker: asker.clone(),
                 name: name.to_string(),
                 range,
                 key: to,
@@ -1167,7 +1191,7 @@ pub fn write_classic(
             field(&mut out, "resolved", resolved);
         }
         let from_archive = match &pkg.local_source {
-            None => true,
+            None | Some(LocalSource::Tarball(_)) => true,
             Some(LocalSource::RemoteTarball(archive)) => resolved.as_ref() == Some(&archive.url),
             Some(_) => false,
         };

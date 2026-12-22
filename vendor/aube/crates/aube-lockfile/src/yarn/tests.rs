@@ -3968,7 +3968,7 @@ fn test_write_classic_lists_what_yarn_looks_up() {
                 ("leaf".to_string(), "1.1.0".to_string()),
                 ("repo".to_string(), repo_edge("2")),
             ]),
-            declared_dependencies: declared,
+            declared_dependencies: declared.clone(),
             ..locked("second", "1.0.0")
         },
         locked("leaf", "1.0.0"),
@@ -3979,6 +3979,18 @@ fn test_write_classic_lists_what_yarn_looks_up() {
             local_source: Some(archive),
             ..locked("archive", url)
         },
+        LockedPackage {
+            local_source: Some(LocalSource::Tarball("vendor/local.tgz".into())),
+            integrity: Some("sha512-local".to_string()),
+            ..locked("local", "1.0.0")
+        },
+        // yarn reads its `package.json`, so no entry can ask for the other version.
+        LockedPackage {
+            local_source: Some(LocalSource::Directory("vendor/folder".into())),
+            dependencies: BTreeMap::from([("leaf".to_string(), "1.1.0".to_string())]),
+            declared_dependencies: declared.clone(),
+            ..locked("folder", "1.0.0")
+        },
         project("by-path"),
         project("by-range"),
     ];
@@ -3988,6 +4000,8 @@ fn test_write_classic_lists_what_yarn_looks_up() {
         ("second", "1.0.0", "^1.0.0"),
         ("archive", url, url),
         ("by-path", "1.0.0", "file:packages/by-path"),
+        ("folder", "1.0.0", "file:vendor/folder"),
+        ("local", "1.0.0", "file:./vendor/local.tgz"),
     ];
     let member = [("dup", "1.2.0", "^1.0.0"), ("by-range", "1.0.0", "^1.0.0")];
     let importer = |deps: &[(&str, &str, &str)]| {
@@ -4024,11 +4038,21 @@ fn test_write_classic_lists_what_yarn_looks_up() {
 dup@^1.0.0:
   version "1.1.0"
 
+"folder@file:vendor/folder":
+  version "1.0.0"
+  dependencies:
+    leaf "^1.0.0"
+
 leaf@1.1.0:
   version "1.1.0"
 
 leaf@^1.0.0:
   version "1.0.0"
+
+"local@file:./vendor/local.tgz":
+  version "1.0.0"
+  resolved "file:./vendor/local.tgz"
+  integrity sha512-local
 
 parent@^1.0.0:
   version "1.0.0"

@@ -1221,6 +1221,36 @@ impl LockfileGraph {
             if self.importers.contains_key(&aube_util::path::normalize_dep_path(&link.path_posix())))
     }
 
+    /// Name the package each dependency leads to by its key here. pnpm's lockfile
+    /// names a repository or an archive by its URL, which yarn's writer doesn't
+    /// find. The range such a dependency declares is that package's own, until the
+    /// manifest says another.
+    pub fn name_edges_by_key(&mut self) {
+        let packages = self.packages.iter();
+        let ranges: BTreeMap<String, String> = packages
+            .map(|(key, package)| (key.clone(), package.exact_range()))
+            .collect();
+        for package in self.packages.values_mut() {
+            let declared = &mut package.declared_dependencies;
+            let edges = [
+                &mut package.dependencies,
+                &mut package.optional_dependencies,
+            ];
+            for (name, tail) in edges.into_iter().flatten() {
+                let key = crate::resolve_dep_edge(name, tail, |key| ranges.contains_key(key));
+                let Some(key) = key.filter(|key| key != tail) else {
+                    continue;
+                };
+                let own = key.strip_prefix(name).and_then(|it| it.strip_prefix('@'));
+                if let Some(own) = own.filter(|own| own != tail) {
+                    let range = ranges[&key].clone();
+                    declared.entry(name.clone()).or_insert(range);
+                    *tail = own.to_string();
+                }
+            }
+        }
+    }
+
     /// Give each dependency of a package that is locked outside the range it is declared
     /// with that very version for its range. An override put it there, and a tool
     /// without that override takes nothing the range excludes.
@@ -4162,6 +4192,54 @@ mod unasked_version_tests {
             let pinned = &graph.packages["parent@1.0.0"].declared_dependencies["leaf"];
             assert_eq!(pinned, expected, "{range}");
         }
+    }
+
+    #[test]
+    fn an_edge_pnpm_spells_as_a_url_is_named_by_its_key() {
+        let commit = "a".repeat(40);
+        let git = LocalSource::Git(crate::GitSource {
+            url: "https://git.example.com/repo".to_string(),
+            committish: None,
+            resolved: commit.clone(),
+            integrity: None,
+            subpath: None,
+        });
+        let key = git.dep_path("repo");
+        let edges = BTreeMap::from([
+            ("gone".to_string(), "1.0.0".to_string()),
+            ("leaf".to_string(), "1.0.0".to_string()),
+            ("other".to_string(), "other@1.0.0".to_string()),
+            (
+                "repo".to_string(),
+                format!("git+https://git.example.com/repo#{commit}"),
+            ),
+        ]);
+        let parent = LockedPackage {
+            dependencies: edges.clone(),
+            optional_dependencies: edges.clone(),
+            ..Default::default()
+        };
+        let mut graph = LockfileGraph {
+            packages: ["leaf@1.0.0", "other@1.0.0"]
+                .map(|key| (key.to_string(), LockedPackage::default()))
+                .into(),
+            ..Default::default()
+        };
+        let repo = LockedPackage {
+            local_source: Some(git),
+            ..Default::default()
+        };
+        graph.packages.insert(key.clone(), repo);
+        graph.packages.insert("parent@1.0.0".to_string(), parent);
+        graph.name_edges_by_key();
+        let parent = &graph.packages["parent@1.0.0"];
+        let mut expected = edges;
+        expected.insert("repo".to_string(), key["repo@".len()..].to_string());
+        assert_eq!(parent.dependencies, expected);
+        assert_eq!(parent.optional_dependencies, expected);
+        let range = graph.packages[&key].exact_range();
+        let declared = BTreeMap::from([("repo".to_string(), range)]);
+        assert_eq!(parent.declared_dependencies, declared);
     }
 
     /// Nub used to give every project of a `bun.lock` the root's version. A version is
