@@ -1,0 +1,65 @@
+# Branch-scoped: compiles a few programs with the released nub and with this branch, checks
+# that both print the same, and records run times as JSON.
+name: compile cells
+
+on:
+  push:
+    branches: [compile-cells-probe]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compile-cells
+  cancel-in-progress: true
+
+jobs:
+  cells:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes tags; commit verified upstream
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
+        with:
+          node-version: '26'
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build -p nub-cli --profile fast --features compile
+          (cd crates/nub-launcher && cargo build --locked --release)
+          (cd crates/nub-native && cargo build --release)
+          mkdir -p runtime/addons
+          cp "$(ls target/release/libnub_native.dylib target/release/nub_native.dll 2>/dev/null | head -1)" runtime/addons/nub-native.node
+          here=$(pwd -W 2>/dev/null || pwd)
+          echo "NUB=$here/$(ls target/fast/nub target/fast/nub.exe 2>/dev/null | head -1)" >> "$GITHUB_ENV"
+          echo "__NUB_LAUNCHER_TEMPLATE=$here/$(ls crates/nub-launcher/target/release/nub-launcher crates/nub-launcher/target/release/nub-launcher.exe 2>/dev/null | head -1)" >> "$GITHUB_ENV"
+      - name: Programs
+        shell: bash
+        run: node tests/compile-cells/run.mjs "$NUB" "$RUNNER_TEMP/cells"
+      - name: Behaviour
+        if: always() && env.NUB != ''
+        shell: bash
+        run: node tests/compile-sea-probe/semantics.mjs --nub "$NUB" --out-dir "$RUNNER_TEMP/semantics" --modern-node-only 1
+      - name: Single-executable probe
+        if: always() && env.NUB != ''
+        shell: bash
+        run: node tests/compile-sea-probe/probe.mjs --nub "$NUB" --out "$RUNNER_TEMP/native-probe"
+      - name: Unit tests
+        if: always() && env.NUB != ''
+        shell: bash
+        run: cargo test -p nub-cli --features compile --bin nub compile::
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        if: always()
+        with:
+          name: compile-cells-${{ matrix.os }}
+          path: ${{ runner.temp }}/cells
+          retention-days: 1
