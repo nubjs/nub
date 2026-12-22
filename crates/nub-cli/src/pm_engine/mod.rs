@@ -1551,6 +1551,17 @@ fn apply_config_scope(
 ) -> Result<()> {
     use config_scope::Role;
 
+    let declared = nub_core::pm::resolve::declared_pm_raw(cwd);
+    let role = config_scope::role_of(
+        declared.as_ref().map(|(n, _)| n.as_str()),
+        detected.map(|d| d.kind),
+    )
+    // Fresh, undeclared, no lockfile: nub identity (its un-branded
+    // cross-tool fields), matching the brand-symmetric default.
+    .unwrap_or(Role::Nub);
+    // A pnpm workspace root can do without a `package.json`.
+    aube_util::update_engine_context(|c| c.overrides_home = config_scope::overrides_home(role));
+
     // The nearest lockfile is the project's own in a workspace that keeps one per
     // project, whose graph-shaping config is still the root's.
     let dir = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
@@ -1561,14 +1572,6 @@ fn apply_config_scope(
         return Ok(());
     };
 
-    let declared = nub_core::pm::resolve::declared_pm_raw(cwd);
-    let role = config_scope::role_of(
-        declared.as_ref().map(|(n, _)| n.as_str()),
-        detected.map(|d| d.kind),
-    )
-    // Fresh, undeclared, no lockfile: nub identity (its un-branded
-    // cross-tool fields), matching the brand-symmetric default.
-    .unwrap_or(Role::Nub);
     // The version declared for the role's own tool, so a multi-tool `devEngines`
     // array (no single pin; the lockfile picked the role) still gives a major.
     let (major, minor) = nub_core::pm::resolve::declared_pm_version(cwd, role.display())
@@ -1588,7 +1591,6 @@ fn apply_config_scope(
     let trusted = config_scope::honors_trusted_dependencies(role);
     aube_util::update_engine_context(|c| {
         c.embedder_overrides = Some(effective);
-        c.overrides_home = config_scope::overrides_home(role);
         c.trusted_dependencies_honored = trusted;
         c.embedder_package_extensions = Some(effective_pe);
     });

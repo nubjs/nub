@@ -5940,7 +5940,8 @@ fn an_audit_fix_goes_where_the_project_reads_overrides() {
     assert_eq!(manifest["resolutions"], json!({ "lib": "1.1.0" }));
 }
 
-/// A project with a lockfile of its own takes its overrides from the workspace.
+/// A project with a lockfile of its own takes its overrides from the workspace,
+/// whose root can do without a `package.json`.
 #[test]
 fn an_audit_fix_in_a_workspace_project_goes_to_the_workspace() {
     let lib = |spec, vulnerable| Package {
@@ -5958,38 +5959,44 @@ fn an_audit_fix_in_a_workspace_project_goes_to_the_workspace() {
             ..Default::default()
         },
     ]);
-    let project = registry.project();
-    project.write(
-        "package.json",
-        r#"{ "name": "root", "private": true, "packageManager": "pnpm@11.29.1" }"#,
-    );
-    let settings = "packages: [\"packages/*\"]\nsharedWorkspaceLockfile: false\n";
-    project.write("pnpm-workspace.yaml", settings);
-    let app = project.dir.join("packages/app");
-    std::fs::create_dir_all(&app).unwrap();
-    project.write(
-        "packages/app/package.json",
-        r#"{ "name": "app", "version": "1.0.0", "dependencies": { "parent": "1.0.0" } }"#,
-    );
-    project.write(
-        "packages/app/index.js",
-        "module.exports = require('parent');",
-    );
-    project.nub(&["install"]);
-    assert_eq!(project.load("./packages/app"), "1.0.0");
+    for root in [
+        Some(r#"{ "name": "root", "private": true, "packageManager": "pnpm@11.29.1" }"#),
+        None,
+    ] {
+        let project = registry.project();
+        if let Some(root) = root {
+            project.write("package.json", root);
+        }
+        let settings = "packages: [\"packages/*\"]\nsharedWorkspaceLockfile: false\n";
+        project.write("pnpm-workspace.yaml", settings);
+        let app = project.dir.join("packages/app");
+        std::fs::create_dir_all(&app).unwrap();
+        project.write(
+            "packages/app/package.json",
+            r#"{ "name": "app", "version": "1.0.0", "packageManager": "pnpm@11.29.1",
+                "dependencies": { "parent": "1.0.0" } }"#,
+        );
+        project.write(
+            "packages/app/index.js",
+            "module.exports = require('parent');",
+        );
+        let nub = |args: &[&str]| {
+            let mut command = project.command(args);
+            let out = command.current_dir(&app).env("CI", "true").output();
+            let out = out.expect("spawn nub");
+            let told = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{root:?} {args:?}: {told}");
+        };
+        nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("./packages/app"), "1.0.0", "{root:?}");
 
-    let fixed = project
-        .command(&["audit", "--fix"])
-        .current_dir(&app)
-        .output();
-    let fixed = fixed.expect("spawn nub");
-    let told = String::from_utf8_lossy(&fixed.stderr);
-    assert!(fixed.status.success(), "{told}");
-    let written = std::fs::read_to_string(project.dir.join("pnpm-workspace.yaml")).unwrap();
-    assert!(written.contains("overrides:\n  lib: 1.1.0"), "{written}");
-    assert!(!app.join("pnpm-workspace.yaml").exists());
-    project.nub(&["install", "--no-frozen-lockfile"]);
-    assert_eq!(project.load("./packages/app"), "1.1.0");
+        nub(&["audit", "--fix"]);
+        let written = std::fs::read_to_string(project.dir.join("pnpm-workspace.yaml")).unwrap();
+        assert!(written.contains("overrides:\n  lib: 1.1.0"), "{written}");
+        assert!(!app.join("pnpm-workspace.yaml").exists());
+        nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("./packages/app"), "1.1.0", "{root:?}");
+    }
 }
 
 /// A fix replaces a version by one its consumers can use: the newest patched
