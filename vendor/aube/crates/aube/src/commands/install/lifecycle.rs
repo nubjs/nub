@@ -456,35 +456,16 @@ impl JailBuildPolicy {
         )
     }
 
-    fn should_jail(
-        &self,
-        name: &str,
-        version: &str,
-        source_key: Option<&str>,
-        git_repository_key: Option<&str>,
-    ) -> bool {
-        self.enabled
-            && !matches!(
-                self.denylist.decide_package_with_git_repository(
-                    name,
-                    version,
-                    source_key,
-                    git_repository_key,
-                ),
-                aube_scripts::AllowDecision::Deny
-            )
-    }
-
     fn jail_for(
         &self,
-        name: &str,
-        version: &str,
-        source_key: Option<&str>,
-        git_repository_key: Option<&str>,
+        pkg: &aube_lockfile::LockedPackage,
         package_dir: &std::path::Path,
         project_dir: &std::path::Path,
     ) -> Option<aube_scripts::ScriptJail> {
-        if !self.should_jail(name, version, source_key, git_repository_key) {
+        use super::default_trust::decide_package_build;
+        if !self.enabled
+            || decide_package_build(&self.denylist, pkg) == aube_scripts::AllowDecision::Deny
+        {
             return None;
         }
         let mut env = Vec::new();
@@ -492,25 +473,27 @@ impl JailBuildPolicy {
         let mut write_paths = Vec::new();
         let mut network = false;
         for (pattern, grant) in &self.grants {
-            match aube_scripts::pattern_matches(pattern, name, version) {
-                Ok(true) => {
-                    env.extend(grant.env.iter().cloned());
-                    read_paths.extend(
-                        grant
-                            .read
-                            .iter()
-                            .map(|path| resolve_jail_grant_path(project_dir, path)),
-                    );
-                    write_paths.extend(
-                        grant
-                            .write
-                            .iter()
-                            .map(|path| resolve_jail_grant_path(project_dir, path)),
-                    );
-                    network |= grant.network;
-                }
-                Ok(false) => {}
-                Err(_) => {}
+            let covers = |name| {
+                matches!(
+                    aube_scripts::pattern_matches(pattern, name, &pkg.version),
+                    Ok(true)
+                )
+            };
+            if pkg.build_rule_names().any(covers) {
+                env.extend(grant.env.iter().cloned());
+                read_paths.extend(
+                    grant
+                        .read
+                        .iter()
+                        .map(|path| resolve_jail_grant_path(project_dir, path)),
+                );
+                write_paths.extend(
+                    grant
+                        .write
+                        .iter()
+                        .map(|path| resolve_jail_grant_path(project_dir, path)),
+                );
+                network |= grant.network;
             }
         }
         Some(
@@ -738,10 +721,9 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     #[derive(Clone)]
     struct BuildJob {
         name: String,
-        registry_name: String,
         version: String,
         source_key: Option<String>,
-        git_repository_key: Option<String>,
+        jail: Option<aube_scripts::ScriptJail>,
         package_dir: std::path::PathBuf,
         manifest: aube_manifest::PackageJson,
         record: BuildRecord,
@@ -902,10 +884,9 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         }
         jobs.push(BuildJob {
             name: pkg.name.clone(),
-            registry_name: pkg.registry_name().to_string(),
             version: pkg.version.clone(),
             source_key: pkg.source_approval_key(),
-            git_repository_key: pkg.git_repository_approval_key(),
+            jail: jail_policy.jail_for(pkg, &package_dir, project_dir),
             package_dir,
             manifest: dep_manifest,
             record,
@@ -986,14 +967,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     // builds never touch node-gyp. One that does still fails, with node-gyp's
     // own error rather than this one.
     let project_bin_dir = project_dir.join(modules_dir_name).join(".bin");
-    let any_jailed = jobs.iter().any(|job| {
-        jail_policy.should_jail(
-            &job.registry_name,
-            &job.version,
-            job.source_key.as_deref(),
-            job.git_repository_key.as_deref(),
-        )
-    });
+    let any_jailed = jobs.iter().any(|job| job.jail.is_some());
     let node_gyp_bin_dir = std::sync::Arc::new(if any_jailed {
         match node_gyp_bootstrap::ensure_bin_dir_for_jail(&project_bin_dir, project_dir).await {
             Ok(dir) => dir,
@@ -1061,7 +1035,6 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     let modules_dir_name = modules_dir_name.to_string();
     let should_save_side_effects_cache = side_effects_cache.should_save();
     let runs_again = side_effects_cache.runs_again();
-    let jail_policy = std::sync::Arc::new((*jail_policy).clone());
     // A required build's failure stops every LATER phase from starting, and
     // nothing else: the jobs already past the gate in the failing job's own
     // phase run to completion, so every failure among them is collected and
@@ -1086,7 +1059,6 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         let project_dir = project_dir.clone();
         let modules_dir_name = modules_dir_name.clone();
         let node_gyp_bin_dir = node_gyp_bin_dir.clone();
-        let jail_policy = jail_policy.clone();
         let job_optional = optional_only.contains(&job.dep_path);
         let job_spec = format!("{}@{}", job.name, job.version);
         let spec = job_spec.clone();
@@ -1206,16 +1178,8 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                     .as_deref()
                     .map(|p| vec![p])
                     .unwrap_or_default();
-                let jail = jail_policy.jail_for(
-                    &job.registry_name,
-                    &job.version,
-                    job.source_key.as_deref(),
-                    job.git_repository_key.as_deref(),
-                    &job.package_dir,
-                    &project_dir,
-                );
-                let _jail_home_cleanup =
-                    jail.as_ref().map(aube_scripts::ScriptJailHomeCleanup::new);
+                let jail = job.jail.as_ref();
+                let _jail_home_cleanup = jail.map(aube_scripts::ScriptJailHomeCleanup::new);
                 let mut ran_here = 0usize;
                 for hook in aube_scripts::DEP_LIFECYCLE_HOOKS {
                     let did_run = aube_scripts::run_dep_hook(
@@ -1225,7 +1189,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
                         &job.manifest,
                         hook,
                         &tool_dirs,
-                        jail.as_ref(),
+                        jail,
                     )
                     .await
                     // `wrap_err`, never `miette!("{e}")`: the typed
