@@ -29,6 +29,13 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 
+/// See [`EngineContext::pending_node`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingNode {
+    /// `None` for a range: it names no one version until it is downloaded.
+    pub version: Option<String>,
+}
+
 /// Command-line platform selection, one entry per axis.
 ///
 /// `None` means the axis was not named on the command line and keeps whatever
@@ -400,6 +407,12 @@ pub struct EngineContext {
     /// entry. `None` (default) keeps the PATH probe — upstream behavior.
     pub runtime_node_version: Option<String>,
 
+    /// The Node the project pins, while this machine doesn't have it yet.
+    /// `engines` are checked against it rather than against the Node on `PATH`,
+    /// which the project won't run on. `None` (default) when there is no such
+    /// pin.
+    pub pending_node: Option<PendingNode>,
+
     /// Replacement lifecycle `npm_config_user_agent` product token. `None`
     /// (default) falls back to the compile-time [`Embedder::user_agent`] —
     /// standalone aube reports `aube/<version>`. An embedder sets `Some` when
@@ -569,6 +582,7 @@ impl Default for EngineContext {
             runtime_node_dir: None,
             runtime_node_bin: None,
             runtime_node_version: None,
+            pending_node: None,
             lifecycle_user_agent_product: None,
             npm_save_prefix_on_bare_exact: false,
             named_registries_enabled: false,
@@ -645,6 +659,7 @@ mod tests {
         assert_eq!(ctx.runtime_node_dir, None);
         assert_eq!(ctx.runtime_node_bin, None);
         assert_eq!(ctx.runtime_node_version, None);
+        assert_eq!(ctx.pending_node, None);
         assert_eq!(ctx.lifecycle_user_agent_product, None);
         assert!(!ctx.npm_save_prefix_on_bare_exact);
         assert!(!ctx.named_registries_enabled);

@@ -146,7 +146,7 @@ fn version_section() -> Section {
 
 fn runtime_section(warnings: &mut Vec<String>) -> Section {
     let mut s = Section::new("runtime");
-    match crate::engines::effective_node_version(None) {
+    match crate::engines::build_node_version() {
         Some(v) => s.push("node", format!("v{v}")),
         None => {
             s.push("node", "(not found)");

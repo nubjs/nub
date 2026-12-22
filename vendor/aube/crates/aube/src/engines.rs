@@ -101,7 +101,7 @@ pub fn resolve_node_version(override_: Option<&str>) -> Option<String> {
 /// validation-only (pnpm semantics — it never switches the runtime scripts
 /// run on), so letting it name the engine would key artifacts to a Node that
 /// never compiled them. Use [`effective_node_version`] where the override is
-/// meant to win — the `engines.node` check and `doctor`.
+/// meant to win — the `engines.node` check.
 ///
 /// [`EngineContext::runtime_node_version`]: aube_util::EngineContext::runtime_node_version
 pub fn build_node_version() -> Option<String> {
@@ -116,14 +116,18 @@ pub fn build_node_version() -> Option<String> {
     resolve_node_version(None)
 }
 
-/// The Node version for the `engines.node` check and `doctor` display: the
-/// `.npmrc` `node-version` override wins (validation-only knob, pnpm
-/// semantics), else [`build_node_version`]. Do NOT use this to key an
-/// ABI-sensitive cache — the override does not switch the runtime, so it would
-/// mis-key. That is [`build_node_version`]'s job.
+/// The Node version for the `engines.node` check: the `node-version` override
+/// wins (validation-only knob, pnpm semantics), then a pinned Node still to be
+/// downloaded, else [`build_node_version`]. `None` is a Node nobody can name
+/// yet, and nothing is checked against it. Do NOT use this to key an
+/// ABI-sensitive cache — neither of the first two is the Node a build runs on
+/// now. That is [`build_node_version`]'s job.
 pub fn effective_node_version(override_: Option<&str>) -> Option<String> {
     if override_.is_some() {
         return resolve_node_version(override_);
+    }
+    if let Some(node) = &aube_util::engine_context().pending_node {
+        return node.version.clone();
     }
     build_node_version()
 }

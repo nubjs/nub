@@ -955,8 +955,9 @@ fn check_needs_install_compute(
     None
 }
 
-/// The first of `skipped` ranges the Node an install would check against meets.
-/// The settings hash holds only that Node's major, and a range can turn on less.
+/// The first of `skipped` ranges the Node an install would check against meets,
+/// or may meet when nobody can name that Node yet. The settings hash holds only
+/// its major, and a range can turn on less.
 fn admitted_engine<'a>(
     project_dir: &Path,
     cli_flags: &[(String, String)],
@@ -969,10 +970,12 @@ fn admitted_engine<'a>(
         crate::engines::effective_node_version(
             aube_settings::resolved::node_version(ctx).as_deref(),
         )
-    })?;
-    skipped
-        .iter()
-        .find(|range| aube_semver::meets_engine(&node_version, range))
+    });
+    skipped.iter().find(|range| {
+        node_version
+            .as_deref()
+            .is_none_or(|node| aube_semver::meets_engine(node, range))
+    })
 }
 
 fn package_jsons_stale(project_dir: &Path, state: &FreshnessState) -> Option<String> {

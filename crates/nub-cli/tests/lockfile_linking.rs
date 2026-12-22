@@ -1733,6 +1733,50 @@ fn an_optional_dependency_waits_for_a_node_it_runs_on() {
     assert_eq!(project.load("tool"), "binding leaf", "bun.lock");
 }
 
+/// A project runs on the Node it pins, so that Node answers for `engines` before
+/// it is downloaded too, and not the one on `PATH`. A range names no version
+/// until then, so nothing is left out or refused over it.
+#[test]
+fn engines_are_checked_against_a_pinned_node_that_is_not_here_yet() {
+    let registry = Registry::start(&[Package {
+        spec: "tool@1.0.0",
+        engine: ">=30.2.0",
+        source: "module.exports = 'tool';",
+        ..Default::default()
+    }]);
+    let url = &registry.url;
+    let npmrc = format!("registry={url}\nfetch-retries=0\nengine-strict=true\n");
+    let project = |field: &str| {
+        let project = registry.project();
+        project.write(".npmrc", &npmrc);
+        let mut manifest = json!({ "name": "app", "version": "1.0.0", "private": true });
+        manifest[field] = json!({ "tool": "1.0.0" });
+        project.write("package.json", &manifest.to_string());
+        project
+    };
+
+    let required = project("dependencies");
+    required.write(".node-version", "30.1.0\n");
+    let stderr = required.nub_fails(&["install"]);
+    assert!(stderr.contains("got 30.1.0"), "{stderr}");
+    for pin in ["30.2.0\n", "30\n"] {
+        let project = project("dependencies");
+        project.write(".node-version", pin);
+        project.nub(&["install"]);
+    }
+
+    for pin in ["30.2.0\n", "30\n"] {
+        let project = project("optionalDependencies");
+        let tool = project.dir.join("node_modules/tool");
+        project.write(".node-version", "30.1.0\n");
+        project.nub(&["install"]);
+        assert!(!tool.exists(), "{pin:?}");
+        project.write(".node-version", pin);
+        project.nub(&["install"]);
+        assert_eq!(project.load("tool"), "tool", "{pin:?}");
+    }
+}
+
 /// pnpm 11 reads both settings from this file alone.
 #[test]
 fn engine_strict_is_read_from_the_workspace_yaml() {

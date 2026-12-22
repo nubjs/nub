@@ -197,6 +197,7 @@ So `>= 20 < 23`, `20 - 22`, `~> 20.11` and `>=20 ||` all mean what npm says they
 - `devEngines.runtime` keeps the plain rule in both cases, as npm does.
 - Installs check a dependency's `engines.node` by the same rule, and an unreadable range is a mismatch.
 - An optional dependency that doesn't match is left out of `node_modules` without a warning and stays in the lockfile, as in npm and pnpm. A package something installed requires is kept, as in pnpm 11 and 12. Bun and Yarn install either kind, so in their projects Nub does too. The install records the ranges that kept a package out and runs again once the active Node meets one.
+- A pinned Node that still has to be downloaded answers for `engines` in an install too, not the one on `PATH`. When the pin is a range, nothing is checked until a Node that meets it is there.
 
 `tests/reference-answers/semver.json` records npm's answers for the ranges and versions the tests compare.
 
@@ -293,4 +294,4 @@ Every revision to this document, with the date and what changed.
 - 2026-11-04 — Recorded how discovery bounds a `node` that leads back to Nub: probes run at the recursion bound and skip such a candidate, every Nub process counts itself into a 64-level bound, and launching a known real Node clears the count.
 - 2026-11-11 — `.nvmrc` and `.node-version` are read with `#` comments and blank lines dropped, as the conventions matrix describes for nvm. A file left with more than one line is not a pin.
 - 2026-12-21 — Ranges are read by npm's grammar everywhere, through one type; recorded the comma form and where a prerelease counts.
-- 2026-12-22 — Recorded that an install leaves out an optional dependency whose `engines.node` the active Node doesn't meet.
+- 2026-12-22 — Recorded that an install leaves out an optional dependency whose `engines.node` the active Node doesn't meet, and which Node answers before a pinned one is downloaded.
