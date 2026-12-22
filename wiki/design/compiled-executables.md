@@ -235,13 +235,15 @@ The binary carries its own Node, but Node and native addons link a few system li
 
 | target | typically needed |
 | --- | --- |
-| Debian, Ubuntu | `libatomic1` |
-| Fedora, RHEL, Amazon Linux | `libatomic` |
+| Debian, Ubuntu | `libatomic1`, from Node 25 on |
+| Fedora, RHEL, Amazon Linux | `libatomic`, from Node 25 on |
 | Alpine | `libgcc`, `libstdc++` |
 
 Nub's own files ask for less than Node does. On both architectures they link only glibc's own libraries and `libgcc_s`, and start on glibc 2.18, where Node's builds need 2.28. The release builds them in a container with an old glibc, because a build on a newer system asks for that system's symbol versions. `scripts/elf-needs.mts` reads both facts out of every glibc file: in the release before anything is published, and for x64 in `compile-native.yml` on a pull request.
 
-When Node itself cannot start for this reason, Nub names the missing library and the package that provides it rather than passing the loader's message through. An addon that fails the same way is reported by Node, which names the library but not the package to install — the failure happens inside a process Nub has already handed control to.
+When the Node a launcher starts cannot run for this reason, Nub names the missing library and the package that provides it rather than passing the loader's message through. A single executable cannot do that: it is that Node, and the system's loader ends it before any of its code runs. So [[crates/nub-cli/src/compile/mod.rs#target_requirement|the build says it]] for a glibc Linux target whose Node links `libatomic`, with the command per distribution and the newest Node line that does without. The list is the one the runtime uses for the same question ([[research/node-version-discovery]]), so it ends in one place when Node carries the library itself.
+
+An addon that fails the same way is reported by Node, which names the library but not the package to install — the failure happens inside a process Nub has already handed control to.
 
 ## Verification
 
