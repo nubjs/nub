@@ -8353,8 +8353,13 @@ fn launch_bin(bin_path: &Path, args: &[String], compat_mode: bool, cwd: &Path) -
     if crate::verify_deps::should_propagate_marker() {
         cmd.env(crate::verify_deps::CHECKED_MARKER, "1");
     }
-    let reach = Reach::of(&cmd);
-    let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd, reach)?;
+    #[cfg(unix)]
+    let status = cmd.status()?;
+    #[cfg(not(unix))]
+    let status = {
+        let reach = Reach::of(&cmd);
+        nub_core::node::spawn::status_forwarding_signals(&mut cmd, reach)?
+    };
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
 }
 
