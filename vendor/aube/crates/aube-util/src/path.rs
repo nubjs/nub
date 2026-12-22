@@ -28,11 +28,21 @@ pub fn mark_standalone_root(root: &Path) {
 /// Every such search goes through here. One with its own stopping rule finds
 /// a different project than the rest of the command.
 pub fn project_ancestors(start: &Path) -> impl Iterator<Item = &Path> {
+    ancestors_through(start, crate::env::home_dir())
+}
+
+/// [`project_ancestors`] with no stop at home, for config a package manager
+/// reads from every directory above a project (Yarn's `.yarnrc.yml`).
+pub fn config_ancestors(start: &Path) -> impl Iterator<Item = &Path> {
+    ancestors_through(start, None)
+}
+
+fn ancestors_through(start: &Path, last: Option<PathBuf>) -> impl Iterator<Item = &Path> {
     let mut boundaries = STANDALONE_ROOTS
         .read()
         .expect("roots lock poisoned")
         .clone();
-    boundaries.extend(crate::env::home_dir());
+    boundaries.extend(last);
     let mut ended = false;
     start.ancestors().take_while(move |dir| {
         let within = !ended;
@@ -147,6 +157,7 @@ mod tests {
             project_ancestors(&resolved).collect::<Vec<_>>(),
             [&resolved]
         );
+        assert_eq!(config_ancestors(&root).collect::<Vec<_>>(), [&root]);
         // Its neighbors are not affected.
         assert!(project_ancestors(&outer.path().join("global")).any(|dir| dir == outer.path()));
     }

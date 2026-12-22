@@ -217,7 +217,7 @@ fn nub_command(project: &Path, home: &Path, args: &[&str]) -> Command {
         .env_remove("NODE_COMPAT")
         .env("HOME", home)
         .env("USERPROFILE", home)
-        .env("LOCALAPPDATA", home.join("local"))
+        .env("LOCALAPPDATA", home.join("data"))
         .env("APPDATA", home.join("roaming"))
         .env("SHELL", "/bin/sh")
         .env("XDG_CONFIG_HOME", home.join("config"))
@@ -705,27 +705,37 @@ fn a_workspace_around_the_temp_directory_does_not_configure_a_scratch_install() 
     let registry = Registry::start();
     let root = tmpdir();
     let home = user_home(&root, &registry);
-    let cwd = root.join("cwd");
     let temp = root.join("workspace/tmp");
-    std::fs::create_dir_all(&cwd).unwrap();
     std::fs::create_dir_all(&temp).unwrap();
     std::fs::write(
         root.join("workspace/package.json"),
         r#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
     )
     .unwrap();
-    // A registry nothing serves.
-    std::fs::write(
-        root.join("workspace/.npmrc"),
-        "registry=http://127.0.0.1:9/\n",
-    )
-    .unwrap();
+    // A registry nothing serves, in each file a project's config can come from.
+    for (file, config) in [
+        (".npmrc", "registry=http://127.0.0.1:9/\n"),
+        (
+            ".yarnrc.yml",
+            "npmRegistryServer: \"http://127.0.0.1:9/\"\n",
+        ),
+    ] {
+        std::fs::write(root.join("workspace").join(file), config).unwrap();
+    }
 
-    let out = nub_command(&cwd, &home, &["dlx", "tool"])
-        .envs(["TMPDIR", "TEMP", "TMP"].map(|name| (name, &temp)))
-        .output()
-        .expect("spawn nub");
-    assert_ok(&out, "dlx tool");
+    for (caller, manifest) in [
+        ("plain", r#"{"name":"app"}"#),
+        ("yarn", r#"{"name":"app","packageManager":"yarn@4.1.0"}"#),
+    ] {
+        let app = root.join(caller);
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("package.json"), manifest).unwrap();
+        let out = nub_command(&app, &home, &["dlx", "tool"])
+            .envs(["TMPDIR", "TEMP", "TMP"].map(|name| (name, &temp)))
+            .output()
+            .expect("spawn nub");
+        assert_ok(&out, &format!("dlx tool from the {caller} project"));
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

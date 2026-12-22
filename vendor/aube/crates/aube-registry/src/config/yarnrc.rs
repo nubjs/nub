@@ -155,19 +155,12 @@ pub(super) fn yarn_env_entries_from_std() -> Vec<(String, String)> {
 }
 
 fn yarnrc_paths_from_root(starting_dir: &Path, filename: &str) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut current = starting_dir.to_path_buf();
-    loop {
-        dirs.push(current.clone());
-        if !current.pop() {
-            break;
-        }
-    }
-    dirs.reverse();
-    dirs.into_iter()
+    let mut paths: Vec<PathBuf> = aube_util::path::config_ancestors(starting_dir)
         .map(|dir| dir.join(filename))
         .filter(|path| path.is_file())
-        .collect()
+        .collect();
+    paths.reverse();
+    paths
 }
 
 fn load_yarnrc_entries_from_path(path: &Path) -> Vec<(String, String)> {
