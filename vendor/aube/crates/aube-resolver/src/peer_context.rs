@@ -157,14 +157,21 @@ pub type AutoInstalledPeers = BTreeMap<String, BTreeSet<String>>;
 ///      dependency needs the same peer, promote the synthetic entry to the
 ///      strongest section classification required by either package.
 ///   3. Stable: we walk in-order and take the first declared peer range
-///      encountered per name as the specifier. Conflicting ranges across
-///      the tree are not reconciled — first one wins. This matches pnpm
-///      for the simple case; the complex case is deferred.
+///      encountered per name as the specifier.
 ///
 /// Leaves everything else about the graph untouched — no packages are
 /// added or removed, only importer entries grow.
-pub fn hoist_auto_installed_peers(mut graph: LockfileGraph) -> (LockfileGraph, AutoInstalledPeers) {
+pub fn hoist_auto_installed_peers(
+    mut graph: LockfileGraph,
+    options: &PeerContextOptions,
+) -> (LockfileGraph, AutoInstalledPeers) {
     let mut hoisted_names: AutoInstalledPeers = BTreeMap::new();
+    let root_deps: Vec<DirectDep> = graph
+        .importers
+        .get(".")
+        .filter(|_| options.resolve_from_workspace_root)
+        .cloned()
+        .unwrap_or_default();
     let importer_paths: Vec<String> = graph.importers.keys().cloned().collect();
     for importer_path in importer_paths {
         let Some(direct_deps) = graph.importers.get(&importer_path) else {
@@ -218,38 +225,51 @@ pub fn hoist_auto_installed_peers(mut graph: LockfileGraph) -> (LockfileGraph, A
                     };
                     continue;
                 }
-                // Find any resolved version in the graph for this peer.
-                // Prefer the one the package already wired via its own
-                // dependencies map (the BFS auto-install result), and
-                // fall back to scanning `graph.packages` for a name
-                // match. If nothing matches, we quietly drop the peer —
-                // that's the only path where aube stays stricter than
-                // pnpm today; a future PR will emit an unmet warning.
-                //
-                // Fallback takes the semver-max version rather than
-                // whatever `BTreeMap` iteration order surfaces first —
-                // otherwise two resolved `react` entries like `18.0.0`
-                // and `18.3.1` would pick the lexicographically-earlier
-                // (older) one.
-                let resolved_version = pkg.dependencies.get(peer_name).cloned().or_else(|| {
-                    // Filter to parseable semver versions *before* the
-                    // max_by — returning `Equal` on parse failure makes
-                    // the comparator non-transitive, so an unparseable
-                    // entry sitting between two valid ones would cause
-                    // `max_by` to pick an iteration-order-dependent
-                    // result instead of the true maximum.
-                    graph
-                        .packages
-                        .values()
-                        .filter(|p| p.name == *peer_name)
-                        .filter_map(|p| {
-                            node_semver::Version::parse(&p.version)
-                                .ok()
-                                .map(|v| (v, p.version.clone()))
-                        })
-                        .max_by(|a, b| a.0.cmp(&b.0))
-                        .map(|(_, s)| s)
-                });
+                // The workspace root's own dependency provides a member's peer,
+                // in range or not (`workspaceRootDeps` in pnpm's `hoistPeers`).
+                // Next comes the version the package already wired via its own
+                // dependencies map (the BFS auto-install result), then the one
+                // in the graph that most of the ranges declared here accept, the
+                // highest of those, or under pnpm 10's rules the highest of all. If
+                // nothing matches, we quietly drop the peer — that's the only path
+                // where aube stays stricter than pnpm today; a future PR will emit
+                // an unmet warning.
+                let from_root = root_deps.iter().find(|dep| dep.name == *peer_name);
+                let resolved_version = from_root
+                    .and_then(|dep| graph.packages.get(&dep.dep_path))
+                    .map(|p| p.version.clone())
+                    .or_else(|| pkg.dependencies.get(peer_name).cloned())
+                    .or_else(|| {
+                        let ranges: Vec<&String> = direct_deps
+                            .iter()
+                            .filter_map(|dep| graph.packages.get(&dep.dep_path))
+                            .filter_map(|p| p.peer_dependencies.get(peer_name))
+                            .collect();
+                        // Filter to parseable semver versions *before* the
+                        // max_by — returning `Equal` on parse failure makes
+                        // the comparator non-transitive, so an unparseable
+                        // entry sitting between two valid ones would cause
+                        // `max_by` to pick an iteration-order-dependent
+                        // result instead of the true maximum.
+                        graph
+                            .packages
+                            .values()
+                            .filter(|p| p.name == *peer_name)
+                            .filter_map(|p| {
+                                let accepted = ranges
+                                    .iter()
+                                    .filter(|range| {
+                                        options.pnpm_11_peer_hoisting
+                                            && version_satisfies(&p.version, range)
+                                    })
+                                    .count();
+                                node_semver::Version::parse(&p.version)
+                                    .ok()
+                                    .map(|v| (accepted, v, p))
+                            })
+                            .max_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)))
+                            .map(|(_, _, p)| p.version.clone())
+                    });
                 let Some(version) = resolved_version else {
                     continue;
                 };
@@ -478,14 +498,21 @@ pub fn hoist_missing_peers(
     options: &PeerContextOptions,
     auto_install_peers: bool,
 ) -> LockfileGraph {
+    // The root's versions are left out of the probes and weighed in
+    // `hoistable_peers`: one out of range is what an optional peer falls back to
+    // when nothing can be hoisted.
+    let below_root = PeerContextOptions {
+        resolve_from_workspace_root: false,
+        ..*options
+    };
     loop {
-        let path_only = probe_peer_pass(&graph, options, require_providers_on_path);
+        let path_only = probe_peer_pass(&graph, &below_root, require_providers_on_path);
         let mut additions = hoistable_peers(&graph, &path_only, false, options);
         if additions.is_empty() && auto_install_peers {
             additions = parent_provided_peers(&graph, &path_only, options);
         }
         if additions.is_empty() {
-            let bound = probe_peer_pass(&graph, options, |_| {});
+            let bound = probe_peer_pass(&graph, &below_root, |_| {});
             additions = hoistable_peers(&graph, &bound, true, options);
         }
         if additions.is_empty() {
@@ -563,6 +590,15 @@ fn hoistable_peers(
             if direct_deps.is_some_and(|deps| deps.iter().any(|d| d.name == peer)) {
                 continue;
             }
+            let root_provides = options.resolve_from_workspace_root
+                && root_versions.get(&peer).is_some_and(|version| {
+                    !optional
+                        || (options.pnpm_11_peer_hoisting
+                            && ranges.iter().all(|range| version_satisfies(version, range)))
+                });
+            if root_provides {
+                continue;
+            }
             let provider = providers.get(peer.as_str()).and_then(|bucket| {
                 highest_version(bucket.iter().copied(), |candidate| {
                     ranges
@@ -598,7 +634,7 @@ fn hoistable_peers(
 /// highest in the graph. pnpm keeps whichever parent it reached last, which depends
 /// on its traversal; several versions here give the highest. A peer named only in
 /// `peerDependenciesMeta` counts only with
-/// [`PeerContextOptions::hoist_meta_only_peers`].
+/// [`PeerContextOptions::pnpm_11_peer_hoisting`].
 fn parent_provided_peers(
     graph: &LockfileGraph,
     path_only: &LockfileGraph,
@@ -610,7 +646,7 @@ fn parent_provided_peers(
         for pkg in reachable(path_only, roots) {
             let declared = graph.packages.get(canonical_tail(&pkg.dep_path));
             for peer in pkg.peer_dependencies.keys() {
-                if !options.hoist_meta_only_peers
+                if !options.pnpm_11_peer_hoisting
                     && declared.is_some_and(|pkg| pkg.meta_only_peers.contains(peer))
                 {
                     continue;
@@ -649,7 +685,7 @@ fn parent_provided_peers(
 /// that `graph` declares `optional` or else required, with the ranges declared for
 /// each. `bound` records a resolved peer as an edge in `dependencies`, so a missing
 /// one has none. A peer named only in `peerDependenciesMeta` counts only with
-/// [`PeerContextOptions::hoist_meta_only_peers`].
+/// [`PeerContextOptions::pnpm_11_peer_hoisting`].
 fn missing_peers(
     graph: &LockfileGraph,
     bound: &LockfileGraph,
@@ -661,7 +697,7 @@ fn missing_peers(
     for pkg in reachable(bound, roots) {
         let declared = graph.packages.get(canonical_tail(&pkg.dep_path));
         for (peer, range) in &pkg.peer_dependencies {
-            if !options.hoist_meta_only_peers
+            if !options.pnpm_11_peer_hoisting
                 && declared.is_some_and(|pkg| pkg.meta_only_peers.contains(peer))
             {
                 continue;
@@ -805,10 +841,13 @@ pub struct PeerContextOptions {
     /// suffix is replaced by a parenthesized short hash `(<short-hash>)`
     /// (pnpm's `createPeerDepGraphHash`). pnpm's default is 1000.
     pub peers_suffix_max_length: usize,
-    /// When true, the optional round of [`hoist_missing_peers`] also supplies
-    /// peers a package names only in `peerDependenciesMeta`, as pnpm 11 does.
-    /// pnpm 9 and 10 take their missing peers from `peerDependencies` alone.
-    pub hoist_meta_only_peers: bool,
+    /// When true, a peer with no provider is hoisted by pnpm 11's rules: one a
+    /// package names only in `peerDependenciesMeta` counts, an optional one takes
+    /// the workspace root's version if in range, a required one stays within the
+    /// declared ranges, and a version only the lockfile holds comes after the
+    /// tree's. pnpm 9 and 10 take missing peers from `peerDependencies` alone, at
+    /// the highest version there is, the lockfile's included.
+    pub pnpm_11_peer_hoisting: bool,
 }
 
 impl Default for PeerContextOptions {
@@ -818,7 +857,7 @@ impl Default for PeerContextOptions {
             dedupe_peers: false,
             resolve_from_workspace_root: true,
             peers_suffix_max_length: 1000,
-            hoist_meta_only_peers: true,
+            pnpm_11_peer_hoisting: true,
         }
     }
 }
@@ -999,7 +1038,7 @@ pub fn resolve_lockfile_peers(
     for pkg in graph.packages.values_mut() {
         pkg.peer_dependencies = pkg.peer_dependencies_with_meta_defaults();
     }
-    let (mut graph, mut auto_installed) = hoist_auto_installed_peers(graph);
+    let (mut graph, mut auto_installed) = hoist_auto_installed_peers(graph, options);
     filter(&mut graph);
     let mut graph = hoist_missing_peers(graph, &mut auto_installed, options, auto_install_peers);
     let members = crate::resolve::link_lockfile_members(&mut graph, project_dir);

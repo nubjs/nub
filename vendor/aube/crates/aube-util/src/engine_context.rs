@@ -213,10 +213,11 @@ pub struct EngineContext {
     /// an unset `${VAR}` stays as written.
     pub npmrc_lossy_env: bool,
 
-    /// Whether a fresh resolve supplies an optional peer that a package names
-    /// only in `peerDependenciesMeta` from elsewhere in the graph, as pnpm 11
-    /// does. An embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
-    pub hoist_meta_only_peers: bool,
+    /// Whether a resolve hoists missing peers by pnpm 11's rules, which among other
+    /// things supply an optional peer that a package names only in
+    /// `peerDependenciesMeta`. An embedder mirroring a pnpm 9 or 10 incumbent sets
+    /// it `false`.
+    pub pnpm_11_peer_hoisting: bool,
 
     /// Whether a run that skips the pnpmfile (`ignorePnpmfile`) leaves the
     /// lockfile's recorded `pnpmfileChecksum` standing, as pnpm 11 does. pnpm
@@ -545,7 +546,7 @@ impl Default for EngineContext {
             read_pnpm_config_env_registry: false,
             npmrc_settings_allowlist: false,
             npmrc_lossy_env: false,
-            hoist_meta_only_peers: true,
+            pnpm_11_peer_hoisting: true,
             ignored_pnpmfile_keeps_checksum: true,
             global_pnpmfile_duplicate_hashed: true,
             frozen_accepts_local_drift: false,

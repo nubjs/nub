@@ -2529,12 +2529,13 @@ fn apply_engine_config_policy() -> ConfigSurface {
         ConfigSurface::NubIdentity(_) | ConfigSurface::NonPnpmCompat { .. } => true,
     };
     // pnpm 11 began hoisting an optional peer that a package names only in
-    // `peerDependenciesMeta` (debug's `supports-color`); pnpm 9 and 10 take
-    // missing peers from `peerDependencies` alone. Only a declared pnpm 9/10
-    // pin selects the older rule, so an unpinned project keeps the current one.
+    // `peerDependenciesMeta` (debug's `supports-color`) and keeping a required one
+    // in range; pnpm 9 and 10 take missing peers from `peerDependencies` alone, at
+    // the highest version there is. Only a declared pnpm 9/10 pin selects the older
+    // rules, so an unpinned project keeps the current ones.
     let pnpm_10_or_older =
         read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 10);
-    let hoist_meta_only_peers = !pnpm_10_or_older;
+    let pnpm_11_peer_hoisting = !pnpm_10_or_older;
     let pnpm_version = read_branded_pnpm_config
         .then(|| nub_core::pm::resolve::declared_pm_version(cwd.as_deref()?, "pnpm"))
         .flatten();
@@ -2587,7 +2588,7 @@ fn apply_engine_config_policy() -> ConfigSurface {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
-        c.hoist_meta_only_peers = hoist_meta_only_peers;
+        c.pnpm_11_peer_hoisting = pnpm_11_peer_hoisting;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
