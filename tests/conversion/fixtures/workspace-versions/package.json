@@ -2,11 +2,12 @@
   "name": "conversion-workspace-versions",
   "version": "1.0.0",
   "private": true,
-  "description": "Three projects that each want another major of semver, and two that disagree on ms with no version at the root. Every project must load its own from the lockfile nub wrote.",
+  "description": "Three projects that each want another major of semver, and two that disagree on ms with no version at the root. The lockfile holds releases older than the newest in range (`older/`), and every project must load its own from the lockfile nub wrote.",
   "workspaces": [
     "packages/*"
   ],
   "dependencies": {
+    "colors": "npm:kleur@^3.0.0",
     "semver": "^7.5.0"
   }
 }

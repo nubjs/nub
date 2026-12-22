@@ -71,6 +71,7 @@ use lifecycle::{
     validate_required_scripts,
 };
 pub use resolve::backfill_imported_graph;
+pub use workspace::{fold_project_lockfile, projects_missing_from};
 pub(crate) use workspace::{
     order_lifecycle_manifests, parse_installed_graph, parse_project_lockfile,
     unshared_lockfile_workspace_root,

@@ -999,20 +999,53 @@ fn warn_lockfile_conflict_markers(lockfile_dir: &Path, err: &aube_lockfile::Erro
     );
 }
 
-/// Fill the manifest fields a yarn v1 lockfile doesn't record, `os`/`cpu`/
-/// `libc` and the peer dependencies, on every package whose manifest is on
-/// disk: in the store, or at a local path. Returns the keys of the registry
-/// packages it has no manifest for.
+/// Set the manifest fields a yarn v1 lockfile doesn't record: `os`/`cpu`/`libc`
+/// and the peer dependencies.
 ///
 /// Yarn v1 reads all of these from each package's own manifest at install
 /// time. Without the platform fields `filter_graph` installs every variant
 /// of a native package (`@rolldown/binding-*`, `@esbuild/*`); without the
 /// peers the isolated layout links none of them, and `react-dom` can't find
 /// `react`.
+fn set_package_metadata(
+    pkg: &mut aube_lockfile::LockedPackage,
+    manifest: &aube_resolver::LocalManifest,
+) {
+    pkg.os = manifest.os.iter().cloned().collect();
+    pkg.cpu = manifest.cpu.iter().cloned().collect();
+    pkg.libc = manifest.libc.iter().cloned().collect();
+    pkg.peer_dependencies = manifest.peer_dependencies.clone();
+    pkg.peer_dependencies_meta = manifest.peer_dependencies_meta.clone();
+}
+
+/// [`set_package_metadata`] from every manifest on disk. Returns the keys of the
+/// registry packages without one.
 pub(super) fn fill_package_metadata_from_disk(
     graph: &mut LockfileGraph,
     store: &aube_store::Store,
     project_dir: &Path,
+) -> std::collections::BTreeSet<String> {
+    fill_from_manifests_on_disk(graph, store, project_dir, set_package_metadata)
+}
+
+/// Set the ranges a pnpm lockfile doesn't record.
+fn set_declared_ranges(
+    pkg: &mut aube_lockfile::LockedPackage,
+    manifest: &aube_resolver::LocalManifest,
+) {
+    pkg.declared_dependencies = manifest.dependencies.clone();
+    pkg.declared_dependencies
+        .extend(manifest.optional_dependencies.clone());
+    pkg.declared_dependencies_known = true;
+}
+
+/// Run `set` on every package whose manifest is on disk: in the store, or at a
+/// local path. Returns the keys of the registry packages it has no manifest for.
+fn fill_from_manifests_on_disk(
+    graph: &mut LockfileGraph,
+    store: &aube_store::Store,
+    project_dir: &Path,
+    set: impl Fn(&mut aube_lockfile::LockedPackage, &aube_resolver::LocalManifest) + Sync,
 ) -> std::collections::BTreeSet<String> {
     use rayon::prelude::*;
 
@@ -1031,43 +1064,27 @@ pub(super) fn fill_package_metadata_from_disk(
             let Some(manifest) = manifest else {
                 return pkg.local_source.is_none().then(|| key.clone());
             };
-            pkg.os = manifest.os.into_iter().collect();
-            pkg.cpu = manifest.cpu.into_iter().collect();
-            pkg.libc = manifest.libc.into_iter().collect();
-            pkg.peer_dependencies = manifest.peer_dependencies;
-            pkg.peer_dependencies_meta = manifest.peer_dependencies_meta;
+            set(pkg, &manifest);
             None
         })
         .collect()
 }
 
-/// [`fill_package_metadata_from_disk`]'s fields from the registry, for the
-/// packages that aren't on disk: from the (cached) abbreviated packument when
-/// it describes the locked tarball (see [`describes_locked_artifact`]), so
-/// metadata for some other build never stands in for it. A package without
-/// one is left as it is.
-async fn fill_package_metadata_from_registry(
+/// [`fill_from_manifests_on_disk`] for the packages that aren't there: from the
+/// (cached) abbreviated packument when it describes the locked tarball (see
+/// [`describes_locked_artifact`]), so metadata for some other build never stands
+/// in for it. A package without one is left as it is.
+async fn fill_from_registry_manifests(
     graph: &mut LockfileGraph,
     keys: impl IntoIterator<Item = String>,
     client: &aube_registry::client::RegistryClient,
     packument_cache_dir: &Path,
+    set: impl Fn(&mut aube_lockfile::LockedPackage, &aube_resolver::LocalManifest),
 ) {
     for_each_locked_version(graph, keys, client, packument_cache_dir, |pkg, meta| {
-        if !describes_locked_artifact(meta, pkg) {
-            return;
+        if describes_locked_artifact(meta, pkg) {
+            set(pkg, &aube_resolver::LocalManifest::from_registry(meta));
         }
-        pkg.os = meta.os.iter().cloned().collect();
-        pkg.cpu = meta.cpu.iter().cloned().collect();
-        pkg.libc = meta.libc.iter().cloned().collect();
-        pkg.peer_dependencies = meta.peer_dependencies.clone();
-        pkg.peer_dependencies_meta = meta
-            .peer_dependencies_meta
-            .iter()
-            .map(|(name, peer)| {
-                let optional = peer.optional;
-                (name.clone(), aube_lockfile::PeerDepMeta { optional })
-            })
-            .collect();
     })
     .await;
 }
@@ -1132,7 +1149,14 @@ pub(super) async fn fill_package_metadata_before_fetch(
     let missing = fill_package_metadata_from_disk(graph, store, project_dir);
     let optional = optional_targets(graph);
     let optional: Vec<String> = missing.intersection(&optional).cloned().collect();
-    fill_package_metadata_from_registry(graph, optional, client, packument_cache_dir).await;
+    fill_from_registry_manifests(
+        graph,
+        optional,
+        client,
+        packument_cache_dir,
+        set_package_metadata,
+    )
+    .await;
     missing
 }
 
@@ -1250,10 +1274,11 @@ pub async fn fill_yarn_classic_holes(
     Ok(as_locked)
 }
 
-/// Fill in what a lockfile being converted doesn't record and the one it
-/// becomes does: the same fields, and the tarballs' integrity. A conversion
-/// downloads no packages, so it asks the registry about every one that isn't
-/// on disk, as Bun does after migrating a yarn or pnpm lockfile
+/// Fill in what a lockfile of `kind` doesn't record and the `target` it is being
+/// converted to does: the same fields, the ranges each package declares, the
+/// tarballs' integrity, and where they are. A conversion downloads no packages,
+/// so it asks the registry about every one that isn't on disk, as Bun does after
+/// migrating a yarn or pnpm lockfile
 /// (`fetch_necessary_package_metadata_after_yarn_or_pnpm_migration`).
 ///
 /// A lockfile that lacks an entry it needs is refused, since written out in
@@ -1262,6 +1287,7 @@ pub async fn fill_yarn_classic_holes(
 pub async fn backfill_imported_graph(
     graph: &mut LockfileGraph,
     kind: LockfileKind,
+    target: LockfileKind,
     project_dir: &Path,
 ) -> miette::Result<()> {
     if kind == LockfileKind::Yarn {
@@ -1276,18 +1302,83 @@ pub async fn backfill_imported_graph(
     if let DriftStatus::Stale { reason } = graph.check_required_entries(kind) {
         return Err(miette!("{} is broken: {reason}", kind.filename()));
     }
-    if kind.records_package_metadata() && kind.records_integrity() {
-        return Ok(());
-    }
+    graph.name_edges_by_key();
     let client = crate::commands::make_client(project_dir);
     let packument_cache_dir = crate::commands::packument_cache_dir_for_cwd(project_dir);
     if !kind.records_package_metadata() {
         let store = crate::commands::open_store_for_maintenance(project_dir)?;
         let missing = fill_package_metadata_from_disk(graph, &store, project_dir);
-        fill_package_metadata_from_registry(graph, missing, &client, &packument_cache_dir).await;
+        let set = set_package_metadata;
+        fill_from_registry_manifests(graph, missing, &client, &packument_cache_dir, set).await;
+    }
+    if target.records_declared_ranges() {
+        if !kind.records_declared_ranges() {
+            fill_declared_ranges(graph, &client, &packument_cache_dir, project_dir).await?;
+        }
+        // An override the target reads as well stays the reason for its version.
+        let fields: &[&str] = match target {
+            LockfileKind::Npm | LockfileKind::NpmShrinkwrap => &["overrides"],
+            LockfileKind::Bun => &["overrides", "resolutions"],
+            _ => &["resolutions"],
+        };
+        let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
+            .into_diagnostic()?;
+        if !fields.iter().any(|it| manifest.extra.contains_key(*it)) {
+            graph.pin_excluded_versions();
+        }
     }
     if !kind.records_integrity() {
         fill_integrity_from_registry(graph, &client, &packument_cache_dir).await;
+    }
+    if target.requires_tarball_url() {
+        crate::commands::record_tarball_urls(&client, graph);
+    }
+    Ok(())
+}
+
+/// The ranges every package declares, from its own manifest. A package without one
+/// keeps the versions it got, and its peers count as its dependencies.
+async fn fill_declared_ranges(
+    graph: &mut LockfileGraph,
+    client: &aube_registry::client::RegistryClient,
+    packument_cache_dir: &Path,
+    project_dir: &Path,
+) -> miette::Result<()> {
+    let store = crate::commands::open_store_for_maintenance(project_dir)?;
+    let set = set_declared_ranges;
+    let missing = fill_from_manifests_on_disk(graph, &store, project_dir, set);
+    let Some(first) = missing.first().and_then(|key| graph.packages.get(key)) else {
+        return Ok(());
+    };
+    // Without a network every fetch would go through its retries, minutes in all.
+    let mut policy = crate::commands::resolve_fetch_policy(project_dir);
+    policy.retries = policy.retries.min(1);
+    policy.retry_min_timeout_ms = policy.retry_min_timeout_ms.min(1000);
+    policy.retry_max_timeout_ms = policy.retry_max_timeout_ms.min(1000);
+    let config = crate::commands::load_npm_config(project_dir);
+    let probe = aube_registry::client::RegistryClient::from_config_with_policy(config, policy)
+        .fetch_packument_cached(first.registry_name(), packument_cache_dir)
+        .await;
+    use aube_registry::Error::{Http, NetworkDenied};
+    if !matches!(probe, Err(Http(_) | NetworkDenied(_))) {
+        fill_from_registry_manifests(graph, missing, client, packument_cache_dir, set).await;
+    }
+    let unread = |pkg: &aube_lockfile::LockedPackage| {
+        pkg.local_source.is_none() && !pkg.declared_dependencies_known
+    };
+    let packages = graph.packages.iter();
+    let unread: Vec<&str> = packages
+        .filter(|(_, pkg)| unread(pkg))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if !unread.is_empty() {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
+            "could not read what {} packages declare, so the converted lockfile lists the exact \
+             versions they got, their peers included: {}",
+            unread.len(),
+            first_few(&unread),
+        );
     }
     Ok(())
 }
@@ -1323,22 +1414,25 @@ async fn fill_integrity_from_registry(
         }
     })
     .await;
-    let mut unpinned: Vec<&str> = graph
+    let unpinned: Vec<&str> = graph
         .packages
         .iter()
         .filter(|(_, pkg)| unpinned(pkg))
         .map(|(key, _)| key.as_str())
         .collect();
     if !unpinned.is_empty() {
-        let count = unpinned.len();
-        unpinned.truncate(3);
         tracing::warn!(
-            "no integrity found for {count} packages, so the converted lockfile has none for \
-             them: {}{}",
-            unpinned.join(", "),
-            if count > unpinned.len() { ", …" } else { "" },
+            code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
+            "no integrity found for {} packages, so the converted lockfile has none for them: {}",
+            unpinned.len(),
+            first_few(&unpinned),
         );
     }
+}
+
+pub(super) fn first_few(keys: &[&str]) -> String {
+    let more = if keys.len() > 3 { ", …" } else { "" };
+    format!("{}{more}", keys[..keys.len().min(3)].join(", "))
 }
 
 /// The registry packages an optional edge of `graph` leads to.

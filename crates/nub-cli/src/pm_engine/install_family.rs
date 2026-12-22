@@ -1240,7 +1240,7 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
         }
     };
 
-    if let Err(e) = super::backfill_imported_graph(&mut graph, kind, &root) {
+    if let Err(e) = super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root) {
         restore(&backup);
         return Err(miette!("{e:#}"));
     }

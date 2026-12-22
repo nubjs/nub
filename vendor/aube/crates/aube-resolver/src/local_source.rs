@@ -97,6 +97,34 @@ impl LocalManifest {
         }
     }
 
+    /// What the registry says of a published version's manifest.
+    pub fn from_registry(meta: &aube_registry::VersionMetadata) -> Self {
+        let bundled = meta.bundled_dependencies.as_ref();
+        let peers = meta.peer_dependencies_meta.iter();
+        Self {
+            version: meta.version.clone(),
+            dependencies: meta.dependencies.clone(),
+            optional_dependencies: meta.optional_dependencies.clone(),
+            peer_dependencies: meta.peer_dependencies.clone(),
+            peer_dependencies_meta: peers
+                .map(|(name, peer)| {
+                    let optional = peer.optional;
+                    (name.clone(), aube_lockfile::PeerDepMeta { optional })
+                })
+                .collect(),
+            bundled_dependencies: bundled
+                .map(|bundled| bundled.names(&meta.dependencies))
+                .unwrap_or_default()
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            os: meta.os.clone(),
+            cpu: meta.cpu.clone(),
+            libc: meta.libc.clone(),
+            bin: meta.bin.clone(),
+        }
+    }
+
     fn parse(bytes: &[u8]) -> Result<Self, String> {
         aube_manifest::PackageJson::from_slice(bytes)
             .map(Self::from_package_json)
