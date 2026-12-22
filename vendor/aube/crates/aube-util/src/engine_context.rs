@@ -132,6 +132,12 @@ pub struct EngineContext {
     /// Bun itself from the version that dropped it).
     pub trusted_dependencies_honored: bool,
 
+    /// Whether every runtime a project declares is downloaded (`Some(true)`) or
+    /// none (`Some(false)`), as pnpm's `runtimeOnFail` can say. `None` (default)
+    /// leaves it to the `onFail` of each entry. A lockfile records the runtimes
+    /// that are downloaded, so this decides which of its pins are current.
+    pub runtime_downloads: Option<bool>,
+
     /// Whether aube reads the *branded pnpm* config-compat surface. `true`
     /// (default) is upstream behavior: aube consults pnpm's surfaces alongside
     /// its own. This single posture drives all three pnpm-branded read-sites
@@ -587,6 +593,7 @@ impl Default for EngineContext {
         Self {
             embedder_overrides: None,
             trusted_dependencies_honored: true,
+            runtime_downloads: None,
             read_branded_pnpm_config: true,
             read_pnpm_global_config: true,
             read_layout_from_workspace_yaml: true,

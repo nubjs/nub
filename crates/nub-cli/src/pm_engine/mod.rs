@@ -1063,6 +1063,23 @@ fn engine_session_inner(
     let scoped = scoped_install_settings(&native_install, native_mode, store_locality);
     aube_settings::set_embedder_defaults(setting_defaults);
     aube_util::update_engine_context(move |c| c.project_config_settings = scoped);
+    // `runtimeOnFail`, new in pnpm 11, is read here and not as a setting: Nub doesn't
+    // act on it, but it decides which runtimes pnpm's lockfile holds. Nub itself
+    // downloads any Node a project declares, so a `nub.lock` keeps every one.
+    let runtime_downloads = match &detected {
+        Some(DetectedLockfile {
+            kind: LockfileKind::Pnpm,
+            dir,
+            ..
+        }) => {
+            let has_setting = declared_pnpm_major_in(dir).is_none_or(|major| major >= 11);
+            let yaml = aube_manifest::workspace::load_raw(dir).unwrap_or_default();
+            let on_fail = yaml.get("runtimeOnFail").filter(|_| has_setting);
+            on_fail.map(|on_fail| on_fail.as_str() == Some("download"))
+        }
+        _ => Some(true),
+    };
+    aube_util::update_engine_context(|c| c.runtime_downloads = runtime_downloads);
     phantom_closure::set_native_config_seed(native_install.eject);
     // Route the engine's lifecycle scripts through nub's runtime augmentation
     // (project-pinned + augmented Node, shim on PATH, preload) — the SAME

@@ -601,12 +601,8 @@ pub fn write(
     // Push in the same order so a bun-authored lockfile round-trips
     // byte-identically rather than reshuffling the metadata blocks.
     let mut top_level_extras: Vec<(String, Value)> = Vec::new();
-    if !graph.trusted_dependencies.is_empty() {
-        let arr: Vec<Value> = graph
-            .trusted_dependencies
-            .iter()
-            .map(|s| Value::String(s.clone()))
-            .collect();
+    if let Some(names) = &graph.trusted_dependencies {
+        let arr = names.iter().map(|s| Value::String(s.clone())).collect();
         top_level_extras.push(("trustedDependencies".to_string(), Value::Array(arr)));
     }
     if !graph.patched_dependencies.is_empty() {

@@ -1470,7 +1470,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         bun_config_version: None,
         patched_dependencies,
         patched_dependency_hashes,
-        trusted_dependencies: Vec::new(),
+        trusted_dependencies: None,
         runtimes,
         extra_fields: BTreeMap::new(),
         workspace_extra_fields: BTreeMap::new(),

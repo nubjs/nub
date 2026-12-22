@@ -2101,7 +2101,7 @@ fn test_roundtrip_top_level_metadata() {
     );
     assert_eq!(
         graph.trusted_dependencies,
-        vec!["sharp".to_string(), "esbuild".to_string()],
+        Some(vec!["sharp".to_string(), "esbuild".to_string()]),
         "trustedDependencies must preserve bun's original order on parse"
     );
     assert_eq!(graph.catalogs["default"]["react"].specifier, "^18.2.0");

@@ -141,16 +141,16 @@ pub struct LockfileGraph {
     /// form for those instead of inventing a hash.
     pub patched_dependency_hashes: BTreeMap<String, String>,
     /// Top-level `trustedDependencies:` block (bun) — a package-name
-    /// allowlist for lifecycle script execution. Preserved so
-    /// re-emitting a bun.lock doesn't strip the allowlist and cause
-    /// subsequent installs to skip scripts the user explicitly
-    /// approved.
+    /// allowlist for lifecycle script execution. A record of what the
+    /// projects' `package.json` say, which is where Bun looks when it
+    /// decides about a script.
     ///
-    /// Kept as a `Vec` (not a set) so bun's original order round-trips
-    /// byte-identically; bun emits the list in insertion order. The
+    /// Kept as a `Vec` (not a set) so bun's original order, which is its
+    /// hash table's, round-trips byte-identically. The
     /// parser is responsible for deduping if the source lockfile
-    /// carried a duplicate.
-    pub trusted_dependencies: Vec<String>,
+    /// carried a duplicate. `None` and an empty list differ: only without a
+    /// list does Bun trust its own default names.
+    pub trusted_dependencies: Option<Vec<String>>,
     /// Pinned runtimes (pnpm 10.14+ `devEngines.runtime` recording): the
     /// importer that declares them, then the runtime's name (`node`), as
     /// each project of a workspace may pin its own. pnpm models a pinned
@@ -1816,7 +1816,7 @@ impl LockfileGraph {
         // record-patches pass re-stamps it on every write path. A
         // carry-forward would resurrect entries the user just
         // `patch-remove`d.
-        if self.trusted_dependencies.is_empty() {
+        if self.trusted_dependencies.is_none() {
             self.trusted_dependencies = prior.trusted_dependencies.clone();
         }
         // Runtime pins can't be recovered from a fresh package resolve

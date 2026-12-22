@@ -25,7 +25,7 @@ pub(super) struct RawBunLockfile {
     /// bun 1.1+ top-level `trustedDependencies:` — a package-name
     /// allowlist for lifecycle script execution.
     #[serde(default, rename = "trustedDependencies")]
-    pub(super) trusted_dependencies: Vec<String>,
+    pub(super) trusted_dependencies: Option<Vec<String>>,
     /// bun 1.2+ unnamed catalog (`catalog: { foo: "^1.0.0" }`).
     /// Pairs with pnpm's `catalog:` in `pnpm-workspace.yaml`.
     #[serde(default)]
