@@ -5,6 +5,7 @@ use crate::{
     DepType, DirectDep, DriftStatus, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
     LockfileKind,
 };
+use aube_util::overrides::OverrideMap;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -140,7 +141,7 @@ fn test_parse_root_specifiers_drive_drift() {
     assert_eq!(
         graph.check_drift_for_kind(
             &manifest,
-            &BTreeMap::new(),
+            &OverrideMap::new(),
             &[],
             &BTreeMap::new(),
             LockfileKind::Npm,
@@ -3005,7 +3006,13 @@ fn test_parse_npm_local_dep_target_is_not_a_workspace_member() {
         ),
     ];
     assert_eq!(
-        graph.check_drift_workspace(&members, &BTreeMap::new(), &[], &Default::default(), true),
+        graph.check_drift_workspace(
+            &members,
+            &OverrideMap::new(),
+            &[],
+            &Default::default(),
+            true
+        ),
         DriftStatus::Fresh
     );
 }
@@ -4793,7 +4800,7 @@ fn test_parse_npm_file_directories_inside_the_project_are_importers() {
     );
 
     let root = path.parent().unwrap();
-    let no_overrides = BTreeMap::new();
+    let no_overrides = OverrideMap::new();
     assert_eq!(
         graph.check_drift(&manifest, &no_overrides, &[], &Default::default()),
         DriftStatus::Fresh
@@ -4876,7 +4883,7 @@ fn test_write_byte_identical_to_native_npm_with_file_directory_flags() {
         graph.check_file_link_drift(
             path.parent().unwrap(),
             &manifest,
-            &BTreeMap::new(),
+            &OverrideMap::new(),
             &Default::default(),
             &from_disk,
         ),
@@ -5017,7 +5024,7 @@ fn test_npm_workspace_root_gaining_its_first_dependency_is_drift() {
     let drift = |root: &str| {
         graph.check_drift_workspace_for_kind(
             &members(root),
-            &BTreeMap::new(),
+            &OverrideMap::new(),
             &[],
             &Default::default(),
             true,

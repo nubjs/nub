@@ -155,6 +155,54 @@ fn frozen_follows_the_pinned_pnpm_version() {
 }
 
 #[test]
+fn frozen_accepts_the_override_the_pinned_pnpm_selects() {
+    let bare = ("dep", "file:./bare");
+    let ranged = ("dep@^1", "file:./ranged");
+    // Nub and every pnpm take the range-keyed override, but for pnpm through
+    // 11.28.12 when the bare one is declared last.
+    for (pin, bare_last_wins) in [("pnpm@11.28.12", true), ("pnpm@11.28.13", false)] {
+        for [first, last] in [[bare, ranged], [ranged, bare]] {
+            for (_, locked) in [bare, ranged] {
+                let fixture = Fixture::new();
+                fixture.write(
+                    "app/package.json",
+                    &format!(
+                        r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","dependencies":{{"dep":"^1.0.0"}}}}"#
+                    ),
+                );
+                let overrides = [first, last]
+                    .map(|(key, value)| format!("  {key}: {value}\n"))
+                    .concat();
+                fixture.write(
+                    "app/pnpm-workspace.yaml",
+                    &format!("packages: []\noverrides:\n{overrides}"),
+                );
+                fixture.write("app/bare/package.json", &local_package("dep", ""));
+                fixture.write("app/ranged/package.json", &local_package("dep", ""));
+                // pnpm records `file:./bare` as `file:bare`.
+                let dir = locked.trim_start_matches("file:./");
+                fixture.write(
+                    "app/pnpm-lock.yaml",
+                    &format!(
+                        "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  \
+                         excludeLinksFromLockfile: false\n\noverrides:\n{overrides}\nimporters:\n\n  \
+                         .:\n    dependencies:\n      dep:\n        specifier: file:{dir}\n        \
+                         version: file:{dir}\n\npackages:\n\n  dep@file:{dir}:\n    \
+                         resolution: {{directory: {dir}, type: directory}}\n\nsnapshots:\n\n  \
+                         dep@file:{dir}: {{}}\n"
+                    ),
+                );
+                if locked == ranged.1 || bare_last_wins && last == bare {
+                    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+                } else {
+                    fixture.frozen_refuses();
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_rebuilt_tarball_is_installed_again() {
     let fixture = Fixture::new();
     fixture.write(

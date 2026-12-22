@@ -1,7 +1,6 @@
 //! Parsing and matching for pnpm/yarn override selector keys.
 //!
-//! The manifest layer hands us a `BTreeMap<String, String>` where keys
-//! may be any of:
+//! The manifest layer hands us an [`OverrideMap`] whose keys may be any of:
 //!
 //! - bare name: `lodash`, `@babel/core`
 //! - version-pinned target: `lodash@<4.17.21`, `@scope/pkg@^1`
@@ -16,7 +15,13 @@
 //! depends on, asks it which override resolution applied. One module
 //! means one answer to which key claims a dependency and which wins.
 
-use std::collections::BTreeMap;
+use indexmap::IndexMap;
+
+/// Raw selector key → replacement spec, in declaration order: pnpm breaks a
+/// tie between overlapping selectors by it. Comparing two maps ignores the
+/// order, as pnpm's own lockfile check does. A key a later source declares
+/// again keeps its first position and takes the later value.
+pub type OverrideMap = IndexMap<String, String>;
 
 /// A compiled override rule: zero or more ancestor segments, one target
 /// segment, and the replacement spec (version, alias, etc.) taken from
@@ -53,15 +58,55 @@ impl Segment {
     pub fn is_wildcard(&self) -> bool {
         self.name.is_empty()
     }
+
+    /// Whether `broad` claims every version this segment does. A range npm
+    /// cannot parse covers only the same text.
+    fn covered_by(&self, broad: &Segment) -> bool {
+        self.name == broad.name
+            && match (&self.version_req, &broad.version_req) {
+                (_, None) => true,
+                (None, Some(_)) => false,
+                (Some(narrow), Some(broad)) => {
+                    narrow == broad
+                        || aube_semver::Range::parse(narrow)
+                            .zip(aube_semver::Range::parse(broad))
+                            .is_some_and(|(narrow, broad)| broad.covers(&narrow))
+                }
+            }
+    }
+
+    /// pnpm's `isIntersectingRange`: whether the selector claims a dependency
+    /// declared as `declared`. What npm cannot parse as a range, such as a tag,
+    /// an alias or a `catalog:` reference, meets only the same text.
+    fn claims_range(&self, declared: &str) -> bool {
+        self.version_req.as_deref().is_none_or(|req| {
+            req == declared
+                || aube_semver::Range::parse(declared)
+                    .zip(aube_semver::Range::parse(req))
+                    .is_some_and(|(declared, req)| declared.intersects(&req))
+        })
+    }
+}
+
+impl OverrideRule {
+    fn named_parents(&self) -> impl Iterator<Item = &Segment> {
+        self.parents.iter().filter(|p| !p.is_wildcard())
+    }
+
+    /// Whether `broad`, which names as many parents, claims every dependency
+    /// this rule does.
+    fn covered_by(&self, broad: &OverrideRule) -> bool {
+        self.named_parents()
+            .zip(broad.named_parents())
+            .all(|(narrow, broad)| narrow.covered_by(broad))
+            && self.target.covered_by(&broad.target)
+    }
 }
 
 /// Compile a map of raw selector keys → replacement specs into a list
-/// of `OverrideRule`s. Keys that don't parse are logged at trace level
-/// and dropped. The input map's BTreeMap ordering is preserved, which
-/// happens to give scope-then-name lexicographic ordering — fine for
-/// deterministic rule application since our matcher picks the first
-/// hit and the manifest already merged the precedence tiers.
-pub fn compile(raw: &BTreeMap<String, String>) -> Vec<OverrideRule> {
+/// of `OverrideRule`s, in declaration order. Keys that don't parse are
+/// logged at trace level and dropped.
+pub fn compile(raw: &OverrideMap) -> Vec<OverrideRule> {
     let mut out = Vec::with_capacity(raw.len());
     for (k, v) in raw {
         match parse_key(k) {
@@ -325,7 +370,7 @@ fn version_in_req(version: &str, req: &str) -> bool {
 /// Wildcard `**` parent segments don't inflate the score — `**/foo`
 /// is semantically equivalent to a bare `foo` and shouldn't
 /// out-rank a more specific `foo@<2`. Among equally specific rules the
-/// last in [`compile`]'s order (the manifest's key order) wins.
+/// greatest key wins.
 pub fn pick_override_spec(
     rules: &[OverrideRule],
     task_name: &str,
@@ -357,69 +402,233 @@ fn pick_best(
     ancestors: &[(String, String)],
     is_match: impl Fn(&OverrideRule, &[AncestorFrame<'_>]) -> bool,
 ) -> Option<String> {
-    most_specific(rules, ancestors, is_match)
-        .last()
+    let frames = ancestor_frames(ancestors);
+    rules
+        .iter()
+        .filter(|r| is_match(r, &frames))
+        .max_by_key(|r| {
+            let specificity =
+                r.named_parents().count() * 2 + usize::from(r.target.version_req.is_some());
+            (specificity, r.raw_key.as_str())
+        })
         .map(|r| r.replacement.clone())
 }
 
-/// The matching rules that tie on specificity, in [`compile`]'s order.
-fn most_specific<'a>(
-    rules: &'a [OverrideRule],
-    ancestors: &[(String, String)],
-    is_match: impl Fn(&OverrideRule, &[AncestorFrame<'_>]) -> bool,
-) -> Vec<&'a OverrideRule> {
-    let frames: Vec<AncestorFrame<'_>> = ancestors
+fn ancestor_frames(ancestors: &[(String, String)]) -> Vec<AncestorFrame<'_>> {
+    ancestors
         .iter()
         .map(|(n, v)| AncestorFrame {
             name: n,
             version: v,
         })
-        .collect();
-    let specificity = |r: &OverrideRule| {
-        let named_parents = r.parents.iter().filter(|p| !p.is_wildcard()).count();
-        named_parents * 2 + usize::from(r.target.version_req.is_some())
-    };
+        .collect()
+}
+
+/// Which override pnpm applies when several match one dependency. Under every
+/// order a rule that names parents outranks one that does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionOrder {
+    /// The first declared that no other match is strictly narrower than.
+    Narrowest,
+    /// The first declared, with those that name a target range ahead of the
+    /// rest.
+    FirstDeclared,
+    /// The head of a sort whose comparator puts the later of two intersecting
+    /// target ranges first, and the earlier of two disjoint ones. That is no
+    /// ordering, so past two matches the head depends on the sort, which
+    /// Node 26 changed.
+    LastDeclared { node_26: bool },
+}
+
+/// How a pnpm release selects a dependency's override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverrideSelection {
+    pub order: SelectionOrder,
+    /// Match a `catalog:` dependency by the catalog's range, rather than by
+    /// the reference text, which only a bare selector or that same text claims.
+    pub catalog_ranges: bool,
+}
+
+impl OverrideSelection {
+    /// Every selection a pnpm still in use makes, the current one first.
+    pub const ALL: [Self; 7] = [
+        Self {
+            order: SelectionOrder::Narrowest,
+            catalog_ranges: true,
+        },
+        Self {
+            order: SelectionOrder::FirstDeclared,
+            catalog_ranges: true,
+        },
+        Self {
+            order: SelectionOrder::FirstDeclared,
+            catalog_ranges: false,
+        },
+        Self {
+            order: SelectionOrder::LastDeclared { node_26: false },
+            catalog_ranges: false,
+        },
+        Self {
+            order: SelectionOrder::LastDeclared { node_26: true },
+            catalog_ranges: false,
+        },
+        Self {
+            order: SelectionOrder::LastDeclared { node_26: false },
+            catalog_ranges: true,
+        },
+        Self {
+            order: SelectionOrder::LastDeclared { node_26: true },
+            catalog_ranges: true,
+        },
+    ];
+
+    /// The selections the pnpm release `(major, minor, patch)` makes, by the
+    /// Node that runs it.
+    pub fn of_pnpm(release: (u64, u64, u64)) -> &'static [Self] {
+        let all: &'static [Self] = &Self::ALL;
+        match release {
+            (..=10, ..) | (11, ..=27, _) | (11, 28, ..=11) => &all[3..5],
+            (11, 28, 12) => &all[5..],
+            (12, ..=19, _) => &all[2..3],
+            (12, 20..=21, _) => &all[1..2],
+            _ => &all[..1],
+        }
+    }
+
+    /// The replacement for a dependency `name` declared as `spec`, whose
+    /// `catalog:` reference, if it is one, names `range`. A direct dependency's
+    /// one ancestor is its importer.
+    fn pick<'a>(
+        self,
+        rules: &'a [OverrideRule],
+        name: &str,
+        spec: &str,
+        range: &str,
+        ancestors: &[(String, String)],
+    ) -> Option<&'a str> {
+        let declared = if self.catalog_ranges { range } else { spec };
+        let matching = most_named_parents(rules, ancestors, |r, frames| {
+            r.target.name == name
+                && r.target.claims_range(declared)
+                && match_parent_chain(&r.parents, frames)
+        });
+        self.order.pick(&matching).map(|r| r.replacement.as_str())
+    }
+}
+
+impl SelectionOrder {
+    fn pick<'a>(self, matching: &[&'a OverrideRule]) -> Option<&'a OverrideRule> {
+        let mut candidates = matching.iter().copied();
+        match self {
+            Self::Narrowest => candidates.find(|rule| {
+                !matching
+                    .iter()
+                    .any(|other| other.covered_by(rule) && !rule.covered_by(other))
+            }),
+            Self::FirstDeclared => candidates
+                .clone()
+                .find(|rule| rule.target.version_req.is_some())
+                .or_else(|| candidates.next()),
+            // Through 24, Node keeps the run the list opens with, reversed if
+            // each rule goes before the last. Binary search places the rest.
+            Self::LastDeclared { node_26 } => {
+                let mut sorted = matching.to_vec();
+                let goes_before = |a: &OverrideRule, b: &OverrideRule| {
+                    let a = a.target.version_req.as_deref().unwrap_or_default();
+                    b.target.claims_range(a)
+                };
+                let reversed = matches!(sorted[..], [a, b, ..] if goes_before(b, a));
+                let run = 1 + sorted
+                    .windows(2)
+                    .take_while(|pair| !node_26 && goes_before(pair[1], pair[0]) == reversed)
+                    .count();
+                if reversed {
+                    sorted[..run].reverse();
+                }
+                for i in run..sorted.len() {
+                    let (mut low, mut high) = (0, i);
+                    while low < high {
+                        let mid = (low + high) / 2;
+                        if goes_before(sorted[i], sorted[mid]) {
+                            high = mid;
+                        } else {
+                            low = mid + 1;
+                        }
+                    }
+                    sorted[low..=i].rotate_right(1);
+                }
+                sorted.first().copied()
+            }
+        }
+    }
+}
+
+/// The matching rules that name the most parents, in declaration order.
+fn most_named_parents<'a>(
+    rules: &'a [OverrideRule],
+    ancestors: &[(String, String)],
+    is_match: impl Fn(&OverrideRule, &[AncestorFrame<'_>]) -> bool,
+) -> Vec<&'a OverrideRule> {
+    let frames = ancestor_frames(ancestors);
     let matching: Vec<&OverrideRule> = rules.iter().filter(|r| is_match(r, &frames)).collect();
-    let top = matching.iter().map(|r| specificity(r)).max();
+    let most = matching.iter().map(|r| r.named_parents().count()).max();
     matching
         .into_iter()
-        .filter(|r| Some(specificity(r)) == top)
+        .filter(|r| Some(r.named_parents().count()) == most)
         .collect()
 }
 
 /// The specifiers a lockfile may record for a root importer's direct
 /// dependency declared as `spec`, which an override rewrote. `range` is
 /// what resolution starts from: `spec`, or for a `catalog:` reference the
-/// catalog's range.
-///
-/// Resolution takes the last of the most specific rules that apply, in key
-/// order, and pnpm one of them by declaration order, which a sorted map
-/// cannot see, so each of their replacements is one. When that pick changes
-/// the range, resolution matches the overrides once more against the new
-/// value and records what that second pass gives.
+/// catalog's range. `by_pnpm` is every way the project's pnpm may have
+/// selected the override, for the importer `importer` names with its version.
 pub fn root_override_specs(
     rules: &[OverrideRule],
     name: &str,
     spec: &str,
     range: &str,
+    importer: &[(String, String)],
+    by_pnpm: &[OverrideSelection],
 ) -> Vec<String> {
-    let catalog_reference = crate::pkg::is_catalog_spec(spec);
-    let tied = most_specific(rules, &[], |r, frames| {
-        if catalog_reference {
-            matches_catalog_reference(r, name, spec, frames)
-        } else {
-            matches(r, name, spec, frames)
+    let first = if crate::pkg::is_catalog_spec(spec) {
+        pick_catalog_override_spec(rules, name, spec, &[])
+    } else {
+        pick_override_spec(rules, name, spec, &[])
+    };
+    // When its first pick changes the range, resolution matches the overrides
+    // once more against the new value and records what that gives.
+    let resolved = match first {
+        Some(first) if first != "-" && first != range => {
+            pick_override_spec(rules, name, &first, &[]).or(Some(first))
         }
-    });
-    let mut specs: Vec<String> = tied.iter().map(|r| r.replacement.clone()).collect();
-    if let Some(first) = tied
-        .last()
-        .map(|r| r.replacement.as_str())
-        .filter(|first| *first != "-" && *first != range)
-    {
-        specs.extend(pick_override_spec(rules, name, first, &[]));
-    }
-    specs
+        first => first,
+    };
+    by_pnpm
+        .iter()
+        .filter_map(|selection| selection.pick(rules, name, spec, range, importer))
+        .map(str::to_string)
+        .chain(resolved)
+        .collect()
+}
+
+/// Whether the specifier `recorded` for a dependency of the importer at
+/// `importer_path` is the override value `value`. An override takes a relative
+/// `file:` or `link:` path from the project root, and pnpm records it from the
+/// importer, normalized.
+pub fn records_override(recorded: &str, value: &str, importer_path: &str) -> bool {
+    let same_path = |protocol: &str| {
+        let (recorded, value) = recorded
+            .strip_prefix(protocol)
+            .zip(value.strip_prefix(protocol))?;
+        let recorded = std::path::Path::new(importer_path).join(recorded);
+        let normalize = crate::path::normalize_dep_path;
+        Some(normalize(&recorded.to_string_lossy()) == normalize(value))
+    };
+    recorded == value
+        || same_path("file:")
+            .or_else(|| same_path("link:"))
+            .unwrap_or_default()
 }
 
 /// The package an override key targets, ancestor chains included
@@ -433,7 +642,7 @@ mod tests {
     use super::*;
 
     fn rule(key: &str, value: &str) -> OverrideRule {
-        let mut m = BTreeMap::new();
+        let mut m = OverrideMap::new();
         m.insert(key.to_string(), value.to_string());
         compile(&m).into_iter().next().unwrap()
     }
@@ -570,11 +779,160 @@ mod tests {
 
     #[test]
     fn rejects_empty_segments() {
-        let mut m = BTreeMap::new();
+        let mut m = OverrideMap::new();
         m.insert("foo>".to_string(), "1".to_string());
         m.insert(">foo".to_string(), "1".to_string());
         m.insert("".to_string(), "1".to_string());
         assert!(compile(&m).is_empty());
+    }
+
+    /// What each pnpm installs, measured with 10.34.10, 11.28.10 to 11.28.13,
+    /// 11.29.1, 12.17.0 to 12.22.0 and 12.30.1.
+    #[test]
+    fn each_pnpm_selects_its_own_way_among_overlapping_overrides() {
+        const WIDE: (&str, &str) = ("semver@>=7.0.0 <8", "wide");
+        const NARROW: (&str, &str) = ("semver@>=7.5.0 <8", "narrow");
+        const LOW: (&str, &str) = ("semver@>=7.0.0 <7.7.0", "low");
+        const DISJOINT: (&str, &str) = ("semver@>=7.0.0 <7.2.0", "disjoint");
+        const BARE: (&str, &str) = ("semver", "bare");
+        const TAG: (&str, &str) = ("semver@latest", "tag");
+        const REFERENCE: (&str, &str) = ("semver@catalog:", "reference");
+        const ANY: (&str, &str) = ("semver@*", "any");
+        const EXACT: (&str, &str) = ("semver@7.6.0-rc.1", "exact");
+        const PARENT: (&str, &str) = ("make-dir>semver", "parent");
+        const PARENT_RANGE: (&str, &str) = ("make-dir@^4>semver", "parent range");
+        const CHILD_RANGE: (&str, &str) = ("make-dir>semver@^7.5.0", "child range");
+        type Row<'a> = (&'a str, &'a [(&'a str, &'a str)], [Option<&'a str>; 5]);
+        // Columns: through 11.28.11, 11.28.12, 12.0 to 12.19, 12.20 to 12.21,
+        // 11.28.13 and 12.22 on.
+        let all = |last, first, narrowest| [last, last, first, first, narrowest].map(Some);
+        let rows: &[Row] = &[
+            ("^7", &[BARE, NARROW], all("narrow", "narrow", "narrow")),
+            ("^7", &[NARROW, BARE], all("bare", "narrow", "narrow")),
+            ("^7", &[WIDE, NARROW], all("narrow", "wide", "narrow")),
+            ("^7", &[NARROW, WIDE], all("wide", "narrow", "narrow")),
+            ("^7", &[LOW, NARROW], all("narrow", "low", "low")),
+            ("^7", &[NARROW, LOW], all("low", "narrow", "narrow")),
+            (
+                "^7",
+                &[DISJOINT, NARROW],
+                all("disjoint", "disjoint", "disjoint"),
+            ),
+            ("^7", &[NARROW, DISJOINT], all("narrow", "narrow", "narrow")),
+            (
+                "^7",
+                &[DISJOINT, BARE, NARROW],
+                all("narrow", "disjoint", "disjoint"),
+            ),
+            (
+                "^7",
+                &[BARE, DISJOINT, NARROW],
+                all("disjoint", "disjoint", "disjoint"),
+            ),
+            ("^7", &[PARENT, NARROW], all("parent", "parent", "parent")),
+            ("^7", &[NARROW, PARENT], all("parent", "parent", "parent")),
+            (
+                "^7",
+                &[PARENT_RANGE, PARENT],
+                all("parent", "parent range", "parent range"),
+            ),
+            (
+                "^7",
+                &[PARENT, PARENT_RANGE],
+                all("parent range", "parent", "parent range"),
+            ),
+            (
+                "^7.5.3",
+                &[PARENT_RANGE, CHILD_RANGE],
+                all("child range", "child range", "parent range"),
+            ),
+            (
+                "^7.5.3",
+                &[CHILD_RANGE, PARENT_RANGE],
+                all("parent range", "child range", "child range"),
+            ),
+            (
+                "catalog:",
+                &[WIDE],
+                [None, Some("wide"), None, Some("wide"), Some("wide")],
+            ),
+            (
+                "catalog:",
+                &[BARE, WIDE],
+                ["bare", "wide", "bare", "wide", "wide"].map(Some),
+            ),
+            (
+                "catalog:",
+                &[WIDE, BARE],
+                ["bare", "bare", "bare", "wide", "wide"].map(Some),
+            ),
+            // npm's `intersects` reads the declared range first.
+            ("*", &[EXACT], [Some("exact"); 5]),
+            ("7.6.0-rc.1", &[ANY], [None; 5]),
+            ("catalog:alias", &[WIDE], [None; 5]),
+            ("catalog:alias", &[WIDE, BARE], [Some("bare"); 5]),
+            (
+                "catalog:",
+                &[REFERENCE, BARE],
+                ["reference", "bare", "reference", "bare", "bare"].map(Some),
+            ),
+            ("^7", &[TAG, WIDE], [Some("wide"); 5]),
+            ("latest", &[WIDE, TAG], [Some("tag"); 5]),
+            ("npm:other@7.6.0", &[WIDE], [None; 5]),
+        ];
+        let parent = [("make-dir".to_string(), "4.0.0".to_string())];
+        for (spec, overrides, want) in rows {
+            let overrides: OverrideMap = overrides
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let rules = compile(&overrides);
+            let range = match *spec {
+                "catalog:" => "^7",
+                "catalog:alias" => "npm:other@7.6.0",
+                spec => spec,
+            };
+            for (column, release) in [
+                (0, (10, 34, 4)),
+                (0, (11, 28, 11)),
+                (1, (11, 28, 12)),
+                (2, (12, 19, 0)),
+                (3, (12, 20, 0)),
+                (3, (12, 21, 0)),
+                (4, (11, 28, 13)),
+                (4, (11, 29, 1)),
+                (4, (12, 22, 0)),
+            ] {
+                assert_eq!(
+                    OverrideSelection::of_pnpm(release)[0]
+                        .pick(&rules, "semver", spec, range, &parent),
+                    want[column],
+                    "pnpm {release:?}, {spec}, {overrides:?}"
+                );
+            }
+        }
+        // Past two matches, the Node running the older pnpm has a say.
+        let rules = compile(
+            &[DISJOINT, BARE, NARROW]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+        );
+        let picks: Vec<_> = OverrideSelection::of_pnpm((10, 34, 4))
+            .iter()
+            .map(|selection| selection.pick(&rules, "semver", "^7", "^7", &[]))
+            .collect();
+        assert_eq!(picks, [Some("narrow"), Some("bare")]);
+    }
+
+    #[test]
+    fn a_recorded_local_path_starts_from_its_importer() {
+        let records = |recorded, value, importer| records_override(recorded, value, importer);
+        assert!(records("file:bare", "file:./bare", "."));
+        assert!(records("link:../../libs/x", "link:./libs/x", "packages/a"));
+        assert!(records("link:../../../x", "link:../x", "packages/a"));
+        assert!(!records("link:libs/x", "link:./libs/y", "packages/a"));
+        assert!(!records("link:bare", "file:./bare", "."));
+        assert!(records("7.6.0", "7.6.0", "packages/a"));
     }
 
     #[test]

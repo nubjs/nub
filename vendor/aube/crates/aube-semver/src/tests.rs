@@ -1375,6 +1375,34 @@ const NPM_INTERSECTS: &[(&str, &str, bool)] = &[
     ("1.2.3", "*", true),
 ];
 
+/// `(a, b, whether a admits every version b does)`, judged by npm's
+/// `satisfies`.
+const NPM_COVERS: &[(&str, &str, bool)] = &[
+    ("^7", ">=7.5.0 <8", true),
+    (">=7.5.0 <8", "^7", false),
+    ("^7", "7", true),
+    ("7", "^7", true),
+    (">=7.0.0 <7.7.0", ">=7.5.0 <8", false),
+    (">=7.5.0 <8", ">=7.0.0 <7.7.0", false),
+    ("*", ">=1", true),
+    (">=1", "*", false),
+    // 7.5.1 is no bound of either.
+    ("<=7.5.0", "<7.6.0", false),
+    // Two sets that only cover it together, touching at 2.0.0.
+    ("^1 || ^2", ">=1.5.0 <3", true),
+    ("^1 || >=2.0.1 <3", ">=1.5.0 <3", false),
+    (">1.2.3", ">=1.2.4", true),
+    (">=1.2.4", ">1.2.3", true),
+    // Only a comparator with a prerelease of 1.0.0 admits one.
+    ("*", ">=1.0.0-rc.1", false),
+    (">=1.0.0-0", ">=1.0.0-rc.1", true),
+    (">=1.0.0-rc.1", ">=1.0.0-0", false),
+    (">=1.0.0-rc.1", ">1.0.0-rc.1", true),
+    (">1.0.0-rc.1", ">=1.0.0-rc.1", false),
+    (">=1.0.0-rc.1", ">=1.0.0", true),
+    ("<1.0.0", "<1.0.0-rc.1", false),
+];
+
 /// `(range, semver.minVersion(range))`.
 const NPM_MIN_VERSION: &[(&str, Option<&str>)] = &[
     (">=3.0.0-0 <3.0.0 >=3.0.0-beta.1", Some("3.0.0-beta.1")),
@@ -1439,7 +1467,7 @@ fn loose_ranges_read_and_match_as_npm_loose_does() {
 }
 
 #[test]
-fn intersects_and_min_version_match_npm() {
+fn intersects_covers_and_min_version_match_npm() {
     let mut wrong = Vec::new();
     for (a, b, want) in NPM_INTERSECTS {
         let got = Range::parse(a)
@@ -1447,6 +1475,12 @@ fn intersects_and_min_version_match_npm() {
             .intersects(&Range::parse(b).unwrap());
         if got != *want {
             wrong.push(format!("intersects({a:?}, {b:?}): npm {want}, ours {got}"));
+        }
+    }
+    for (a, b, want) in NPM_COVERS {
+        let got = Range::parse(a).unwrap().covers(&Range::parse(b).unwrap());
+        if got != *want {
+            wrong.push(format!("covers({a:?}, {b:?}): npm {want}, ours {got}"));
         }
     }
     for (range, want) in NPM_MIN_VERSION {

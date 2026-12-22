@@ -35,6 +35,7 @@ pub use source::{
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
+use aube_util::overrides::OverrideMap;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,7 +67,7 @@ pub struct LockfileGraph {
     /// re-running the resolver. The resolver parses these into
     /// `override_rule::OverrideRule`s at the start of each resolve
     /// pass.
-    pub overrides: BTreeMap<String, String>,
+    pub overrides: OverrideMap,
     /// pnpm's top-level `packageExtensionsChecksum:` — a `sha256-`
     /// prefixed `object-hash` of the effective `packageExtensions`
     /// config. Lets pnpm detect that the extensions changed (and the

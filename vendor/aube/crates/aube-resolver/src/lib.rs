@@ -101,6 +101,7 @@ use types::format_iso8601_utc;
 use aube_lockfile::DepType;
 use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
+use aube_util::overrides::OverrideMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -151,7 +152,7 @@ pub struct Resolver {
     /// replacement spec). Round-tripped verbatim through the lockfile
     /// for drift detection; the compiled form in `override_rules` is
     /// what the resolver hot loop actually consults.
-    overrides: BTreeMap<String, String>,
+    overrides: OverrideMap,
     /// Compiled view of `overrides`. Built by `with_overrides`.
     /// Unparseable selector keys are dropped at compile time so the
     /// matcher never has to think about them.

@@ -670,7 +670,7 @@ fn pick_override_spec_respects_aliased_version_tail() {
     // `npm:@descript/immer@6.0.9-patched.1`. The version tail is
     // outside the selector's range, so the override must NOT fire
     // (pnpm parity). Regression for #174.
-    let mut raw = BTreeMap::new();
+    let mut raw = OverrideMap::new();
     raw.insert("immer@>=7.0.0 <9.0.6".to_string(), "11.1.4".to_string());
     let rules = compile(&raw);
     assert_eq!(
@@ -6262,7 +6262,7 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
         packages: existing_pkgs,
         importers: BTreeMap::new(),
         settings: Default::default(),
-        overrides: BTreeMap::new(),
+        overrides: OverrideMap::new(),
         package_extensions_checksum: None,
         pnpmfile_checksum: None,
         ignored_optional_dependencies: BTreeSet::new(),
@@ -6339,7 +6339,7 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
         packages: existing_pkgs,
         importers: BTreeMap::new(),
         settings: Default::default(),
-        overrides: BTreeMap::new(),
+        overrides: OverrideMap::new(),
         package_extensions_checksum: None,
         pnpmfile_checksum: None,
         ignored_optional_dependencies: BTreeSet::new(),
@@ -6394,7 +6394,7 @@ async fn an_override_counts_on_a_reused_edge_that_already_holds_its_value() {
     ));
     let mut resolver = Resolver::new(client)
         .with_project_root(project.path().to_path_buf())
-        .with_overrides(BTreeMap::from([("child".to_string(), spec.clone())]));
+        .with_overrides(OverrideMap::from([("child".to_string(), spec.clone())]));
 
     let existing = LockfileGraph {
         packages: BTreeMap::from([(
@@ -6440,7 +6440,8 @@ async fn an_override_counts_on_a_reused_edge_that_already_holds_its_value() {
 // unable to install until its lockfile was deleted.
 #[tokio::test]
 async fn a_removed_override_sends_a_reused_parent_back_to_its_declared_range() {
-    let override_rule = BTreeMap::from([("child".to_string(), "file:./vendor/child".to_string())]);
+    let override_rule =
+        OverrideMap::from([("child".to_string(), "file:./vendor/child".to_string())]);
     let declares_a_range = BTreeMap::from([("child".to_string(), "^1.0.0".to_string())]);
     let declares_another_source = BTreeMap::from([(
         "child".to_string(),
@@ -6455,9 +6456,9 @@ async fn a_removed_override_sends_a_reused_parent_back_to_its_declared_range() {
     for (overrides, declared, peer) in [
         (override_rule.clone(), None, false),
         (override_rule, Some(declares_that_source), false),
-        (BTreeMap::new(), Some(declares_a_range), false),
-        (BTreeMap::new(), Some(declares_another_source), false),
-        (BTreeMap::new(), None, true),
+        (OverrideMap::new(), Some(declares_a_range), false),
+        (OverrideMap::new(), Some(declares_another_source), false),
+        (OverrideMap::new(), None, true),
     ] {
         let client = Arc::new(aube_registry::client::RegistryClient::new(
             "http://127.0.0.1:0",
@@ -7341,7 +7342,7 @@ async fn catalog_override_records_pnpm_resolved_lockfile_shape() {
             ("123numeric".to_string(), "1.0.0".to_string()),
         ]),
     )]);
-    let overrides = BTreeMap::from([
+    let overrides = OverrideMap::from([
         ("is-number".to_string(), "catalog:".to_string()),
         (
             "parent/is-number@>=7.0.0".to_string(),
@@ -7385,7 +7386,7 @@ async fn skipped_optional_override_keeps_raw_manifest_specifier() {
     let client = Arc::new(aube_registry::client::RegistryClient::new(
         "http://127.0.0.1:0",
     ));
-    let overrides = BTreeMap::from([("platform-only".to_string(), "7.0.0".to_string())]);
+    let overrides = OverrideMap::from([("platform-only".to_string(), "7.0.0".to_string())]);
     let mut resolver = Resolver::new(client).with_overrides(overrides);
     resolver.cache.insert("platform-only".to_string(), optional);
 
@@ -7418,7 +7419,7 @@ async fn override_with_bare_range_undoes_prior_alias() {
     let client = Arc::new(aube_registry::client::RegistryClient::new(
         "http://127.0.0.1:0",
     ));
-    let mut overrides: BTreeMap<String, String> = BTreeMap::new();
+    let mut overrides = OverrideMap::new();
     overrides.insert("js-yaml@<3.14.2".to_string(), "^3.14.2".to_string());
 
     let mut resolver = Resolver::new(client).with_overrides(overrides);
@@ -7478,7 +7479,7 @@ async fn overrides_match_a_catalog_dependency_by_its_catalog_reference() {
             "js-yaml".to_string(),
             "npm:@zkochan/js-yaml@0.0.11".to_string(),
         );
-        let mut overrides: BTreeMap<String, String> = BTreeMap::new();
+        let mut overrides = OverrideMap::new();
         overrides.insert(override_key.to_string(), "^3.14.2".to_string());
         let mut resolver = Resolver::new(client)
             .with_catalogs(catalogs)
@@ -7530,7 +7531,7 @@ async fn frozen_check_accepts_what_resolution_wrote_for_a_catalog_dependency() {
         .entry("default".to_string())
         .or_default()
         .insert("is-odd".to_string(), "^3.0.0".to_string());
-    let overrides: BTreeMap<String, String> = [("is-odd", "2.0.0"), ("is-odd@>=3", "3.0.1")]
+    let overrides: OverrideMap = [("is-odd", "2.0.0"), ("is-odd@>=3", "3.0.1")]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
@@ -7576,7 +7577,7 @@ async fn frozen_check_accepts_what_resolution_wrote_for_a_range_override() {
         ),
         (&[("semver@^7", "6.3.1"), ("semver@^6", "6.3.2")], "6.3.2"),
     ] {
-        let overrides: BTreeMap<String, String> = overrides
+        let overrides: OverrideMap = overrides
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();

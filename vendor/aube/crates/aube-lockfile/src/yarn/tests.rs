@@ -4199,7 +4199,7 @@ fn a_classic_manifest_keeps_a_repeated_dependency_in_one_section() {
     assert_eq!(
         graph.check_drift_workspace_for_kind(
             &manifests,
-            &BTreeMap::new(),
+            &aube_util::overrides::OverrideMap::new(),
             &[],
             &BTreeMap::new(),
             true,

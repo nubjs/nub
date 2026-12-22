@@ -809,6 +809,48 @@ impl Range {
         })
     }
 
+    /// Whether this range admits every version `other` does, by npm's
+    /// `satisfies`, prerelease rule included.
+    ///
+    /// Each range is a union of intervals, so what it admits changes only at
+    /// a comparator's version: asking about each one, and about the versions
+    /// that begin the intervals after it, decides every version there is.
+    pub fn covers(&self, other: &Range) -> bool {
+        let release = |v: &Version, patch: u64| Version {
+            patch,
+            prerelease: Vec::new(),
+            ..v.clone()
+        };
+        let zero = || vec![Identifier::Numeric("0".into())];
+        let bounds = self.sets.iter().chain(&other.sets).flatten();
+        let probes = bounds.filter_map(|c| c.0.as_ref()).flat_map(|(_, v)| {
+            let first_prerelease = Version {
+                prerelease: zero(),
+                ..v.clone()
+            };
+            let next_prerelease = Version {
+                prerelease: [v.prerelease.clone(), zero()].concat(),
+                ..v.clone()
+            };
+            [
+                v.clone(),
+                release(v, v.patch),
+                release(v, v.patch + 1),
+                first_prerelease,
+                next_prerelease,
+            ]
+        });
+        let lowest = Version {
+            major: 0,
+            minor: 0,
+            patch: 0,
+            prerelease: Vec::new(),
+        };
+        std::iter::once(lowest)
+            .chain(probes)
+            .all(|v| !other.satisfies(&v) || self.satisfies(&v))
+    }
+
     /// The range both admit: every set of one joined with every set of the
     /// other, each joined set needing all comparators of both.
     pub fn intersect(&self, other: &Range) -> Range {

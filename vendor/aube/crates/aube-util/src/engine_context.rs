@@ -85,7 +85,7 @@ pub struct EngineContext {
     /// project (e.g. honoring only the active package manager's native field).
     /// aube assigns no policy — it consumes whatever map the embedder computed,
     /// typically from `PackageJson::tagged_overrides`.
-    pub embedder_overrides: Option<BTreeMap<String, String>>,
+    pub embedder_overrides: Option<crate::overrides::OverrideMap>,
 
     /// Whether Bun's top-level `trustedDependencies` array contributes to the
     /// lifecycle build allowlist. `true` (default) preserves upstream behavior
@@ -234,6 +234,11 @@ pub struct EngineContext {
     /// matches a `file:` package's manifest, as pnpm does before 11.28.7.
     /// Refusing it is the default.
     pub frozen_accepts_local_drift: bool,
+
+    /// The ways the project's pnpm may select among the overrides that match
+    /// one dependency, which decide the specifier its lockfile records. All of
+    /// them when no version is known, as any pnpm may have written the lockfile.
+    pub override_selections: &'static [crate::overrides::OverrideSelection],
 
     /// Whether a list setting's plain `key=value` line in a `.npmrc` file is
     /// one element, as npm's `ini` reads it and pnpm keeps it:
@@ -543,6 +548,7 @@ impl Default for EngineContext {
             ignored_pnpmfile_keeps_checksum: true,
             global_pnpmfile_duplicate_hashed: true,
             frozen_accepts_local_drift: false,
+            override_selections: &crate::overrides::OverrideSelection::ALL,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
             invocation_dir: None,

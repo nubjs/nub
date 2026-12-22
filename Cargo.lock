@@ -475,6 +475,7 @@ dependencies = [
  "blake3",
  "bytes",
  "foldhash 0.2.0",
+ "indexmap 2.14.0",
  "libc",
  "node-semver",
  "nub-host-guard",

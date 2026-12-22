@@ -4,6 +4,7 @@ use crate::{
     ResolvedPackage, Resolver, SupportedArchitectures, override_rule,
 };
 use aube_registry::client::RegistryClient;
+use aube_util::overrides::OverrideMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,7 +34,7 @@ impl Resolver {
             auto_install_peers: true,
             exclude_links_from_lockfile: false,
             supported_architectures: SupportedArchitectures::default(),
-            overrides: BTreeMap::new(),
+            overrides: OverrideMap::new(),
             override_rules: Vec::new(),
             ignored_optional_dependencies: BTreeSet::new(),
             resolution_mode: ResolutionMode::Highest,
@@ -92,7 +93,7 @@ impl Resolver {
                 auto_install_peers: true,
                 exclude_links_from_lockfile: false,
                 supported_architectures: SupportedArchitectures::default(),
-                overrides: BTreeMap::new(),
+                overrides: OverrideMap::new(),
                 override_rules: Vec::new(),
                 ignored_optional_dependencies: BTreeSet::new(),
                 resolution_mode: ResolutionMode::Highest,
@@ -294,7 +295,7 @@ impl Resolver {
     /// with the rule's replacement before any packument fetch or
     /// version pick. Workspace + manifest sources are merged by the
     /// caller.
-    pub fn with_overrides(mut self, overrides: BTreeMap<String, String>) -> Self {
+    pub fn with_overrides(mut self, overrides: OverrideMap) -> Self {
         self.override_rules = override_rule::compile(&overrides);
         self.overrides = overrides;
         self
