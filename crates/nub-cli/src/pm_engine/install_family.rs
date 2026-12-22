@@ -1263,20 +1263,25 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
         }
     };
 
-    match aube_lockfile::write_lockfile_as(&root, &graph, &manifest, LockfileKind::Pnpm) {
-        Ok(_) => {
+    let write = aube::commands::install::write_imported_lockfile;
+    match write(&root, &graph, &manifest, LockfileKind::Pnpm) {
+        Ok(written) => {
             if let Some(aside) = backup {
                 let _ = std::fs::remove_file(aside);
             }
+            let projects = match written {
+                1 => String::new(),
+                n => format!(" in {n} projects"),
+            };
             Ok(format!(
-                "Imported {} packages from {} to {target_name}",
+                "Imported {} packages from {} to {target_name}{projects}",
                 graph.packages.len(),
                 kind.filename(),
             ))
         }
         Err(e) => {
             restore(&backup);
-            Err(miette::Report::new(e)).wrap_err_with(|| format!("failed to write {target_name}"))
+            Err(e)
         }
     }
 }

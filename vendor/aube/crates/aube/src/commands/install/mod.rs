@@ -70,9 +70,11 @@ use lifecycle::{
 };
 pub use resolve::backfill_imported_graph;
 pub(crate) use workspace::{
-    order_lifecycle_manifests, parse_installed_graph, parse_project_lockfile,
-    unshared_lockfile_workspace_root,
+    importer_project_dir, link_workspace_projects, order_lifecycle_manifests,
+    parse_installed_graph, parse_member_lockfile_with_kind, parse_project_lockfile,
+    per_project_lockfile_root, project_lockfile_graph,
 };
+pub use workspace::{unshared_lockfile_workspace_root, write_imported_lockfile};
 
 /// Record the project's pnpm pin in `pnpm-lock.yaml`'s env document after
 /// the lockfile is written (pnpm 11+ parity; see

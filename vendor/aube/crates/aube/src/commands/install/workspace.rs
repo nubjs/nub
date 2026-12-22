@@ -252,7 +252,7 @@ pub(super) fn project_hook_importers(
         .collect()
 }
 
-pub(super) fn importer_project_dir(
+pub(crate) fn importer_project_dir(
     workspace_root: &std::path::Path,
     importer_path: &str,
 ) -> std::path::PathBuf {
@@ -305,7 +305,7 @@ fn relative_or_original(target: &Path, base: &Path, original: &Path) -> PathBuf 
 /// `link:` path is relative to the project rather than the workspace root.
 /// A bare subset knows neither: its sibling importers are gone, so a member
 /// dependency serialized as a registry version pnpm cannot find.
-fn project_lockfile_graph(
+pub(crate) fn project_lockfile_graph(
     workspace_root: &Path,
     graph: &aube_lockfile::LockfileGraph,
     importer_path: &str,
@@ -325,42 +325,71 @@ fn project_lockfile_graph(
         };
         subset.runtimes.retain(|name, _| pins(name));
     }
-    // Same `name@version` match the shared-lockfile writer uses to spot a
-    // workspace member, including its `0.0.0` default for a versionless one.
-    let member_dirs: BTreeMap<String, &str> = workspace_manifests
+    let projects = workspace_manifests
         .iter()
-        .filter(|(path, _)| path != ".")
+        .filter(|(path, _)| path != importer_path)
         .filter_map(|(path, manifest)| {
             let name = manifest.name.as_deref()?;
             let version = manifest.version.as_deref().unwrap_or("0.0.0");
-            Some((format!("{name}@{version}"), path.as_str()))
+            Some((format!("{name}@{version}"), PathBuf::from(path)))
         })
         .collect();
-    let mut links = Vec::new();
-    for dep in subset.importers.values_mut().flatten() {
-        if subset.packages.contains_key(&dep.dep_path) {
+    link_projects(&mut subset, &projects);
+    if importer_path != "." {
+        subset.rebase_local_paths(|path| root_to_member(workspace_root, importer_path, path));
+    }
+    Some(subset)
+}
+
+/// Record each dependency on another workspace project as `link:` to its folder.
+/// The resolver leaves such a dependency under the project's `name@version`, which
+/// the shared-lockfile writer matches against the importers it writes. A lockfile
+/// with one importer has nothing to match, and would record a registry version.
+/// `projects` maps that `name@version`, with `0.0.0` for a versionless project, to
+/// the folder in the graph's own frame.
+fn link_projects(graph: &mut aube_lockfile::LockfileGraph, projects: &BTreeMap<String, PathBuf>) {
+    for dep in graph.importers.values_mut().flatten() {
+        if graph.packages.contains_key(&dep.dep_path) {
             continue;
         }
-        let Some(member_dir) = member_dirs.get(&dep.dep_path) else {
+        let Some(dir) = projects.get(&dep.dep_path) else {
             continue;
         };
-        let local = aube_lockfile::LocalSource::Link(PathBuf::from(member_dir));
+        let local = aube_lockfile::LocalSource::Link(dir.clone());
         dep.dep_path = local.dep_path(&dep.name);
-        links.push(aube_lockfile::LockedPackage {
+        let link = aube_lockfile::LockedPackage {
             name: dep.name.clone(),
             version: "0.0.0".to_string(),
             dep_path: dep.dep_path.clone(),
             local_source: Some(local),
             ..Default::default()
-        });
+        };
+        graph.packages.insert(link.dep_path.clone(), link);
     }
-    for pkg in links {
-        subset.packages.insert(pkg.dep_path.clone(), pkg);
+}
+
+/// [`link_projects`] for a graph that a command resolved for `project_dir` alone,
+/// in that project's frame, when the project keeps a lockfile of its own.
+pub(crate) fn link_workspace_projects(
+    project_dir: &Path,
+    graph: &mut aube_lockfile::LockfileGraph,
+) -> miette::Result<()> {
+    let mut deps = graph.importers.values().flatten();
+    if deps.all(|dep| graph.packages.contains_key(&dep.dep_path))
+        || per_project_lockfile_root(project_dir).is_none()
+    {
+        return Ok(());
     }
-    if importer_path != "." {
-        subset.rebase_local_paths(|path| root_to_member(workspace_root, importer_path, path));
+    let (versions, dirs) = crate::commands::update::workspace_members(project_dir)?;
+    let mut projects = BTreeMap::new();
+    for (name, dir) in &dirs {
+        let path = workspace_importer_path(project_dir, dir)?;
+        if path != "." {
+            projects.insert(format!("{name}@{}", versions[name]), PathBuf::from(path));
+        }
     }
-    Some(subset)
+    link_projects(graph, &projects);
+    Ok(())
 }
 
 /// A member's per-project lockfile, moved into the workspace-root frame the
@@ -378,7 +407,7 @@ pub(crate) fn parse_member_lockfile(
     parse_member_lockfile_with_kind(workspace_root, importer_path, manifest).map(|(graph, _)| graph)
 }
 
-fn parse_member_lockfile_with_kind(
+pub(crate) fn parse_member_lockfile_with_kind(
     workspace_root: &Path,
     importer_path: &str,
     manifest: &aube_manifest::PackageJson,
@@ -418,13 +447,23 @@ fn parse_member_lockfile_with_kind(
 /// keeps one lockfile per project; `None` for the root itself, a shared
 /// lockfile, or no workspace. Install runs at that root, so it holds the
 /// member's store, install state and settings.
-pub(crate) fn unshared_lockfile_workspace_root(project_dir: &Path) -> Option<PathBuf> {
+pub fn unshared_lockfile_workspace_root(project_dir: &Path) -> Option<PathBuf> {
+    let root = crate::dirs::find_workspace_root(project_dir)?;
+    if root == project_dir {
+        return None;
+    }
+    per_project_lockfile_root(&root)
+}
+
+/// The root of the workspace `project_dir` is in, when that workspace keeps one
+/// lockfile per project (`sharedWorkspaceLockfile: false`).
+pub(crate) fn per_project_lockfile_root(project_dir: &Path) -> Option<PathBuf> {
     let root = crate::dirs::find_workspace_root(project_dir)?;
     let shared = crate::commands::with_settings_ctx(
         &root,
         aube_settings::resolved::shared_workspace_lockfile,
     );
-    (root != project_dir && !shared).then_some(root)
+    (!shared).then_some(root)
 }
 
 /// The lockfile of the project at `project_dir`, in the frame its installation
@@ -891,6 +930,58 @@ pub(super) fn write_per_project_lockfiles_with(
         );
     }
     Ok(())
+}
+
+/// Write a graph read from another tool's lockfile at `root` as `kind`: one
+/// lockfile there, or one per project in a workspace that keeps them apart.
+/// Returns how many it wrote.
+pub fn write_imported_lockfile(
+    root: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+    kind: aube_lockfile::LockfileKind,
+) -> miette::Result<usize> {
+    let write = |dir: &Path, graph: &_, manifest: &_| {
+        aube_lockfile::write_lockfile_as(dir, graph, manifest, kind)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to write {}", dir.join(kind.filename()).display()))
+    };
+    if per_project_lockfile_root(root).is_none_or(|workspace| workspace != root) {
+        write(root, graph, manifest)?;
+        return Ok(1);
+    }
+    let mut manifests = vec![(".".to_string(), manifest.clone())];
+    for dir in aube_workspace::find_workspace_packages(root).into_diagnostic()? {
+        let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+            .map_err(miette::Report::new)?;
+        let importer = workspace_importer_path(root, &dir)?;
+        if importer != "." {
+            manifests.push((importer, manifest));
+        }
+    }
+    // npm links every workspace project at the root, without a specifier when the
+    // root doesn't depend on it, and records what a linked project depends on. Each
+    // is in the lockfile of the project itself here.
+    let mut graph = graph.clone();
+    let linked = |pkg: &aube_lockfile::LockedPackage| {
+        matches!(pkg.local_source, Some(aube_lockfile::LocalSource::Link(_)))
+    };
+    if let Some(deps) = graph.importers.get_mut(".") {
+        deps.retain(|dep| {
+            dep.specifier.is_some() || !graph.packages.get(&dep.dep_path).is_some_and(linked)
+        });
+    }
+    for pkg in graph.packages.values_mut().filter(|pkg| linked(pkg)) {
+        pkg.dependencies.clear();
+    }
+    let mut written = 0;
+    for (importer, manifest) in &manifests {
+        if let Some(graph) = project_lockfile_graph(root, &graph, importer, &manifests) {
+            write(&importer_project_dir(root, importer), &graph, manifest)?;
+            written += 1;
+        }
+    }
+    Ok(written)
 }
 
 pub(super) fn filter_graph_to_importers(

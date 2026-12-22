@@ -1534,7 +1534,11 @@ fn apply_config_scope(
 ) -> Result<()> {
     use config_scope::Role;
 
-    let root = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
+    // The nearest lockfile is the project's own in a workspace that keeps one per
+    // project, whose graph-shaping config is still the root's.
+    let dir = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
+    let workspace = aube::commands::install::unshared_lockfile_workspace_root(dir);
+    let root = workspace.as_deref().unwrap_or(dir);
     let manifest_path = root.join("package.json");
     let Some(manifest) = cached_aube_manifest(&manifest_path) else {
         return Ok(());
