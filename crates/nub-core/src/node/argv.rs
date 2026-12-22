@@ -8,8 +8,8 @@ use super::spawn::{node_options_token, option_name, parse_node_options};
 /// option table from 18.19 through 26 (`internalBinding('options')`, every option of a
 /// string, list, number or host-port type), plus the aliases that expand to one. A
 /// name one release lacks makes that release refuse the command line, so listing it
-/// costs nothing there. `-p` and `--print` take the code to print, as `-e` does: Node
-/// rewrites `--print <arg>` to `--print --eval <arg>`. Left out on purpose:
+/// costs nothing there. `-p`, `--print` and `--no-print` take the code to run, as `-e`
+/// does: Node rewrites `--print <arg>` to `--print --eval <arg>`. Left out on purpose:
 /// `--experimental-default-config-file`, an alias of a value option that Node's own
 /// filters treat as a single token. A name missing here only ends the scan early, at
 /// its value, so it can never carry the scan past the entry into the program's
@@ -70,6 +70,7 @@ const VALUE_OPTIONS: &[&str] = &[
     "--max-http-header-size",
     "--max-old-space-size-percentage",
     "--network-family-autoselection-attempt-timeout",
+    "--no-print",
     "--openssl-config",
     "--policy-integrity",
     "--print",
@@ -122,9 +123,13 @@ const CHILD_MODES: [&str; 2] = ["--test", "--watch"];
 
 /// Where the entry sits in a Node command line: the first argument that is neither
 /// an option nor the separate value of one, or the argument after `--`. `-` is the
-/// entry (stdin). `None` when there is none.
+/// entry (stdin). `None` when there is none, and when Node evaluates a string: what
+/// follows `-e <code>` is that code's own argument.
 pub fn entry_index(args: &[String]) -> Option<usize> {
     let end = options_end(args);
+    if evaluates(&args[..end]) {
+        return None;
+    }
     match args.get(end) {
         Some(arg) if arg == "--" => (end + 1 < args.len()).then_some(end + 1),
         Some(_) => Some(end),
@@ -248,15 +253,37 @@ fn options_end(args: &[String]) -> usize {
     args.len()
 }
 
+/// Whether Node runs a string from its options instead of a file: `-e`, or `-p` with
+/// code after it (`-p -- app.js` has none, and runs the file). `-i` outranks both.
+/// The runtime's copy is `modeRunsArgvAsProgram` in runtime/preload-common.cjs.
+fn evaluates(options: &[String]) -> bool {
+    let (mut evaluates, mut interactive) = (false, false);
+    let mut at = 0;
+    while let Some(arg) = options.get(at) {
+        let width = option_width(options, at);
+        match option_name(arg).as_str() {
+            "-e" | "--eval" | "-pe" => evaluates = true,
+            "-p" | "--print" | "--no-print" if width == 2 => evaluates = true,
+            "-i" | "--interactive" => interactive = true,
+            "--no-interactive" => interactive = false,
+            _ => {}
+        }
+        at += width;
+    }
+    evaluates && !interactive
+}
+
 /// How many arguments the option at `at` spans: two when Node reads the next one
 /// as its value, which it does only for a value option written without `=`, and
 /// only when that next argument does not start with `-` (Node refuses the line
-/// otherwise, and `-p` before a flag is a bare boolean). Node names a `--` option
-/// without its `=value` and reads `_` in the name as `-`.
+/// otherwise, and `-p` before a flag is a bare boolean). `--print` is that boolean, so
+/// a `=value` of its own fills nothing and the code still follows. Node names a `--`
+/// option without its `=value` and reads `_` in the name as `-`.
 pub fn option_width(args: &[String], at: usize) -> usize {
     let arg = &args[at];
     let name = option_name(arg);
-    let takes_value = !arg.contains('=') && VALUE_OPTIONS.contains(&name.as_str());
+    let takes_value = VALUE_OPTIONS.contains(&name.as_str())
+        && (!arg.contains('=') || matches!(name.as_str(), "--print" | "--no-print"));
     match args.get(at + 1) {
         Some(next) if takes_value && !next.starts_with('-') => 2,
         _ => 1,
@@ -383,7 +410,16 @@ mod tests {
                 &["--title", "x", "--conditions", "dev", "app.js"][..],
                 Some(4),
             ),
-            (&["-pe", "1", "app.js"][..], Some(2)),
+            (&["-e", "1", "arg.js"][..], None),
+            (&["--eval=1", "arg.js"][..], None),
+            (&["-pe", "1", "arg.js"][..], None),
+            (&["-p", "1", "--", "arg.js"][..], None),
+            (&["-p", "--", "app.js"][..], Some(2)),
+            (&["--print=1", "1", "arg.js"][..], None),
+            (&["--no-print", "1", "arg.js"][..], None),
+            (&["--no-print", "--", "app.js"][..], Some(2)),
+            (&["-i", "-e", "0", "app.js"][..], Some(3)),
+            (&["-e", "0", "-i", "--no-interactive", "arg.js"][..], None),
             (&["--require=x", "app.js"][..], Some(1)),
             (&["-", "a"][..], Some(0)),
             (&["--test", "--", "a.js"][..], Some(2)),

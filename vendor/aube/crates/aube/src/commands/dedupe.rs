@@ -167,14 +167,19 @@ fn member_manifests(
 /// forever. (`exec:` and non-member `link:` deps resolve symmetrically;
 /// they are excluded on the writer-parity ground alone.)
 ///
-/// A format that records no peer contexts keys a package by name and version
-/// alone, so the fresh graph's peer-context suffixes are dropped before the
-/// comparison; otherwise every package with a peer read as changed.
+/// A format that records no peer contexts is compared by
+/// [`key_without_peers`]; otherwise every package with a peer read as changed.
 fn diff_graphs(
     existing: Option<(&aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
     new: &aube_lockfile::LockfileGraph,
 ) -> (Vec<String>, Vec<String>) {
     let peer_contexts = existing.is_none_or(|(_, kind)| kind.records_peer_contexts());
+    let locked = existing.map(|(graph, _)| graph.packages.values());
+    let locked: Vec<_> = locked
+        .into_iter()
+        .flatten()
+        .filter_map(git_source)
+        .collect();
     let serialized_keys = |pkgs: &BTreeMap<String, aube_lockfile::LockedPackage>| {
         use aube_lockfile::LocalSource;
         pkgs.iter()
@@ -184,11 +189,11 @@ fn diff_graphs(
                     Some(LocalSource::Link(_) | LocalSource::Exec(_))
                 )
             })
-            .map(|(key, _)| {
+            .map(|(key, pkg)| {
                 if peer_contexts {
                     key.clone()
                 } else {
-                    key.split('(').next().unwrap_or(key).to_string()
+                    key_without_peers(key, pkg, &locked)
                 }
             })
             .collect::<BTreeSet<String>>()
@@ -201,6 +206,44 @@ fn diff_graphs(
     let removed: Vec<String> = old_keys.difference(&new_keys).cloned().collect();
     let added: Vec<String> = new_keys.difference(&old_keys).cloned().collect();
     (removed, added)
+}
+
+/// What a package is to a format that records no peer contexts: its key without
+/// that suffix, and a git package its repository and commit. The keys of the two
+/// graphs differ there, since the resolver fetches a hosted repository as an
+/// archive. The commit is spelled as in `locked`, since bun.lock cuts it to
+/// seven digits.
+fn key_without_peers(
+    key: &str,
+    pkg: &aube_lockfile::LockedPackage,
+    locked: &[aube_lockfile::GitSource],
+) -> String {
+    let Some(git) = git_source(pkg) else {
+        return key.split('(').next().unwrap_or(key).to_string();
+    };
+    let commit = locked
+        .iter()
+        .find(|locked| {
+            locked.url == git.url
+                && locked.subpath == git.subpath
+                && aube_lockfile::git_commits_match(&locked.resolved, &git.resolved)
+        })
+        .map_or(&git.resolved, |locked| &locked.resolved);
+    let path = git.subpath.as_deref().unwrap_or_default();
+    format!("{}@{}#{commit}{path}", pkg.name, git.url)
+}
+
+/// The repository a git package comes from, under one spelling of its URL.
+fn git_source(pkg: &aube_lockfile::LockedPackage) -> Option<aube_lockfile::GitSource> {
+    let mut git = pkg
+        .local_source
+        .as_ref()?
+        .git_prepared_source()?
+        .into_owned();
+    if let Some(hosted) = aube_lockfile::parse_hosted_git(&git.url) {
+        git.url = hosted.https_url();
+    }
+    Some(git)
 }
 
 /// The dependency edges a fresh resolve binds to another version than the
@@ -248,7 +291,10 @@ fn moved_bindings(
                 key.split('(').next().unwrap_or(key)
             };
             for (name, tail) in &pkg.dependencies {
-                if let Some(version) = version_of(&format!("{name}@{tail}")) {
+                if let Some(version) = graph
+                    .edge_target(name, tail)
+                    .and_then(|key| version_of(&key))
+                {
                     bindings
                         .entry((owner.to_string(), name.clone()))
                         .or_default()
@@ -391,6 +437,46 @@ snapshots:
             diff_graphs(Some((&parsed, LockfileKind::Pnpm)), &fresh),
             none
         );
+    }
+
+    /// bun.lock holds seven digits of a git package's commit, and the resolver
+    /// fetches a hosted repository as an archive: one package, two keys.
+    #[test]
+    fn a_git_package_is_compared_by_its_repository_and_commit() {
+        use aube_lockfile::{GitSource, LocalSource, RemoteTarballSource};
+        let git = |source: LocalSource| {
+            let mut dep = pkg(&source.dep_path("dep"), "dep", "1.0.0", None);
+            dep.local_source = Some(source);
+            graph(vec![dep])
+        };
+        let locked = |commit: &str| {
+            git(LocalSource::Git(GitSource {
+                url: "https://github.com/acme/dep.git".to_string(),
+                committish: None,
+                resolved: commit.to_string(),
+                integrity: None,
+                subpath: None,
+            }))
+        };
+        let fresh = |commit: &str| {
+            git(LocalSource::RemoteTarball(RemoteTarballSource {
+                url: format!("https://codeload.github.com/acme/dep/tar.gz/{commit}"),
+                integrity: String::new(),
+                git_hosted: true,
+            }))
+        };
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let alike = "0123456fedcba9876543210fedcba9876543210f";
+        let (short, full) = (locked("0123456"), locked(commit));
+        for (lockfile, resolved, changed) in [
+            ((&short, LockfileKind::Bun), commit, false),
+            ((&short, LockfileKind::Bun), &alike.replace('0', "9"), true),
+            ((&full, LockfileKind::Npm), commit, false),
+            ((&full, LockfileKind::Npm), alike, true),
+        ] {
+            let diff = diff_graphs(Some(lockfile), &fresh(resolved));
+            assert_eq!(diff != (Vec::new(), Vec::new()), changed, "{diff:?}");
+        }
     }
 
     /// A range moved onto a version another importer keeps adds and removes no

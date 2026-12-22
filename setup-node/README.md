@@ -61,7 +61,7 @@ A workflow that omits `node-version` keeps running on the runner's Node when the
 | `scope` | repo owner | Scope for a scoped registry (GitHub Packages). |
 | `always-auth` | `false` | Write `always-auth=true` into the `.npmrc`; an existing `always-auth` line is replaced either way. |
 | `token` | `github.token` | GitHub API rate-limit relief when resolving the `nub-version` range. |
-| `nub-version` | `latest` | Version of nub to install: any range npm understands. |
+| `nub-version` | project's pin, else `latest` | Nub version for the whole job: any version, range, or tag npm understands, such as `0.11.6`, `^0.11`, or `latest`. Overrides the project's pin, an exact version in `packageManager` such as `nub@0.11.6`. Ranges there don't count, and `devEngines.packageManager` isn't read. |
 
 Accepted and ignored: `check-latest`, `architecture`, `mirror`, `mirror-token`.
 

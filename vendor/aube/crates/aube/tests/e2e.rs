@@ -1549,6 +1549,346 @@ fn git_dep_build_is_decided_under_pnpms_exact_key() {
     }
 }
 
+/// Write a project whose packages are linked from the global virtual store.
+fn shared_store_project(dir: &std::path::Path, manifest: &str) {
+    fs::create_dir_all(dir).unwrap();
+    let npmrc = "enableGlobalVirtualStore=true\nhoist=false\n";
+    fs::write(dir.join(".npmrc"), npmrc).unwrap();
+    fs::write(dir.join("package.json"), manifest).unwrap();
+}
+
+/// A git repository of a package whose `postinstall` appends to `ran.txt`.
+fn git_repo_with_postinstall(sbx: &Sandbox) -> String {
+    git_repo(
+        sbx,
+        &[(
+            "package.json",
+            r#"{ "name": "scripted", "version": "1.0.0",
+                 "scripts": { "postinstall": "node -e \"require('fs').appendFileSync('ran.txt', '1')\"" } }"#,
+        )],
+    )
+}
+
+/// Projects that do not build a package share one directory for it in the
+/// global virtual store. Approving its build in one of them moves that
+/// project to a directory of its own before the scripts run, as pnpm does,
+/// so the project that denies the build never sees their output.
+#[test]
+fn an_approved_build_stays_out_of_projects_that_deny_it() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo_with_postinstall(&sbx);
+    let project = |name: &str, allow: &str| {
+        let dir = sbx.home.join(name);
+        let manifest = format!(
+            r#"{{ "name": "{name}", "version": "0.0.0", "dependencies": {{ "scripted": "{url}" }},
+                 "pnpm": {{ "allowBuilds": {{ {allow} }} }} }}"#
+        );
+        shared_store_project(&dir, &manifest);
+        dir
+    };
+    let ran = |dir: &std::path::Path| {
+        fs::read_to_string(dir.join("node_modules/scripted/ran.txt")).unwrap_or_default()
+    };
+    let aube =
+        |dir: &std::path::Path, args: &[&str]| sbx.cmd().current_dir(dir).args(args).assert();
+
+    let denies = project("denies", r#""scripted": false"#);
+    let approves = project("approves", "");
+    aube(&denies, &["install"]).success();
+    aube(&approves, &["install"]).code(1);
+    let shared =
+        |dir: &std::path::Path| fs::canonicalize(dir.join("node_modules/scripted")).unwrap();
+    assert_eq!(shared(&denies), shared(&approves), "neither builds it yet");
+
+    aube(&approves, &["approve-builds", "--all"]).success();
+    assert_eq!(ran(&approves), "1");
+    assert_eq!(
+        ran(&denies),
+        "",
+        "the build reached a project that denies it"
+    );
+
+    // The project's own directory from here on: scripts run again in place,
+    // and an install finds them already run.
+    aube(&approves, &["rebuild"]).success();
+    assert_eq!(ran(&approves), "11");
+    aube(&approves, &["install"]).success();
+    assert_eq!(ran(&approves), "11");
+    assert_eq!(ran(&denies), "");
+}
+
+/// A build approved for a member that the last install left out is kept from
+/// the other projects too: the member is linked again if it can be as it was,
+/// and the build is refused if it can't.
+#[test]
+fn an_approved_build_of_a_member_the_last_install_left_out_stays_in_its_project() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo_with_postinstall(&sbx);
+    let dependencies = format!(r#""dependencies": {{ "scripted": "{url}" }}"#);
+    let api = format!(r#"{dependencies}, "devDependencies": {{ "extra": "file:../extra" }}"#);
+    let denies = sbx.home.join("denies");
+    let manifest = format!(
+        r#"{{ "name": "denies", "version": "0.0.0", {dependencies},
+             "pnpm": {{ "allowBuilds": {{ "scripted": false }} }} }}"#
+    );
+    shared_store_project(&denies, &manifest);
+    sbx.cmd()
+        .current_dir(&denies)
+        .arg("install")
+        .assert()
+        .success();
+    let ran = |dir: &std::path::Path| {
+        fs::read_to_string(dir.join("node_modules/scripted/ran.txt")).unwrap_or_default()
+    };
+
+    let not_frozen = "--prefer-frozen-lockfile";
+    let web_only = ["--filter", "web", "install", not_frozen];
+    let web_prod = ["--filter", "web", "install", not_frozen, "--prod"];
+    for (name, first_install, last_install, builds) in [
+        ("whole", &["install"][..], &web_only[..], true),
+        ("web --prod", &["install"], &web_prod, false),
+        ("api --prod", &["install", "--prod"], &web_only, false),
+    ] {
+        let root = sbx.home.join(name);
+        shared_store_project(&root, r#"{ "name": "root", "version": "0.0.0" }"#);
+        fs::write(root.join("pnpm-workspace.yaml"), "packages: [web, api]\n").unwrap();
+        fs::create_dir_all(root.join("extra")).unwrap();
+        fs::write(
+            root.join("extra/package.json"),
+            r#"{ "name": "extra", "version": "1.0.0" }"#,
+        )
+        .unwrap();
+        for (member, fields) in [("web", ""), ("api", api.as_str())] {
+            fs::create_dir_all(root.join(member)).unwrap();
+            let comma = if fields.is_empty() { "" } else { "," };
+            let manifest =
+                format!(r#"{{ "name": "{member}", "version": "0.0.0"{comma} {fields} }}"#);
+            fs::write(root.join(member).join("package.json"), manifest).unwrap();
+        }
+        let run = |args: &[&str]| sbx.cmd().current_dir(&root).args(args).assert();
+        run(first_install).code(1);
+        let dev_dependency = root.join("api/node_modules/extra");
+        let has_dev_dependency = dev_dependency.exists();
+        // A new dependency, or the filtered install finds nothing to link.
+        fs::write(
+            root.join("web/package.json"),
+            r#"{ "name": "web", "version": "0.0.0", "dependencies": { "extra": "file:../extra" } }"#,
+        )
+        .unwrap();
+        run(last_install).success();
+        assert!(root.join("web/node_modules/extra").exists());
+        fs::write(
+            root.join("pnpm-workspace.yaml"),
+            format!("packages: [web, api]\nallowBuilds:\n  \"scripted@{url}\": true\n"),
+        )
+        .unwrap();
+        let rebuild = run(&["rebuild", "scripted"]);
+        if builds {
+            rebuild.success();
+        } else {
+            rebuild
+                .failure()
+                .stderr(predicates::str::contains("ERR_AUBE_REBUILD_NEEDS_INSTALL"));
+        }
+        assert_eq!(dev_dependency.exists(), has_dev_dependency, "{name}");
+        assert_eq!(
+            ran(&root.join("api")),
+            if builds { "1" } else { "" },
+            "{name}"
+        );
+        assert_eq!(
+            ran(&denies),
+            "",
+            "{name}: the build reached the other project"
+        );
+    }
+}
+
+/// The link step before an approved build runs with scripts off, except the
+/// ones that make a dependency's files: a git dependency's `prepare`, and the
+/// generator of a Yarn `exec:` one.
+#[test]
+fn approving_a_build_keeps_the_files_that_scripts_made() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo_with_prepare(&sbx);
+    write_marker_dep(&sbx, "scripted", "ran.txt");
+    sbx.write_file(
+        "make.js",
+        r#"require("fs").writeFileSync(execEnv.buildDir + "/package.json", '{"name":"made","version":"1.0.0"}');"#,
+    );
+    let manifest = format!(
+        r#"{{ "name": "consumer", "version": "0.0.0",
+             "dependencies": {{ "prep-demo": "{url}", "made": "exec:./make.js", "scripted": "file:./scripted" }},
+             "pnpm": {{ "allowBuilds": {{ "prep-demo@{url}": true }} }} }}"#
+    );
+    shared_store_project(&sbx.project, &manifest);
+    let modules = sbx.project.join("node_modules");
+    let made =
+        || ["prep-demo/dist/index.js", "made/package.json"].map(|file| modules.join(file).exists());
+
+    sbx.cmd().arg("install").assert().code(1);
+    assert_eq!(made(), [true, true]);
+    sbx.cmd()
+        .args(["approve-builds", "--all"])
+        .assert()
+        .success();
+    assert!(modules.join("scripted/ran.txt").exists());
+    assert_eq!(made(), [true, true], "after the link step");
+}
+
+/// A package's path in the shared store names what it depends on, so approving
+/// a build moves the packages above it too. One that was built is built again
+/// where it went.
+#[test]
+fn approving_a_build_keeps_what_the_packages_above_it_built() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo_with_postinstall(&sbx);
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(sbx.home.join("prep-repo"))
+        .output()
+        .unwrap();
+    let scripted = format!("{url}#{}", String::from_utf8_lossy(&head.stdout).trim());
+    // The repository's next commit is the package that depends on the first.
+    let above = format!(
+        r#"{{ "name": "above", "version": "1.0.0", "dependencies": {{ "scripted": "{scripted}" }},
+             "scripts": {{ "postinstall": "node -e \"require('fs').writeFileSync('built.txt', '1')\"" }} }}"#
+    );
+    git_repo(&sbx, &[("package.json", &above)]);
+    let manifest = format!(
+        r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ "above": "{url}" }},
+             "pnpm": {{ "allowBuilds": {{ "above@{url}": true }} }} }}"#
+    );
+    shared_store_project(&sbx.project, &manifest);
+    sbx.write_file(
+        ".npmrc",
+        "enableGlobalVirtualStore=true\nhoist=false\nblockExoticSubdeps=false\n",
+    );
+    let built = || {
+        let above = fs::canonicalize(sbx.project.join("node_modules/above")).unwrap();
+        ["above/built.txt", "scripted/ran.txt"]
+            .map(|file| above.parent().unwrap().join(file).exists())
+    };
+
+    sbx.cmd().arg("install").assert().code(1);
+    assert_eq!(built(), [true, false]);
+    sbx.cmd()
+        .args(["approve-builds", "--all"])
+        .assert()
+        .success();
+    assert_eq!(built(), [true, true]);
+}
+
+/// `rebuild` runs the scripts of a package that builds by default as this
+/// project's last install did, and never for a project that skipped them, though
+/// the two share the directory. On another Node it builds in a directory of its
+/// own first.
+#[cfg(unix)]
+#[test]
+fn a_rebuild_of_a_package_that_builds_by_default_follows_the_last_install() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let tarball = codeload_tarball(
+        "package",
+        &[(
+            "package.json",
+            r#"{ "name": "esbuild", "version": "1.0.0", "scripts": { "postinstall": "node -v >> ran.txt" } }"#,
+        )],
+    );
+    let (registry, _) = serve_flaky_registry("esbuild", tarball, Default::default());
+    // Without the age gate nothing builds by default.
+    let settings = format!("registry={registry}\ndefaultTrust=true\nminimumReleaseAge=0\n");
+    let project = |name: &str, manifest: &str| {
+        let dir = sbx.home.join(name);
+        shared_store_project(&dir, manifest);
+        let npmrc = fs::read_to_string(dir.join(".npmrc")).unwrap();
+        fs::write(dir.join(".npmrc"), npmrc + &settings).unwrap();
+        dir
+    };
+    let esbuild =
+        r#"{ "name": "app", "version": "0.0.0", "dependencies": { "esbuild": "1.0.0" } }"#;
+    let ran = |dir: &std::path::Path| {
+        fs::read_to_string(dir.join("node_modules/esbuild/ran.txt")).unwrap_or_default()
+    };
+    let run = |dir: &std::path::Path, args: &[&str]| sbx.cmd().current_dir(dir).args(args).assert();
+
+    let builds = project("builds", esbuild);
+    sbx.cmd()
+        .current_dir(&builds)
+        .env("npm_config_minimum_release_age", "1440")
+        .arg("install")
+        .assert()
+        .success();
+    let first = ran(&builds);
+    assert_eq!(first.lines().count(), 1);
+    let skips = project("skips", esbuild);
+    run(&skips, &["install"]).code(1);
+    assert_eq!(ran(&skips), first, "the two share the directory");
+    run(&skips, &["rebuild"]).code(1);
+    assert_eq!(ran(&skips), first);
+
+    // An older version's install left no record of what it trusted, and the
+    // relink for the approved build decides nothing for it.
+    let url = git_repo_with_postinstall(&sbx);
+    let upgraded = project(
+        "upgraded",
+        &format!(
+            r#"{{ "name": "app", "version": "0.0.0",
+                 "dependencies": {{ "esbuild": "1.0.0", "scripted": "{url}" }},
+                 "pnpm": {{ "allowBuilds": {{ "scripted@{url}": true }} }} }}"#
+        ),
+    );
+    run(&upgraded, &["install"]).code(1);
+    let record = upgraded.join("node_modules/.aube-state/build-keys.json");
+    fs::remove_file(&record).unwrap();
+    for _ in 0..2 {
+        sbx.cmd()
+            .current_dir(&upgraded)
+            .env("npm_config_minimum_release_age", "1440")
+            .arg("rebuild")
+            .assert()
+            .code(1);
+        assert!(record.exists(), "the project was linked again");
+        assert_eq!(ran(&upgraded), first);
+    }
+
+    let bin = sbx.home.join("other-node");
+    fs::create_dir_all(&bin).unwrap();
+    let node = format!(
+        "#!/bin/sh\ncase \"$1\" in -v|--version) echo $FAKE_NODE;; *) exec '{}' \"$@\";; esac\n",
+        real_node().display()
+    );
+    fs::write(bin.join("node"), node).unwrap();
+    fs::set_permissions(bin.join("node"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
+    let path = path.unwrap();
+    // With the settings of the install, then without the gate it ran.
+    for (node, age) in [("v99.0.0", "1440"), ("v98.0.0", "0")] {
+        for times in 1..=2 {
+            sbx.cmd()
+                .current_dir(&builds)
+                .env("PATH", &path)
+                .env("FAKE_NODE", node)
+                .env("npm_config_minimum_release_age", age)
+                .arg("rebuild")
+                .assert()
+                .success();
+            assert_eq!(ran(&builds), format!("{node}\n").repeat(times));
+            assert_eq!(
+                ran(&skips),
+                first,
+                "the other Node's build is in its directory"
+            );
+        }
+    }
+}
+
 /// `deployAllFiles` decides which files of a `file:` directory install, so
 /// turning it on or off leaves a warm project out of date. `.npmrc` bytes are
 /// part of the freshness hash already; the environment is not, so this sets it
@@ -1844,12 +2184,13 @@ fn member_licenses_read_a_linked_sibling_under_per_project_lockfiles() {
     }
 }
 
-/// Serve a one-package registry on loopback: the packument for `flaky` on any
+/// Serve a registry of one package, `name`, on loopback: its packument on any
 /// path but its tarball's. While `cut` is set, the next tarball response
 /// promises the whole body and closes the connection halfway through it, as a
 /// dropped download does. Returns the registry URL and the path of every
 /// tarball request.
 fn serve_flaky_registry(
+    name: &str,
     tarball: Vec<u8>,
     cut: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
@@ -1865,16 +2206,16 @@ fn serve_flaky_registry(
     // Old enough for the default `minimumReleaseAge`.
     let published = "2020-01-01T00:00:00.000Z";
     let packument = serde_json::json!({
-        "name": "flaky",
+        "name": name,
         "dist-tags": { "latest": "1.0.0" },
         "modified": published,
         "time": { "created": published, "modified": published, "1.0.0": published },
         "versions": {
             "1.0.0": {
-                "name": "flaky",
+                "name": name,
                 "version": "1.0.0",
                 "dist": {
-                    "tarball": format!("{url}flaky/-/flaky-1.0.0.tgz"),
+                    "tarball": format!("{url}{name}/-/{name}-1.0.0.tgz"),
                     "integrity": integrity,
                 },
             },
@@ -1940,7 +2281,7 @@ fn a_tarball_download_cut_off_mid_body_is_retried() {
         ],
     );
     let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (registry, requests) = serve_flaky_registry(tarball, cut.clone());
+    let (registry, requests) = serve_flaky_registry("flaky", tarball, cut.clone());
     sbx.write_manifest(
         r#"{ "name": "consumer", "version": "0.0.0", "dependencies": { "flaky": "1.0.0" } }"#,
     );
@@ -2360,5 +2701,102 @@ fn install_from_lockfile_lists_local_packages_at_their_version() {
     assert!(output.status.success(), "{stderr}");
     for line in ["+ ldir@1.0.0", "+ llink@1.0.0"] {
         assert!(stderr.contains(line), "missing {line:?} in:\n{stderr}");
+    }
+}
+
+/// The edge to a git package holds its URL, not its key. Every command that
+/// walks the lockfile has to follow it, a later install has to leave the link it
+/// made, and a git package beside it can have it as a peer.
+#[test]
+fn a_git_package_under_another_is_found_and_stays_linked() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    // One repository, whose every commit is another package.
+    let commit = |manifest: &str| {
+        let url = git_repo(&sbx, &[("package.json", manifest), ("index.js", "")]);
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(sbx.home.join("prep-repo"))
+            .output()
+            .unwrap();
+        format!("{url}#{}", String::from_utf8_lossy(&head.stdout).trim())
+    };
+    let leaf = commit(r#"{ "name": "leaf", "version": "1.0.0" }"#);
+    let beside = commit(
+        r#"{ "name": "beside", "version": "1.0.0", "peerDependencies": { "leaf": "^1.0.0" } }"#,
+    );
+    let mid = commit(&format!(
+        r#"{{ "name": "mid", "version": "1.0.0",
+             "dependencies": {{ "leaf": "{leaf}", "beside": "{beside}" }} }}"#
+    ));
+    sbx.write_file(
+        ".npmrc",
+        "enableGlobalVirtualStore=true\nhoist=false\nblockExoticSubdeps=false\nstrictPeerDependencies=true\n",
+    );
+    sbx.write_file(
+        "extra/package.json",
+        r#"{ "name": "extra", "version": "1.0.0" }"#,
+    );
+    let manifest = |more: &str| {
+        sbx.write_manifest(&format!(
+            r#"{{ "name": "consumer", "version": "0.0.0",
+                 "dependencies": {{ "mid": "{mid}"{more} }} }}"#
+        ));
+    };
+    let modules = sbx.project.join("node_modules");
+    let run = |args: &[&str]| {
+        let out = sbx.cmd().args(args).assert().success();
+        let out = out.get_output();
+        String::from_utf8_lossy(&[&out.stdout[..], &out.stderr].concat()).into_owned()
+    };
+
+    for (lockfile, seed) in [
+        ("aube-lock.yaml", None),
+        (
+            "bun.lock",
+            Some(
+                r#"{ "lockfileVersion": 1, "workspaces": { "": { "name": "consumer" } }, "packages": {} }"#,
+            ),
+        ),
+    ] {
+        let _ = fs::remove_dir_all(&modules);
+        let _ = fs::remove_file(sbx.project.join("aube-lock.yaml"));
+        if let Some(seed) = seed {
+            sbx.write_file(lockfile, seed);
+        }
+        for (pass, more) in [
+            ("fresh", ""),
+            ("clean", ""),
+            ("second clean", ""),
+            ("changed", r#", "extra": "file:./extra""#),
+        ] {
+            manifest(more);
+            let _ = fs::remove_dir_all(&modules);
+            run(&["install", "--prefer-frozen-lockfile"]);
+            assert!(sbx.project.join(lockfile).exists());
+            let beside_mid = |package: &std::path::Path, name: &str| {
+                let modules = fs::canonicalize(package).unwrap();
+                fs::canonicalize(modules.parent().unwrap().join(name)).unwrap_or_else(|_| {
+                    panic!("{lockfile}: {name} is not linked after the {pass} install")
+                })
+            };
+            let mid = modules.join("mid");
+            let leaf = beside_mid(&mid, "leaf");
+            let beside = beside_mid(&mid, "beside");
+            assert_eq!(beside_mid(&beside, "leaf"), leaf, "{lockfile}: {pass}");
+        }
+
+        let why = run(&["why", "leaf"]);
+        assert!(why.contains("mid"), "{lockfile}: why finds leaf:\n{why}");
+        let query = run(&["query", "leaf", "--parseable"]);
+        assert!(
+            query.contains("leaf@"),
+            "{lockfile}: query finds leaf:\n{query}"
+        );
+        let fetch = run(&["fetch", "--prod"]);
+        assert!(
+            fetch.contains("Fetching 4 of 4 packages"),
+            "{lockfile}: fetch counts leaf:\n{fetch}"
+        );
     }
 }

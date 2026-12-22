@@ -306,6 +306,7 @@ impl InstallArgs {
             env_snapshot,
             git_prepare_depth: 0,
             inherited_build_policy: None,
+            source_scripts: None,
             build_policy_override: None,
             workspace_filter: aube_workspace::selector::EffectiveFilter::default(),
             // Argumentless `aube install` runs root lifecycle hooks; the
@@ -474,6 +475,11 @@ pub struct InstallOptions {
     /// scratch clone, but dependency build approval belongs to the outer
     /// project that requested the git package.
     pub inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+    /// Whether the scripts that make a dependency's files run, for a caller
+    /// that leaves the others to a later step: a git dependency's `prepare`,
+    /// and the generator of a Yarn `exec:` one, which every install runs again.
+    /// `None` follows `ignoreScripts`.
+    pub source_scripts: Option<bool>,
     /// Fully replace the build policy discovered from manifests and
     /// workspace config. Used by throwaway installs whose trust boundary
     /// must not inherit ambient project/user approvals.
@@ -614,6 +620,7 @@ impl InstallOptions {
             env_snapshot: aube_settings::values::capture_env(),
             git_prepare_depth: 0,
             inherited_build_policy: None,
+            source_scripts: None,
             build_policy_override: None,
             workspace_filter: aube_workspace::selector::EffectiveFilter::default(),
             // pnpm parity: every chained-call site (add / remove / update
