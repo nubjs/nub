@@ -214,9 +214,10 @@ pub struct WorkspaceConfig {
     pub global_virtual_store_dir: Option<String>,
 
     // -- Lockfile Settings --
-    /// Whether to use a lockfile (default: true).
+    /// Whether to use a lockfile (default: true). pnpm 12 also takes a map of
+    /// what the lockfile records, which leaves it on.
     #[serde(default)]
-    pub lockfile: Option<bool>,
+    pub lockfile: Option<yaml_serde::Value>,
 
     /// Lockfile format written when the project has no lockfile yet
     /// (`aube` | `pnpm` | `npm` | `yarn` | `bun`, default `aube`).
@@ -480,11 +481,10 @@ pub struct WorkspaceConfig {
     #[serde(default, rename = "strictStoreIntegrity")]
     pub strict_store_integrity: Option<bool>,
 
-    /// Cache post-build side effects for dependency packages.
-    /// Accepted for pnpm-config parity but currently a no-op —
-    /// aube skips dep lifecycle scripts by default.
+    /// Cache post-build side effects for dependency packages: a bool, or
+    /// pnpm 12's map of `read`, `write`, `remote` and `exclude`.
     #[serde(default, rename = "sideEffectsCache")]
-    pub side_effects_cache: Option<bool>,
+    pub side_effects_cache: Option<yaml_serde::Value>,
 
     /// Fail an install that skipped unapproved dependency build scripts.
     /// Same typed/raw duality as `child_concurrency`.
@@ -865,6 +865,24 @@ pub fn load_raw(project_dir: &Path) -> Result<BTreeMap<String, yaml_serde::Value
     let parsed: BTreeMap<String, yaml_serde::Value> = crate::parse_yaml(&path, content)?;
     raw_cache_insert(project_dir, parsed.clone());
     Ok(parsed)
+}
+
+/// One top-level key of the workspace yaml, `None` when it is absent or null.
+///
+/// A command that needs a key or two reads them here. [`WorkspaceConfig::load`]
+/// refuses the whole file over one setting in a shape this version does not
+/// know, which is right for an install and wrong for `run -r`.
+pub fn load_key<T: serde::de::DeserializeOwned>(
+    project_dir: &Path,
+    key: &str,
+) -> Result<Option<T>, crate::Error> {
+    let Some(value) = load_raw(project_dir)?.remove(key) else {
+        return Ok(None);
+    };
+    yaml_serde::from_value(value).map_err(|e| {
+        let path = workspace_yaml_target(project_dir);
+        crate::Error::YamlParse(path, format!("{key}: {e}"))
+    })
 }
 
 /// Load the workspace yaml once and return both the typed

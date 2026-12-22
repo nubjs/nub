@@ -26,8 +26,8 @@ mod yaml_render;
 
 pub use config::{
     ConfigWriteTarget, JailBuildPermission, SupportedArchitectures, WorkspaceConfig,
-    config_write_target, load_both, load_raw, workspace_yaml_existing, workspace_yaml_names,
-    workspace_yaml_target,
+    config_write_target, load_both, load_key, load_raw, workspace_yaml_existing,
+    workspace_yaml_names, workspace_yaml_target,
 };
 pub use edits::{
     edit_setting_map, edit_workspace_yaml, read_workspace_yaml_string_list, remove_map_entry,

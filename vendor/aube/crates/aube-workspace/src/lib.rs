@@ -89,14 +89,15 @@ pub fn find_workspace_packages(project_dir: &Path) -> Result<Vec<PathBuf>, Error
 /// aube equivalent) when one exists, else `package.json#workspaces`.
 pub(crate) fn workspace_patterns(project_dir: &Path) -> Result<Vec<String>, Error> {
     if aube_manifest::workspace::workspace_yaml_existing(project_dir).is_some() {
-        let config = WorkspaceConfig::load(project_dir).map_err(|e| match e {
-            aube_manifest::Error::Io(p, e) => Error::Io(p, e),
-            aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
-                Error::Parse(p, e)
-            }
-            aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
-        })?;
-        return Ok(config.packages);
+        let packages =
+            aube_manifest::workspace::load_key(project_dir, "packages").map_err(|e| match e {
+                aube_manifest::Error::Io(p, e) => Error::Io(p, e),
+                aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
+                    Error::Parse(p, e)
+                }
+                aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
+            })?;
+        return Ok(packages.unwrap_or_default());
     }
     package_json_workspace_patterns(project_dir)
 }

@@ -24,7 +24,7 @@ pub use project_selector::{DependencyTraversal, ProjectSelector, parse_project_s
 
 use crate::graph::{Catalogs, ProjectGraph, Sections, lexical_normalize, waves};
 use crate::path_glob::DirGlob;
-use aube_manifest::{PackageJson, WorkspaceConfig};
+use aube_manifest::PackageJson;
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -465,9 +465,8 @@ fn include_root_setting(
     filter: &EffectiveFilter,
 ) -> Result<bool, SelectError> {
     Ok(filter.include_workspace_root
-        || WorkspaceConfig::load(workspace_root)
+        || aube_manifest::workspace::load_key(workspace_root, "includeWorkspaceRoot")
             .map_err(SelectError::WorkspaceConfig)?
-            .include_workspace_root
             .unwrap_or(false))
 }
 

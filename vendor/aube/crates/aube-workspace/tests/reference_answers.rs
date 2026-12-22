@@ -104,7 +104,11 @@ const OWN_MEMBERS: &[Own] = &[
     ),
 ];
 
-const FOLLOWED_YAML: &[Followed] = &[];
+const FOLLOWED_YAML: &[Followed] = &[(
+    "pnpm11",
+    "a setting in a shape nobody reads does not hide the members",
+    &["packages:\n  - packages/a\nautoInstallPeers: [1]\n"],
+)];
 
 const OWN_YAML: &[Own] = &[(
     "packages:\n  -\tpackages/a\n",
@@ -250,6 +254,13 @@ fn a_pattern_names_the_members_pnpms_does() {
         write(root.join("package.json"), r#"{"workspaces":["tools"]}"#);
         write(root.join("pnpm-workspace.yaml"), yaml);
         report.compare(yaml, members(&root), row, FOLLOWED_YAML, OWN_YAML);
+        // An install reads every setting in the file, and pnpm 12 checks them.
+        if let Err(error) = WorkspaceConfig::load(&root)
+            && row["pnpm12"].is_array()
+            && !OWN_YAML.iter().any(|(text, ..)| *text == yaml)
+        {
+            report.0.push(format!("{yaml:?}: refused, {error}"));
+        }
     }
     report.finish();
 }

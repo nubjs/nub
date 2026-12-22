@@ -2314,7 +2314,7 @@ Cache the results of install hooks.
 - CLI flags: `side-effects-cache`
 - Environment: `npm_config_side_effects_cache`, `NPM_CONFIG_SIDE_EFFECTS_CACHE`, `AUBE_SIDE_EFFECTS_CACHE`
 - .npmrc keys: `side-effects-cache`, `sideEffectsCache`
-- Workspace YAML keys: `sideEffectsCache`
+- Workspace YAML keys: `sideEffectsCache`, `sideEffectsCache.read`
 
 When an allowlisted dependency runs lifecycle scripts, aube snapshots
 the post-build package directory under the cache dir keyed by

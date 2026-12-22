@@ -2401,7 +2401,7 @@ cache.
 sources.cli = ["side-effects-cache"]
 sources.env = ["npm_config_side_effects_cache", "NPM_CONFIG_SIDE_EFFECTS_CACHE", "AUBE_SIDE_EFFECTS_CACHE"]
 sources.npmrc = ["side-effects-cache", "sideEffectsCache"]
-sources.workspaceYaml = ["sideEffectsCache"]
+sources.workspaceYaml = ["sideEffectsCache", "sideEffectsCache.read"]
 examples = [
     "aube install --no-side-effects-cache",
     "echo 'side-effects-cache=false' >> .npmrc",

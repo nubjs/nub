@@ -70,6 +70,11 @@ const members = {
     "packages:\r\n  - packages/a\r\n  - tools\r\n", "---\npackages:\n  - packages/a\n",
     "catalog:\n  packages: 1.0.0\npackages:\n  - packages/a\n", "packages: &p\n  - packages/a\n", "packages:\n  - >-\n    packages/a\n",
     "{ packages: [packages/a] }\n",
+    // Settings beside it, in shapes some versions do not know.
+    "packages:\n  - packages/a\nlockfile:\n  includeResolutionSettings: true\n",
+    "packages:\n  - packages/a\nsideEffectsCache:\n  read: true\n",
+    "packages:\n  - packages/a\ncatalog:\noverrides:\nlockfile:\n", "packages:\n  - packages/a\nmadeUp: { a: [1] }\n",
+    "packages:\n  - packages/a\nautoInstallPeers: [1]\n", "packages:\n", "packages: []\n",
   ],
 };
 
