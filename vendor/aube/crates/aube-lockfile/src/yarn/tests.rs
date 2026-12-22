@@ -2583,6 +2583,116 @@ bare@./local:
     assert!(graph.packages.contains_key(&other));
 }
 
+/// `resolutions` puts something else in place of a folder's own `file:` dependency.
+/// The blocks are yarn 1.22's own.
+#[test]
+fn classic_reads_what_an_override_puts_in_place_of_a_local_path() {
+    let folder = LocalSource::Directory("replacement".into()).dep_path("child");
+    let link = LocalSource::Link("replacement".into()).dep_path("child");
+    let archive = LocalSource::Tarball("child.tgz".into()).dep_path("child");
+    for (target, blocks, child) in [
+        (
+            "file:./replacement",
+            r#""child@file:./child":
+  version "3.0.0"
+
+"child@file:./outer/child", "child@file:./replacement":
+  version "2.0.0"
+"#,
+            folder.as_str(),
+        ),
+        (
+            "link:./replacement",
+            r#""child@file:./child":
+  version "3.0.0"
+
+"child@file:./outer/child":
+  version "0.0.0"
+  uid ""
+
+"child@link:./replacement":
+  version "0.0.0"
+  uid ""
+"#,
+            &link,
+        ),
+        (
+            "file:./child.tgz",
+            r#""child@file:./child":
+  version "3.0.0"
+
+"child@file:./child.tgz", "child@file:./outer/child":
+  version "6.0.0"
+  resolved "file:./child.tgz#93066cbb90a7efe823e85c0445340b578354db42"
+"#,
+            &archive,
+        ),
+        (
+            "7.0.0",
+            r#""child@file:./child":
+  version "3.0.0"
+
+child@7.0.0, "child@file:./outer/child":
+  version "7.0.0"
+  resolved "https://registry.yarnpkg.com/child/-/child-7.0.0.tgz#7535345b896734d5f80c4d06c50955527a14f12b"
+"#,
+            "child@7.0.0",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        std::fs::create_dir_all(&outer).unwrap();
+        std::fs::write(
+            outer.join("package.json"),
+            r#"{"name":"outer","version":"1.0.0","dependencies":{"child":"file:./child"}}"#,
+        )
+        .unwrap();
+        let lock = format!(
+            r#"# yarn lockfile v1
+
+
+{blocks}
+"outer@file:./outer":
+  version "1.0.0"
+  dependencies:
+    child "file:../home/.cache/yarn/v6/npm-outer-1.0.0-0c314447-2b7b-4895-a7b5-fa829bc968c5-1797951051540/node_modules/outer/child"
+"#
+        );
+        std::fs::write(dir.path().join("yarn.lock"), lock).unwrap();
+        let mut manifest =
+            make_manifest(&[("outer", "file:./outer"), ("child", "file:./child")], &[]);
+        let rules = serde_json::json!({ "child": target });
+        manifest.extra.insert("resolutions".to_string(), rules);
+
+        let graph = parse(&dir.path().join("yarn.lock"), &manifest).unwrap();
+        let outer = &graph.packages[&LocalSource::Directory("outer".into()).dep_path("outer")];
+        let nested = format!("child@{}", outer.dependencies["child"]);
+        assert_eq!(nested, child, "{target}: {graph:#?}");
+        let own = LocalSource::Directory("child".into()).dep_path("child");
+        let direct = graph.importers["."].iter().find(|dep| dep.name == "child");
+        assert_eq!(
+            direct.unwrap().dep_path,
+            own,
+            "{target} moved the root's own"
+        );
+    }
+}
+
+/// `write_classic` has recorded a path as the root spells it, where yarn drops the
+/// trailing slash.
+#[test]
+fn classic_finds_the_roots_own_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = make_manifest(&[("local", "file:./local/")], &[]);
+    let lock = "# yarn lockfile v1\n\n\n\"local@file:./local/\":\n  version \"1.0.0\"\n";
+    std::fs::write(dir.path().join("yarn.lock"), lock).unwrap();
+    let graph = parse(&dir.path().join("yarn.lock"), &manifest).unwrap();
+    let [local] = graph.importers["."].as_slice() else {
+        panic!("the root lost its dependency: {graph:#?}");
+    };
+    assert!(graph.packages.contains_key(&local.dep_path));
+}
+
 /// Each arm of the workspace-link match: the `workspace:` protocol
 /// (always links), a `link:`-to-a-member spec (binds by name, path tail
 /// ignored), a SATISFIABLE caret range (the dominant real-world

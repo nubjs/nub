@@ -75,6 +75,9 @@ pub(super) fn parse_classic_str(
         for s in &block.specs {
             match classic_local_source(s, &name, resolved) {
                 ClassicSource::Registry => {}
+                // A folder has no `resolved`. This one's place is taken by what a
+                // `resolutions` entry names.
+                ClassicSource::Local(LocalSource::Directory(_)) if resolved.is_some() => {}
                 other => {
                     classic_src = other;
                     break;
@@ -83,12 +86,19 @@ pub(super) fn parse_classic_str(
         }
         // A dependency that a `resolutions` entry sends to a local folder is
         // recorded under its own pattern with no `resolved`: the folder is in
-        // the resolution.
-        if classic_src == ClassicSource::Registry
-            && resolved.is_none()
+        // the resolution. When the pattern is a folder too, the block is the
+        // resolution's if it lists that pattern as well, or if it has the empty
+        // `uid` of a link, which gets a block for each pattern.
+        if resolved.is_none()
             && let Some(target) = local_resolutions.get(&name)
         {
-            classic_src = classic_local_source(&format!("{name}@{target}"), &name, None);
+            let pattern = format!("{name}@{target}");
+            let linked = target.starts_with("link:")
+                && block.fields.get("uid").is_some_and(|uid| uid.is_empty())
+                && matches!(classic_src, ClassicSource::Local(LocalSource::Directory(_)));
+            if classic_src == ClassicSource::Registry || linked || block.specs.contains(&pattern) {
+                classic_src = classic_local_source(&pattern, &name, None);
+            }
         }
         let local_source = match classic_src {
             ClassicSource::Registry => None,
@@ -333,7 +343,15 @@ pub(super) fn parse_classic_str(
                     skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
      -> Result<(), Error> {
         let locked_range = super::classic_range(range, importer, project_dir);
-        let spec = format!("{name}@{locked_range}");
+        let mut spec = format!("{name}@{locked_range}");
+        // `nub pm use yarn` has written the root's own spelling (`file:./local/`).
+        let own = format!("{name}@{range}");
+        if importer == "."
+            && !spec_to_dep_path.contains_key(&spec)
+            && spec_to_dep_path.contains_key(&own)
+        {
+            spec = own;
+        }
         let optional = matches!(dep_type, DepType::Optional);
         // `resolve_dep_spec`: `Some` when the spec resolves; `Err` for a
         // non-optional unsupported source (the eager fatal); `None` for a
