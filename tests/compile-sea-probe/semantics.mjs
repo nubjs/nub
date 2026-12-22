@@ -115,6 +115,41 @@ const CASES = [
     node: "26.7.0",
   },
   {
+    name: "fork and cluster",
+    // Node discards the module a fork names when the executable is itself a
+    // single-executable, so a child told nothing else runs the application again.
+    source: `
+import cluster from "node:cluster";
+import { fork } from "node:child_process";
+import { pathToFileURL } from "node:url";
+const answer = (child) => new Promise((resolve) => {
+  child.once("message", resolve);
+  child.once("exit", (code) => resolve({ exitedFirst: code }));
+});
+if (cluster.isPrimary) {
+  console.log(await answer(fork("child.cjs", ["a", "b c"])));
+  const url = new URL("child.cjs", pathToFileURL(process.cwd() + "/"));
+  console.log(await answer(fork(url, { execArgv: ["--conditions=x y"], env: { ONLY: "1", PATH: process.env.PATH } })));
+  console.log(await answer(fork("missing.cjs", { silent: true })));
+  console.log(await answer(cluster.fork({ WORKER: "1" })));
+} else {
+  process.send({ id: cluster.worker.id, worker: process.env.WORKER }, () => process.disconnect());
+}`,
+    files: {
+      "child.cjs": `
+const { basename } = require("node:path");
+process.send({
+  file: basename(process.argv[1]),
+  argv: process.argv.slice(2),
+  main: require.main === module,
+  conditions: process.execArgv.filter((flag) => flag.startsWith("--conditions")),
+  inOptions: (process.env.NODE_OPTIONS ?? "").includes("--conditions"),
+  only: process.env.ONLY,
+}, () => process.disconnect());`,
+    },
+    node: "26.7.0",
+  },
+  {
     name: "localStorage with a run-time storage file",
     // The artifact's Web Storage decision is made when the blob is written, where
     // the user's NODE_OPTIONS does not exist yet. On a Node whose localStorage
@@ -137,6 +172,7 @@ for (const [index, testCase] of cases.entries()) {
   writeFileSync(join(dir, "package.json"), '{ "name": "case", "version": "1.0.0", "type": "module" }\n');
   writeFileSync(join(dir, ".node-version"), testCase.node);
   writeFileSync(join(dir, "app.mjs"), `${testCase.source}\n`);
+  for (const [name, source] of Object.entries(testCase.files ?? {})) writeFileSync(join(dir, name), `${source}\n`);
 
   const env = { ...process.env, ...testCase.env };
   const control = spawnSync(nub, [join(dir, "app.mjs")], { encoding: "utf8", env, cwd: dir });

@@ -128,8 +128,9 @@
   // plain `node` with the marker already consumed, and never serves. The identity
   // variable is the one the launcher publishes for the same test, and publishing it
   // here is also what stops an artifact launched from inside another one from
-  // inheriting THAT executable's identity as its own.
-  if (process.env.__NUB_COMPILED_EXEC_PATH === process.execPath) {
+  // inheriting THAT executable's identity as its own. A fork is asked separately,
+  // because a caller that passed its own `env` dropped that variable.
+  if (fork !== undefined || process.env.__NUB_COMPILED_EXEC_PATH === process.execPath) {
     delete process.env.__NUB_COMPILED_SERVE_ENTRY;
   } else {
     process.env.__NUB_COMPILED_SERVE_ENTRY = "1";

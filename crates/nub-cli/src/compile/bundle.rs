@@ -211,11 +211,6 @@ pub struct BundleResult {
     /// regions — so the bootstrap has nothing left to do BEFORE the ESM graph and
     /// the preamble may publish the record itself (`Manifest::standalone_preamble`).
     pub bootstrap_optional: bool,
-    /// Whether an application module can compute a module specifier, so no pass
-    /// that reads the emitted chunks can know what it resolves. Read by
-    /// `compile::inline::classify` under `Mode::Sea`, which otherwise decides its
-    /// fork decline by scanning those chunks.
-    pub app_computes_module_specifier: bool,
     /// Computed `import()` sites `--allow-dynamic-import` let through. Zero
     /// unless the flag is set; the build would otherwise have failed. This is
     /// what decides whether the artifact needs a runtime resolve hook at all.
@@ -936,7 +931,6 @@ fn bundle_inner(
         support_files: prelude.support_files().collect(),
         root_support_files: prelude.root_support_files().collect(),
         bootstrap_optional: prelude.bootstrap_optional(),
-        app_computes_module_specifier: prelude.app_computes_module_specifier(),
         native_files,
         dynamic_import_sites,
         native_addons,
@@ -2297,12 +2291,6 @@ struct CompilePreamble {
     /// See [`strip_unused_bootstrap_regions`].
     app_uses_child_process: AtomicBool,
     app_uses_worker: AtomicBool,
-    /// Whether an APP module can COMPUTE a module specifier, which is the one
-    /// thing that defeats reading the emitted chunks for what they name. Set from
-    /// the same scan and on the same modules, kept apart from the flags above
-    /// because it is read for a different decision — see
-    /// [`Self::app_computes_module_specifier`].
-    app_computes_module_specifier: AtomicBool,
     /// Whether the emitted chunk is shaped for a complete V8 code cache — see
     /// [`finish_eager_startup`]. Decided by the target Node, never by the host.
     eager: bool,
@@ -2492,7 +2480,7 @@ fn has_computed_module_access(code: &str) -> bool {
 /// `child_process`), so a scan over the FINISHED chunks matches on every payload —
 /// verified against a bare `console.log("hello")`, which carries all four markers —
 /// and would strip nothing, ever.
-fn strip_unused_bootstrap_regions(
+pub(super) fn strip_unused_bootstrap_regions(
     source: &[u8],
     uses_child_process: bool,
     uses_worker: bool,
@@ -2556,7 +2544,6 @@ impl CompilePreamble {
             root_support_files: Vec::new(),
             app_uses_child_process: AtomicBool::new(false),
             app_uses_worker: AtomicBool::new(false),
-            app_computes_module_specifier: AtomicBool::new(false),
             eager: false,
             util_rate_facade: true,
         }
@@ -2605,8 +2592,6 @@ impl CompilePreamble {
             self.app_uses_child_process
                 .store(true, AtomicOrdering::Relaxed);
             self.app_uses_worker.store(true, AtomicOrdering::Relaxed);
-            self.app_computes_module_specifier
-                .store(true, AtomicOrdering::Relaxed);
             return;
         }
         if code.contains("child_process") || code.contains("cluster") {
@@ -2634,21 +2619,6 @@ impl CompilePreamble {
     fn bootstrap_optional(&self) -> bool {
         !self.app_uses_child_process.load(AtomicOrdering::Relaxed)
             && !self.app_uses_worker.load(AtomicOrdering::Relaxed)
-    }
-
-    /// Whether any application module could name a builtin this compiler cannot
-    /// see — a `createRequire`, a `getBuiltinModule`, a `process.binding`, or a
-    /// `require()`/`import()` whose argument is not one static string.
-    ///
-    /// The escape hatch for every pass that decides something by reading what the
-    /// emitted chunks NAME. Read for the single-executable container's fork
-    /// decline, which is otherwise an AST scan and would be blind to exactly these
-    /// shapes. Deliberately not the `app_uses_*` flags: those over-detect on the
-    /// bare words `cluster` and `Worker` on purpose, because their consequence is
-    /// keeping an eager load, and a decline is a much more expensive answer.
-    fn app_computes_module_specifier(&self) -> bool {
-        self.app_computes_module_specifier
-            .load(AtomicOrdering::Relaxed)
     }
 
     /// Collected AFTER the graph is walked, which is what makes the strip possible:

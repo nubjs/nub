@@ -422,6 +422,9 @@ pub fn payload(
     let Some(bootstrap) = bootstrap else {
         bail!("the compiled payload carries no bootstrap, so it cannot become a single executable")
     };
+    // The loader answers `fork` and `cluster` itself, the first time a program asks for
+    // either, so the bootstrap's eager version of the same fix-up only costs the load.
+    let bootstrap = bundle::strip_unused_bootstrap_regions(&bootstrap, false, true);
     let bootstrap =
         std::str::from_utf8(&bootstrap).context("the compile bootstrap is not utf-8")?;
     let bootstrap = neutralize_preload_arg(bootstrap)?;
