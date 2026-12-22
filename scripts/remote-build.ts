@@ -946,7 +946,7 @@ source tests/registry/start.bash
 trap stop_registry EXIT
 tests/lib/side-nodes.sh "$HOME/side-nodes" > "$HOME/side-nodes.env"
 set -a; . "$HOME/side-nodes.env"; set +a
-cargo test
+cargo test --no-fail-fast
 cargo test -p nub-cli --features compile --bin nub compile::
 (cd crates/nub-launcher && cargo build --locked)
 export __NUB_LAUNCHER_TEMPLATE="$CARGO_TARGET_DIR/debug/nub-launcher"

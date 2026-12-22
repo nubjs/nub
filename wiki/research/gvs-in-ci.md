@@ -55,7 +55,7 @@ So the divergence question inverts: Nub is not diverging from the norm by gating
 
 Empirical (probe, 2026-07-07, Docker 28.3.3): a BuildKit `RUN` step's environment is CLEAN — no `CI`, no marker vars (see §5).
 
-So `nub install` inside a `docker build` never sees the CI gate even when the build runs on a CI runner; the multi-stage `COPY --from` case (#241) is protected by **`nub ci` in the Dockerfile + docs** (`site/content/docs/deployment/docker.mdx`, `site/content/docs/install/virtual-store.mdx`), not by the env gate.
+So `nub install` inside a `docker build` never sees the CI gate even when the build runs on a CI runner; the multi-stage `COPY --from` case (#241) is protected by **`nub ci` in the Dockerfile + docs** (`docs/content/docs/deployment/docker.mdx`, `docs/content/docs/install/virtual-store.mdx`), not by the env gate.
 
 What the env gate DOES protect: **runner-side relocation flows** — node_modules packed into artifacts/tarballs, serverless bundles (Lambda zips), rsync/scp deploys, docker builds whose context includes node_modules. CI is precisely the environment where a node_modules tree most often leaves the machine, and (per §2) precisely where the warm-store payoff is least likely.
 

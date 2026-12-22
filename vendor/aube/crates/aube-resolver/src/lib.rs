@@ -100,6 +100,7 @@ use types::format_iso8601_utc;
 use aube_lockfile::DepType;
 use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
+use aube_util::PeerHoisting;
 use aube_util::overrides::OverrideMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -275,10 +276,11 @@ pub struct Resolver {
     /// full `(react@18.2.0)` form. Shorter dep_paths at the cost of
     /// peer-name fidelity in the snapshot. Defaults to false.
     dedupe_peers: bool,
-    /// See [`PeerContextOptions::hoist_meta_only_peers`]. With it off, a
-    /// lockfile package that may hold such a peer also goes back to its
-    /// packument, since a lockfile records one like a declared `*` peer.
-    hoist_meta_only_peers: bool,
+    /// See [`PeerContextOptions::hoisting`]. Under [`PeerHoisting::Pnpm10`], a
+    /// lockfile package that may hold a peer named only in `peerDependenciesMeta`
+    /// also goes back to its packument, since a lockfile records one like a
+    /// declared `*` peer.
+    peer_hoisting: PeerHoisting,
     /// pnpm's `resolve-peers-from-workspace-root`. When true (pnpm's
     /// default), an importer's unresolved peer can be satisfied by a
     /// dependency declared in the root importer's `package.json`, even
@@ -376,6 +378,12 @@ impl ResolveTask {
     /// through this accessor so alias handling stays localized.
     fn registry_name(&self) -> &str {
         self.real_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The registry name to record beside the package's own. A dependency
+    /// aliased to its own name (`"foo": "npm:foo@^1"`) resolves to plain `foo`.
+    fn alias_of(&self) -> Option<String> {
+        self.real_name.clone().filter(|real| *real != self.name)
     }
 
     fn lockfile_specifier(&self) -> Option<String> {

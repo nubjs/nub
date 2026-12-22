@@ -13898,6 +13898,55 @@ fn node_which_names_a_pin_file_holding_a_range() {
     assert!(!stderr.contains("no Node found"), "{stderr:?}");
 }
 
+/// A small image can lack a library that a Node links. Installing that Node says so and
+/// succeeds, since the library can come in a later step, as in a Dockerfile. Running a
+/// file with it stops, with the same words in place of the loader's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_node_that_cannot_start_is_a_warning_to_install_and_an_error_to_run() {
+    let work = unique_test_cache();
+    let proj = work.join("proj");
+    let bin = work.join("cache/nub/node/24.0.0/bin");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    nub_core::test_support::write_executable(
+        &bin.join("node"),
+        "#!/bin/sh\necho 'node: error while loading shared libraries: libfoo.so.9: cannot open' >&2\nexit 127\n",
+    );
+    std::fs::write(proj.join(".node-version"), "24.0.0\n").unwrap();
+    std::fs::write(proj.join("main.js"), "").unwrap();
+    let nub = |args: &[&str]| {
+        let out = Command::new(nub_binary())
+            .args(args)
+            .current_dir(&proj)
+            .env("XDG_CACHE_HOME", work.join("cache"))
+            .env("NVM_DIR", work.join("empty-nvm"))
+            .env("PATH", "")
+            .env_remove("NODE_EXECUTABLE")
+            .output()
+            .expect("spawn nub");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), stderr)
+    };
+    let (installed, warning) = nub(&["node", "install", "24.0.0"]);
+    let (ran, error) = nub(&["main.js"]);
+    let _ = std::fs::remove_dir_all(&work);
+
+    assert_eq!(installed, Some(0), "{warning:?}");
+    assert!(
+        warning.contains("nub: warning: Node 24.0.0 needs libfoo.so.9, which is not installed")
+            && warning.contains("Install the package that provides libfoo.so.9."),
+        "{warning:?}"
+    );
+    assert_eq!(ran, Some(1), "{error:?}");
+    assert!(
+        error.contains(
+            "ERR_NUB_NODE_CANNOT_START: Node 24.0.0 (pinned via .node-version) needs libfoo.so.9"
+        ) && !error.contains("error while loading"),
+        "{error:?}"
+    );
+}
+
 /// With no pin and no `node` on PATH, a run uses the newest Node in nub's cache,
 /// so every read-only report must name that binary too, not "no Node": `nub node
 /// which`, bare `nub node`, and `nub --version`. The cached version is also not
@@ -13969,8 +14018,11 @@ fn unpinned_status_reports_the_newest_cached_node() {
     std::fs::remove_dir_all(&store).unwrap();
     let (code, _, stderr) = nub(&["node", "which"]);
     assert_ne!(code, Some(0));
+    // `24` where this machine lacks a library that `latest` needs.
     assert!(
-        stderr.contains("none in nub's cache") && stderr.contains("nub node install latest"),
+        stderr.contains("none in nub's cache")
+            && (stderr.contains("nub node install latest")
+                || stderr.contains("nub node install 24")),
         "{stderr:?}"
     );
     let (code, stdout, _) = nub(&["node"]);

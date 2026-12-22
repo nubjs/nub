@@ -1361,7 +1361,8 @@ jobs:
           curl --silent --fail http://localhost:4874/is-positive >/dev/null
       # Without a registry the suites that install from one fail, because a skipped
       # test reports a pass. `none` says this leg has none, and skips them.
-      - run: cargo test
+      # --no-fail-fast: a failing test binary must not hide the ones after it.
+      - run: cargo test --no-fail-fast
         if: matrix.part != 'compile'
         env:
           NUB_TEST_REGISTRY: ${{ runner.os == 'Linux' && matrix.node == '24' && 'http://localhost:4874' || 'none' }}

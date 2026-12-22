@@ -10343,16 +10343,21 @@ fn run_node(args: &[String]) -> Result<i32> {
         "install" => {
             use nub_core::version_management::manage::{self, InstallOutcome};
             let specs = &args[1..];
-            let report = |outcome: &InstallOutcome| match outcome {
-                InstallOutcome::AlreadyCached(v) => {
-                    eprintln!("Node {v} is already in nub's cache.");
+            let report = |outcome: &InstallOutcome| {
+                match outcome {
+                    InstallOutcome::AlreadyCached(v) => {
+                        eprintln!("Node {v} is already in nub's cache.");
+                    }
+                    InstallOutcome::AlreadyOnPath(v) => {
+                        eprintln!(
+                            "Node {v} is already available on PATH — skipped (already installed)."
+                        );
+                    }
+                    InstallOutcome::Installed(_) => { /* provision_node already printed the ✓ line */
+                    }
                 }
-                InstallOutcome::AlreadyOnPath(v) => {
-                    eprintln!(
-                        "Node {v} is already available on PATH — skipped (already installed)."
-                    );
-                }
-                InstallOutcome::Installed(_) => { /* provision_node already printed the ✓ line */
+                if let Some(warning) = manage::start_warning(outcome, &store) {
+                    eprintln!("nub: warning: {warning}");
                 }
             };
             if specs.is_empty() {
