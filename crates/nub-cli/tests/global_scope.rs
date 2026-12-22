@@ -462,17 +462,18 @@ fn dlx_leaves_the_projects_installed_packages_alone() {
         r#"{"name":"app","version":"1.0.0","packageManager":"pnpm@10.12.0","dependencies":{"dep":"1.0.0"}}"#,
     )
     .unwrap();
-    let absolute = app.display().to_string().replace('\\', "/");
-    std::fs::write(
-        app.join(".npmrc"),
-        format!("virtual-store-dir={absolute}/store\n"),
-    )
-    .unwrap();
+    let npmrc = format!(
+        "virtual-store-dir={}/store\n",
+        app.display().to_string().replace('\\', "/")
+    );
+    std::fs::write(app.join(".npmrc"), &npmrc).unwrap();
 
     assert_ok(&nub(&app, &home, &["install"]), "install");
     let installed = app.join("node_modules/dep/package.json");
     assert!(app.join("store").is_dir() && installed.is_file());
 
+    // A linker the project's own install would refuse.
+    std::fs::write(app.join(".npmrc"), npmrc + "node-linker=pnp\n").unwrap();
     assert_ok(&nub(&app, &home, &["dlx", "tool"]), "dlx tool");
     assert!(
         installed.is_file(),
