@@ -291,6 +291,7 @@ dependencies = [
  "memchr",
  "miette",
  "node-semver",
+ "pathdiff",
  "serde",
  "serde_json",
  "sha2 0.11.0",

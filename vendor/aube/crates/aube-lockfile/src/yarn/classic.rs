@@ -12,7 +12,8 @@ pub(super) fn parse_classic_str(
     content: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<LockfileGraph, Error> {
-    let blocks = tokenize_blocks(content).map_err(|e| Error::parse(path, e))?;
+    let mut blocks = tokenize_blocks(content).map_err(|e| Error::parse(path, e))?;
+    let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
 
     // spec_to_dep_path maps each specifier (e.g. "is-odd@^3.0.0") to its
     // resolved dep_path ("is-odd@3.0.1"). Used for resolving direct deps
@@ -30,7 +31,7 @@ pub(super) fn parse_classic_str(
     let mut skipped_optional: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let local_resolutions = local_resolutions(manifest);
 
-    for block in &blocks {
+    for block in &mut blocks {
         let version = block
             .fields
             .get("version")
@@ -113,6 +114,10 @@ pub(super) fn parse_classic_str(
                 None
             }
         };
+        if let Some(LocalSource::Directory(dir)) = &local_source {
+            let deps = [&mut block.dependencies, &mut block.optional_dependencies];
+            reread_local_ranges(deps, dir, project_dir);
+        }
         // Yarn merges an npm alias into the block of the package it names
         // (`"string-width-cjs@npm:string-width@^4.2.0", string-width@^4.1.0:`).
         // Each name in the key gets a package of its own, as the npm and berry
@@ -213,7 +218,6 @@ pub(super) fn parse_classic_str(
     // `member_versions` maps each member's package name → its on-disk
     // version; `member_manifests` carries the parsed manifests forward
     // so we don't re-read them when building each member's importer.
-    let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut member_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
@@ -328,7 +332,8 @@ pub(super) fn parse_classic_str(
                     into: &mut Vec<DirectDep>,
                     skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
      -> Result<(), Error> {
-        let spec = format!("{name}@{range}");
+        let locked_range = super::classic_range(range, importer, project_dir);
+        let spec = format!("{name}@{locked_range}");
         let optional = matches!(dep_type, DepType::Optional);
         // `resolve_dep_spec`: `Some` when the spec resolves; `Err` for a
         // non-optional unsupported source (the eager fatal); `None` for a
@@ -438,6 +443,31 @@ pub(super) fn parse_classic_str(
         skipped_optional_dependencies: skipped_optional,
         ..Default::default()
     })
+}
+
+/// Give the `file:` and `link:` dependencies of the folder `dir` the ranges their
+/// entries have. Yarn records them as paths into its cache, where the folder's copy
+/// was, and reads the folder's own manifest again on every install.
+fn reread_local_ranges(deps: [&mut BTreeMap<String, String>; 2], dir: &Path, root: &Path) {
+    let is_path = |range: &str| range.starts_with("file:") || range.starts_with("link:");
+    if !deps
+        .iter()
+        .any(|it| it.values().any(|range| is_path(range)))
+    {
+        return;
+    }
+    let manifest = root.join(dir).join("package.json");
+    let Ok(manifest) = aube_manifest::PackageJson::from_path(&manifest) else {
+        return;
+    };
+    for (name, range) in deps.into_iter().flatten() {
+        let optional = manifest.optional_dependencies.get(name);
+        if is_path(range)
+            && let Some(declared) = optional.or_else(|| manifest.dependencies.get(name))
+        {
+            *range = super::classic_range(declared, &dir.to_string_lossy(), root).into_owned();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -793,8 +823,12 @@ pub(super) fn classic_local_source(
         Some((protocol, _)) => ClassicSource::Unsupported(protocol.to_string()),
         // No protocol colon: a bare semver/dist-tag is registry-resolvable, but
         // a `/`-bearing range is a github shorthand (`user/repo#ref`) — a git
-        // source. A registry range never contains `/`.
-        None if range.contains('/') => git(),
+        // source — or a path from the root (`./local`). A registry range never
+        // contains `/`.
+        None if range.contains('/') => match crate::parse_git_spec(range) {
+            Some(_) => git(),
+            None => ClassicSource::Local(file_protocol_source(range)),
+        },
         None => ClassicSource::Registry,
     }
 }
