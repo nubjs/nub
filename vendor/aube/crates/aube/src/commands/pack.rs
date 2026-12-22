@@ -489,11 +489,34 @@ fn collect_files(
     let mut files: BTreeMap<_, _> = own
         .map(|rel| (rel.clone(), project_dir.join(rel)))
         .collect();
+    let bundled = bundled_files(project_dir, manifest, purpose)?;
+    files.extend(bundled.into_iter().map(|(abs, rel)| (rel, abs)));
+    Ok(files)
+}
+
+/// The files of the packages that a package bundles, by their path in it.
+/// Whatever reads a package directory without choosing its files skips
+/// `node_modules`, and has to add these.
+pub(crate) fn bundled_files(
+    project_dir: &Path,
+    manifest: &PackageJson,
+    purpose: Purpose,
+) -> miette::Result<Vec<(PathBuf, String)>> {
+    let mut files = Vec::new();
     for package in bundle::bundled_packages(project_dir, manifest, purpose)? {
         let own = own_files(&package.dir, &package.manifest, package.purpose)?.into_iter();
-        files.extend(own.map(|rel| (format!("{}/{rel}", package.rel), package.dir.join(rel))));
+        files.extend(own.map(|rel| (package.dir.join(&rel), format!("{}/{rel}", package.rel))));
     }
     Ok(files)
+}
+
+/// The manifest of a package directory, which a `file:` dependency may lack.
+pub(crate) fn manifest_or_default(dir: &Path) -> miette::Result<PackageJson> {
+    let path = dir.join("package.json");
+    if !path.is_file() {
+        return Ok(PackageJson::default());
+    }
+    PackageJson::from_path(&path).map_err(miette::Report::new)
 }
 
 /// The files of one package, without those of the packages it bundles.

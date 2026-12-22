@@ -59,7 +59,8 @@ pub(super) fn bundled_packages(
         }
         let taken_by_project = !parent.is_empty()
             && (manifest.dependencies.contains_key(&name)
-                || manifest.optional_dependencies.contains_key(&name));
+                || manifest.optional_dependencies.contains_key(&name)
+                || manifest.peer_dependencies.contains_key(&name));
         let on_disk = dir.strip_prefix(&project).ok().and_then(package_names);
         let Some(slot) = free_slot(&slots, &name, &parent, &dir, on_disk, taken_by_project) else {
             continue;
@@ -309,7 +310,7 @@ mod tests {
 
         let only_top = manifest(json!({ "top": "1" }), json!(["top"]));
         assert_eq!(
-            packed_from(only_top, &packages, &links[..2]),
+            packed_from(only_top.clone(), &packages, &links[..2]),
             ["leaf", "top"]
         );
 
@@ -318,6 +319,12 @@ mod tests {
         let one_bundled = manifest(both.clone(), json!(["top"]));
         assert_eq!(
             packed_from(one_bundled, &packages, &links),
+            ["top/node_modules/leaf", "top"]
+        );
+        let mut peer = only_top;
+        peer["peerDependencies"] = json!({ "leaf": "2" });
+        assert_eq!(
+            packed_from(peer, &packages, &links[..2]),
             ["top/node_modules/leaf", "top"]
         );
         let both_bundled = manifest(both, json!(["top", "leaf"]));

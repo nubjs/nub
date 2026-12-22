@@ -1,4 +1,5 @@
 use crate::commands::install::DepSelection;
+use crate::commands::pack;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -902,7 +903,10 @@ fn check_needs_install_compute(
     let mut refreshed_metadata = false;
     for (rel, stored) in local_directory_hashes {
         let path = project_dir.join(rel);
-        let current_metadata = match aube_store::directory_metadata_fingerprint(&path) {
+        let Ok(bundled) = local_bundled_files(&path) else {
+            return Some(format!("local dependency {rel} is unreadable"));
+        };
+        let current_metadata = match aube_store::directory_metadata_fingerprint(&path, &bundled) {
             Ok(current) if current == stored.metadata_hash => continue,
             Ok(current) => current,
             Err(err) => {
@@ -914,7 +918,7 @@ fn check_needs_install_compute(
                 return Some(format!("local dependency {rel} is unreadable"));
             }
         };
-        match aube_store::directory_content_fingerprint(&path) {
+        match aube_store::directory_content_fingerprint(&path, &bundled) {
             Ok(current_hash) if current_hash == stored.content_hash => {
                 stored.metadata_hash = current_metadata;
                 refreshed_metadata = true;
@@ -1445,6 +1449,13 @@ fn collect_package_license_state(
     }
 }
 
+/// The packages a `file:` dependency bundles are installed with it, so its
+/// fingerprints cover them.
+fn local_bundled_files(path: &Path) -> miette::Result<Vec<(PathBuf, String)>> {
+    let manifest = pack::manifest_or_default(path)?;
+    pack::bundled_files(path, &manifest, pack::Purpose::Install)
+}
+
 fn collect_local_directory_hashes(
     project_dir: &Path,
     graph: &aube_lockfile::LockfileGraph,
@@ -1461,9 +1472,10 @@ fn collect_local_directory_hashes(
         if hashes.contains_key(&key) {
             continue;
         }
+        let path = project_dir.join(rel);
+        let bundled = local_bundled_files(&path).map_err(std::io::Error::other)?;
         let (content_hash, metadata_hash) =
-            aube_store::directory_fingerprints(&project_dir.join(rel))
-                .map_err(std::io::Error::other)?;
+            aube_store::directory_fingerprints(&path, &bundled).map_err(std::io::Error::other)?;
         hashes.insert(
             key,
             LocalDirectoryFingerprint {
