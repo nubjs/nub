@@ -1,0 +1,125 @@
+//! Where npm's nested overrides reach into a workspace.
+use aube_manifest::PackageJson;
+use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
+use std::collections::BTreeMap;
+
+/// The nested overrides in force in each project of `manifests`, by importer
+/// path. Every member is a dependency of the workspace, and may be one of other
+/// members, whose own then reach it. The root project is no one's.
+pub fn project_blocks(
+    rules: &[OverrideRule],
+    selection: OverrideSelection,
+    manifests: &[(String, PackageJson)],
+) -> BTreeMap<String, Blocks> {
+    if rules.iter().all(|rule| rule.block.is_empty()) {
+        return BTreeMap::new();
+    }
+    let members: BTreeMap<&str, (&str, &PackageJson)> = manifests
+        .iter()
+        .filter(|(path, _)| path != ".")
+        .filter_map(|(path, manifest)| Some((manifest.name.as_deref()?, (path.as_str(), manifest))))
+        .collect();
+    let mut blocks: BTreeMap<String, Blocks> = members
+        .iter()
+        .map(|(name, (path, manifest))| {
+            let version = manifest.version.as_deref().unwrap_or_default();
+            let outside = Above {
+                parents: &[],
+                blocks: &Blocks::default(),
+            };
+            let entered = selection.enter_installed(rules, name, version, outside);
+            (path.to_string(), entered)
+        })
+        .collect();
+    let mut changed: Vec<&(String, PackageJson)> = manifests.iter().collect();
+    while let Some((path, manifest)) = changed.pop() {
+        let above = blocks.get(path).cloned().unwrap_or_default();
+        for (name, range) in manifest
+            .dependencies
+            .iter()
+            .chain(&manifest.dev_dependencies)
+            .chain(&manifest.optional_dependencies)
+        {
+            let Some((path, member)) = members.get(name.as_str()) else {
+                continue;
+            };
+            let above = Above {
+                parents: &[],
+                blocks: &above,
+            };
+            // `workspace:*` and a path say nothing to match a key's range by.
+            let version = member.version.as_ref().unwrap_or(range);
+            let range = aube_semver::parse_range(range).map_or(version, |_| range);
+            let (picked, reached) = selection.enter(rules, name, range, range, above);
+            if !links(picked.unwrap_or(range), member) {
+                continue;
+            }
+            let known = &blocks[*path];
+            let joined = known.join(&reached);
+            if joined != *known {
+                blocks.insert(path.to_string(), joined);
+                changed.extend(manifests.iter().find(|(known, _)| known == path));
+            }
+        }
+    }
+    blocks
+}
+
+/// Whether a dependency on a member's name is the member rather than a release.
+fn links(range: &str, member: &PackageJson) -> bool {
+    let version = member.version.as_deref().unwrap_or_default();
+    let accepts = |range: aube_semver::Range| {
+        node_semver::Version::parse(version).is_ok_and(|version| range.satisfies_node(&version))
+    };
+    range == "*" || aube_semver::parse_range(range).map_or(true, accepts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aube_util::overrides::compile;
+
+    #[test]
+    fn a_projects_overrides_hold_where_it_links() {
+        let project = |name: &str, dependencies: &[(&str, &str)]| {
+            let range = |(name, range): &(&str, &str)| (name.to_string(), range.to_string());
+            let manifest = PackageJson {
+                name: Some(name.to_string()),
+                version: Some("1.0.0".to_string()),
+                dependencies: dependencies.iter().map(range).collect(),
+                ..Default::default()
+            };
+            (name.to_string(), manifest)
+        };
+        let manifests = [
+            project("outer", &[("middle", "workspace:*")]),
+            project("middle", &[("inner", "^1.0.0"), ("released", "^2.0.0")]),
+            project("inner", &[("outer", "1.0.0")]),
+            project("released", &[]),
+        ];
+        let holds_in = |keys: &[(&str, &str)]| -> Vec<&str> {
+            let raw = keys.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            let rules = compile(&raw.collect());
+            let blocks = project_blocks(&rules, OverrideSelection::NPM, &manifests);
+            let applies = |path: &str| {
+                let above = Above {
+                    parents: &[],
+                    blocks: &blocks[path],
+                };
+                let picked = OverrideSelection::NPM.pick(&rules, "leaf", "^1", "^1", above);
+                picked.is_some()
+            };
+            let paths = manifests.iter().map(|(path, _)| path.as_str());
+            paths.filter(|path| applies(path)).collect()
+        };
+        let linked = ["outer", "middle", "inner"];
+        assert_eq!(holds_in(&[("outer>**>leaf", "2")]), linked);
+        assert_eq!(holds_in(&[("inner>**>leaf", "2")]), linked);
+        assert_eq!(holds_in(&[("middle@1>**>leaf", "2")]), linked);
+        assert_eq!(holds_in(&[("middle@2>**>leaf", "2")]), [""; 0]);
+        assert_eq!(holds_in(&[("released>**>leaf", "2")]), ["released"]);
+        // An override that sends a dependency elsewhere takes the link away.
+        let replaced = [("outer>**>leaf", "2"), ("outer>**>inner", "3")];
+        assert_eq!(holds_in(&replaced), ["outer", "middle"]);
+    }
+}

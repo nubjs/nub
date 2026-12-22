@@ -6,6 +6,7 @@ pub mod graph_hash;
 mod io;
 pub mod merge;
 pub mod npm;
+mod override_blocks;
 mod override_match;
 pub mod patch_groups;
 pub mod pnpm;
@@ -26,6 +27,7 @@ pub use io::{
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
 pub use merge::{MergeReport, merge_branch_lockfiles};
+pub use override_blocks::project_blocks;
 pub(crate) use source::normalize_git_fragment;
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,

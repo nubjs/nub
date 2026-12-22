@@ -12,7 +12,7 @@ use crate::{
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_registry::VersionMetadata;
-use aube_util::overrides::{OverrideMap, OverrideSelection};
+use aube_util::overrides::{Above, Blocks, OverrideMap, OverrideSelection};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -157,9 +157,32 @@ impl Resolver {
         let catalog = self.resolve_catalog_spec(name, spec).ok().flatten();
         let range = catalog.as_ref().map_or(spec, |(_, range)| range);
         let importer = self.importer_ident(path, manifest);
+        let mut blocks = self.project_blocks(&[(path.to_string(), manifest.clone())]);
+        let above = Above {
+            parents: importer.as_slice(),
+            blocks: &blocks.remove(path).unwrap_or_default(),
+        };
         self.override_selection
-            .pick(&self.override_rules, name, spec, range, importer.as_slice())
+            .pick(&self.override_rules, name, spec, range, above)
             .is_some()
+    }
+
+    /// The nested overrides in force in each workspace project. An update hands
+    /// over the projects it resolves, so the rest of the workspace is read.
+    fn project_blocks(&self, manifests: &[(String, PackageJson)]) -> BTreeMap<String, Blocks> {
+        if self.override_rules.iter().all(|rule| rule.block.is_empty()) {
+            return BTreeMap::new();
+        }
+        let others = self
+            .workspace_member_importers
+            .values()
+            .filter(|path| !manifests.iter().any(|(known, _)| known == *path))
+            .filter_map(|path| {
+                let manifest = self.project_root.join(path).join("package.json");
+                Some((path.clone(), PackageJson::from_path(&manifest).ok()?))
+            });
+        let all: Vec<_> = manifests.iter().cloned().chain(others).collect();
+        aube_lockfile::project_blocks(&self.override_rules, self.override_selection, &all)
     }
 
     /// The overrides a lockfile records: pnpm stores catalog-expanded values in
@@ -173,7 +196,8 @@ impl Resolver {
         for rule in &self.override_rules {
             let Some(catalog_name) = rule
                 .replacement
-                .strip_prefix("catalog:")
+                .as_deref()
+                .and_then(|value| value.strip_prefix("catalog:"))
                 .map(|name| if name.is_empty() { "default" } else { name })
             else {
                 continue;

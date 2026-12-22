@@ -1,8 +1,16 @@
 use crate::{
     DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, SectionPrecedence, dep_type_label,
 };
-use aube_util::overrides::OverrideMap;
+use aube_util::overrides::{Above, Blocks, OverrideMap};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// What the check of one project takes from the workspace around it.
+#[derive(Default)]
+struct Workspace<'a> {
+    link_names: std::collections::HashSet<&'a str>,
+    /// See [`crate::project_blocks`].
+    blocks: BTreeMap<String, Blocks>,
+}
 
 /// Record that `name` is declared in `dep_type`'s section.
 ///
@@ -100,7 +108,7 @@ impl LockfileGraph {
             workspace_catalogs,
         );
         root_manifest.resolve_override_refs(&mut effective);
-        let no_members = std::collections::HashSet::new();
+        let workspace = Workspace::default();
         for importer in file_links {
             let Some(manifest) = read(&project_root.join(importer).join("package.json")) else {
                 return DriftStatus::Stale {
@@ -112,7 +120,7 @@ impl LockfileGraph {
                 &manifest,
                 &effective,
                 workspace_catalogs,
-                &no_members,
+                &workspace,
                 Some(LockfileKind::Npm),
             ) {
                 DriftStatus::Fresh => continue,
@@ -299,18 +307,25 @@ impl LockfileGraph {
             }
             None => OverrideMap::new(),
         };
-        let workspace_link_names: std::collections::HashSet<&str> = manifests
-            .iter()
-            .filter(|(path, _)| path != ".")
-            .filter_map(|(_, manifest)| manifest.name.as_deref())
-            .collect();
+        let workspace = Workspace {
+            link_names: manifests
+                .iter()
+                .filter(|(path, _)| path != ".")
+                .filter_map(|(_, manifest)| manifest.name.as_deref())
+                .collect(),
+            blocks: crate::project_blocks(
+                &aube_util::overrides::compile(&effective_overrides),
+                aube_util::engine_context().override_selections[0],
+                manifests,
+            ),
+        };
         for (importer_path, manifest) in manifests {
             match self.check_drift_for_importer_with_workspace_links(
                 importer_path,
                 manifest,
                 &effective_overrides,
                 workspace_catalogs,
-                &workspace_link_names,
+                &workspace,
                 kind,
             ) {
                 DriftStatus::Fresh => continue,
@@ -765,7 +780,7 @@ impl LockfileGraph {
             manifest,
             effective_overrides,
             workspace_catalogs,
-            &std::collections::HashSet::new(),
+            &Workspace::default(),
             kind,
         )
     }
@@ -776,7 +791,7 @@ impl LockfileGraph {
         manifest: &aube_manifest::PackageJson,
         effective_overrides: &OverrideMap,
         workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
-        workspace_link_names: &std::collections::HashSet<&str>,
+        workspace: &Workspace<'_>,
         kind: Option<LockfileKind>,
     ) -> DriftStatus {
         let specifies_every_declaration = kind_specifies_every_declaration(kind);
@@ -844,6 +859,11 @@ impl LockfileGraph {
             .name
             .clone()
             .map(|name| (name, manifest.version.clone().unwrap_or_default()));
+        let outside = Blocks::default();
+        let above = Above {
+            parents: importer.as_slice(),
+            blocks: workspace.blocks.get(importer_path).unwrap_or(&outside),
+        };
         let selections = aube_util::engine_context().override_selections;
 
         // Optionals the previous resolve recorded as intentionally
@@ -911,7 +931,7 @@ impl LockfileGraph {
         let root = importer_path == ".";
         let resolved: BTreeMap<&str, (DepType, &str)> =
             crate::declared_dependencies(manifest, ignored, precedence, |name| {
-                root && workspace_link_names.contains(name)
+                root && workspace.link_names.contains(name)
             })
             .map(|(name, range, section)| (name.as_str(), (section, range.as_str())))
             .collect();
@@ -926,9 +946,9 @@ impl LockfileGraph {
             // What the project's pnpm records for this dependency when an
             // override replaces it, for each way it may have selected one.
             let range = catalog_range(spec, name, workspace_catalogs).unwrap_or(spec);
-            let overridden = selections.iter().map(|selection| {
-                selection.pick(&override_rules, name, spec, range, importer.as_slice())
-            });
+            let overridden = selections
+                .iter()
+                .map(|selection| selection.pick(&override_rules, name, spec, range, above));
             // A lockfile written under another selection may keep a declaration
             // that every way this project selects one replaces or removes.
             if matches!(kind, Some(LockfileKind::Aube | LockfileKind::Pnpm))
@@ -1175,7 +1195,7 @@ impl LockfileGraph {
                 continue;
             }
             let workspace_link = importer_path == "."
-                && workspace_link_names.contains(locked_name)
+                && workspace.link_names.contains(locked_name)
                 && importer_deps
                     .iter()
                     .find(|dep| dep.name == *locked_name)
@@ -2547,6 +2567,44 @@ mod drift_tests {
                 LockfileKind::Pnpm,
             );
             assert_eq!(status == DriftStatus::Fresh, removes, "{key}: {status:?}");
+        }
+    }
+
+    #[test]
+    fn a_nested_override_decides_the_dependencies_of_a_linked_project() {
+        let project = |name: &str, dependencies: &[(&str, &str)]| PackageJson {
+            name: Some(name.to_string()),
+            ..make_manifest(dependencies)
+        };
+        let manifests = [
+            (".".to_string(), project("app", &[])),
+            ("outer".to_string(), project("outer", &[("inner", "*")])),
+            (
+                "inner".to_string(),
+                project("inner", &[("semver", "^7.0.0")]),
+            ),
+        ];
+        for (locked, fresh) in [("7.6.0", true), ("^7.0.0", false), ("7.7.0", false)] {
+            let mut graph = make_graph(&[]);
+            let link = make_graph(&[("inner", "*", "inner@link:inner")]);
+            let held = make_graph(&[("semver", locked, "semver@7.6.0")]);
+            for (path, one) in [("outer", link), ("inner", held)] {
+                graph
+                    .importers
+                    .extend(one.importers.into_values().map(|deps| (path.into(), deps)));
+            }
+            graph
+                .overrides
+                .insert("outer>**>semver".into(), "7.6.0".into());
+            let status = graph.check_drift_workspace_for_kind(
+                &manifests,
+                &graph.overrides.clone(),
+                &[],
+                &BTreeMap::new(),
+                true,
+                LockfileKind::Aube,
+            );
+            assert_eq!(status == DriftStatus::Fresh, fresh, "{locked}: {status:?}");
         }
     }
 

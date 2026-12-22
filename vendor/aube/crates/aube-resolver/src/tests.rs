@@ -1,5 +1,6 @@
 use super::*;
 use aube_registry::{Dist, Packument, VersionMetadata};
+use aube_util::overrides::Above;
 use miette::Diagnostic;
 
 #[test]
@@ -76,6 +77,7 @@ fn build_age_gate_resolves_dist_tag_range() {
         lockfile_override_specifier: None,
         real_name: None,
         ancestors: Arc::from([]),
+        blocks: Blocks::default(),
         range_from_override: false,
         override_decided: false,
     };
@@ -107,6 +109,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
         lockfile_override_specifier: None,
         real_name: Some("real-pkg".into()),
         ancestors: Arc::from([]),
+        blocks: Blocks::default(),
         range_from_override: false,
         override_decided: false,
     };
@@ -150,6 +153,7 @@ fn build_no_match_falls_back_to_prereleases() {
         lockfile_override_specifier: None,
         real_name: None,
         ancestors: Arc::from([]),
+        blocks: Blocks::default(),
         range_from_override: false,
         override_decided: false,
     };
@@ -445,6 +449,7 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         lockfile_override_specifier: None,
         real_name: None,
         ancestors: Arc::from([]),
+        blocks: Blocks::default(),
         range_from_override: false,
         override_decided: false,
     };
@@ -588,6 +593,7 @@ fn exotic_subdeps_from_local_parents_are_allowed() {
         lockfile_override_specifier: None,
         real_name: None,
         ancestors: Arc::from([]),
+        blocks: Blocks::default(),
         range_from_override: false,
         override_decided: false,
     };
@@ -619,6 +625,7 @@ fn exotic_subdeps_from_unknown_parents_stay_blocked() {
         lockfile_override_specifier: None,
         real_name: None,
         ancestors: Arc::from([]),
+        blocks: Blocks::default(),
         range_from_override: false,
         override_decided: false,
     };
@@ -639,6 +646,7 @@ fn exotic_subdeps_from_registry_parents_stay_blocked() {
         lockfile_override_specifier: None,
         real_name: None,
         ancestors: Arc::from([]),
+        blocks: Blocks::default(),
         range_from_override: false,
         override_decided: false,
     };
@@ -678,7 +686,11 @@ fn a_range_keyed_override_leaves_an_aliased_dependency_alone() {
     let mut raw = OverrideMap::new();
     raw.insert("immer@>=7.0.0 <9.0.6".to_string(), "11.1.4".to_string());
     let rules = compile(&raw);
-    let pick = |spec| OverrideSelection::CURRENT.pick(&rules, "immer", spec, spec, &[]);
+    let above = Above {
+        parents: &[],
+        blocks: &Blocks::default(),
+    };
+    let pick = |spec| OverrideSelection::CURRENT.pick(&rules, "immer", spec, spec, above);
     assert_eq!(pick("npm:@descript/immer@6.0.9-patched.1"), None);
     assert_eq!(pick("npm:@descript/immer@8.0.0"), None);
     assert_eq!(pick("^8.0.0"), Some("11.1.4"));
@@ -7865,87 +7877,215 @@ async fn npm_scopes_no_override_to_the_root_project() {
     }
 }
 
+/// Resolves `projects`, the root first, each with the `name@range`s it depends
+/// on, among packages that lead to `leaf`.
+async fn resolve_towards_leaf(
+    overrides: &[(&str, &str)],
+    projects: &[(&str, &[&str])],
+    existing: Option<&aube_lockfile::LockfileGraph>,
+) -> aube_lockfile::LockfileGraph {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let overrides = overrides
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+    let mut resolver = Resolver::new(client).with_overrides(overrides.collect());
+    for (name, versions, dependency) in [
+        ("far", &["1.0.0"][..], Some("parent")),
+        ("parent", &["1.0.0", "1.1.0", "2.0.0"], Some("shared")),
+        ("another", &["1.0.0"], Some("path")),
+        ("path", &["1.0.0"], Some("shared")),
+        ("shared", &["1.0.0"], Some("middle")),
+        ("middle", &["1.0.0"], Some("leaf")),
+        ("leaf", &["1.0.0", "2.0.0"], None),
+    ] {
+        let mut packument = make_packument(name, versions, versions[versions.len() - 1]);
+        for version in packument.versions.values_mut() {
+            let dependency = dependency.map(|name| (name.to_string(), "^1.0.0".to_string()));
+            version.dependencies.extend(dependency);
+        }
+        resolver.cache.insert(name.to_string(), packument);
+    }
+    let mut manifests = Vec::new();
+    let mut members = std::collections::HashMap::new();
+    for (name, dependencies) in projects {
+        let range = |dependency: &&str| {
+            let (name, range) = dependency.split_once('@').unwrap_or((dependency, "^1.0.0"));
+            (name.to_string(), range.to_string())
+        };
+        let manifest = PackageJson {
+            name: Some(name.to_string()),
+            version: Some("1.0.0".to_string()),
+            dependencies: dependencies.iter().map(range).collect(),
+            ..Default::default()
+        };
+        if manifests.is_empty() {
+            manifests.push((".".to_string(), manifest));
+        } else {
+            members.insert(name.to_string(), "1.0.0".to_string());
+            manifests.push((format!("packages/{name}"), manifest));
+        }
+    }
+    resolver
+        .resolve_workspace(&manifests, existing, &members)
+        .await
+        .unwrap()
+}
+
+fn versions_of(graph: &aube_lockfile::LockfileGraph, name: &str) -> Vec<String> {
+    let packages = graph.packages.values();
+    let named = packages.filter(|package| package.name == name);
+    named.map(|package| package.version.clone()).collect()
+}
+
+/// `graph` as read back from a lockfile that keeps no declared ranges, as npm's
+/// and yarn's do not.
+fn without_declarations(graph: &aube_lockfile::LockfileGraph) -> aube_lockfile::LockfileGraph {
+    let mut graph = graph.clone();
+    for package in graph.packages.values_mut() {
+        package.declared_dependencies_known = false;
+    }
+    graph
+}
+
 // npm's nested form reaches everything below its parent, a workspace member
 // included. A package another path shares resolves once, and takes the override
 // though that path came first.
 #[tokio::test]
 async fn an_override_at_a_distance_reaches_what_another_path_shares() {
-    async fn resolve(
-        overrides: &[(&str, &str)],
-        projects: [&[&str]; 2],
-        existing: Option<&aube_lockfile::LockfileGraph>,
-    ) -> aube_lockfile::LockfileGraph {
-        let client = Arc::new(aube_registry::client::RegistryClient::new(
-            "http://127.0.0.1:0",
-        ));
-        let overrides = overrides
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        let mut resolver = Resolver::new(client).with_overrides(overrides);
-        let range = |name: &str| (name.to_string(), "^1.0.0".to_string());
-        for (name, versions, dependency) in [
-            ("far", &["1.0.0"][..], Some("parent")),
-            ("parent", &["1.0.0"], Some("shared")),
-            ("another", &["1.0.0"], Some("path")),
-            ("path", &["1.0.0"], Some("shared")),
-            ("shared", &["1.0.0"], Some("middle")),
-            ("middle", &["1.0.0"], Some("leaf")),
-            ("leaf", &["1.0.0", "2.0.0"], None),
-        ] {
-            let mut packument = make_packument(name, versions, versions[versions.len() - 1]);
-            for version in packument.versions.values_mut() {
-                version.dependencies.extend(dependency.map(range));
-            }
-            resolver.cache.insert(name.to_string(), packument);
-        }
-        let project = |name: &str, dependencies: &[&str]| PackageJson {
-            name: Some(name.to_string()),
-            dependencies: dependencies.iter().map(|name| range(name)).collect(),
-            ..Default::default()
-        };
-        let manifests = [
-            (".".to_string(), project("app", projects[0])),
-            (
-                "packages/member".to_string(),
-                project("member", projects[1]),
-            ),
-        ];
-        resolver
-            .resolve_workspace(&manifests, existing, &std::collections::HashMap::new())
-            .await
-            .unwrap()
-    }
-    let leaves = |graph: &aube_lockfile::LockfileGraph| -> Vec<String> {
-        let packages = graph.packages.values();
-        let leaves = packages.filter(|package| package.name == "leaf");
-        leaves.map(|package| package.version.clone()).collect()
-    };
     let pinned = &[("parent>**>leaf", "2.0.0")][..];
     let removed = &[("parent>**>leaf", "-")][..];
     let member = &[("member>**>leaf", "2.0.0")][..];
-    let two = &[("parent>**>leaf", "2.0.0"), ("member>**>middle", "1.0.0")][..];
+    let inner = &[("member>**>parent>**>leaf", "2.0.0")][..];
+    let apart = &[
+        ("parent>**>path>**>leaf", "2.0.0"),
+        ("path>**>parent>**>leaf", "2.0.0"),
+    ][..];
+    let beside = &[("parent>**>leaf", "2.0.0"), ("another>**>middle", "1.0.0")][..];
     let none = &[][..];
-    for (overrides, projects, want) in [
-        (pinned, [&["parent"][..], none], &["2.0.0"][..]),
-        (pinned, [&["shared", "parent"], none], &["2.0.0"]),
-        (pinned, [&["shared", "far"], none], &["2.0.0"]),
-        (pinned, [&["shared"], &["far"]], &["2.0.0"]),
-        (pinned, [&["shared"], none], &["1.0.0"]),
-        (removed, [&["shared", "parent"], none], &[]),
-        (removed, [&["shared", "far"], none], &[]),
-        (member, [&["shared"], &["shared"]], &["2.0.0"]),
-        (member, [&["shared"], none], &["1.0.0"]),
-        (two, [&["parent"], &["another"]], &["2.0.0"]),
+    for (overrides, root, member, want) in [
+        (pinned, &["parent"][..], none, &["2.0.0"][..]),
+        (pinned, &["shared", "parent"], none, &["2.0.0"]),
+        (pinned, &["shared", "far"], none, &["2.0.0"]),
+        (pinned, &["shared"], &["far"], &["2.0.0"]),
+        (pinned, &["shared"], none, &["1.0.0"]),
+        (removed, &["shared", "parent"], none, &[]),
+        (removed, &["shared", "far"], none, &[]),
+        (member, &["shared"], &["shared"], &["2.0.0"]),
+        (member, &["shared"], none, &["1.0.0"]),
+        (beside, &["parent"], &["another"], &["2.0.0"]),
+        (inner, &["shared"], &["far"], &["2.0.0"]),
+        // Neither path holds both packages that a rule names.
+        (inner, &["parent"], &["another"], &["1.0.0"]),
+        (apart, &["parent"], &["another"], &["1.0.0"]),
     ] {
-        let graph = resolve(overrides, projects, None).await;
+        let projects = [("app", root), ("member", member)];
+        let graph = resolve_towards_leaf(overrides, &projects, None).await;
+        let leaves = |graph: &_| versions_of(graph, "leaf");
         assert_eq!(leaves(&graph), want, "{overrides:?} in {projects:?}");
-        let again = resolve(overrides, projects, Some(&graph)).await;
+        let again = resolve_towards_leaf(overrides, &projects, Some(&graph)).await;
         assert_eq!(leaves(&again), want, "{overrides:?} in {projects:?}, again");
-        let without = resolve(&[], projects, Some(&graph)).await;
+        let without = resolve_towards_leaf(&[], &projects, Some(&graph)).await;
         assert_eq!(leaves(&without), ["1.0.0"], "{projects:?} without it");
-        let added = resolve(overrides, projects, Some(&without)).await;
+        let added = resolve_towards_leaf(overrides, &projects, Some(&without)).await;
         assert_eq!(leaves(&added), want, "{overrides:?} added in {projects:?}");
+        // The value alone changes, in a lockfile that keeps no declarations.
+        let mut other = without_declarations(&graph);
+        for value in other.overrides.values_mut() {
+            *value = "1.5.0".to_string();
+        }
+        let moved = resolve_towards_leaf(overrides, &projects, Some(&other)).await;
+        assert_eq!(leaves(&moved), want, "{overrides:?} moved in {projects:?}");
+    }
+    // A rule outside the nested one takes over `shared`, and all that is below it.
+    let outside = [pinned[0], ("shared", "1.0.0")];
+    let projects = [("app", &["parent"][..])];
+    let inside = resolve_towards_leaf(pinned, &projects, None).await;
+    let bare = without_declarations(&inside);
+    for existing in [None, Some(&inside), Some(&bare)] {
+        let graph = resolve_towards_leaf(&outside, &projects, existing).await;
+        assert_eq!(versions_of(&graph, "leaf"), ["1.0.0"]);
+    }
+}
+
+// In `{"parent@1.0.0": {"leaf": "2.0.0"}}` the key picks the dependencies by the
+// range they declare, and overrides them to its own.
+#[tokio::test]
+async fn an_override_nested_under_a_version_pins_the_package_that_holds_it() {
+    for (overrides, declared, parent, leaf) in [
+        (
+            &[("parent@1.0.0>**>leaf", "2.0.0")][..],
+            "parent@^1.0.0",
+            "1.0.0",
+            "2.0.0",
+        ),
+        (
+            &[("parent@1.0.0>**>leaf", "2.0.0")],
+            "parent@^2.0.0",
+            "2.0.0",
+            "1.0.0",
+        ),
+        (
+            &[("parent@1", "2.0.0"), ("parent@1>**>leaf", "2.0.0")],
+            "parent@^1.0.0",
+            "2.0.0",
+            "2.0.0",
+        ),
+        (
+            &[("parent@1", "2.0.0"), ("parent@1>**>leaf", "2.0.0")],
+            "parent@^2.0.0",
+            "2.0.0",
+            "1.0.0",
+        ),
+        (
+            &[("parent@1", "2.0.0"), ("parent@1>**>leaf", "2.0.0")],
+            "far",
+            "2.0.0",
+            "2.0.0",
+        ),
+    ] {
+        let projects = [("app", &[declared][..])];
+        let graph = resolve_towards_leaf(overrides, &projects, None).await;
+        let again = resolve_towards_leaf(overrides, &projects, Some(&graph)).await;
+        // From before the nested override, `parent` is known by its version alone.
+        let flat = overrides.iter().filter(|(key, _)| !key.contains("**"));
+        let flat: Vec<_> = flat.copied().collect();
+        let before = resolve_towards_leaf(&flat, &projects, None).await;
+        let before = without_declarations(&before);
+        let added = resolve_towards_leaf(overrides, &projects, Some(&before)).await;
+        for graph in [graph, again, added] {
+            let versions = [versions_of(&graph, "parent"), versions_of(&graph, "leaf")];
+            assert_eq!(versions, [[parent], [leaf]], "{overrides:?} on {declared}");
+        }
+    }
+}
+
+// A project's overrides hold in the projects it links to as in any dependency.
+#[tokio::test]
+async fn an_override_nested_under_a_project_reaches_through_the_links_below_it() {
+    let projects = [
+        ("app", &[][..]),
+        ("outer", &["inner@workspace:*"]),
+        ("inner", &["shared"]),
+    ];
+    let plain = resolve_towards_leaf(&[], &projects, None).await;
+    assert_eq!(versions_of(&plain, "leaf"), ["1.0.0"]);
+    for (overrides, want) in [
+        (&[("outer>**>leaf", "2.0.0")][..], "2.0.0"),
+        (&[("outer>**>inner>**>leaf", "2.0.0")], "2.0.0"),
+        // A key's range takes a project by its version, and never replaces it.
+        (&[("inner@1>**>leaf", "2.0.0")], "2.0.0"),
+        (&[("inner@2>**>leaf", "2.0.0")], "1.0.0"),
+        // The root project is not above its workspace.
+        (&[("app>**>leaf", "2.0.0")], "1.0.0"),
+    ] {
+        for existing in [None, Some(&plain)] {
+            let graph = resolve_towards_leaf(overrides, &projects, existing).await;
+            assert_eq!(versions_of(&graph, "leaf"), [want], "{overrides:?}");
+            let inner = &graph.importers["packages/outer"][0].dep_path;
+            assert_eq!(inner, &plain.importers["packages/outer"][0].dep_path);
+        }
     }
 }
 
