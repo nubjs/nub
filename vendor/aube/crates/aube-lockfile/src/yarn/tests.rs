@@ -2583,29 +2583,30 @@ bare@./local:
     assert!(graph.packages.contains_key(&other));
 }
 
-/// `resolutions` puts something else in place of a folder's own `file:` dependency.
-/// The blocks are yarn 1.22's own.
+/// `resolutions` puts something else in place of what a folder depends on. The block
+/// lists both, in the order of their names. The blocks are yarn 1.22's own.
 #[test]
-fn classic_reads_what_an_override_puts_in_place_of_a_local_path() {
+fn classic_reads_what_an_override_puts_in_place_of_a_dependency() {
     let folder = LocalSource::Directory("replacement".into()).dep_path("child");
     let link = LocalSource::Link("replacement".into()).dep_path("child");
-    let archive = LocalSource::Tarball("child.tgz".into()).dep_path("child");
-    for (target, blocks, child) in [
+    let archive = |path: &str| LocalSource::Tarball(path.into()).dep_path("child");
+    let rep = archive("rep.tgz");
+    let early = archive("a.tgz");
+    let git = "git+https://github.com/acme/child.git#v2.0.5";
+    for (own, target, blocks, child) in [
         (
+            "file:./child",
             "file:./replacement",
-            r#""child@file:./child":
-  version "3.0.0"
-
+            r#"
 "child@file:./outer/child", "child@file:./replacement":
   version "2.0.0"
 "#,
             folder.as_str(),
         ),
         (
+            "file:./child",
             "link:./replacement",
-            r#""child@file:./child":
-  version "3.0.0"
-
+            r#"
 "child@file:./outer/child":
   version "0.0.0"
   uid ""
@@ -2617,22 +2618,88 @@ fn classic_reads_what_an_override_puts_in_place_of_a_local_path() {
             &link,
         ),
         (
-            "file:./child.tgz",
-            r#""child@file:./child":
-  version "3.0.0"
-
-"child@file:./child.tgz", "child@file:./outer/child":
-  version "6.0.0"
-  resolved "file:./child.tgz#93066cbb90a7efe823e85c0445340b578354db42"
+            "file:./child",
+            "file:./a.tgz",
+            r#"
+"child@file:./a.tgz", "child@file:./outer/child":
+  version "2.2.0"
+  resolved "file:./a.tgz#4d63e1f4fb637d0fca2285361d3b13f162e0a00d"
 "#,
-            &archive,
+            &early,
         ),
         (
+            "file:./child",
             "7.0.0",
-            r#""child@file:./child":
-  version "3.0.0"
-
+            r#"
 child@7.0.0, "child@file:./outer/child":
+  version "7.0.0"
+  resolved "https://registry.yarnpkg.com/child/-/child-7.0.0.tgz#7535345b896734d5f80c4d06c50955527a14f12b"
+"#,
+            "child@7.0.0",
+        ),
+        (
+            "file:./child.tgz",
+            "file:./a.tgz",
+            r#"
+"child@file:./a.tgz", "child@file:./outer/child.tgz":
+  version "2.2.0"
+  resolved "file:./a.tgz#4d63e1f4fb637d0fca2285361d3b13f162e0a00d"
+"#,
+            &early,
+        ),
+        (
+            "file:./child.tgz",
+            "file:./rep.tgz",
+            r#"
+"child@file:./outer/child.tgz", "child@file:./rep.tgz":
+  version "2.1.0"
+  resolved "file:./rep.tgz#97ca98fa6576ffc3a27aaa85fc083a724f1fbae7"
+"#,
+            &rep,
+        ),
+        (
+            "file:./child.tgz",
+            "link:./replacement",
+            r#"
+"child@file:./outer/child.tgz":
+  version "0.0.0"
+  uid ""
+
+"child@link:./replacement":
+  version "0.0.0"
+  uid ""
+"#,
+            &link,
+        ),
+        (
+            git,
+            "7.0.0",
+            r#"
+child@7.0.0, "child@git+https://github.com/acme/child.git#v2.0.5":
+  version "7.0.0"
+  resolved "https://registry.yarnpkg.com/child/-/child-7.0.0.tgz#7535345b896734d5f80c4d06c50955527a14f12b"
+"#,
+            "child@7.0.0",
+        ),
+        (
+            git,
+            "link:./replacement",
+            r#"
+"child@git+https://github.com/acme/child.git#v2.0.5":
+  version "0.0.0"
+  uid ""
+
+"child@link:./replacement":
+  version "0.0.0"
+  uid ""
+"#,
+            &link,
+        ),
+        (
+            "npm:other@3.0.0",
+            "7.0.0",
+            r#"
+child@7.0.0, "child@npm:other@3.0.0":
   version "7.0.0"
   resolved "https://registry.yarnpkg.com/child/-/child-7.0.0.tgz#7535345b896734d5f80c4d06c50955527a14f12b"
 "#,
@@ -2642,38 +2709,43 @@ child@7.0.0, "child@file:./outer/child":
         let dir = tempfile::tempdir().unwrap();
         let outer = dir.path().join("outer");
         std::fs::create_dir_all(&outer).unwrap();
-        std::fs::write(
-            outer.join("package.json"),
-            r#"{"name":"outer","version":"1.0.0","dependencies":{"child":"file:./child"}}"#,
-        )
-        .unwrap();
+        let manifest = serde_json::json!({ "name": "outer", "version": "1.0.0",
+            "dependencies": { "child": own } });
+        std::fs::write(outer.join("package.json"), manifest.to_string()).unwrap();
+        let recorded = own.strip_prefix("file:./").map(|path| {
+            format!("file:../home/.cache/yarn/v6/npm-outer-1.0.0-0c314447-2b7b-4895-a7b5-fa829bc968c5-1797951051540/node_modules/outer/{path}")
+        });
         let lock = format!(
             r#"# yarn lockfile v1
 
 
+"child@file:./child":
+  version "3.0.0"
 {blocks}
 "outer@file:./outer":
   version "1.0.0"
   dependencies:
-    child "file:../home/.cache/yarn/v6/npm-outer-1.0.0-0c314447-2b7b-4895-a7b5-fa829bc968c5-1797951051540/node_modules/outer/child"
-"#
+    child "{}"
+"#,
+            recorded.as_deref().unwrap_or(own)
         );
         std::fs::write(dir.path().join("yarn.lock"), lock).unwrap();
         let mut manifest =
             make_manifest(&[("outer", "file:./outer"), ("child", "file:./child")], &[]);
-        let rules = serde_json::json!({ "child": target });
+        let rules = serde_json::json!({ "outer/child": target });
         manifest.extra.insert("resolutions".to_string(), rules);
 
         let graph = parse(&dir.path().join("yarn.lock"), &manifest).unwrap();
         let outer = &graph.packages[&LocalSource::Directory("outer".into()).dep_path("outer")];
         let nested = format!("child@{}", outer.dependencies["child"]);
-        assert_eq!(nested, child, "{target}: {graph:#?}");
-        let own = LocalSource::Directory("child".into()).dep_path("child");
+        assert_eq!(nested, child, "{target} for {own}: {graph:#?}");
+        let pkg = &graph.packages[&nested];
+        assert_eq!(pkg.alias_of, None, "{target} for {own}");
         let direct = graph.importers["."].iter().find(|dep| dep.name == "child");
         assert_eq!(
             direct.unwrap().dep_path,
-            own,
-            "{target} moved the root's own"
+            LocalSource::Directory("child".into()).dep_path("child"),
+            "{target} for {own} moved the root's own"
         );
     }
 }

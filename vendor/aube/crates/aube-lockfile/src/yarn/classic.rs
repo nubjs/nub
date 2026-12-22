@@ -3,7 +3,7 @@ use crate::{
     DepType, DirectDep, EXTRA_PRESERVE_TARBALL_URL, Error, LocalSource, LockedPackage,
     LockfileGraph, RemoteTarballSource,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Parse a yarn classic (v1) lockfile's pre-read contents.
@@ -29,6 +29,7 @@ pub(super) fn parse_classic_str(
     let strict = aube_util::embedder().strict_unsupported_source;
     let mut unsupported: BTreeMap<String, crate::UnsupportedSpec> = BTreeMap::new();
     let mut skipped_optional: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let resolution_targets = resolution_targets(manifest);
     let local_resolutions = local_resolutions(manifest);
 
     for block in &mut blocks {
@@ -71,33 +72,24 @@ pub(super) fn parse_classic_str(
         // `github:owner/repo#7.0.0` spec resolves to a `…/tar.gz/<sha>`
         // archive) — so the classifier needs it to build a `LocalSource::Git`.
         let resolved = block.fields.get("resolved").map(String::as_str);
-        let mut classic_src = ClassicSource::Registry;
-        for s in &block.specs {
-            match classic_local_source(s, &name, resolved) {
-                ClassicSource::Registry => {}
-                // A folder has no `resolved`. This one's place is taken by what a
-                // `resolutions` entry names.
-                ClassicSource::Local(LocalSource::Directory(_)) if resolved.is_some() => {}
-                other => {
-                    classic_src = other;
-                    break;
-                }
-            }
-        }
-        // A dependency that a `resolutions` entry sends to a local folder is
-        // recorded under its own pattern with no `resolved`: the folder is in
-        // the resolution. When the pattern is a folder too, the block is the
-        // resolution's if it lists that pattern as well, or if it has the empty
-        // `uid` of a link, which gets a block for each pattern.
+        let sources = installed_specs(block.specs.iter().collect(), &resolution_targets);
+        let mut classic_src = sources
+            .into_iter()
+            .map(|spec| classic_local_source(spec, &name, resolved))
+            .find(|source| *source != ClassicSource::Registry)
+            .unwrap_or(ClassicSource::Registry);
+        // A dependency that a `resolutions` entry sends to a local folder can be
+        // recorded under its own pattern alone, with no `resolved`: the folder is in
+        // the resolution. A link always is, with an empty `uid`, whatever the
+        // dependency was.
         if resolved.is_none()
             && let Some(target) = local_resolutions.get(&name)
         {
-            let pattern = format!("{name}@{target}");
             let linked = target.starts_with("link:")
                 && block.fields.get("uid").is_some_and(|uid| uid.is_empty())
-                && matches!(classic_src, ClassicSource::Local(LocalSource::Directory(_)));
-            if classic_src == ClassicSource::Registry || linked || block.specs.contains(&pattern) {
-                classic_src = classic_local_source(&pattern, &name, None);
+                && !matches!(classic_src, ClassicSource::Local(LocalSource::Link(_)));
+            if classic_src == ClassicSource::Registry || linked {
+                classic_src = classic_local_source(&format!("{name}@{target}"), &name, None);
             }
         }
         let local_source = match classic_src {
@@ -143,8 +135,8 @@ pub(super) fn parse_classic_str(
             }
         }
         for (name, specs) in by_name {
-            let alias_of = specs
-                .iter()
+            let alias_of = installed_specs(specs.clone(), &resolution_targets)
+                .into_iter()
                 .find_map(|s| parse_npm_alias_real_name(s))
                 .filter(|real| *real != name);
             let dep_path = match &local_source {
@@ -697,31 +689,53 @@ fn http_url_host(url: &str) -> Option<String> {
     )
 }
 
-/// The root's `resolutions` that send a package to a local folder, by package
-/// name. Yarn 1 keys a resolution by a dependency path (`parent/**/name`),
-/// whose last segment, with its scope, is the name. A name sent to two
-/// different places is left out.
-fn local_resolutions(manifest: &aube_manifest::PackageJson) -> BTreeMap<String, String> {
+/// The specs of a block that say what is installed: all of them, or those that are a
+/// target of `resolutions`, which replaces what the others ask for. Yarn 1 lists the
+/// target as the manifest spells it.
+fn installed_specs<'a>(mut specs: Vec<&'a String>, targets: &BTreeSet<String>) -> Vec<&'a String> {
+    if specs.iter().any(|spec| targets.contains(*spec)) {
+        specs.retain(|spec| targets.contains(*spec));
+    }
+    specs
+}
+
+/// The root's `resolutions` as package names and targets. Yarn 1 keys a resolution
+/// by a dependency path (`parent/**/name`), whose last segment, with its scope, is
+/// the name.
+fn resolutions(manifest: &aube_manifest::PackageJson) -> Vec<(String, &str)> {
     let Some(serde_json::Value::Object(rules)) = manifest.extra.get("resolutions") else {
-        return BTreeMap::new();
+        return Vec::new();
     };
-    let mut targets: BTreeMap<String, Option<&str>> = BTreeMap::new();
-    for (path, target) in rules {
-        let Some(target) = target.as_str() else {
-            continue;
-        };
-        if !["link:", "file:", "portal:"]
-            .iter()
-            .any(|p| target.starts_with(p))
-        {
-            continue;
-        }
+    let rules = rules.iter().filter_map(|(path, target)| {
         let mut segments = path.rsplit('/');
         let last = segments.next().unwrap_or_default();
         let name = match segments.next() {
             Some(scope) if scope.starts_with('@') => format!("{scope}/{last}"),
             _ => last.to_string(),
         };
+        Some((name, target.as_str()?))
+    });
+    rules.collect()
+}
+
+fn resolution_targets(manifest: &aube_manifest::PackageJson) -> BTreeSet<String> {
+    let rules = resolutions(manifest).into_iter();
+    rules
+        .map(|(name, target)| format!("{name}@{target}"))
+        .collect()
+}
+
+/// The `resolutions` that send a package to a local folder, by package name. A name
+/// sent to two different places is left out.
+fn local_resolutions(manifest: &aube_manifest::PackageJson) -> BTreeMap<String, String> {
+    let mut targets: BTreeMap<String, Option<&str>> = BTreeMap::new();
+    for (name, target) in resolutions(manifest) {
+        if !["link:", "file:", "portal:"]
+            .iter()
+            .any(|p| target.starts_with(p))
+        {
+            continue;
+        }
         targets
             .entry(name)
             .and_modify(|t| {
