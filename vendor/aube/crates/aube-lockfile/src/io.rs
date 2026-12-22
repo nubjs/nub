@@ -370,7 +370,11 @@ fn write_lockfile_with(
     // looks removed, and any real change drops it.
     let mut graph = std::borrow::Cow::Borrowed(graph);
     if let Some(existing) = &existing {
-        graph.to_mut().overlay_metadata_from(existing);
+        let graph = graph.to_mut();
+        graph.overlay_metadata_from(existing);
+        if kind == LockfileKind::Bun {
+            bun::keep_github_entries(graph, existing);
+        }
     }
     if !graph.runtimes.is_empty() {
         settle_runtime_pins(graph.to_mut(), project_dir, manifest);

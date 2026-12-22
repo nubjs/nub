@@ -764,6 +764,10 @@ pub struct LockedPackage {
     /// `checksum:` field, which berry tolerates at the default
     /// `checksumBehavior: throw` when the cache is fresh.
     pub yarn_checksum: Option<String>,
+    /// The third element of a git entry in `bun.lock`, bun's name for its copy of
+    /// the repository. For a GitHub archive it is the root folder, which has the
+    /// owner's and the repository's present names, however the specifier spells them.
+    pub bun_git_tag: Option<String>,
     /// `engines:` from the package's manifest, round-tripped through
     /// the lockfile so pnpm-style writers can emit the same flow-form
     /// `engines: {node: '>=8'}` line pnpm writes. Empty map means
@@ -997,6 +1001,7 @@ mod locked_package_tests {
             force_tarball_url: false,
             alias_of: None,
             yarn_checksum: None,
+            bun_git_tag: None,
             engines: BTreeMap::new(),
             bin: BTreeMap::new(),
             declared_dependencies: BTreeMap::new(),
