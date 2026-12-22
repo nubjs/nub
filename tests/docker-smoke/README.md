@@ -11,6 +11,7 @@ This harness verifies the built Linux nub binary in a clean, dependency-free con
 | `nub run <script>` executes a package.json script | `compute_augmentation_env` NODE_OPTIONS path works end-to-end |
 | `nub install` + module loads | PM engine boots and materializes a real package from registry |
 | No `aube`/`jdx.dev` identity in output | Brand boundary holds in the final binary |
+| A first run on a stock Debian or Alpine image (`no-node.sh`) | Those images have no Node, and lack system libraries that the Node Nub downloads links |
 
 ## The loop
 
@@ -18,12 +19,13 @@ This harness verifies the built Linux nub binary in a clean, dependency-free con
 2. `tests/docker-smoke/docker-smoke.sh` builds + runs both variants:
    - **glibc** — `Dockerfile.glibc`: `rust:1-bookworm` builder → `node:22-slim` runner
    - **musl** — `Dockerfile.musl`: `rust:alpine` builder → `node:22-alpine` runner
-3. Each Dockerfile compiles nub inside the container (so the binary is the correct arch/libc for the runner stage), then `smoke.sh` runs five checks against it.
+3. Each Dockerfile compiles nub inside the container (so the binary is the correct arch/libc for the runner stage).
+4. `run.sh <variant>` runs `smoke.sh` in the built image, then copies the binary out of it and runs `no-node.sh` on `debian:13-slim` or `alpine:3.22`. A first run there either works, or stops and names the one command that makes it work; the script runs that command to prove it.
 
 Run a single variant:
 ```sh
 docker build -f tests/docker-smoke/Dockerfile.glibc -t nub-smoke:glibc .
-docker run --rm nub-smoke:glibc
+tests/docker-smoke/run.sh glibc
 ```
 
 ## Why two libc variants
