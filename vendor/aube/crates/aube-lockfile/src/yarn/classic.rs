@@ -3,7 +3,7 @@ use crate::{
     DepType, DirectDep, EXTRA_PRESERVE_TARBALL_URL, Error, LocalSource, LockedPackage,
     LockfileGraph, RemoteTarballSource,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Parse a yarn classic (v1) lockfile's pre-read contents.
@@ -12,7 +12,8 @@ pub(super) fn parse_classic_str(
     content: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<LockfileGraph, Error> {
-    let blocks = tokenize_blocks(content).map_err(|e| Error::parse(path, e))?;
+    let mut blocks = tokenize_blocks(content).map_err(|e| Error::parse(path, e))?;
+    let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
 
     // spec_to_dep_path maps each specifier (e.g. "is-odd@^3.0.0") to its
     // resolved dep_path ("is-odd@3.0.1"). Used for resolving direct deps
@@ -28,9 +29,10 @@ pub(super) fn parse_classic_str(
     let strict = aube_util::embedder().strict_unsupported_source;
     let mut unsupported: BTreeMap<String, crate::UnsupportedSpec> = BTreeMap::new();
     let mut skipped_optional: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let resolution_targets = resolution_targets(manifest);
     let local_resolutions = local_resolutions(manifest);
 
-    for block in &blocks {
+    for block in &mut blocks {
         let version = block
             .fields
             .get("version")
@@ -70,24 +72,25 @@ pub(super) fn parse_classic_str(
         // `github:owner/repo#7.0.0` spec resolves to a `…/tar.gz/<sha>`
         // archive) — so the classifier needs it to build a `LocalSource::Git`.
         let resolved = block.fields.get("resolved").map(String::as_str);
-        let mut classic_src = ClassicSource::Registry;
-        for s in &block.specs {
-            match classic_local_source(s, &name, resolved) {
-                ClassicSource::Registry => {}
-                other => {
-                    classic_src = other;
-                    break;
-                }
-            }
-        }
-        // A dependency that a `resolutions` entry sends to a local folder is
-        // recorded under its own pattern with no `resolved`: the folder is in
-        // the resolution.
-        if classic_src == ClassicSource::Registry
-            && resolved.is_none()
+        let sources = installed_specs(block.specs.iter().collect(), &resolution_targets);
+        let mut classic_src = sources
+            .into_iter()
+            .map(|spec| classic_local_source(spec, &name, resolved))
+            .find(|source| *source != ClassicSource::Registry)
+            .unwrap_or(ClassicSource::Registry);
+        // A dependency that a `resolutions` entry sends to a local folder can be
+        // recorded under its own pattern alone, with no `resolved`: the folder is in
+        // the resolution. A link always is, with an empty `uid`, whatever the
+        // dependency was.
+        if resolved.is_none()
             && let Some(target) = local_resolutions.get(&name)
         {
-            classic_src = classic_local_source(&format!("{name}@{target}"), &name, None);
+            let linked = target.starts_with("link:")
+                && block.fields.get("uid").is_some_and(|uid| uid.is_empty())
+                && !matches!(classic_src, ClassicSource::Local(LocalSource::Link(_)));
+            if classic_src == ClassicSource::Registry || linked {
+                classic_src = classic_local_source(&format!("{name}@{target}"), &name, None);
+            }
         }
         let local_source = match classic_src {
             ClassicSource::Registry => None,
@@ -113,6 +116,10 @@ pub(super) fn parse_classic_str(
                 None
             }
         };
+        if let Some(LocalSource::Directory(dir)) = &local_source {
+            let deps = [&mut block.dependencies, &mut block.optional_dependencies];
+            reread_local_ranges(deps, dir, project_dir);
+        }
         // Yarn merges an npm alias into the block of the package it names
         // (`"string-width-cjs@npm:string-width@^4.2.0", string-width@^4.1.0:`).
         // Each name in the key gets a package of its own, as the npm and berry
@@ -128,8 +135,8 @@ pub(super) fn parse_classic_str(
             }
         }
         for (name, specs) in by_name {
-            let alias_of = specs
-                .iter()
+            let alias_of = installed_specs(specs.clone(), &resolution_targets)
+                .into_iter()
                 .find_map(|s| parse_npm_alias_real_name(s))
                 .filter(|real| *real != name);
             let dep_path = match &local_source {
@@ -213,7 +220,6 @@ pub(super) fn parse_classic_str(
     // `member_versions` maps each member's package name → its on-disk
     // version; `member_manifests` carries the parsed manifests forward
     // so we don't re-read them when building each member's importer.
-    let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut member_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
@@ -328,7 +334,16 @@ pub(super) fn parse_classic_str(
                     into: &mut Vec<DirectDep>,
                     skipped: &mut BTreeMap<String, BTreeMap<String, String>>|
      -> Result<(), Error> {
-        let spec = format!("{name}@{range}");
+        let locked_range = super::classic_range(range, importer, project_dir);
+        let mut spec = format!("{name}@{locked_range}");
+        // `nub pm use yarn` has written the root's own spelling (`file:./local/`).
+        let own = format!("{name}@{range}");
+        if importer == "."
+            && !spec_to_dep_path.contains_key(&spec)
+            && spec_to_dep_path.contains_key(&own)
+        {
+            spec = own;
+        }
         let optional = matches!(dep_type, DepType::Optional);
         // `resolve_dep_spec`: `Some` when the spec resolves; `Err` for a
         // non-optional unsupported source (the eager fatal); `None` for a
@@ -438,6 +453,31 @@ pub(super) fn parse_classic_str(
         skipped_optional_dependencies: skipped_optional,
         ..Default::default()
     })
+}
+
+/// Give the `file:` and `link:` dependencies of the folder `dir` the ranges their
+/// entries have. Yarn records them as paths into its cache, where the folder's copy
+/// was, and reads the folder's own manifest again on every install.
+fn reread_local_ranges(deps: [&mut BTreeMap<String, String>; 2], dir: &Path, root: &Path) {
+    let is_path = |range: &str| range.starts_with("file:") || range.starts_with("link:");
+    if !deps
+        .iter()
+        .any(|it| it.values().any(|range| is_path(range)))
+    {
+        return;
+    }
+    let manifest = root.join(dir).join("package.json");
+    let Ok(manifest) = aube_manifest::PackageJson::from_path(&manifest) else {
+        return;
+    };
+    for (name, range) in deps.into_iter().flatten() {
+        let optional = manifest.optional_dependencies.get(name);
+        if is_path(range)
+            && let Some(declared) = optional.or_else(|| manifest.dependencies.get(name))
+        {
+            *range = super::classic_range(declared, &dir.to_string_lossy(), root).into_owned();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -649,31 +689,53 @@ fn http_url_host(url: &str) -> Option<String> {
     )
 }
 
-/// The root's `resolutions` that send a package to a local folder, by package
-/// name. Yarn 1 keys a resolution by a dependency path (`parent/**/name`),
-/// whose last segment, with its scope, is the name. A name sent to two
-/// different places is left out.
-fn local_resolutions(manifest: &aube_manifest::PackageJson) -> BTreeMap<String, String> {
+/// The specs of a block that say what is installed: all of them, or those that are a
+/// target of `resolutions`, which replaces what the others ask for. Yarn 1 lists the
+/// target as the manifest spells it.
+fn installed_specs<'a>(mut specs: Vec<&'a String>, targets: &BTreeSet<String>) -> Vec<&'a String> {
+    if specs.iter().any(|spec| targets.contains(*spec)) {
+        specs.retain(|spec| targets.contains(*spec));
+    }
+    specs
+}
+
+/// The root's `resolutions` as package names and targets. Yarn 1 keys a resolution
+/// by a dependency path (`parent/**/name`), whose last segment, with its scope, is
+/// the name.
+fn resolutions(manifest: &aube_manifest::PackageJson) -> Vec<(String, &str)> {
     let Some(serde_json::Value::Object(rules)) = manifest.extra.get("resolutions") else {
-        return BTreeMap::new();
+        return Vec::new();
     };
-    let mut targets: BTreeMap<String, Option<&str>> = BTreeMap::new();
-    for (path, target) in rules {
-        let Some(target) = target.as_str() else {
-            continue;
-        };
-        if !["link:", "file:", "portal:"]
-            .iter()
-            .any(|p| target.starts_with(p))
-        {
-            continue;
-        }
+    let rules = rules.iter().filter_map(|(path, target)| {
         let mut segments = path.rsplit('/');
         let last = segments.next().unwrap_or_default();
         let name = match segments.next() {
             Some(scope) if scope.starts_with('@') => format!("{scope}/{last}"),
             _ => last.to_string(),
         };
+        Some((name, target.as_str()?))
+    });
+    rules.collect()
+}
+
+fn resolution_targets(manifest: &aube_manifest::PackageJson) -> BTreeSet<String> {
+    let rules = resolutions(manifest).into_iter();
+    rules
+        .map(|(name, target)| format!("{name}@{target}"))
+        .collect()
+}
+
+/// The `resolutions` that send a package to a local folder, by package name. A name
+/// sent to two different places is left out.
+fn local_resolutions(manifest: &aube_manifest::PackageJson) -> BTreeMap<String, String> {
+    let mut targets: BTreeMap<String, Option<&str>> = BTreeMap::new();
+    for (name, target) in resolutions(manifest) {
+        if !["link:", "file:", "portal:"]
+            .iter()
+            .any(|p| target.starts_with(p))
+        {
+            continue;
+        }
         targets
             .entry(name)
             .and_modify(|t| {
@@ -793,8 +855,12 @@ pub(super) fn classic_local_source(
         Some((protocol, _)) => ClassicSource::Unsupported(protocol.to_string()),
         // No protocol colon: a bare semver/dist-tag is registry-resolvable, but
         // a `/`-bearing range is a github shorthand (`user/repo#ref`) — a git
-        // source. A registry range never contains `/`.
-        None if range.contains('/') => git(),
+        // source — or a path from the root (`./local`). A registry range never
+        // contains `/`.
+        None if range.contains('/') => match crate::parse_git_spec(range) {
+            Some(_) => git(),
+            None => ClassicSource::Local(file_protocol_source(range)),
+        },
         None => ClassicSource::Registry,
     }
 }

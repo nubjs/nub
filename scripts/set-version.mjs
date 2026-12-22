@@ -117,10 +117,8 @@ replaceOrDie("crates/nub-native/Cargo.lock", lockVersionOf("nub-native"), `$1"${
 // 2026-09-02 — its lock had drifted to 0.6.0 while the tree shipped 0.8.x, and
 // nothing noticed because the rule above is what decides membership: a lock is
 // stamped once something consumes it under `--locked`, and nothing did. Its CI
-// step now does, so it does. Two entries, not one: this workspace records BOTH
-// path deps it pulls out of the root workspace, and stamping only one leaves the
-// lock just as unsatisfiable as stamping neither.
-replaceOrDie("crates/nub-phantom/Cargo.lock", lockVersionOf("nub-phantom-core"), `$1"${v}"`);
+// step now does, so it does. It records nub-phantom-core too, whose version is
+// its own and never stamped, like every crate crates/nub-native depends on.
 replaceOrDie("crates/nub-phantom/Cargo.lock", lockVersionOf("nub-phantom-scan"), `$1"${v}"`);
 
 // Freeze a copy of the nub.jsonc schema at this release. `latest.json` keeps
