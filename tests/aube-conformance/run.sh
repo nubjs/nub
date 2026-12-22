@@ -51,7 +51,7 @@ PNPM_PIN=10.15.1
 NPM_PIN=11.13.0
 BUN_PIN=1.3.14
 
-ALL_FIXTURES=(simple workspace peer-heavy overrides platform-optional scoped git-dep patched)
+ALL_FIXTURES=(simple workspace workspace-versions peer-heavy overrides platform-optional scoped git-dep patched)
 FIXTURES=("$@")
 [ ${#FIXTURES[@]} -gt 0 ] || FIXTURES=("${ALL_FIXTURES[@]}")
 FORMATS="${FORMATS:-pnpm npm bun yarn nub}"
@@ -120,11 +120,14 @@ nub_mutation() {
 # the tree the REAL package manager just linked. patched: the real PM must
 # have applied the committed patch from the lockfile entry — an install that
 # silently drops the patch is exactly the failure this fixture exists for.
+# workspace-versions: each project loads the version it declares. bun before
+# 1.5 accepts a lockfile that has the root's version alone, and links that.
 fixture_post_check() {
   case "$1" in
     patched)
       grep -q NUB_PATCHED "$2/node_modules/ms/index.js" 2>/dev/null \
         || { echo "FAILED: real PM install did not apply the patch" >>"$3"; return 1; } ;;
+    workspace-versions) node "$HERE/../lib/declared-versions.mjs" "$2" >>"$3" 2>&1 || return 1 ;;
   esac
   return 0
 }
