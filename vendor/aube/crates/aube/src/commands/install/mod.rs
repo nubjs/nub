@@ -1319,7 +1319,15 @@ async fn run_inner(
                             &manifests,
                         ),
                     };
-                    selected_for_install(&cwd, &workspace_packages, graph, &opts, &scope)
+                    let mut linked =
+                        selected_for_install(&cwd, &workspace_packages, graph, &opts, &scope)?;
+                    resolve::drop_unsupported_optionals(
+                        &mut linked,
+                        &manifest,
+                        &ws_config_shared,
+                        &settings_ctx,
+                    );
+                    Ok(linked)
                 },
                 read_manifest: &|path: &std::path::Path| {
                     aube_manifest::PackageJson::from_path(path).ok()
@@ -1575,7 +1583,15 @@ async fn run_inner(
         package_extensions: &dependency_policy.package_extensions,
         member_lockfiles,
         install_selection: &|graph| {
-            selected_for_install(&cwd, &workspace_packages, graph, &opts, &link_scope)
+            let mut linked =
+                selected_for_install(&cwd, &workspace_packages, graph, &opts, &link_scope)?;
+            resolve::drop_unsupported_optionals(
+                &mut linked,
+                &manifest,
+                &ws_config_shared,
+                &settings_ctx,
+            );
+            Ok(linked)
         },
         read_manifest: &read_for_drift,
     })?;
@@ -3881,18 +3897,19 @@ struct LinkScope {
     relinked_importers: std::collections::BTreeSet<String>,
 }
 
-/// The part of `graph` this install links, or `None` when it links all of it.
+/// The part of `graph` that the sections and projects this install selects
+/// reach.
 fn selected_for_install(
     cwd: &std::path::Path,
     workspace_packages: &[std::path::PathBuf],
     graph: &aube_lockfile::LockfileGraph,
     opts: &InstallOptions,
     scope: &LinkScope,
-) -> miette::Result<Option<aube_lockfile::LockfileGraph>> {
+) -> miette::Result<aube_lockfile::LockfileGraph> {
     if !opts.dep_selection.is_filtered() && opts.workspace_filter.is_empty() && !scope.root_only {
-        return Ok(None);
+        return Ok(graph.clone());
     }
-    filter_graph_for_install(cwd, workspace_packages, graph, opts, scope, false).map(Some)
+    filter_graph_for_install(cwd, workspace_packages, graph, opts, scope, false)
 }
 
 fn filter_graph_for_install(

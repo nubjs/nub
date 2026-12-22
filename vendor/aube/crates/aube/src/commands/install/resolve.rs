@@ -488,16 +488,16 @@ pub(super) struct SelectLockfileInput<'a> {
     /// Fold each workspace member's own lockfile into the parsed graph
     /// (`sharedWorkspaceLockfile=false`).
     pub member_lockfiles: bool,
-    /// The part of a graph this install links (`--prod`, `--dev`, `--filter`,
-    /// a root-only workspace install), or `None` when it links all of it.
+    /// The part of a graph this install links: `--prod`, `--dev`, `--filter`
+    /// and a root-only workspace install leave something out, and so does the
+    /// platform.
     pub install_selection: &'a InstallSelection<'a>,
     /// See [`LocalDriftProject::read_manifest`].
     pub read_manifest: &'a (dyn Fn(&Path) -> Option<aube_manifest::PackageJson> + Sync),
 }
 
 /// See [`SelectLockfileInput::install_selection`].
-pub(super) type InstallSelection<'a> =
-    dyn Fn(&LockfileGraph) -> miette::Result<Option<LockfileGraph>> + 'a;
+pub(super) type InstallSelection<'a> = dyn Fn(&LockfileGraph) -> miette::Result<LockfileGraph> + 'a;
 
 /// packageExtensions drift, gated on the embedder posture. Returns `Fresh`
 /// when the embedder doesn't enforce the checksum (standalone aube), so the
@@ -691,11 +691,7 @@ fn frozen_local_drift(
         .packages
         .values()
         .any(|pkg| matches!(pkg.local_source, Some(LocalSource::Tarball(_))));
-    let selected = if has_archives {
-        install_selection(graph)?
-    } else {
-        None
-    };
+    let selected = has_archives.then(|| install_selection(graph)).transpose()?;
     let linked = selected.as_ref().unwrap_or(graph);
     let archives = aube_resolver::LocalArchives::read(graph, project.cwd);
     if let DriftStatus::Stale { reason } =

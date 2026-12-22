@@ -553,6 +553,40 @@ fn a_frozen_install_compares_an_archive_without_a_checksum_only_where_it_links_i
     fixture.frozen_refuses();
 }
 
+/// An optional archive for another platform is not installed here, so a frozen
+/// install passes it rebuilt or missing, as `npm ci` does.
+#[test]
+fn a_frozen_install_leaves_another_platforms_optional_archive_alone() {
+    let other = if cfg!(windows) { "linux" } else { "win32" };
+    for lockfile in ["nub.lock", "package-lock.json"] {
+        let fixture = Fixture::new();
+        if lockfile == "package-lock.json" {
+            fixture.write("app/.npmrc", "default-lockfile-format=npm\n");
+        }
+        fixture.write(
+            "app/package.json",
+            r#"{"name":"app","version":"1.0.0","optionalDependencies":{"dep":"file:./dep.tgz"}}"#,
+        );
+        fixture.write(
+            "dep/package.json",
+            &format!(r#"{{"name":"dep","version":"1.0.0","os":["{other}"]}}"#),
+        );
+        let archive = fixture.root.join("app/dep.tgz");
+        std::fs::write(&archive, fixture.pack("module.exports = 'QZ'\n")).unwrap();
+        fixture.succeeds("app", &["install"]);
+        assert!(
+            fixture.read(&format!("app/{lockfile}")).contains(other),
+            "{lockfile} locks the archive with its platform"
+        );
+        assert!(!fixture.root.join("app/node_modules/dep").exists());
+
+        fixture.rebuild("app/dep.tgz", &fixture.pack("module.exports = 'ZQ'\n"));
+        fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+        std::fs::remove_file(&archive).unwrap();
+        fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+    }
+}
+
 /// `--filter` narrows the check the same way: a rebuilt tarball in a member the
 /// install leaves out passes, one in a member it links is refused. The lockfile
 /// is still behind the one it passed, so the next plain install updates it.
