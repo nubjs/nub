@@ -44,23 +44,16 @@ pub use mutations::{
 ///
 /// Any workspace yaml is a hard boundary, matching pnpm: a file with no
 /// `packages:` list configures a single-package workspace rather than meaning
-/// "keep walking to an enclosing one". The walk stops at `$HOME` so a stray
-/// command in an empty scratch dir never attaches to a workspace above it.
+/// "keep walking to an enclosing one". The walk is bounded by
+/// [`aube_util::path::project_ancestors`].
 pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
-    let stop = aube_util::env::home_dir();
-    for dir in start.ancestors() {
-        if workspace_yaml_existing(dir).is_some() {
-            return Some(dir.to_path_buf());
-        }
-        let pkg = dir.join("package.json");
-        if pkg.is_file() && package_json_has_workspaces(&pkg) {
-            return Some(dir.to_path_buf());
-        }
-        if stop.as_deref() == Some(dir) {
-            return None;
-        }
-    }
-    None
+    aube_util::path::project_ancestors(start)
+        .find(|dir| {
+            let manifest = dir.join("package.json");
+            workspace_yaml_existing(dir).is_some()
+                || (manifest.is_file() && package_json_has_workspaces(&manifest))
+        })
+        .map(Path::to_path_buf)
 }
 
 /// Shape-only check for a `package.json`'s `workspaces` field, skipping the

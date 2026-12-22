@@ -1,4 +1,4 @@
-use super::{remove_existing, symlink_dir};
+use super::{remove_existing, symlink_dir, validate_link_name};
 use miette::{Context, IntoDiagnostic, miette};
 
 #[derive(Debug, usage_rs::Args)]
@@ -43,6 +43,7 @@ pub async fn run(args: LinkArgs) -> miette::Result<()> {
                 .name
                 .as_deref()
                 .ok_or_else(|| miette!("package.json has no \"name\" field"))?;
+            validate_link_name(name)?;
 
             let link_path = global_links.join(name);
             aube_util::host_guard::check_persistent_write(&link_path, "global link registry")
@@ -72,6 +73,7 @@ pub async fn run(args: LinkArgs) -> miette::Result<()> {
             let name = manifest.name.as_deref().ok_or_else(|| {
                 miette!("{}/package.json has no \"name\" field", target.display())
             })?;
+            validate_link_name(name)?;
 
             let link_path = super::project_modules_dir(&cwd).join(name);
             if let Some(parent) = link_path.parent() {
@@ -85,6 +87,7 @@ pub async fn run(args: LinkArgs) -> miette::Result<()> {
         }
         Some(name) => {
             // `aube link <pkg>` — link a globally-registered package into node_modules
+            validate_link_name(name)?;
             let source = global_links.join(name);
             if source.symlink_metadata().is_err() {
                 return Err(miette!(

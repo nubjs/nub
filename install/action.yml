@@ -47,7 +47,7 @@ runs:
   steps:
     # nub on PATH and its store cached; Node is left alone (provision-node:
     # false), so whatever setup-node put on PATH stays there.
-    - uses: nubjs/setup-nub@7341d10dc01f2243049abf5e69de75a77128604b # v0.6.3
+    - uses: nubjs/setup-nub@a8eb94e57ceb2dd7ea6e17fdcdcd3452f82289d2 # v0.6.4
       id: nub
       with:
         nub-version: ${{ inputs.nub-version }}

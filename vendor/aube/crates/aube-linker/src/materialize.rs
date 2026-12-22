@@ -6,13 +6,23 @@ use crate::sweep::{
     try_remove_entry,
 };
 use crate::{Error, LinkStats, LinkStrategy, Linker, sys};
-use aube_lockfile::{LockedPackage, LockfileGraph, resolve_dep_edge, shared_local_dep_path};
+use aube_lockfile::{LockedPackage, LockfileGraph, shared_local_dep_path};
 use aube_store::{PackageIndex, StoredFile};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+
+/// The key a dependency was linked under. One the graph does not hold keeps the
+/// key its spelling gives: a `link:` target, which only `nested_link_targets`
+/// names, or a pruned optional.
+fn child_dep_path(graph: &LockfileGraph, name: &str, value: &str) -> String {
+    graph
+        .edge_target(name, value)
+        .or_else(|| shared_local_dep_path(name, value))
+        .unwrap_or_else(|| format!("{name}@{value}"))
+}
 
 enum MaterializePlacement {
     Placed,
@@ -345,7 +355,7 @@ impl Linker {
             .join(&pkg.name);
 
         if pkg_nm_dir.exists() {
-            self.reconcile_virtual_store_entry(dep_path, pkg, nested_link_targets)?;
+            self.reconcile_virtual_store_entry(dep_path, graph, pkg, nested_link_targets)?;
             trace!("virtual store hit: {dep_path}");
             stats.packages_cached += 1;
             // A cache hit skips materialization, so the cold-path strip
@@ -444,6 +454,7 @@ impl Linker {
     pub(crate) fn reconcile_virtual_store_entry(
         &self,
         dep_path: &str,
+        graph: &LockfileGraph,
         pkg: &LockedPackage,
         nested_link_targets: Option<&BTreeMap<String, PathBuf>>,
     ) -> Result<(), Error> {
@@ -451,10 +462,7 @@ impl Linker {
             &self.virtual_store,
             &self.virtual_store_subdir(dep_path),
             |dep_dep_path| self.virtual_store_subdir(dep_dep_path),
-            |dep_name, dep_version| {
-                shared_local_dep_path(dep_name, dep_version)
-                    .unwrap_or_else(|| format!("{dep_name}@{dep_version}"))
-            },
+            graph,
             pkg,
             nested_link_targets,
         )
@@ -478,13 +486,7 @@ impl Linker {
             aube_dir,
             &entry,
             |dep_dep_path| self.aube_dir_entry_name(dep_dep_path),
-            |dep_name, dep_version| {
-                resolve_dep_edge(dep_name, dep_version, |k| graph.packages.contains_key(k))
-                    .unwrap_or_else(|| {
-                        shared_local_dep_path(dep_name, dep_version)
-                            .unwrap_or_else(|| format!("{dep_name}@{dep_version}"))
-                    })
-            },
+            graph,
             pkg,
             nested_link_targets,
         )?;
@@ -499,7 +501,7 @@ impl Linker {
         root: &Path,
         entry: &str,
         entry_of: impl Fn(&str) -> String,
-        dep_path_of: impl Fn(&str, &str) -> String,
+        graph: &LockfileGraph,
         pkg: &LockedPackage,
         nested_link_targets: Option<&BTreeMap<String, PathBuf>>,
     ) -> Result<(), Error> {
@@ -509,7 +511,7 @@ impl Linker {
                 continue;
             }
             validate_package_link_name(dep_name)?;
-            let dep_dep_path = dep_path_of(dep_name, dep_version);
+            let dep_dep_path = child_dep_path(graph, dep_name, dep_version);
             let symlink_path = pkg_nm_parent.join(dep_name);
             let target = if let Some(abs_target) =
                 nested_link_targets.and_then(|targets| targets.get(&dep_dep_path))
@@ -580,7 +582,7 @@ impl Linker {
         let global_entry = self.virtual_store.join(self.virtual_store_subdir(dep_path));
         let state = classify_entry_state(&local_aube_entry, &global_entry);
         if matches!(state, EntryState::Fresh) {
-            self.reconcile_virtual_store_entry(dep_path, pkg, nested_link_targets)?;
+            self.reconcile_virtual_store_entry(dep_path, graph, pkg, nested_link_targets)?;
             stats.packages_cached += 1;
             // The local entry already points at a fresh global one, so
             // nothing is materialized — but the index is a parameter
@@ -914,23 +916,7 @@ impl Linker {
         // a per-project `.aube/<dep_path>` that the caller just
         // ensured is empty), so nothing can be in the way.
         for (dep_name, dep_version) in &pkg.dependencies {
-            // Resolve the edge VALUE to the canonical package key the dep was
-            // materialized under. Readers disagree on what the value holds — the
-            // yarn readers store the full dep_path (`is-plain-obj@4.1.0`),
-            // npm/pnpm the tail, git/remote-tarball the resolved URL — so the
-            // former inline `name@tail` guess doubled the name for the yarn
-            // convention (`is-plain-obj@is-plain-obj@4.1.0`), pointing the
-            // sibling symlink at a nonexistent `.aube` entry (a dangling link
-            // that breaks resolution). `resolve_dep_edge` tries all three
-            // conventions against the real graph keys; the fallback preserves
-            // today's behavior for an edge that isn't a graph node (a `link:`
-            // target keyed only in `nested_link_targets`, or a pruned optional).
-            let dep_dep_path =
-                resolve_dep_edge(dep_name, dep_version, |k| graph.packages.contains_key(k))
-                    .unwrap_or_else(|| {
-                        shared_local_dep_path(dep_name, dep_version)
-                            .unwrap_or_else(|| format!("{dep_name}@{dep_version}"))
-                    });
+            let dep_dep_path = child_dep_path(graph, dep_name, dep_version);
             // Skip any dep whose name matches the package being
             // materialized, regardless of version. The symlink would
             // land at `pkg_nm_parent.join(dep_name)` which is exactly
@@ -1643,14 +1629,15 @@ pub(crate) fn validate_index_key(key: &str) -> Result<(), Error> {
 
 /// Validate a package/dependency alias before it becomes a path below
 /// `node_modules`. npm names allow either `name` or `@scope/name`; every
-/// other slash shape is a filesystem path, not a package slot.
+/// other slash shape is a filesystem path, not a package slot, and a scope
+/// alone names the directory holding that scope's packages.
 pub fn validate_package_link_name(name: &str) -> Result<(), Error> {
     if name.is_empty() || name.contains('\0') || name.contains('\\') || name.starts_with('/') {
         return Err(Error::UnsafePackageName(name.to_string()));
     }
     let parts: Vec<&str> = name.split('/').collect();
     let ok = match parts.as_slice() {
-        [bare] => is_safe_package_component(bare),
+        [bare] => !bare.starts_with('@') && is_safe_package_component(bare),
         [scope, bare] => {
             scope.starts_with('@')
                 && scope.len() > 1
@@ -1731,6 +1718,7 @@ mod package_name_tests {
             "../evil",
             "@scope/../evil",
             "@scope/pkg/extra",
+            "@scope",
             "/abs",
             "C:evil",
             "pkg\\evil",

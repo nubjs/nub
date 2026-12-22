@@ -162,9 +162,8 @@ fn package_drift(
             }
             Some(locked) => {
                 let child = graph
-                    .packages
-                    .get(&format!("{name}@{locked}"))
-                    .and_then(|child| child.local_source.as_ref());
+                    .edge_target(name, locked)
+                    .and_then(|key| graph.packages[&key].local_source.as_ref());
                 if (!may_be_member && !locks_spec(spec, locked, child))
                     || directory.as_deref().is_some_and(|directory| {
                         path_moved(spec, child, directory, context.project_root)

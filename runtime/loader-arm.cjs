@@ -71,24 +71,22 @@ function foreignAsyncLoaderPresent(includeRequire = false) {
   return optionValues(startupArgs(), names).some((t) => t && !isOwnLoaderToken(t));
 }
 
-// A tsconfig that cannot be read in full stops the run, as it does under the `nub`
-// CLI (`ensure_tsconfig_parses`): carrying on would transpile and resolve under
-// options its author never wrote. The same two configs the CLI checks: the working
-// directory's, and the file entry's (`node --import <pkg> app/main.ts` from the
-// root). A config path a parent `nub` already settled (`__NUB_TSCONFIG_REPORTED`,
-// the lifecycle path that lets a script generate its `extends` target) is not this
-// process's call. Main thread only: a worker inherits the preload after the main
-// thread already passed.
+// A tsconfig that cannot be read in full stops the run it governs, as it does under
+// the `nub` CLI (`TsconfigGate`, whose rule this is): carrying on would transpile and
+// resolve under options its author never wrote. That is the file entry's config, or
+// the working directory's for a test runner given no file. A run that starts no project
+// file has none, so `npm ci` under `NODE_OPTIONS=--import=<pkg>` is not stopped over an
+// `extends` target it is about to install; a project file loaded under that config
+// later still gets it named on stderr. A config path a parent `nub` already settled
+// (`__NUB_TSCONFIG_REPORTED`, the lifecycle path that lets a script generate its
+// `extends` target) is not this process's call. Main thread only: a worker inherits
+// the preload after the main thread already passed.
 function refuseUnreadableTsconfig(core) {
   if (!require("node:worker_threads").isMainThread) return;
-  const dirs = [process.cwd()];
-  const entry = entryPath();
-  if (entry && !core.isDependency(pathToFileURL(entry).href)) dirs.push(dirname(entry));
-  const unreadable = dirs.some((dir) => {
-    const { path, diagnostics, reportedByParent } = core.getTsconfigForDir(dir);
-    return path && diagnostics && diagnostics.length > 0 && !reportedByParent;
-  });
-  if (!unreadable) return;
+  const dir = governedDir(core);
+  if (dir === null) return;
+  const { path, diagnostics, reportedByParent } = core.getTsconfigForDir(dir);
+  if (!path || !diagnostics || diagnostics.length === 0 || reportedByParent) return;
   process.stderr.write(
     "Error: the project's tsconfig.json could not be read in full (see above).\n" +
       "Fix the config, or run without the @nubjs/runner preload.\n",
@@ -96,23 +94,58 @@ function refuseUnreadableTsconfig(core) {
   process.exit(1);
 }
 
-// The file entry as the transform will see it: Node has already resolved
-// `argv[1]`, and follows a symlink to it unless `--preserve-symlinks-main` is set.
-// Null when Node runs no file: stdin, and an eval string without `-i`, where
-// `argv[1]` is an argument handed to the code. That is Node's own dispatch
-// (`has_eval_string && !force_repl`), which it mirrors onto `process._eval` and
-// `process._forceRepl` before any preload runs; `-p -- file` sets no eval string
-// and `-i -e code file` forces the REPL, and both run the file. Were those
-// properties ever gone, the check would run and refuse rather than skip.
+// The scripts a package manager runs while it installs, before the config can be
+// expected to read. `INSTALL_STAGES` in crates/nub-cli/src/cli.rs is the same list.
+const INSTALL_STAGES = new Set([
+  "pnpm:devPreinstall",
+  "preinstall",
+  "install",
+  "postinstall",
+  "prepublish",
+  "preprepare",
+  "prepare",
+  "postprepare",
+]);
+
+// The directory whose tsconfig this run depends on, or null.
+function governedDir(core) {
+  if (INSTALL_STAGES.has(process.env.npm_lifecycle_event)) return null;
+  const entry = entryPath();
+  if (entry === null) return optionEnabled(startupArgs(), "--test", false) ? process.cwd() : null;
+  if (core.isDependency(pathToFileURL(entry).href)) return null;
+  // Still a directory when its index is what runs.
+  const isDirectory = require("node:fs").statSync(entry, { throwIfNoEntry: false })?.isDirectory();
+  return isDirectory ? entry : dirname(entry);
+}
+
+// The file entry as the transform will see it: Node follows a symlink to it unless
+// `--preserve-symlinks-main` is set, and runs a directory's package.json `main`, which
+// may sit under a config of its own. Resolved here because the test runner's own
+// process leaves `argv[1]` the way it was typed. Null when Node runs no file:
+// stdin, and an eval string without `-i`, where `argv[1]` is an argument handed to the
+// code. That is Node's own dispatch (`has_eval_string && !force_repl`), which it mirrors
+// onto `process._eval` and `process._forceRepl` before any preload runs; `-p -- file`
+// sets no eval string and `-i -e code file` forces the REPL, and both run the file. Were
+// those properties ever gone, the check would run and refuse rather than skip.
 function entryPath() {
   if (typeof process._eval === "string" && !process._forceRepl) return null;
   const main = process.argv[1];
-  if (typeof main !== "string" || main === "-" || !isAbsolute(main)) return null;
-  if (optionEnabled(startupArgs(), "--preserve-symlinks-main", false)) return main;
+  if (!main || main === "-") return null;
+  const fs = require("node:fs");
+  const preserve = optionEnabled(startupArgs(), "--preserve-symlinks-main", false);
+  const real = (path) => {
+    try {
+      return preserve ? path : fs.realpathSync(path);
+    } catch {
+      return path;
+    }
+  };
+  const entry = real(resolvePath(main));
   try {
-    return require("node:fs").realpathSync(main);
+    const pkg = JSON.parse(fs.readFileSync(join(entry, "package.json"), "utf8"));
+    return real(resolvePath(entry, pkg.main));
   } catch {
-    return main;
+    return entry;
   }
 }
 

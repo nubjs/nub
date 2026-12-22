@@ -296,6 +296,12 @@ pub fn load_user_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     tagged.into_iter().map(|(_, k, v)| (k, v)).collect()
 }
 
+/// [`load_user_npmrc_entries`] under the active settings allowlist, the user
+/// half [`load_npmrc_entries_split`] gives a settings lookup.
+pub fn load_user_npmrc_settings(project_dir: &Path) -> Vec<(String, String)> {
+    apply_npmrc_settings_allowlist(load_user_npmrc_entries(project_dir))
+}
+
 /// Load only project-controlled npmrc-shaped sources: synthetic project
 /// entries, project `.npmrc`, a project-scoped `npmrc-auth-file`, project
 /// `.yarnrc.yml` files, and Yarn env entries when Yarn mirroring is enabled.

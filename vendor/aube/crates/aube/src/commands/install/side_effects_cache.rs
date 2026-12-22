@@ -464,7 +464,7 @@ fn rename_dir(from: &std::path::Path, to: &std::path::Path) -> miette::Result<()
 /// Whether the build of a package ended, however it ended. A package that was
 /// put in place again, after the shared store lost it or the project moved, has
 /// no marker and still needs its build.
-pub(super) fn build_ended(package_dir: &std::path::Path, name: &str) -> miette::Result<bool> {
+pub(crate) fn build_ended(package_dir: &std::path::Path, name: &str) -> miette::Result<bool> {
     Ok(side_effects_marker_path(package_dir, name)?.exists())
 }
 

@@ -747,7 +747,7 @@ fn render_subtree(
     for (i, (name, version)) in children.iter().enumerate() {
         let is_last = i == last;
         let connector = if is_last { "└── " } else { "├── " };
-        let dep_path = format!("{name}@{version}");
+        let dep_path = child_dep_path(graph, name, version);
         let label = edge_label(graph, &dep_path, version);
         let (display_name, display_version) = if sanitize_tree {
             (
@@ -800,6 +800,14 @@ fn render_subtree(
             visited.remove(&dep_path);
         }
     }
+}
+
+/// The key of the package an edge leads to. One the lockfile has no entry for is
+/// still listed, under the key it would have.
+fn child_dep_path(graph: &LockfileGraph, name: &str, value: &str) -> String {
+    graph
+        .edge_target(name, value)
+        .unwrap_or_else(|| format!("{name}@{value}"))
 }
 
 /// What a dependency edge prints as: its version, or for a local package the
@@ -953,7 +961,7 @@ fn build_json_subtree(
         return out;
     }
     for (name, version) in &pkg.dependencies {
-        let dep_path = format!("{name}@{version}");
+        let dep_path = child_dep_path(graph, name, version);
         let mut entry = serde_json::Map::new();
         entry.insert(
             "version".to_string(),
@@ -1045,7 +1053,9 @@ fn collect_transitive(
         return;
     }
     for (name, version) in &pkg.dependencies {
-        let dep_path = format!("{name}@{version}");
+        let Some(dep_path) = graph.edge_target(name, version) else {
+            continue;
+        };
         if out.contains_key(&dep_path) {
             continue;
         }
