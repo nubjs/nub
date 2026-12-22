@@ -86,6 +86,11 @@ test("eager bytecode is accepted at relocated Unicode URLs without evaluating du
   assert.equal(fs.statSync(marker).mtimeMs, time, "warm starts must not reseed");
 });
 
+test("a file that does not parse goes without a cache, and the others keep theirs", { skip: !supported }, (t) => {
+  const f = fixture(t, [["node_modules/p/test/broken.mjs", "export const = 1;"]]);
+  assert.match(f.run().stderr.toString(), /V8 code cache for ESM .*main\.mjs was accepted/);
+});
+
 test("source changes use Node's normal source-validation fallback", { skip: !supported }, (t) => {
   const f = fixture(t);
   f.run();
