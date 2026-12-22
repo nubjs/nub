@@ -304,10 +304,16 @@ pub(crate) fn resolve_catalog_prune(ctx: &aube_settings::ResolveCtx<'_>) -> bool
 /// Honor `catalogPrune` (or its deprecated `cleanupUnusedCatalogs` alias) by
 /// pruning declared-but-unreferenced catalog entries from the workspace yaml. No-op when the setting is
 /// off, when there is no workspace yaml file on disk, or when every
-/// declared entry was referenced by an importer.
+/// declared entry is referenced.
+///
+/// As in pnpm, a project's dependency or peer and an override's value are
+/// references, and one to the default catalog keeps the package's entry in
+/// every catalog. `used`, what the resolver took from the catalogs, has neither
+/// a peer nor an override, nor a range that an override replaced.
 pub(super) fn maybe_cleanup_unused_catalogs(
     cwd: &std::path::Path,
     ctx: &aube_settings::ResolveCtx<'_>,
+    manifests: &[(String, aube_manifest::PackageJson)],
     declared: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     used: &std::collections::BTreeMap<
         String,
@@ -323,7 +329,44 @@ pub(super) fn maybe_cleanup_unused_catalogs(
     let Some(ws_path) = aube_manifest::workspace::workspace_yaml_existing(cwd) else {
         return Ok(());
     };
-    let dropped = super::super::catalogs::prune_unused_catalog_entries(&ws_path, declared, used)?;
+    let overrides = manifests
+        .iter()
+        .find(|(importer, _)| importer == ".")
+        .map(|(_, root)| aube_util::overrides::compile(&declared_overrides(ctx, root)))
+        .unwrap_or_default();
+    let referenced: std::collections::BTreeSet<(&str, &str)> = manifests
+        .iter()
+        .flat_map(|(_, manifest)| {
+            [
+                &manifest.dependencies,
+                &manifest.dev_dependencies,
+                &manifest.optional_dependencies,
+                &manifest.peer_dependencies,
+            ]
+        })
+        .flatten()
+        .map(|(name, spec)| (name.as_str(), spec.as_str()))
+        .chain(
+            overrides
+                .iter()
+                .filter_map(|rule| Some((rule.target.name.as_str(), rule.replacement.as_deref()?))),
+        )
+        .filter_map(|(name, spec)| {
+            let catalog = super::super::update::catalog_name_from_spec(spec)?;
+            Some((catalog, name))
+        })
+        .collect();
+    let dropped = super::super::catalogs::prune_unused_catalog_entries(
+        &ws_path,
+        declared,
+        |catalog, name| {
+            referenced.contains(&(catalog, name))
+                || referenced.contains(&("default", name))
+                || used
+                    .get(catalog)
+                    .is_some_and(|entries| entries.contains_key(name))
+        },
+    )?;
     if !dropped.is_empty() {
         let filename = ws_path
             .file_name()

@@ -1953,7 +1953,7 @@ fn dep_bucket(manifest: &aube_manifest::PackageJson, key: &str) -> &'static str 
     }
 }
 
-fn catalog_name_from_spec(specifier: &str) -> Option<&str> {
+pub(crate) fn catalog_name_from_spec(specifier: &str) -> Option<&str> {
     specifier
         .strip_prefix("catalog:")
         .map(|name| if name.is_empty() { "default" } else { name })

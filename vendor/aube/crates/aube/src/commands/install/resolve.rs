@@ -440,7 +440,13 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     // same ordering as the main install path below, so a
     // workspace-yaml write error can't block the command's
     // primary output.
-    maybe_cleanup_unused_catalogs(cwd, settings_ctx, workspace_catalogs, &graph.catalogs)?;
+    maybe_cleanup_unused_catalogs(
+        cwd,
+        settings_ctx,
+        manifests,
+        workspace_catalogs,
+        &graph.catalogs,
+    )?;
     if let Some(p) = prog_ref {
         p.finish(true, crate::progress::TtyFinishBehavior::Preserve);
     }

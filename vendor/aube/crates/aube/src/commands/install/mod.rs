@@ -3378,7 +3378,13 @@ async fn run_inner(
     // its own return). Pruning is independent of the lockfile write
     // below since the resolver already recorded the used subset in
     // `graph.catalogs`.
-    maybe_cleanup_unused_catalogs(&cwd, &settings_ctx, &workspace_catalogs, &graph.catalogs)?;
+    maybe_cleanup_unused_catalogs(
+        &cwd,
+        &settings_ctx,
+        &manifests,
+        &workspace_catalogs,
+        &graph.catalogs,
+    )?;
 
     // 5a. Under `strict-peer-dependencies=true`, scan the resolved
     //     graph for unmet required peers and fail the install with the
