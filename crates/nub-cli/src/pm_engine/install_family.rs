@@ -1247,7 +1247,8 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
     // install skips its own peer pass for a pnpm incumbent, assuming a pnpm-lock
     // is already peer-resolved — so a suffix-less source (npm / yarn / bun) has to be
     // contextualized here or nothing downstream ever restores the edges (#453).
-    let graph = aube_resolver::peer_pass_for_import(graph, kind, &root)
+    let per_project = destinations.len() > 1;
+    let graph = aube_resolver::peer_pass_for_import(graph, kind, &root, per_project)
         .map_err(|e| miette!("peer-context pass failed: {e}"))?;
 
     let write = aube::commands::install::write_imported_lockfile;

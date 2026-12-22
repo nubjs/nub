@@ -291,8 +291,7 @@ pub struct Resolver {
     /// subpackage can peer on it without hoisting the version into
     /// every sibling.
     resolve_peers_from_workspace_root: bool,
-    /// Every project has a lockfile of its own (`sharedWorkspaceLockfile: false`), so
-    /// a package finds its peers among those of its project alone.
+    /// See [`PeerContextOptions::lockfile_per_project`].
     lockfile_per_project: bool,
     /// pnpm's `registry-supports-time-field`. When true, the resolver
     /// trusts the abbreviated (corgi) packument to carry the `time:`

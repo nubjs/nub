@@ -608,8 +608,8 @@ pub(crate) fn parse_installed_graph(
 /// Each member ships its own lockfile (written by
 /// [`write_per_project_lockfiles`]) whose sole importer is `.`. Parse it,
 /// re-key that importer to the member's path, and merge its package
-/// closure in. Members already present in `graph` (the cold/resolve path
-/// produces every importer) are skipped, so this is a no-op there.
+/// closure in. It wins over what `graph` says about the member: an npm root
+/// links every member, so its lockfile names them without their packages.
 /// Best-effort: a member without a parseable lockfile is skipped — a
 /// genuinely new member busts the warm path (via `state::new_workspace_member`,
 /// or `member_lockfiles_stale` under `sharedWorkspaceLockfile=false`) and gets
@@ -628,7 +628,7 @@ pub(super) fn merge_member_lockfile_graphs(
 ) -> Option<String> {
     let mut mismatch = None;
     for (importer_path, manifest) in manifests {
-        if importer_path == "." || graph.importers.contains_key(importer_path) {
+        if importer_path == "." {
             continue;
         }
         let member_graph = match parse_member_lockfile(workspace_root, importer_path, manifest) {
@@ -691,13 +691,15 @@ fn merge_installed_member_graphs(
     for dir in members {
         let importer_path = crate::commands::workspace_importer_path(workspace_root, &dir)
             .map_err(|e| fail(format!("{}: {e}", dir.display())))?;
-        if importer_path == "." || graph.importers.contains_key(&importer_path) {
+        if importer_path == "." {
             continue;
         }
         let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
             .map_err(|e| fail(format!("{importer_path}: {e}")))?;
         match parse_member_lockfile(workspace_root, &importer_path, &manifest) {
             Ok(member_graph) => fold_member_graph(graph, &importer_path, member_graph),
+            Err(aube_lockfile::Error::NotFound(_))
+                if graph.importers.contains_key(&importer_path) => {}
             Err(aube_lockfile::Error::NotFound(_))
                 if manifest.dependencies.is_empty()
                     && manifest.dev_dependencies.is_empty()
@@ -1411,9 +1413,8 @@ mod member_graph_merge_tests {
         );
     }
 
-    /// The cold/resolve path already produces every importer, so a member
-    /// that is already present must be left untouched (and a missing
-    /// member lockfile must not panic the merge).
+    /// A member that is already present and has no lockfile of its own must be
+    /// left untouched (and a missing member lockfile must not panic the merge).
     #[test]
     fn merge_leaves_present_importers_untouched() {
         let root = tempfile::tempdir().unwrap();
