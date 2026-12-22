@@ -114,7 +114,7 @@ pub(crate) use settings::{
 };
 pub(crate) use side_effects_cache::{
     SideEffectsCacheConfig, SideEffectsCacheLocation, cached_builds, remove_cached_builds,
-    side_effects_cache_root,
+    side_effects_cache_root, unused_for,
 };
 
 use settings::{

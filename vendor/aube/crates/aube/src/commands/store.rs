@@ -509,7 +509,8 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
     let cas_plan = plan_cas_prune(store.root(), &referenced, &gvs_plan, &legacy_plan)?;
     let trees = store.trees_dir();
     let trees_plan = plan_trees_prune(&trees, &store.virtual_store_dir(), &gvs_plan.live_projects);
-    let builds_plan = plan_builds_prune(&super::install::side_effects_cache_root(&store));
+    let builds = super::install::side_effects_cache_root(&store);
+    let builds_plan = plan_builds_prune(&builds);
     let report = build_prune_report(
         &store,
         &gvs_plan,
@@ -532,7 +533,7 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
         super::gvs_registry::apply_prune(&store.virtual_store_dir(), &gvs_plan)?;
         apply_legacy_gvs_prune(&legacy_plan);
         apply_trees_prune(&trees, &trees_plan);
-        super::install::remove_cached_builds(&builds_plan.entries);
+        super::install::remove_cached_builds(&builds, &builds_plan.entries, GRACE);
         for path in &cas_plan.paths {
             std::fs::remove_file(path).map_err(|e| {
                 miette!(
@@ -1161,9 +1162,8 @@ fn apply_trees_prune(trees: &Path, plan: &TreesPrunePlan) {
 /// build.
 fn plan_builds_prune(root: &Path) -> BuildsPrunePlan {
     let mut plan = BuildsPrunePlan::default();
-    let now = std::time::SystemTime::now();
     for (path, used) in super::install::cached_builds(root) {
-        if now.duration_since(used).is_ok_and(|age| age >= GRACE) {
+        if super::install::unused_for(used, GRACE) {
             let _ = super::gvs_registry::collect_candidate_files(
                 &path,
                 &mut plan.files,
@@ -2285,12 +2285,22 @@ mod extracted_tree_prune_tests {
         build("used@1.0.0", 29);
         build("unused@1.0.0", 31);
 
+        // A save that was cut short in a package that has no build.
+        let engine = root.join("cut@1.0.0").join("linux-x64-node26");
+        let staged = engine.join(".tmp-side-effects-0011223344556677-1");
+        std::fs::create_dir_all(&staged).unwrap();
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+        aube_util::fs::set_dir_date(&staged, long_ago).unwrap();
+
         let plan = plan_builds_prune(&root);
         assert_eq!((plan.entries.len(), plan.held), (1, 1));
         assert_eq!(candidate_bytes(&plan.files), 5);
-        assert_eq!(names(&root), vec!["unused@1.0.0", "used@1.0.0"]);
+        assert_eq!(
+            names(&root),
+            vec!["cut@1.0.0", "unused@1.0.0", "used@1.0.0"]
+        );
 
-        super::super::install::remove_cached_builds(&plan.entries);
+        super::super::install::remove_cached_builds(&root, &plan.entries, GRACE);
         assert_eq!(names(&root), vec!["used@1.0.0"]);
     }
 
