@@ -113,7 +113,8 @@ pub(crate) use settings::{
     ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, resolve_dependency_policy,
 };
 pub(crate) use side_effects_cache::{
-    SideEffectsCacheConfig, SideEffectsCacheLocation, build_ended, side_effects_cache_root,
+    SideEffectsCacheConfig, SideEffectsCacheLocation, build_ended, cached_builds,
+    remove_cached_builds, side_effects_cache_root, unused_for,
 };
 
 use settings::{

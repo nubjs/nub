@@ -1,17 +1,86 @@
+'use client';
 import { jsx as _jsx, jsxs as _jsxs } from "react/jsx-runtime";
+import { useTheme } from 'next-themes';
+import { useEffect, useState } from 'react';
+import { flushSync } from 'react-dom';
+import { Link } from './link';
 import { SearchButton } from './search-trigger';
 import { ThemeSwitch } from './theme-switch';
-/*
- * The page has no bar that stays on screen, as on nub's docs: the name sits at the top of the left
- * column and the repository and theme switch at its foot. That column is the table of contents,
- * so the name is its header and the links its footer. Below xl Fumadocs hides the column and shows
- * its popover instead, so `TopRow` carries the same three things above the title, in the grid's
- * empty header row, and scrolls away with the page. The brand (the mark and the name, a link to the
- * top of the page) is the site's own; it is passed in as an element.
- */
 export function GitHubIcon({ className }) {
     // The GitHub mark, as nub's site draws it.
     return (_jsx("svg", { viewBox: "0 0 24 24", fill: "currentColor", "aria-hidden": true, className: className, children: _jsx("path", { d: "M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0 0 24 12c0-6.63-5.37-12-12-12z" }) }));
+}
+function StarOutlineIcon() {
+    return (_jsx("svg", { viewBox: "0 0 24 24", width: "13", height: "13", fill: "none", stroke: "currentColor", strokeWidth: "1.9", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: _jsx("path", { d: "m12 2.75 2.82 5.72 6.31.92-4.57 4.45 1.08 6.29L12 17.16l-5.64 2.97 1.08-6.29-4.57-4.45 6.31-.92Z" }) }));
+}
+/** Compact circular sun/moon theme button for the desktop Blueprint Rails topbar. */
+export function ThemeToggle() {
+    const { setTheme, resolvedTheme } = useTheme();
+    const [mounted, setMounted] = useState(false);
+    useEffect(() => setMounted(true), []);
+    const dark = mounted ? resolvedTheme !== 'light' : true;
+    const toggle = () => {
+        const next = dark ? 'light' : 'dark';
+        if (document.startViewTransition)
+            document.startViewTransition(() => flushSync(() => setTheme(next)));
+        else
+            setTheme(next);
+    };
+    return (_jsx("button", { type: "button", className: "dk-theme-btn", onClick: toggle, "aria-label": dark ? 'Switch to light theme' : 'Switch to dark theme', "data-theme-toggle": "", children: dark ? (_jsxs("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.75", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: [_jsx("circle", { cx: "12", cy: "12", r: "4" }), _jsx("path", { d: "M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" })] })) : (_jsx("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "1.75", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: _jsx("path", { d: "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" }) })) }));
+}
+/**
+ * Sticky translucent desktop topbar (`>= 64rem`), pixel-flush with the outer Blueprint Rails
+ * borders and `+` drafting crosshairs: brand on the left, right-aligned nav links, circular
+ * `ThemeToggle`, and GitHub `Star` pill on the right.
+ */
+export function DocsTopbar({ brand, github, nav }) {
+    return (_jsx("header", { className: "dk-topbar", children: _jsxs("div", { className: "dk-topbar-inner", children: [_jsx("div", { className: "dk-topbar-brand", children: brand }), _jsxs("div", { className: "dk-topbar-right", children: [nav?.length ? (_jsx("nav", { className: "dk-topnav", "aria-label": "Primary", children: nav.map((item) => {
+                                const external = /^https?:\/\//.test(item.href);
+                                if (external) {
+                                    return (_jsx("a", { href: item.href, rel: "noreferrer noopener", target: "_blank", children: item.label }, item.href));
+                                }
+                                return (_jsx(Link, { href: item.href, "aria-current": item.active ? 'page' : undefined, children: item.label }, item.href));
+                            }) })) : null, _jsxs("div", { className: "dk-topbar-actions", children: [_jsx(ThemeToggle, {}), github ? (_jsxs("a", { href: github, rel: "noreferrer noopener", target: "_blank", className: "dk-topbar-star", children: [_jsx(GitHubIcon, { className: "size-3.5 shrink-0" }), _jsx(StarOutlineIcon, {}), _jsx("span", { children: "Star" })] })) : null] })] })] }) }));
+}
+const VARIADIC_SQUARES = [
+    { x: 93.95, y: 93.95, fill: '#65adff' },
+    { x: 141.09, y: 93.95, fill: '#c88ef1' },
+    { x: 329.66, y: 93.95, fill: '#00c89c' },
+    { x: 376.8, y: 93.95, fill: '#00bdf1' },
+    { x: 93.95, y: 141.09, fill: '#65adff' },
+    { x: 141.09, y: 141.09, fill: '#c88ef1' },
+    { x: 329.66, y: 141.09, fill: '#00c89c' },
+    { x: 376.8, y: 141.09, fill: '#00bdf1' },
+    { x: 93.95, y: 188.23, fill: '#65adff' },
+    { x: 141.09, y: 188.23, fill: '#c88ef1' },
+    { x: 329.66, y: 188.23, fill: '#00c89c' },
+    { x: 376.8, y: 188.23, fill: '#00bdf1' },
+    { x: 93.95, y: 235.38, fill: '#65adff' },
+    { x: 141.09, y: 235.38, fill: '#c88ef1' },
+    { x: 282.52, y: 235.38, fill: '#a8b532' },
+    { x: 329.66, y: 235.38, fill: '#00c89c' },
+    { x: 93.95, y: 282.52, fill: '#65adff' },
+    { x: 141.09, y: 282.52, fill: '#c88ef1' },
+    { x: 235.38, y: 282.52, fill: '#ee9138' },
+    { x: 282.52, y: 282.52, fill: '#a8b532' },
+    { x: 93.95, y: 329.66, fill: '#65adff' },
+    { x: 141.09, y: 329.66, fill: '#c88ef1' },
+    { x: 188.23, y: 329.66, fill: '#f77f9e' },
+    { x: 235.38, y: 329.66, fill: '#ee9138' },
+    { x: 93.95, y: 376.8, fill: '#65adff' },
+    { x: 141.09, y: 376.8, fill: '#c88ef1' },
+    { x: 188.23, y: 376.8, fill: '#f77f9e' },
+];
+function VariadicMark() {
+    return (_jsx("svg", { viewBox: "80 80 352 352", width: "14", height: "14", "aria-hidden": "true", children: VARIADIC_SQUARES.map((s) => (_jsx("rect", { x: s.x, y: s.y, width: 41.25, height: 41.25, rx: 8.66, fill: s.fill }, `${s.x}-${s.y}`))) }));
+}
+/**
+ * Single-row minimal docs footer (Option B): legal & optional Variadic attribution on the left,
+ * per-page `Edit page ↗` and GitHub `Star` (with optional build-time `stars` count) pill on the
+ * right. Never makes offsite browser requests; sites pass `stars` from their build-time loader.
+ */
+export function MinimalFooter({ legal, github, editUrl, variadic, stars = null, }) {
+    return (_jsxs("div", { className: "dk-footer-row", children: [_jsxs("div", { className: "dk-footer-legal", children: [legal ? _jsx("span", { children: legal }) : null, legal && variadic ? _jsx("span", { "aria-hidden": "true", children: "\u00B7" }) : null, variadic ? (_jsxs("a", { className: "dk-footer-variadic", href: "https://variadic.sh", rel: "noreferrer noopener", target: "_blank", children: [_jsx(VariadicMark, {}), _jsx("span", { children: "Variadic" })] })) : null] }), _jsxs("div", { className: "dk-footer-right", children: [editUrl ? (_jsxs("a", { className: "dk-footer-edit", href: editUrl, rel: "noreferrer noopener", target: "_blank", children: ["Edit page", _jsx("span", { "aria-hidden": "true", className: "dk-pages-out", children: "\u2197" })] })) : null, github ? (_jsxs("a", { className: "dk-gh-split", href: github, rel: "noreferrer noopener", target: "_blank", children: [_jsxs("span", { className: "dk-gh-split-left", children: [_jsx(GitHubIcon, { className: "size-3.5 shrink-0" }), _jsx(StarOutlineIcon, {}), _jsx("span", { children: "Star" })] }), stars ? _jsx("span", { className: "dk-gh-split-count", children: stars }) : null] })) : null] })] }));
 }
 const linkClass = 'inline-flex items-center gap-1.5 text-sm text-fd-muted-foreground transition-colors hover:text-fd-foreground';
 /** Above "On this page", in the left column. */

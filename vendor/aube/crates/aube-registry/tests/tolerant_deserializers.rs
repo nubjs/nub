@@ -99,6 +99,16 @@ fn ref_bin_map(v: &Value) -> BTreeMap<String, String> {
     }
 }
 
+/// The names a version bundles when it also depends on `dep`.
+fn ref_bundled_names(v: &Value) -> Vec<&str> {
+    match v {
+        Value::Bool(true) => vec!["dep"],
+        Value::Array(names) => names.iter().filter_map(Value::as_str).collect(),
+        Value::Object(names) => names.keys().map(String::as_str).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Production `npm_user_tolerant` produces `Some(NpmUser { trusted_publisher })`
 /// when the input is a JSON object, `None` otherwise. We can't compare
 /// `NpmUser` directly (no `PartialEq`), so we pluck out the only field
@@ -269,6 +279,16 @@ proptest! {
     fn bin_matches_reference(v in arb_json()) {
         let parsed = parse_version_with("bin", &v);
         prop_assert_eq!(parsed.bin, ref_bin_map(&v));
+    }
+
+    #[test]
+    fn bundled_dependencies_match_reference(v in arb_json()) {
+        let dependencies = BTreeMap::from([("dep".to_string(), "1".to_string())]);
+        for field in ["bundledDependencies", "bundleDependencies"] {
+            let parsed = parse_version_with(field, &v).bundled_dependencies;
+            let names = parsed.as_ref().map(|b| b.names(&dependencies)).unwrap_or_default();
+            prop_assert_eq!(names, ref_bundled_names(&v));
+        }
     }
 
     #[test]
