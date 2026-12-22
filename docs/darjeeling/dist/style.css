@@ -768,11 +768,13 @@ code {
   text-decoration-color: currentColor;
 }
 
-/* ── Standalone fenced code blocks & code-tab plates ─────────────────────────
-   Non-clickable code plates carry sharp 0px hairlines, recessed plate surfaces, and steady neutral
-   6px L-corner brackets (opacity 0.72) that stay neutral on hover. Blocks nested inside code-tab
-   groups, Twoslash popovers/queries, or `.dk-plain-code` containers stay flat with no extra ticks. */
-#nd-page figure.shiki:not(.dk-code-tabs figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki) {
+/* ── Standalone fenced code blocks, `<Tabs>` & code-tab plates ───────────────
+   Non-clickable code and tab plates carry sharp 0px hairlines, recessed plate surfaces, and steady
+   neutral 6px L-corner brackets (opacity 0.72) that stay neutral on hover. Blocks nested inside
+   code-tab groups, tabbed `<Tabs>` / `<VariantTabs>`, Twoslash popovers/queries, or `.dk-plain-code`
+   containers stay flat with no extra seam ticks; `<VariantTabs follow>` (`.dk-variant-follow`) has
+   no outer card, so its blocks keep their own standalone corner brackets. */
+#nd-page figure.shiki:not(.dk-code-tabs figure.shiki, .dk-tabs:not(.dk-variant-follow) figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki) {
   position: relative;
   border-radius: 0;
   border-color: var(--color-fd-border);
@@ -786,7 +788,7 @@ code {
   border-radius: 0;
 }
 
-#nd-page figure.shiki:not(.dk-code-tabs figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki)::before {
+#nd-page figure.shiki:not(.dk-code-tabs figure.shiki, .dk-tabs:not(.dk-variant-follow) figure.shiki, .fd-twoslash-popover figure.shiki, .twoslash-query-line figure.shiki, .dk-plain-code figure.shiki)::before {
   content: '';
   position: absolute;
   inset: -1px;
@@ -805,7 +807,8 @@ code {
     linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
 }
 
-#nd-page .dk-code-tabs {
+#nd-page .dk-code-tabs,
+#nd-page .dk-tabs:not(.dk-variant-follow) {
   position: relative;
   border-radius: 0;
   border-color: var(--color-fd-border);
@@ -813,7 +816,8 @@ code {
   overflow: visible;
 }
 
-#nd-page .dk-code-tabs::before {
+#nd-page .dk-code-tabs::before,
+#nd-page .dk-tabs:not(.dk-variant-follow)::before {
   content: '';
   position: absolute;
   inset: -1px;
@@ -832,7 +836,14 @@ code {
     linear-gradient(currentColor, currentColor) 100% 100% / 1.5px 6px no-repeat;
 }
 
-#nd-page .dk-code-tabs figure.shiki {
+#nd-page .dk-tabs:not(.dk-variant-follow) > [role='tablist'] {
+  background: var(--dk-plate-bar);
+  border-bottom: 1px solid var(--color-fd-border);
+  border-radius: 0;
+}
+
+#nd-page .dk-code-tabs figure.shiki,
+#nd-page .dk-tabs:not(.dk-variant-follow) figure.shiki {
   border-radius: 0;
   background: var(--dk-plate);
   box-shadow: none;
@@ -1953,6 +1964,8 @@ html #nd-page .prose table {
    The name scrolls with the pages, so the top padding is the scroller's own, and the name leaves past
    the window's edge rather than under a band of the column's padding. */
 .dk-pages-scroll {
+  --dk-pages-pad: 0.625rem;
+  --dk-pages-bar: 2px;
   flex: 1;
   min-height: 0;
   margin-inline-start: -0.75rem;
@@ -1970,7 +1983,8 @@ html #nd-page .prose table {
   height: 1.5rem;
   display: flex;
   align-items: center;
-  padding-inline: 0.625rem;
+  /* Align label text with .dk-pages-item / .dk-pages-link text (inline padding + left accent bar). */
+  padding-inline: calc(var(--dk-pages-pad, 0.625rem) + var(--dk-pages-bar, 2px)) var(--dk-pages-pad, 0.625rem);
   font-variant-caps: all-petite-caps;
   font-size: 0.8125rem;
   font-weight: 500;
@@ -1993,9 +2007,9 @@ html #nd-page .prose table {
   align-items: center;
   gap: 0.375rem;
   min-height: 2rem;
-  padding-inline: 0.625rem;
+  padding-inline: var(--dk-pages-pad, 0.625rem);
   border-radius: 0;
-  border-inline-start: 2px solid transparent;
+  border-inline-start: var(--dk-pages-bar, 2px) solid transparent;
   font-size: 0.875rem;
   line-height: 1.25rem;
   color: var(--color-fd-muted-foreground);
@@ -2005,7 +2019,7 @@ html #nd-page .prose table {
 button.dk-pages-item {
   width: 100%;
   border: 0;
-  border-inline-start: 2px solid transparent;
+  border-inline-start: var(--dk-pages-bar, 2px) solid transparent;
   background: transparent;
   text-align: start;
   font-family: inherit;
@@ -2145,9 +2159,10 @@ button.dk-pages-item {
   transform: translateY(0.5px) rotate(90deg);
 }
 
-/* Nested pages sit a level in beside a quiet hairline. */
+/* Nested pages sit a level in beside a quiet hairline aligned under the parent row's text. */
 .dk-pages-sub {
-  margin: 0.1875rem 0 0.375rem 0.625rem;
+  margin-block: 0.1875rem 0.375rem;
+  margin-inline: calc(var(--dk-pages-pad, 0.625rem) + var(--dk-pages-bar, 2px)) 0;
   padding-inline-start: 0.5rem;
   border-inline-start: 1px solid var(--color-fd-border);
 }

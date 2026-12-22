@@ -120,7 +120,7 @@ export function TabsTrigger({ className, ...props }) {
 export function Tabs({ className, items, label, defaultIndex = 0, defaultValue = items ? escapeValue(items[defaultIndex]) : undefined, ...props }) {
     const [value, setValue] = useState(defaultValue);
     const collection = useMemo(() => [], []);
-    return (_jsxs(BaseTabs, { className: ['flex flex-col border bg-fd-secondary my-4', className].filter(Boolean).join(' '), value: value, onValueChange: (v) => {
+    return (_jsxs(BaseTabs, { className: ['dk-tabs flex flex-col border bg-fd-secondary my-4', className].filter(Boolean).join(' '), value: value, onValueChange: (v) => {
             if (items && !items.some((item) => escapeValue(item) === v))
                 return;
             setValue(v);
