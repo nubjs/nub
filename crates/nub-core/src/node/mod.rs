@@ -27,3 +27,5 @@ pub mod spawn;
 pub mod startup;
 pub mod vendored_runtime;
 pub mod version;
+#[cfg(windows)]
+mod windows_child;

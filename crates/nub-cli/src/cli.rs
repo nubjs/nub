@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use anyhow::{Context, Result, bail};
+use nub_core::node::spawn::Reach;
 
 use crate::leading::{OwnOption, command_table};
 use crate::pm_engine::output::Reporter;
@@ -3377,7 +3378,7 @@ fn run_nubr() -> Result<i32> {
     cmd.stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
-    let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd)
+    let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd, Reach::Child)
         .with_context(|| format!("nubr: failed to spawn {}", node.path))?;
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
 }
@@ -6553,7 +6554,7 @@ fn spawn_script(
     // `docker stop` / Ctrl-C / systemd reach the workload — not just Nub's leader.
     // A raw `command.status()` left the child orphaned on SIGTERM (the file-run
     // path already forwards via spawn_node; this path did not).
-    let status = nub_core::node::spawn::status_forwarding_signals(&mut command)?;
+    let status = nub_core::node::spawn::status_forwarding_signals(&mut command, Reach::Tree)?;
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
 }
 
@@ -7111,10 +7112,7 @@ fn spawn_script_prefixed(
     // threads, so several groups are tracked at once and each unregisters its own.
     let child_pid = child.id();
     nub_core::node::spawn::track_child_group(child_pid);
-    // SIGKILL-on-the-leader backstop (#480) — macOS-only inside; held across
-    // the wait below, dropped (disarmed) on return.
-    #[cfg(unix)]
-    let _reaper = nub_core::node::spawn::spawn_group_reaper(child_pid);
+    let _guard = nub_core::node::spawn::guard_child(&child, Reach::Tree);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -7349,7 +7347,7 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
         // Not `.status()` — see the note on the augmented path below. `node --watch`
         // never exits on its own, so a bare status() leaks the supervisor and its
         // watched child on leader death.
-        let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd)?;
+        let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd, Reach::Child)?;
         return Ok(nub_core::node::spawn::exit_code_from_status(&status));
     }
     runtime.content_mapper_anchor =
@@ -7869,7 +7867,7 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     // signal-faithful equivalent of `status()`: own process group, the #480
     // SIGKILL-on-leader reaper held across the wait, and terminating signals
     // forwarded to the whole subtree.
-    let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd)?;
+    let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd, Reach::Child)?;
 
     // PATH shim cleanup is handled once at the top level (see `run`).
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
@@ -8077,7 +8075,13 @@ fn launch_bin(bin_path: &Path, args: &[String], compat_mode: bool, cwd: &Path) -
     if crate::verify_deps::should_propagate_marker() {
         cmd.env(crate::verify_deps::CHECKED_MARKER, "1");
     }
+    #[cfg(unix)]
     let status = cmd.status()?;
+    #[cfg(not(unix))]
+    let status = {
+        let reach = Reach::of(&cmd);
+        nub_core::node::spawn::status_forwarding_signals(&mut cmd, reach)?
+    };
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
 }
 
@@ -12272,10 +12276,10 @@ fn exec_program(program: &Path, args: &[String], envs: &[(String, String)]) -> R
     Err(anyhow::Error::new(err).context(format!("could not exec {}", program.display())))
 }
 
-/// No `exec` on Windows: spawn + wait, forwarding the exit code. Exit-code
-/// fidelity through this path is asserted on the windows-latest CI leg
-/// (`tests/pm_shim_windows.rs` — both the `.cmd` fall-through and the
-/// node-run pinned PM).
+/// No `exec` on Windows: spawn a child that ends with this process, and forward
+/// its exit code. Exit-code fidelity through this path is asserted on the
+/// windows-latest CI leg (`tests/pm_shim_windows.rs` — both the `.cmd`
+/// fall-through and the node-run pinned PM).
 #[cfg(not(unix))]
 fn exec_program(program: &Path, args: &[String], envs: &[(String, String)]) -> Result<i32> {
     let mut cmd = std::process::Command::new(program);
@@ -12283,8 +12287,8 @@ fn exec_program(program: &Path, args: &[String], envs: &[(String, String)]) -> R
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let status = cmd
-        .status()
+    let reach = Reach::of(&cmd);
+    let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd, reach)
         .with_context(|| format!("could not run {}", program.display()))?;
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
 }

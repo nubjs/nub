@@ -212,6 +212,7 @@ pub(crate) const NUB: aube_util::Embedder = aube_util::Embedder {
     // unconstrained box leaves them at full cores. Same detector the nub-side
     // install runtime uses (`build_runtime`), so both stay consistent.
     cpu_budget: Some(super::resource_limits::cpu_budget),
+    run_child: Some(run_child),
     // The animated single-line install bar is nub's first-class TTY UX; the
     // engine still falls back to append-only for CI / piped / non-TTY output.
     tty_progress: true,
@@ -375,6 +376,14 @@ pub(crate) const NUB: aube_util::Embedder = aube_util::Embedder {
         ),
     ],
 };
+
+/// A tool the engine launches ends with nub and gets Ctrl+C to itself, like every
+/// other program nub runs.
+fn run_child(cmd: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
+    use nub_core::node::spawn::{Reach, status_forwarding_signals};
+    let reach = Reach::of(cmd);
+    status_forwarding_signals(cmd, reach)
+}
 
 /// Register [`NUB`] as the active embedder profile. Idempotent (the engine's
 /// `set_embedder` is a set-once `OnceLock`), so calling it once per command
