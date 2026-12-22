@@ -3604,6 +3604,7 @@ async fn run_inner(
         strict_dep_builds_setting,
         scripts,
         source_scripts: !source_scripts.ignored(),
+        links_to_build,
         skip_root_lifecycle: opts.skip_root_lifecycle,
         npm_link_lifecycle: settings::links_file_directories(
             lockfile_enabled.then_some(write_kind),

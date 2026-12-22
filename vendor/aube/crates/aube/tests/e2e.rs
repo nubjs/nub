@@ -1693,15 +1693,16 @@ fn a_rebuild_of_a_package_that_builds_by_default_follows_the_last_install() {
         )],
     );
     let (registry, _) = serve_flaky_registry("esbuild", tarball, Default::default());
-    let project = |name: &str, settings: &str| {
+    // Without the age gate nothing builds by default.
+    let settings = format!("registry={registry}\ndefaultTrust=true\nminimumReleaseAge=0\n");
+    let project = |name: &str| {
         let dir = sbx.home.join(name);
         shared_store_project(
             &dir,
             r#"{ "name": "app", "version": "0.0.0", "dependencies": { "esbuild": "1.0.0" } }"#,
         );
         let npmrc = fs::read_to_string(dir.join(".npmrc")).unwrap();
-        let npmrc = format!("{npmrc}registry={registry}\ndefaultTrust=true\n{settings}");
-        fs::write(dir.join(".npmrc"), npmrc).unwrap();
+        fs::write(dir.join(".npmrc"), npmrc + &settings).unwrap();
         dir
     };
     let ran = |dir: &std::path::Path| {
@@ -1709,12 +1710,16 @@ fn a_rebuild_of_a_package_that_builds_by_default_follows_the_last_install() {
     };
     let run = |dir: &std::path::Path, args: &[&str]| sbx.cmd().current_dir(dir).args(args).assert();
 
-    let builds = project("builds", "minimumReleaseAge=1440\n");
-    run(&builds, &["install"]).success();
+    let builds = project("builds");
+    sbx.cmd()
+        .current_dir(&builds)
+        .env("npm_config_minimum_release_age", "1440")
+        .arg("install")
+        .assert()
+        .success();
     let first = ran(&builds);
     assert_eq!(first.lines().count(), 1);
-    // Without the age gate nothing builds by default.
-    let skips = project("skips", "minimumReleaseAge=0\n");
+    let skips = project("skips");
     run(&skips, &["install"]).code(1);
     assert_eq!(ran(&skips), first, "the two share the directory");
     run(&skips, &["rebuild"]).code(1);

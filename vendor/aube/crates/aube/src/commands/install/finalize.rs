@@ -72,6 +72,7 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) strict_dep_builds_setting: bool,
     pub(super) scripts: crate::commands::LifecycleScripts,
     pub(super) source_scripts: bool,
+    pub(super) links_to_build: bool,
     pub(super) skip_root_lifecycle: bool,
     /// The lockfile read was npm's, so a `file:` directory link carries
     /// npm's link build pass ([`run_link_lifecycle_scripts`]).
@@ -287,6 +288,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         strict_dep_builds_setting,
         scripts,
         source_scripts,
+        links_to_build,
         skip_root_lifecycle,
         npm_link_lifecycle,
         workspace_selection,
@@ -423,7 +425,11 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             node_version,
             source_scripts,
         );
-        if let Some(earlier) = state::read_build_keys(cwd) {
+        if let Some(mut earlier) = state::read_build_keys(cwd) {
+            // `rebuild` goes by the install before it, not by this relink.
+            if links_to_build {
+                build_keys.trusted = std::mem::take(&mut earlier.trusted);
+            }
             build_keys = build_keys.keeping(earlier, graph_for_link);
         }
         state::write_build_keys(cwd, &build_keys)
