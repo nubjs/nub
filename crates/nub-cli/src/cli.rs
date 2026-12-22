@@ -4320,10 +4320,7 @@ fn resolve_bare_preload(resolver: &oxc_resolver::Resolver, spec: &str) -> String
 /// the files, matching npm's config precedence. Skipped in compat mode by the caller,
 /// consistent with nub.jsonc `nodeOptions` being skipped there.
 fn npmrc_script_node_options(project: &nub_core::workspace::detect::Project) -> Vec<String> {
-    env::var("NPM_CONFIG_NODE_OPTIONS")
-        .or_else(|_| env::var("npm_config_node_options"))
-        .ok()
-        .filter(|value| !value.trim().is_empty())
+    npm_config_env("node_options")
         .or_else(|| pnpm_workspace_text(project, "nodeOptions"))
         .or_else(|| {
             crate::pm_engine::unsupported_config::npmrc_scalar_value(
@@ -4332,19 +4329,27 @@ fn npmrc_script_node_options(project: &nub_core::workspace::detect::Project) -> 
                 true,
             )
             .filter(|value| !value.trim().is_empty())
+            .filter(|_| crate::pm_engine::reads_npmrc_settings(&project.root))
         })
         .map(|value| nub_core::node::spawn::split_node_options(&value))
         .unwrap_or_default()
 }
 
+/// npm's environment form of a setting, which outranks every file.
+fn npm_config_env(key: &str) -> Option<String> {
+    env::var(format!("NPM_CONFIG_{}", key.to_ascii_uppercase()))
+        .or_else(|_| env::var(format!("npm_config_{key}")))
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
 /// What a pnpm project's `pnpm-workspace.yaml` says for a script run, which
-/// outranks `.npmrc` in every pnpm major.
+/// outranks `.npmrc` in every pnpm major and is the only file from pnpm 11 on.
 fn pnpm_workspace_text(
     project: &nub_core::workspace::detect::Project,
     key: &str,
 ) -> Option<String> {
-    let root = project.workspace_root.as_deref().unwrap_or(&project.root);
-    let value = crate::pm_engine::unsupported_config::pnpm_workspace_setting(root, key)?;
+    let value = crate::pm_engine::unsupported_config::pnpm_workspace_setting(&project.root, key)?;
     let text = value.as_str()?;
     (!text.trim().is_empty()).then(|| text.to_string())
 }
@@ -6344,8 +6349,9 @@ fn build_script_command(
     );
 
     // Shell precedence: an explicit `--script-shell <path>` flag wins, then
-    // `scriptShell` in a pnpm project's workspace yaml, then a `.npmrc`
-    // `script-shell=` setting, then the platform default. The default is
+    // `npm_config_script_shell`, then `scriptShell` in a pnpm project's workspace
+    // yaml, then a `.npmrc` `script-shell=` setting where the package manager
+    // reads one, then the platform default. The default is
     // the system `/bin/sh` on Unix and, on Windows, a bundled busybox-w32 POSIX
     // `sh` resolved next to nub.exe — a real spawnable child process, so one POSIX
     // script body runs identically on macOS/Linux/Windows and a future OS sandbox
@@ -6357,8 +6363,12 @@ fn build_script_command(
     // behaves identically whether `nub run` or a `postinstall` runs it.
     let custom_shell = script_shell_override
         .map(str::to_string)
+        .or_else(|| npm_config_env("script_shell"))
         .or_else(|| pnpm_workspace_text(project, "scriptShell"))
-        .or_else(|| nub_core::workspace::scripts::script_shell(&project.root));
+        .or_else(|| {
+            nub_core::workspace::scripts::script_shell(&project.root)
+                .filter(|_| crate::pm_engine::reads_npmrc_settings(&project.root))
+        });
     let (shell, shell_args): (String, Vec<&str>) = match custom_shell {
         Some(ref s) => (s.clone(), vec!["-c"]),
         None if cfg!(windows) => (resolve_bundled_busybox()?, BUSYBOX_SH_ARGS.to_vec()),

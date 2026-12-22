@@ -3013,6 +3013,18 @@ fn pnpm_v11_surface(surface: &ConfigSurface, cwd: &Path) -> bool {
             .is_some_and(|major| major >= 11)
 }
 
+/// Whether an install of the project at `dir` reads pnpm's own files, for the
+/// commands that start without the engine.
+pub(crate) fn reads_pnpm_files(dir: &Path) -> bool {
+    matches!(resolve_config_surface(dir), ConfigSurface::PnpmOrFresh)
+}
+
+/// Whether an install of the project at `dir` takes settings from `.npmrc`,
+/// which pnpm 11 reads for registries, credentials and the network alone.
+pub(crate) fn reads_npmrc_settings(dir: &Path) -> bool {
+    !pnpm_v11_surface(&resolve_config_surface(dir), dir)
+}
+
 /// Engine-free, single-walk resolution of the project's [`ConfigSurface`]
 /// for `cwd` (walking up, same 16-level budget as identity resolution).
 /// Drives the role-gated config surface in [`engine_brand_preflight`], which

@@ -223,16 +223,13 @@ fn resolve_policy(project: &Project) -> Policy {
     {
         return project_config_policy(value);
     }
-    let workspace_root = project.workspace_root.as_deref().unwrap_or(&project.root);
-    if let Some(policy) = pnpm_workspace_setting(workspace_root, "verifyDepsBeforeRun")
+    if let Some(policy) = pnpm_workspace_setting(&project.root, "verifyDepsBeforeRun")
         .and_then(|value| parse_policy_value(&value))
     {
         return policy;
     }
-    if matches!(pnpm_incumbency(workspace_root), PnpmIncumbency::Major(11..)) {
-        return Policy::Warn;
-    }
     npmrc_scalar_value(&project.root, "verify-deps-before-run", true)
+        .filter(|_| crate::pm_engine::reads_npmrc_settings(&project.root))
         .and_then(|value| parse_policy(&value))
         .unwrap_or(Policy::Warn)
 }
@@ -249,44 +246,6 @@ fn project_config_policy(value: &crate::project_config::VerifyDeps) -> Policy {
         VerifyDeps::Error => Policy::Error,
         VerifyDeps::Enabled(true) | VerifyDeps::Warn => Policy::Warn,
         VerifyDeps::Install => Policy::Install,
-    }
-}
-
-/// pnpm incumbency + declared major at `workspace_root`, gating whether
-/// `pnpm-workspace.yaml` may be read at all (the brand-boundary rule: a
-/// pnpm-named file is never read unless pnpm is genuinely the incumbent —
-/// AGENTS.md "pnpm-NAMED files ... NEVER read unless pnpm is the incumbent
-/// PM"). Reuses the same declared-then-lockfile identity resolution
-/// (`pm_engine::config_scope::role_of`) and the name-gated major extraction
-/// `pm_engine::store_config_family::project_scalar_home` already use for this
-/// exact per-major config-home question, rather than re-deriving it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PnpmIncumbency {
-    /// Not pnpm (or unresolved) — `pnpm-workspace.yaml` must never be read.
-    NotPnpm,
-    /// pnpm is incumbent but no pin names a major — falls back to the
-    /// `.npmrc` default (the dominant, safest target for an unpinned
-    /// v9/v10-era project).
-    UnknownVersion,
-    Major(u64),
-}
-
-pub(crate) fn pnpm_incumbency(workspace_root: &Path) -> PnpmIncumbency {
-    let declared = nub_core::pm::resolve::declared_pm_raw(workspace_root);
-    let kind = aube_lockfile::detect_existing_lockfile_kind(workspace_root);
-    let role =
-        crate::pm_engine::config_scope::role_of(declared.as_ref().map(|(n, _)| n.as_str()), kind);
-    if role != Some(crate::pm_engine::config_scope::Role::Pnpm) {
-        return PnpmIncumbency::NotPnpm;
-    }
-    // Only the version declared FOR pnpm counts — `role_of` maps an
-    // unrecognized declared tool through the lockfile fallback too, and that
-    // tool's version string is not a pnpm major.
-    let major = nub_core::pm::resolve::declared_pm_version(workspace_root, "pnpm")
-        .and_then(|v| crate::pm_engine::parse_major_minor(&v).0);
-    match major {
-        Some(m) => PnpmIncumbency::Major(m),
-        None => PnpmIncumbency::UnknownVersion,
     }
 }
 
@@ -602,8 +561,7 @@ fn override_pinned_names(project: &Project) -> HashSet<String> {
             }
         }
         if let Some(obj) = pnpm_overrides(manifest)
-            && *pnpm_honored
-                .get_or_insert_with(|| pnpm_incumbency(anchor) != PnpmIncumbency::NotPnpm)
+            && *pnpm_honored.get_or_insert_with(|| crate::pm_engine::reads_pnpm_files(anchor))
         {
             collect_override_names(obj, &mut names);
         }

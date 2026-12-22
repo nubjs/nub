@@ -453,21 +453,19 @@ pub(crate) fn npmrc_scalar_value(root: &Path, key: &str, include_global: bool) -
     npmrc_value_in(&npmrc_paths_inner(root, include_global), key)
 }
 
-/// A setting from `<workspace_root>/pnpm-workspace.yaml`, for the commands that
-/// start without the engine. The file is pnpm's, so only a pnpm project has it
-/// read. Its text is searched for `key` first: `nub run` asks on every start,
-/// and parsing a big catalog would cost more than the rest of the lookup.
-pub(crate) fn pnpm_workspace_setting(
-    workspace_root: &Path,
-    key: &str,
-) -> Option<serde_json::Value> {
-    use crate::verify_deps::{PnpmIncumbency, pnpm_incumbency};
-
-    let text = read_config_text(&workspace_root.join("pnpm-workspace.yaml"))?;
-    if !text.contains(key) || pnpm_incumbency(workspace_root) == PnpmIncumbency::NotPnpm {
+/// A setting from the `pnpm-workspace.yaml` an install of the project at `dir`
+/// reads, for the commands that start without the engine. The file is pnpm's,
+/// so only a pnpm project has it read. Its text is searched for `key` first:
+/// `nub run` asks on every start, and parsing a big catalog would cost more than
+/// the rest of the lookup.
+pub(crate) fn pnpm_workspace_setting(dir: &Path, key: &str) -> Option<serde_json::Value> {
+    let root = aube_util::path::project_ancestors(dir)
+        .find(|dir| dir.join("pnpm-workspace.yaml").is_file())?;
+    let text = read_config_text(&root.join("pnpm-workspace.yaml"))?;
+    if !text.contains(key) || !super::reads_pnpm_files(dir) {
         return None;
     }
-    let settings = crate::pm_engine::use_nub::read_workspace_yaml(workspace_root).ok()??;
+    let settings = crate::pm_engine::use_nub::read_workspace_yaml(root).ok()??;
     settings.get(key).cloned()
 }
 

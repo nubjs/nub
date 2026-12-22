@@ -1430,6 +1430,7 @@ fn a_command_line_only_v8_flag_is_refused_by_naming_the_field_that_takes_it() {
 
 /// `nodeOptions` and `scriptShell` in a pnpm project's workspace yaml reach a
 /// member's scripts, above `.npmrc`; in any other project the file isn't read.
+/// pnpm 11 has no other file for them, and pnpm 10 takes both from `.npmrc` too.
 #[cfg(unix)]
 #[test]
 fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
@@ -1440,10 +1441,11 @@ fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
     let member = root.join("packages/app");
     std::fs::create_dir_all(&member).unwrap();
     let shell = root.join("shell.sh");
-    std::fs::write(&shell, "#!/bin/sh\nSHELL_USED=yaml exec /bin/sh \"$@\"\n").unwrap();
+    std::fs::write(&shell, "#!/bin/sh\nSHELL_USED=custom exec /bin/sh \"$@\"\n").unwrap();
     std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let yaml = root.join("pnpm-workspace.yaml");
     std::fs::write(
-        root.join("pnpm-workspace.yaml"),
+        &yaml,
         format!(
             "packages: [packages/*]\nnodeOptions: --max-old-space-size=8192\nscriptShell: {}\n",
             shell.display()
@@ -1456,15 +1458,16 @@ fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
         r#"{"name":"app","version":"1.0.0","scripts":{"show":"echo \"[$SHELL_USED] $NODE_OPTIONS\""}}"#,
     )
     .unwrap();
-    let show = |manager: &str| {
+    let show_with = |fields: &str, script_shell: &str| {
         std::fs::write(
             root.join("package.json"),
-            format!(r#"{{"name":"root","version":"1.0.0","packageManager":"{manager}","workspaces":["packages/*"]}}"#),
+            format!(r#"{{"name":"root","version":"1.0.0"{fields}}}"#),
         )
         .unwrap();
         let output = Command::new(nub_binary())
             .current_dir(&member)
             .args(["run", "show"])
+            .env("npm_config_script_shell", script_shell)
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -1476,14 +1479,38 @@ fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
             .to_string()
     };
 
-    let shown = show("pnpm@11.29.1");
-    assert!(shown.starts_with("[yaml]"), "{shown}");
-    assert!(shown.contains("--max-old-space-size=8192"), "{shown}");
-    assert!(!shown.contains("--stack-size"), "{shown}");
+    let show = |fields: &str| show_with(fields, "");
 
-    let shown = show("npm@11.0.0");
+    // The environment outranks the file, as it does for an install's scripts.
+    let shown = show_with(r#","packageManager":"pnpm@11.29.1""#, "/bin/sh");
+    assert!(shown.starts_with("[]"), "{shown}");
+
+    // The file alone makes it pnpm's, before a pin or a lockfile does.
+    for fields in [r#","packageManager":"pnpm@11.29.1""#, ""] {
+        let shown = show(fields);
+        assert!(shown.starts_with("[custom]"), "{fields}: {shown}");
+        assert!(shown.contains("--max-old-space-size=8192"), "{shown}");
+        assert!(!shown.contains("--stack-size"), "{shown}");
+    }
+
+    let shown = show(r#","packageManager":"npm@11.0.0","workspaces":["packages/*"]"#);
     assert!(shown.starts_with("[]"), "{shown}");
     assert!(!shown.contains("--max-old-space-size"), "{shown}");
+
+    std::fs::write(&yaml, "packages: [packages/*]\n").unwrap();
+    std::fs::write(
+        root.join(".npmrc"),
+        format!(
+            "node-options=--stack-size=1000\nscript-shell={}\n",
+            shell.display()
+        ),
+    )
+    .unwrap();
+    for (pin, read) in [("pnpm@10.34.10", true), ("pnpm@11.29.1", false)] {
+        let shown = show(&format!(r#","packageManager":"{pin}""#));
+        assert_eq!(shown.starts_with("[custom]"), read, "{pin}: {shown}");
+        assert_eq!(shown.contains("--stack-size=1000"), read, "{pin}: {shown}");
+    }
 }
 
 /// A script gets the registry an install of its own project uses, so a file that
