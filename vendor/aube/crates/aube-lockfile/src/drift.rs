@@ -1219,8 +1219,9 @@ impl LockfileGraph {
     /// asks for.
     ///
     /// Nub used to write a workspace's `bun.lock` with one version of each package for
-    /// all its projects, which bun refuses. Only a declared range can say so: a tag,
-    /// a URL or a path names no version, and an override names another on purpose.
+    /// all its projects, and a package from a tarball URL as the registry's, both of
+    /// which bun refuses. A declared range or tarball URL can say so: a tag or a path
+    /// names no version, and an override names another on purpose.
     fn unasked_version(
         &self,
         manifests: &[(String, aube_manifest::PackageJson)],
@@ -1236,6 +1237,25 @@ impl LockfileGraph {
                     && parent.is_none_or(|parent| project.name.as_ref() == Some(&parent.name))
             })
         };
+        // An override of every version, with no other rule for the name, leaves no
+        // copy of the package from the registry.
+        for rule in &rules {
+            let name = &rule.target.name;
+            let from_registry = |pkg: &&crate::LockedPackage| {
+                pkg.name == *name && pkg.alias_of.is_none() && pkg.local_source.is_none()
+            };
+            if LocalSource::looks_like_remote_tarball_url(&rule.replacement)
+                && rule.target.version_req.is_none()
+                && rule.parents.iter().all(|parent| parent.is_wildcard())
+                && rules.iter().filter(|it| it.target.name == *name).count() == 1
+                && let Some(locked) = self.packages.values().find(from_registry)
+            {
+                return Some(format!(
+                    "overrides: {name} is {}, lockfile has {name}@{}",
+                    rule.replacement, locked.version
+                ));
+            }
+        }
         let mut rows = manifests.iter().flat_map(|(path, manifest)| {
             let deps = self.importers.get(path).into_iter().flatten();
             deps.map(move |dep| (path, manifest, dep))
@@ -1260,6 +1280,9 @@ impl LockfileGraph {
             let spec = declared.next()?;
             let asks_for_it = |spec: &String| {
                 let spec = catalog_range(spec, name, catalogs).unwrap_or(spec);
+                if LocalSource::looks_like_remote_tarball_url(spec) {
+                    return false;
+                }
                 match spec
                     .strip_prefix("npm:")
                     .map(aube_util::pkg::split_name_spec)
@@ -4107,6 +4130,7 @@ mod unasked_version_tests {
             ("^7.0.0", "leaf@7.0.0-rc.1", false),
             ("latest", "leaf@7.8.6", false),
             ("github:acme/leaf", "leaf@7.8.6", false),
+            ("https://acme.test/leaf.tgz", "leaf@7.8.6", true),
             ("catalog:", "leaf@6.3.2", false),
             ("catalog:", "leaf@7.8.6", true),
             ("npm:other@^6.0.0", "other@6.3.2", false),
@@ -4136,5 +4160,57 @@ mod unasked_version_tests {
             check("^6.0.0", "leaf@7.8.6", "other>leaf", LockfileKind::Npm),
             DriftStatus::Fresh
         );
+    }
+
+    /// A package that an override sends to a tarball URL is not the registry's, unless
+    /// the rule can leave it alone.
+    #[test]
+    fn a_bun_lockfile_has_the_tarball_an_override_names() {
+        const URL: &str = "https://acme.test/leaf.tgz";
+        let check = |rules: &[(&str, &str)], package: &LockedPackage| {
+            let rules = rules
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()));
+            let overrides: OverrideMap = rules.collect();
+            let graph = LockfileGraph {
+                importers: BTreeMap::from([(".".to_string(), Vec::new())]),
+                packages: BTreeMap::from([("leaf@7.8.6".to_string(), package.clone())]),
+                overrides: overrides.clone(),
+                ..Default::default()
+            };
+            let manifests = [(".".to_string(), aube_manifest::PackageJson::default())];
+            let (catalogs, kind) = (BTreeMap::new(), LockfileKind::Bun);
+            graph.check_drift_workspace_for_kind(&manifests, &overrides, &[], &catalogs, true, kind)
+        };
+        let from_registry = LockedPackage {
+            name: "leaf".to_string(),
+            version: "7.8.6".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            check(&[("leaf", URL)], &from_registry),
+            DriftStatus::Stale {
+                reason: format!("overrides: leaf is {URL}, lockfile has leaf@7.8.6"),
+            }
+        );
+
+        let from_url = LockedPackage {
+            local_source: LocalSource::parse(URL, std::path::Path::new(".")),
+            ..from_registry.clone()
+        };
+        let alias = LockedPackage {
+            alias_of: Some("other".to_string()),
+            ..from_registry.clone()
+        };
+        for (rules, package) in [
+            (&[("leaf", URL)][..], &from_url),
+            (&[("leaf", URL)], &alias),
+            (&[("leaf@6", URL)], &from_registry),
+            (&[("host>leaf", URL)], &from_registry),
+            (&[("leaf", URL), ("host>leaf", "7.8.6")], &from_registry),
+            (&[("leaf", "7.8.6")], &from_registry),
+        ] {
+            assert_eq!(check(rules, package), DriftStatus::Fresh, "{rules:?}");
+        }
     }
 }
