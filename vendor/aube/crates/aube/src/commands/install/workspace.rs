@@ -522,21 +522,30 @@ pub(crate) fn parse_installed_graph(
     host_only: bool,
 ) -> Result<aube_lockfile::LockfileGraph, aube_lockfile::Error> {
     let unshared_root = unshared_lockfile_workspace_root(project_dir);
+    let per_project = unshared_root.is_none()
+        && !crate::commands::with_settings_ctx(
+            project_dir,
+            aube_settings::resolved::shared_workspace_lockfile,
+        );
     let (mut graph, kind) = match unshared_root
         .as_ref()
         .and_then(|root| Some((root, workspace_importer_path(root, project_dir).ok()?)))
     {
         Some((root, importer)) => parse_member_lockfile_with_kind(root, &importer, manifest)?,
-        None => aube_lockfile::parse_lockfile_with_kind(project_dir, manifest)?,
+        None => match aube_lockfile::parse_lockfile_with_kind(project_dir, manifest) {
+            // A root that has no `package.json` is no project, and has none.
+            Err(aube_lockfile::Error::NotFound(_))
+                if per_project && !project_dir.join("package.json").exists() =>
+            {
+                let kind = first_member_lockfile_kind(project_dir)?;
+                (aube_lockfile::LockfileGraph::default(), kind)
+            }
+            parsed => parsed?,
+        },
     };
     // At the root of a workspace with per-project lockfiles the install linked
     // every member's lockfile, into one store and one placement record.
-    if unshared_root.is_none()
-        && !crate::commands::with_settings_ctx(
-            project_dir,
-            aube_settings::resolved::shared_workspace_lockfile,
-        )
-    {
+    if per_project {
         if host_only {
             // Prune deletes, and rebuild runs scripts in, whatever this graph
             // leaves out, so a member it can't account for is an error.
@@ -701,6 +710,20 @@ fn merge_installed_member_graphs(
         }
     }
     Ok(())
+}
+
+/// The format of the lockfiles that the projects of a workspace keep, which is that
+/// of the first one there is.
+fn first_member_lockfile_kind(
+    workspace_root: &Path,
+) -> Result<aube_lockfile::LockfileKind, aube_lockfile::Error> {
+    let members = aube_workspace::find_workspace_packages(workspace_root).unwrap_or_default();
+    let mut kinds = members
+        .iter()
+        .filter_map(|dir| aube_lockfile::detect_existing_lockfile_kind(dir));
+    kinds
+        .next()
+        .ok_or_else(|| aube_lockfile::Error::NotFound(workspace_root.to_path_buf()))
 }
 
 /// Why a member lockfile's recorded config no longer holds, if it doesn't.
@@ -956,13 +979,23 @@ pub(super) fn write_per_project_lockfiles_with(
     Ok(())
 }
 
-/// Write a graph read from another tool's lockfile at `root` as `kind`: one
-/// lockfile there, or one per project in a workspace that keeps them apart.
-/// Returns how many it wrote.
+/// The folders an import of the lockfile at `root` writes one to: `root`, and in a
+/// workspace that keeps a lockfile per project each project too.
+pub fn import_destinations(root: &Path) -> miette::Result<Vec<PathBuf>> {
+    let mut dirs = vec![root.to_path_buf()];
+    if per_project_lockfile_root(root).is_some_and(|workspace| workspace == root) {
+        let projects = aube_workspace::find_workspace_packages(root).into_diagnostic()?;
+        dirs.extend(projects.into_iter().filter(|dir| dir != root));
+    }
+    Ok(dirs)
+}
+
+/// Write a graph read from another tool's lockfile at `root` as `kind`, to the
+/// `destinations` that [`import_destinations`] names. Returns how many it wrote.
 pub fn write_imported_lockfile(
     root: &Path,
     graph: &aube_lockfile::LockfileGraph,
-    manifest: &aube_manifest::PackageJson,
+    destinations: &[PathBuf],
     kind: aube_lockfile::LockfileKind,
 ) -> miette::Result<usize> {
     let write = |dir: &Path, graph: &_, manifest: &_| {
@@ -970,18 +1003,17 @@ pub fn write_imported_lockfile(
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to write {}", dir.join(kind.filename()).display()))
     };
-    if per_project_lockfile_root(root).is_none_or(|workspace| workspace != root) {
+    let manifests = destinations
+        .iter()
+        .map(|dir| {
+            let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+                .map_err(miette::Report::new)?;
+            Ok((workspace_importer_path(root, dir)?, manifest))
+        })
+        .collect::<miette::Result<Vec<_>>>()?;
+    if let [(_, manifest)] = manifests.as_slice() {
         write(root, graph, manifest)?;
         return Ok(1);
-    }
-    let mut manifests = vec![(".".to_string(), manifest.clone())];
-    for dir in aube_workspace::find_workspace_packages(root).into_diagnostic()? {
-        let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
-            .map_err(miette::Report::new)?;
-        let importer = workspace_importer_path(root, &dir)?;
-        if importer != "." {
-            manifests.push((importer, manifest));
-        }
     }
     // npm links every workspace project at the root, without a specifier when the
     // root doesn't depend on it, and records what a linked project depends on. Each
@@ -999,9 +1031,9 @@ pub fn write_imported_lockfile(
         pkg.dependencies.clear();
     }
     let mut written = 0;
-    for (importer, manifest) in &manifests {
+    for (dir, (importer, manifest)) in destinations.iter().zip(&manifests) {
         if let Some(graph) = project_lockfile_graph(root, &graph, importer, &manifests) {
-            write(&importer_project_dir(root, importer), &graph, manifest)?;
+            write(dir, &graph, manifest)?;
             written += 1;
         }
     }

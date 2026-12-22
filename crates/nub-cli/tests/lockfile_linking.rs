@@ -3821,11 +3821,24 @@ fn import_writes_each_projects_own_lockfile() {
     let lockfile = json!({ "name": "root", "version": "1.0.0", "lockfileVersion": 3,
         "requires": true, "packages": packages });
     project.write("package-lock.json", &lockfile.to_string());
-
-    project.nub(&["import"]);
     let read = |dir: &str| {
         std::fs::read_to_string(project.dir.join(format!("{dir}pnpm-lock.yaml"))).unwrap()
     };
+
+    // No project's lockfile is overwritten unasked, or lost to an import that fails.
+    project.write("packages/b/pnpm-lock.yaml", "kept");
+    let refused = project.nub_fails(&["import"]);
+    let existing = Path::new("packages/b/pnpm-lock.yaml").display().to_string();
+    assert!(
+        refused.contains(&existing) && refused.contains("--force"),
+        "{refused}"
+    );
+    project.write("package-lock.json", "{");
+    project.nub_fails(&["import", "--force"]);
+    assert_eq!(read("packages/b/"), "kept");
+    project.write("package-lock.json", &lockfile.to_string());
+
+    project.nub(&["import", "--force"]);
     let (root, a, b) = (read(""), read("packages/a/"), read("packages/b/"));
     assert!(!root.contains("link:") && !root.contains("dep@"), "{root}");
     assert!(
