@@ -12,7 +12,7 @@ mod tarball;
 
 pub use git::{
     codeload_cache_integrity, codeload_cache_lookup, extract_codeload_tarball, git_host_in_list,
-    git_resolve_ref, git_shallow_clone, git_url_host,
+    git_ls_remote, git_resolve_ref, git_shallow_clone, git_url_host,
 };
 
 #[cfg(test)]
@@ -2262,8 +2262,80 @@ mod tests {
     fn test_git_resolve_ref_rejects_dash_prefixed_url() {
         // Must refuse before ever spawning `git ls-remote`. Confirms
         // the validation runs at the public entry point.
-        let err = git_resolve_ref("--upload-pack=/tmp/evil", None).unwrap_err();
+        let err = git_resolve_ref(&["--upload-pack=/tmp/evil".to_string()], None).unwrap_err();
         assert!(matches!(err, Error::Git(_)));
+    }
+
+    /// A repository under `root` holding one empty commit, built through
+    /// `git_command`, which shuts the user's git config out of tests.
+    /// Returns its path, as a remote URL, and the commit's sha.
+    fn fixture_repo(root: &Path, name: &str, tag: Option<&str>) -> (String, String) {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = git_command().args(args).current_dir(&dir).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            name,
+        ]);
+        if let Some(tag) = tag {
+            git(&["tag", tag]);
+        }
+        (dir.display().to_string(), git(&["rev-parse", "HEAD"]))
+    }
+
+    /// A remote that cannot be listed hands over to the next, as an
+    /// unreachable HTTPS URL hands a private repo to SSH. A remote that
+    /// lists no matching ref is the answer: the next is not asked.
+    #[test]
+    fn test_git_resolve_ref_moves_on_only_from_an_unlistable_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tagged, sha) = fixture_repo(tmp.path(), "tagged", Some("v1.0.0"));
+        let (untagged, _) = fixture_repo(tmp.path(), "untagged", None);
+        let missing = tmp.path().join("missing").display().to_string();
+
+        let resolved = git_resolve_ref(&[missing.clone(), tagged.clone()], Some("v1.0.0")).unwrap();
+        assert_eq!(resolved, sha);
+        let err = git_resolve_ref(&[untagged, tagged], Some("v1.0.0")).unwrap_err();
+        assert!(
+            matches!(err, Error::Git(ref m) if m.contains("no ref matched")),
+            "{err}"
+        );
+        let err = git_resolve_ref(&[missing], Some("v1.0.0")).unwrap_err();
+        assert!(
+            matches!(err, Error::Git(ref m) if m.contains("ls-remote")),
+            "{err}"
+        );
+    }
+
+    /// A remote whose fetch succeeds without the pinned commit, such as a
+    /// stale mirror an `insteadOf` rule points HTTPS at, hands over to the
+    /// next remote instead of failing the checkout.
+    #[test]
+    fn test_git_shallow_clone_moves_on_from_a_remote_without_the_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (stale, _) = fixture_repo(tmp.path(), "stale", None);
+        let (good, sha) = fixture_repo(tmp.path(), "good", None);
+        let cache = tmp.path().join("cache");
+        let (dir, head) =
+            crate::git::git_shallow_clone_at(&cache, &[stale, good], &sha, false).unwrap();
+        assert_eq!(head, sha);
+        assert!(dir.starts_with(&cache), "{}", dir.display());
     }
 
     #[test]
@@ -2282,7 +2354,11 @@ mod tests {
         // by handing a non-existent URL — if the fast path regressed
         // into a network call, the test would fail to spawn git.
         let sha = "0123456789ABCDEF0123456789abcdef01234567";
-        let resolved = git_resolve_ref("https://example.invalid/missing.git", Some(sha)).unwrap();
+        let resolved = git_resolve_ref(
+            &["https://example.invalid/missing.git".to_string()],
+            Some(sha),
+        )
+        .unwrap();
         assert_eq!(resolved, "0123456789abcdef0123456789abcdef01234567");
     }
 
@@ -2540,7 +2616,8 @@ mod tests {
 
     #[test]
     fn test_git_shallow_clone_rejects_dash_prefixed_url() {
-        let err = git_shallow_clone("--upload-pack=/tmp/evil", "main", false).unwrap_err();
+        let err =
+            git_shallow_clone(&["--upload-pack=/tmp/evil".to_string()], "main", false).unwrap_err();
         assert!(matches!(err, Error::Git(_)));
     }
 
@@ -2549,7 +2626,12 @@ mod tests {
         // `git checkout -- <commit>` treats <commit> as a pathspec,
         // so the `--` separator is unavailable at that call site.
         // The entry-point check is the only defense.
-        let err = git_shallow_clone("https://github.com/u/r.git", "-X-evil", false).unwrap_err();
+        let err = git_shallow_clone(
+            &["https://github.com/u/r.git".to_string()],
+            "-X-evil",
+            false,
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::Git(_)));
     }
 
