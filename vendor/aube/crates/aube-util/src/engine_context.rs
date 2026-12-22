@@ -131,6 +131,11 @@ pub struct EngineContext {
     /// typically from `PackageJson::tagged_overrides`.
     pub embedder_overrides: Option<crate::overrides::OverrideMap>,
 
+    /// Where a command that adds an override writes it. A tool that scopes
+    /// [`embedder_overrides`](Self::embedder_overrides) sets the home its scope
+    /// reads, or the new override would never apply.
+    pub overrides_home: OverridesHome,
+
     /// Whether Bun's top-level `trustedDependencies` array contributes to the
     /// lifecycle build allowlist. `true` (default) preserves upstream behavior
     /// — `trustedDependencies` unions into the allowlist. `false` makes
@@ -174,14 +179,12 @@ pub struct EngineContext {
     /// paths; an embedder may still derive both from the active project identity.
     pub read_branded_pnpm_config: bool,
 
-    /// Whether the settings in `package.json`'s `pnpm` object count, where
+    /// Which file holds pnpm's settings, where
     /// [`read_branded_pnpm_config`](Self::read_branded_pnpm_config) reads
-    /// pnpm's files at all. pnpm 11 moved every one of them to
-    /// `pnpm-workspace.yaml` and reads none here, so an embedder mirroring
-    /// pnpm 11 or later sets it `false`, and what a command records goes to the
-    /// workspace file. Which builds the object approves or turns down counts
-    /// either way: see `PackageJson::build_policy_objects`.
-    pub read_pnpm_manifest_settings: bool,
+    /// pnpm's files at all. What a command records goes there too. Which builds
+    /// `package.json` approves or turns down counts under every pnpm: see
+    /// `PackageJson::build_policy_objects`.
+    pub pnpm_settings: PnpmSettings,
 
     /// Whether aube reads pnpm's GLOBAL / user-scope pnpm-named config files:
     /// `<configDir>/config.yaml` (pnpm v11's global settings file) and
@@ -623,16 +626,41 @@ pub struct ScriptShell {
     pub restore_env_casing: bool,
 }
 
+/// Where a pnpm reads its settings: the `pnpm` object in `package.json`, or
+/// `pnpm-workspace.yaml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PnpmSettings {
+    /// `package.json`: pnpm before 10.5.
+    Manifest,
+    /// Both files: later releases of pnpm 10. A setting in `package.json`
+    /// replaces the workspace file's as a whole.
+    ManifestFirst,
+    /// The workspace file: pnpm 11 and later.
+    Workspace,
+}
+
+/// The field a project's package manager reads overrides from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverridesHome {
+    /// `overrides` in `package.json`: npm, Bun, and the engine's own projects.
+    Overrides,
+    /// `resolutions` in `package.json`: Yarn.
+    Resolutions,
+    /// `overrides` among pnpm's settings, in whichever file holds those.
+    PnpmSettings,
+}
+
 impl Default for EngineContext {
     /// Upstream-neutral defaults — an unset context reproduces standalone aube
     /// behavior for every seam.
     fn default() -> Self {
         Self {
             embedder_overrides: None,
+            overrides_home: OverridesHome::Overrides,
             trusted_dependencies_honored: true,
             runtime_downloads: None,
             read_branded_pnpm_config: true,
-            read_pnpm_manifest_settings: true,
+            pnpm_settings: PnpmSettings::ManifestFirst,
             read_pnpm_global_config: true,
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,

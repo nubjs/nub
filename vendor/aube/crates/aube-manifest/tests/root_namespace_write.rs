@@ -13,9 +13,10 @@
 //! `pnpm.*` write would be orphaned.
 
 use aube_manifest::{
-    AllowBuildRaw, PackageJson, workspace::edit_setting_map, workspace::set_allow_builds,
+    AllowBuildRaw, PackageJson,
+    workspace::{edit_setting_map, extend_pnpm_setting, load_both, set_allow_builds},
 };
-use aube_util::Embedder;
+use aube_util::{Embedder, PnpmSettings};
 
 static ROOT_TOOL: Embedder = Embedder {
     name: "roottool",
@@ -380,7 +381,7 @@ fn a_pnpm_that_ignores_package_json_gets_the_workspace_yaml() {
     aube_util::update_engine_context(|ctx| {
         ctx.read_branded_pnpm_config = true;
         ctx.read_manifest_root_config = false;
-        ctx.read_pnpm_manifest_settings = false;
+        ctx.pnpm_settings = PnpmSettings::Workspace;
     });
 
     let tmp = tempfile::tempdir().unwrap();
@@ -405,6 +406,98 @@ fn a_pnpm_that_ignores_package_json_gets_the_workspace_yaml() {
     assert_eq!(parsed.pnpm_only_built_dependencies(), ["old"]);
     assert_eq!(parsed.pnpm_never_built_dependencies(), ["refused"]);
     assert!(parsed.pnpm_patched_dependencies().is_empty());
+}
+
+/// Before 11 pnpm reads settings from `package.json`, and from 10.5 on from the
+/// workspace yaml too, where a setting `package.json` gives is replaced as a
+/// whole. A new entry goes where that pnpm finds it.
+#[test]
+fn a_setting_is_read_and_written_where_the_pnpm_looks() {
+    let _surface = SurfaceGuard::acquire();
+    aube_util::set_embedder(&ROOT_TOOL);
+    let yaml = "packages: ['.']\noverrides:\n  a: 1.0.0\npatchedDependencies:\n  a: a.patch\nonlyBuiltDependencies: [a]\n";
+    let given = r#"{"pnpm":{"overrides":{"b":"1.0.0"},"onlyBuiltDependencies":["b"]}}"#;
+    let project = |settings, manifest: &str| {
+        aube_util::update_engine_context(|ctx| {
+            ctx.read_branded_pnpm_config = true;
+            ctx.read_manifest_root_config = false;
+            ctx.pnpm_settings = settings;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), manifest).unwrap();
+        std::fs::write(dir.path().join("pnpm-workspace.yaml"), yaml).unwrap();
+        dir
+    };
+
+    for (settings, manifest, overrides) in [
+        (PnpmSettings::Manifest, given, false),
+        (PnpmSettings::ManifestFirst, given, false),
+        (
+            PnpmSettings::ManifestFirst,
+            r#"{"resolutions":{"b":"1.0.0"}}"#,
+            false,
+        ),
+        (
+            PnpmSettings::ManifestFirst,
+            r#"{"pnpm":{"overrides":{}}}"#,
+            true,
+        ),
+        (PnpmSettings::Workspace, given, true),
+    ] {
+        let dir = project(settings, manifest);
+        let (typed, raw) = load_both(dir.path()).unwrap();
+        assert_eq!(
+            !typed.overrides.is_empty(),
+            overrides,
+            "{settings:?} {manifest}"
+        );
+        assert_eq!(
+            raw.contains_key("overrides"),
+            overrides,
+            "{settings:?} {manifest}"
+        );
+        assert_eq!(typed.patched_dependencies["a"], "a.patch");
+        assert!(raw.contains_key("onlyBuiltDependencies"));
+    }
+
+    let entry = || [("c", "1.0.0".into())];
+    for (settings, manifest, name, field) in [
+        (
+            PnpmSettings::Manifest,
+            "{}",
+            "peerDependencyRules",
+            "pnpm.peerDependencyRules",
+        ),
+        (PnpmSettings::Manifest, "{}", "overrides", "overrides"),
+        (PnpmSettings::ManifestFirst, "{}", "overrides", "overrides"),
+        (
+            PnpmSettings::ManifestFirst,
+            given,
+            "overrides",
+            "pnpm.overrides",
+        ),
+        (PnpmSettings::Workspace, given, "overrides", "overrides"),
+    ] {
+        let dir = project(settings, manifest);
+        let (_, written) = extend_pnpm_setting(dir.path(), name, entry()).unwrap();
+        assert_eq!(written, field, "{settings:?} {manifest} {name}");
+    }
+
+    // A workspace root can do without a `package.json`.
+    let dir = project(PnpmSettings::Manifest, given);
+    std::fs::remove_file(dir.path().join("package.json")).unwrap();
+    let (_, written) = extend_pnpm_setting(dir.path(), "peerDependencyRules", entry()).unwrap();
+    assert_eq!(written, "peerDependencyRules");
+
+    let dir = project(PnpmSettings::ManifestFirst, given);
+    std::fs::remove_file(dir.path().join("pnpm-workspace.yaml")).unwrap();
+    extend_pnpm_setting(dir.path(), "overrides", entry()).unwrap();
+    let manifest = read_manifest(dir.path());
+    assert_eq!(
+        manifest["pnpm"]["overrides"],
+        serde_json::json!({ "b": "1.0.0", "c": "1.0.0" })
+    );
+    assert_eq!(manifest.get("overrides"), None);
 }
 
 /// `approve-builds` HEALS on the NonPnpmCompat (npm/bun/yarn incumbent)

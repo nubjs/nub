@@ -231,6 +231,16 @@ fn honors_resolutions(role: Role, major: Option<u64>) -> bool {
     }
 }
 
+/// The field a new override goes in, one that [`scope_overrides`] keeps.
+pub(crate) fn overrides_home(role: Role) -> aube_util::OverridesHome {
+    use aube_util::OverridesHome;
+    match role {
+        Role::Npm | Role::Bun | Role::Nub => OverridesHome::Overrides,
+        Role::Yarn => OverridesHome::Resolutions,
+        Role::Pnpm => OverridesHome::PnpmSettings,
+    }
+}
+
 /// Does the active PM honor the branded `pnpm.overrides` namespace? Only
 /// pnpm itself — and crucially NOT nub identity, which is brand-symmetric:
 /// nub never adopts another PM's branded config.

@@ -5853,3 +5853,150 @@ fn a_deprecated_latest_is_taken_where_the_package_manager_takes_it() {
         assert_eq!(project.load("lib"), taken, "{manager}");
     }
 }
+
+/// `nub audit --fix` adds an override where the project's package manager reads
+/// it. In a pnpm project it went to the top-level `overrides` of `package.json`,
+/// which neither pnpm nor Nub applies there, and in a Yarn project too.
+#[test]
+fn an_audit_fix_goes_where_the_project_reads_overrides() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "lib@1.0.0",
+            source: "module.exports = 'vulnerable'",
+            vulnerable: "<1.1.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "lib@1.1.0",
+            source: "module.exports = 'patched'",
+            ..Default::default()
+        },
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["lib@1.0.0"],
+            source: "module.exports = require('lib')",
+            ..Default::default()
+        },
+    ]);
+    let yaml = "overrides:\n  lib: 1.1.0\n";
+    let own = json!({ "overrides": { "other": "1.0.0" } });
+    for (manager, pnpm, workspace, home) in [
+        ("", None, None, "/overrides/lib"),
+        ("npm@11.0.0", None, None, "/overrides/lib"),
+        ("bun@1.3.0", None, None, "/overrides/lib"),
+        (
+            "pnpm@9.15.9",
+            None,
+            Some("saveExact: true\n"),
+            "/pnpm/overrides/lib",
+        ),
+        ("pnpm@10.34.9", None, None, "/pnpm/overrides/lib"),
+        ("pnpm@10.34.9", None, Some("saveExact: true\n"), ""),
+        ("pnpm@10.34.9", Some(own), Some(yaml), "/pnpm/overrides/lib"),
+        ("pnpm@11.29.1", None, None, ""),
+        ("pnpm@12.30.1", None, Some("saveExact: true\n"), ""),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": { "parent": "1.0.0" },
+        });
+        if !manager.is_empty() {
+            manifest["packageManager"] = manager.into();
+        }
+        if let Some(pnpm) = pnpm {
+            manifest["pnpm"] = pnpm;
+        }
+        project.write("package.json", &manifest.to_string());
+        if let Some(workspace) = workspace {
+            project.write("pnpm-workspace.yaml", workspace);
+        }
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("parent"), "vulnerable", "{manager}");
+
+        project.nub(&["audit", "--fix"]);
+        let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
+        let manifest: Value = serde_json::from_str(&read("package.json")).unwrap();
+        if home.is_empty() {
+            assert!(read("pnpm-workspace.yaml").ends_with(yaml), "{manager}");
+            assert_eq!(manifest.get("overrides"), None, "{manager}");
+        } else {
+            assert_eq!(manifest.pointer(home), Some(&json!("1.1.0")), "{manager}");
+        }
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("parent"), "patched", "{manager}");
+        project.nub(&["install", "--frozen-lockfile"]);
+    }
+
+    let project = registry.yarn_project(
+        json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "yarn@1.22.22", "dependencies": { "parent": "1.0.0" },
+        }),
+        &["parent@1.0.0", "lib@1.0.0"],
+    );
+    project.nub(&["audit", "--fix"]);
+    let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(manifest["resolutions"], json!({ "lib": "1.1.0" }));
+}
+
+/// A fix replaces a version by one its consumers can use: the newest patched
+/// release of the same line, not of the package. Two lines get a fix each, but
+/// under Bun, which has no selector for a line.
+#[test]
+fn an_audit_fix_stays_in_the_line_it_replaces() {
+    let lib = |spec, vulnerable| Package {
+        spec,
+        vulnerable,
+        ..Default::default()
+    };
+    let user = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        source: "module.exports = require('lib/package.json').version",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        lib("lib@1.0.0", "<1.1.0 || >=2.0.0 <2.2.0"),
+        lib("lib@1.1.0", ""),
+        lib("lib@2.0.0", ""),
+        lib("lib@2.2.0", ""),
+        lib("lib@3.0.0", ""),
+        user("one@1.0.0", &["lib@1.0.0"]),
+        user("two@1.0.0", &["lib@2.0.0"]),
+    ]);
+    let both = ["one@1.0.0", "two@1.0.0"];
+    let per_line = json!({ "lib@1": "1.1.0", "lib@2": "2.2.0" });
+    for (manager, depends, overrides, one) in [
+        ("", &both[..1], json!({ "lib": "1.1.0" }), "1.1.0"),
+        ("", &both[..], per_line.clone(), "1.1.0"),
+        ("npm@11.0.0", &both[..], per_line.clone(), "1.1.0"),
+        ("pnpm@10.34.9", &both[..], per_line, "1.1.0"),
+        ("bun@1.3.0", &both[..], json!({ "lib": "2.2.0" }), "2.2.0"),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(depends),
+        });
+        if !manager.is_empty() {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        project.nub(&["audit", "--fix"]);
+        let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        let written = manifest
+            .pointer("/pnpm/overrides")
+            .or(manifest.get("overrides"));
+        assert_eq!(written, Some(&overrides), "{manager} {depends:?}");
+
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("one"), one, "{manager} {depends:?}");
+        if depends.len() > 1 {
+            assert_eq!(project.load("two"), "2.2.0", "{manager}");
+        }
+    }
+}

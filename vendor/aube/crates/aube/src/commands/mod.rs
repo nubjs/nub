@@ -142,7 +142,7 @@ pub(crate) use fs_helpers::{
 };
 pub(crate) use manifest_io::{
     load_manifest, load_manifest_or_default, read_manifest, update_manifest_json_object,
-    write_manifest_dep_sections, write_manifest_json,
+    write_manifest_dep_sections,
 };
 pub(crate) use package_spec::{
     encode_package_name, policy_version_info, record_age_gated_update, resolve_version,

@@ -20,6 +20,7 @@ use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
 use miette::{Context, IntoDiagnostic, miette};
+use node_semver::Version;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::path::Path;
@@ -63,8 +64,8 @@ pub struct AuditArgs {
 
     /// Fix advisories.
     ///
-    /// Bare `--fix` writes package.json overrides for backwards compatibility.
-    /// `--fix=update` refreshes the lockfile without writing overrides.
+    /// Bare `--fix` writes overrides where the project's package manager reads
+    /// them. `--fix=update` refreshes the lockfile without writing overrides.
     #[usage(long, value_enum, default_missing = "override")]
     pub fix: Option<FixMode>,
 
@@ -143,7 +144,7 @@ pub enum Severity {
 pub enum FixMode {
     /// Refresh the lockfile to patched versions allowed by existing ranges.
     Update,
-    /// Write package.json overrides that force patched versions.
+    /// Write overrides that force patched versions.
     Override,
 }
 
@@ -312,7 +313,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
                 return Ok(Some(1));
             }
             FixMode::Override => {
-                write_fix_overrides(&cwd, &selected, &client).await?;
+                write_fix_overrides(&cwd, &graph, &selected, &client).await?;
                 return Ok(None);
             }
         }
@@ -629,20 +630,10 @@ fn is_local_folder(pkg: &aube_lockfile::LockedPackage) -> bool {
 
 async fn write_fix_overrides(
     cwd: &std::path::Path,
+    graph: &aube_lockfile::LockfileGraph,
     rows: &[Row],
     client: &RegistryClient,
 ) -> miette::Result<()> {
-    let manifest_path = cwd.join("package.json");
-    let content = std::fs::read_to_string(&manifest_path)
-        .into_diagnostic()
-        .wrap_err("failed to read package.json")?;
-    let mut root = aube_manifest::parse_json::<serde_json::Value>(&manifest_path, content)
-        .map_err(miette::Report::new)
-        .wrap_err("failed to parse package.json")?;
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| miette!("package.json root must be an object"))?;
-
     let cache_dir = super::packument_cache_dir();
     let mut vulnerable_ranges: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for row in rows {
@@ -652,17 +643,29 @@ async fn write_fix_overrides(
             .push(row.vulnerable_versions.clone());
     }
 
+    // Bun and Yarn have no selector for one line of versions.
+    use aube_lockfile::LockfileKind::{Bun, Yarn, YarnBerry};
+    let kind = aube_lockfile::detect_existing_lockfile_kind(cwd);
+    let by_line = !matches!(kind, Some(Bun | Yarn | YarnBerry));
     let mut fixes = BTreeMap::new();
+    let mut patched = 0;
     for (name, ranges) in vulnerable_ranges {
         let packument = client
             .fetch_packument_cached(&name, &cache_dir)
             .await
             .map_err(|e| miette!("failed to fetch packument for {name}: {e}"))?;
-        if let Some(version) = best_non_vulnerable(&packument, &ranges) {
-            fixes.insert(name.clone(), version);
-        } else {
+        let installed: Vec<_> = graph
+            .packages
+            .values()
+            .filter(|pkg| pkg.registry_name() == name && pkg.local_source.is_none())
+            .filter_map(|pkg| Version::parse(&pkg.version).ok())
+            .collect();
+        let found = fixes_by_selector(&name, &packument, &ranges, &installed, by_line);
+        if found.is_empty() {
             eprintln!("warn: no patched version found for {name}");
         }
+        patched += usize::from(!found.is_empty());
+        fixes.extend(found);
     }
 
     if fixes.is_empty() {
@@ -670,20 +673,13 @@ async fn write_fix_overrides(
         return Ok(());
     }
 
-    let overrides = obj
-        .entry("overrides".to_string())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let overrides = overrides
-        .as_object_mut()
-        .ok_or_else(|| miette!("package.json `overrides` must be an object for audit --fix"))?;
-    for (name, version) in &fixes {
-        overrides.insert(name.clone(), serde_json::Value::String(version.clone()));
-    }
-
-    super::write_manifest_json(&manifest_path, &root)?;
+    let (path, field) = aube_manifest::workspace::add_overrides(cwd, &fixes)
+        .map_err(miette::Report::new)
+        .wrap_err("failed to write the overrides")?;
     eprintln!(
-        "Updated package.json overrides for {} package(s).",
-        fixes.len()
+        "Updated {} {field} for {} package(s).",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        patched
     );
     Ok(())
 }
@@ -979,7 +975,7 @@ fn resolved_versions_by_name(
 }
 
 fn version_is_vulnerable(version: &str, vulnerable_versions: &[String]) -> bool {
-    let Ok(version) = node_semver::Version::parse(version) else {
+    let Ok(version) = Version::parse(version) else {
         return false;
     };
     vulnerable_versions
@@ -988,31 +984,83 @@ fn version_is_vulnerable(version: &str, vulnerable_versions: &[String]) -> bool 
         .any(|range| range.satisfies_node(&version))
 }
 
-/// Atomic package.json write via tempfile + rename. Crash or Ctrl+C
+/// The newest stable release outside every vulnerable range.
 fn best_non_vulnerable(packument: &Packument, vulnerable_versions: &[String]) -> Option<String> {
-    let vulnerable: Vec<aube_semver::Range> = vulnerable_versions
-        .iter()
-        .filter_map(|range| aube_semver::parse_range(range).ok())
+    let vulnerable = parse_ranges(vulnerable_versions);
+    let newest = non_vulnerable(packument, &vulnerable).pop();
+    newest.map(|version| version.to_string())
+}
+
+fn parse_ranges(ranges: &[String]) -> Vec<aube_semver::Range> {
+    let parsed = ranges.iter().map(|range| aube_semver::parse_range(range));
+    parsed.filter_map(Result::ok).collect()
+}
+
+/// The stable releases outside every `vulnerable` range, oldest first.
+fn non_vulnerable(packument: &Packument, vulnerable: &[aube_semver::Range]) -> Vec<Version> {
+    let mut safe: Vec<Version> = packument
+        .versions
+        .keys()
+        .filter_map(|version| Version::parse(version).ok())
+        .filter(|version| version.pre_release.is_empty())
+        .filter(|version| !vulnerable.iter().any(|range| range.satisfies_node(version)))
         .collect();
-    let mut best: Option<(&str, node_semver::Version)> = None;
-    for ver_str in packument.versions.keys() {
-        let Ok(version) = node_semver::Version::parse(ver_str) else {
+    safe.sort();
+    safe
+}
+
+/// The overrides that take `name` out of the `vulnerable` ranges, as selector
+/// and version.
+///
+/// A fix stays in the line of the `installed` version it replaces, the one
+/// `^1.2.3` allows, and moves to the next line above only when this one has no
+/// patched release: whoever asked for 1.x can break on the newest major. With
+/// several lines installed each gets its own fix, where `by_line` says that the
+/// package manager can select one.
+fn fixes_by_selector(
+    name: &str,
+    packument: &Packument,
+    vulnerable: &[String],
+    installed: &[Version],
+    by_line: bool,
+) -> BTreeMap<String, String> {
+    let vulnerable = parse_ranges(vulnerable);
+    let safe = non_vulnerable(packument, &vulnerable);
+    let lines: BTreeSet<String> = installed.iter().map(line).collect();
+    let mut fixes: BTreeMap<String, &Version> = BTreeMap::new();
+    for version in installed {
+        if !vulnerable.iter().any(|range| range.satisfies_node(version)) {
+            continue;
+        }
+        let above = || safe.iter().filter(|candidate| *candidate > version);
+        let newest_in = |wanted: String| above().rfind(|candidate| line(candidate) == wanted);
+        let Some(fix) = newest_in(line(version))
+            .or_else(|| newest_in(line(above().next()?)))
+            .or(safe.last())
+        else {
             continue;
         };
-        if !version.pre_release.is_empty() {
-            continue;
-        }
-        if vulnerable
-            .iter()
-            .any(|range| range.satisfies_node(&version))
-        {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(_, current)| version > *current) {
-            best = Some((ver_str.as_str(), version));
-        }
+        let selector = if by_line && lines.len() > 1 {
+            format!("{name}@{}", line(version))
+        } else {
+            name.to_string()
+        };
+        let chosen = fixes.entry(selector).or_insert(fix);
+        *chosen = (*chosen).max(fix);
     }
-    best.map(|(raw, _)| raw.to_string())
+    fixes
+        .into_iter()
+        .map(|(selector, version)| (selector, version.to_string()))
+        .collect()
+}
+
+/// The versions `^version` allows, as a range: `1`, `0.4` or `0.0.3`.
+fn line(version: &Version) -> String {
+    match (version.major, version.minor, version.patch) {
+        (0, 0, patch) => format!("0.0.{patch}"),
+        (0, minor, _) => format!("0.{minor}"),
+        (major, ..) => major.to_string(),
+    }
 }
 
 /// Reachable packages from the filtered roots, keyed by `dep_path`.

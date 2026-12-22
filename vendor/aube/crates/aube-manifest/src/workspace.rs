@@ -31,8 +31,9 @@ pub use config::{
     workspace_yaml_names, workspace_yaml_target,
 };
 pub use edits::{
-    edit_setting_map, edit_workspace_yaml, read_workspace_yaml_string_list, remove_map_entry,
-    remove_setting_entry, set_workspace_yaml_string_list, upsert_map_entry,
+    add_overrides, edit_setting_map, edit_workspace_yaml, extend_manifest_map, extend_pnpm_setting,
+    read_workspace_yaml_string_list, remove_map_entry, remove_setting_entry,
+    set_workspace_yaml_string_list, upsert_map_entry,
 };
 pub use mutations::{
     ALLOW_BUILDS_REVIEW_PLACEHOLDER, add_to_allow_builds, remove_workspace_patched_dependency,
