@@ -474,7 +474,7 @@ pub(crate) fn should_block_exotic_subdep(
 /// that never pinned to a SHA, and `&path:` subpath selectors (a flat
 /// tarball can't address a repo subdirectory).
 fn hosted_git_local_source(
-    original_url: String,
+    url: String,
     committish: Option<String>,
     resolved: String,
     subpath: Option<String>,
@@ -488,7 +488,7 @@ fn hosted_git_local_source(
             git_hosted: true,
         }),
         _ => LocalSource::Git(aube_lockfile::GitSource {
-            url: original_url,
+            url,
             committish,
             resolved,
             integrity,
@@ -647,10 +647,10 @@ fn is_version_tag(tag: &str) -> bool {
 /// SSH form the user has no key for, we re-derive an HTTPS URL from
 /// the `(host, owner, repo)` tuple at fetch time, and fall back to its
 /// SSH URL when HTTPS cannot reach the repo, as a private one on a host
-/// with only an SSH key ([`aube_lockfile::git_remote_urls`]). Returns the
-/// original URL in `LocalSource::Git.url`, unless only SSH reached the
-/// repo, so a subsequent `aube install` produces the same lockfile bytes
-/// (cross-tool compat with pnpm / npm / yarn).
+/// with only an SSH key ([`aube_lockfile::git_remote_urls`]).
+/// `LocalSource::Git.url` is the address pnpm records, so its next install
+/// leaves the lockfile alone: the repository's HTTPS clone URL however the
+/// spec spells it, or the SSH one (see the end of this function).
 pub(crate) async fn resolve_git_source(
     name: &str,
     git: &aube_lockfile::GitSource,
@@ -658,11 +658,14 @@ pub(crate) async fn resolve_git_source(
     client: Option<&RegistryClient>,
     locked_tarball: impl FnOnce(&str) -> Option<(LocalSource, LocalManifest)>,
 ) -> Result<(LocalSource, LocalManifest, Option<String>), Error> {
-    let original_url = git.url.clone();
     let committish = git.committish.clone();
     let subpath = git.subpath.clone();
-    let hosted = aube_lockfile::parse_hosted_git(&original_url);
-    let remotes = aube_lockfile::git_remote_urls(&original_url);
+    let hosted = aube_lockfile::parse_hosted_git(&git.url);
+    let remotes = aube_lockfile::git_remote_urls(&git.url);
+    let url = match &hosted {
+        Some(hosted) => hosted.https_url(),
+        None => git.url.clone(),
+    };
 
     // Resolve the committish to a 40-char SHA. `git_resolve_ref`
     // short-circuits on a SHA and shells `git ls-remote` for branch /
@@ -724,17 +727,11 @@ pub(crate) async fn resolve_git_source(
     // top-of-function reuse check.
     if codeload_url.is_some()
         && git.integrity.is_some()
-        && let Some((clone_dir, _head_sha)) = aube_store::codeload_cache_lookup(
-            &original_url,
-            &resolved_sha,
-            git.integrity.as_deref(),
-        )
+        && let Some((clone_dir, _head_sha)) =
+            aube_store::codeload_cache_lookup(&url, &resolved_sha, git.integrity.as_deref())
     {
-        let integrity = aube_store::codeload_cache_integrity(
-            &original_url,
-            &resolved_sha,
-            git.integrity.as_deref(),
-        );
+        let integrity =
+            aube_store::codeload_cache_integrity(&url, &resolved_sha, git.integrity.as_deref());
         let pkg_root = match &subpath {
             Some(sub) => clone_dir.join(sub),
             None => clone_dir.clone(),
@@ -747,7 +744,7 @@ pub(crate) async fn resolve_git_source(
         )?;
         return Ok((
             hosted_git_local_source(
-                original_url,
+                url,
                 committish,
                 resolved_sha,
                 subpath,
@@ -767,8 +764,7 @@ pub(crate) async fn resolve_git_source(
             Ok(bytes) => {
                 // Extract into the commit-keyed cache and read the
                 // (possibly subpath-scoped) `package.json` like the
-                // clone path does. Return the original lockfile URL
-                // in `LocalSource::Git.url` for cross-tool round-trip.
+                // clone path does.
                 let bytes_vec = bytes.to_vec();
                 if let Some(pinned) = &git.integrity {
                     aube_store::verify_integrity(&bytes_vec, pinned)
@@ -778,7 +774,7 @@ pub(crate) async fn resolve_git_source(
                     .integrity
                     .clone()
                     .unwrap_or_else(|| aube_store::sha512_integrity(&bytes_vec));
-                let url_for_extract = original_url.clone();
+                let url_for_extract = url.clone();
                 let sha_for_extract = resolved_sha.clone();
                 let integrity_for_extract = integrity.clone();
                 let subpath_for_extract = subpath.clone();
@@ -812,7 +808,7 @@ pub(crate) async fn resolve_git_source(
                     Ok((resolved, manifest)) => {
                         return Ok((
                             hosted_git_local_source(
-                                original_url,
+                                url,
                                 committish,
                                 resolved,
                                 subpath,
@@ -857,6 +853,7 @@ pub(crate) async fn resolve_git_source(
     let resolved_sha_for_clone = resolved_sha.clone();
     let subpath_for_clone = subpath.clone();
     let name_for_clone = name.to_string();
+    let declared_url = git.url.clone();
     let (local, manifest) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
         let (clone_dir, resolved) =
             aube_store::git_shallow_clone(&remotes, &resolved_sha_for_clone, shallow)
@@ -871,19 +868,24 @@ pub(crate) async fn resolve_git_source(
             "clone",
             subpath_for_clone.as_deref(),
         )?;
-        // pnpm and Bun clone the recorded URL alone, so where only SSH reaches
-        // the repository, that is the URL to record. One declared with a login
-        // stays, since the login may be the only way in elsewhere.
-        let has_login = original_url.starts_with("http")
-            && aube_util::url::redact_url(&original_url) != original_url;
-        let url = match hosted.filter(|_| !has_login) {
+        // pnpm and Bun clone the recorded URL alone, so it has to work: SSH's
+        // where HTTPS failed, or where the project asks for SSH and it answers.
+        // A declared login stays, as it may be the only way in elsewhere.
+        let url = match hosted.filter(|hosted| hosted.login.is_empty()) {
             Some(hosted) if aube_util::engine_context().records_ssh_git_remote => {
-                aube_store::git_clone_remote(&clone_dir)
-                    .filter(|served| *served == hosted.ssh_url())
-                    .unwrap_or(original_url)
+                let ssh = [hosted.ssh_url()];
+                let served = aube_store::git_clone_remote(&clone_dir);
+                let asked = || {
+                    declared_url.starts_with("ssh://")
+                        && aube_store::git_ls_first_remote(&ssh).is_ok()
+                };
+                if served.as_ref() == Some(&ssh[0]) || asked() {
+                    ssh[0].clone()
+                } else {
+                    url
+                }
             }
-            Some(hosted) if !original_url.starts_with("https://") => hosted.https_url(),
-            _ => original_url,
+            _ => url,
         };
         Ok((
             LocalSource::Git(aube_lockfile::GitSource {
