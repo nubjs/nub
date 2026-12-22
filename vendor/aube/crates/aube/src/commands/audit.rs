@@ -150,7 +150,7 @@ pub enum FixMode {
 pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
     args.network.install_overrides();
     // The whole lockfile is audited, whichever of its projects this runs in.
-    let cwd = super::lockfile_project_dir(&crate::dirs::project_root()?);
+    let cwd = super::lockfile_project_dir(&crate::dirs::project_or_workspace_root()?);
     let audit_level = resolve_audit_level(&cwd, args.audit_level)?;
 
     let manifest = super::load_manifest_or_default(&cwd)?;
@@ -166,8 +166,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
     )?;
 
     let filter = DepFilter::from_flags(args.prod, args.dev);
-    let mut closure = super::collect_dep_closure(&graph, filter, args.no_optional);
-    closure.retain(|_, pkg| !is_local_folder(pkg));
+    let closure = audited_closure(&graph, filter, args.no_optional);
 
     // Build the bulk request body: { name: [version, ...] } with versions
     // deduped so the registry doesn't do extra work on a diamond dep.
@@ -628,6 +627,17 @@ async fn filter_unfixable(
     Ok(Value::Object(out))
 }
 
+/// The packages `filter` reaches, without the folders on this disk.
+fn audited_closure(
+    graph: &aube_lockfile::LockfileGraph,
+    filter: DepFilter,
+    no_optional: bool,
+) -> BTreeMap<String, &aube_lockfile::LockedPackage> {
+    let mut closure = super::collect_dep_closure(graph, filter, no_optional);
+    closure.retain(|_, pkg| !is_local_folder(pkg));
+    closure
+}
+
 /// Whether `pkg` is a folder on this disk. As in npm and pnpm the registry isn't
 /// asked about one: it can't know it, and its name may be private.
 fn is_local_folder(pkg: &aube_lockfile::LockedPackage) -> bool {
@@ -977,7 +987,7 @@ fn resolved_versions_by_name(
     no_optional: bool,
     names: &BTreeSet<String>,
 ) -> BTreeMap<String, BTreeSet<String>> {
-    let closure = super::collect_dep_closure(graph, filter, no_optional);
+    let closure = audited_closure(graph, filter, no_optional);
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for pkg in closure.values() {
         let name = pkg.registry_name();
@@ -1104,29 +1114,27 @@ fn count_dependencies(
     filter: DepFilter,
     closure: &BTreeMap<String, &aube_lockfile::LockedPackage>,
 ) -> DependencyCounts {
-    fn versions<'a>(
-        closure: &BTreeMap<String, &'a aube_lockfile::LockedPackage>,
-    ) -> BTreeSet<(&'a str, &'a str)> {
-        closure
-            .values()
-            .map(|pkg| (pkg.registry_name(), pkg.version.as_str()))
-            .collect()
+    let shipped = super::collect_dep_closure(graph, DepFilter::ProdOnly, false);
+    let required = super::collect_dep_closure(graph, filter, true);
+    // Peer contexts give one version several entries, and any of them speaks for it.
+    let mut versions: BTreeMap<(&str, &str), (bool, bool)> = BTreeMap::new();
+    for (dep_path, pkg) in closure {
+        let version = (pkg.registry_name(), pkg.version.as_str());
+        let (is_shipped, is_required) = versions.entry(version).or_default();
+        *is_shipped |= shipped.contains_key(dep_path);
+        *is_required |= required.contains_key(dep_path);
     }
-    let audited = versions(closure);
-    let shipped = versions(&super::collect_dep_closure(
-        graph,
-        DepFilter::ProdOnly,
-        false,
-    ));
-    let required = versions(&super::collect_dep_closure(graph, filter, true));
+    let count = |keep: fn(bool, bool) -> bool| {
+        versions
+            .values()
+            .filter(|(is_shipped, is_required)| keep(*is_shipped, *is_required))
+            .count()
+    };
     DependencyCounts {
-        dependencies: audited
-            .iter()
-            .filter(|version| shipped.contains(version) && required.contains(version))
-            .count(),
-        dev_dependencies: audited.difference(&shipped).count(),
-        optional_dependencies: audited.difference(&required).count(),
-        total: audited.len(),
+        dependencies: count(|is_shipped, is_required| is_shipped && is_required),
+        dev_dependencies: count(|is_shipped, _| !is_shipped),
+        optional_dependencies: count(|_, is_required| !is_required),
+        total: versions.len(),
     }
 }
 
@@ -1421,41 +1429,51 @@ mod tests {
     fn audit_counts_a_version_by_what_leads_to_it() {
         use aube_lockfile::DepType::{Dev, Optional, Production};
         let mut graph = aube_lockfile::LockfileGraph::default();
-        // `inner` is behind a dependency and a development one, `dev-inner` and
-        // `maybe-inner` behind one kind alone, and `web` is a project.
-        for (name, child, dep_type) in [
-            ("app", Some("inner"), Some(Production)),
-            ("tool", Some("inner"), Some(Dev)),
-            ("lint", Some("dev-inner"), Some(Dev)),
-            ("maybe", Some("maybe-inner"), Some(Optional)),
-            ("web", None, Some(Production)),
-            ("inner", None, None),
-            ("dev-inner", None, None),
-            ("maybe-inner", None, None),
+        // `inner` is one package for `app` and `tool`, `dual` a copy per peer for
+        // `app` and `lint`, and `web` a project.
+        for (key, children, dep_type) in [
+            (
+                "app@1.0.0",
+                vec![("inner", "1.0.0"), ("dual", "1.0.0(host@1.0.0)")],
+                Some(Production),
+            ),
+            ("tool@1.0.0", vec![("inner", "1.0.0")], Some(Dev)),
+            ("lint@1.0.0", vec![("dual", "1.0.0(host@2.0.0)")], Some(Dev)),
+            (
+                "maybe@1.0.0",
+                vec![("maybe-inner", "1.0.0")],
+                Some(Optional),
+            ),
+            ("web@1.0.0", vec![], Some(Production)),
+            ("inner@1.0.0", vec![], None),
+            ("dual@1.0.0(host@1.0.0)", vec![], None),
+            ("dual@1.0.0(host@2.0.0)", vec![], None),
+            ("maybe-inner@1.0.0", vec![], None),
         ] {
-            let dep_path = format!("{name}@1.0.0");
-            let child = child.map(|child| (child.to_string(), "1.0.0".to_string()));
+            let name = key.split('@').next().unwrap().to_string();
             let package = aube_lockfile::LockedPackage {
-                name: name.to_string(),
+                name: name.clone(),
                 version: "1.0.0".to_string(),
-                dep_path: dep_path.clone(),
-                dependencies: child.into_iter().collect(),
+                dep_path: key.to_string(),
+                dependencies: children
+                    .into_iter()
+                    .map(|(name, tail)| (name.to_string(), tail.to_string()))
+                    .collect(),
                 local_source: (name == "web")
                     .then(|| aube_lockfile::LocalSource::Link("packages/web".into())),
                 ..Default::default()
             };
-            graph.packages.insert(dep_path.clone(), package);
+            graph.packages.insert(key.to_string(), package);
             let deps = graph.importers.entry(".".to_string()).or_default();
             deps.extend(dep_type.map(|dep_type| aube_lockfile::DirectDep {
-                name: name.to_string(),
-                dep_path,
+                name,
+                dep_path: key.to_string(),
                 dep_type,
                 specifier: None,
             }));
         }
         let counts = |filter, no_optional| {
-            let mut closure = crate::commands::collect_dep_closure(&graph, filter, no_optional);
-            closure.retain(|_, pkg| !is_local_folder(pkg));
+            let closure = audited_closure(&graph, filter, no_optional);
             let counts = count_dependencies(&graph, filter, &closure);
             [
                 counts.dependencies,
@@ -1464,10 +1482,15 @@ mod tests {
                 counts.total,
             ]
         };
-        assert_eq!(counts(DepFilter::All, false), [2, 3, 2, 7]);
-        assert_eq!(counts(DepFilter::All, true), [2, 3, 0, 5]);
-        assert_eq!(counts(DepFilter::ProdOnly, false), [2, 0, 2, 4]);
+        assert_eq!(counts(DepFilter::All, false), [3, 2, 2, 7]);
+        assert_eq!(counts(DepFilter::All, true), [3, 2, 0, 5]);
+        assert_eq!(counts(DepFilter::ProdOnly, false), [3, 0, 2, 5]);
         assert_eq!(counts(DepFilter::DevOnly, false), [1, 3, 0, 4]);
+
+        // What an update left vulnerable is asked of the same packages.
+        let names = BTreeSet::from(["inner".to_string(), "web".to_string()]);
+        let versions = resolved_versions_by_name(&graph, DepFilter::All, false, &names);
+        assert_eq!(versions.keys().collect::<Vec<_>>(), ["inner"]);
     }
 
     #[test]
