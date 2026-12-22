@@ -65,7 +65,7 @@ pub fn is_path_spec(spec: &str) -> bool {
         // A repository has one slash. A locked package's key can have more, in the
         // peers it names: `1.0.0(@acme/a@1.0.0(@acme/b@1.0.0))`.
         None => {
-            let nested = spec.matches('/').count() > 1 && !spec.contains('@');
+            let nested = spec.matches('/').count() > 1 && !spec.contains('(');
             !spec.contains('#') && (nested || is_tarball_name(spec))
         }
     }
@@ -247,6 +247,7 @@ mod tests {
             "lib-1.0.0.TAR.GZ",
             "vendor/deep/lib.tar",
             "vendor/deep/lib",
+            "vendor/@acme/lib",
         ] {
             assert!(is_path_spec(path), "{path}");
         }

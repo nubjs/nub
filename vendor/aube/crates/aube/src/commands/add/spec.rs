@@ -92,14 +92,15 @@ pub(super) fn parse_pkg_spec(spec: &str) -> miette::Result<ParsedPkgSpec> {
             return parse_local_pkg_spec(rest, Some(alias.to_string()));
         }
     }
-    // Local path specs use the same skip-packument routing.
-    if is_local_path_spec(spec) {
-        return parse_local_pkg_spec(spec, None);
-    }
+    // Local path specs use the same skip-packument routing. The alias goes
+    // first: all of `lib@vendor/deep/lib` has a path's shape too.
     if let Some((alias, rest)) = split_local_alias(spec)
         && is_local_path_spec(rest)
     {
         return parse_local_pkg_spec(rest, Some(alias.to_string()));
+    }
+    if is_local_path_spec(spec) {
+        return parse_local_pkg_spec(spec, None);
     }
 
     // Handle full alias form: alias@jsr:@scope/name[@range]
@@ -223,14 +224,15 @@ fn split_local_alias(spec: &str) -> Option<(&str, &str)> {
 /// where `name` is a plain (non-scoped, non-protocol) npm-style id.
 /// Scoped aliases (`@scope/alias@<spec>`) are caught by
 /// [`split_scoped_alias`] one branch up; the leading `@` is rejected
-/// here via the `at == 0` guard.
+/// here via the `at == 0` guard, and a path's own `@` (`vendor/@acme/lib`)
+/// by the slash before it.
 fn split_protocol_alias(spec: &str) -> Option<(&str, &str)> {
     let at = spec.find('@')?;
     if at == 0 {
         return None;
     }
     let alias = &spec[..at];
-    if alias.contains(':') {
+    if alias.contains([':', '/', '\\']) {
         return None;
     }
     Some((alias, &spec[at + 1..]))
@@ -779,6 +781,30 @@ mod tests {
             let s = parse_pkg_spec(input).unwrap();
             let local = s.local_spec.expect("relative path should detect as local");
             assert_eq!(local, format!("link:{input}"));
+        }
+    }
+
+    /// npm and pnpm take the text before an `@` for a name unless it has a slash.
+    #[test]
+    fn a_path_is_told_from_an_alias_by_the_slash_before_its_at() {
+        for (input, alias, local) in [
+            ("vendor/@acme/lib", None, "link:vendor/@acme/lib"),
+            ("lib@vendor/@acme/lib", Some("lib"), "link:vendor/@acme/lib"),
+            ("lib@vendor/deep/lib", Some("lib"), "link:vendor/deep/lib"),
+            (
+                "lib@vendor/deep/lib.tgz",
+                Some("lib"),
+                "file:vendor/deep/lib.tgz",
+            ),
+            (
+                "@my/lib@vendor/deep/lib",
+                Some("@my/lib"),
+                "link:vendor/deep/lib",
+            ),
+        ] {
+            let s = parse_pkg_spec(input).unwrap();
+            assert_eq!(s.alias.as_deref(), alias, "{input}");
+            assert_eq!(s.local_spec.as_deref(), Some(local), "{input}");
         }
     }
 
