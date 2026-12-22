@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::env::{bun_env_entries_from, bun_env_entries_from_std, npm_config_env_entries_from};
@@ -193,12 +194,9 @@ impl NpmConfig {
 /// in a committed `.npmrc`, `${VAR}` is not expanded, so a request to such a
 /// registry fails instead of going to another one.
 fn workspace_yaml_entries(project_dir: &Path) -> Vec<(String, String)> {
-    let root = aube_manifest::workspace::find_workspace_yaml_root(project_dir);
-    let raw = aube_manifest::workspace::load_raw(root.as_deref().unwrap_or(project_dir))
-        .unwrap_or_default();
-    let mut entries = Vec::new();
+    let raw = workspace_yaml_at_root(project_dir);
+    let mut entries = yaml_registries(&raw);
     for key in [
-        "registry",
         "httpsProxy",
         "httpProxy",
         "proxy",
@@ -209,10 +207,6 @@ fn workspace_yaml_entries(project_dir: &Path) -> Vec<(String, String)> {
         "maxSockets",
         "maxsockets",
     ] {
-        // pnpm 10 takes the default registry from `registries` alone.
-        if key == "registry" && !aube_util::engine_context().npmrc_settings_allowlist {
-            continue;
-        }
         let value = match raw.get(key) {
             Some(yaml_serde::Value::String(value)) => value.clone(),
             Some(yaml_serde::Value::Number(value)) => value.to_string(),
@@ -225,6 +219,28 @@ fn workspace_yaml_entries(project_dir: &Path) -> Vec<(String, String)> {
             key
         };
         entries.push((key.to_string(), value));
+    }
+    entries
+}
+
+/// The registries the workspace yaml gives the project at `project_dir`, under
+/// the `.npmrc` keys that name them: `registry` and `@scope:registry`.
+pub fn workspace_yaml_registries(project_dir: &Path) -> Vec<(String, String)> {
+    yaml_registries(&workspace_yaml_at_root(project_dir))
+}
+
+fn workspace_yaml_at_root(project_dir: &Path) -> BTreeMap<String, yaml_serde::Value> {
+    let root = aube_manifest::workspace::find_workspace_yaml_root(project_dir);
+    aube_manifest::workspace::load_raw(root.as_deref().unwrap_or(project_dir)).unwrap_or_default()
+}
+
+fn yaml_registries(raw: &BTreeMap<String, yaml_serde::Value>) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    // pnpm 10 takes the default registry from `registries` alone.
+    if aube_util::engine_context().npmrc_settings_allowlist
+        && let Some(url) = raw.get("registry").and_then(|url| url.as_str())
+    {
+        entries.push(("registry".to_string(), url.to_string()));
     }
     // `<scope>: <url>`, or pnpm 12's `<url>: { scopes: [<scope>] }`.
     if let Some(yaml_serde::Value::Mapping(registries)) = raw.get("registries") {
