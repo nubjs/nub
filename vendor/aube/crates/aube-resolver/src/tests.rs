@@ -4753,6 +4753,43 @@ fn apply_dedupe_peers_to_key_strips_names_in_suffix() {
     );
 }
 
+// Projects that each have a lockfile are resolved alone, and two of them can bind
+// different peers of one version. The collision check must see both variants.
+#[test]
+fn dedupe_peers_tells_the_variants_of_separate_projects_apart() {
+    let peers = [("foo", "^1"), ("bar", "^1")];
+    let packages = [
+        mk_locked("consumer", "1.0.0", &[], &peers),
+        mk_locked("foo", "1.0.0", &[], &[]),
+        mk_locked("bar", "1.0.0", &[], &[]),
+    ];
+    let project = |peer: &str| {
+        let deps = ["consumer", peer].map(|name| DirectDep {
+            name: name.to_string(),
+            dep_path: format!("{name}@1.0.0"),
+            dep_type: DepType::Production,
+            specifier: Some("^1".to_string()),
+        });
+        (peer.to_string(), deps.to_vec())
+    };
+    let graph = LockfileGraph {
+        importers: [project("foo"), project("bar")].into(),
+        packages: packages.map(|it| (it.dep_path.clone(), it)).into(),
+        ..Default::default()
+    };
+    let options = PeerContextOptions {
+        dedupe_peers: true,
+        lockfile_per_project: true,
+        ..PeerContextOptions::default()
+    };
+    let out = apply_peer_contexts(graph, &options).expect("test graph should converge");
+    for peer in ["foo", "bar"] {
+        let consumer = &out.packages[&out.importers[peer][0].dep_path];
+        let bound: Vec<_> = consumer.dependencies.keys().collect();
+        assert_eq!(bound, [peer], "project {peer}: {}", consumer.dep_path);
+    }
+}
+
 // Regression: two peer-variant keys that differ only in which peer
 // NAME they declared (but whose peer versions coincide) must not
 // silently collapse into each other when `dedupe_peers=true`.

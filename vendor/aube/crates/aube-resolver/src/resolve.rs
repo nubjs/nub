@@ -256,6 +256,7 @@ impl Resolver {
             resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
             peers_suffix_max_length: self.peers_suffix_max_length,
             hoisting: self.peer_hoisting,
+            lockfile_per_project: self.lockfile_per_project,
         };
 
         // Second pass: temporarily hoist every auto-installed peer to its
@@ -268,7 +269,7 @@ impl Resolver {
         // level of `node_modules/`. Skipped entirely when the setting is
         // off — matches pnpm, which leaves the importer's `dependencies`
         // untouched in that mode.
-        let (hoisted, auto_installed_peers) = if self.auto_install_peers {
+        let (hoisted, mut auto_installed_peers) = if self.auto_install_peers {
             hoist_auto_installed_peers(canonical, &peer_options)
         } else {
             (canonical, crate::AutoInstalledPeers::new())
@@ -286,37 +287,20 @@ impl Resolver {
                 link_workspace_members(graph, importer_member_links);
             },
         );
-        let resolve_peers = |mut graph: LockfileGraph| -> Result<_, Error> {
-            let mut auto_installed = auto_installed_peers.clone();
-            // Gated as pnpm gates it (`hoistPeers`): either setting asks for it.
-            if self.auto_install_peers || self.dedupe_peer_dependents {
-                graph = crate::hoist_missing_peers(
-                    graph,
-                    &mut auto_installed,
-                    &peer_options,
-                    self.auto_install_peers,
-                );
-            }
-            let member_links = link_workspace_members(&mut graph, importer_member_links);
-            let mut graph = apply_peer_contexts(graph, &peer_options)?;
-            crate::remove_auto_installed_peers(&mut graph, &auto_installed);
-            Ok((graph, member_links))
-        };
-        let (mut contextualized, member_links) = if self.lockfile_per_project {
-            let mut hoisted = hoisted;
-            let projects = crate::peer_context::split_by_importer(&hoisted);
-            hoisted.packages.clear();
-            let mut member_links = BTreeMap::new();
-            for project in projects {
-                let (graph, links) = resolve_peers(project)?;
-                hoisted.importers.extend(graph.importers);
-                hoisted.packages.extend(graph.packages);
-                member_links.extend(links);
-            }
-            (hoisted, member_links)
+        // Gated as pnpm gates it (`hoistPeers`): either setting asks for it.
+        let mut hoisted = if self.auto_install_peers || self.dedupe_peer_dependents {
+            crate::hoist_missing_peers(
+                hoisted,
+                &mut auto_installed_peers,
+                &peer_options,
+                self.auto_install_peers,
+            )
         } else {
-            resolve_peers(hoisted)?
+            hoisted
         };
+        let member_links = link_workspace_members(&mut hoisted, importer_member_links);
+        let mut contextualized = apply_peer_contexts(hoisted, &peer_options)?;
+        crate::remove_auto_installed_peers(&mut contextualized, &auto_installed_peers);
         crate::peer_context::bind_database_peers(&mut contextualized, &database_peers);
         // After the repairs, which may be all that still reaches a linked member.
         unlink_workspace_members(&mut contextualized, &member_links);
