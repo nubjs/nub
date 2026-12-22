@@ -542,6 +542,88 @@ fn read_git_package_manifest(
     })
 }
 
+/// The commit for a `#semver:<range>` git spec, as pnpm's git resolver picks
+/// it: the highest `refs/tags/[v]X.Y.Z[-pre|+build]` tag that satisfies the
+/// range (both read loosely, prereleases only when the range names one), and
+/// for an annotated tag the commit its `^{}` line points at. `refs` is
+/// `git ls-remote` output.
+fn pick_semver_tag(refs: &str, range: &str) -> Result<String, String> {
+    let parsed = aube_semver::Range::parse_loose(range)
+        .ok_or_else(|| format!("invalid semver range `{range}` in git spec"))?;
+    let mut tags: Vec<(&str, Option<&str>, Option<&str>)> = Vec::new();
+    for line in refs.lines() {
+        let Some((sha, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(tag) = name.trim().strip_prefix("refs/tags/") else {
+            continue;
+        };
+        let (tag, peeled) = match tag.strip_suffix("^{}") {
+            Some(tag) => (tag, true),
+            None => (tag, false),
+        };
+        if !is_version_tag(tag) {
+            continue;
+        }
+        let entry = match tags.iter().position(|(t, _, _)| *t == tag) {
+            Some(i) => &mut tags[i],
+            None => {
+                tags.push((tag, None, None));
+                tags.last_mut().expect("just pushed")
+            }
+        };
+        let sha = sha.trim();
+        if peeled {
+            entry.2 = Some(sha)
+        } else {
+            entry.1 = Some(sha)
+        }
+    }
+    let mut best: Option<(aube_semver::Version, &str)> = None;
+    for (tag, _, _) in &tags {
+        let Some(version) = aube_semver::Version::parse_loose(tag) else {
+            continue;
+        };
+        if parsed.satisfies(&version) && best.as_ref().is_none_or(|(b, _)| version > *b) {
+            best = Some((version, tag));
+        }
+    }
+    let Some((_, tag)) = best else {
+        let available: Vec<&str> = tags.iter().map(|(t, _, _)| *t).collect();
+        return Err(format!(
+            "no tag satisfies semver:{range}; available versions are: {}",
+            available.join(", ")
+        ));
+    };
+    let (_, direct, peeled) = tags
+        .iter()
+        .find(|(t, _, _)| *t == tag)
+        .expect("picked from tags");
+    Ok(peeled
+        .or(*direct)
+        .expect("a listed tag has a sha")
+        .to_string())
+}
+
+/// pnpm's tag filter, `/^v?\d+\.\d+\.\d+(?:[-+].+)?$/`.
+fn is_version_tag(tag: &str) -> bool {
+    let rest = tag.strip_prefix('v').unwrap_or(tag);
+    let mut parts = rest.splitn(3, '.');
+    let (Some(major), Some(minor), Some(tail)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let patch_len = tail.bytes().take_while(u8::is_ascii_digit).count();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(major)
+        && digits(minor)
+        && patch_len > 0
+        && match tail.as_bytes().get(patch_len) {
+            None => true,
+            Some(b'-' | b'+') => tail.len() > patch_len + 1,
+            Some(_) => false,
+        }
+}
+
 /// Turn a raw `GitSource` (committish parsed from the user's
 /// specifier, empty `resolved`) into a fully-resolved one by either
 /// fetching a hosted-tarball over HTTPS (github / gitlab / bitbucket
@@ -584,6 +666,19 @@ pub(crate) async fn resolve_git_source(
     let committish_for_ref = committish.clone();
     let name_for_ref = name.to_string();
     let resolved_sha = tokio::task::spawn_blocking(move || -> Result<String, Error> {
+        if let Some(range) = committish_for_ref
+            .as_deref()
+            .and_then(|c| c.strip_prefix("semver:"))
+        {
+            let (url, refs) = aube_store::git_ls_first_remote(&remotes_for_ref)
+                .map_err(|e| Error::Registry(name_for_ref.clone(), e.to_string()))?;
+            return pick_semver_tag(&refs, range).map_err(|e| {
+                Error::Registry(
+                    name_for_ref.clone(),
+                    format!("{e} in {}", aube_util::url::redact_url(url)),
+                )
+            });
+        }
         let seed = aube_store::git_resolve_ref(&remotes_for_ref, committish_for_ref.as_deref())
             .map_err(|e| Error::Registry(name_for_ref.clone(), e.to_string()))?;
         // Only full SHAs survive — abbreviated user-written prefixes
@@ -1325,5 +1420,46 @@ mod git_package_manifest_tests {
                 .contains("stat git package root in clone at /packages/missing"),
             "{err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod semver_tag_tests {
+    use super::*;
+
+    const REFS: &str = "\
+1111111111111111111111111111111111111111\tHEAD
+1111111111111111111111111111111111111111\trefs/heads/main
+2222222222222222222222222222222222222222\trefs/tags/1.9.0
+3333333333333333333333333333333333333333\trefs/tags/v2.0.0
+4444444444444444444444444444444444444444\trefs/tags/v2.1.0
+5555555555555555555555555555555555555555\trefs/tags/v2.1.0^{}
+6666666666666666666666666666666666666666\trefs/tags/v2.2.0-beta.1
+7777777777777777777777777777777777777777\trefs/tags/v3.0.0
+8888888888888888888888888888888888888888\trefs/tags/release-2.9
+";
+
+    #[test]
+    fn picks_the_highest_satisfying_tag_and_its_peeled_commit() {
+        // v2.1.0 is annotated: the commit is its `^{}` line, not the tag object.
+        assert_eq!(pick_semver_tag(REFS, "^2.0.0").unwrap(), "5".repeat(40));
+        assert_eq!(pick_semver_tag(REFS, "~2.0.0").unwrap(), "3".repeat(40));
+        assert_eq!(pick_semver_tag(REFS, "1.x").unwrap(), "2".repeat(40));
+        // A prerelease only when the range names one on the same tuple.
+        assert_eq!(
+            pick_semver_tag(REFS, "^2.2.0-beta.0").unwrap(),
+            "6".repeat(40)
+        );
+    }
+
+    #[test]
+    fn reports_the_tags_it_could_choose_from() {
+        let err = pick_semver_tag(REFS, "^4.0.0").unwrap_err();
+        assert!(err.contains("semver:^4.0.0"), "{err}");
+        assert!(
+            err.contains("1.9.0, v2.0.0, v2.1.0, v2.2.0-beta.1, v3.0.0"),
+            "{err}"
+        );
+        assert!(!err.contains("release-2.9"), "{err}");
     }
 }
