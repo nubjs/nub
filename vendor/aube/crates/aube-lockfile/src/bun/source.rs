@@ -173,17 +173,18 @@ pub(super) fn rebase_member_tarball(
     key: &str,
     local: LocalSource,
     workspaces: &BTreeMap<String, RawBunWorkspace>,
-    workspace_scopes: &[(&str, &str)],
+    workspace_scopes: &BTreeMap<String, &str>,
 ) -> LocalSource {
     let LocalSource::Tarball(path) = &local else {
         return local;
     };
     let member = workspace_scopes
         .iter()
-        .find(|(name, _)| {
-            key.strip_prefix(*name)
+        .filter(|(scope, _)| {
+            key.strip_prefix(scope.as_str())
                 .is_some_and(|suffix| suffix.starts_with('/'))
         })
+        .max_by_key(|(scope, _)| scope.len())
         .map(|(_, ws_path)| *ws_path)
         .or_else(|| hoisted_tarball_member(key, path, workspaces));
     match member {
@@ -313,41 +314,6 @@ pub(super) fn resolve_nested_bun(
             base.clear();
         }
     }
-}
-
-/// Resolve a direct dep of a workspace importer at path `ws_path`
-/// (e.g. `""` for root, `"packages/app"` for a nested workspace) to
-/// its `key_info` key. Checks the workspace-scoped override
-/// (`<workspace_name>/<dep_name>`), the path-scoped override
-/// (`<ws_path>/<dep_name>`), then the hoisted bare key
-/// (`<dep_name>`). Intentionally does *not* walk intermediate
-/// ancestors like `packages/<dep_name>` — those are
-/// package-nesting keys that belong to `resolve_nested_bun`, and
-/// partial matches there could spuriously resolve to a literal npm
-/// package named `packages` that happened to carry its own nested
-/// entry.
-pub(super) fn resolve_workspace_dep(
-    ws_path: &str,
-    ws_name: Option<&str>,
-    dep_name: &str,
-    contains: impl Fn(&str) -> bool,
-) -> Option<String> {
-    if let Some(ws_name) = ws_name {
-        let ws_specific = format!("{ws_name}/{dep_name}");
-        if contains(&ws_specific) {
-            return Some(ws_specific);
-        }
-    }
-    if !ws_path.is_empty() {
-        let ws_specific = format!("{ws_path}/{dep_name}");
-        if contains(&ws_specific) {
-            return Some(ws_specific);
-        }
-    }
-    if contains(dep_name) {
-        return Some(dep_name.to_string());
-    }
-    None
 }
 
 /// Split a bun ident like `foo@1.2.3` or `@scope/pkg@1.2.3` into `(name, version)`.

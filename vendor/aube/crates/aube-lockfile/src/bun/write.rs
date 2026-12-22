@@ -1,5 +1,6 @@
-use crate::{DirectDep, Error, LocalSource, LockedPackage, LockfileGraph};
-use aube_util::path::normalize_lexical;
+use super::projects::{self, Projects};
+use crate::{Error, LocalSource, LockedPackage, LockfileGraph};
+use aube_util::path::{normalize_dep_path, normalize_lexical};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -13,11 +14,8 @@ use std::path::Path;
 ///
 /// Non-root workspace importers are emitted under their relative
 /// project paths (e.g. `packages/app`) by reading each
-/// `{importer}/package.json` from disk. The `packages` section is
-/// built from the union of every importer's direct deps so workspace-
-/// only transitive deps still get keyed into the hoist tree; workspace
-/// packages themselves (identified by a `LocalSource::Link`) are
-/// filtered out because bun tracks them separately in `workspaces`.
+/// `{importer}/package.json` from disk, and take part in the hoisting
+/// as packages the root depends on ([`Projects`]).
 ///
 /// Lossy areas (same family as the npm writer):
 ///   - `resolved` is written as an empty string — we don't persist
@@ -32,9 +30,8 @@ pub fn write(
 ) -> Result<(), Error> {
     use serde_json::{Value, json};
 
-    // Canonicalize to one entry per (name, version). Skip workspace
-    // packages (LocalSource::Link) — bun tracks those via the
-    // `workspaces` map, not as top-level `packages` entries.
+    // Canonicalize to one entry per (name, version). Skip links: a
+    // project's place in the tree is a node of its own, below.
     let mut canonical: BTreeMap<String, &LockedPackage> = BTreeMap::new();
     for pkg in graph.packages.values() {
         if matches!(pkg.local_source, Some(LocalSource::Link(_))) {
@@ -53,58 +50,13 @@ pub fn write(
             .or_insert(pkg);
     }
 
-    // Build the hoist tree from every importer's direct deps (not just
-    // the root's), so transitive deps declared only by a non-root
-    // workspace still appear in the `packages` section. Skip
-    // workspace-link deps for the same reason as the canonical filter.
-    //
-    // Dedupe by package name so duplicate direct deps across
-    // workspaces don't confuse `build_hoist_tree` — its root-seeding
-    // loop silently drops any queue entry whose segs already exist in
-    // `placed`, which would mean the second workspace's transitive
-    // deps never get walked. `graph.importers` is a BTreeMap, so `.`
-    // iterates first and wins conflicts. When two workspaces declare
-    // the same dep at different versions we still collapse to a
-    // single top-level entry (the first-seen version); a proper fix
-    // would emit `<workspace>/<dep>` nested entries per-workspace,
-    // which is out of scope here.
-    let mut all_roots: Vec<DirectDep> = Vec::new();
-    let mut seen_names: BTreeSet<String> = BTreeSet::new();
-    for deps in graph.importers.values() {
-        for d in deps {
-            if matches!(
-                graph
-                    .packages
-                    .get(&d.dep_path)
-                    .and_then(|p| p.local_source.as_ref()),
-                Some(LocalSource::Link(_))
-            ) {
-                continue;
-            }
-            if !seen_names.insert(d.name.clone()) {
-                continue;
-            }
-            all_roots.push(d.clone());
-        }
+    let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let workspace_manifests = projects::read_manifests(graph, project_dir);
+    let (projects, all_roots) = Projects::new(graph, manifest, &workspace_manifests);
+    for (key, project) in projects.nodes() {
+        canonical.insert(key.clone(), project);
     }
     let tree = crate::npm::build_hoist_tree(&canonical, &all_roots, None);
-
-    // Non-root workspaces are read fresh from disk because the caller
-    // doesn't thread them through — the root manifest is the only one
-    // that might carry unsaved edits (from `aube add` / `remove`).
-    // Silently falling back to an empty manifest when a read fails
-    // keeps the writer best-effort: a missing workspace package.json
-    // is odd but not fatal.
-    let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut workspace_manifests: BTreeMap<String, aube_manifest::PackageJson> = BTreeMap::new();
-    for importer_path in graph.importers.keys() {
-        if importer_path == "." {
-            continue;
-        }
-        let pj_path = project_dir.join(importer_path).join("package.json");
-        let pj = aube_manifest::PackageJson::from_path(&pj_path).unwrap_or_default();
-        workspace_manifests.insert(importer_path.clone(), pj);
-    }
 
     // Build the `workspaces[path]` object for each importer.
     //
@@ -207,17 +159,23 @@ pub fn write(
         ));
     }
 
-    let mut package_entries: Vec<(String, Value)> = Vec::new();
+    let mut package_entries: Vec<(Vec<String>, Value)> = Vec::new();
     for (segs, canonical_key) in &tree {
         let Some(pkg) = canonical.get(canonical_key).copied() else {
             continue;
         };
-
-        // Bun's key form: `foo` (hoisted) or `parent/foo` (nested).
-        // Scoped names like `@scope/name` already carry their own
-        // internal `/` and are joined wholesale — bun's parser
-        // recognizes `@`-prefixed segments as a single unit.
-        let bun_key = segs.join("/");
+        if let Some(LocalSource::Link(_)) = pkg.local_source {
+            // A project's dependencies are under `workspaces`, and it has no
+            // entry of its own where another package has its name.
+            if let Some(project) = projects.by_key(canonical_key)
+                && let Some(name) = project.name
+                && (segs.len() > 1 || !segs[0].starts_with("./"))
+            {
+                let ident = format!("{name}@workspace:{}", project.path);
+                package_entries.push((segs.clone(), json!([ident])));
+            }
+            continue;
+        }
 
         // Metadata object: transitive deps keyed by name → declared
         // range (e.g. `"^4.1.0"`). Fall back to the resolved pin when
@@ -466,6 +424,7 @@ pub fn write(
         } else if let Some(local @ (LocalSource::Directory(_) | LocalSource::Tarball(_))) =
             pkg.local_source.as_ref()
         {
+            let workspace_manifests = projects.declaring(segs);
             // bun's local tuple has no registry slot, and a registry-shaped
             // entry sends bun to the registry for a package that is not there.
             let tail = bun_local_ident_tail(pkg, local, manifest, &workspace_manifests);
@@ -496,15 +455,11 @@ pub fn write(
                 Value::String(integrity),
             ])
         };
-        package_entries.push((bun_key, entry));
+        package_entries.push((segs.clone(), entry));
     }
 
-    // Workspace packages live as `[name@workspace:path]` entries
-    // alongside the registry packages — bun's `bun install
-    // --frozen-lockfile` walks them out of `packages:` to wire up
-    // workspace deps without re-reading every workspace package.json.
-    // Dropping them on rewrite produces a lockfile that errors
-    // "Cannot find package" on subsequent installs.
+    // A link to a directory that is no project of the workspace, or to the
+    // root, lives as a `[name@workspace:path]` entry alongside the rest.
     //
     // Tuple shape: `[ident]` when the workspace declares no deps,
     // `[ident, { meta }]` when it does. No empty-string slot, no
@@ -523,9 +478,12 @@ pub fn write(
         .collect();
     let mut emitted_workspace_keys: BTreeSet<String> = BTreeSet::new();
     for pkg in graph.packages.values() {
-        let Some(LocalSource::Link(rel_path)) = pkg.local_source.as_ref() else {
+        let Some(link @ LocalSource::Link(rel_path)) = pkg.local_source.as_ref() else {
             continue;
         };
+        if workspace_manifests.contains_key(&normalize_dep_path(&link.path_posix())) {
+            continue;
+        }
         let key = pkg.alias_of.as_deref().unwrap_or(&pkg.name).to_string();
         if !emitted_workspace_keys.insert(key.clone()) {
             continue;
@@ -592,9 +550,22 @@ pub fn write(
             }
             Value::Array(vec![Value::String(ident), Value::Object(meta)])
         };
-        package_entries.push((key, entry));
+        package_entries.push((vec![key], entry));
     }
-    package_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    // bun writes a `node_modules` at a time: the root's, then those a level
+    // down in the order of their paths, and so on.
+    package_entries.sort_by_cached_key(|(segs, _)| {
+        let (name, parent) = segs.split_last().expect("an entry has a name");
+        (segs.len(), parent.join("/"), name.clone())
+    });
+    // Bun's key form: `foo` (hoisted) or `parent/foo` (nested). Scoped names
+    // like `@scope/name` already carry their own internal `/` and are joined
+    // wholesale — bun's parser recognizes `@`-prefixed segments as a single
+    // unit.
+    let package_entries: Vec<(String, Value)> = package_entries
+        .into_iter()
+        .map(|(segs, entry)| (segs.join("/"), entry))
+        .collect();
 
     // Echo back the parsed `configVersion` (default 1 for older v1.1
     // lockfiles that predate the field) so a bun-bumped value round-
@@ -914,7 +885,7 @@ fn bun_local_ident_tail(
     pkg: &LockedPackage,
     local: &LocalSource,
     manifest: &aube_manifest::PackageJson,
-    workspace_manifests: &BTreeMap<String, aube_manifest::PackageJson>,
+    workspace_manifests: &[(&str, &aube_manifest::PackageJson)],
 ) -> String {
     if pkg.version.starts_with("file:")
         || LocalSource::path_looks_like_tarball(Path::new(&pkg.version))
@@ -926,7 +897,7 @@ fn bun_local_ident_tail(
     }
     let target = local.path().map(normalize_lexical);
     std::iter::once((".", manifest))
-        .chain(workspace_manifests.iter().map(|(p, m)| (p.as_str(), m)))
+        .chain(workspace_manifests.iter().copied())
         .find_map(|(importer, m)| {
             let spec = [
                 &m.dependencies,

@@ -1,0 +1,12 @@
+{
+  "name": "conversion-workspace-versions",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Three projects that each want another major of semver, and two that disagree on ms with no version at the root. Every project must load its own from the lockfile nub wrote.",
+  "workspaces": [
+    "packages/*"
+  ],
+  "dependencies": {
+    "semver": "^7.5.0"
+  }
+}
