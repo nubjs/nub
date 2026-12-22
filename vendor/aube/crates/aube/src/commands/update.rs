@@ -1447,7 +1447,7 @@ fn select_global_updates(
 /// Directories rather than importer paths because the caller has to
 /// express them relative to whichever project root its resolve runs
 /// in, which this function cannot know.
-fn workspace_members(
+pub(super) fn workspace_members(
     cwd: &std::path::Path,
 ) -> miette::Result<(
     HashMap<String, String>,
