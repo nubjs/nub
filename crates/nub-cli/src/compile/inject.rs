@@ -812,6 +812,7 @@ mod tests {
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "aa".into(),
+            app_dirs: Vec::new(),
             minify: true,
             install_message: None,
             node_flags: Vec::new(),

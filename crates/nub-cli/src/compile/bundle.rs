@@ -70,6 +70,7 @@ use string_wizard::{Hires, MagicString, SourceMapOptions};
 use super::names::{ReservedNames, generated_base};
 use super::program_path::{ProgramPath, Role, Roles};
 use super::{loaders, metafile, native, native_layout};
+use nub_core::compile::{NameRules, is_safe_relative_name_for};
 
 /// Where the source map goes. `Linked` and `External` both emit a real `.map`;
 /// they differ only in whether the bundle references it — which for a compiled
@@ -230,6 +231,9 @@ pub struct BundleResult {
     pub dynamic_import_sites: usize,
     /// Owning package identities plus `.node` names, for the compile summary.
     pub native_addons: Vec<String>,
+    /// The anchor-relative directory of each module whose text was pointed at its
+    /// own, all of which the extracted app has to have. See [`ModuleMirror`].
+    pub module_dirs: BTreeSet<String>,
     /// Static `--external` imports with the authored importer retained for a
     /// compiled artifact's runtime hook. Empty for the generic build path.
     pub external_imports: Vec<ExternalImport>,
@@ -272,7 +276,7 @@ pub struct ExternalImport {
 
 #[cfg(test)]
 pub fn bundle(entry_abs: &Path, opts: &BundleOptions) -> Result<BundleResult> {
-    bundle_inner(entry_abs, opts, None, &BTreeMap::new())
+    bundle_inner(entry_abs, opts, None, &BTreeMap::new(), false)
 }
 
 /// Compile's artifact hook needs the original importer, whereas `nub build`
@@ -282,7 +286,7 @@ pub fn bundle_for_compile(
     opts: &BundleOptions,
     launch_root: &Path,
 ) -> Result<BundleResult> {
-    bundle_inner(entry_abs, opts, Some(launch_root), &BTreeMap::new())
+    bundle_inner(entry_abs, opts, Some(launch_root), &BTreeMap::new(), false)
 }
 
 /// The preamble-only chunk a worker started on anything but a traced entry
@@ -331,7 +335,7 @@ pub fn bundle_worker_scope(opts: &BundleOptions) -> Result<Vec<u8>> {
         target_node: opts.target_node,
         eager_startup: opts.eager_startup,
     };
-    let built = bundle_inner(&entry, &scope, Some(dir.path()), &BTreeMap::new())
+    let built = bundle_inner(&entry, &scope, Some(dir.path()), &BTreeMap::new(), false)
         .context("bundling the worker scope")?;
     match built.files.as_slice() {
         [chunk] if chunk.name == WORKER_SCOPE_CHUNK && built.assets.is_empty() => {
@@ -386,6 +390,7 @@ fn bundle_inner(
     opts: &BundleOptions,
     launch_root: Option<&Path>,
     own_installs: &BTreeMap<PathBuf, String>,
+    ships_files: bool,
 ) -> Result<BundleResult> {
     let cwd = entry_abs
         .parent()
@@ -578,6 +583,9 @@ fn bundle_inner(
                 prelude.private_importers(),
             ))
         });
+    let mirror = opts
+        .module_mirror
+        .for_run(&prelude.runtime_dir, ships_files);
     // `CjsPathGlobals` runs LAST among the transforms that rewrite user source, so the
     // scanners ahead of it see the module as its author wrote it. `NativeAddons` is
     // pushed after it but cannot disturb that: its transform is gated on the source
@@ -616,7 +624,7 @@ fn bundle_inner(
         }) as SharedPluginable,
         Arc::clone(&prelude) as SharedPluginable,
         Arc::new(CjsPathGlobals {
-            mirror: opts.module_mirror.clone(),
+            mirror: mirror.clone(),
             tsconfig: opts.tsconfig.clone(),
         }) as SharedPluginable,
         Arc::new(ReservedNames) as SharedPluginable,
@@ -686,7 +694,7 @@ fn bundle_inner(
         if !moved.is_empty() {
             let mut own_installs = own_installs.clone();
             own_installs.extend(moved);
-            return bundle_inner(entry_abs, opts, launch_root, &own_installs);
+            return bundle_inner(entry_abs, opts, launch_root, &own_installs, ships_files);
         }
     }
 
@@ -733,19 +741,18 @@ fn bundle_inner(
         uses_plug_n_play(entry_abs),
         nothing_installed(entry_abs),
     )?;
-    let dynamic_import_sites = if !opts.allow_dynamic_import.is_empty() {
-        // Every `import()` shape is excused by the flag and served by the same
-        // runtime hook, so all are counted — omitting the variable-held one would
-        // ship an artifact whose hook the build decided it did not need.
-        let deferred: Vec<&DynamicSite> = sites
+    // Every `import()` shape is excused by the flag and served by the same runtime
+    // hook, so all are counted — omitting the variable-held one would ship an
+    // artifact whose hook the build decided it did not need.
+    let deferred: Vec<&DynamicSite> = if opts.allow_dynamic_import.is_empty() {
+        Vec::new()
+    } else {
+        sites
             .iter()
             .filter(|s| s.kind != SiteKind::Indirect)
-            .collect();
-        warn_deferred_imports(&deferred);
-        deferred.len()
-    } else {
-        0
+            .collect()
     };
+    let dynamic_import_sites = deferred.len();
 
     let mut entry = None;
     let mut files = Vec::new();
@@ -864,12 +871,34 @@ fn bundle_inner(
             opts.keep_names,
         )?
     } else {
-        native::PlannedNative {
-            files: Vec::new(),
-            summaries: Vec::new(),
-            placed: Vec::new(),
-        }
+        native::PlannedNative::none()
     };
+    // While `files` is chunks-only, because reachability is a property of CODE and a
+    // source map is debug metadata. Scanning maps as well happens to give the same
+    // answer today — measured, on every `--sourcemap` mode — but only because a
+    // shaken-out module leaves nothing behind for its map to describe. That is a
+    // coincidence of Rolldown's map generation, not a rule, so the narrower input is
+    // the one worth depending on.
+    retain_referenced(&files, &mut assets);
+
+    // Whether a module's own directory exists depends on whether anything ships
+    // beside the chunks, and that is settled only here, after the modules were
+    // written. So the bundle runs again when one of them asked for its directory.
+    // Nothing above has reported to the user yet.
+    let module_dirs = mirror.claimed();
+    let ships = !assets.is_empty() || !planned_native.files.is_empty();
+    if ships && !mirror.ships_files && !module_dirs.is_empty() {
+        return bundle_inner(entry_abs, opts, launch_root, own_installs, true);
+    }
+    let module_dirs = if mirror.ships_files {
+        module_dirs
+    } else {
+        BTreeSet::new()
+    };
+    if !deferred.is_empty() {
+        warn_deferred_imports(&deferred);
+    }
+    planned_native.warn_dropped();
     let native_files = planned_native.files;
     let native_addons = planned_native.summaries;
     let shipped_sources = launch_root
@@ -895,13 +924,6 @@ fn bundle_inner(
             SourceType::mjs(),
         )
     }))?;
-    // Also while it is chunks-only, because reachability is a property of CODE
-    // and a source map is debug metadata. Scanning maps as well happens to give
-    // the same answer today — measured, on every `--sourcemap` mode — but only
-    // because a shaken-out module leaves nothing behind for its map to describe.
-    // That is a coincidence of Rolldown's map generation, not a rule, so the
-    // narrower input is the one worth depending on.
-    retain_referenced(&files, &mut assets);
 
     // A referenced map has to travel with the chunk that names it; an external
     // one must NOT, or `--sourcemap=external` would ship the sources it exists
@@ -957,6 +979,7 @@ fn bundle_inner(
         native_files,
         dynamic_import_sites,
         native_addons,
+        module_dirs,
         external_imports,
         shipped_sources,
         worker_roots: new_urls.worker_roots(),
@@ -1129,32 +1152,63 @@ struct CjsPathGlobals {
 pub struct ModuleMirror {
     pub anchor: PathBuf,
     pub entry_dir: PathBuf,
-    /// Anchor-relative, `/`-separated directories the payload ACTUALLY creates,
-    /// with every ancestor. Membership is what makes an offset safe to emit.
+    /// Whether the payload ships files beside the chunks, so that a directory of
+    /// the app dir is a real place. While it ships none nothing is offset: the
+    /// program can then run without being extracted, and has no directories at all.
     ///
-    /// The launcher creates a directory only as the parent of a file it writes, so
-    /// a source directory holding nothing but code — `src/`, in a project with no
-    /// assets under it — has no counterpart in the extracted app dir at all.
-    /// Offsetting into one would hand `__dirname` a path that does not exist and
-    /// turn `readdirSync(__dirname)` or a scratch write beside it from working code
-    /// into `ENOENT`. That is the same objection this already applies to
-    /// `node_modules`, and it applies here for the same reason.
-    pub materialized: BTreeSet<String>,
+    /// `--include` settles this before bundling. A file the bundler collects itself
+    /// settles it afterwards, and [`bundle_inner`] then runs again with it set.
+    pub ships_files: bool,
+    /// What the target allows in a directory name. A module under one it refuses
+    /// (`aux/` on Windows) keeps the chunk's directory, since its own cannot exist.
+    pub rules: Option<NameRules>,
+    /// Nub's own runtime modules, which are not part of the source tree even when
+    /// the anchor is a directory above them.
+    runtime_dir: Option<PathBuf>,
+    /// The anchor-relative directory of every module that reads its own location.
+    /// The launcher makes a directory only as the parent of a file it writes, so
+    /// one that holds nothing but code has to be asked for by name.
+    claimed: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl ModuleMirror {
-    /// Record `dir` and every ancestor as a directory the payload creates. `dir` is
-    /// anchor-relative and `/`-separated; `""` is the app root.
-    pub fn materialize(&mut self, dir: &str) {
-        self.materialized.insert(String::new());
-        let mut acc = String::new();
-        for part in dir.split('/').filter(|p| !p.is_empty()) {
-            if !acc.is_empty() {
-                acc.push('/');
-            }
-            acc.push_str(part);
-            self.materialized.insert(acc.clone());
+    pub fn new(
+        anchor: PathBuf,
+        entry_dir: PathBuf,
+        ships_files: bool,
+        rules: Option<NameRules>,
+    ) -> Self {
+        Self {
+            anchor,
+            entry_dir,
+            ships_files,
+            rules,
+            ..Self::default()
         }
+    }
+
+    /// This mirror for one bundler run, with nothing claimed yet.
+    fn for_run(&self, runtime_dir: &Path, ships_files: bool) -> Self {
+        Self {
+            ships_files: self.ships_files || ships_files,
+            runtime_dir: Some(runtime_dir.to_path_buf()),
+            claimed: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// The step a module that reads its own location is given, or `None` to leave
+    /// it at the chunk's directory. Records the directory either way, which is how
+    /// a run that turns out to ship files knows it has to be repeated.
+    fn claim(&self, module: &Path) -> Option<String> {
+        let step = self.offset_to(module).filter(|step| !step.is_empty())?;
+        let dir = module.parent()?.strip_prefix(&self.anchor).ok()?;
+        self.claimed.lock().unwrap().insert(slash_path(dir));
+        self.ships_files.then_some(step)
+    }
+
+    fn claimed(&self) -> BTreeSet<String> {
+        self.claimed.lock().unwrap().clone()
     }
 
     /// The `/`-separated step from the chunk's directory to `module`'s own, or
@@ -1178,9 +1232,19 @@ impl ModuleMirror {
         if rel.components().any(|c| c.as_os_str() == "node_modules") {
             return None;
         }
-        // Only into a directory the payload really has. Everything else keeps the
-        // chunk's directory, which always exists.
-        if !self.materialized.contains(&slash_path(rel)) {
+        if self
+            .runtime_dir
+            .as_deref()
+            .is_some_and(|runtime| module.starts_with(runtime))
+        {
+            return None;
+        }
+        let name = slash_path(rel);
+        if !name.is_empty()
+            && self
+                .rules
+                .is_some_and(|rules| !is_safe_relative_name_for(rules, &name))
+        {
             return None;
         }
         let from = self.entry_dir.strip_prefix(&self.anchor).ok()?;
@@ -1358,7 +1422,8 @@ fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Ve
     ) {
         return Vec::new();
     }
-    let Some(offset) = mirror.offset_to(Path::new(path)).filter(|o| !o.is_empty()) else {
+    let module = Path::new(path);
+    let Some(offset) = mirror.offset_to(module).filter(|o| !o.is_empty()) else {
         return Vec::new();
     };
     let allocator = Allocator::default();
@@ -1377,7 +1442,7 @@ fn esm_meta_dirname_edits(path: &str, source: &str, mirror: &ModuleMirror) -> Ve
         edits: Vec::new(),
     };
     scan.visit_program(&parsed.program);
-    if scan.edits.is_empty() {
+    if scan.edits.is_empty() || mirror.claim(module).is_none() {
         return Vec::new();
     }
     // The binding the rewrites read, spliced only once something needs it. A static
@@ -1655,7 +1720,7 @@ fn cjs_path_globals_edit(
     // An empty offset means the module sits in the entry's own directory, where the
     // chunk already is. Emitting the plain destructuring there keeps the generated
     // text — and every existing build's output — byte-identical.
-    let decls = match mirror.offset_to(Path::new(path)).filter(|o| !o.is_empty()) {
+    let decls = match mirror.claim(Path::new(path)) {
         None => {
             let bindings: Vec<(&str, &str)> = [
                 (scan.filename, ("file", "__filename")),
@@ -7666,18 +7731,10 @@ mod tests {
     /// `--include` had extracted at `sub/data/x`.
     #[test]
     fn a_modules_dirname_offset_mirrors_its_place_in_the_source_tree() {
-        let mirror = |anchor: &str, entry_dir: &str, dirs: &[&str]| {
-            let mut m = ModuleMirror {
-                anchor: PathBuf::from(anchor),
-                entry_dir: PathBuf::from(entry_dir),
-                materialized: Default::default(),
-            };
-            for d in dirs {
-                m.materialize(d);
-            }
-            m
+        let mirror = |anchor: &str, entry_dir: &str| {
+            ModuleMirror::new(anchor.into(), entry_dir.into(), true, None)
         };
-        let flat = mirror("/p", "/p", &["", "sub", "deep"]);
+        let flat = mirror("/p", "/p");
         assert_eq!(
             flat.offset_to(Path::new("/p/index.js")).as_deref(),
             Some(""),
@@ -7694,7 +7751,7 @@ mod tests {
         // Bundle output carries the entry prefix, so reaching a sibling tree is a
         // step UP first — the case a chunk-relative offset gets wrong if it assumes
         // the chunk sits at the app root.
-        let nested = mirror("/p", "/p/src", &["src", "lib", "src/deep"]);
+        let nested = mirror("/p", "/p/src");
         assert_eq!(
             nested.offset_to(Path::new("/p/src/a.js")).as_deref(),
             Some("")
@@ -7721,15 +7778,15 @@ mod tests {
             "a module outside the anchor would need an offset that escapes the app dir"
         );
 
-        // The regression this gate exists for. A source directory holding only code
-        // is never created in the extracted app dir -- the launcher makes a
-        // directory only as the parent of a file it writes -- so offsetting into one
-        // would turn `readdirSync(__dirname)` and a scratch write beside it from
-        // working code into ENOENT.
+        // A name the target cannot create, which only the target's rules can say.
+        let windows = ModuleMirror {
+            rules: Some(NameRules::Windows),
+            ..flat.clone()
+        };
+        assert_eq!(windows.offset_to(Path::new("/p/aux/x.js")), None);
         assert_eq!(
-            flat.offset_to(Path::new("/p/codeonly/helper.js")),
-            None,
-            "no payload file lives under codeonly/, so the app dir has no such directory"
+            windows.offset_to(Path::new("/p/sub/x.js")).as_deref(),
+            Some("sub")
         );
 
         // The default, which every caller outside `compile` uses. `strip_prefix`
@@ -7756,6 +7813,77 @@ mod tests {
             !root.contains("__nubAt"),
             "an unmoved module must keep the plain destructuring, got:\n{root}"
         );
+    }
+
+    /// A directory that holds only code is one the payload has to be asked for, so
+    /// a module that reads its own location gets both halves: the step in its text
+    /// and the directory in the result. Which of the two module systems it uses
+    /// decides neither.
+    #[test]
+    fn a_module_in_a_code_only_directory_gets_its_own_when_the_payload_ships_files() {
+        const FILES: &[(&str, &str)] = &[
+            (
+                "src/entry.ts",
+                "import { esm } from './shapes/lib.ts';\nimport cjs from './old/lib.cjs';\n\
+                 import './quiet/lib.ts';\nglobalThis.OUT = [esm(), cjs()];\n",
+            ),
+            (
+                "src/shapes/lib.ts",
+                "export const esm = () => import.meta.dirname;\n",
+            ),
+            ("src/old/lib.cjs", "module.exports = () => __dirname;\n"),
+            ("src/quiet/lib.ts", "globalThis.QUIET = 1;\n"),
+            ("src/logo.png", "not really an image"),
+        ];
+        // `asset` adds a file only the bundler can find, after the modules are read.
+        let build = |ships_files: bool, asset: bool, mirrored: bool| {
+            let dir = canonicalize_for_bundler(&fixture_dir("module-dirs"));
+            for (name, source) in FILES {
+                let path = dir.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, source).unwrap();
+            }
+            let entry = dir.join("src/entry.ts");
+            if asset {
+                let mut source = std::fs::read_to_string(&entry).unwrap();
+                source.push_str("import logo from './logo.png';\nglobalThis.LOGO = logo;\n");
+                std::fs::write(&entry, source).unwrap();
+            }
+            let mut o = opts();
+            o.sourcemap = SourcemapMode::None;
+            if mirrored {
+                o.module_mirror =
+                    ModuleMirror::new(dir.clone(), dir.join("src"), ships_files, None);
+            }
+            let result = bundle_for_compile(&entry, &o, &dir).expect("bundle the fixture");
+            let _ = std::fs::remove_dir_all(&dir);
+            (emitted_chunk_code(&result), result.module_dirs)
+        };
+
+        for (what, ships_files, asset) in [
+            ("an --include", true, false),
+            ("a file the bundler found", false, true),
+        ] {
+            let (code, dirs) = build(ships_files, asset, true);
+            assert_eq!(
+                dirs.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["src/old", "src/shapes"],
+                "with {what}, each module that reads its location names its directory"
+            );
+            for step in ["old", "shapes"] {
+                assert!(
+                    code.contains(&format!("(\"{step}\")"))
+                        || code.contains(&format!("(`{step}`)")),
+                    "with {what}, the step to {step}/ must reach the chunk; got:\n{code}"
+                );
+            }
+        }
+
+        // Nothing ships, so nothing is extracted and the output is what it would be
+        // without a mirror at all.
+        let (code, dirs) = build(false, false, true);
+        assert!(dirs.is_empty(), "{dirs:?}");
+        assert_eq!(code, build(false, false, false).0);
     }
 
     // Where the declarations land, for the two module shapes where byte 0 would

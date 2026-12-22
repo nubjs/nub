@@ -965,7 +965,11 @@ fn app_cache_matches_payload(view: &PayloadView<'_>, cache_dir: &Path) -> bool {
         return false;
     }
     phase("  app_cache: expected map built");
-    let matched = app_cache_tree_matches(cache_dir, cache_dir, &mut expected);
+    let dirs = &view.manifest.app_dirs;
+    let matched = app_cache_tree_matches(cache_dir, cache_dir, &mut expected, dirs)
+        && dirs
+            .iter()
+            .all(|dir| is_real_directory(&cache_dir.join(dir)));
     if !matched {
         phase("  app_cache: NOT READY (tree mismatch)");
     } else if !expected.is_empty() {
@@ -1015,6 +1019,7 @@ fn collect_tree_paths(
     root: &Path,
     dir: &Path,
     expected: &std::collections::BTreeMap<PathBuf, (Extracted<'_>, bool)>,
+    dirs: &[String],
     out: &mut Vec<PathBuf>,
 ) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1030,12 +1035,14 @@ fn collect_tree_paths(
             return false;
         };
         if file_type.is_dir() {
-            if !any_expected_under(expected, relative) {
+            if !any_expected_under(expected, relative)
+                && !dirs.iter().any(|dir| Path::new(dir).starts_with(relative))
+            {
                 phase_with(|| format!("    MISMATCH: unexpected directory {relative:?}"));
                 return false;
             }
             out.push(path.clone());
-            if !collect_tree_paths(root, &path, expected, out) {
+            if !collect_tree_paths(root, &path, expected, dirs, out) {
                 return false;
             }
         } else {
@@ -1090,9 +1097,10 @@ fn app_cache_tree_matches(
     root: &Path,
     dir: &Path,
     expected: &mut std::collections::BTreeMap<PathBuf, (Extracted<'_>, bool)>,
+    dirs: &[String],
 ) -> bool {
     let mut paths = Vec::new();
-    if !collect_tree_paths(root, dir, expected, &mut paths) {
+    if !collect_tree_paths(root, dir, expected, dirs, &mut paths) {
         return false;
     }
     let Some(all_metadata) = stat_paths(&paths) else {
@@ -2439,6 +2447,12 @@ fn extract_app_files(view: &PayloadView<'_>, tmp: &Path) -> Result<()> {
     // redundant `create_dir` calls and built a fresh zstd context 2700 times.
     let mut dirs = std::collections::HashSet::new();
     let mut decoder = new_app_decoder(&view.manifest)?;
+    for name in &view.manifest.app_dirs {
+        if !is_safe_relative_name(name) {
+            bail!("compiled payload has an unsafe directory name: {name:?}");
+        }
+        create_staging_subdirs(tmp, &tmp.join(name))?;
+    }
     for file in &view.app_files {
         let name = &file.name;
         // Refuse a payload file name that could escape the extraction dir — a
@@ -3607,6 +3621,7 @@ mod tests {
             node_icu: String::new(),
             app_compressed: false,
             app_sha256: "app-cache-key".to_string(),
+            app_dirs: Vec::new(),
             minify: false,
             install_message: None,
             node_flags: Vec::new(),
@@ -4323,6 +4338,32 @@ mod tests {
         );
         assert!(!app_dir.join("package.json").exists());
         assert!(app_cache_matches_payload(&view, &app_dir));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A directory no file creates is part of the published tree: extraction makes
+    /// it, validation accepts it, and a staged tree without it is refused. One the
+    /// payload does not name is still refused.
+    #[test]
+    fn a_named_directory_is_extracted_and_validated_without_a_file_in_it() {
+        let base = fresh_cache_dir("app-dirs");
+        let mut view = test_view();
+        view.manifest.app_dirs = vec!["src/shapes".into()];
+
+        let app_dir = ensure_app(&view, &base).unwrap();
+        assert!(is_real_directory(&app_dir.join("src/shapes")));
+        assert!(app_cache_matches_payload(&view, &app_dir));
+
+        fs::create_dir(app_dir.join("src/other")).unwrap();
+        assert!(!app_cache_matches_payload(&view, &app_dir));
+        fs::remove_dir(app_dir.join("src/other")).unwrap();
+        fs::remove_dir(app_dir.join("src/shapes")).unwrap();
+        assert!(!app_cache_matches_payload(&view, &app_dir));
+
+        view.manifest.app_dirs = vec!["../escape".into()];
+        fs::remove_file(app_dir.join(CACHE_COMPLETE_MARKER)).unwrap();
+        assert!(ensure_app(&view, &base).is_err());
+        assert!(!base.join("escape").exists());
         let _ = fs::remove_dir_all(&base);
     }
 
