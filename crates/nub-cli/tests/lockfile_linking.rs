@@ -2872,6 +2872,34 @@ fn an_install_that_always_resolves_keeps_the_locked_versions() {
     }
 }
 
+/// An override added beside an existing lockfile moves what it names, and
+/// nothing else. In an npm project only such an install applies one: a plain
+/// install leaves it aside, as npm does.
+#[test]
+fn an_install_that_always_resolves_applies_a_new_override() {
+    let registry = two_releases_of_each();
+    for (file, manager) in FORMATS {
+        // npm and Bun have no `>` selector.
+        let selectors = match file {
+            "package-lock.json" | "bun.lock" => ["deep"].as_slice(),
+            _ => &["deep", "direct>deep"],
+        };
+        for selector in selectors {
+            let overrides = json!({ *selector: "1.1.0" });
+            let (project, _) = registry.locked_behind(file, manager, &["direct", "left"]);
+            let mut manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+            match file {
+                "pnpm-lock.yaml" => manifest["pnpm"] = json!({ "overrides": overrides }),
+                _ => manifest["overrides"] = overrides,
+            }
+            project.write("package.json", &manifest.to_string());
+            project.nub(&["install", "--no-frozen-lockfile"]);
+            assert_eq!(project.load("direct"), "1.0.0,1.1.0", "{file} {selector}");
+            assert_eq!(project.load("left"), "1.0.0", "{file} {selector}");
+        }
+    }
+}
+
 /// A lockfile that can't be read stops an install, and is replaced by one that
 /// was asked to resolve again. pnpm starts over from it either way.
 #[test]

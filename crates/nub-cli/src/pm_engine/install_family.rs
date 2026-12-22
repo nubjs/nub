@@ -2105,7 +2105,7 @@ fn parse_pnpm_lockfile_version(content: &str) -> Option<&str> {
 fn unsupported_lockfile_version_error(version: &str) -> anyhow::Error {
     let pnpm_era = pnpm_era_for_lockfile_version(version);
     let help = if version.starts_with("13") {
-        "Set `lockfile: { format: v9 }` in pnpm-workspace.yaml and re-lock (`pnpm install`), then `nub install`."
+        "Remove `format: v13` under `lockfile` in pnpm-workspace.yaml and re-lock (`pnpm install`), then `nub install`."
     } else {
         "Re-lock under pnpm 9+ (`pnpm install`), then `nub install`."
     };
@@ -2781,7 +2781,7 @@ mod tests {
 
         let msg = unsupported_lockfile_version_error("13.0").to_string();
         assert!(msg.contains("lockfileVersion 13.0;"), "{msg}");
-        assert!(msg.contains("format: v9"), "{msg}");
+        assert!(msg.contains("Remove `format: v13`"), "{msg}");
 
         // An unrecognized version still refuses, just without the era hint.
         let msg = unsupported_lockfile_version_error("4.0").to_string();
