@@ -69,6 +69,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use super::{discovery, runtime_tree};
+#[cfg(unix)]
+use crate::private_path;
 use crate::unpacked;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
@@ -307,8 +309,8 @@ fn ensure_safe_base(base: &Path) -> Option<PathBuf> {
 /// discarded one frame above where it was needed.
 #[cfg(unix)]
 fn safe_base_or_reason(base: &Path) -> std::io::Result<PathBuf> {
-    let base = canonical_unix_base_path(base)?;
-    walk_unix_base(&base, true)?;
+    let base = private_path::canonical(base)?;
+    private_path::walk(&base, true)?;
     fs::canonicalize(base)
 }
 
@@ -343,49 +345,6 @@ fn safe_base_or_reason(base: &Path) -> std::io::Result<PathBuf> {
 /// falling back to somewhere unvalidated.
 pub(crate) fn ensure_safe_cache_dir(base: &Path) -> Option<PathBuf> {
     ensure_safe_base(base)
-}
-
-/// Resolve Unix's existing parent prefix before validating it component by
-/// component. This permits OS-owned aliases such as macOS `/var` while ensuring
-/// later validation sees only the real namespace that owns the cache path.
-#[cfg(unix)]
-fn canonical_unix_base_path(base: &Path) -> std::io::Result<PathBuf> {
-    let absolute = if base.is_absolute() {
-        base.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(base)
-    };
-    let leaf = absolute
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("runtime cache base has no directory leaf"))?;
-    let mut existing = absolute
-        .parent()
-        .ok_or_else(|| std::io::Error::other("runtime cache base has no parent"))?
-        .to_path_buf();
-    let mut missing = Vec::new();
-    loop {
-        match fs::symlink_metadata(&existing) {
-            Ok(_) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let name = existing
-                    .file_name()
-                    .ok_or_else(|| std::io::Error::other("runtime cache base escaped its root"))?
-                    .to_os_string();
-                missing.push(name);
-                existing = existing
-                    .parent()
-                    .ok_or_else(|| std::io::Error::other("runtime cache base escaped its root"))?
-                    .to_path_buf();
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    let mut canonical = fs::canonicalize(existing)?;
-    for component in missing.iter().rev() {
-        canonical.push(component);
-    }
-    canonical.push(leaf);
-    Ok(canonical)
 }
 
 /// Extract the blob into `<base>/runtime-<key>/` via a unique tmp dir + atomic
@@ -451,108 +410,10 @@ fn set_owner_only(path: &Path) {
 #[cfg(not(unix))]
 fn set_owner_only(_path: &Path) {}
 
-/// Is `path` a real directory owned by us under an ancestor chain no other
-/// principal can replace. Windows validates the complete namespace and DACL
-/// separately.
+/// Whether `path` is an existing directory nobody else can replace.
 #[cfg(unix)]
 fn is_safe_dir(path: &Path) -> bool {
-    walk_unix_base(path, false).is_ok()
-}
-
-/// Validate or create every Unix namespace component using the same sticky-parent
-/// policy as compiled-artifact caches. A shared non-sticky ancestor can rename a
-/// private leaf, so leaf-only mode checks are insufficient.
-#[cfg(unix)]
-fn walk_unix_base(path: &Path, create_missing: bool) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-
-    let euid = current_euid();
-    let mut chain: Vec<_> = path.ancestors().map(Path::to_path_buf).collect();
-    chain.reverse();
-    let mut parent: Option<fs::Metadata> = None;
-    for (index, component) in chain.iter().enumerate() {
-        let leaf = index + 1 == chain.len();
-        let mut metadata = match fs::symlink_metadata(component) {
-            Ok(metadata) => Some(metadata),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        if let Some(parent) = &parent {
-            unix_parent_protects_child(parent, metadata.as_ref(), euid)?;
-        }
-        if metadata.is_none() {
-            if !create_missing {
-                return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
-            }
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            match builder.create(component) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-            metadata = Some(fs::symlink_metadata(component)?);
-            if let Some(parent) = &parent {
-                unix_parent_protects_child(parent, metadata.as_ref(), euid)?;
-            }
-        }
-        let metadata = metadata.expect("created or existing runtime-cache component");
-        if metadata.file_type().is_symlink() {
-            return Err(std::io::Error::other("runtime cache path is a symlink"));
-        }
-        if !metadata.is_dir() {
-            return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory));
-        }
-        if leaf && (metadata.uid() != euid || metadata.permissions().mode() & 0o022 != 0) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "runtime cache base is not private",
-            ));
-        }
-        parent = Some(metadata);
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn unix_parent_protects_child(
-    parent: &fs::Metadata,
-    child: Option<&fs::Metadata>,
-    euid: u32,
-) -> std::io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    if parent.file_type().is_symlink() {
-        return Err(std::io::Error::other("runtime cache ancestor is a symlink"));
-    }
-    if !parent.file_type().is_dir() {
-        return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory));
-    }
-    if parent.uid() != euid && parent.uid() != 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "runtime cache ancestor is owned by another user",
-        ));
-    }
-    let mode = parent.permissions().mode();
-    if mode & 0o022 == 0 {
-        return Ok(());
-    }
-    if mode & 0o1000 == 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "runtime cache ancestor is writable and non-sticky",
-        ));
-    }
-    if let Some(child) = child
-        && child.uid() != euid
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "runtime cache child under sticky ancestor is foreign-owned",
-        ));
-    }
-    Ok(())
+    matches!(private_path::walk(path, false), Ok(true))
 }
 
 #[cfg(windows)]
