@@ -379,8 +379,7 @@ fn primer_cache_dir() -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn cache_base_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
+    aube_util::env::xdg_cache_home()
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
 }
 
