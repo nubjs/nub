@@ -489,11 +489,11 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         catalogs,
         runtimes,
         trusted_dependencies,
-        // The identity hash covers these, patches by the packages they change.
+        patched_dependencies,
+        patched_dependency_hashes,
+        // The identity hash covers these.
         importers: _,
         packages: _,
-        patched_dependencies: _,
-        patched_dependency_hashes: _,
         // What a resolve finds out, or carries over from the file.
         times: _,
         skipped_optional_dependencies: _,
@@ -506,11 +506,14 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
             let crate::LockfileSettings {
                 auto_install_peers,
                 exclude_links_from_lockfile,
-                // Set by an install alone, along with the URLs it records.
-                lockfile_include_tarball_url: _,
+                lockfile_include_tarball_url,
             } = settings;
+            // pnpm records the URLs without the setting, so they are what counts.
+            let lacks_url =
+                |pkg: &LockedPackage| pkg.local_source.is_none() && pkg.tarball_url.is_none();
             *auto_install_peers == b.settings.auto_install_peers
                 && *exclude_links_from_lockfile == b.settings.exclude_links_from_lockfile
+                && !(*lockfile_include_tarball_url && b.packages.values().any(lacks_url))
                 && *overrides == b.overrides
                 // Standalone aube never stamps this one.
                 && (!aube_util::engine_context().enforce_package_extensions_checksum
@@ -519,6 +522,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 && *ignored_optional_dependencies == b.ignored_optional_dependencies
                 && *catalogs == b.catalogs
                 && *runtimes == b.runtimes
+                // A patch is recorded by selector and hash. Its path is not read back.
+                && *patched_dependency_hashes == b.patched_dependency_hashes
         }
         LockfileKind::Bun => {
             // `bun.lock` keeps a catalog's ranges, not the versions picked.
@@ -533,6 +538,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
             };
             *overrides == b.overrides
                 && *trusted_dependencies == b.trusted_dependencies
+                && *patched_dependencies == b.patched_dependencies
                 && ranges(a) == ranges(b)
         }
         LockfileKind::Npm
@@ -1229,14 +1235,25 @@ mod tests {
         };
         let peers: Change = |graph| graph.settings.auto_install_peers = false;
         let hook: Change = |graph| graph.pnpmfile_checksum = Some("sha256-a".into());
-        let pnpm = [override_one, catalog, ignore, pin, peers, hook];
+        let patch: Change = |graph| {
+            let hashes = &mut graph.patched_dependency_hashes;
+            hashes.insert("foo@^1".into(), "a".repeat(64));
+        };
+        let patch_file: Change = |graph| {
+            let paths = &mut graph.patched_dependencies;
+            paths.insert("foo@1.0.0".into(), "patches/foo.patch".into());
+        };
+        let pnpm = [override_one, catalog, ignore, pin, peers, hook, patch];
         let mut without = LockfileGraph::default();
         without.importers.insert(".".into(), Vec::new());
         let manifest = aube_manifest::PackageJson::default();
         for (kind, changes) in [
             (LockfileKind::Aube, &pnpm[..]),
             (LockfileKind::Pnpm, &pnpm),
-            (LockfileKind::Bun, &[override_one, catalog, trust]),
+            (
+                LockfileKind::Bun,
+                &[override_one, catalog, trust, patch_file],
+            ),
         ] {
             for (index, change) in changes.iter().enumerate() {
                 let mut with = without.clone();
@@ -1258,6 +1275,48 @@ mod tests {
         let mut with = without.clone();
         override_one(&mut with);
         assert!(super::lockfile_write_is_noop(&path, kind, &with, &manifest));
+    }
+
+    #[test]
+    fn tarball_urls_are_written_when_asked_for_and_the_lockfile_lacks_them() {
+        use crate::{LockedPackage, LockfileGraph, LockfileKind};
+        let manifest = aube_manifest::PackageJson::default();
+        let foo = LockedPackage {
+            name: "foo".into(),
+            version: "1.0.0".into(),
+            dep_path: "foo@1.0.0".into(),
+            integrity: Some("sha512-AAA==".into()),
+            tarball_url: Some("https://registry.npmjs.org/foo/-/foo-1.0.0.tgz".into()),
+            ..Default::default()
+        };
+        let mut plain = LockfileGraph::default();
+        plain.importers.insert(".".into(), Vec::new());
+        plain.packages.insert("foo@1.0.0".into(), foo);
+        let mut asked = plain.clone();
+        asked.settings.lockfile_include_tarball_url = true;
+        // What pnpm writes: the URL, and nothing about the setting.
+        let mut by_pnpm = plain.clone();
+        by_pnpm
+            .packages
+            .get_mut("foo@1.0.0")
+            .unwrap()
+            .force_tarball_url = true;
+        for (on_disk, graph, noop) in [
+            (&plain, &asked, false),
+            (&asked, &asked, true),
+            (&by_pnpm, &asked, true),
+            (&asked, &plain, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let kind = LockfileKind::Pnpm;
+            let path = super::rewrite_lockfile_as(dir.path(), on_disk, &manifest, kind).unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                super::lockfile_write_is_noop(&path, kind, graph, &manifest),
+                noop,
+                "{written}"
+            );
+        }
     }
 
     /// Windows refuses a rename over a lockfile another process holds open

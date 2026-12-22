@@ -146,6 +146,22 @@ pub(crate) fn resolution_mode_for_cwd(cwd: &Path) -> aube_resolver::ResolutionMo
     crate::commands::install::settings::resolve_resolution_mode(&ctx)
 }
 
+/// Give every registry package its tarball URL, for the lockfile to record under
+/// `lockfileIncludeTarballUrl`. The client applies the `.npmrc` registry of a
+/// package's scope. A URL that is there already stays: npm's reader keeps an
+/// aliased package's `resolved:`, which the alias would not lead back to.
+pub(crate) fn record_tarball_urls(
+    client: &aube_registry::client::RegistryClient,
+    graph: &mut aube_lockfile::LockfileGraph,
+) {
+    graph.settings.lockfile_include_tarball_url = true;
+    for pkg in graph.packages.values_mut() {
+        if pkg.local_source.is_none() && pkg.tarball_url.is_none() {
+            pkg.tarball_url = Some(client.tarball_url(pkg.registry_name(), &pkg.version));
+        }
+    }
+}
+
 /// Write a lockfile preserving an existing format, or using the configured
 /// creation default, and log the file name.
 pub(crate) fn write_and_log_lockfile(
@@ -153,8 +169,8 @@ pub(crate) fn write_and_log_lockfile(
     graph: &aube_lockfile::LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> miette::Result<PathBuf> {
-    // Same patch-config recording as install's write path: these
-    // commands (update / remove / dedupe / audit --fix) rewrite the
+    // Same patch-config and tarball-URL recording as install's write path:
+    // these commands (update / remove / dedupe / audit --fix) rewrite the
     // lockfile from a fresh graph, and dropping the patch block here
     // would desync the lockfile from the manifest's
     // `patchedDependencies` until the next `install`.
@@ -167,9 +183,14 @@ pub(crate) fn write_and_log_lockfile(
     // block (incl. a stray one carried in from the prior lockfile),
     // matching pnpm and the install write path.
     let persist_times = resolution_mode_for_cwd(cwd) == aube_resolver::ResolutionMode::TimeBased;
+    let include_tarball_url =
+        super::with_settings_ctx(cwd, aube_settings::resolved::lockfile_include_tarball_url);
     let graph = &{
         let mut g = graph.clone();
         crate::patches::record_patches_on_graph(cwd, &mut g)?;
+        if include_tarball_url {
+            record_tarball_urls(&super::make_client(cwd), &mut g);
+        }
         if !persist_times {
             g.times.clear();
         }
