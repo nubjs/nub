@@ -180,9 +180,7 @@ pub(super) async fn plan_virtual_store(
     }
     let virtual_store = store.virtual_store_dir();
 
-    let engine = node_version
-        .as_deref()
-        .map(aube_lockfile::graph_hash::engine_name_default);
+    let engine = aube_lockfile::graph_hash::engine_name(node_version.as_deref());
     // Hash the HOST-FILTERED graph, which is what the link phase hashes.
     // A widened graph recursively re-hashes every ancestor of a
     // platform-specific optional, so the plan would name subdirs the link
@@ -221,7 +219,7 @@ pub(super) async fn plan_virtual_store(
         aube_lockfile::graph_hash::compute_graph_hashes_with_patches(
             &graph,
             &allow,
-            engine.as_ref(),
+            Some(&engine),
             &patch_hash_fn,
         )
     })

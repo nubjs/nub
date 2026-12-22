@@ -1441,6 +1441,26 @@ fn git_dep_build_is_decided_under_pnpms_exact_key() {
     }
 }
 
+/// Write a project whose packages are linked from the global virtual store.
+fn shared_store_project(dir: &std::path::Path, manifest: &str) {
+    fs::create_dir_all(dir).unwrap();
+    let npmrc = "enableGlobalVirtualStore=true\nhoist=false\n";
+    fs::write(dir.join(".npmrc"), npmrc).unwrap();
+    fs::write(dir.join("package.json"), manifest).unwrap();
+}
+
+/// A git repository of a package whose `postinstall` appends to `ran.txt`.
+fn git_repo_with_postinstall(sbx: &Sandbox) -> String {
+    git_repo(
+        sbx,
+        &[(
+            "package.json",
+            r#"{ "name": "scripted", "version": "1.0.0",
+                 "scripts": { "postinstall": "node -e \"require('fs').appendFileSync('ran.txt', '1')\"" } }"#,
+        )],
+    )
+}
+
 /// Projects that do not build a package share one directory for it in the
 /// global virtual store. Approving its build in one of them moves that
 /// project to a directory of its own before the scripts run, as pnpm does,
@@ -1449,30 +1469,14 @@ fn git_dep_build_is_decided_under_pnpms_exact_key() {
 fn an_approved_build_stays_out_of_projects_that_deny_it() {
     let _guard = e2e_lock();
     let sbx = Sandbox::new();
-    let url = git_repo(
-        &sbx,
-        &[(
-            "package.json",
-            r#"{ "name": "scripted", "version": "1.0.0",
-                 "scripts": { "postinstall": "node -e \"require('fs').appendFileSync('ran.txt', '1')\"" } }"#,
-        )],
-    );
+    let url = git_repo_with_postinstall(&sbx);
     let project = |name: &str, allow: &str| {
         let dir = sbx.home.join(name);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join(".npmrc"),
-            "enableGlobalVirtualStore=true\nhoist=false\n",
-        )
-        .unwrap();
-        fs::write(
-            dir.join("package.json"),
-            format!(
-                r#"{{ "name": "{name}", "version": "0.0.0", "dependencies": {{ "scripted": "{url}" }},
-                     "pnpm": {{ "allowBuilds": {{ {allow} }} }} }}"#
-            ),
-        )
-        .unwrap();
+        let manifest = format!(
+            r#"{{ "name": "{name}", "version": "0.0.0", "dependencies": {{ "scripted": "{url}" }},
+                 "pnpm": {{ "allowBuilds": {{ {allow} }} }} }}"#
+        );
+        shared_store_project(&dir, &manifest);
         dir
     };
     let ran = |dir: &std::path::Path| {
@@ -1504,6 +1508,113 @@ fn an_approved_build_stays_out_of_projects_that_deny_it() {
     aube(&approves, &["install"]).success();
     assert_eq!(ran(&approves), "11");
     assert_eq!(ran(&denies), "");
+}
+
+/// A build approved for a member that the last install left out is kept from
+/// the other projects too: the member is linked again if it can be as it was,
+/// and the build is refused if it can't.
+#[test]
+fn an_approved_build_of_a_member_the_last_install_left_out_stays_in_its_project() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo_with_postinstall(&sbx);
+    let dependencies = format!(r#""dependencies": {{ "scripted": "{url}" }}"#);
+    let denies = sbx.home.join("denies");
+    let manifest = format!(
+        r#"{{ "name": "denies", "version": "0.0.0", {dependencies},
+             "pnpm": {{ "allowBuilds": {{ "scripted": false }} }} }}"#
+    );
+    shared_store_project(&denies, &manifest);
+    sbx.cmd()
+        .current_dir(&denies)
+        .arg("install")
+        .assert()
+        .success();
+    let ran = |dir: &std::path::Path| {
+        fs::read_to_string(dir.join("node_modules/scripted/ran.txt")).unwrap_or_default()
+    };
+
+    for (name, last_install, builds) in [
+        ("whole", &["--filter", "web", "install"][..], true),
+        ("prod", &["--filter", "web", "install", "--prod"], false),
+    ] {
+        let root = sbx.home.join(name);
+        shared_store_project(&root, r#"{ "name": "root", "version": "0.0.0" }"#);
+        fs::write(root.join("pnpm-workspace.yaml"), "packages: [web, api]\n").unwrap();
+        for (member, fields) in [("web", ""), ("api", dependencies.as_str())] {
+            fs::create_dir_all(root.join(member)).unwrap();
+            let comma = if fields.is_empty() { "" } else { "," };
+            let manifest =
+                format!(r#"{{ "name": "{member}", "version": "0.0.0"{comma} {fields} }}"#);
+            fs::write(root.join(member).join("package.json"), manifest).unwrap();
+        }
+        let run = |args: &[&str]| sbx.cmd().current_dir(&root).args(args).assert();
+        run(&["install"]).code(1);
+        // A new dependency, or the filtered install finds nothing to link.
+        fs::create_dir_all(root.join("extra")).unwrap();
+        fs::write(
+            root.join("extra/package.json"),
+            r#"{ "name": "extra", "version": "1.0.0" }"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("web/package.json"),
+            r#"{ "name": "web", "version": "0.0.0", "dependencies": { "extra": "file:../extra" } }"#,
+        )
+        .unwrap();
+        run(last_install).success();
+        assert!(root.join("web/node_modules/extra").exists());
+        fs::write(
+            root.join("pnpm-workspace.yaml"),
+            format!("packages: [web, api]\nallowBuilds:\n  \"scripted@{url}\": true\n"),
+        )
+        .unwrap();
+        let rebuild = run(&["rebuild", "scripted"]);
+        if builds {
+            rebuild.success();
+        } else {
+            rebuild
+                .failure()
+                .stderr(predicates::str::contains("cannot build scripted"));
+        }
+        assert_eq!(
+            ran(&root.join("api")),
+            if builds { "1" } else { "" },
+            "{name}"
+        );
+        assert_eq!(
+            ran(&denies),
+            "",
+            "{name}: the build reached the other project"
+        );
+    }
+}
+
+/// Approving one package's build leaves a git dependency as its `prepare`
+/// left it, not as it was checked out.
+#[test]
+fn approving_a_build_keeps_a_git_dependency_prepared() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo_with_prepare(&sbx);
+    write_marker_dep(&sbx, "scripted", "ran.txt");
+    let manifest = format!(
+        r#"{{ "name": "consumer", "version": "0.0.0",
+             "dependencies": {{ "prep-demo": "{url}", "scripted": "file:./scripted" }},
+             "pnpm": {{ "allowBuilds": {{ "prep-demo@{url}": true }} }} }}"#
+    );
+    shared_store_project(&sbx.project, &manifest);
+    let modules = sbx.project.join("node_modules");
+    let prepared = || fs::read_to_string(modules.join("prep-demo/dist/index.js")).is_ok();
+
+    sbx.cmd().arg("install").assert().code(1);
+    assert!(prepared());
+    sbx.cmd()
+        .args(["approve-builds", "--all"])
+        .assert()
+        .success();
+    assert!(modules.join("scripted/ran.txt").exists());
+    assert!(prepared(), "the relink replaced dist/ with the checkout");
 }
 
 /// `deployAllFiles` decides which files of a `file:` directory install, so

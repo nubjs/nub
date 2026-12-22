@@ -236,7 +236,7 @@ pub fn compute_subtree_hashes_from_leaf(
     graph: &LockfileGraph,
     leaf: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    let sccs = tarjan_scc(graph);
+    let sccs = aube_lockfile::graph_hash::dependency_cycles(graph);
     // dep_path to scc index.
     let mut scc_index: BTreeMap<String, usize> = BTreeMap::new();
     for (idx, members) in sccs.iter().enumerate() {
@@ -316,87 +316,6 @@ pub fn changed_subtree_roots(
         .collect()
 }
 
-/// Iterative Tarjan SCC over `graph.packages`. Returns each SCC as
-/// a `Vec` of `dep_path` keys. Acyclic nodes show up as one-member
-/// SCCs. Iterative because deep peer-suffix chains blew the stack
-/// on a recursive port during early aube-resolver work.
-fn tarjan_scc(graph: &LockfileGraph) -> Vec<Vec<String>> {
-    // Dense indices keep bookkeeping off BTreeMap's String keys.
-    let nodes: Vec<&String> = graph.packages.keys().collect();
-    let index_of: BTreeMap<&String, usize> =
-        nodes.iter().enumerate().map(|(i, n)| (*n, i)).collect();
-    let n = nodes.len();
-    let mut index = vec![usize::MAX; n];
-    let mut lowlink = vec![0usize; n];
-    let mut on_stack = vec![false; n];
-    let mut stack: Vec<usize> = Vec::new();
-    let mut out: Vec<Vec<String>> = Vec::new();
-    let mut next_index = 0usize;
-    // Per-node child iterator. Lets us resume after recursing.
-    let mut child_iters: Vec<Vec<usize>> = (0..n)
-        .map(|i| {
-            let pkg = graph.packages.get(nodes[i]).unwrap();
-            pkg.dependencies
-                .iter()
-                .filter_map(|(child_name, child_tail)| {
-                    let child_dep_path =
-                        aube_lockfile::resolve_dep_edge(child_name, child_tail, |k| {
-                            graph.packages.contains_key(k)
-                        })?;
-                    index_of.get(&child_dep_path).copied()
-                })
-                .collect()
-        })
-        .collect();
-    // Reversed once so `pop()` walks children in original order.
-    for iter in child_iters.iter_mut() {
-        iter.reverse();
-    }
-    for start in 0..n {
-        if index[start] != usize::MAX {
-            continue;
-        }
-        let mut call_stack: Vec<usize> = vec![start];
-        index[start] = next_index;
-        lowlink[start] = next_index;
-        next_index += 1;
-        stack.push(start);
-        on_stack[start] = true;
-        while let Some(&v) = call_stack.last() {
-            if let Some(w) = child_iters[v].pop() {
-                if index[w] == usize::MAX {
-                    index[w] = next_index;
-                    lowlink[w] = next_index;
-                    next_index += 1;
-                    stack.push(w);
-                    on_stack[w] = true;
-                    call_stack.push(w);
-                } else if on_stack[w] {
-                    lowlink[v] = lowlink[v].min(index[w]);
-                }
-            } else {
-                if lowlink[v] == index[v] {
-                    let mut component = Vec::new();
-                    loop {
-                        let w = stack.pop().unwrap();
-                        on_stack[w] = false;
-                        component.push(nodes[w].clone());
-                        if w == v {
-                            break;
-                        }
-                    }
-                    out.push(component);
-                }
-                call_stack.pop();
-                if let Some(&parent) = call_stack.last() {
-                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Group selected dependency builds into children-first phases.
 ///
 /// The graph walk includes non-building packages only when they connect two
@@ -415,7 +334,7 @@ pub(super) fn dependency_build_phases(
     graph: &LockfileGraph,
     selected: &BTreeSet<String>,
 ) -> Vec<Vec<String>> {
-    let mut components = tarjan_scc(graph);
+    let mut components = aube_lockfile::graph_hash::dependency_cycles(graph);
     for members in &mut components {
         members.sort();
     }

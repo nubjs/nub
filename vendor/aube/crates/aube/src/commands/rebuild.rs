@@ -194,14 +194,39 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                 .unwrap_or(false);
             let canonicalize_package_dir = cfg!(windows) && shared_store;
             if shared_store {
-                let current = super::install::BuildKeys::new(
-                    &graph,
-                    &policy,
-                    aube_settings::resolved::default_trust(&settings_ctx),
-                    node_version.as_deref(),
-                );
-                if !crate::state::read_build_keys(&cwd).is_some_and(|keys| keys.cover(&current)) {
-                    relink_to_build(&cwd, &graph).await?;
+                let max_length = super::resolve_virtual_store_dir_max_length(&settings_ctx);
+                // What is about to build on the path of a project that does not.
+                let misplaced = || -> Vec<&aube_lockfile::LockedPackage> {
+                    let keys = crate::state::read_build_keys(&cwd).unwrap_or_default();
+                    graph
+                        .packages
+                        .iter()
+                        .filter(|(dep_path, pkg)| {
+                            selected
+                                .as_ref()
+                                .is_none_or(|names| names.contains(&pkg.name))
+                                && closure.as_ref().is_none_or(|only| only.contains(*dep_path))
+                                && super::install::package_build_is_allowed(&policy, pkg)
+                                && !keys.covers(dep_path, node_version.as_deref())
+                                && super::install::materialized_pkg_dir(
+                                    &aube_dir, dep_path, &pkg.name, max_length, None,
+                                )
+                                .exists()
+                        })
+                        .map(|(_, pkg)| pkg)
+                        .collect()
+                };
+                if !misplaced().is_empty() {
+                    let scripts = super::LifecycleScripts::resolve(&settings_ctx);
+                    relink_to_build(&cwd, &manifest, &modules_dir_name, scripts).await?;
+                    if let Some(pkg) = misplaced().first() {
+                        return Err(miette!(
+                            "cannot build {}: the last install left out the project it is installed for; \
+                             run `{}`, which also runs the approved scripts",
+                            pkg.spec_key(),
+                            aube_util::cmd("install")
+                        ));
+                    }
                 }
             }
             let prefer_symlinked_executables =
@@ -317,21 +342,41 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
 /// output in all of them.
 async fn relink_to_build(
     cwd: &std::path::Path,
-    graph: &aube_lockfile::LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+    modules_dir_name: &str,
+    scripts: super::LifecycleScripts,
 ) -> miette::Result<()> {
     let mut opts = super::install::InstallOptions::with_mode(super::install::FrozenMode::Frozen);
     opts.project_dir = Some(cwd.to_path_buf());
     opts.dep_selection = crate::state::read_dep_selection(cwd);
-    // `rebuild` runs the scripts itself, for the packages it was asked for.
+    // `rebuild` runs the scripts itself, for the packages it was asked for. A
+    // git dependency's `prepare` is no part of that: it makes the files the
+    // last install linked, so it runs if it ran then.
     opts.set_ignore_scripts(Some(true));
+    opts.git_prepare = Some(
+        crate::state::read_build_keys(cwd).map_or(!scripts.ignored(), |keys| keys.git_prepared),
+    );
     opts.control = super::install::InstallControl::silent();
-    // What a `--filter` install left out stays out.
-    if let Some(linked) = crate::state::known_linked_importers(cwd)
-        && !graph.importers.keys().all(|key| linked.contains(key))
-    {
-        opts.workspace_filter = aube_workspace::selector::EffectiveFilter::from_filters(
-            linked.iter().map(|importer| format!("./{importer}")),
-        );
+    // What a `--filter` install left out stays out, unless an earlier install
+    // linked it. That one may have linked dependency groups the last one left
+    // out, so a selection without them is not applied to it.
+    if let Some(mut linked) = crate::state::known_linked_importers(cwd) {
+        let importers = super::install::parse_installed_graph(cwd, manifest, true)
+            .map(|graph| graph.importers)
+            .unwrap_or_default();
+        if opts.dep_selection == super::install::DepSelection::All {
+            let still_linked = importers.iter().filter(|(importer, deps)| {
+                let modules_dir = cwd.join(importer).join(modules_dir_name);
+                deps.iter()
+                    .any(|dep| modules_dir.join(&dep.name).symlink_metadata().is_ok())
+            });
+            linked.extend(still_linked.map(|(importer, _)| importer.clone()));
+        }
+        if importers.is_empty() || !importers.keys().all(|key| linked.contains(key)) {
+            opts.workspace_filter = aube_workspace::selector::EffectiveFilter::from_filters(
+                linked.iter().map(|importer| format!("./{importer}")),
+            );
+        }
     }
     Box::pin(super::install::run(opts)).await.wrap_err_with(|| {
         format!(

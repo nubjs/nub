@@ -545,7 +545,7 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// Raised when a change to how a lockfile is read links a different tree from
 /// the same bytes. [`required_links_revision`] then says which formats it
 /// changed, and their installed trees are linked again.
-const LINKS_REVISION: u32 = 2;
+const LINKS_REVISION: u32 = 3;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
 /// lockfile's, `None` when only the members have lockfiles.
@@ -563,7 +563,9 @@ fn links_outdated(
     }
     // 2: a package in the shared store is linked to the optional peers it
     // declares that the lockfile leaves unresolved.
-    revision < 2 && installed_in_shared_store(project_dir)
+    // 3: a package there that this project builds, and one in a dependency
+    // cycle with it, no longer shares its path with a project that does not.
+    revision < 3 && installed_in_shared_store(project_dir)
 }
 
 /// Whether the installed packages live in the shared store, read from the
@@ -3316,9 +3318,9 @@ mod tests {
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
 
-        // Revision 2 changed only trees in the shared store, which the
+        // Later revisions changed only trees in the shared store, which the
         // virtual store's entries say.
-        layout.links_revision = 1;
+        layout.links_revision = 2;
         let virtual_store = crate::commands::resolve_virtual_store_dir_for_cwd(&project_dir);
         let entry = virtual_store.join("a@1.0.0");
         std::fs::create_dir_all(&entry).expect("entry should write");

@@ -71,6 +71,7 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) side_effects_cache_readonly_setting: bool,
     pub(super) strict_dep_builds_setting: bool,
     pub(super) scripts: crate::commands::LifecycleScripts,
+    pub(super) git_prepared: bool,
     pub(super) skip_root_lifecycle: bool,
     /// The lockfile read was npm's, so a `file:` directory link carries
     /// npm's link build pass ([`run_link_lifecycle_scripts`]).
@@ -285,6 +286,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         side_effects_cache_readonly_setting,
         strict_dep_builds_setting,
         scripts,
+        git_prepared,
         skip_root_lifecycle,
         npm_link_lifecycle,
         workspace_selection,
@@ -413,12 +415,19 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             .into_diagnostic()
             .wrap_err("failed to record the linked importers")?;
         let default_trust = aube_settings::resolved::default_trust(settings_ctx);
-        state::write_build_keys(
-            cwd,
-            &super::BuildKeys::new(graph, build_policy, default_trust, node_version),
-        )
-        .into_diagnostic()
-        .wrap_err("failed to record the packages linked to be built")?;
+        let mut build_keys = super::BuildKeys::new(
+            graph_for_link,
+            build_policy,
+            default_trust,
+            node_version,
+            git_prepared,
+        );
+        if let Some(earlier) = state::read_build_keys(cwd) {
+            build_keys = build_keys.keeping(earlier, graph_for_link);
+        }
+        state::write_build_keys(cwd, &build_keys)
+            .into_diagnostic()
+            .wrap_err("failed to record the packages linked to be built")?;
     }
 
     // 7a. Dependency lifecycle scripts (allowBuilds).

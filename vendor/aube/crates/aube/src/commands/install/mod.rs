@@ -416,42 +416,53 @@ pub(crate) fn build_may_key_engine(
     }
 }
 
-/// What the build policy adds to the shared store's paths: the engine, and
-/// the packages that carry it ([`build_may_key_engine`]). Recorded when a tree
-/// is linked, so `rebuild` can tell that a package it is about to build still
-/// sits on the path every project that does not build it uses.
+/// The installed packages that sit on a path of their own in the shared store
+/// because their build is allowed ([`build_may_key_engine`]), by graph key.
+/// Recorded when a tree is linked, so `rebuild` can tell that a package it is
+/// about to build still sits on the path of every project that does not.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct BuildKeys {
-    engine: Option<String>,
+    engine: String,
     packages: BTreeSet<String>,
+    /// Whether git dependencies were linked as their `prepare` left them.
+    pub(crate) git_prepared: bool,
 }
 
 impl BuildKeys {
     pub(crate) fn new(
-        graph: &aube_lockfile::LockfileGraph,
+        linked: &aube_lockfile::LockfileGraph,
         policy: &aube_scripts::BuildPolicy,
         default_trust_enabled: bool,
         node_version: Option<&str>,
+        git_prepared: bool,
     ) -> Self {
         Self {
-            engine: node_version.map(|v| aube_lockfile::graph_hash::engine_name_default(v).0),
-            packages: graph
+            engine: aube_lockfile::graph_hash::engine_name(node_version).0,
+            packages: linked
                 .packages
-                .values()
-                .filter(|pkg| build_may_key_engine(policy, pkg, default_trust_enabled))
-                .map(|pkg| {
-                    pkg.source_approval_key()
-                        .unwrap_or_else(|| format!("{}@{}", pkg.registry_name(), pkg.version))
-                })
+                .iter()
+                .filter(|(_, pkg)| build_may_key_engine(policy, pkg, default_trust_enabled))
+                .map(|(dep_path, _)| dep_path.clone())
                 .collect(),
+            git_prepared,
         }
     }
 
-    /// Whether a tree linked with these keys has every package of `current` on
-    /// a path of its own engine.
-    pub(crate) fn cover(&self, current: &Self) -> bool {
-        current.packages.is_empty()
-            || (self.engine == current.engine && current.packages.is_subset(&self.packages))
+    /// Carry over the packages outside `linked`, which a `--filter` install
+    /// leaves where `earlier` linked them.
+    pub(crate) fn keeping(mut self, earlier: Self, linked: &aube_lockfile::LockfileGraph) -> Self {
+        if earlier.engine == self.engine {
+            let kept = earlier.packages.into_iter();
+            self.packages
+                .extend(kept.filter(|dep_path| !linked.packages.contains_key(dep_path)));
+        }
+        self
+    }
+
+    /// Whether the package has the path the engine of `node_version` builds it on.
+    pub(crate) fn covers(&self, dep_path: &str, node_version: Option<&str>) -> bool {
+        self.engine == aube_lockfile::graph_hash::engine_name(node_version).0
+            && self.packages.contains(dep_path)
     }
 }
 
@@ -877,7 +888,12 @@ async fn run_inner(
     // started it. Starting them again here, as npm, pnpm, Yarn and Bun do, never
     // ends for a `postinstall` that installs, unless the script itself stops it.
     let scripts = super::LifecycleScripts::resolve(&settings_ctx).inside_project_script(nested);
-    if !scripts.ignored() {
+    let git_scripts = match opts.git_prepare {
+        Some(true) => super::LifecycleScripts::REQUESTED,
+        Some(false) => super::LifecycleScripts::OFF,
+        None => scripts,
+    };
+    if !scripts.ignored() || !git_scripts.ignored() {
         super::configure_script_settings(&cwd, &settings_ctx, Some(opts.script_command));
     }
 
@@ -1732,7 +1748,7 @@ async fn run_inner(
                     /*already_linked_shortcut=*/ None,
                     /*force_index_dep_paths=*/ &Default::default(),
                     virtual_store_dir_max_length,
-                    scripts,
+                    git_scripts,
                     network_concurrency_setting,
                     verify_store_integrity_setting,
                     strict_store_integrity_setting,
@@ -1970,7 +1986,7 @@ async fn run_inner(
                 .then_some(&lock_virtual_store_plan),
                 &lock_project_local_dep_paths,
                 virtual_store_dir_max_length,
-                scripts,
+                git_scripts,
                 network_concurrency_setting,
                 verify_store_integrity_setting,
                 strict_store_integrity_setting,
@@ -2364,7 +2380,7 @@ async fn run_inner(
                             &fetch_project_root,
                             local,
                             Some(&fetch_local_client),
-                            scripts,
+                            git_scripts,
                             fetch_git_prepare_depth,
                             fetch_inherited_build_policy.clone(),
                             &fetch_git_shallow_hosts,
@@ -3280,7 +3296,7 @@ async fn run_inner(
                         .then_some(&materialize_virtual_store_plan),
                         &project_local_dep_paths,
                         virtual_store_dir_max_length,
-                        scripts,
+                        git_scripts,
                         network_concurrency_setting,
                         verify_store_integrity_setting,
                         strict_store_integrity_setting,
@@ -3575,6 +3591,7 @@ async fn run_inner(
         side_effects_cache_readonly_setting,
         strict_dep_builds_setting,
         scripts,
+        git_prepared: !git_scripts.ignored(),
         skip_root_lifecycle: opts.skip_root_lifecycle,
         npm_link_lifecycle: settings::links_file_directories(
             lockfile_enabled.then_some(write_kind),
@@ -3791,24 +3808,36 @@ mod engine_fold_agreement_tests {
     }
 
     #[test]
-    fn build_keys_cover_a_policy_that_builds_no_more_than_the_linked_one() {
-        let mut graph = aube_lockfile::LockfileGraph::default();
-        for name in ["a", "b"] {
-            graph.packages.insert(format!("{name}@1.0.0"), locked(name));
-        }
-        let keys = |allow: &[&str], node: &str| {
+    fn build_keys_follow_the_last_install_that_linked_each_package() {
+        let graph = |names: &[&str]| {
+            let mut graph = aube_lockfile::LockfileGraph::default();
+            for name in names {
+                graph.packages.insert(format!("{name}@1.0.0"), locked(name));
+            }
+            graph
+        };
+        let keys = |linked: &aube_lockfile::LockfileGraph, allow: &[&str], node: &str| {
             let rules = allow
                 .iter()
                 .map(|name| (name.to_string(), aube_manifest::AllowBuildRaw::Bool(true)))
                 .collect();
             let policy = aube_scripts::BuildPolicy::from_config(&rules, &[], &[], false).0;
-            BuildKeys::new(&graph, &policy, false, Some(node))
+            BuildKeys::new(linked, &policy, false, Some(node), true)
         };
-        let linked = keys(&["a"], "22.15.0");
-        assert!(linked.cover(&keys(&["a"], "22.16.0")));
-        assert!(linked.cover(&keys(&[], "24.0.0")), "nothing to build");
-        assert!(!linked.cover(&keys(&["a", "b"], "22.15.0")), "b is new");
-        assert!(!linked.cover(&keys(&["a"], "24.0.0")), "another Node ABI");
+        let (all, only_b) = (graph(&["a", "b", "c"]), graph(&["b"]));
+
+        let full = keys(&all, &["a", "b"], "22.15.0");
+        assert!(full.covers("a@1.0.0", Some("22.16.0")));
+        assert!(!full.covers("c@1.0.0", Some("22.16.0")), "not allowed");
+        assert!(!full.covers("a@1.0.0", Some("24.0.0")), "another Node ABI");
+
+        // `--filter` relinks `b` alone, now denied; `c` was approved since.
+        let filtered = keys(&only_b, &["a", "c"], "22.15.0").keeping(full, &only_b);
+        assert!(filtered.covers("a@1.0.0", Some("22.15.0")));
+        assert!(!filtered.covers("b@1.0.0", Some("22.15.0")));
+        assert!(!filtered.covers("c@1.0.0", Some("22.15.0")), "not relinked");
+        let switched = keys(&only_b, &["b"], "24.0.0").keeping(filtered, &only_b);
+        assert!(!switched.covers("a@1.0.0", Some("24.0.0")));
     }
 
     fn locked(name: &str) -> aube_lockfile::LockedPackage {
