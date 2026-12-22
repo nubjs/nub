@@ -103,7 +103,7 @@ fn render_lockfile_version(value: &yaml_serde::Value) -> String {
 
 /// Parse a pnpm-lock.yaml file into a LockfileGraph.
 pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
-    parse_with_options(path, ParseOptions::default())
+    parse_text(path, &crate::read_lockfile(path)?, ParseOptions::default())
 }
 
 /// Erase pnpm's `(patch_hash=…)` markers from every key and dep-path
@@ -158,19 +158,22 @@ fn strip_patch_hash_markers(raw: &mut RawPnpmLockfile) {
     }
 }
 
-pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<LockfileGraph, Error> {
-    let content = crate::read_lockfile(path)?;
+pub(crate) fn parse_text(
+    path: &Path,
+    content: &str,
+    options: ParseOptions,
+) -> Result<LockfileGraph, Error> {
     // Parse the project document alone when pnpm 11+'s env document leads
     // the file, so the subset fast path still applies. A failure falls
     // back to the whole file so a diagnostic's span points into it.
-    let main = match super::env::split_env_document(&content) {
+    let main = match super::env::split_env_document(content) {
         (Some(_), main) => parse_raw_lockfile(main).ok(),
         (None, _) => None,
     };
     let mut raw = match main {
         Some(raw) => raw,
-        None => parse_raw_lockfile(&content)
-            .map_err(|e| Error::parse_yaml_err(path, content.clone(), &e))?,
+        None => parse_raw_lockfile(content)
+            .map_err(|e| Error::parse_yaml_err(path, content.to_string(), &e))?,
     };
     strip_patch_hash_markers(&mut raw);
 

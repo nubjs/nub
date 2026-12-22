@@ -1,6 +1,6 @@
 use super::{
     dep_path::{parse_dep_path, registry_name_from_qualified_version, version_to_dep_path},
-    parse, parse_with_options, write,
+    parse, parse_text, write,
 };
 use crate::{
     CatalogEntry, DepType, DirectDep, GitSource, LocalSource, LockedPackage, LockfileGraph,
@@ -5753,11 +5753,7 @@ snapshots:
 
 #[test]
 fn parser_allows_remote_tarball_resolution_without_integrity_when_not_strict() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pnpm-lock.yaml");
-    std::fs::write(
-        &path,
-        r#"
+    let content = r#"
 lockfileVersion: '9.0'
 importers:
   .:
@@ -5770,12 +5766,11 @@ packages:
     resolution: {tarball: https://registry.npmjs.org/demo/-/demo-1.0.0.tgz}
 snapshots:
   demo@1.0.0: {}
-"#,
-    )
-    .unwrap();
+"#;
 
-    let graph = parse_with_options(
-        &path,
+    let graph = parse_text(
+        Path::new("pnpm-lock.yaml"),
+        content,
         ParseOptions {
             strict_store_integrity: false,
             ..Default::default()

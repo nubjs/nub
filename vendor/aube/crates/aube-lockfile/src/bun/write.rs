@@ -29,6 +29,16 @@ pub fn write(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
+    let text = render(path, graph, manifest)?;
+    crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::Bun)
+}
+
+/// The text [`write`] puts in the file.
+pub(crate) fn render(
+    path: &Path,
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<String, Error> {
     use serde_json::{Value, json};
 
     // Canonicalize to one entry per (name, version). Skip links: a
@@ -642,8 +652,7 @@ pub fn write(
         versions,
         &top_level_extras,
     );
-    crate::atomic_write_lockfile(path, body.as_bytes(), crate::LockfileKind::Bun)?;
-    Ok(())
+    Ok(body)
 }
 
 /// The repository and commit `pkg` comes from.

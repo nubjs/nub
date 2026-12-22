@@ -354,6 +354,16 @@ pub fn write(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
+    let text = render(path, graph, manifest)?;
+    crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::Npm)
+}
+
+/// The text [`write`] puts in the file.
+pub(crate) fn render(
+    path: &Path,
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<String, Error> {
     // Key packages by `name@version` (ignore peer-context suffix) so
     // lookups from parent deps resolve to one canonical entry even if
     // the graph has several contextualized variants.
@@ -1043,8 +1053,7 @@ pub fn write(
         serde_json::to_string_pretty(&doc).map_err(|e| Error::parse(path, e.to_string()))?;
     // npm writes a trailing newline; match it so diffs stay clean.
     body.push('\n');
-    crate::atomic_write_lockfile(path, body.as_bytes(), crate::LockfileKind::Npm)?;
-    Ok(())
+    Ok(body)
 }
 
 /// Read npm's existing top-level install choices before replacing the file.
@@ -1058,7 +1067,7 @@ fn preferred_root_placements(
     let Ok(content) = crate::read_lockfile(path) else {
         return BTreeMap::new();
     };
-    let Ok(raw) = crate::parse_json::<RawNpmLockfile>(path, content) else {
+    let Ok(raw) = crate::parse_json::<RawNpmLockfile>(path, &content) else {
         return BTreeMap::new();
     };
     let mut preferred = BTreeMap::new();

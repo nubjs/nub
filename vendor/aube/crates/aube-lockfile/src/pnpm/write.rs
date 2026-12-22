@@ -66,6 +66,21 @@ mod tests {
 
 /// Write a LockfileGraph as pnpm-lock.yaml v9 format.
 pub fn write(path: &Path, graph: &LockfileGraph, manifest: &PackageJson) -> Result<(), Error> {
+    let text = render(path, graph, manifest)?;
+    // Atomic via tempfile + persist. Crash, Ctrl+C, or AV
+    // quarantine during the write used to leave the user with a
+    // truncated pnpm-lock.yaml on disk, next install failed to
+    // parse and the user thought their lockfile was gone. See
+    // atomic_write_lockfile for full rationale.
+    crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::Pnpm)
+}
+
+/// The text [`write`] puts in the file.
+pub(crate) fn render(
+    path: &Path,
+    graph: &LockfileGraph,
+    manifest: &PackageJson,
+) -> Result<String, Error> {
     let Built { lockfile, .. } = build(path, graph, manifest)?;
     let mut yaml = to_pnpm_yaml(&lockfile).map_err(|e| Error::parse(path, e.to_string()))?;
     // The env document (pnpm 11+'s package-manager pin) belongs to the
@@ -74,13 +89,7 @@ pub fn write(path: &Path, graph: &LockfileGraph, manifest: &PackageJson) -> Resu
     if let Some(env) = super::env::preserved_env_document(path) {
         yaml = super::env::compose_with_env_document(&env, &yaml);
     }
-    // Atomic via tempfile + persist. Crash, Ctrl+C, or AV
-    // quarantine during the write used to leave the user with a
-    // truncated pnpm-lock.yaml on disk, next install failed to
-    // parse and the user thought their lockfile was gone. See
-    // atomic_write_lockfile for full rationale.
-    crate::atomic_write_lockfile(path, yaml.as_bytes(), crate::LockfileKind::Pnpm)?;
-    Ok(())
+    Ok(yaml)
 }
 
 /// Project a `LockfileGraph` onto pnpm's v9 lockfile schema without

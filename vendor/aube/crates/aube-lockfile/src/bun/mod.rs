@@ -42,5 +42,6 @@ mod write;
 mod tests;
 
 pub use read::parse;
-pub(crate) use write::keep_github_entries;
+pub(crate) use read::parse_text;
 pub use write::write;
+pub(crate) use write::{keep_github_entries, render};
