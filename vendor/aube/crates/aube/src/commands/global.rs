@@ -460,39 +460,6 @@ pub fn find_package(pkg_dir: &Path, alias: &str) -> Option<GlobalPackageInfo> {
         .find(|info| info.aliases.iter().any(|a| a == alias))
 }
 
-/// Create a symlink (replacing any existing entry). Used both for hash
-/// pointers and for global bin entries. Delegates removal to
-/// `super::remove_existing` so an entry that happens to be a regular
-/// directory or a non-symlink file gets cleaned up correctly instead of
-/// silently failing the subsequent create with `EEXIST`.
-pub fn symlink_force(target: &Path, link: &Path) -> miette::Result<()> {
-    super::remove_existing(link)?;
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to symlink {}", link.display()))?;
-    }
-    #[cfg(windows)]
-    {
-        // Hash pointers target install dirs, so the common path uses
-        // `create_dir_link` (an NTFS junction — no Developer Mode
-        // required). The non-directory fallback is rare but still
-        // goes through the file-symlink syscall, which *does* need
-        // Developer Mode until cmd-shim generation lands.
-        if target.is_dir() {
-            aube_linker::create_dir_link(target, link)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to symlink {}", link.display()))?;
-        } else {
-            std::os::windows::fs::symlink_file(target, link)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to symlink {}", link.display()))?;
-        }
-    }
-    Ok(())
-}
-
 /// Whether a global install may write `<bin_dir>/<name>`.
 ///
 /// An empty slot is free. A slot owned by some install under `pkg_dir` is
@@ -620,12 +587,16 @@ fn slot_entry_is_ours(link: &Path, pkg_dir: &Path) -> bool {
 /// than overwritten, and rather than failing the whole install: the other
 /// packages in the same command still have to land, and the occupant is the
 /// user's to remove.
+///
+/// `replaced` gets what stood in each slot written, in order and on failure
+/// too, for a caller that deletes `install_dir` when this fails.
 pub fn link_bins(
     install_dir: &Path,
     bin_dir: &Path,
     pkg_dir: &Path,
     aliases: &[String],
     shim_opts: aube_linker::BinShimOptions,
+    replaced: &mut Vec<aube_linker::SavedBinShim>,
 ) -> miette::Result<Vec<String>> {
     std::fs::create_dir_all(bin_dir)
         .into_diagnostic()
@@ -670,9 +641,12 @@ pub fn link_bins(
                 continue;
             }
             let target = alias_dir.join(&rel);
+            let slot = replaced.len();
+            replaced.push(aube_linker::SavedBinShim::read(bin_dir, &name));
             aube_linker::create_bin_shim(bin_dir, &name, &target, shim_opts)
                 .into_diagnostic()
                 .wrap_err_with(|| format!("failed to create bin shim for {name}"))?;
+            replaced[slot].note_written();
             linked.push(name);
         }
     }

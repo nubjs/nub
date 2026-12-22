@@ -64,25 +64,62 @@ use std::path::{Component, Path, PathBuf};
 ///   absolute against `link`'s parent first).
 ///
 /// A leftover link, dangling link, or EMPTY directory occupying `link`
-/// is cleared and the create retried once — `junction::create` opens
-/// with `fs::create_dir`, so anything at the path surfaces as
-/// `ERROR_ALREADY_EXISTS` (os 183) before the reparse write, and the
-/// Unix `symlink` gives the equivalent `EEXIST`. Same shape as
-/// `write_shim_file` below, and the same deliberate restraint: the
-/// non-recursive `remove_dir` will NOT wipe a POPULATED directory, so a
-/// real package tree in the slot still surfaces the error rather than
-/// being silently destroyed by a generic helper. Callers that own the
-/// slot and know a full clear is correct do it themselves before
+/// is replaced through [`create_or_replace`]. A POPULATED directory is
+/// not: a real package tree in the slot still surfaces the error rather
+/// than being silently destroyed by a generic helper. Callers that own
+/// the slot and know a full clear is correct do it themselves before
 /// calling (see the `Stale` branch in `link.rs`).
 pub fn create_dir_link(target: &Path, link: &Path) -> io::Result<()> {
-    match create_dir_link_once(target, link) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let _ = std::fs::remove_file(link);
-            let _ = std::fs::remove_dir(link);
-            create_dir_link_once(target, link)
-        }
-        other => other,
+    create_or_replace(link, |link| create_dir_link_once(target, link))
+}
+
+/// Make the entry at `path` with `create`, which must fail when something is
+/// there. The new entry is then made beside it and renamed over it, so a
+/// failure leaves the old one in place.
+fn create_or_replace(path: &Path, create: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    let Err(refused) = create(path) else {
+        return Ok(());
+    };
+    // Not by the error's kind: Windows answers `Access is denied`, not
+    // `AlreadyExists`, for a file over a junction.
+    if path.symlink_metadata().is_err() {
+        return Err(refused);
     }
+    // A rename replaces a link or a file. An empty directory goes first, and a
+    // populated one is the caller's conflict to settle.
+    if aube_util::fs::is_real_dir(path) {
+        std::fs::remove_dir(path).map_err(|_| refused)?;
+        return create(path);
+    }
+    let staged = aube_util::fs_atomic::sibling_tempdir(path);
+    let placed = create(&staged).and_then(|()| rename_over(&staged, path));
+    if placed.is_err() {
+        let _ = aube_util::fs::remove_link(&staged);
+    }
+    placed
+}
+
+fn rename_over(staged: &Path, path: &Path) -> io::Result<()> {
+    use aube_util::fs_atomic::rename_with_retry;
+    // NTFS renames over a junction as over a file. ReFS, which a Dev Drive
+    // uses, refuses: there the old one steps aside, and back on a failure.
+    #[cfg(windows)]
+    if std::fs::read_link(path).is_ok() {
+        if std::fs::rename(staged, path).is_ok() {
+            return Ok(());
+        }
+        let aside = aube_util::fs_atomic::sibling_tempdir(path);
+        let moved = rename_with_retry(path, &aside).is_ok();
+        let placed = rename_with_retry(staged, path);
+        if moved {
+            let _ = match placed {
+                Ok(()) => aube_util::fs::remove_link(&aside),
+                Err(_) => std::fs::rename(&aside, path),
+            };
+        }
+        return placed;
+    }
+    rename_with_retry(staged, path)
 }
 
 fn create_dir_link_once(target: &Path, link: &Path) -> io::Result<()> {
@@ -212,7 +249,6 @@ pub fn create_bin_shim(
         let link_path = bin_dir.join(name);
         let link_parent = link_path.parent().unwrap_or(bin_dir);
         std::fs::create_dir_all(link_parent)?;
-        let _ = std::fs::remove_file(&link_path);
         if write_shim {
             let rel = relative_bin_target(link_parent, target);
             let node_path = opts
@@ -220,20 +256,21 @@ pub fn create_bin_shim(
                 .then(|| shim_node_path(link_parent, bin_dir, opts.hidden_modules_dir, "/", ":"));
             let launch = detect_bin_launch(target);
             if let Some(prog) = shim_name_shadows_its_interpreter(name, &launch) {
+                let _ = std::fs::remove_file(&link_path);
                 warn_bin_shim_name_is_interpreter(name, prog);
                 return Ok(());
             }
-            std::fs::write(
-                &link_path,
-                generate_posix_shim(&launch, &rel, node_path.as_deref()),
-            )?;
+            let shim = generate_posix_shim(&launch, &rel, node_path.as_deref());
+            create_or_replace(&link_path, |path| write_shim_file(path, shim.as_bytes()))?;
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&link_path, std::fs::Permissions::from_mode(0o755))?;
             if matches!(launch, BinLaunch::Direct) && target.exists() {
                 let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755));
             }
         } else {
-            std::os::unix::fs::symlink(symlink_bin_target(link_parent, target), &link_path)?;
+            let link_target = symlink_bin_target(link_parent, target);
+            create_or_replace(&link_path, |path| {
+                std::os::unix::fs::symlink(&link_target, path)
+            })?;
             use std::os::unix::fs::PermissionsExt;
             if target.exists() {
                 let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755));
@@ -244,15 +281,6 @@ pub fn create_bin_shim(
     {
         let link_path = bin_dir.join(name);
         let link_parent = link_path.parent().unwrap_or(bin_dir);
-        // Clear stale shims or legacy symlinks. Old aube versions wrote
-        // these as junctions. `remove_file` fails on a junction, so
-        // fall through to `remove_dir` to avoid leaving a stale entry
-        // that later `fs::write` cannot overwrite (ERROR_ALREADY_EXISTS).
-        for p in win_shim_paths(bin_dir, name) {
-            if std::fs::remove_file(&p).is_err() {
-                let _ = std::fs::remove_dir(&p);
-            }
-        }
         // Tolerate `AlreadyExists` from the parent mkdir. Rayon-parallel
         // callers race on the same `.bin/`. Windows also returns os 183
         // spuriously when the dir sits behind a junction, even when the
@@ -272,6 +300,9 @@ pub fn create_bin_shim(
         // to `node` (#394).
         let launch = detect_bin_launch(target);
         if let Some(prog) = shim_name_shadows_its_interpreter(name, &launch) {
+            for p in win_shim_paths(bin_dir, name) {
+                let _ = std::fs::remove_file(&p);
+            }
             warn_bin_shim_name_is_interpreter(name, prog);
             return Ok(());
         }
@@ -288,18 +319,13 @@ pub fn create_bin_shim(
             .extend_node_path
             .then(|| shim_node_path(link_parent, bin_dir, opts.hidden_modules_dir, "/", ";"));
 
-        write_shim_file(
-            &bin_dir.join(format!("{name}.cmd")),
-            generate_cmd_shim(&launch, &rel_backslash, node_path_backslash.as_deref()).as_bytes(),
-        )?;
-        write_shim_file(
-            &bin_dir.join(format!("{name}.ps1")),
-            generate_ps1_shim(&launch, &rel_fwdslash, node_path_fwdslash.as_deref()).as_bytes(),
-        )?;
-        write_shim_file(
-            &bin_dir.join(name),
-            generate_sh_shim(&launch, &rel_fwdslash, node_path_fwdslash.as_deref()).as_bytes(),
-        )?;
+        let [sh_path, cmd_path, ps1_path] = win_shim_paths(bin_dir, name);
+        let cmd = generate_cmd_shim(&launch, &rel_backslash, node_path_backslash.as_deref());
+        let ps1 = generate_ps1_shim(&launch, &rel_fwdslash, node_path_fwdslash.as_deref());
+        let sh = generate_sh_shim(&launch, &rel_fwdslash, node_path_fwdslash.as_deref());
+        for (path, shim) in [(cmd_path, cmd), (ps1_path, ps1), (sh_path, sh)] {
+            create_or_replace(&path, |path| write_shim_file(path, shim.as_bytes()))?;
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -476,24 +502,93 @@ pub fn remove_bin_shim(bin_dir: &Path, name: &str) {
     }
 }
 
-/// Atomic shim write. Stale dir or junction at `dst` makes `fs::write`
-/// fail with `ERROR_ALREADY_EXISTS` (os 183). Try direct write first.
-/// On that error, wipe whatever blocks the path (file, dir, junction)
-/// and retry once. Fast path stays allocation-free.
-#[cfg(windows)]
-fn write_shim_file(dst: &Path, contents: &[u8]) -> io::Result<()> {
-    match std::fs::write(dst, contents) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists || e.raw_os_error() == Some(183) => {
-            // `remove_dir` (non-recursive) clears an empty dir or a
-            // junction. A populated dir at a shim path is a real
-            // conflict. Let the retry write surface that error instead
-            // of silently wiping the subtree with `remove_dir_all`.
-            let _ = std::fs::remove_file(dst);
-            let _ = std::fs::remove_dir(dst);
-            std::fs::write(dst, contents)
+/// Write one executable wrapper script at `path`, which must be free: through
+/// a symlink left there, it would overwrite the package's own file.
+fn write_shim_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use aube_util::fs_atomic::{WriteOutcome, write_excl};
+    match write_excl(path, contents, Some(0o755))? {
+        WriteOutcome::Created => Ok(()),
+        WriteOutcome::AlreadyExists => Err(io::ErrorKind::AlreadyExists.into()),
+    }
+}
+
+/// What stood where [`create_bin_shim`] is about to write, read beforehand so
+/// that a failed global install can put back the commands it took over.
+pub struct SavedBinShim {
+    bin_dir: PathBuf,
+    name: String,
+    before: Entries,
+    written: Option<Entries>,
+}
+
+/// Each path a command has, and what is there.
+type Entries = Vec<(PathBuf, Option<SavedEntry>)>;
+
+#[derive(PartialEq)]
+enum SavedEntry {
+    #[cfg(unix)]
+    Link(PathBuf),
+    Script(Vec<u8>),
+}
+
+impl SavedBinShim {
+    /// `name` must have passed [`validate_bin_name`].
+    pub fn read(bin_dir: &Path, name: &str) -> Self {
+        Self {
+            bin_dir: bin_dir.to_path_buf(),
+            name: name.to_string(),
+            before: SavedEntry::read_all(bin_dir, name),
+            written: None,
         }
-        Err(e) => Err(e),
+    }
+
+    /// Note what [`create_bin_shim`] wrote, so that [`Self::restore`] knows a
+    /// command another install has put there since.
+    pub fn note_written(&mut self) {
+        self.written = Some(SavedEntry::read_all(&self.bin_dir, &self.name));
+    }
+
+    /// Best effort: the caller is already reporting the failure that led here.
+    pub fn restore(&self) {
+        let now = SavedEntry::read_all(&self.bin_dir, &self.name);
+        if self.written.as_ref().is_some_and(|written| *written != now) {
+            return;
+        }
+        if self.before.iter().all(|(_, saved)| saved.is_none()) {
+            return remove_bin_shim(&self.bin_dir, &self.name);
+        }
+        for (path, saved) in &self.before {
+            let _ = match saved {
+                Some(saved) => create_or_replace(path, |path| saved.write(path)),
+                None => std::fs::remove_file(path),
+            };
+        }
+    }
+}
+
+impl SavedEntry {
+    fn read_all(bin_dir: &Path, name: &str) -> Entries {
+        #[cfg(windows)]
+        let paths = win_shim_paths(bin_dir, name);
+        #[cfg(not(windows))]
+        let paths = [bin_dir.join(name)];
+        paths.map(|path| (path.clone(), Self::read(&path))).into()
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        if let Ok(target) = std::fs::read_link(path) {
+            return Some(Self::Link(target));
+        }
+        std::fs::read(path).ok().map(Self::Script)
+    }
+
+    fn write(&self, path: &Path) -> io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Link(target) => std::os::unix::fs::symlink(target, path),
+            Self::Script(contents) => write_shim_file(path, contents),
+        }
     }
 }
 
@@ -1652,6 +1747,26 @@ mod tests {
         assert_eq!(cmd1, cmd2);
     }
 
+    /// Old versions wrote a command as a junction.
+    #[cfg(windows)]
+    #[test]
+    fn a_shim_replaces_a_junction_and_leaves_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin_dir, package) = (dir.path().join("bin"), dir.path().join("pkg"));
+        std::fs::create_dir(&bin_dir).unwrap();
+        std::fs::create_dir(&package).unwrap();
+        let script = package.join("cli.js");
+        std::fs::write(&script, "#!/usr/bin/env node\n").unwrap();
+        create_dir_link(&package, &bin_dir.join("tool")).unwrap();
+
+        create_bin_shim(&bin_dir, "tool", &script, BinShimOptions::default()).unwrap();
+
+        for shim in win_shim_paths(&bin_dir, "tool") {
+            assert!(shim.symlink_metadata().unwrap().is_file());
+        }
+        assert!(script.exists());
+    }
+
     #[cfg(windows)]
     #[test]
     fn remove_bin_shim_removes_all_files() {
@@ -1795,6 +1910,60 @@ mod tests {
             block.contains("exec node \"$basedir/../pkg/cli.js\" \"$@\""),
             "the PATH fallback must still launch the target with its own args:\n{block}",
         );
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_replaced_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool");
+        std::fs::write(&path, "old").unwrap();
+
+        create_or_replace(&path, |at| {
+            write_shim_file(at, b"new")?;
+            Err(io::Error::other("the disk is full"))
+        })
+        .unwrap_err();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// No room for a suffix on the name of the entry made beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_a_shim_with_the_longest_name_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (dir.path().join("old"), dir.path().join("new"));
+        for target in [&old, &new] {
+            std::fs::create_dir(target).unwrap();
+            std::fs::write(target.join("cli.js"), "#!/usr/bin/env node\n").unwrap();
+        }
+        let name = "a".repeat(255);
+
+        let link = dir.path().join(&name);
+        create_dir_link(&old, &link).unwrap();
+        create_dir_link(&new, &link).unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap(), new);
+
+        for prefer_symlinked_executables in [None, Some(false)] {
+            let opts = BinShimOptions {
+                prefer_symlinked_executables,
+                ..Default::default()
+            };
+            let bin_dir = tempfile::tempdir_in(dir.path()).unwrap();
+            let shim = bin_dir.path().join(&name);
+            let entry = || {
+                (
+                    std::fs::read_link(&shim).ok(),
+                    std::fs::read(&shim).unwrap(),
+                )
+            };
+            create_bin_shim(bin_dir.path(), &name, &old.join("cli.js"), opts).unwrap();
+            let before = entry();
+            create_bin_shim(bin_dir.path(), &name, &new.join("cli.js"), opts).unwrap();
+            assert_ne!(entry(), before);
+            assert_eq!(std::fs::read_dir(bin_dir.path()).unwrap().count(), 1);
+        }
     }
 
     /// Which names collide, and which only look like they do.
