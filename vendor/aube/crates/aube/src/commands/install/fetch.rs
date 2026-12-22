@@ -207,7 +207,7 @@ pub(super) async fn import_local_source(
             // twice.
             let url = g.url.clone();
             let resolved = g.resolved.clone();
-            let spec = local.specifier();
+            let spec = aube_util::url::redact_url(&local.specifier());
             let hosted = aube_lockfile::parse_hosted_git(&url);
             let remotes = aube_lockfile::git_remote_urls(&url);
             let codeload_url = hosted.as_ref().and_then(|h| h.tarball_url(&resolved));
@@ -349,7 +349,7 @@ pub(super) async fn import_local_source(
 
             let index = import_package_directory(store, &pkg_root, deploy_all_files)
                 .await
-                .map_err(|e| miette!("failed to import {}: {e}{chain}", local.specifier()))?;
+                .map_err(|e| miette!("failed to import {spec}: {e}{chain}"))?;
             Ok(Some(index))
         }
         LocalSource::RemoteTarball(t) => {

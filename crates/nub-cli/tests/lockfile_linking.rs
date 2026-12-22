@@ -3485,12 +3485,13 @@ fn audit_covers_every_project_of_a_shared_lockfile() {
     project.nub(&["audit"]);
 }
 
-/// pnpm clones the address its lockfile records. Of a repository only SSH
-/// reaches, pnpm 11 records the SSH address and pnpm 12 the HTTPS one, however the
-/// project spells it. Both keep a login the project declares. pnpm 12 refuses the
-/// marker of a host's archive on a clone.
+/// pnpm clones the address its lockfile records. pnpm 11 records one that works:
+/// SSH's where only SSH reaches the repository or the project asks for it, HTTPS's
+/// otherwise. pnpm 12 always records HTTPS's. Either ends in `.git` however the
+/// project spells it, and keeps a declared login. pnpm 12 refuses the marker of a
+/// host's archive on a clone.
 #[test]
-fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
+fn a_private_repository_is_recorded_as_the_projects_pnpm_does() {
     let registry = Registry::start(&[]);
     let project = registry.project();
     let repo = registry.root.join("acme/leaf.git");
@@ -3503,9 +3504,11 @@ fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
         &gitconfig,
         format!(
             "[user]\n name = t\n email = t@example.com\n\
-             [url \"file:///{served}/acme/\"]\n insteadOf = ssh://git@github.com/acme/\n\
+             [url \"file:///{served}/acme/\"]\n insteadOf = ssh://git@github.com/acme/\n \
+             insteadOf = https://github.com/corp/\n insteadOf = https://github.com/both/\n \
+             insteadOf = ssh://git@github.com/both/\n\
              [url \"file:///{served}/unreachable/\"]\n insteadOf = https://github.com/acme/\n \
-             insteadOf = https://me:token@github.com/acme/\n"
+             insteadOf = https://me:token@github.com/acme/\n insteadOf = ssh://git@github.com/corp/\n"
         ),
     )
     .unwrap();
@@ -3538,12 +3541,17 @@ fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
         "ssh://git@github.com/acme/leaf.git",
         "https://me:token@github.com/acme/leaf.git",
     );
+    let corp = "https://github.com/corp/leaf.git";
+    let both = "ssh://git@github.com/both/leaf.git";
     for (pnpm, declared, address) in [
         ("11.29.1", "github:acme/leaf", ssh),
         ("12.30.1", "github:acme/leaf", https),
         ("12.30.1", "git+ssh://git@github.com/acme/leaf.git", https),
         ("11.29.1", login, login),
         ("12.30.1", login, login),
+        ("11.29.1", "git+https://github.com/corp/leaf", corp),
+        ("11.29.1", "git+ssh://git@github.com/corp/leaf.git", corp),
+        ("11.29.1", "git+ssh://git@github.com/both/leaf.git", both),
     ] {
         project.write(
             "package.json",
