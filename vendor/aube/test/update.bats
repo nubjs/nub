@@ -379,21 +379,21 @@ YAML
 	# the entry in the catalog | what a row's middle cell installs
 	while IFS='|' read -r declared installed; do
 		rm -rf node_modules ./*lock*
-		echo '{"name":"root","private":true,"dependencies":{"z-odd":"catalog:"}}' >package.json
+		echo '{"name":"root","private":true,"dependencies":{"z-negative":"catalog:"}}' >package.json
 		# The lockfile keeps the version of the first install where the entry admits it.
-		for range in 0.1.0 "$declared"; do
-			printf 'packages:\n  - "."\ncatalog:\n  z-odd: npm:is-odd@%s\n' "$range" >pnpm-workspace.yaml
+		for range in 1.0.0 "$declared"; do
+			printf 'packages:\n  - "."\ncatalog:\n  z-negative: npm:is-negative@%s\n' "$range" >pnpm-workspace.yaml
 			run aube install
 			assert_success
 		done
 		# Space moves the row to its middle cell, and Return confirms.
 		run bash -c "printf ' \r' | script -qec 'aube update --interactive' /dev/null"
 		assert_success
-		run node -p 'require("./node_modules/z-odd/package.json").version'
+		run node -p 'require("./node_modules/z-negative/package.json").version'
 		assert_output "$installed"
 	done <<-'CASES'
-		^0.1.0|0.1.2
-		0.1.0|0.1.2
+		^1.0.0|1.0.1
+		1.0.0|1.0.1
 	CASES
 }
 
