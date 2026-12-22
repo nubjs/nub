@@ -44,10 +44,6 @@ inputs:
     description: "Write always-auth=true into the temporary user-level .npmrc."
     required: false
     default: "false"
-  token:
-    description: "Token for GitHub-API rate-limit relief when resolving nub's version range (and Node downloads on GHES). Defaults to github.token on github.com."
-    required: false
-    default: ${{ github.server_url == 'https://github.com' && github.token || '' }}
   provision-node:
     description: "Set to false to leave Node alone: nothing installed, nothing fronted on PATH, and the node-version output empty. For a job where actions/setup-node already put the wanted Node on PATH. nub still resolves the project's pin at its own invocation. Default: true."
     required: false
@@ -68,6 +64,9 @@ inputs:
     required: false
   mirror-token:
     description: "Accepted for setup-node compatibility; ignored in v1."
+    required: false
+  token:
+    description: "Accepted for setup-node compatibility; ignored. Neither Nub nor Node is looked up through GitHub's API."
     required: false
 
 outputs:
@@ -179,7 +178,6 @@ runs:
       env:
         VERSION: ${{ steps.resolve.outputs.version }}
         SPEC: ${{ steps.resolve.outputs.spec }}
-        GITHUB_TOKEN: ${{ inputs.token }}
       run: |
         set -euo pipefail
         root="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/nub/${VERSION}/${RUNNER_ARCH}"
@@ -213,7 +211,6 @@ runs:
       env:
         VERSION: ${{ steps.resolve.outputs.version }}
         SPEC: ${{ steps.resolve.outputs.spec }}
-        GITHUB_TOKEN: ${{ inputs.token }}
       run: |
         $ErrorActionPreference = "Stop"
         $cacheRoot = if ($env:RUNNER_TOOL_CACHE) { $env:RUNNER_TOOL_CACHE } else { $env:RUNNER_TEMP }
