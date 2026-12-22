@@ -1197,3 +1197,33 @@ fn an_install_leaves_the_projects_own_files_in_node_modules() {
         }
     }
 }
+
+// pnpm's hoisted linker lists where it put each package, so what the list
+// lacks is the project's own. That record outlives Nub's first install.
+#[test]
+fn a_tree_pnpm_hoisted_keeps_the_projects_own_files() {
+    let fixture = Fixture::new();
+    let manifest = |dependencies: &str| {
+        format!(
+            r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@11.29.1","dependencies":{{{dependencies}}}}}"#
+        )
+    };
+    fixture.write("app/.npmrc", "node-linker=hoisted\n");
+    fixture.write("app/dep/package.json", &local_package("dep", ""));
+    fixture.write(
+        "app/node_modules/.modules.yaml",
+        r#"{"nodeLinker":"hoisted","hoistedLocations":{"old@1.0.0":["node_modules/old"],"@acme/old@1.0.0":["node_modules/@acme/old"]}}"#,
+    );
+    for name in ["old", "@acme/old", "own", "@acme/own"] {
+        fixture.write(&format!("app/node_modules/{name}/index.js"), "");
+    }
+    let there = |name: &str| fixture.root.join("app/node_modules").join(name).exists();
+
+    for (dependencies, dep) in [("", false), (r#""dep":"file:./dep""#, true), ("", false)] {
+        fixture.write("app/package.json", &manifest(dependencies));
+        fixture.succeeds("app", &["install"]);
+        assert_eq!(there("dep"), dep);
+        assert!(!there("old") && !there("@acme/old"));
+        assert!(there("own") && there("@acme/own"));
+    }
+}
