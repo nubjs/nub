@@ -1,0 +1,32 @@
+---
+title: "Nub 0.11.6"
+description: Nub 0.11.6 is a bug-fix release, mostly for installs and lockfiles.
+author: The Nub Team
+date: 2026-12-22
+---
+
+Nub 0.11.6 is a bug-fix release, mostly for installs and lockfiles.
+
+<NubIntro />
+
+## Upgrading from 0.11.5
+
+- Setting `ignore-scripts=true` in `.npmrc` or the environment now disables project hooks and dependency builds; before, it was ignored ([#1228](https://github.com/nubjs/nub/pull/1228)).
+- Settings in `.npmrc` now follow npm's parser: inline `#` comments are stripped from unquoted values, and keys under a `[section]` header are no longer read as settings ([#1228](https://github.com/nubjs/nub/pull/1228)).
+- Local `file:` directories and unbuilt git dependencies now install only the files `npm pack` would publish, as in pnpm; set `deploy-all-files` to keep every file ([#1228](https://github.com/nubjs/nub/pull/1228)).
+- Packing with `nub pack` or `nub publish` now always excludes root lockfiles, root `node_modules`, `.git/`, and `.npmrc`, even when `files` in `package.json` matches them, as npm does ([#1270](https://github.com/nubjs/nub/pull/1270)).
+- A `.npmignore` or `.gitignore` inside a subdirectory now applies to that directory in `nub pack`, `nub publish`, `file:`, and git dependencies, as in npm and pnpm. An output folder whose build tool writes a `.gitignore` containing `*` now yields no files where 0.11.5 packed and installed the whole folder; put an empty `.npmignore` in that folder to turn its `.gitignore` off ([#1270](https://github.com/nubjs/nub/pull/1270), [#1278](https://github.com/nubjs/nub/pull/1278)).
+- Package `files` matching across `nub pack`, `nub publish`, `file:`, and git dependencies now honors `!` exclusions and patterns such as `/dist`, `dist/**`, and `dist/*.{js,d.ts}`. For `nub pack` and `nub publish`, those patterns can now pack files that 0.11.5 missed; for `file:` and git dependencies, honoring `files` can install fewer files than 0.11.5 did ([#1270](https://github.com/nubjs/nub/pull/1270), [#1278](https://github.com/nubjs/nub/pull/1278)).
+- Overlapping `overrides` now follow the project's package manager (the pinned pnpm rule, current pnpm when unpinned or in Nub projects, npm 11, or Bun): `--frozen-lockfile` fails on a different pick for a direct dependency until `nub install` rewrites it, and `nub update` no longer writes an override's version into the manifest or a catalog ([#1242](https://github.com/nubjs/nub/pull/1242), [#1252](https://github.com/nubjs/nub/pull/1252), [#1254](https://github.com/nubjs/nub/pull/1254)).
+- Workspace patterns now match as in pnpm and npm (`packages/**` includes `packages` itself, `*` matches one directory, and wildcards skip dot directories), which can change which packages count as members ([#1228](https://github.com/nubjs/nub/pull/1228)).
+- Boolean flags now follow pnpm's grammar: `--prod=false` turns the flag off, values other than `true` or `false` are refused, and `--prod --dev` installs production dependencies ([#1228](https://github.com/nubjs/nub/pull/1228)).
+- In pnpm projects, `pnpmfile`, `globalPnpmfile`, and `ignorePnpmfile` are now read instead of `pnpmfilePath`, and a frozen install fails if the pnpmfile changed since the lockfile was written ([#1228](https://github.com/nubjs/nub/pull/1228)).
+- A `.yarnrc.yml` beside `package.json` with no `yarn.lock` now counts as a Yarn project, so install commands stop and name the Yarn command or `nub pm use nub` ([#1227](https://github.com/nubjs/nub/pull/1227)); Yarn 2+ lockfiles with missing entries are now refused ([#1228](https://github.com/nubjs/nub/pull/1228)).
+- On Node 24.12+ and 25.2+, a program's own `module.register()` hooks and `--loader` now run before Nub's TypeScript handling, so they take effect on project `.ts` files ([#1235](https://github.com/nubjs/nub/pull/1235)).
+- Imported `.cts` files and CommonJS `.ts` files now run in Node's CommonJS loader, so they appear in `require.cache` and are shared with `require()` ([#1235](https://github.com/nubjs/nub/pull/1235)).
+
+The [full release notes](https://github.com/nubjs/nub/releases/tag/v0.11.6) list every change in this release.
+
+## Get started
+
+<GetStarted />

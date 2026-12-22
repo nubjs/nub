@@ -214,3 +214,4 @@ function plain(res, status, text) {
 }
 
 module.exports = { serve, listenOptions, displayUrl, isResponse };
+//# sourceURL=nub-runtime/fetch-serve.cjs

@@ -177,3 +177,4 @@ export function sweepCompileCache(dir, maxBytes, lowWater = Math.floor(maxBytes 
 
   return { scanned: entries.length, deleted, freed };
 }
+//# sourceURL=nub-runtime/cache-evict.mjs
