@@ -180,6 +180,20 @@ impl FileSources {
         }
     }
 
+    /// [`FileSources::load`] without the project's own files: the user,
+    /// managed and global tiers alone, read without opening a project file.
+    pub(crate) fn load_user(cwd: &Path) -> Self {
+        Self {
+            managed_aube_config: config::load_managed_aube_config_entries(),
+            user_npmrc: aube_registry::config::load_user_npmrc_settings(cwd),
+            project_npmrc: Vec::new(),
+            project_config_settings: Vec::new(),
+            user_aube_config: config::load_user_aube_config_entries(),
+            project_aube_config: Vec::new(),
+            global_config_yaml: load_global_config_yaml(),
+        }
+    }
+
     pub(crate) fn extend_project_sources(&mut self, cwd: &Path) {
         let npmrc = aube_registry::config::load_npmrc_entries_split(cwd);
         self.project_npmrc.extend(npmrc.project);
@@ -576,6 +590,21 @@ pub(crate) fn with_settings_ctx<T>(
     f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
 ) -> T {
     with_settings_ctx_and_cli(cwd, &[], f)
+}
+
+/// [`with_settings_ctx`] with no project source: no project `.npmrc`,
+/// project config or workspace YAML. For the settings that place the global
+/// install and bin directories, which no project may move, so a global
+/// command finds them where every other one does, from any directory (npm
+/// reads no project config in global mode).
+pub(crate) fn with_user_settings_ctx<T>(
+    cwd: &std::path::Path,
+    f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
+) -> T {
+    let files = FileSources::load_user(cwd);
+    let no_workspace = std::collections::BTreeMap::new();
+    let ctx = files.ctx(&no_workspace, aube_settings::values::process_env(), &[]);
+    f(&ctx)
 }
 
 pub(crate) fn with_settings_ctx_and_cli<T>(
