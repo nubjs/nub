@@ -459,12 +459,34 @@ fn dlx_install_options(allow_build: &[String]) -> InstallOptions {
     opts
 }
 
+/// Settings that say where a project keeps its own files, or whether it has
+/// them. In the scratch project a relative path names nothing, and an absolute
+/// one is still the caller's: installing into its `virtualStoreDir` would
+/// remove every package the scratch project does not use.
+const PROJECT_FILE_SETTINGS: [&str; 7] = [
+    "enableModulesDir",
+    "globalPnpmfile",
+    "lockfileDir",
+    "modulesDir",
+    "pnpmfile",
+    "virtualStoreDir",
+    "virtualStoreOnly",
+];
+
+fn places_project_files(npmrc_key: &str) -> bool {
+    let key = aube_settings::npmrc_base_key(npmrc_key);
+    PROJECT_FILE_SETTINGS
+        .iter()
+        .filter_map(|name| aube_settings::find(name))
+        .any(|setting| setting.npmrc_keys.contains(&key))
+}
+
 /// Forward the user's project-scope `.npmrc` into the dlx scratch project so
 /// the transient install reads the same per-project config `npx` would: the
 /// project registry, scoped registries + auth, and supply-chain settings like
-/// `minimumReleaseAge`. Only the *project* scope is forwarded — user/global
-/// npmrc are read by `install::run` independent of cwd, so re-emitting them
-/// would double-apply.
+/// `minimumReleaseAge`, but none of [`PROJECT_FILE_SETTINGS`]. Only the
+/// *project* scope is forwarded — user/global npmrc are read by `install::run`
+/// independent of cwd, so re-emitting them would double-apply.
 ///
 /// Entries come back already normalized to `key=value` pairs from the same
 /// loader `install::run` consumes, so re-parsing the synthesized file yields
@@ -478,7 +500,8 @@ fn write_project_npmrc_into_scratch(
     user_cwd: &std::path::Path,
     scratch_dir: &std::path::Path,
 ) -> miette::Result<()> {
-    let entries = aube_registry::config::load_project_npmrc_entries(user_cwd);
+    let mut entries = aube_registry::config::load_project_npmrc_entries(user_cwd);
+    entries.retain(|(key, _)| !places_project_files(key));
     if entries.is_empty() {
         return Ok(());
     }
@@ -834,6 +857,30 @@ mod tests {
         };
         assert_eq!(read(user.path()), [" child ", "a,b"]);
         assert_eq!(read(scratch.path()), read(user.path()));
+    }
+
+    #[test]
+    fn write_project_npmrc_leaves_out_where_the_project_keeps_its_files() {
+        for name in PROJECT_FILE_SETTINGS {
+            assert!(
+                aube_settings::find(name).is_some(),
+                "unknown setting {name}"
+            );
+        }
+        let user = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::write(
+            user.path().join(".npmrc"),
+            "virtual-store-dir=/app/.store\nmodulesDir=/app/deps\npnpmfile[]=a.cjs\nnode-linker=hoisted\n",
+        )
+        .unwrap();
+
+        write_project_npmrc_into_scratch(user.path(), scratch.path()).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(scratch.path().join(".npmrc")).unwrap(),
+            "node-linker=hoisted\n"
+        );
     }
 
     #[test]

@@ -418,8 +418,8 @@ fn a_detached_install_runs_no_project_pnpmfile() {
     let root = tmpdir();
     let home = user_home(&root, &registry);
 
-    // A pnpm project whose `.npmrc`, which `dlx` copies into its scratch
-    // project, names a pnpmfile by a path relative to the project.
+    // A pnpm project whose `.npmrc` names a pnpmfile, by a path that means
+    // nothing in the scratch project `dlx` copies that config to.
     let hooked = root.join("hooked");
     std::fs::create_dir_all(&hooked).unwrap();
     std::fs::write(
@@ -443,6 +443,40 @@ fn a_detached_install_runs_no_project_pnpmfile() {
     for args in [&["dlx", "tool"][..], &["add", "-g", "tool"]] {
         assert_ok(&nub(&hooked, &home, args), &args.join(" "));
     }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The scratch install shares none of the project's directories. Sharing its
+/// virtual store would remove the packages the project has installed there.
+#[test]
+fn dlx_leaves_the_projects_installed_packages_alone() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    let home = user_home(&root, &registry);
+    let app = root.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","packageManager":"pnpm@10.12.0","dependencies":{"dep":"1.0.0"}}"#,
+    )
+    .unwrap();
+    let absolute = app.display().to_string().replace('\\', "/");
+    std::fs::write(
+        app.join(".npmrc"),
+        format!("virtual-store-dir={absolute}/store\n"),
+    )
+    .unwrap();
+
+    assert_ok(&nub(&app, &home, &["install"]), "install");
+    let installed = app.join("node_modules/dep/package.json");
+    assert!(app.join("store").is_dir() && installed.is_file());
+
+    assert_ok(&nub(&app, &home, &["dlx", "tool"]), "dlx tool");
+    assert!(
+        installed.is_file(),
+        "dlx removed a package the project had installed"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
