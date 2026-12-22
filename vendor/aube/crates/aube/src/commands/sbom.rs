@@ -293,8 +293,9 @@ fn exclude_peer_only_packages<'a>(
             if peer_names.contains_key(name) {
                 continue;
             }
-            let child_path = format!("{name}@{version}");
-            if closure.contains_key(&child_path) {
+            if let Some(child_path) = graph.edge_target(name, version)
+                && closure.contains_key(&child_path)
+            {
                 stack.push(child_path);
             }
         }
@@ -326,7 +327,9 @@ fn collect_dev_only_packages<'a>(
             continue;
         };
         for (name, version) in &pkg.dependencies {
-            stack.push((format!("{name}@{version}"), dev_only));
+            if let Some(child_path) = graph.edge_target(name, version) {
+                stack.push((child_path, dev_only));
+            }
         }
     }
 
@@ -429,8 +432,10 @@ fn render_spdx(
     for (dep_path, child_id) in &id_map {
         let child_pkg = closure[dep_path];
         for (name, version) in &child_pkg.dependencies {
-            let child_dep_path = format!("{name}@{version}");
-            if let Some(grandchild_id) = id_map.get(&child_dep_path) {
+            if let Some(grandchild_id) = graph
+                .edge_target(name, version)
+                .and_then(|key| id_map.get(&key))
+            {
                 relationships.push(serde_json::json!({
                     "spdxElementId": child_id,
                     "relatedSpdxElement": grandchild_id,

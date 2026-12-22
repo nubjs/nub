@@ -1136,6 +1136,14 @@ impl LockfileGraph {
         self.packages.get(dep_path)
     }
 
+    /// The key of the package that `parent.dependencies[name] == value` leads
+    /// to, or `None` when it leads out of the graph. A key joined by hand misses
+    /// every git and tarball package, whose edges hold a URL: see
+    /// [`resolve_dep_edge`].
+    pub fn edge_target(&self, name: &str, value: &str) -> Option<String> {
+        resolve_dep_edge(name, value, |key| self.packages.contains_key(key))
+    }
+
     /// BFS the transitive closure of `roots` through `self.packages`,
     /// returning every reachable dep_path (roots included). Missing
     /// roots are skipped silently — a root without a matching package

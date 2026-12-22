@@ -1474,7 +1474,7 @@ impl Linker {
             if project_local {
                 self.reconcile_aube_dir_entry(aube_dir, dep_path, graph, pkg, nested_link_targets)?;
             } else {
-                self.reconcile_virtual_store_entry(dep_path, pkg, nested_link_targets)?;
+                self.reconcile_virtual_store_entry(dep_path, graph, pkg, nested_link_targets)?;
             }
             local_stats.packages_cached += 1;
             return Ok(local_stats);

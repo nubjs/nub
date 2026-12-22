@@ -2254,3 +2254,82 @@ fn install_from_lockfile_lists_local_packages_at_their_version() {
         assert!(stderr.contains(line), "missing {line:?} in:\n{stderr}");
     }
 }
+
+/// The edge to a git package holds its URL, not its key. Every command that
+/// walks the lockfile has to follow it, and a later install has to leave the
+/// link it made.
+#[test]
+fn a_git_package_under_another_is_found_and_stays_linked() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo(
+        &sbx,
+        &[
+            ("package.json", r#"{ "name": "leaf", "version": "1.0.0" }"#),
+            ("index.js", ""),
+        ],
+    );
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(sbx.home.join("prep-repo"))
+        .output()
+        .unwrap();
+    let leaf = format!("{url}#{}", String::from_utf8_lossy(&head.stdout).trim());
+    // The repository's next commit is the package that depends on the first.
+    let mid = format!(
+        r#"{{ "name": "mid", "version": "1.0.0", "dependencies": {{ "leaf": "{leaf}" }} }}"#
+    );
+    git_repo(&sbx, &[("package.json", &mid)]);
+    sbx.write_file(
+        ".npmrc",
+        "enableGlobalVirtualStore=true\nhoist=false\nblockExoticSubdeps=false\n",
+    );
+    sbx.write_manifest(&format!(
+        r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ "mid": "{url}" }} }}"#
+    ));
+    let modules = sbx.project.join("node_modules");
+    let run = |args: &[&str]| {
+        let out = sbx.cmd().args(args).assert().success();
+        let out = out.get_output();
+        String::from_utf8_lossy(&[&out.stdout[..], &out.stderr].concat()).into_owned()
+    };
+
+    for (lockfile, seed) in [
+        ("aube-lock.yaml", None),
+        (
+            "bun.lock",
+            Some(
+                r#"{ "lockfileVersion": 1, "workspaces": { "": { "name": "consumer" } }, "packages": {} }"#,
+            ),
+        ),
+    ] {
+        let _ = fs::remove_dir_all(&modules);
+        let _ = fs::remove_file(sbx.project.join("aube-lock.yaml"));
+        if let Some(seed) = seed {
+            sbx.write_file(lockfile, seed);
+        }
+        for pass in ["fresh", "clean", "second clean"] {
+            let _ = fs::remove_dir_all(&modules);
+            run(&["install"]);
+            assert!(sbx.project.join(lockfile).exists());
+            let mid = fs::canonicalize(modules.join("mid")).unwrap();
+            assert!(
+                mid.parent().unwrap().join("leaf/index.js").exists(),
+                "{lockfile}: leaf is not linked after the {pass} install"
+            );
+        }
+
+        let why = run(&["why", "leaf"]);
+        assert!(why.contains("mid"), "{lockfile}: why finds leaf:\n{why}");
+        let query = run(&["query", "leaf", "--parseable"]);
+        assert!(
+            query.contains("leaf@"),
+            "{lockfile}: query finds leaf:\n{query}"
+        );
+        let fetch = run(&["fetch", "--prod"]);
+        assert!(
+            fetch.contains("Fetching 2 of 2 packages"),
+            "{lockfile}: fetch counts leaf:\n{fetch}"
+        );
+    }
+}

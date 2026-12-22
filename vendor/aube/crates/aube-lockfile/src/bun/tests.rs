@@ -398,9 +398,7 @@ fn test_parse_github_dep() {
 
     // The vfs package parsed with its github: version and picked up
     // the transitive dep declared in the metadata slot.
-    let vfs_key = "vfs@github:collinstevens/vfs#0b6ea53abcdef";
-    assert!(graph.packages.contains_key(vfs_key));
-    let vfs = &graph.packages[vfs_key];
+    let vfs = graph.packages.values().find(|p| p.name == "vfs").unwrap();
     assert_eq!(
         vfs.dependencies.get("dep").map(String::as_str),
         Some("1.0.0")
@@ -437,7 +435,7 @@ fn test_parse_prefixless_local_tarball() {
     std::fs::write(tmp.path(), &content).unwrap();
 
     let graph = parse(tmp.path()).unwrap();
-    let pkg = &graph.packages["local-helper@tarballs/local-helper-1.0.0.tgz"];
+    let pkg = graph.packages.values().next().unwrap();
     assert!(
         matches!(pkg.local_source, Some(LocalSource::Tarball(_))),
         "prefixless bun tarball ident must be LocalSource::Tarball, got {:?}",
@@ -1543,6 +1541,33 @@ fn test_parse_reads_each_local_path_from_the_base_bun_wrote_it_against() {
     assert_eq!(source("root-tar"), tar("../out/root-tar-1.0.0.tgz"));
 }
 
+/// Under each member's own scope the same spelling is two archives.
+#[test]
+fn test_parse_keeps_two_members_archives_apart_when_their_paths_are_spelled_alike() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": { "name": "root" },
+    "apps/a": { "name": "a", "dependencies": { "foo": "file:./foo.tgz" } },
+    "apps/b": { "name": "b", "dependencies": { "foo": "file:./foo.tgz" } }
+  },
+  "packages": {
+    "a/foo": ["foo@./foo.tgz", {}],
+    "b/foo": ["foo@./foo.tgz", {}]
+  }
+}"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let graph = parse(tmp.path()).unwrap();
+    for member in ["apps/a", "apps/b"] {
+        let foo = &graph.packages[&graph.importers[member][0].dep_path];
+        assert_eq!(
+            foo.local_source,
+            Some(LocalSource::Tarball(Path::new(member).join("foo.tgz")))
+        );
+    }
+}
+
 /// Two manifests spelling one path can mean different archives. bun installs
 /// a concrete dependency's over a peer's and, within each, the root's, else
 /// the one from the member whose name sorts first.
@@ -1874,6 +1899,13 @@ fn test_parse_routes_non_registry_specs_to_localsource() {
         "https://*.tgz must be LocalSource::RemoteTarball, got {:?}",
         remote.local_source
     );
+
+    // Each has the key a fresh resolve gives it, so the two graphs of one
+    // project name one store entry.
+    for pkg in [vfs, localdir, localtgz, remote] {
+        let source = pkg.local_source.as_ref().unwrap();
+        assert_eq!(pkg.dep_path, source.dep_path(&pkg.name));
+    }
 }
 
 #[test]

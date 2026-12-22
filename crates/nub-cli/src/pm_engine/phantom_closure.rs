@@ -312,8 +312,7 @@ fn project_local_child<'a>(pkg: &'a LockedPackage, graph: &LockfileGraph) -> Opt
         .iter()
         .chain(pkg.optional_dependencies.iter())
         .find_map(|(name, tail)| {
-            let key =
-                aube_lockfile::resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k))?;
+            let key = graph.edge_target(name, tail)?;
             let source = graph.packages.get(&key)?.local_source.as_ref()?;
             (!source.is_globally_shareable() && !matches!(source, LocalSource::Link(_)))
                 .then_some(name.as_str())
@@ -656,16 +655,15 @@ fn should_seed(
 /// Reads `dependencies` ONLY: per [`LockedPackage`]'s contract that map is the
 /// resolved edge set with ACTIVE optionals and RESOLVED peer versions already
 /// MIRRORED in — exactly the depth-1 siblings on disk. A name enters only when its
-/// full dep_path (`{name}@{tail}`, the tail carrying any peer suffix) resolves in
-/// `graph.packages`; an unresolvable edge is dropped, erring toward SEED.
+/// edge leads to a package in the graph; an unresolvable edge is dropped, erring
+/// toward SEED.
 fn direct_dep_names(root_dep_path: &str, graph: &LockfileGraph) -> HashSet<String> {
     let mut names = HashSet::new();
     let Some(pkg) = graph.packages.get(root_dep_path) else {
         return names;
     };
     for (child_name, child_tail) in &pkg.dependencies {
-        let child_key = format!("{child_name}@{child_tail}");
-        if graph.packages.contains_key(&child_key) {
+        if graph.edge_target(child_name, child_tail).is_some() {
             names.insert(child_name.clone());
         }
     }
