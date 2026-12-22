@@ -48,9 +48,8 @@ const BUNDLED: &str = include_str!("../../assets/bundled-package-extensions.json
 
 /// The bundled `selector -> extension body` map, parsed once.
 ///
-/// Parsed once, on first use, rather than eagerly: the map is only ever built
-/// on a path that registers the engine context, so a command that never touches
-/// the package manager does not pay for it.
+/// Parsed once, on first use, rather than eagerly: only a command that resolves
+/// packages pays for it.
 pub(crate) fn bundled_package_extensions() -> &'static BTreeMap<String, serde_json::Value> {
     static PARSED: OnceLock<BTreeMap<String, serde_json::Value>> = OnceLock::new();
     PARSED.get_or_init(|| {
