@@ -261,9 +261,9 @@ runs:
         # hashes (the cachekey step), so both read this one lookup: every lockfile
         # Nub reads that is here. Which one Nub installs from depends on more than
         # its name (a declared package manager picks its own), so none stands for
-        # the rest.
+        # the rest. lock.yaml is the old name of nub.lock.
         lockfiles=""
-        for f in nub.lock pnpm-lock.yaml npm-shrinkwrap.json package-lock.json bun.lock bun.lockb yarn.lock; do
+        for f in nub.lock lock.yaml pnpm-lock.yaml npm-shrinkwrap.json package-lock.json bun.lock bun.lockb yarn.lock; do
           [ -f "$dir/$f" ] && lockfiles="${lockfiles:+$lockfiles }$f"
         done
         echo "lockfiles=$lockfiles" >> "$GITHUB_OUTPUT"
@@ -370,7 +370,9 @@ runs:
         {
           echo "pin-glob<<PINEOF"
           up="$prefix"
+          dirs=()
           while :; do
+            dirs+=("$up")
             for f in .node-version .nvmrc .tool-versions; do
               [ -f "$up$f" ] && echo "$up$f"
             done
@@ -380,6 +382,19 @@ runs:
           done
           echo "PINEOF"
         } >> "$GITHUB_OUTPUT"
+
+        # package.json can hold the pin too, and changes for many other reasons,
+        # so only its Node fields go in the key. Empty when there are none.
+        manifest_pin="$(node -e '
+          const found = process.argv.slice(1).flatMap((dir) => {
+            try {
+              const p = JSON.parse(require("fs").readFileSync(dir + "package.json", "utf8"));
+              return [(p.devEngines || {}).runtime, (p.engines || {}).node].filter(Boolean);
+            } catch { return []; }
+          });
+          if (found.length) console.log(require("crypto").createHash("sha256").update(JSON.stringify(found)).digest("hex").slice(0, 16));
+        ' "${dirs[@]}" 2>/dev/null | tr -d '\r' || true)"
+        echo "manifest-pin=$manifest_pin" >> "$GITHUB_OUTPUT"
 
     # 4. Restore/save nub's store + Node toolchains. The restore-keys ladder gives
     #    a partial warm hit even on a fresh lockfile (huge over cold).
@@ -392,9 +407,9 @@ runs:
           ${{ steps.cachepaths.outputs.store }}
           ${{ steps.cachepaths.outputs.node-cache }}
           ${{ steps.cachepaths.outputs.pm-cache }}
-        key: nub-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-prefix }}-${{ hashFiles(steps.cachekey.outputs.pin-glob) }}-${{ hashFiles(steps.cachekey.outputs.dep-glob) }}
+        key: nub-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-prefix }}-${{ hashFiles(steps.cachekey.outputs.pin-glob) }}${{ steps.cachekey.outputs.manifest-pin }}-${{ hashFiles(steps.cachekey.outputs.dep-glob) }}
         restore-keys: |
-          nub-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-prefix }}-${{ hashFiles(steps.cachekey.outputs.pin-glob) }}-
+          nub-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-prefix }}-${{ hashFiles(steps.cachekey.outputs.pin-glob) }}${{ steps.cachekey.outputs.manifest-pin }}-
           nub-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache-key-prefix }}-
 
     # 5. Write a NEUTRAL project .npmrc for registry auth — functionally
