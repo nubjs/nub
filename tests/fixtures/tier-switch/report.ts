@@ -5,4 +5,4 @@ enum Tag {
 
 const preloads = (process.env.NODE_OPTIONS ?? "").match(/[\\/]preload\.[cm]js/g) ?? [];
 const user = (globalThis as { userPreloads?: number }).userPreloads ?? 0;
-console.log(`${Tag.Report}:${process.version} nub-preloads=${preloads.length} user-preloads=${user}`);
+console.error(`${Tag.Report}:${process.version} nub-preloads=${preloads.length} user-preloads=${user}`);

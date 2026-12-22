@@ -7817,8 +7817,13 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
         args,
     );
     node_args.extend(runtime_v8_flags.iter().cloned());
+    // Without an ancestor Nub's preload, as in `spawn_node`: this launch adds its own.
     let sanitized_node_options = node_options.map(|existing| {
-        nub_core::node::flags::strip_unsupported_node_options(existing, &node.version)
+        let existing = match preload_path.as_deref() {
+            Some(own) => nub_core::node::spawn::drop_ancestor_preloads(existing, own),
+            None => existing.to_string(),
+        };
+        nub_core::node::flags::strip_unsupported_node_options(&existing, &node.version)
     });
 
     // In `forwarded_base` / `forwarded_explicit` order (above). `cmd` inherits

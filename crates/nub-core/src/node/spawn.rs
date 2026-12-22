@@ -3699,7 +3699,7 @@ fn is_runtime_cache_dir(dir: &str) -> bool {
 /// A match is removed, so this is stricter than [`is_nub_preload_entry`]: a plain
 /// `runtime` directory counts only when it is `own_preload`'s, because a user can keep a
 /// `runtime/preload.cjs` of their own.
-fn drop_ancestor_preloads(value: &str, own_preload: &str) -> String {
+pub fn drop_ancestor_preloads(value: &str, own_preload: &str) -> String {
     let parent = |path: &str| path.rsplit_once('/').map(|(dir, _)| dir.to_string());
     let own_dirs = [
         parent(&own_preload.replace('\\', "/")),
@@ -4653,37 +4653,50 @@ mod tests {
     /// tier's from this Nub, or any from another version, and nothing of the user's.
     #[test]
     fn an_ancestors_preload_is_dropped_and_the_users_kept() {
-        let own = "/src/nub/runtime/preload.mjs";
+        // Absolute on the platform running this, as every real preload path is: the
+        // matching file URL is built the platform's way.
+        let (root, url) = if cfg!(windows) {
+            ("C:/src/nub", "file:///C:/src/nub")
+        } else {
+            ("/src/nub", "file:///src/nub")
+        };
+        let own = format!("{root}/runtime/preload.mjs");
         let shipped = "/c/nub/runtime-0.9.7-0123abcd";
         for (inherited, kept) in [
             (
-                "--require=/src/nub/runtime/preload.cjs --title=x",
+                format!("--require={root}/runtime/preload.cjs --title=x"),
                 "--title=x",
             ),
             (
-                "--require=/src/nub/runtime/threadpool-snapshot.cjs --import=file:///src/nub/runtime/preload.mjs",
+                format!(
+                    "--require={root}/runtime/threadpool-snapshot.cjs --import={url}/runtime/preload.mjs"
+                ),
                 "",
             ),
             (
-                &format!("--require={shipped}/preload.cjs --conditions=nub"),
+                format!("--require={shipped}/preload.cjs --conditions=nub"),
                 "--conditions=nub",
             ),
             (
-                &format!("--import file://{shipped}/preload.mjs --title=x"),
+                format!("--import file://{shipped}/preload.mjs --title=x"),
                 "--title=x",
             ),
             // Not Nub's: another `runtime` directory, and a chainer, whose entries are
             // the user's.
             (
-                "--require=/app/runtime/preload.cjs",
+                "--require=/app/runtime/preload.cjs".to_string(),
                 "--require=/app/runtime/preload.cjs",
             ),
             (
-                "--import=file:///app/node_modules/.nub/preload-chain.ab12.mjs",
+                "--import=file:///app/node_modules/.nub/preload-chain.ab12.mjs".to_string(),
                 "--import=file:///app/node_modules/.nub/preload-chain.ab12.mjs",
             ),
         ] {
-            assert_eq!(drop_ancestor_preloads(inherited, own), kept, "{inherited}");
+            assert_eq!(
+                drop_ancestor_preloads(&inherited, &own),
+                kept,
+                "{inherited}"
+            );
         }
     }
 

@@ -1359,7 +1359,7 @@ fn a_launch_below_the_other_tier_loads_one_nub_preload() {
                 output.status.success(),
                 "`{inner_command}` on {version}: stderr={stderr}"
             );
-            let report = stdout.lines().find(|line| line.starts_with("report:"));
+            let report = stderr.lines().find(|line| line.starts_with("report:"));
             assert_eq!(
                 report,
                 Some(
@@ -1369,6 +1369,38 @@ fn a_launch_below_the_other_tier_loads_one_nub_preload() {
                 "`{inner_command}`: stdout={stdout} stderr={stderr}"
             );
         }
+    }
+
+    // `nub watch` puts its own NODE_OPTIONS together, and never exits by itself, so it
+    // gets the outer tier's preload directly.
+    let runtime = nub_core::node::spawn::find_public_preload(&nub_binary()).expect("a runtime");
+    for (inner, inherited) in [
+        (
+            compat,
+            format!("--require={}", runtime.replace(".mjs", ".cjs")),
+        ),
+        (
+            fast,
+            format!(
+                "--import={}",
+                nub_core::node::spawn::file_url_for_path(&runtime)
+            ),
+        ),
+    ] {
+        let (report, stdout) = run_nub_args_until_with_env(
+            inner,
+            "tier-switch",
+            &["watch", "report.ts"],
+            &[("NODE_OPTIONS", &inherited)],
+            "report:",
+            Duration::from_secs(30),
+            |line| line.to_string(),
+        )
+        .expect("both versions were found above");
+        assert!(
+            report.is_some_and(|line| line.contains("nub-preloads=1 user-preloads=0")),
+            "`nub watch` on {inner:?} below {inherited}: stdout={stdout}"
+        );
     }
 }
 
