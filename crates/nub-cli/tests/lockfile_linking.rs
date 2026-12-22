@@ -26,6 +26,8 @@ struct Package {
     optional: &'static [&'static str],
     /// The `os` list its manifest declares.
     os: &'static [&'static str],
+    /// The commands it provides, each of them its `index.js`.
+    bin: &'static [&'static str],
     source: &'static str,
     /// Has a `postinstall` that writes a `built` file.
     builds: bool,
@@ -84,6 +86,9 @@ impl Registry {
             });
             if !pkg.os.is_empty() {
                 manifest["os"] = json!(pkg.os);
+            }
+            if !pkg.bin.is_empty() {
+                manifest["bin"] = pkg.bin.iter().map(|name| (*name, "index.js")).collect();
             }
             if pkg.builds {
                 manifest["scripts"] = json!({
@@ -461,6 +466,22 @@ impl Project {
             String::from_utf8_lossy(&out.stdout).trim(),
             String::from_utf8_lossy(&out.stderr)
         )
+    }
+
+    /// The names in `.bin`, one for each command's three files on Windows.
+    fn commands(&self) -> Vec<String> {
+        let names: std::collections::BTreeSet<String> =
+            std::fs::read_dir(self.dir.join("node_modules/.bin"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| {
+                    let name = entry.file_name().into_string().unwrap();
+                    let command = name.strip_suffix(".cmd").or(name.strip_suffix(".ps1"));
+                    command.unwrap_or(&name).to_string()
+                })
+                .collect();
+        names.into_iter().collect()
     }
 
     fn entry(&self, name: &str) -> PathBuf {
@@ -1385,6 +1406,95 @@ fn a_root_prune_after_a_filtered_install_passes_a_member_it_left_out() {
             project.nub(&["rebuild"]);
             assert_eq!(app.load("dep"), "dep");
         }
+    }
+}
+
+/// The isolated layout keeps a removed package in the virtual store for days,
+/// so a command left in `.bin` still ran it.
+#[test]
+fn a_command_leaves_the_project_with_its_package() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "tool@1.0.0",
+            bin: &["tool", "dropped", "shared"],
+            source: "#!/usr/bin/env node\nconsole.log('tool 1');",
+            ..Default::default()
+        },
+        Package {
+            spec: "tool@2.0.0",
+            bin: &["tool", "shared"],
+            source: "#!/usr/bin/env node\nconsole.log('tool 2');",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            bin: &["other", "shared"],
+            source: "#!/usr/bin/env node\nconsole.log('other');",
+            ..Default::default()
+        },
+        Package {
+            spec: "dev@1.0.0",
+            bin: &["dev"],
+            source: "#!/usr/bin/env node\nconsole.log('dev');",
+            ..Default::default()
+        },
+    ]);
+    for linker in ["isolated", "hoisted"] {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}node-linker={linker}\n"));
+        let root = |tool: &str| {
+            json!({
+                "name": "root", "version": "1.0.0", "private": true,
+                "workspaces": ["packages/*"],
+                "dependencies": { "tool": tool, "other": "1.0.0" },
+                "devDependencies": { "dev": "1.0.0" },
+            })
+            .to_string()
+        };
+        project.write("package.json", &root("1.0.0"));
+        std::fs::create_dir_all(project.dir.join("packages/member")).unwrap();
+        // A hoisted tree would put the member's own dependency in the root.
+        let member_deps = match linker {
+            "isolated" => json!({ "tool": "1.0.0" }),
+            _ => json!({}),
+        };
+        project.write(
+            "packages/member/package.json",
+            &json!({ "name": "member", "version": "1.0.0", "dependencies": member_deps })
+                .to_string(),
+        );
+        let member = Project {
+            dir: project.dir.join("packages/member"),
+            home: project.home.clone(),
+        };
+        project.nub_shared_store(&["install"]);
+        let installed = ["dev", "dropped", "other", "shared", "tool"];
+        assert_eq!(project.commands(), installed, "{linker}");
+        assert_eq!(
+            project.nub(&["exec", "shared"]).trim(),
+            "tool 1",
+            "{linker}"
+        );
+
+        project.write("package.json", &root("2.0.0"));
+        project.nub_shared_store(&["install", "--filter", "root"]);
+        assert_eq!(
+            project.commands(),
+            ["dev", "other", "shared", "tool"],
+            "{linker}"
+        );
+        if linker == "isolated" {
+            // Not selected, and still on the old version.
+            assert_eq!(member.commands(), ["dropped", "shared", "tool"]);
+        }
+
+        project.nub_shared_store(&["remove", "-w", "tool"]);
+        assert_eq!(project.commands(), ["dev", "other", "shared"], "{linker}");
+        assert_eq!(project.nub(&["exec", "shared"]).trim(), "other", "{linker}");
+
+        project.nub_shared_store(&["prune", "--prod"]);
+        assert_eq!(project.commands(), ["other", "shared"], "{linker}");
     }
 }
 
