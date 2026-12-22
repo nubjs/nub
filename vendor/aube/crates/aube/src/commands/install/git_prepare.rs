@@ -249,44 +249,48 @@ pub(super) fn checkout_needs_build(
 /// Whether the install's build policy lets a git checkout be built.
 ///
 /// pnpm's `resolvePackageBuildPermission`. The policy is asked under the
-/// checkout's own manifest name, never the alias it is installed under,
-/// and under its source (`<name>@<url>#<commit>`, or the hosted archive
-/// URL) in place of a version. So only an exact source key, a
-/// `<name>@git+<repository>` key or allow-all approves it; a bare name
-/// cannot, since it would approve whatever bytes a repository serves. A
-/// deny skips the build and the checkout installs as it is. No rule at all
-/// fails the install, because an unbuilt checkout is usually a package
-/// with nothing in it to run.
+/// checkout's own manifest name and under its source
+/// (`<name>@<url>#<commit>`, or the hosted archive URL) in place of a
+/// version. So only an exact source key, a `<name>@git+<repository>` key or
+/// allow-all approves it; a bare name cannot, since it would approve
+/// whatever bytes a repository serves. A deny skips the build and the
+/// checkout installs as it is; it counts under `installed_as` too, the name
+/// the project gives the dependency, which pnpm never asks about and which
+/// approves nothing here. No rule at all fails the install, because an
+/// unbuilt checkout is usually a package with nothing in it to run.
 pub(super) fn checkout_build_allowed(
     policy: Option<&aube_scripts::BuildPolicy>,
     local: &aube_lockfile::LocalSource,
+    installed_as: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> miette::Result<bool> {
     let deny_all = aube_scripts::BuildPolicy::deny_all();
     let policy = policy.unwrap_or(&deny_all);
     let name = manifest.name.as_deref().unwrap_or("");
     let source = local.specifier();
-    let repository_key = local.git_repository_approval_key(name);
-    let source_keys = local.source_approval_keys(name);
-    let decisions: Vec<_> = source_keys
-        .iter()
-        .map(|key| {
+    let decided = |name: &str, decision: aube_scripts::AllowDecision| {
+        let repository_key = local.git_repository_approval_key(name);
+        local.source_approval_keys(name).iter().any(|key| {
             policy.decide_package_with_git_repository(
                 name,
                 &source,
                 Some(key),
                 repository_key.as_deref(),
-            )
+            ) == decision
         })
-        .collect();
-    if decisions.contains(&aube_scripts::AllowDecision::Deny) {
+    };
+    if [name, installed_as]
+        .iter()
+        .any(|name| decided(name, aube_scripts::AllowDecision::Deny))
+    {
         return Ok(false);
     }
-    if decisions.contains(&aube_scripts::AllowDecision::Allow) {
+    if decided(name, aube_scripts::AllowDecision::Allow) {
         return Ok(true);
     }
     let version = manifest.version.as_deref().unwrap_or("");
     let field = aube_manifest::allow_scripts_field_name();
+    let source_keys = local.source_approval_keys(name);
     // The keys hold no login; a token in the URL's query stays out of CI logs.
     let key = aube_util::url::redact_url(source_keys.first().unwrap_or(&source));
     let example = if field == aube_manifest::ROOT_ALLOW_SCRIPTS_KEY {
@@ -701,12 +705,13 @@ mod tests {
                 .collect();
             let (policy, warnings) = aube_scripts::BuildPolicy::from_config(&map, &[], &[], false);
             assert!(warnings.is_empty(), "{warnings:?}");
-            checkout_build_allowed(Some(&policy), &local, &manifest)
+            checkout_build_allowed(Some(&policy), &local, "renamed", &manifest)
         };
 
         let exact = format!("demo@https://github.com/acme/demo.git#{SHA}");
         let pnpm_exact = format!("demo@git+https://github.com/acme/demo.git#{SHA}");
         let repository = "demo@git+https://github.com/acme/demo.git";
+        let renamed = format!("renamed@https://github.com/acme/demo.git#{SHA}");
         for key in [exact.as_str(), &pnpm_exact, repository] {
             assert!(decide(&[(key, true)]).unwrap(), "{key} approves the build");
         }
@@ -714,6 +719,8 @@ mod tests {
             &[("demo", false)][..],
             &[(repository, false)][..],
             &[("demo", false), (exact.as_str(), true)][..],
+            &[("renamed", false), (exact.as_str(), true)][..],
+            &[(renamed.as_str(), false), (exact.as_str(), true)][..],
         ] {
             assert!(!decide(rules).unwrap(), "{rules:?} denies the build");
         }
@@ -721,6 +728,7 @@ mod tests {
             checkout_build_allowed(
                 Some(&aube_scripts::BuildPolicy::allow_all()),
                 &local,
+                "renamed",
                 &manifest
             )
             .unwrap()
@@ -731,6 +739,7 @@ mod tests {
             &[("demo", true)][..],
             &[("demo@1.0.0", true)][..],
             &[("*", true)][..],
+            &[(renamed.as_str(), true)][..],
         ] {
             let err = decide(rules).unwrap_err();
             assert_eq!(
