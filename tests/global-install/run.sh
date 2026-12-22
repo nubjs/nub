@@ -4,7 +4,7 @@
 # The unit tests in `vendor/aube/.../commands/global.rs` cover the ownership
 # LOGIC against constructed fixtures. This covers the INTEGRATION: a real
 # registry install, the real content store, the real symlink shapes the linker
-# produces, and the resolved on-disk layout. Three of the four defects below
+# produces, and the resolved on-disk layout. Four of the five defects below
 # were invisible to unit tests because they only appear once a package has
 # actually been installed.
 #
@@ -25,6 +25,8 @@
 #   4. Bins landed in a pnpm-named directory (`~/.local/share/pnpm`,
 #      `~/Library/pnpm`) that nothing puts on PATH, and the install reported
 #      success anyway. nubjs/nub#642, reported twice.
+#   5. In a bin dir that is a link, a second `install -g`, or `update -g`, took
+#      its own command for a foreign one and ended with no command at all.
 #
 # HOW THIS SCRIPT LIES TO YOU, if you let it. Every check here reads "clean"
 # when the command under test never ran, so a failed install prints a screen of
@@ -147,6 +149,28 @@ run install -g cowsay > "$ROOT/i5b.log" 2>&1
 blocks=$(grep -c '^# nub global bin$' "$HOME_DIR/.zshrc" 2>/dev/null || echo 0)
 [ "$blocks" = "1" ]; check "a second install leaves exactly one block (got $blocks)" $?
 grep -q "already configured" "$ROOT/i5b.log"; check "the second install says it is already configured" $?
+
+echo
+echo "== 6. a new version takes over its command in a bin dir that is a link =="
+# As a dotfiles repository makes it. From a folder at another depth the command
+# links straight into the content store, past the install that owns it.
+run remove -g cowsay >/dev/null 2>&1
+rm -rf "$BIN_DIR"
+mkdir -p "$HOME_DIR/dotfiles/home/me/bin"
+ln -s "$HOME_DIR/dotfiles/home/me/bin" "$BIN_DIR"
+version() { "$BIN_DIR/semver" --help 2>/dev/null | head -1; }
+run install -g semver@7.7.2 > "$ROOT/i6.log" 2>&1 || abort "install -g failed" "$ROOT/i6.log"
+[ "$(version)" = "SemVer 7.7.2" ]; check "the command runs (got $(version))" $?
+run install -g semver@7.7.3 > "$ROOT/i6b.log" 2>&1 || abort "second install -g failed" "$ROOT/i6b.log"
+[ "$(version)" = "SemVer 7.7.3" ]; check "a second install takes it over (got $(version))" $?
+run remove -g semver >/dev/null 2>&1
+[ -z "$(ls -A "$BIN_DIR")" ]; check "remove -g leaves nothing behind" $?
+# From an empty bin dir again: a command the step above lost would leave
+# `update -g` a free slot, and it would pass.
+run install -g semver@7.7.2 > "$ROOT/i6c.log" 2>&1 || abort "third install -g failed" "$ROOT/i6c.log"
+run update -g semver > "$ROOT/i6d.log" 2>&1 || abort "update -g failed" "$ROOT/i6d.log"
+case "$(version)" in "SemVer 7.7.2"|"") false ;; *) true ;; esac
+check "update -g takes it over (got $(version))" $?
 
 echo
 if [ "$fail" = "0" ]; then echo "ALL CHECKS PASSED"; else echo "FAILURES PRESENT"; fi

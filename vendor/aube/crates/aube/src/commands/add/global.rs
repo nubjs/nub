@@ -334,6 +334,11 @@ async fn run_global_inner(
         }
     }
 
+    let prior_bins: Vec<global::OwnedBin> = priors
+        .iter()
+        .flat_map(|prior| global::owned_bins(&prior.install_dir, &prior.aliases))
+        .collect();
+
     // Commit the new install *before* tearing down the priors. If the
     // hash pointer or bin-link step fails, the outer cleanup guard
     // wipes the new install dir but the priors survive — users never
@@ -361,6 +366,7 @@ async fn run_global_inner(
         &layout.pkg_dir,
         &aliases,
         shim_opts,
+        &prior_bins,
         replaced_bins,
     )?;
 
@@ -490,6 +496,7 @@ mod tests {
                     &pkg_dir,
                     &aliases,
                     opts,
+                    &[],
                     replaced,
                 )
             };
