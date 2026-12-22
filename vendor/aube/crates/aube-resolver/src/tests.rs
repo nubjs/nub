@@ -7865,6 +7865,90 @@ async fn npm_scopes_no_override_to_the_root_project() {
     }
 }
 
+// npm's nested form reaches everything below its parent, a workspace member
+// included. A package another path shares resolves once, and takes the override
+// though that path came first.
+#[tokio::test]
+async fn an_override_at_a_distance_reaches_what_another_path_shares() {
+    async fn resolve(
+        overrides: &[(&str, &str)],
+        projects: [&[&str]; 2],
+        existing: Option<&aube_lockfile::LockfileGraph>,
+    ) -> aube_lockfile::LockfileGraph {
+        let client = Arc::new(aube_registry::client::RegistryClient::new(
+            "http://127.0.0.1:0",
+        ));
+        let overrides = overrides
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let mut resolver = Resolver::new(client).with_overrides(overrides);
+        let range = |name: &str| (name.to_string(), "^1.0.0".to_string());
+        for (name, versions, dependency) in [
+            ("far", &["1.0.0"][..], Some("parent")),
+            ("parent", &["1.0.0"], Some("shared")),
+            ("another", &["1.0.0"], Some("path")),
+            ("path", &["1.0.0"], Some("shared")),
+            ("shared", &["1.0.0"], Some("middle")),
+            ("middle", &["1.0.0"], Some("leaf")),
+            ("leaf", &["1.0.0", "2.0.0"], None),
+        ] {
+            let mut packument = make_packument(name, versions, versions[versions.len() - 1]);
+            for version in packument.versions.values_mut() {
+                version.dependencies.extend(dependency.map(range));
+            }
+            resolver.cache.insert(name.to_string(), packument);
+        }
+        let project = |name: &str, dependencies: &[&str]| PackageJson {
+            name: Some(name.to_string()),
+            dependencies: dependencies.iter().map(|name| range(name)).collect(),
+            ..Default::default()
+        };
+        let manifests = [
+            (".".to_string(), project("app", projects[0])),
+            (
+                "packages/member".to_string(),
+                project("member", projects[1]),
+            ),
+        ];
+        resolver
+            .resolve_workspace(&manifests, existing, &std::collections::HashMap::new())
+            .await
+            .unwrap()
+    }
+    let leaves = |graph: &aube_lockfile::LockfileGraph| -> Vec<String> {
+        let packages = graph.packages.values();
+        let leaves = packages.filter(|package| package.name == "leaf");
+        leaves.map(|package| package.version.clone()).collect()
+    };
+    let pinned = &[("parent>**>leaf", "2.0.0")][..];
+    let removed = &[("parent>**>leaf", "-")][..];
+    let member = &[("member>**>leaf", "2.0.0")][..];
+    let two = &[("parent>**>leaf", "2.0.0"), ("member>**>middle", "1.0.0")][..];
+    let none = &[][..];
+    for (overrides, projects, want) in [
+        (pinned, [&["parent"][..], none], &["2.0.0"][..]),
+        (pinned, [&["shared", "parent"], none], &["2.0.0"]),
+        (pinned, [&["shared", "far"], none], &["2.0.0"]),
+        (pinned, [&["shared"], &["far"]], &["2.0.0"]),
+        (pinned, [&["shared"], none], &["1.0.0"]),
+        (removed, [&["shared", "parent"], none], &[]),
+        (removed, [&["shared", "far"], none], &[]),
+        (member, [&["shared"], &["shared"]], &["2.0.0"]),
+        (member, [&["shared"], none], &["1.0.0"]),
+        (two, [&["parent"], &["another"]], &["2.0.0"]),
+    ] {
+        let graph = resolve(overrides, projects, None).await;
+        assert_eq!(leaves(&graph), want, "{overrides:?} in {projects:?}");
+        let again = resolve(overrides, projects, Some(&graph)).await;
+        assert_eq!(leaves(&again), want, "{overrides:?} in {projects:?}, again");
+        let without = resolve(&[], projects, Some(&graph)).await;
+        assert_eq!(leaves(&without), ["1.0.0"], "{projects:?} without it");
+        let added = resolve(overrides, projects, Some(&without)).await;
+        assert_eq!(leaves(&added), want, "{overrides:?} added in {projects:?}");
+    }
+}
+
 #[tokio::test]
 async fn fresh_resolve_preserves_jsr_name_as_folder_name() {
     let jsr_collections = make_packument("@jsr/std__collections", &["1.1.6"], "1.1.6");

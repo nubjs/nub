@@ -194,6 +194,12 @@ pub(crate) struct ResolveDriver<'a> {
     /// Importer paths → the name and version of each project whose direct
     /// dependencies an override's `parent>child` reaches when it is `parent`.
     importer_idents: BTreeMap<String, (String, String)>,
+    /// Packages an override names somewhere above its target, as npm's nested
+    /// form does.
+    distant_parents: FxHashSet<String>,
+    /// Which of those each package was reached under, by dep_path; see
+    /// [`Self::reach`].
+    reached_under: FxHashMap<String, Vec<(String, String)>>,
     /// Importer paths → direct dep records, populated as root tasks
     /// resolve.
     importers: BTreeMap<String, Vec<DirectDep>>,
@@ -419,6 +425,15 @@ impl<'a> ResolveDriver<'a> {
             })
             .collect();
 
+        let previous_override_rules = existing
+            .map(|graph| override_rule::compile(&graph.overrides))
+            .unwrap_or_default();
+        let distant_parents = recorded_override_rules
+            .iter()
+            .chain(&previous_override_rules)
+            .flat_map(|rule| rule.distant_parents().map(str::to_string))
+            .collect();
+
         Self {
             resolver,
             existing,
@@ -430,11 +445,11 @@ impl<'a> ResolveDriver<'a> {
             importer_declared_dep_names,
             resolved: BTreeMap::new(),
             resolved_versions: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
-            previous_override_rules: existing
-                .map(|graph| override_rule::compile(&graph.overrides))
-                .unwrap_or_default(),
+            previous_override_rules,
             recorded_override_rules,
             importer_idents,
+            distant_parents,
+            reached_under: FxHashMap::default(),
             importers,
             queue,
             visited: FxHashSet::with_capacity_and_hasher(2048, Default::default()),
@@ -938,7 +953,7 @@ impl<'a> ResolveDriver<'a> {
             return Err(self.workspace_pkg_not_found(&task, &name));
         }
 
-        if self.try_sibling_dedupe(&task) {
+        if self.try_sibling_dedupe(&mut task) {
             return Ok(());
         }
 
@@ -1541,7 +1556,8 @@ impl<'a> ResolveDriver<'a> {
         // later in this iteration — so running the hook here would
         // just burn an IPC round-trip whose result is discarded.
         let prehook_dep_path = dep_path_for(&task.name, &picked_ref.version);
-        let already_visited = self.visited.contains(prehook_dep_path.as_str());
+        let already_visited = self.visited.contains(prehook_dep_path.as_str())
+            && !self.newly_reached(&task, &prehook_dep_path);
 
         if !already_visited {
             apply_package_extensions(
@@ -1550,7 +1566,7 @@ impl<'a> ResolveDriver<'a> {
             );
         }
 
-        // readPackage hook. Runs at most once per version-picked
+        // readPackage hook. Runs once per visit of a version-picked
         // package, before transitive enqueue.
         if !already_visited {
             picked_owned =
@@ -1686,6 +1702,7 @@ impl<'a> ResolveDriver<'a> {
         }
 
         // Skip if already fully processed this exact version
+        self.reach(&mut task, &dep_path);
         if self.visited.contains(dep_path.as_str()) {
             if task.is_root {
                 self.note_root_done();
@@ -1748,7 +1765,9 @@ impl<'a> ResolveDriver<'a> {
         // install.rs uses it to derive the real tarball URL
         // for aliased packages where `name` alone (`h3-v2`)
         // would 404.
-        if let Some(ref tx) = self.resolver.resolved_tx {
+        if let Some(ref tx) = self.resolver.resolved_tx
+            && !self.resolved.contains_key(&dep_path)
+        {
             let pending = self.queue.len()
                 + self.fetcher.in_flight_count()
                 + self.deferred_transitives.len()
@@ -2073,7 +2092,7 @@ impl<'a> ResolveDriver<'a> {
     /// package into `resolved`, streams to the early-fetch consumer,
     /// and enqueues the local package's transitives (except for
     /// `link:`, whose transitives are the target's responsibility).
-    async fn handle_local_source_task(&mut self, task: ResolveTask) -> Result<(), Error> {
+    async fn handle_local_source_task(&mut self, mut task: ResolveTask) -> Result<(), Error> {
         // Root-declared `pnpm.overrides` opts the user into the
         // rewritten `link:`/`file:` target by name, so they bypass
         // the exotic-subdep block — otherwise an override aimed at a
@@ -2404,6 +2423,7 @@ impl<'a> ResolveDriver<'a> {
             }
         }
         let dep_path = local.dep_path(&task.name);
+        self.reach(&mut task, &dep_path);
         let linked_name = task.name.clone();
 
         if task.is_root
@@ -2456,7 +2476,7 @@ impl<'a> ResolveDriver<'a> {
             let os: aube_lockfile::PlatformList = os.into_iter().collect();
             let cpu: aube_lockfile::PlatformList = cpu.into_iter().collect();
             let libc: aube_lockfile::PlatformList = libc.into_iter().collect();
-            self.resolved.insert(
+            let revisited = self.resolved.insert(
                 dep_path.clone(),
                 LockedPackage {
                     name: linked_name.clone(),
@@ -2476,7 +2496,9 @@ impl<'a> ResolveDriver<'a> {
                     ..Default::default()
                 },
             );
-            if let Some(ref tx) = self.resolver.resolved_tx {
+            if let Some(ref tx) = self.resolver.resolved_tx
+                && revisited.is_none()
+            {
                 let pending = self.queue.len()
                     + self.fetcher.in_flight_count()
                     + self.deferred_transitives.len()
@@ -3091,6 +3113,8 @@ impl<'a> ResolveDriver<'a> {
             return Ok(true);
         }
         let version = locked_pkg.version.clone();
+        let dep_path = dep_path_for(&task.name, &version);
+        self.reach(task, &dep_path);
         let mut child_ancestors = task.ancestors.to_vec();
         child_ancestors.push((task.name.clone(), version.clone()));
         let child_ancestors: Arc<[(String, String)]> = child_ancestors.into();
@@ -3100,7 +3124,6 @@ impl<'a> ResolveDriver<'a> {
             task.range = version;
             return Ok(false);
         };
-        let dep_path = dep_path_for(&task.name, &version);
 
         if task.is_root
             && let Some(deps) = self.importers.get_mut(&task.importer)
@@ -3143,7 +3166,9 @@ impl<'a> ResolveDriver<'a> {
                 self.resolved_times.insert(dep_path.clone(), t.clone());
             }
 
-            if let Some(ref tx) = self.resolver.resolved_tx {
+            if let Some(ref tx) = self.resolver.resolved_tx
+                && !self.resolved.contains_key(&dep_path)
+            {
                 let pending = self.queue.len()
                     + self.fetcher.in_flight_count()
                     + self.deferred_transitives.len()
@@ -3279,6 +3304,56 @@ impl<'a> ResolveDriver<'a> {
             self.note_root_done();
         }
         Ok(true)
+    }
+
+    /// The packages above `task` that an override names at a distance.
+    fn distant_parents_of(&self, task: &ResolveTask) -> Vec<(String, String)> {
+        self.importer_idents
+            .get(&task.importer)
+            .into_iter()
+            .chain(task.ancestors.iter())
+            .filter(|(name, _)| self.distant_parents.contains(name))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `task` puts the package at `dep_path` under a distant parent
+    /// that it was not under when it was visited.
+    fn newly_reached(&self, task: &ResolveTask, dep_path: &str) -> bool {
+        let known = self.reached_under.get(dep_path);
+        !self.distant_parents.is_empty()
+            && self.visited.contains(dep_path)
+            && self
+                .distant_parents_of(task)
+                .iter()
+                .any(|parent| known.is_none_or(|known| !known.contains(parent)))
+    }
+
+    /// Put `task`, about to visit the package at `dep_path`, under every
+    /// distant parent the package was reached under so far.
+    ///
+    /// A package resolves its dependencies once, whatever paths lead to it. An
+    /// override meant for one of those paths applies whichever came first, as in
+    /// npm, so one that adds a distant parent opens the package again.
+    fn reach(&mut self, task: &mut ResolveTask, dep_path: &str) {
+        if self.distant_parents.is_empty() {
+            return;
+        }
+        if self.newly_reached(task, dep_path) {
+            self.visited.remove(dep_path);
+            let elsewhere = |edge: &ResolveTask| edge.parent.as_deref() != Some(dep_path);
+            self.queue.retain(elsewhere);
+            self.deferred_transitives.retain(elsewhere);
+            self.deferred_auto_peers.retain(elsewhere);
+            self.deferred_database_edges.retain(elsewhere);
+        }
+        let parents = self.distant_parents_of(task);
+        let mut under = self.reached_under.remove(dep_path).unwrap_or_default();
+        under.retain(|parent| !parents.contains(parent));
+        under.extend(parents);
+        let missing = under.iter().filter(|p| !task.ancestors.contains(p));
+        task.ancestors = missing.chain(task.ancestors.iter()).cloned().collect();
+        self.reached_under.insert(dep_path.to_string(), under);
     }
 
     /// The dependencies of a package reused from the lockfile, or `None` when
@@ -3550,7 +3625,7 @@ impl<'a> ResolveDriver<'a> {
     /// pipelined loop it runs up-front so dedupable tasks never block
     /// on a fetch or a lockfile scan. Returns true when a satisfying,
     /// non-vulnerable sibling version was found and wired in.
-    fn try_sibling_dedupe(&mut self, task: &ResolveTask) -> bool {
+    fn try_sibling_dedupe(&mut self, task: &mut ResolveTask) -> bool {
         let pin = self.importer_pin(task);
         let Some(matched_ver) = self.resolved_versions.get(&task.name).and_then(|versions| {
             versions
@@ -3592,6 +3667,10 @@ impl<'a> ResolveDriver<'a> {
             {
                 return false;
             }
+        }
+        if self.newly_reached(task, &dep_path_for(&task.name, &matched_ver)) {
+            task.range = matched_ver;
+            return false;
         }
         self.link_to_existing_version(task, &matched_ver);
         true

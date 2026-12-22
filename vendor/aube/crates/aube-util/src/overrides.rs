@@ -16,6 +16,7 @@
 //! means one answer to which key claims a dependency and which wins.
 
 use indexmap::IndexMap;
+use std::cmp::Reverse;
 
 /// Raw selector key → replacement spec, in declaration order: pnpm breaks a
 /// tie between overlapping selectors by it. Comparing two maps ignores the
@@ -104,7 +105,24 @@ impl OverrideRule {
     /// Whether the selector names `name` under `ancestors`, whatever range the
     /// dependency declares.
     pub fn claims(&self, name: &str, ancestors: &[AncestorFrame<'_>]) -> bool {
-        self.target.name == name && match_parent_chain(&self.parents, ancestors)
+        self.parent_distance(name, ancestors).is_some()
+    }
+
+    /// How many ancestors lie below the innermost parent the selector names, or
+    /// all of them when it names none. `None` when it does not name `name`.
+    fn parent_distance(&self, name: &str, ancestors: &[AncestorFrame<'_>]) -> Option<usize> {
+        (self.target.name == name)
+            .then(|| match_parent_chain(&self.parents, ancestors))
+            .flatten()
+    }
+
+    /// The packages the selector names somewhere above its target, rather than
+    /// as its direct parent.
+    pub fn distant_parents(&self) -> impl Iterator<Item = &str> {
+        self.parents
+            .windows(2)
+            .filter(|pair| !pair[0].is_wildcard() && pair[1].is_wildcard())
+            .map(|pair| pair[0].name.as_str())
     }
 
     fn named_parents(&self) -> impl Iterator<Item = &Segment> {
@@ -291,48 +309,26 @@ pub struct AncestorFrame<'a> {
     pub version: &'a str,
 }
 
-fn match_parent_chain(parents: &[Segment], ancestors: &[AncestorFrame<'_>]) -> bool {
-    if parents.is_empty() {
-        return true;
-    }
-    // pnpm's `>` is the *direct dependency of* relationship — `a>b>c`
-    // means c's immediate parent is b, and b's immediate parent is a.
-    // Anchor the match at the innermost ancestor (`ancestors.last()`,
-    // which is the target's direct parent) and walk the selector's
-    // segments from the right. `**` wildcards absorb any number of
-    // ancestors further up the chain toward the root.
-    match_from_right(parents, ancestors)
-}
-
-fn match_from_right(parents: &[Segment], anc: &[AncestorFrame<'_>]) -> bool {
+/// Whether `parents` name the packages above a dependency, and how many of
+/// those lie below the innermost one named. `a>b` is a direct dependency, and a
+/// `**` absorbs any number of ancestors.
+fn match_parent_chain(parents: &[Segment], ancestors: &[AncestorFrame<'_>]) -> Option<usize> {
     let Some((last, rest)) = parents.split_last() else {
-        // All selector segments consumed. Any remaining ancestors
-        // above are free — the selector doesn't pin the root.
-        return true;
+        // Any ancestors left above are free: the selector does not pin the root.
+        return Some(ancestors.len());
     };
     if last.is_wildcard() {
-        // Absorb 0..=anc.len() innermost ancestors so the next (more
-        // outer) selector segment is free to anchor anywhere above.
-        for take in 0..=anc.len() {
-            let head = &anc[..anc.len() - take];
-            if match_from_right(rest, head) {
-                return true;
-            }
-        }
-        return false;
+        return (0..=ancestors.len()).find_map(|taken| {
+            let above = &ancestors[..ancestors.len() - taken];
+            match_parent_chain(rest, above).map(|distance| taken + distance)
+        });
     }
-    let Some((frame, head)) = anc.split_last() else {
-        return false;
-    };
-    if last.name != frame.name {
-        return false;
+    let (frame, above) = ancestors.split_last()?;
+    let version_matches = |req| version_in_req(frame.version, req);
+    if last.name != frame.name || !last.version_req.as_deref().is_none_or(version_matches) {
+        return None;
     }
-    if let Some(ref req) = last.version_req
-        && !version_in_req(frame.version, req)
-    {
-        return false;
-    }
-    match_from_right(rest, head)
+    match_parent_chain(rest, above).map(|_| 0)
 }
 
 fn version_in_req(version: &str, req: &str) -> bool {
@@ -356,7 +352,7 @@ pub fn ancestor_frames(ancestors: &[(String, String)]) -> Vec<AncestorFrame<'_>>
 }
 
 /// Which override applies when several match one dependency. Under every order
-/// a rule that names parents outranks one that does not.
+/// a rule that names a nearer parent goes first, and one that names none last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionOrder {
     /// The first declared, as npm and Yarn pick.
@@ -448,14 +444,22 @@ impl OverrideSelection {
         ancestors: &[(String, String)],
     ) -> Option<&'a str> {
         let declared = if self.catalog_ranges { range } else { spec };
-        let matching = most_named_parents(rules, ancestors, |r, frames| {
-            r.claims(name, frames)
-                && if self.npm_ranges && !crate::pkg::is_catalog_spec(declared) {
-                    r.target.claims_range_as_npm(declared)
-                } else {
-                    r.target.claims_range(declared)
-                }
-        });
+        let claims_range = if self.npm_ranges && !crate::pkg::is_catalog_spec(declared) {
+            Segment::claims_range_as_npm
+        } else {
+            Segment::claims_range
+        };
+        let frames = ancestor_frames(ancestors);
+        // The nearest named parent comes first, then the most of them.
+        let rank = |rule: &OverrideRule| {
+            let distance = rule.parent_distance(name, &frames)?;
+            let named = rule.named_parents().count();
+            claims_range(&rule.target, declared).then_some((distance, Reverse(named)))
+        };
+        let ranked: Vec<_> = rules.iter().filter_map(|r| Some((rank(r)?, r))).collect();
+        let first = ranked.iter().map(|(rank, _)| *rank).min()?;
+        let tied = ranked.iter().filter(|(rank, _)| *rank == first);
+        let matching: Vec<&OverrideRule> = tied.map(|(_, rule)| *rule).collect();
         self.order.pick(&matching).map(|r| r.replacement.as_str())
     }
 }
@@ -506,21 +510,6 @@ impl SelectionOrder {
             }
         }
     }
-}
-
-/// The matching rules that name the most parents, in declaration order.
-fn most_named_parents<'a>(
-    rules: &'a [OverrideRule],
-    ancestors: &[(String, String)],
-    is_match: impl Fn(&OverrideRule, &[AncestorFrame<'_>]) -> bool,
-) -> Vec<&'a OverrideRule> {
-    let frames = ancestor_frames(ancestors);
-    let matching: Vec<&OverrideRule> = rules.iter().filter(|r| is_match(r, &frames)).collect();
-    let most = matching.iter().map(|r| r.named_parents().count()).max();
-    matching
-        .into_iter()
-        .filter(|r| Some(r.named_parents().count()) == most)
-        .collect()
 }
 
 /// Whether the specifier `recorded` for a dependency of the importer at
@@ -929,6 +918,37 @@ mod tests {
             "^1",
             &[anc("a", "1.0.0"), anc("b", "1.0.0")]
         ));
+    }
+
+    #[test]
+    fn a_wildcard_below_a_parent_absorbs_the_packages_between() {
+        let r = rule("a>**>foo", "1.0.0");
+        assert!(matches(&r, "foo", "^1", &[anc("a", "1.0.0")]));
+        let deeper = [anc("a", "1.0.0"), anc("b", "1.0.0"), anc("c", "1.0.0")];
+        assert!(matches(&r, "foo", "^1", &deeper));
+        assert!(!matches(&r, "foo", "^1", &deeper[1..]));
+        // The nearest parent decides, then the one named with the most.
+        let pick = |keys: [&str; 2]| {
+            let rules = keys.map(|key| rule(key, key));
+            let above = ["a", "b", "c"].map(|name| (name.to_string(), "1.0.0".to_string()));
+            OverrideSelection::NPM
+                .pick(&rules, "foo", "^1", "^1", &above)
+                .map(str::to_string)
+        };
+        for (first, second) in [
+            ("b>**>foo", "a>**>foo"),
+            ("a>**>b>**>foo", "b>**>foo"),
+            ("c>foo", "a>**>b>**>foo"),
+            ("a>**>foo", "foo"),
+        ] {
+            assert_eq!(pick([first, second]).as_deref(), Some(first));
+            assert_eq!(pick([second, first]).as_deref(), Some(first));
+        }
+        let distant = |key| rule(key, "1").distant_parents().map(String::from).collect();
+        let names: Vec<Vec<String>> = ["a>**>b>**>foo", "a>b>**>foo", "a>foo", "**/foo"]
+            .map(distant)
+            .into();
+        assert_eq!(names, [vec!["a", "b"], vec!["b"], vec![], vec![]]);
     }
 
     #[test]
