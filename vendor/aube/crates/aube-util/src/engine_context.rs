@@ -366,8 +366,9 @@ pub struct EngineContext {
 
     /// Whether the synthetic entries outrank every real `.npmrc`, the project's
     /// included, as Bun's `bunfig.toml` files do since 1.4. `false` (default)
-    /// puts them all below the user's `.npmrc`, as Bun did before, and a
-    /// minimum release age always goes there.
+    /// puts them all below the user's `.npmrc`, as Bun did before. A minimum
+    /// release age ranks the same either way: the project's synthetic one below
+    /// the project's `.npmrc` and above the user's, the user's below both.
     pub synthetic_npmrc_wins: bool,
 
     /// Project-scoped settings supplied directly by an embedder. Unlike
