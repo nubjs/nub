@@ -1476,7 +1476,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         workspace_extra_fields: BTreeMap::new(),
     };
     let lockfile_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    super::excluded_links::restore(&mut graph, lockfile_dir);
+    super::excluded_links::restore(&mut graph, lockfile_dir, options.plain_range_links);
     Ok(graph)
 }
 

@@ -850,6 +850,7 @@ pub async fn ensure_for_cwd(cwd: &Path) -> miette::Result<Arc<RuntimeContext>> {
             aube_lockfile::ParseOptions {
                 strict_store_integrity: aube_settings::resolved::strict_store_integrity(ctx)
                     || aube_settings::resolved::paranoid(ctx),
+                ..Default::default()
             },
         )
     });
@@ -876,6 +877,7 @@ pub(crate) async fn ensure_for_cwd_with_manifest(
             aube_lockfile::ParseOptions {
                 strict_store_integrity: aube_settings::resolved::strict_store_integrity(ctx)
                     || aube_settings::resolved::paranoid(ctx),
+                ..Default::default()
             },
         )
     });
