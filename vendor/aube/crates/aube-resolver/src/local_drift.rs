@@ -138,6 +138,7 @@ pub fn local_dependency_drift(
 ) -> Option<String> {
     let overridden: BTreeSet<String> = crate::override_rule::compile(context.overrides)
         .into_iter()
+        .filter(|rule| rule.replacement.is_some())
         .map(|rule| rule.target.name)
         .collect();
     graph.packages.iter().find_map(|(dep_path, pkg)| {

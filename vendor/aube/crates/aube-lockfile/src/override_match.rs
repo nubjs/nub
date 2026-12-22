@@ -15,7 +15,9 @@ pub(crate) fn apply_by_lower_bound<'a>(
     let catalog_reference = aube_util::pkg::is_catalog_spec(spec);
     let applies = |rule: &&OverrideRule| {
         let req = rule.target.version_req.as_deref();
-        rule.parents.is_empty()
+        rule.block.is_empty()
+            && rule.parents.is_empty()
+            && rule.replacement.is_some()
             && rule.target.name == name
             && if catalog_reference {
                 rule.target.claims_range(spec)
@@ -31,7 +33,7 @@ pub(crate) fn apply_by_lower_bound<'a>(
     };
     keyed(true)
         .or_else(|| keyed(false))
-        .map(|r| r.replacement.as_str())
+        .and_then(|r| r.replacement.as_deref())
 }
 
 /// Lower-bound probe. A range whose extractable lower bound satisfies

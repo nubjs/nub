@@ -661,7 +661,7 @@ fn a_name_in_several_sections_is_read_and_written_as_bun_does() {
         assert_eq!(installed, expected, "{importer}");
     }
     let drift = graph.check_drift_workspace_for_kind(
-        &manifests,
+        crate::Projects::unlinked(&manifests),
         &Default::default(),
         &[],
         &BTreeMap::new(),
