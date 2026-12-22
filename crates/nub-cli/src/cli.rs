@@ -11036,7 +11036,7 @@ fn sha512_file_hex(path: &Path) -> Result<String> {
 /// lockfile on disk (the declaration already names the target, and rerunning
 /// `use` resumes the migration — idempotence is the contract, not atomicity).
 fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
-    use crate::pm_engine::use_align::{self, AlignPlan};
+    use crate::pm_engine::use_align::Alignment;
     use nub_core::pm::resolve;
 
     // A malformed package.json reads as "no project" downstream — surface the
@@ -11073,23 +11073,19 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
             Some(major) => major >= 2,
             None => aube_lockfile::yarn::is_berry_path(&root.join("yarn.lock")),
         };
-    let mut plan = use_align::plan_alignment(&root, name, berry)?;
-
-    // Refuse a conversion the target format can't faithfully represent
-    // (today: `use yarn` over a `workspace:`-protocol graph) BEFORE touching
-    // the manifest — a half-switch that pins yarn but writes no lockfile is
-    // exactly the silent-broken state we must avoid. The brand preflight must
-    // be registered first: the source parse reads workspace config, whose
-    // names freeze on first read.
+    // Every refusal fires here, BEFORE the manifest is touched: a half-switch that
+    // pins yarn but writes no lockfile is exactly the silent-broken state we must
+    // avoid. The brand preflight must be registered first: the plan reads the
+    // workspace's config, whose names freeze on first read.
     crate::pm_engine::engine_brand_preflight();
-    use_align::refuse_unconvertible(&root, name, &plan)?;
+    let mut alignment = Alignment::plan(&root, name, berry)?;
     let from_bun = aube_util::engine_context().read_bun_config;
 
     let (version, write) = resolve_provision_declare(name, spec, cwd, true, berry, |pm| {
         // A tag with no major (`yarn@berry`) can land on Yarn 2+: plan again
         // for Berry so its refusals still fire before anything is written.
         if !berry && pm == Some(nub_core::pm::Pm::YarnBerry) {
-            plan = use_align::plan_alignment(&root, name, true)?;
+            alignment = Alignment::plan(&root, name, true)?;
         }
         Ok(())
     })?;
@@ -11104,77 +11100,12 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
             "  package.json: devEngines.packageManager = {{ name: \"{name}\", version: \"{range}\", onFail: \"warn\" }}"
         );
     }
-    match plan {
-        AlignPlan::Fresh => {
-            println!(
-                "  no lockfile — the next install writes {}",
-                use_align::lockfile_name(name)
-            );
-        }
-        AlignPlan::Keep { kept, remove } => {
-            let kept_name = kept.file_name().unwrap_or_default().to_string_lossy();
-            println!("  {kept_name}: kept (already {name}'s format)");
-            for path in remove {
-                std::fs::remove_file(&path)
-                    .with_context(|| format!("removing {}", path.display()))?;
-                println!(
-                    "  {}: removed (stale — {kept_name} is authoritative)",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                );
-            }
-        }
-        AlignPlan::Convert {
-            from,
-            from_kind,
-            remove,
-        } => {
-            // Conversion goes through the engine's gated writers; the brand
-            // preflight must be registered before any engine code reads
-            // project state (workspace-yaml names freeze on first read).
-            crate::pm_engine::engine_brand_preflight();
-            let written = use_align::convert_lockfile(&root, &from, from_kind, name)?;
-            println!(
-                "  {}: written (converted from {})",
-                written.file_name().unwrap_or_default().to_string_lossy(),
-                from.file_name().unwrap_or_default().to_string_lossy()
-            );
-            // Sources are removed only after the write succeeded — migrated,
-            // not abandoned (a leftover would recreate the ambiguity).
-            for path in remove {
-                std::fs::remove_file(&path)
-                    .with_context(|| format!("removing {}", path.display()))?;
-                println!(
-                    "  {}: removed (migrated)",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                );
-            }
-        }
-        // nub → pnpm: nub.lock renamed back, byte-identical (the two-mode
-        // eject — the format was never forked, so the rename IS the eject).
-        AlignPlan::Rename { from, remove } => {
-            let to = root.join(use_align::lockfile_name(name));
-            std::fs::rename(&from, &to).with_context(|| {
-                format!(
-                    "renaming {} to {}",
-                    from.display(),
-                    use_align::lockfile_name(name)
-                )
-            })?;
-            println!(
-                "  {}: renamed from {} (bytes unchanged)",
-                use_align::lockfile_name(name),
-                from.file_name().unwrap_or_default().to_string_lossy()
-            );
-            for path in remove {
-                std::fs::remove_file(&path)
-                    .with_context(|| format!("removing {}", path.display()))?;
-                println!(
-                    "  {}: removed (migrated)",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                );
-            }
-        }
+    if alignment.converts_from().is_some() {
+        // The engine's writers read project state, under the package manager the
+        // pin names now.
+        crate::pm_engine::engine_brand_preflight();
     }
+    alignment.apply(&root, name)?;
 
     // `use pnpm` regenerates pnpm-workspace.yaml from the nub-mode package.json
     // homes (workspaces + catalogs, top-level overrides/patchedDependencies/

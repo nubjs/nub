@@ -37,7 +37,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
-use super::use_align::{self, AlignPlan, NUB_LEGACY_LOCKFILE, NUB_LOCKFILE};
+use super::use_align::{Alignment, NUB_LOCKFILE};
 
 /// Yaml/settings keys whose post-migration home is `.npmrc`, per the audit
 /// table. Spellings are the camelCase yaml forms; emission converts to the
@@ -894,7 +894,7 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
     super::engine_brand_preflight();
 
     // ── plan everything before writing anything (refuse-early) ──────────
-    let plan = use_align::plan_alignment(root, "nub", false)?;
+    let alignment = Alignment::plan(root, "nub", false)?;
     let from_bun = aube_util::engine_context().read_bun_config;
 
     let manifest_content = std::fs::read_to_string(root.join("package.json"))
@@ -925,16 +925,10 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
     // warning; nor does a fresh project or a pnpm→nub rename. (Bun's lockfile
     // shape is flat-ish, but it is NOT a hoisting PM for phantom-deps purposes —
     // exclude it here.)
-    let from_hoisting_pm = matches!(
-        &plan,
-        AlignPlan::Convert {
-            from_kind: aube_lockfile::LockfileKind::Npm
-                | aube_lockfile::LockfileKind::NpmShrinkwrap
-                | aube_lockfile::LockfileKind::Yarn
-                | aube_lockfile::LockfileKind::YarnBerry,
-            ..
-        }
-    );
+    let from_hoisting_pm = alignment.converts_from().is_some_and(|kind| {
+        use aube_lockfile::LockfileKind::{Npm, NpmShrinkwrap, Yarn, YarnBerry};
+        matches!(kind, Npm | NpmShrinkwrap | Yarn | YarnBerry)
+    });
     // ── writes ──────────────────────────────────────────────────────────
     // The devEngines range is based on the pinned version when one is named
     // (`nub@<v>`), else the running binary. The exact `packageManager` field is
@@ -988,51 +982,7 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
         println!("  package.json: pnpm namespace removed (unread under nub identity)");
     }
 
-    // Lockfile alignment.
-    match plan {
-        AlignPlan::Fresh => {
-            println!("  no lockfile — the next install writes {NUB_LOCKFILE}");
-        }
-        AlignPlan::Keep { kept, remove } => {
-            let kept_name = kept.file_name().unwrap_or_default().to_string_lossy();
-            // The explicit graduation must leave the project on the current
-            // name: converge a kept LEGACY-named nub lockfile to `nub.lock`
-            // (byte-identical rename), rather than reporting "kept" and leaving
-            // the old filename for a later install to migrate.
-            if kept_name == NUB_LEGACY_LOCKFILE {
-                let to = root.join(NUB_LOCKFILE);
-                std::fs::rename(&kept, &to)
-                    .with_context(|| format!("renaming {kept_name} to {NUB_LOCKFILE}"))?;
-                println!("  {NUB_LOCKFILE}: renamed from {kept_name} (bytes unchanged)");
-            } else {
-                println!("  {kept_name}: kept (already nub's lockfile)");
-            }
-            remove_strays(&remove, &format!("{NUB_LOCKFILE} is authoritative"))?;
-        }
-        AlignPlan::Rename { from, remove } => {
-            let to = root.join(NUB_LOCKFILE);
-            std::fs::rename(&from, &to)
-                .with_context(|| format!("renaming {} to {NUB_LOCKFILE}", from.display()))?;
-            println!(
-                "  {NUB_LOCKFILE}: renamed from {} (bytes unchanged — still pnpm-v9 format)",
-                from.file_name().unwrap_or_default().to_string_lossy()
-            );
-            remove_strays(&remove, "migrated")?;
-        }
-        AlignPlan::Convert {
-            from,
-            from_kind,
-            remove,
-        } => {
-            let written = use_align::convert_lockfile(root, &from, from_kind, "nub")?;
-            println!(
-                "  {}: written (converted from {})",
-                written.file_name().unwrap_or_default().to_string_lossy(),
-                from.file_name().unwrap_or_default().to_string_lossy()
-            );
-            remove_strays(&remove, "migrated")?;
-        }
-    }
+    alignment.apply(root, "nub")?;
 
     // The yaml is ALWAYS deleted (the maintainer, 2026-06-10): every key has been
     // migrated, warn-dropped, or warn-tailed above — leaving the file would
@@ -1126,17 +1076,6 @@ fn warn_phantom_dependencies() {
             eprintln!("{line}");
         }
     }
-}
-
-fn remove_strays(paths: &[std::path::PathBuf], why: &str) -> Result<()> {
-    for path in paths {
-        std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
-        println!(
-            "  {}: removed ({why})",
-            path.file_name().unwrap_or_default().to_string_lossy()
-        );
-    }
-    Ok(())
 }
 
 /// Fold the two manifest-root build-allowlist spellings into the single map

@@ -29,9 +29,9 @@ use git::{
 };
 pub use index::{PackageIndex, StoredFile, index_content_fingerprint};
 pub use integrity::{
-    SHA512_INTEGRITY_PREFIX, integrity_to_hex, sha512_integrity, sha512_integrity_from_digest,
-    shasum_to_sri, validate_and_encode_name, validate_pkg_content, validate_version,
-    verify_integrity, verify_precomputed_sha512,
+    SHA512_INTEGRITY_PREFIX, integrity_to_hex, local_archive_matches, sha512_integrity,
+    sha512_integrity_from_digest, shasum_to_sri, validate_and_encode_name, validate_pkg_content,
+    validate_version, verify_integrity, verify_precomputed_sha512,
 };
 pub(crate) use phantom_hook::run_extract_hook;
 pub use phantom_hook::set_extract_hook;
@@ -39,9 +39,11 @@ pub use phantom_hook::set_extract_hook;
 pub(crate) use tarball::normalize_tar_entry_path;
 pub(crate) use tarball::{
     CappedReader, MAX_TARBALL_DECOMPRESSED_BYTES, MAX_TARBALL_ENTRIES, MAX_TARBALL_ENTRY_BYTES,
+    archive_has_links,
 };
 pub use tarball::{
     directory_content_fingerprint, directory_fingerprints, directory_metadata_fingerprint,
+    is_package_file,
 };
 
 #[cfg(test)]
@@ -2384,11 +2386,11 @@ mod tests {
         assert_eq!(head, sha);
     }
 
-    /// A full annotated tag id peels to the commit it tags. A pin of any other
-    /// length must prefix HEAD even when a ref carries its name, which
-    /// `rev-parse` would resolve first.
+    /// An annotated tag's id, abbreviated or not, peels to the commit it tags.
+    /// A ref that carries a hex name is no object id, though `rev-parse` would
+    /// resolve it first.
     #[test]
-    fn test_names_commit_peels_only_a_full_tag_id() {
+    fn test_names_commit_peels_a_tag_id_but_no_ref() {
         let tmp = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let out = git_command()
@@ -2416,6 +2418,7 @@ mod tests {
         git(&["branch", &long]);
 
         assert!(crate::git::names_commit(tmp.path(), &tag, &head));
+        assert!(crate::git::names_commit(tmp.path(), &tag[..7], &head));
         assert!(crate::git::names_commit(tmp.path(), &head[..7], &head));
         assert!(!crate::git::names_commit(tmp.path(), branch, &head));
         assert!(!crate::git::names_commit(tmp.path(), &long, &head));
@@ -2884,8 +2887,8 @@ mod tests {
     // absolute roots, Windows drive prefixes, or smuggled separators
     // inside a single component. `normalize_tar_entry_path` must
     // refuse every such shape before the key enters the
-    // `PackageIndex`, and `import_tarball` must refuse symlink /
-    // hardlink / device / fifo entries regardless of their path.
+    // `PackageIndex`. Link and device entries are skipped, whatever
+    // their path or target.
     // ---------------------------------------------------------------
 
     fn build_raw_named_tarball(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -3019,50 +3022,105 @@ mod tests {
         assert!(matches!(err, Error::Tar(_)));
     }
 
-    #[test]
-    fn test_import_tarball_rejects_symlink_entry() {
-        // Symlink entries let a malicious package place the eventual
-        // `pkg_dir.join(key)` file through a symlink that points
-        // outside the package root. Refuse the entire class.
+    /// An archive whose link entries try to reach outside the package: a
+    /// relative and an absolute symlink, one that climbs out past another
+    /// link, a file written through the absolute one's path (the node-tar
+    /// CVE-2021-37701 shape), a hardlink and a fifo. Two more links stay
+    /// inside. `outside` is the directory the absolute link names.
+    fn link_entry_tarball(wrapper: &str, outside: &Path) -> Vec<u8> {
         let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut ar = tar::Builder::new(gz);
-        let mut h = tar::Header::new_gnu();
-        h.set_path("package/sneaky").unwrap();
-        h.set_size(0);
-        h.set_mode(0o644);
-        h.set_entry_type(tar::EntryType::Symlink);
-        h.set_link_name("/etc/passwd").unwrap();
-        h.set_cksum();
-        ar.append(&h, &[][..]).unwrap();
-        let tarball = ar.into_inner().unwrap().finish().unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::at(dir.path().join("files"));
-        store.ensure_shards_exist().unwrap();
-        let err = store.import_tarball(&tarball).unwrap_err();
-        assert!(matches!(err, Error::Tar(_)));
+        let mut append = |path: &str, kind: tar::EntryType, link: Option<&Path>, body: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_path(format!("{wrapper}/{path}")).unwrap();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o644);
+            h.set_entry_type(kind);
+            if let Some(link) = link {
+                h.set_link_name(link).unwrap();
+            }
+            h.set_cksum();
+            ar.append(&h, body).unwrap();
+        };
+        append("package.json", tar::EntryType::Regular, None, b"{}");
+        let up = Path::new("../../x");
+        append("up", tar::EntryType::Symlink, Some(up), b"");
+        append("abs", tar::EntryType::Symlink, Some(outside), b"");
+        let past = Path::new("docs/top/../x");
+        append("past", tar::EntryType::Symlink, Some(past), b"");
+        let top = Path::new("..");
+        append("docs/top", tar::EntryType::Symlink, Some(top), b"");
+        let manifest = Path::new("./top/package.json");
+        append("docs/main", tar::EntryType::Symlink, Some(manifest), b"");
+        append("abs/evil", tar::EntryType::Regular, None, b"pwn");
+        let target = format!("{wrapper}/package.json");
+        append("hard", tar::EntryType::Link, Some(Path::new(&target)), b"");
+        append("fifo", tar::EntryType::Fifo, None, b"");
+        ar.into_inner().unwrap().finish().unwrap()
     }
 
     #[test]
-    fn test_import_tarball_rejects_hardlink_entry() {
-        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        let mut ar = tar::Builder::new(gz);
-        let mut h = tar::Header::new_gnu();
-        h.set_path("package/clobber").unwrap();
-        h.set_size(0);
-        h.set_mode(0o644);
-        h.set_entry_type(tar::EntryType::Link);
-        h.set_link_name("../../../../home/victim/.ssh/authorized_keys")
-            .unwrap();
-        h.set_cksum();
-        ar.append(&h, &[][..]).unwrap();
-        let tarball = ar.into_inner().unwrap().finish().unwrap();
-
+    fn test_import_tarball_skips_link_and_device_entries() {
+        // npm extracts only file entries, so a package that ships a link
+        // installs without it rather than failing.
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path().join("files"));
         store.ensure_shards_exist().unwrap();
-        let err = store.import_tarball(&tarball).unwrap_err();
-        assert!(matches!(err, Error::Tar(_)));
+        let tarball = link_entry_tarball("package", &dir.path().join("outside"));
+        let index = store
+            .import_tarball(&tarball)
+            .expect("a tarball holding links installs without them");
+        let mut keys: Vec<&str> = index.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["abs/evil", "package.json"]);
+    }
+
+    #[test]
+    fn a_github_checkout_keeps_the_links_that_stay_inside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let sha = "2222222222222222222222222222222222222222";
+        let bytes = link_entry_tarball("owner-repo-2222222", &outside);
+        let (target, _) = extract_codeload_tarball_at(
+            &tmp.path().join("cache"),
+            &bytes,
+            "https://example.com/r.git",
+            sha,
+            None,
+        )
+        .expect("a link that leaves the repository is skipped, not refused");
+        fn walk(dir: &Path, root: &Path, found: &mut Vec<(PathBuf, Option<PathBuf>)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+                if kind.is_dir() {
+                    walk(&path, root, found);
+                } else {
+                    let link = kind
+                        .is_symlink()
+                        .then(|| std::fs::read_link(&path).unwrap());
+                    found.push((path.strip_prefix(root).unwrap().to_owned(), link));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&target, &target, &mut found);
+        found.sort();
+        let mut expected = vec![("abs/evil", None), ("package.json", None)];
+        if cfg!(unix) {
+            expected.push(("docs/main", Some("./top/package.json")));
+            expected.push(("docs/top", Some("..")));
+            let read = std::fs::read_to_string(target.join("docs/main")).unwrap();
+            assert_eq!(read, "{}", "a link reads what it names");
+        }
+        expected.sort();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(path, link)| (PathBuf::from(path), link.map(PathBuf::from)))
+            .collect();
+        assert_eq!(found, expected);
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
     }
 
     #[test]

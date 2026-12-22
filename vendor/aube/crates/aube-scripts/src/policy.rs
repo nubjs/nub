@@ -294,6 +294,8 @@ impl BuildPolicy {
         {
             return AllowDecision::Deny;
         }
+        let git_repository_key = git_repository_key.map(normalize_source_key);
+        let git_repository_key = git_repository_key.as_deref();
         if let Some(git_repository_key) = git_repository_key
             && self.denied_git_repositories.contains(git_repository_key)
         {
@@ -556,10 +558,11 @@ fn expand_spec(pattern: &str) -> Result<Vec<String>, BuildPolicyError> {
     Ok(out)
 }
 
-/// One spelling for an exact `file:` / `link:` key, on both sides of a match,
-/// so `dep@file:./dep` and `dep@file:unused/../dep` name the `dep@file:dep` a
-/// lockfile hands back. Dropping a denial on a spelling mismatch would let its
-/// script run, so this has to cover every spelling rather than list some.
+/// One spelling for a source key, on both sides of a match, so
+/// `dep@file:./dep` and `dep@file:unused/../dep` name the `dep@file:dep` a
+/// lockfile hands back, and an address with a login names what it names without.
+/// Dropping a denial on a spelling mismatch would let its script run, so this has
+/// to cover every spelling rather than list some.
 fn normalize_source_key(key: &str) -> Cow<'_, str> {
     let (name, source) = split_name_and_versions(key);
     let Some((kind, path)) = source
@@ -567,7 +570,10 @@ fn normalize_source_key(key: &str) -> Cow<'_, str> {
         .map(|path| ("file", path))
         .or_else(|| source.strip_prefix("link:").map(|path| ("link", path)))
     else {
-        return Cow::Borrowed(key);
+        return match aube_util::url::without_login(source) {
+            Cow::Borrowed(_) => Cow::Borrowed(key),
+            Cow::Owned(source) => Cow::Owned(format!("{name}@{source}")),
+        };
     };
     let normalized = aube_util::path::normalize_dep_path(path);
     if normalized == path {
@@ -707,6 +713,40 @@ mod tests {
             ),
             AllowDecision::Unspecified
         );
+    }
+
+    /// A login says how to reach a repository, not which one it is, so a rule
+    /// holds with or without it, an exact key's and a repository's alike.
+    #[test]
+    fn a_source_key_matches_whatever_login_either_side_holds() {
+        const REPO: &str = "github.com/acme/dep.git";
+        let commit = "0123456789012345678901234567890123456789";
+        let repository = |login: &str| format!("dep@git+https://{login}{REPO}");
+        let exact = |login: &str| format!("dep@https://{login}{REPO}#{commit}");
+        for (rule, asked) in [("", "me:token@"), ("me:token@", ""), ("me:old@", "me:new@")] {
+            for rule in [repository(rule), exact(rule)] {
+                let decide = |policy: &BuildPolicy| {
+                    policy.decide_package_with_git_repository(
+                        "dep",
+                        "1.0.0",
+                        Some(&exact(asked)),
+                        Some(&repository(asked)),
+                    )
+                };
+                assert_eq!(
+                    decide(&policy(&[(&rule, true)])),
+                    AllowDecision::Allow,
+                    "{rule} allows {asked}"
+                );
+                let map = BTreeMap::from([(rule.clone(), AllowBuildRaw::Bool(false))]);
+                let (denied, _) = BuildPolicy::from_config(&map, &[], &[], true);
+                assert_eq!(
+                    decide(&denied),
+                    AllowDecision::Deny,
+                    "{rule} denies {asked} under allow-all"
+                );
+            }
+        }
     }
 
     #[test]

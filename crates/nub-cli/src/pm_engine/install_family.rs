@@ -1242,7 +1242,8 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse source lockfile"),
     };
 
-    super::backfill_imported_graph(&mut graph, kind, &root).map_err(|e| miette!("{e:#}"))?;
+    super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root)
+        .map_err(|e| miette!("{e:#}"))?;
 
     // install skips its own peer pass for a pnpm incumbent, assuming a pnpm-lock
     // is already peer-resolved — so a suffix-less source (npm / yarn / bun) has to be
