@@ -1,0 +1,9 @@
+{
+  "name": "b",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "is-odd": "3.0.0",
+    "semver": "5.7.0"
+  }
+}

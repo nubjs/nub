@@ -158,6 +158,7 @@ Requirements: network access to the npm registry (real installs — that is the 
 | `peers` | peer dependencies — `react-dom@18` with a peerDep on `react@18`, exercising peer resolution across formats |
 | `empty-root-importer` | a workspace whose root declares nothing |
 | `workspace-versions` | three projects that each want another major of `semver`, two of them another `ms` the root lacks; every project must load its own (`tests/lib/declared-versions.mjs`), at the older release its lockfile holds |
+| `project-lockfiles` | a pnpm workspace with `sharedWorkspaceLockfile: false`, where the root's lockfile lists the root alone; pnpm is the only source (`sources`) |
 
 The first two are adapted from `tests/conformance/fixtures/` and kept small for fast iteration.
 

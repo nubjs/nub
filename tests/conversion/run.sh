@@ -52,7 +52,7 @@ NUB="$(cd "$(dirname "$NUB")" && pwd)/$(basename "$NUB")"
 
 NUB_VERSION="$("$NUB" --version 2>/dev/null || echo '?')"
 
-ALL_FIXTURES=(simple peers empty-root-importer workspace-versions)
+ALL_FIXTURES=(simple peers empty-root-importer workspace-versions project-lockfiles)
 FIXTURES=("$@")
 [ ${#FIXTURES[@]} -gt 0 ] || FIXTURES=("${ALL_FIXTURES[@]}")
 
@@ -113,7 +113,7 @@ stage_fixture() {
 
 copy_fixture() {
   cp -R "$HERE/fixtures/$1/." "$2/"
-  rm -rf "$2/older"
+  rm -rf "$2/older" "$2/sources"
 }
 
 # assert_node_modules <proj> <log>
@@ -302,6 +302,13 @@ for fixture in "${FIXTURES[@]}"; do
   [ "$HAVE_PNPM" -eq 1 ] && src_pms+=(pnpm)
   [ "$HAVE_BUN"  -eq 1 ] && src_pms+=(bun)
   [ "$HAVE_YARN" -eq 1 ] && src_pms+=(yarn)
+  # A fixture's `sources` names the package managers it is about, when not all.
+  if [ -f "$HERE/fixtures/$fixture/sources" ]; then
+    only=" $(tr '\n' ' ' <"$HERE/fixtures/$fixture/sources")"
+    for i in "${!src_pms[@]}"; do
+      [[ "$only" == *" ${src_pms[$i]} "* ]] || unset "src_pms[$i]"
+    done
+  fi
 
   # Target PMs: npm, pnpm, bun (real frozen judge) + yarn (refusal judge).
   declare -a tgt_pms=()
@@ -311,7 +318,7 @@ for fixture in "${FIXTURES[@]}"; do
   # yarn as target: always test if yarn is available — it's a refusal assertion.
   [ "$HAVE_YARN" -eq 1 ] && tgt_pms+=(yarn)
 
-  for src_pm in "${src_pms[@]}"; do
+  for src_pm in ${src_pms[@]+"${src_pms[@]}"}; do
     for tgt_pm in "${tgt_pms[@]}"; do
       # No need to convert same format — skip (not a conversion).
       # Exception: yarn→yarn exercises the "lockfile kept as-is" path.

@@ -3187,3 +3187,60 @@ fn a_lockfile_converted_from_pnpm_lists_what_each_package_declares() {
         assert_eq!(asks, BTreeMap::from(expected), "{target}:\n{converted}");
     }
 }
+
+/// With `sharedWorkspaceLockfile: false` pnpm keeps a lockfile per project, and the
+/// root's lists the root alone. npm and Yarn have one for all of them.
+#[test]
+fn a_switch_takes_the_lockfile_of_every_project_along() {
+    let leaf = |spec, source| Package {
+        spec,
+        source,
+        ..Package::default()
+    };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        leaf("leaf@1.0.0", "module.exports = 'root'"),
+        leaf("leaf@2.0.0", "module.exports = 'a'"),
+        leaf("leaf@3.0.0", "module.exports = 'b'"),
+        manager("yarn@1.22.22"),
+        manager("npm@11.21.3"),
+    ]);
+    for target in ["yarn@1.22.22", "npm@11.21.3"] {
+        let root = registry.project();
+        let project = |name: &str| Project {
+            dir: root.dir.join(name),
+            home: root.home.clone(),
+        };
+        let projects = [
+            ("root", "leaf@1.0.0", project("")),
+            ("a", "leaf@2.0.0", project("a")),
+            ("b", "leaf@3.0.0", project("b")),
+        ];
+        for (name, spec, project) in &projects {
+            std::fs::create_dir_all(&project.dir).unwrap();
+            let mut manifest = json!({ "name": name, "dependencies": ranges(&[spec]) });
+            if *name == "root" {
+                manifest["packageManager"] = "pnpm@11.29.1".into();
+                manifest["private"] = true.into();
+                manifest["workspaces"] = json!(["a", "b"]);
+            }
+            project.write("package.json", &manifest.to_string());
+            let lockfile = registry.lockfile(LockfileKind::Pnpm, &[spec], &[spec]);
+            project.write("pnpm-lock.yaml", &lockfile);
+        }
+        root.write(
+            "pnpm-workspace.yaml",
+            "packages: [a, b]\nsharedWorkspaceLockfile: false\n",
+        );
+        root.nub(&["pm", "use", target]);
+        root.nub(&["install", "--frozen-lockfile"]);
+        for (name, _, project) in &projects {
+            assert_eq!(project.load("leaf"), *name, "{target}");
+            assert!(!project.dir.join("pnpm-lock.yaml").exists(), "{target}");
+        }
+    }
+}

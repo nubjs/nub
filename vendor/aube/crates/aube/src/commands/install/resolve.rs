@@ -1369,7 +1369,7 @@ async fn fill_integrity_from_registry(
     }
 }
 
-fn first_few(keys: &[&str]) -> String {
+pub(super) fn first_few(keys: &[&str]) -> String {
     let more = if keys.len() > 3 { ", …" } else { "" };
     format!("{}{more}", keys[..keys.len().min(3)].join(", "))
 }
