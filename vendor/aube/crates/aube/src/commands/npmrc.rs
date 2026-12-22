@@ -55,8 +55,7 @@ impl NpmrcEdit {
             String::new()
         };
         let mut in_section = false;
-        let lines = content
-            .lines()
+        let lines = aube_npmrc::lines(&content)
             .map(|line| {
                 in_section |= aube_npmrc::is_section_header(line);
                 match aube_npmrc::entries(line).as_slice() {
@@ -267,6 +266,22 @@ mod tests {
         assert!(after.contains("//registry.npmjs.org/:_authToken=new"));
         assert!(!after.contains("=old"));
         assert!(after.contains("; trailing"));
+    }
+
+    #[test]
+    fn a_lone_carriage_return_ends_an_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".npmrc");
+        std::fs::write(&path, "cafile=/old\rregistry=https://r/\r").unwrap();
+
+        let mut edit = NpmrcEdit::load(&path).unwrap();
+        assert!(edit.remove("cafile"));
+        edit.save(&path).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "registry=https://r/\n"
+        );
     }
 
     #[test]

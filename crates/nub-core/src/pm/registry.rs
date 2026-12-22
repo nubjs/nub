@@ -423,7 +423,7 @@ fn parse_npmrc_auth(
         let Some((prefix, field)) = key.rsplit_once(':') else {
             continue;
         };
-        let prefix = nerf_dart_key(prefix, default_port(registry_base));
+        let prefix = nerf_dart_key(prefix, registry_base);
         let entry = by_prefix.entry(prefix).or_default();
         match field {
             "_authToken" => entry.auth_token = Some(val),
@@ -471,47 +471,23 @@ fn parse_npmrc_auth(
     None
 }
 
-/// npm's nerfDart form of a registry URL: `//host[:port]/path`, scheme and
-/// trailing slash dropped, and the scheme's default port (443, 80) dropped too,
-/// as `new URL()` does for npm and as the engine keys the credentials it
-/// derives (`YARN_NPM_AUTH_TOKEN` for `https://host:443/npm/` is keyed
-/// `//host/npm/`). A non-default port stays.
+/// npm's nerfDart form of a registry URL, `//host[:port]/path`, as the engine
+/// keys it ([`aube_npmrc::registry_key`]) without the trailing slash, which
+/// the prefix match in [`parse_npmrc_auth`] does not want.
 fn nerf_dart(url: &str) -> String {
-    nerf_dart_key(strip_scheme(url), default_port(url))
+    aube_npmrc::registry_key(url)
+        .trim_end_matches('/')
+        .to_string()
 }
 
-/// The same form for an `.npmrc` credential key (`//host[:port]/path`), which
-/// carries no scheme: `default_port` is the one of the registry it is matched
-/// against, so `//host:443/npm/` and `//host/npm/` are one key for an https
-/// registry.
-fn nerf_dart_key(key: &str, default_port: &str) -> String {
-    let rest = key.trim_end_matches('/');
-    let Some(authority_and_path) = rest.strip_prefix("//") else {
-        return rest.to_string();
-    };
-    let (authority, path) = authority_and_path
-        .split_once('/')
-        .unwrap_or((authority_and_path, ""));
-    let authority = match authority.strip_suffix(default_port) {
-        Some(host) if !default_port.is_empty() => host,
-        _ => authority,
-    };
-    if path.is_empty() {
-        format!("//{authority}")
-    } else {
-        format!("//{authority}/{path}")
-    }
-}
-
-/// The default port of a URL's scheme, as the `:port` suffix it would carry.
-fn default_port(url: &str) -> &'static str {
-    if url.starts_with("https:") {
-        ":443"
-    } else if url.starts_with("http:") {
-        ":80"
-    } else {
-        ""
-    }
+/// The same form for an `.npmrc` credential key, which carries no scheme:
+/// only the default port of the registry it is matched against is dropped, so
+/// `//host:443/npm/` and `//host/npm/` are one key for an https registry.
+fn nerf_dart_key(key: &str, registry: &str) -> String {
+    let default_port = aube_npmrc::default_port(registry);
+    aube_npmrc::credential_key(key, default_port.as_slice())
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// npm stores `:_password` base64-encoded; decode it back to plaintext before
@@ -523,14 +499,6 @@ fn decode_npmrc_password(b64: &str) -> String {
         Ok(bytes) => String::from_utf8(bytes).unwrap_or_else(|_| b64.to_string()),
         Err(_) => b64.to_string(),
     }
-}
-
-/// Strip the `https:` / `http:` scheme, leaving the `//host/path` nerfDart form
-/// npm keys auth lines by. A value with no scheme is returned unchanged.
-fn strip_scheme(url: &str) -> &str {
-    url.strip_prefix("https:")
-        .or_else(|| url.strip_prefix("http:"))
-        .unwrap_or(url)
 }
 
 /// Rewrite a packument's `dist.tarball` so it is fetched from the SAME registry
@@ -2023,6 +1991,37 @@ mod tests {
         );
         assert_eq!(nerf_dart("http://h:80/x/"), "//h/x");
         assert_eq!(nerf_dart("http://h:443/x/"), "//h:443/x");
+    }
+
+    /// The scheme and host match in any case on either side, as they name the
+    /// same server; the path is case-sensitive.
+    #[test]
+    fn credential_key_matches_the_registry_host_in_any_case() {
+        let none = |_: &str| None;
+        for (key, base) in [
+            (
+                "//mirror.example.test/npm/",
+                "HTTPS://Mirror.Example.Test:443/npm/",
+            ),
+            (
+                "//Mirror.Example.Test/npm/",
+                "https://mirror.example.test/npm",
+            ),
+        ] {
+            assert_eq!(
+                parse_npmrc_auth(&[(&format!("{key}:_authToken=tok\n"), true)], base, none),
+                Some(Auth::Bearer("tok".to_string())),
+                "{key} for {base}"
+            );
+        }
+        assert_eq!(
+            parse_npmrc_auth(
+                &[("//mirror.example.test/NPM/:_authToken=tok\n", true)],
+                "https://mirror.example.test/npm/",
+                none
+            ),
+            None
+        );
     }
 
     /// Only an entry carrying a credential competes for the longest-prefix
