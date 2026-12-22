@@ -239,6 +239,10 @@ fn read_tarball_package_json_capped(
     let mut archive = tar::Archive::new(capped);
     for entry in archive.entries().map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
+        // Before the path, which Windows cannot always decode.
+        if !aube_store::is_package_file(&entry) {
+            continue;
+        }
         let entry_path = entry.path().map_err(|e| e.to_string())?.to_path_buf();
         if entry_path
             .file_name()

@@ -869,6 +869,7 @@ pub(crate) fn extract_codeload_tarball_at(
         let buffered = std::io::BufReader::with_capacity(256 * 1024, capped);
         let mut archive = tar::Archive::new(buffered);
         let mut entries_seen: usize = 0;
+        let mut links: Vec<(PathBuf, PathBuf)> = Vec::new();
         for entry in archive.entries().map_err(|e| Error::Tar(e.to_string()))? {
             entries_seen += 1;
             if entries_seen > MAX_TARBALL_ENTRIES {
@@ -877,16 +878,10 @@ pub(crate) fn extract_codeload_tarball_at(
                 )));
             }
             let mut entry = entry.map_err(|e| Error::Tar(e.to_string()))?;
+            // A checkout is a build's input, not yet a package: beside the
+            // files it keeps directories, empty ones included, and links.
             let entry_type = entry.header().entry_type();
-            // Codeload archives carry directories, regular files, and
-            // (rarely) symlinks. Reject everything else for the same
-            // reason `import_tarball` does — the linker imports this
-            // tree into the store and we don't want the same node-tar
-            // CVE class biting us through the git path.
-            if matches!(
-                entry_type,
-                tar::EntryType::XGlobalHeader | tar::EntryType::XHeader
-            ) {
+            if !entry_type.is_dir() && !entry_type.is_symlink() && !crate::is_package_file(&entry) {
                 continue;
             }
             let raw_path = entry
@@ -923,94 +918,48 @@ pub(crate) fn extract_codeload_tarball_at(
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| Error::Io(parent.to_path_buf(), e))?;
             }
-            match entry_type {
-                tar::EntryType::Regular | tar::EntryType::Continuous => {
-                    let declared = entry
-                        .header()
-                        .size()
-                        .map_err(|e| Error::Tar(e.to_string()))?;
-                    if declared > MAX_TARBALL_ENTRY_BYTES {
-                        return Err(Error::Tar(format!(
-                            "tarball entry exceeds per-entry cap: {declared} bytes > {MAX_TARBALL_ENTRY_BYTES}"
-                        )));
-                    }
-                    let mut out =
-                        std::fs::File::create(&dest).map_err(|e| Error::Io(dest.clone(), e))?;
-                    let mut limited = entry.by_ref().take(MAX_TARBALL_ENTRY_BYTES);
-                    std::io::copy(&mut limited, &mut out)
-                        .map_err(|e| Error::Io(dest.clone(), e))?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if let Ok(mode) = entry.header().mode() {
-                            // Mask to 0o755 / 0o644 — codeload archives
-                            // sometimes carry executable bits; preserve
-                            // them so build scripts work, but never
-                            // honor setuid/setgid/sticky.
-                            let safe = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
-                            let _ = std::fs::set_permissions(
-                                &dest,
-                                std::fs::Permissions::from_mode(safe),
-                            );
-                        }
-                    }
+            if entry_type.is_symlink() {
+                // Creating one on Windows takes a privilege most accounts
+                // lack.
+                if cfg!(unix)
+                    && let Some(link) = entry.link_name().map_err(|e| Error::Tar(e.to_string()))?
+                    && link_stays_inside(&rel, &link)
+                {
+                    links.push((dest, link.into_owned()));
+                } else {
+                    debug!("skipping link {} in a checkout", raw_path.display());
                 }
-                tar::EntryType::Symlink => {
-                    let link_target = entry
-                        .link_name()
-                        .map_err(|e| Error::Tar(e.to_string()))?
-                        .ok_or_else(|| Error::Tar("symlink without target".into()))?
-                        .into_owned();
-                    // Reject absolute or `..`-laden symlink targets so
-                    // a hostile archive can't plant a link out of the
-                    // extraction tree. The store-import pass would
-                    // then resolve the link inside the prepared dir
-                    // and read whatever the attacker pointed at.
-                    if link_target.is_absolute()
-                        || link_target.components().any(|c| {
-                            matches!(
-                                c,
-                                std::path::Component::ParentDir | std::path::Component::RootDir
-                            )
-                        })
-                    {
-                        return Err(Error::Tar(format!(
-                            "tarball symlink {} -> {} escapes target",
-                            raw_path.display(),
-                            link_target.display()
-                        )));
-                    }
-                    #[cfg(unix)]
-                    std::os::unix::fs::symlink(&link_target, &dest)
-                        .map_err(|e| Error::Io(dest.clone(), e))?;
-                    #[cfg(windows)]
-                    {
-                        // Windows symlink creation requires SeCreateSymbolicLink
-                        // (Developer Mode or admin), which most install hosts
-                        // lack. Silently dropping the entry would leave a
-                        // half-extracted tree that the linker would walk
-                        // straight into a "missing file" error several
-                        // layers down with no breadcrumbs back to the git
-                        // dep that's actually broken. Surface it now —
-                        // packages that genuinely need symlinks can fall
-                        // through to the `git clone` path on the next
-                        // install attempt by removing the cached extract,
-                        // since `git clone` materializes symlinks via
-                        // git's own (admin-aware) write path.
-                        return Err(Error::Tar(format!(
-                            "tarball symlink {} -> {} not supported on Windows; \
-                             remove the codeload cache entry and retry to fall back to `git clone`",
-                            raw_path.display(),
-                            link_target.display()
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(Error::Tar(format!(
-                        "tarball entry type {entry_type:?} is not allowed"
-                    )));
+                continue;
+            }
+            let declared = entry
+                .header()
+                .size()
+                .map_err(|e| Error::Tar(e.to_string()))?;
+            if declared > MAX_TARBALL_ENTRY_BYTES {
+                return Err(Error::Tar(format!(
+                    "tarball entry exceeds per-entry cap: {declared} bytes > {MAX_TARBALL_ENTRY_BYTES}"
+                )));
+            }
+            let mut out = std::fs::File::create(&dest).map_err(|e| Error::Io(dest.clone(), e))?;
+            let mut limited = entry.by_ref().take(MAX_TARBALL_ENTRY_BYTES);
+            std::io::copy(&mut limited, &mut out).map_err(|e| Error::Io(dest.clone(), e))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(mode) = entry.header().mode() {
+                    // Mask to 0o755 / 0o644 — codeload archives
+                    // sometimes carry executable bits; preserve
+                    // them so build scripts work, but never
+                    // honor setuid/setgid/sticky.
+                    let safe = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
+                    let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(safe));
                 }
             }
+        }
+        // Last, so that no entry is written through a link.
+        #[cfg(unix)]
+        for (dest, link) in links {
+            std::os::unix::fs::symlink(link, &dest).map_err(|e| Error::Io(dest, e))?;
         }
         Ok(())
     };
@@ -1045,6 +994,27 @@ pub(crate) fn extract_codeload_tarball_at(
             Ok((target, head_sha))
         }
     }
+}
+
+/// Whether a link at `rel` in a checkout leads to a place inside it. `..` may
+/// only open the target: past a name, which can be a link itself, the path does
+/// not say what it climbs out of.
+fn link_stays_inside(rel: &Path, target: &Path) -> bool {
+    use std::path::Component;
+    let mut above = rel.components().count().saturating_sub(1);
+    let mut named = false;
+    target.components().all(|part| match part {
+        Component::CurDir => true,
+        Component::Normal(_) => {
+            named = true;
+            true
+        }
+        Component::ParentDir if !named && above > 0 => {
+            above -= 1;
+            true
+        }
+        _ => false,
+    })
 }
 
 /// Whether `head`, checked out at `dir`, is the commit `requested` names: the
