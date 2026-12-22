@@ -90,7 +90,7 @@ The persistent shim installed by `nub node shim` is the opposite: it runs the re
 
 Nub stays alive as the parent of the program it runs, so the two processes have to end like one. Each platform needs its own mechanism for that.
 
-[[crates/nub-core/src/node/spawn.rs#track_child]] sets it up. It is one call on every platform, so no caller can cover one and forget another.
+[[crates/nub-core/src/node/spawn.rs#spawn_tracked]] sets it up. It is one call on every platform, so no caller can cover one and forget another.
 
 | | Signals and Ctrl+C | Parent killed outright |
 |---|---|---|

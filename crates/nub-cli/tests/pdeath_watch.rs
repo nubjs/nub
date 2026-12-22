@@ -194,7 +194,7 @@ fn sigkill_on_nub_group_terminates_the_watched_node() {
     // the unfixed code the watched node INHERITS nub's process group, so a group
     // signal reaches it directly and the test passes without any reaper at all
     // (verified — that version passed against unfixed code). Once fixed, node is its
-    // own group leader via `group_on_spawn`, so a group signal cannot reach it and
+    // own group leader via `spawn_tracked`, so a group signal cannot reach it and
     // only the reaper can.
     //
     // Killing the leader alone is also the shape of the real leak: an agent session

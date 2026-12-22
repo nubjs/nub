@@ -157,29 +157,42 @@ pub fn spawn_with_eagain_retry(cmd: &mut Command) -> std::io::Result<std::proces
     }
 }
 
-/// Make nub and a child it waits for act as one program until [`untrack_child`]. The
-/// child has to be in a process group of its own ([`group_on_spawn`]).
+/// Start a program that nub waits for, so that the two act as one until
+/// [`untrack_child`].
 ///
 /// On Unix that is the job control in `unix_child.rs`, which reaches the child's whole
-/// group. A shell does not pass on a signal, so with only the shell to signal,
+/// process group. A shell does not pass on a signal, so with only the shell to signal,
 /// `docker stop` on a `nub run` ended nub and `sh` and left `node` running.
 ///
 /// On Windows the console delivers Ctrl+C to the child by itself. Nub lives through the
 /// event until the child is done, and a job object ends `reach` if nub is killed.
-#[must_use]
-pub fn track_child(child: &std::process::Child, reach: Reach) -> ChildGuard {
+pub fn spawn_tracked(
+    cmd: &mut Command,
+    reach: Reach,
+) -> std::io::Result<(std::process::Child, ChildGuard)> {
     #[cfg(unix)]
     {
         let _ = reach;
-        super::unix_child::track(child.id());
-        ChildGuard {}
+        let watcher = super::unix_child::prepare(cmd);
+        match spawn_with_eagain_retry(cmd) {
+            Ok(child) => {
+                super::unix_child::track(child.id(), watcher);
+                Ok((child, ChildGuard {}))
+            }
+            Err(error) => {
+                if let Some(watcher) = watcher {
+                    watcher.dismiss();
+                }
+                Err(error)
+            }
+        }
     }
     #[cfg(windows)]
     {
+        let child = spawn_with_eagain_retry(cmd)?;
         super::windows_child::track();
-        ChildGuard {
-            job: super::windows_child::guard(child, reach),
-        }
+        let job = super::windows_child::guard(&child, reach);
+        Ok((child, ChildGuard { job }))
     }
 }
 
@@ -232,7 +245,7 @@ impl Reach {
     }
 }
 
-/// From [`track_child`], to hold until the child is done.
+/// From [`spawn_tracked`], to hold until the child is done.
 pub struct ChildGuard {
     #[cfg(windows)]
     job: Option<super::windows_child::JobGuard>,
@@ -251,29 +264,10 @@ impl ChildGuard {
     }
 }
 
-/// Put the child in a process group of its own, for [`track_child`]. No-op off Unix.
-pub fn group_on_spawn(cmd: &mut Command) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setpgid is async-signal-safe and touches no parent state.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = cmd;
-}
-
 /// `cmd.status()` for a program nub runs for the user, so that the two act as one
-/// ([`track_child`]).
+/// ([`spawn_tracked`]).
 pub fn status_forwarding_signals(cmd: &mut Command, reach: Reach) -> std::io::Result<ExitStatus> {
-    group_on_spawn(cmd);
-    let mut child = spawn_with_eagain_retry(cmd)?;
-    let guard = track_child(&child, reach);
+    let (mut child, guard) = spawn_tracked(cmd, reach)?;
     #[cfg(unix)]
     super::unix_child::offer_terminal(child.id());
     let status = guard.wait(&mut child);
@@ -4554,8 +4548,8 @@ mod tests {
         // siblings. Only a set satisfies both — every live child is a target, and
         // each removes exactly its own on exit.
         unix_child::reset();
-        unix_child::track(111);
-        unix_child::track(222);
+        unix_child::track(111, None);
+        unix_child::track(222, None);
         assert_eq!(
             unix_child::tracked(),
             vec![111, 222],
@@ -4605,7 +4599,7 @@ mod tests {
         // group on the controlling TTY, so a terminal Ctrl-C delivered SIGINT to the
         // whole foreground group (the child got it directly) AND nub's forwarder
         // re-sent it. The fix puts the child in its OWN process group (`setpgid` via
-        // `group_on_spawn`), so the TTY signals only nub's group and the forwarder's
+        // `spawn_tracked`), so the TTY signals only nub's group and the forwarder's
         // single group-targeted relay is the lone delivery — exactly like plain Node.
         //
         // This test reproduces that topology in-process: a child placed in its own
@@ -4630,19 +4624,15 @@ mod tests {
 
         // On SIGINT: append a line to the marker (so a double delivery would write
         // two), then exit 130. Until then, block on a backgrounded sleep so the trap
-        // fires promptly. The child is its own group leader (`group_on_spawn`).
+        // fires promptly. The child is its own group leader (`spawn_tracked`).
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(format!(
             "trap 'echo x >>{m}; exit 130' INT; sleep 5 & wait",
             m = marker.display()
         ));
-        group_on_spawn(&mut cmd);
-        let mut child = cmd.spawn().expect("spawn sigint-count child");
-
-        // Forward to the child's GROUP — the single, sole delivery path now that the
-        // child is in its own group (nothing else signals it).
+        let (mut child, _guard) =
+            spawn_tracked(&mut cmd, Reach::Tree).expect("spawn sigint-count child");
         let child_pid = child.id();
-        unix_child::track(child_pid);
 
         // Let the trap install before delivering.
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -4702,12 +4692,10 @@ mod tests {
             "trap 'echo got >{m}; exit 0' USR2; sleep 5 & wait",
             m = marker.display()
         ));
-        group_on_spawn(&mut cmd);
-        let mut child = cmd.spawn().expect("spawn signal-trap child");
-
-        // Register nub's forwarder for this child (installs the SIGUSR2 handler that
-        // overrides the parent's terminate-on-USR2 default and relays to the child).
-        unix_child::track(child.id());
+        // This installs the SIGUSR2 handler that overrides the parent's
+        // terminate-on-USR2 default and relays to the child.
+        let (mut child, _guard) =
+            spawn_tracked(&mut cmd, Reach::Tree).expect("spawn signal-trap child");
 
         // Give the child's `trap` a moment to install before we deliver the signal.
         std::thread::sleep(std::time::Duration::from_millis(150));
@@ -4783,10 +4771,8 @@ mod tests {
                 "trap 'echo got >{m}; exit 0' USR2; sleep 5 & wait",
                 m = m.display()
             ));
-            // Own process group, exactly as the real `-r` script path does.
-            group_on_spawn(&mut cmd);
-            let child = cmd.spawn().expect("spawn fan-out child");
-            unix_child::track(child.id());
+            let (child, _guard) =
+                spawn_tracked(&mut cmd, Reach::Tree).expect("spawn fan-out child");
             children.push(child);
         }
 
@@ -4836,8 +4822,8 @@ mod tests {
         // forwarding for everyone still running. A later Ctrl-C then reached nothing
         // at all. Removing only its own entry is what keeps the survivors reachable.
         unix_child::reset();
-        unix_child::track(4321);
-        unix_child::track(8765);
+        unix_child::track(4321, None);
+        unix_child::track(8765, None);
         untrack_child(4321, None);
         assert_eq!(
             unix_child::tracked(),

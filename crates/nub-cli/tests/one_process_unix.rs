@@ -461,6 +461,30 @@ fn keys_reach_everything_running_together() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The other half of the rule above. macOS does not tell a key from another process's
+/// signal.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_signal_sent_to_one_program_stays_there() {
+    let dir = project("target");
+    let [left, right] = ["left", "right"].map(|name| Server::new(&dir, name));
+    let mut terminal = Terminal::open(&dir);
+    terminal.press("./nub run -r --parallel go left\n");
+    if within(PATIENCE, || left.len("pid") > 0) {
+        terminal.press("\n");
+    }
+    let both_run = left.runs() && right.runs();
+    assert!(both_run, "never started: {}", terminal.screen());
+
+    let pid = std::fs::read_to_string(left.0.with_extension("pid")).unwrap();
+    // SAFETY: the group of a program that is still running.
+    unsafe { libc::killpg(libc::getpgid(pid.parse().unwrap()), libc::SIGINT) };
+    assert!(left.stops(), "the program ignored its own SIGINT");
+    assert!(right.runs(), "the other program stopped too");
+    assert_eq!(right.len("ints"), 0, "SIGINTs for the other program");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Bash carries on after a command that exits with 130, and stops after one that died
 /// of Ctrl+C if it got the key too.
 #[test]

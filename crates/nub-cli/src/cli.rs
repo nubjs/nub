@@ -7317,8 +7317,6 @@ fn spawn_script_prefixed(
         exec.script_shell,
     )?;
 
-    nub_core::node::spawn::group_on_spawn(&mut command);
-
     // `--reporter=ndjson`: every output site emits a JSON object on stdout instead
     // of the prefixed human line. The package `name` is the manifest name (falling
     // back to the display prefix for an unnamed root package). Emitted from
@@ -7343,13 +7341,10 @@ fn spawn_script_prefixed(
         eprintln!("{cmd_prefix}{display_cmd}");
     }
 
-    let mut child = nub_core::node::spawn::spawn_with_eagain_retry(&mut command)?;
-    // Relay docker stop / Ctrl-C to the streamed child's whole process group too
-    // (workspace `-r` runs) — the `sh -c` won't pass a forwarded signal to node.
     // This is the ONLY multi-child caller: `-r` runs members on concurrent worker
-    // threads, so several groups are tracked at once and each unregisters its own.
+    // threads, so several are tracked at once and each unregisters its own.
+    let (mut child, _guard) = nub_core::node::spawn::spawn_tracked(&mut command, Reach::Tree)?;
     let child_pid = child.id();
-    let _guard = nub_core::node::spawn::track_child(&child, Reach::Tree);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();

@@ -1,6 +1,6 @@
 //! Nub and the programs it runs, as one job of the user's terminal.
 //!
-//! Each program gets a process group of its own (`group_on_spawn`), so a signal
+//! Each program gets a process group of its own ([`prepare`]), so a signal
 //! sent to nub can be passed to everything that program started, once, without
 //! touching what else shares nub's group: the rest of a pipeline, a parallel
 //! `make`. The price is that the shell and the kernel only know nub's group. This
@@ -25,8 +25,8 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::ExitStatusExt;
-use std::process::ExitStatus;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, Once};
 
@@ -78,11 +78,36 @@ fn job() -> MutexGuard<'static, Job> {
     JOB.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Give the program `cmd` starts a process group of its own, and a watcher. The watcher
+/// comes first and hears from the program itself, so nub can be killed at any moment.
+pub(super) fn prepare(cmd: &mut Command) -> Option<Watcher> {
+    let watcher = Watcher::start();
+    let channel = watcher.as_ref().map(|w| w.channel.as_raw_fd());
+    // SAFETY: async-signal-safe calls. The channel is open until `cmd` has started, and
+    // the program does not inherit it.
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::setpgid(0, 0);
+            if let Some(channel) = channel {
+                let group = libc::getpid();
+                libc::write(channel, (&raw const group).cast(), size_of::<pid_t>());
+            }
+            Ok(())
+        });
+    }
+    watcher
+}
+
 /// Make `pid`'s process group part of the job until [`untrack`].
-pub(super) fn track(pid: u32) {
+pub(super) fn track(pid: u32, watcher: Option<Watcher>) {
     listen();
     let group = pid as pid_t;
-    let watcher = Watcher::start(group);
+    if let Some(watcher) = &watcher {
+        // It does this too. Here it is certain to be done before the group can get the
+        // terminal.
+        // SAFETY: a plain call on a child nub has not reaped.
+        unsafe { libc::setpgid(watcher.pid, group) };
+    }
     let mut job = job();
     job.children.push(Child {
         group,
@@ -437,18 +462,19 @@ impl Tty {
 ///
 /// It is a bare fork, because running nub again for this cost 3 ms, half of a short
 /// `nub run`.
-struct Watcher {
-    /// Signals it reports come in here. It sees the other end close however nub dies.
+pub(super) struct Watcher {
+    /// It reads which group to join, and later that it can go. It writes the signals it
+    /// reports. However nub dies, it sees the other end close.
     channel: UnixStream,
     pid: pid_t,
 }
 
 impl Watcher {
-    fn start(group: pid_t) -> Option<Self> {
+    fn start() -> Option<Self> {
         let (ours, theirs) = UnixStream::pair().ok()?;
         ours.set_nonblocking(true).ok()?;
-        // SAFETY: `watch` is all that runs in the new process, and signals wait until
-        // it is ready for them. This thread's mask is put back.
+        // SAFETY: `watch` is all that runs in the new process, and until it has set its
+        // own no signal can run a handler of nub's there. This thread's mask is put back.
         let pid = unsafe {
             let mut all: libc::sigset_t = std::mem::zeroed();
             let mut before: libc::sigset_t = std::mem::zeroed();
@@ -456,18 +482,12 @@ impl Watcher {
             libc::pthread_sigmask(libc::SIG_SETMASK, &all, &mut before);
             let pid = libc::fork();
             if pid == 0 {
-                watch(group, theirs.as_raw_fd(), &before);
+                watch(theirs.as_raw_fd(), &before);
             }
             libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
             pid
         };
-        if pid < 0 {
-            return None;
-        }
-        // Here too, so that it is in the group before the group has the terminal.
-        // SAFETY: a plain call on a child nub has not reaped.
-        unsafe { libc::setpgid(pid, group) };
-        Some(Self { channel: ours, pid })
+        (pid > 0).then_some(Self { channel: ours, pid })
     }
 
     /// The signals its group got that nub did not.
@@ -479,7 +499,7 @@ impl Watcher {
 
     /// Stand down once the child is done, leaving alone what the program meant to keep
     /// running. It reports what its group got up to now first.
-    fn dismiss(mut self) -> Vec<c_int> {
+    pub(super) fn dismiss(mut self) -> Vec<c_int> {
         let _ = self.channel.write_all(&[1]);
         // SAFETY: a child of nub's that nothing else waits for, so it cannot linger as a
         // zombie under a run with many packages.
@@ -496,17 +516,26 @@ impl Watcher {
 ///
 /// For a process just forked from one with other threads, any of which may have held
 /// the allocator's lock or another: system calls only.
-unsafe fn watch(group: pid_t, channel: c_int, mask: &libc::sigset_t) -> ! {
+unsafe fn watch(channel: c_int, mask: &libc::sigset_t) -> ! {
     // SAFETY: async-signal-safe calls on values this process owns.
     unsafe {
-        // Fails when the group is gone already, with nothing left to guard.
-        if libc::setpgid(0, group) != 0 {
-            libc::_exit(0);
-        }
         // Signals to the group are the program's. One that stopped this process would
         // also leave nub waiting for it for good.
         for signal in HEARD.into_iter().chain([SIGTTIN, SIGTTOU, SIGPIPE]) {
             libc::signal(signal, libc::SIG_IGN);
+        }
+        libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut());
+        // A copy of the pipe another child writes its output to would keep nub reading
+        // from it after that child is done.
+        libc::dup2(channel, 0);
+        close_all_but_stdin();
+
+        // Without a group there is nothing to guard: the program never started, or it is
+        // gone already.
+        let mut group: pid_t = 0;
+        let size = size_of::<pid_t>();
+        if read((&raw mut group).cast(), size) != size as isize || libc::setpgid(0, group) != 0 {
+            libc::_exit(0);
         }
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = report as *const () as usize;
@@ -514,23 +543,24 @@ unsafe fn watch(group: pid_t, channel: c_int, mask: &libc::sigset_t) -> ! {
         for signal in [SIGINT, SIGQUIT] {
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
-        // A copy of the pipe another child writes its output to would keep nub reading
-        // from it after that child is done.
-        libc::dup2(channel, 0);
-        close_all_but_stdin();
-        libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut());
-
-        let mut byte = 0u8;
-        let told = loop {
-            let read = libc::read(0, (&raw mut byte).cast(), 1);
-            if read >= 0 || !interrupted() {
-                break read == 1;
-            }
-        };
-        if !told {
+        let mut told = 0u8;
+        if read(&raw mut told, 1) != 1 {
             libc::kill(-group, SIGTERM);
         }
         libc::_exit(0)
+    }
+}
+
+/// # Safety
+///
+/// Writes up to `size` bytes to `into`.
+unsafe fn read(into: *mut u8, size: usize) -> isize {
+    loop {
+        // SAFETY: the caller's.
+        let count = unsafe { libc::read(0, into.cast(), size) };
+        if count >= 0 || !interrupted() {
+            return count;
+        }
     }
 }
 
@@ -538,15 +568,18 @@ unsafe fn watch(group: pid_t, channel: c_int, mask: &libc::sigset_t) -> ! {
 /// it: a key, which goes to the group in front, or a signal a member sent to its whole
 /// group, as another nub in there does to pass one on. What nub sent the group itself,
 /// it sent to everyone, and what a process outside sent (a test runner stopping its
-/// server, process by process) was not for the job.
+/// server) was not for the job.
 extern "C" fn report(signal: c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     // SAFETY: async-signal-safe calls, and the kernel passes a valid `info`.
     unsafe {
         let nub = libc::getppid();
         let group = libc::getpgrp();
+        // Linux has 0 here for a key, which stands for this process below. macOS has the
+        // terminal app, so there a signal from outside counts as a key while the group
+        // is in front.
         let sender = (*info).si_pid();
-        // The sender of a key is 0 on Linux, and the terminal app on macOS.
-        if sender != nub && (libc::getpgid(sender) == group || foreground_group() == group) {
+        let key = cfg!(target_os = "macos") && sender != nub && foreground_group() == group;
+        if key || libc::getpgid(sender) == group {
             let byte = signal as u8;
             libc::write(0, (&raw const byte).cast(), 1);
             libc::kill(nub, SIGCHLD);
