@@ -166,26 +166,33 @@ pub(super) fn classify_bun_ident(
 /// Rebase a member's tarball onto the project root, where the graph keeps
 /// local paths. bun spells a tarball as the member that declares it does
 /// (`../../vendor/x.tgz`), under that member's scope or, once hoisted, under
-/// the bare name. A `file:` directory needs nothing: bun writes those from the
-/// workspace root (`file:../shared`, `file:apps/sibling`) whichever member
+/// the bare name. One no member spells so comes from an override, which is a
+/// path from the root. A `file:` directory needs nothing: bun writes those from
+/// the workspace root (`file:../shared`, `file:apps/sibling`) whichever member
 /// declares them. Measured on bun 1.2, 1.3 and 1.4.
 pub(super) fn rebase_member_tarball(
     key: &str,
     local: LocalSource,
     workspaces: &BTreeMap<String, RawBunWorkspace>,
-    workspace_scopes: &[(&str, &str)],
+    workspace_scopes: &BTreeMap<String, &str>,
 ) -> LocalSource {
     let LocalSource::Tarball(path) = &local else {
         return local;
     };
-    let member = workspace_scopes
+    let scoped = workspace_scopes
         .iter()
-        .find(|(name, _)| {
-            key.strip_prefix(*name)
-                .is_some_and(|suffix| suffix.starts_with('/'))
+        .filter_map(|(scope, ws_path)| {
+            let name = key.strip_prefix(scope.as_str())?.strip_prefix('/')?;
+            Some((scope.len(), name, *ws_path))
         })
-        .map(|(_, ws_path)| *ws_path)
-        .or_else(|| hoisted_tarball_member(key, path, workspaces));
+        .max_by_key(|(len, ..)| *len);
+    let member = match scoped {
+        Some((_, name, ws_path)) => workspaces
+            .get(ws_path)
+            .is_some_and(|ws| requires_tarball(ws, name, path) || peers_tarball(ws, name, path))
+            .then_some(ws_path),
+        None => hoisted_tarball_member(key, path, workspaces),
+    };
     match member {
         Some(ws_path) => LocalSource::Tarball(normalize_lexical(&Path::new(ws_path).join(path))),
         None => local,
@@ -203,23 +210,6 @@ fn hoisted_tarball_member<'a>(
     path: &Path,
     workspaces: &'a BTreeMap<String, RawBunWorkspace>,
 ) -> Option<&'a str> {
-    let spec = format!("file:{}", path.to_string_lossy());
-    let concrete = |ws: &RawBunWorkspace| {
-        [
-            &ws.dependencies,
-            &ws.dev_dependencies,
-            &ws.optional_dependencies,
-        ]
-        .iter()
-        .any(|deps| deps.get(name) == Some(&spec))
-    };
-    let peer = |ws: &RawBunWorkspace| {
-        ws.extra
-            .get("peerDependencies")
-            .and_then(|peers| peers.get(name))
-            .and_then(serde_json::Value::as_str)
-            == Some(spec.as_str())
-    };
     let pick = |declares: &dyn Fn(&RawBunWorkspace) -> bool| {
         workspaces
             .iter()
@@ -230,9 +220,31 @@ fn hoisted_tarball_member<'a>(
             })
             .map(|(ws_path, _)| ws_path.as_str())
     };
-    pick(&concrete)
-        .or_else(|| pick(&peer))
+    pick(&|ws| requires_tarball(ws, name, path))
+        .or_else(|| pick(&|ws| peers_tarball(ws, name, path)))
         .filter(|ws_path| !ws_path.is_empty())
+}
+
+fn requires_tarball(ws: &RawBunWorkspace, name: &str, path: &Path) -> bool {
+    [
+        &ws.dependencies,
+        &ws.dev_dependencies,
+        &ws.optional_dependencies,
+    ]
+    .iter()
+    .filter_map(|deps| deps.get(name))
+    .any(|spec| names_tarball(spec, path))
+}
+
+fn peers_tarball(ws: &RawBunWorkspace, name: &str, path: &Path) -> bool {
+    ws.extra
+        .get("peerDependencies")
+        .and_then(|peers| peers.get(name)?.as_str())
+        .is_some_and(|spec| names_tarball(spec, path))
+}
+
+fn names_tarball(spec: &str, path: &Path) -> bool {
+    Path::new(spec.strip_prefix("file:").unwrap_or(spec)) == path
 }
 
 pub(super) fn split_committish(spec: &str) -> (String, Option<String>) {
@@ -313,41 +325,6 @@ pub(super) fn resolve_nested_bun(
             base.clear();
         }
     }
-}
-
-/// Resolve a direct dep of a workspace importer at path `ws_path`
-/// (e.g. `""` for root, `"packages/app"` for a nested workspace) to
-/// its `key_info` key. Checks the workspace-scoped override
-/// (`<workspace_name>/<dep_name>`), the path-scoped override
-/// (`<ws_path>/<dep_name>`), then the hoisted bare key
-/// (`<dep_name>`). Intentionally does *not* walk intermediate
-/// ancestors like `packages/<dep_name>` — those are
-/// package-nesting keys that belong to `resolve_nested_bun`, and
-/// partial matches there could spuriously resolve to a literal npm
-/// package named `packages` that happened to carry its own nested
-/// entry.
-pub(super) fn resolve_workspace_dep(
-    ws_path: &str,
-    ws_name: Option<&str>,
-    dep_name: &str,
-    contains: impl Fn(&str) -> bool,
-) -> Option<String> {
-    if let Some(ws_name) = ws_name {
-        let ws_specific = format!("{ws_name}/{dep_name}");
-        if contains(&ws_specific) {
-            return Some(ws_specific);
-        }
-    }
-    if !ws_path.is_empty() {
-        let ws_specific = format!("{ws_path}/{dep_name}");
-        if contains(&ws_specific) {
-            return Some(ws_specific);
-        }
-    }
-    if contains(dep_name) {
-        return Some(dep_name.to_string());
-    }
-    None
 }
 
 /// Split a bun ident like `foo@1.2.3` or `@scope/pkg@1.2.3` into `(name, version)`.
