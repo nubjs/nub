@@ -63,6 +63,17 @@ impl WorkspaceMembers {
             .map(|member| member.directory.as_path())
     }
 
+    /// Whether the member called `name` is at `directory` of the workspace. A
+    /// confined workspace has canonical member directories, the root as given.
+    fn is_at(&self, name: &str, directory: &str) -> bool {
+        let (Some(root), Some(member)) = (&self.root, self.directory(name)) else {
+            return false;
+        };
+        root.join(directory)
+            .canonicalize()
+            .is_ok_and(|at| member.canonicalize().is_ok_and(|member| member == at))
+    }
+
     fn version(&self, name: &str) -> Result<&str, String> {
         match self.members.get(name) {
             Some(member) => member
@@ -95,6 +106,11 @@ impl WorkspaceMembers {
             return self.export_peer_range(key, spec);
         };
         match parsed {
+            // Yarn names a member by its directory from the workspace's root,
+            // whichever package declares it.
+            WorkspaceSpec::Path(at) | WorkspaceSpec::Range(at) if self.is_at(key, at) => {
+                Ok(self.version(key)?.to_string())
+            }
             WorkspaceSpec::Path(rel) => {
                 let (name, version) = self.read_path_member(&package_dir.join(rel))?;
                 Ok(if name == key {

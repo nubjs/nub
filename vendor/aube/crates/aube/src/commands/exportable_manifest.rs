@@ -181,6 +181,10 @@ mod tests {
             &root.join("packages/ui/package.json"),
             r#"{"name":"@scope/ui","version":"3.4.5"}"#,
         );
+        write(
+            &root.join("packages/yarn-path/package.json"),
+            r#"{"name":"yarn-path","version":"2.0.0"}"#,
+        );
         tmp
     }
 
@@ -208,6 +212,7 @@ mod tests {
                     "scoped": "workspace:@scope/ui@~",
                     "a-range": "workspace:a@^1.0.0",
                     "by-path": "workspace:../ui",
+                    "yarn-path": "workspace:packages/yarn-path",
                     "is-number": "catalog:",
                     "b": "catalog:",
                 },
@@ -231,6 +236,7 @@ mod tests {
                 "scoped": "npm:@scope/ui@~3.4.5",
                 "a-range": "npm:a@^1.0.0",
                 "by-path": "npm:@scope/ui@3.4.5",
+                "yarn-path": "2.0.0",
                 "is-number": "^7.0.0",
                 "b": "~0.4.0",
             })

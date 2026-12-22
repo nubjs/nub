@@ -1473,7 +1473,11 @@ mod git_package_manifest_tests {
             serde_json::json!({
                 "name": "@org/ui",
                 "version": "1.0.0",
-                "dependencies": { "@org/core": "workspace:^", "react": "^19.0.0" },
+                "dependencies": {
+                    "@org/core": "workspace:^",
+                    "@org/theme": "workspace:packages/theme",
+                    "react": "^19.0.0"
+                },
                 "optionalDependencies": {
                     "alias": "workspace:@org/core@*",
                     "by-path": "workspace:../core"
@@ -1492,6 +1496,7 @@ mod git_package_manifest_tests {
         let ui = read(checkout, "workspace=@org/ui").unwrap();
         assert_eq!(ui.version, "1.0.0");
         assert_eq!(ui.dependencies["@org/core"], "^2.3.4");
+        assert_eq!(ui.dependencies["@org/theme"], "3.0.0");
         assert_eq!(ui.dependencies["react"], "^19.0.0");
         assert_eq!(ui.optional_dependencies["alias"], "npm:@org/core@2.3.4");
         assert_eq!(ui.optional_dependencies["by-path"], "npm:@org/core@2.3.4");

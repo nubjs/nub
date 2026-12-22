@@ -948,8 +948,12 @@ impl LockfileGraph {
                 };
             }
             // The specifier still matches when Nub resolved it to the wrong
-            // package of the repository, so that is caught here.
+            // package of the repository, so that is caught here, for the
+            // section the name is installed from.
             if range.contains('#')
+                && resolved
+                    .get(name.as_str())
+                    .is_none_or(|(installed, _)| *installed == section)
                 && overridden.clone().all(|value| value.is_none())
                 && importer_deps.iter().any(|dep| {
                     dep.name == *name
@@ -1522,11 +1526,10 @@ mod drift_tests {
     #[test]
     fn stale_when_another_package_of_the_repository_is_locked() {
         const SHA: &str = "78e559baa908942097330f7967dfbf623ebc2529";
-        let status = |declared: &str, locked: &str, overrides: OverrideMap| {
+        let graph = |declared: &str, locked: &str| {
             let source = LocalSource::parse(locked, Path::new("")).unwrap();
             let dep_path = source.dep_path("ui");
             let mut graph = make_graph(&[("ui", declared, &dep_path)]);
-            graph.overrides = overrides.clone();
             graph.packages.insert(
                 dep_path,
                 LockedPackage {
@@ -1535,6 +1538,11 @@ mod drift_tests {
                     ..Default::default()
                 },
             );
+            graph
+        };
+        let status = |declared: &str, locked: &str, overrides: OverrideMap| {
+            let mut graph = graph(declared, locked);
+            graph.overrides = overrides.clone();
             let manifest = make_manifest(&[("ui", declared)]);
             graph.check_drift(&manifest, &overrides, &[], &BTreeMap::new())
         };
@@ -1574,6 +1582,21 @@ mod drift_tests {
         let overrides = OverrideMap::from_iter([("ui".to_string(), "org/mono#v1".to_string())]);
         assert_eq!(
             status("org/mono#workspace=ui&tag=v1", &archive, overrides),
+            DriftStatus::Fresh
+        );
+        // So does the section the name is installed from.
+        let mut manifest = make_manifest(&[("ui", "org/mono#v1")]);
+        manifest
+            .dev_dependencies
+            .insert("ui".into(), "org/mono#workspace=ui&tag=v1".into());
+        assert_eq!(
+            graph("org/mono#v1", &archive).check_drift_for_kind(
+                &manifest,
+                &OverrideMap::new(),
+                &[],
+                &BTreeMap::new(),
+                LockfileKind::Pnpm
+            ),
             DriftStatus::Fresh
         );
     }
