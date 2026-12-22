@@ -3,8 +3,8 @@
 //! `node_contextify.cc`): it runs as CommonJS unless it holds something CommonJS
 //! rejects and an ES module accepts.
 //!
-//! It lives here, and not in the native addon that asks it for `nub <file>`, so that
-//! whatever else has to agree with `nub <file>` can ask the same question.
+//! `nub <file>` asks through the native addon and `nub compile` asks while bundling,
+//! so the rule lives here rather than in either.
 
 use oxc_ast::ast::{
     AwaitExpression, BindingIdentifier, Declaration, ExportDefaultDeclarationKind, ForOfStatement,
@@ -51,10 +51,22 @@ impl ModuleSyntax {
 
 /// Whether a program holds a top-level `await` or `import.meta`, which no compilation to
 /// CommonJS can express.
-fn evaluates_as_esm(program: &Program<'_>) -> bool {
+pub fn evaluates_as_esm(program: &Program<'_>) -> bool {
     let mut scan = EsmExpression::default();
     scan.visit_program(program);
     scan.found
+}
+
+/// Whether a statement is an `import` or `export` that type erasure removes.
+pub fn is_type_only(statement: &Statement<'_>) -> bool {
+    matches!(
+        statement,
+        Statement::ImportDeclaration(_)
+            | Statement::ExportNamedDeclaration(_)
+            | Statement::ExportAllDeclaration(_)
+            | Statement::ExportDefaultDeclaration(_)
+    ) && !is_value_import(statement)
+        && !is_value_export(statement)
 }
 
 fn is_value_import(statement: &Statement<'_>) -> bool {

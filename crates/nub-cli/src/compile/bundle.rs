@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
+use nub_phantom_core::module_syntax::{ModuleSyntax, evaluates_as_esm, is_type_only};
 use oxc_ast::ast::{BinaryExpression, BinaryOperator, Expression, NewExpression, Program};
 use rolldown::plugin::__inner::SharedPluginable;
 use rolldown::plugin::{
@@ -531,6 +532,7 @@ fn bundle_inner(
         Arc::clone(&collected),
     ));
     let mut prelude = CompilePreamble::new(entry_abs, opts.target_node, opts.eager_startup)?;
+    prelude.tsconfig = opts.tsconfig.clone();
     if options.sourcemap.is_some() || !opts.minify {
         let names = Arc::new(ModuleNames::new(
             &prelude.runtime_dir,
@@ -606,6 +608,7 @@ fn bundle_inner(
         Arc::clone(&prelude) as SharedPluginable,
         Arc::new(CjsPathGlobals {
             mirror: opts.module_mirror.clone(),
+            tsconfig: opts.tsconfig.clone(),
         }) as SharedPluginable,
     ]);
     if let Some(plugin) = &native_plugin {
@@ -1096,6 +1099,8 @@ fn absolutize(path: &Path) -> PathBuf {
 #[derive(Debug)]
 struct CjsPathGlobals {
     mirror: ModuleMirror,
+    /// `--tsconfig`. See [`emits_commonjs`].
+    tsconfig: Option<PathBuf>,
 }
 
 /// Where a module's authored directory maps to inside the extracted app dir.
@@ -1243,7 +1248,8 @@ impl Plugin for CjsPathGlobals {
             ModuleType::Js | ModuleType::Jsx | ModuleType::Ts | ModuleType::Tsx
         );
         let inserts = if scannable {
-            commonjs_source_inserts(clean_url(args.id), args.code, &self.mirror)
+            let path = clean_url(args.id);
+            commonjs_source_inserts(path, args.code, &self.mirror, self.tsconfig.as_deref())
         } else {
             Vec::new()
         };
@@ -1270,12 +1276,17 @@ impl Plugin for CjsPathGlobals {
 /// Every correction a module needs before Rolldown scans it. Neither producer reads
 /// the other's output, so they are independent; [`apply_source_inserts`] decides
 /// the order the edits land in.
-fn commonjs_source_inserts(path: &str, source: &str, mirror: &ModuleMirror) -> Vec<SourceEdit> {
+fn commonjs_source_inserts(
+    path: &str,
+    source: &str,
+    mirror: &ModuleMirror,
+    tsconfig: Option<&Path>,
+) -> Vec<SourceEdit> {
     let mut inserts: Vec<SourceEdit> = concise_arrow_require_inserts(path, source)
         .into_iter()
         .map(|(at, text)| SourceEdit::insert(at, text))
         .collect();
-    if let Some((at, decls)) = cjs_path_globals_edit(path, source, mirror) {
+    if let Some((at, decls)) = cjs_path_globals_edit(path, source, mirror, tsconfig) {
         inserts.push(SourceEdit::insert(at, decls));
     } else {
         // Only when the CJS shim did NOT apply, which is nearly but not exactly
@@ -1548,6 +1559,7 @@ fn cjs_path_globals_edit(
     path: &str,
     source: &str,
     mirror: &ModuleMirror,
+    tsconfig: Option<&Path>,
 ) -> Option<(usize, String)> {
     use oxc_allocator::Allocator;
     use oxc_ast_visit::Visit;
@@ -1570,7 +1582,15 @@ fn cjs_path_globals_edit(
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked || has_esm_syntax(&parsed.program) {
+    if parsed.panicked {
+        return None;
+    }
+    // A file TypeScript compiles to CommonJS has both names whatever statements it is
+    // written in. Rolldown keeps one with an `export` an ES module, which has no
+    // `require` to splice, and adding an `import` to it changes nothing.
+    let syntax = ModuleSyntax::of(&parsed.program);
+    let emitted = syntax.is_esm() && emits_commonjs(path, &parsed.program, tsconfig);
+    if syntax.is_esm() && !emitted {
         return None;
     }
 
@@ -1595,25 +1615,40 @@ fn cjs_path_globals_edit(
     // nothing else is left alone. That direction is safe — it is exactly what this
     // compiler did before — while the other direction invents behavior Node does
     // not have.
-    if !scan.commonjs && !extension_is_commonjs {
+    if !scan.commonjs && !extension_is_commonjs && !emitted {
         return None;
     }
     if !scan.filename && !scan.dirname {
         return None;
     }
     let id = &PATH_GLOBALS_ID[1..];
+    let load = |bindings: &[(&str, &str)]| {
+        let named = |separator: &str| {
+            let names: Vec<_> = bindings
+                .iter()
+                .map(|(name, local)| format!("{name}{separator}{local}"))
+                .collect();
+            names.join(", ")
+        };
+        if syntax.export {
+            format!(";import {{ {} }} from \"\\0{id}\";", named(" as "))
+        } else {
+            format!(";const {{ {} }} = require(\"\\0{id}\");", named(": "))
+        }
+    };
     // An empty offset means the module sits in the entry's own directory, where the
     // chunk already is. Emitting the plain destructuring there keeps the generated
     // text — and every existing build's output — byte-identical.
     let decls = match mirror.offset_to(Path::new(path)).filter(|o| !o.is_empty()) {
         None => {
-            let bindings = match (scan.filename, scan.dirname) {
-                (true, true) => "{ file: __filename, dir: __dirname }",
-                (true, false) => "{ file: __filename }",
-                (false, true) => "{ dir: __dirname }",
-                (false, false) => unreachable!("guarded above"),
-            };
-            format!(";const {bindings} = require(\"\\0{id}\");")
+            let bindings: Vec<(&str, &str)> = [
+                (scan.filename, ("file", "__filename")),
+                (scan.dirname, ("dir", "__dirname")),
+            ]
+            .into_iter()
+            .filter_map(|(used, binding)| used.then_some(binding))
+            .collect();
+            load(&bindings)
         }
         Some(offset) => {
             // Declared together so `path.dirname(__filename) === __dirname` holds,
@@ -1626,7 +1661,7 @@ fn cjs_path_globals_edit(
             // its generated text byte-identical, while a moved one reports its own
             // source basename. Neither names a file that exists — the module was
             // bundled away — so the asymmetry costs nothing a real program reads.
-            let mut out = format!(";const {{ at: __nubAt }} = require(\"\\0{id}\");");
+            let mut out = load(&[("at", "__nubAt")]);
             if scan.dirname {
                 out.push_str(&format!(
                     ";const __dirname = __nubAt({});",
@@ -1675,24 +1710,6 @@ fn splice_point(program: &Program<'_>, source: &str) -> usize {
     source[end..]
         .find('\n')
         .map_or(source.len(), |i| end + i + 1)
-}
-
-/// Whether the module carries ESM syntax, mirroring the two keyword signals
-/// Rolldown's own scanner reads (`ast_scanner`: an `export` keyword forces ESM, an
-/// `import` keyword decides an otherwise-unclassified module). A module with
-/// neither is CommonJS or a bare script, and on Node both have `__dirname`.
-fn has_esm_syntax(program: &Program<'_>) -> bool {
-    use oxc_ast::ast::Statement;
-
-    program.body.iter().any(|stmt| {
-        matches!(
-            stmt,
-            Statement::ImportDeclaration(_)
-                | Statement::ExportNamedDeclaration(_)
-                | Statement::ExportDefaultDeclaration(_)
-                | Statement::ExportAllDeclaration(_)
-        )
-    })
 }
 
 /// Which of the two globals a module reads, whether it binds any of the three names
@@ -1763,7 +1780,7 @@ fn is_node_commonjs_module(module: &rolldown_common::ModuleInfo) -> bool {
         Some("mjs" | "mts") => false,
         // Rolldown has settled whether it will emit a CommonJS wrapper. Node's
         // explicit extension/package classification is the remaining gate.
-        _ => node_package_defaults_to_commonjs(id),
+        _ => package_type(id) != PackageType::Module,
     }
 }
 
@@ -2308,6 +2325,8 @@ struct CompilePreamble {
     /// preamble adds `debounce` and `throttle` to the util object only after ESM
     /// has linked, so a target without them needs the facade for named imports.
     util_rate_facade: bool,
+    /// `--tsconfig`. See [`emits_commonjs`].
+    tsconfig: Option<PathBuf>,
 }
 
 /// Whether the target Node ships `util.debounce` and `util.throttle`: from 26.10,
@@ -2557,6 +2576,7 @@ impl CompilePreamble {
             app_computes_module_specifier: AtomicBool::new(false),
             eager: false,
             util_rate_facade: true,
+            tsconfig: None,
         }
     }
 
@@ -2978,15 +2998,13 @@ impl Plugin for CompilePreamble {
                     format!("reading compile root source at {}", path.display())
                 })?;
                 let path = path.to_string_lossy();
-                if let Some(code) = preserve_entry_esm_classification(&path, &source)
-                    .or_else(|| preserve_entry_commonjs_classification(&path, &source))
+                if let Some(code) =
+                    settle_module_kind(&path, &source, true, self.tsconfig.as_deref())
                 {
                     // Rolldown chooses the module format before transform hooks.
                     // Returning the marker here makes a root's format unambiguous
-                    // — ESM for an authored `.mjs`, CommonJS for a type-less `.js`
-                    // that only calls `require` — without changing its physical
-                    // id, which is still needed by tsconfig, asset, and worker
-                    // handling.
+                    // without changing its physical id, which is still needed by
+                    // tsconfig, asset, and worker handling.
                     return Ok(Some(HookLoadOutput {
                         code: code.into(),
                         // Let Rolldown infer the real source type from this
@@ -3006,27 +3024,34 @@ impl Plugin for CompilePreamble {
     ) -> impl Future<Output = HookTransformReturn> + Send {
         self.note_app_builtin_usage(args.id, args.code);
         let root = self.is_root_source(args.id);
+        let tsconfig = self.tsconfig.as_deref();
         let rewritten = if root {
             let path = clean_url(args.id);
-            // The load hook marks a root it read itself. One another plugin loaded
-            // arrives unmarked and gets the same nudge here — BEFORE the main-check
-            // rewrite, which can erase the root's only `module` reference.
-            let nudged = preserve_entry_commonjs_classification(path, args.code);
-            let code = nudged.as_deref().unwrap_or(args.code);
-            let cjs = rewrite_entry_main_checks(path, code);
-            let source = cjs.as_deref().unwrap_or(code);
+            let checked = rewrite_main_checks(path, args.code, true, tsconfig);
+            let code = checked.as_deref().unwrap_or(args.code);
+            // The load hook settles a root it read itself, but not one another plugin
+            // loaded, and the rewrite can erase the only `module` a root names.
+            let settled = settle_module_kind(path, code, true, tsconfig);
+            let source = settled.as_deref().unwrap_or(code);
             rewrite_import_meta_main(path, source, "true")
                 .map(|magic| import_meta_transform_output(args.id, magic))
-                .or_else(|| cjs.map(|code| (code, HookTransformOutputMap::Null)))
-                .or_else(|| nudged.map(|code| (code, HookTransformOutputMap::Null)))
                 .or_else(|| {
-                    preserve_entry_esm_classification(path, args.code)
+                    settled
+                        .or(checked)
                         .map(|code| (code, HookTransformOutputMap::Null))
                 })
         } else {
             let path = clean_url(args.id);
-            let esm = preserve_dependency_esm_classification(path, args.code);
-            let code = esm.as_deref().unwrap_or(args.code);
+            let marked = matches!(
+                args.module_type,
+                ModuleType::Js | ModuleType::Jsx | ModuleType::Ts | ModuleType::Tsx
+            )
+            .then(|| {
+                settle_module_kind(path, args.code, false, tsconfig)
+                    .or_else(|| rewrite_main_checks(path, args.code, false, tsconfig))
+            })
+            .flatten();
+            let code = marked.as_deref().unwrap_or(args.code);
             // Rolldown can flatten a static dependency into the executable's
             // entry chunk, where a raw `import.meta.main` would accidentally
             // observe the chunk's main-ness. Preserve Node/Deno's per-module
@@ -3042,7 +3067,7 @@ impl Plugin for CompilePreamble {
                         .flatten()
                         .map(|magic| import_meta_transform_output(args.id, magic))
                 })
-                .or_else(|| esm.map(|code| (code, HookTransformOutputMap::Null)))
+                .or_else(|| marked.map(|code| (code, HookTransformOutputMap::Null)))
         };
         async move {
             Ok(rewritten.map(|(code, map)| HookTransformOutput {
@@ -3240,12 +3265,20 @@ fn import_meta_transform_output(
 /// common CLI guard, and leaving it false produces a successful executable that
 /// silently does nothing.
 ///
-/// Rewriting only roots is load-bearing. A bundled dependency can carry the
+/// Answering true only for `root` is load-bearing. A bundled dependency can carry the
 /// identical guard around its own CLI, and plain Node correctly answers false
 /// there. A bundle-wide define would execute those dependency CLIs as collateral
 /// damage. The comparison itself is replaced rather than either operand, keeping
 /// every other `require.main` use on today's conservative semantics.
-fn rewrite_entry_main_checks(path: &str, source: &str) -> Option<String> {
+///
+/// Rolldown's wrapper answers for any other CommonJS file by itself. One with an
+/// `export` that [`emits_commonjs`] gets no wrapper, so its answer is written in too.
+fn rewrite_main_checks(
+    path: &str,
+    source: &str,
+    root: bool,
+    tsconfig: Option<&Path>,
+) -> Option<String> {
     use oxc_allocator::Allocator;
     use oxc_ast_visit::{Visit, walk};
     use oxc_parser::Parser;
@@ -3258,7 +3291,17 @@ fn rewrite_entry_main_checks(path: &str, source: &str) -> Option<String> {
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked || !node_classifies_as_commonjs(path, &parsed.program) {
+    if parsed.panicked {
+        return None;
+    }
+    let syntax = ModuleSyntax::of(&parsed.program);
+    let emitted = || syntax.is_esm() && emits_commonjs(path, &parsed.program, tsconfig);
+    let answers = if root {
+        node_classifies_as_commonjs(path, syntax) || emitted()
+    } else {
+        syntax.export && emitted()
+    };
+    if !answers {
         return None;
     }
     let semantic = oxc_semantic::SemanticBuilder::new()
@@ -3351,7 +3394,7 @@ fn rewrite_entry_main_checks(path: &str, source: &str) -> Option<String> {
     for edit in scan.edits {
         let start = edit.span.start as usize;
         let end = edit.span.end as usize;
-        let literal = if edit.value {
+        let literal = if edit.value == root {
             b"true".as_slice()
         } else {
             b"false".as_slice()
@@ -3367,93 +3410,144 @@ fn rewrite_entry_main_checks(path: &str, source: &str) -> Option<String> {
     String::from_utf8(output).ok()
 }
 
-/// Rolldown's CommonJS scan treats an unbound `require`/`module` reference as
-/// stronger evidence than an `.mjs` id. An ESM root that merely *mentions* one
-/// of those names would therefore be wrapped as CommonJS and gain a fabricated
-/// `require` at runtime. An empty export is the smallest standard ESM marker:
-/// it changes no bindings or evaluation order, but makes the module format
-/// unambiguous before that scan runs.
+/// Settles a file's module kind where Rolldown's rule and Node's disagree.
 ///
-/// This is root-only. A dependency with no ESM syntax still follows its own
-/// package/module rules; marking it here would change its exports semantics.
-fn preserve_entry_esm_classification(path: &str, source: &str) -> Option<String> {
+/// Rolldown goes by keywords first (`ast_scanner`): an `export` makes a file an ES
+/// module; otherwise any unbound `module` or `exports`, or a top-level `return`, makes
+/// it CommonJS, whatever its extension says; then the extension and the package's
+/// `"type"` decide; and a file none of that settles is an ES module when it has an
+/// `import`, and is left unwrapped, which runs as one, when it has not. Node goes by the
+/// extension and the package first, and by [`ModuleSyntax`] only when neither says.
+///
+/// Wherever the two differ a build succeeds and the program is wrong: a `require` that
+/// is not defined, a top-level `await` nobody waits for, or a `module` that Node would
+/// not have given the file. So the file gets the statement that makes Rolldown answer as
+/// Node does. An empty export binds nothing; `void module;` evaluates to nothing inside
+/// the wrapper Rolldown then gives the file.
+///
+/// `root` is a file the compiler starts itself, the program or a worker, whose package
+/// Rolldown is never told.
+fn settle_module_kind(
+    path: &str,
+    source: &str,
+    root: bool,
+    tsconfig: Option<&Path>,
+) -> Option<String> {
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
     use oxc_span::SourceType;
 
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked
-        || has_esm_syntax(&parsed.program)
-        || node_classifies_as_commonjs(path, &parsed.program)
-    {
-        return None;
-    }
-    Some(format!("{source}\nexport {{}};\n"))
-}
-
-/// A dependency Node runs as ESM but Rolldown would wrap as CommonJS: an `.mjs`,
-/// `.mts`, or type-module `.js`/`.ts` with no import or export that references
-/// `module` or `exports`. Rolldown's scan takes that reference as CommonJS
-/// evidence outweighing the extension and package, wraps the module, and hands
-/// it a real `module` — and, now that every CommonJS wrapper binds the chunk's
-/// loader as its `require`, a real `require` too. Plain Node gives it neither:
-/// the first such reference is a `ReferenceError`. The empty export makes
-/// Rolldown read the module the way Node does, so it is emitted as ESM with
-/// both names left unbound.
-///
-/// Narrower than the root marker on purpose. A dependency with no ESM syntax and
-/// no `module`/`exports` reference is already ESM to Rolldown by its extension or
-/// package, so marking it would only change its exports; only the shape Rolldown
-/// misreads gets the marker, and a module inside the prelude is never one.
-fn preserve_dependency_esm_classification(path: &str, source: &str) -> Option<String> {
-    use oxc_allocator::Allocator;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
-
-    // Every dependency passes through here, so the parse comes last: the
-    // extension and package answer for a CommonJS file without one.
     let extension = Path::new(path).extension().and_then(|ext| ext.to_str());
-    if path.starts_with('\0')
-        || matches!(extension, Some("cjs" | "cts"))
-        || !(source.contains("module") || source.contains("exports"))
-        || (!matches!(extension, Some("mjs" | "mts")) && node_package_defaults_to_commonjs(path))
-    {
+    let script = matches!(
+        extension,
+        Some("js" | "jsx" | "ts" | "tsx" | "mjs" | "mts" | "cts")
+    );
+    // Both read `.cjs` as CommonJS. A module that is not a script by its extension is
+    // one Nub wrote (a native addon's shim) or data.
+    if path.starts_with('\0') || extension == Some("cjs") || !(script || root) {
         return None;
     }
     let allocator = Allocator::default();
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
     let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked || has_esm_syntax(&parsed.program) {
+    if parsed.panicked {
+        return None;
+    }
+    let syntax = ModuleSyntax::of(&parsed.program);
+    // An export is the one thing both read first.
+    if syntax.export {
         return None;
     }
     let semantic = oxc_semantic::SemanticBuilder::new()
         .build(&parsed.program)
         .semantic;
-    // The references Rolldown misreads as proof of CommonJS, and the only ones the
-    // marker is for. Collected as REFERENCE IDS rather than as a yes/no, so the
-    // exemption below can require the assignment to target one of THESE and not a
-    // local binding that merely shares the name.
-    let unresolved: Vec<_> = semantic
+    // Collected as REFERENCE IDS rather than as a yes/no, so the exemption below can
+    // require the assignment to target one of THESE and not a local binding that merely
+    // shares the name.
+    let unbound: Vec<_> = semantic
         .scoping()
         .root_unresolved_references()
         .iter()
         .filter(|(name, _)| matches!(name.as_str(), "module" | "exports"))
         .flat_map(|(_, ids)| ids.iter().copied())
         .collect();
-    if unresolved.is_empty() {
+
+    if node_classifies_as_commonjs(path, syntax)
+        || (syntax.import && emits_commonjs(path, &parsed.program, tsconfig))
+    {
+        // What is left of a type-only `import` or `export` after erasure is an empty
+        // export, which would outweigh the marker. An `import` that stays does not.
+        let erased = blank_type_only_statements(source, &parsed.program);
+        if !unbound.is_empty() || extension == Some("cts") {
+            return erased;
+        }
+        let code = erased.as_deref().unwrap_or(source);
+        return Some(format!("{code}\nvoid module;\n"));
+    }
+
+    let package = package_type(path);
+    let settled = if !unbound.is_empty() {
+        // An explicit `"type": "commonjs"` with an `import` is a file only TypeScript's
+        // CommonJS output makes run, and Rolldown's wrapper is what that needs.
+        syntax.import && package == PackageType::CommonJs
+    } else {
+        syntax.import
+            || (!root
+                && (matches!(extension, Some("mjs" | "mts")) || package == PackageType::Module))
+    };
+    // A dependency that assigns the global `module.exports` outright is CommonJS by
+    // construction: run as an ES module the statement throws the first time, so no
+    // working package ships one.
+    let assigns_the_global = !root
+        && top_level_member_assignment_roots(&parsed.program)
+            .into_iter()
+            .any(|ident| {
+                ident
+                    .reference_id
+                    .get()
+                    .is_some_and(|id| unbound.contains(&id))
+            });
+    (!settled && !assigns_the_global).then(|| format!("{source}\nexport {{}};\n"))
+}
+
+/// Blanks the `import` and `export` text type erasure would remove, keeping every line and
+/// offset where it was.
+fn blank_type_only_statements(source: &str, program: &Program<'_>) -> Option<String> {
+    use oxc_ast::ast::Statement;
+    use oxc_span::GetSpan;
+
+    let spans: Vec<std::ops::Range<usize>> = program
+        .body
+        .iter()
+        .filter(|statement| is_type_only(statement))
+        .filter_map(|statement| match statement {
+            // `export interface I {}` declares `I` for the rest of the file.
+            Statement::ExportNamedDeclaration(export) => {
+                let end = export
+                    .declaration
+                    .as_ref()
+                    .map_or(export.span.end, |declaration| declaration.span().start);
+                Some(export.span.start as usize..end as usize)
+            }
+            Statement::ExportDefaultDeclaration(export) => {
+                Some(export.span.start as usize..export.declaration.span().start as usize)
+            }
+            Statement::ImportDeclaration(_) | Statement::ExportAllDeclaration(_) => {
+                Some(statement.span().start as usize..statement.span().end as usize)
+            }
+            _ => None,
+        })
+        .collect();
+    if spans.is_empty() {
         return None;
     }
-    let assigns_the_global = top_level_member_assignment_roots(&parsed.program)
-        .into_iter()
-        .any(|ident| {
-            ident
-                .reference_id
-                .get()
-                .is_some_and(|id| unresolved.contains(&id))
-        });
-    (!assigns_the_global).then(|| format!("{source}\nexport {{}};\n"))
+    let mut output = source.as_bytes().to_vec();
+    for byte in spans.into_iter().flatten() {
+        if !matches!(output[byte], b'\r' | b'\n') {
+            output[byte] = b' ';
+        }
+    }
+    String::from_utf8(output).ok()
 }
 
 /// The root identifier of every unconditional top-level `<root>.… = …` assignment.
@@ -3461,7 +3555,7 @@ fn preserve_dependency_esm_classification(path: &str, source: &str) -> Option<St
 /// A module that assigns the GLOBAL `module.exports` or `exports.<name>` this way
 /// is CommonJS by construction, not an ES module that merely mentions the name:
 /// run as ESM the statement throws the first time the module executes, so no
-/// working package ships one. What the marker above is really for is the GUARDED
+/// working package ships one. What the empty export above is really for is the GUARDED
 /// probe — `try { module.exports = … } catch {}`, and its
 /// `typeof module !== "undefined"` cousins — which Node does read as ESM.
 ///
@@ -3469,14 +3563,6 @@ fn preserve_dependency_esm_classification(path: &str, source: &str) -> Option<St
 /// the unresolved one. A local `const module = {}` shadowing the global must not
 /// buy the exemption: such a module can still need the marker for a SEPARATE
 /// unresolved `module`/`exports` reference elsewhere in it.
-///
-/// The distinction is load-bearing for the compiler's OWN generated modules.
-/// `native::addon_module` is CommonJS Nub wrote itself, but the id it is served
-/// under is the `.node` file, whose owning manifest is the application's — so an
-/// app with `"type": "module"` made the shim look like an ESM dependency. Marking
-/// it turned Rolldown's CommonJS wrapper off, `module` was left unbound, and every
-/// artifact carrying a native addon died at startup with the `ReferenceError` Node
-/// reports as `ERR_AMBIGUOUS_MODULE_SYNTAX`.
 fn top_level_member_assignment_roots<'a>(
     program: &'a Program<'a>,
 ) -> Vec<&'a oxc_ast::ast::IdentifierReference<'a>> {
@@ -3506,39 +3592,6 @@ fn top_level_member_assignment_roots<'a>(
         .collect()
 }
 
-/// The mirror image, for a root Node runs as CommonJS. Rolldown classifies a
-/// format-`Unknown` module — a `.js`/`.ts` under a package with no `"type"` — as
-/// CommonJS only when it references `module` or `exports`, so a root that merely
-/// CALLS `require` is scanned as ESM: Rolldown leaves it unwrapped, its `require`
-/// binds to nothing, and the artifact dies with `require is not defined` after a
-/// build that exited 0. A `module` reference is the smallest marker that scan
-/// accepts; inside the wrapper Rolldown then emits, `module` is the real module
-/// object and the statement is a no-op. `.cjs`/`.cts` need nothing: Rolldown
-/// reads those extensions the way Node does.
-///
-/// Root-only, like its twin: a dependency keeps its own package's rules.
-fn preserve_entry_commonjs_classification(path: &str, source: &str) -> Option<String> {
-    use oxc_allocator::Allocator;
-    use oxc_parser::Parser;
-    use oxc_span::SourceType;
-
-    const MARKER: &str = "void module;";
-    if matches!(
-        Path::new(path).extension().and_then(|ext| ext.to_str()),
-        Some("cjs" | "cts")
-    ) || source.contains(MARKER)
-    {
-        return None;
-    }
-    let allocator = Allocator::default();
-    let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
-    let parsed = Parser::new(&allocator, source, source_type).parse();
-    if parsed.panicked || !node_classifies_as_commonjs(path, &parsed.program) {
-        return None;
-    }
-    Some(format!("{source}\n{MARKER}\n"))
-}
-
 fn is_unbound_global(
     identifier: &oxc_ast::ast::IdentifierReference<'_>,
     semantic: &oxc_semantic::Semantic<'_>,
@@ -3549,30 +3602,60 @@ fn is_unbound_global(
         .is_some_and(|id| semantic.scoping().get_reference(id).symbol_id().is_none())
 }
 
-/// Node's module kind for a compiler root. `.js`/`.ts` inherit the nearest
-/// package boundary; syntax alone cannot distinguish a type-module script with
-/// no import or export from CommonJS.
-fn node_classifies_as_commonjs(path: &str, program: &Program<'_>) -> bool {
+/// Node's module kind for a file: its extension, then its package, then its syntax.
+fn node_classifies_as_commonjs(path: &str, syntax: ModuleSyntax) -> bool {
     match Path::new(path).extension().and_then(|ext| ext.to_str()) {
         Some("cjs" | "cts") => true,
         Some("mjs" | "mts") => false,
-        _ if has_esm_syntax(program) => false,
-        _ => node_package_defaults_to_commonjs(path),
+        _ => !syntax.is_esm() && package_type(path) != PackageType::Module,
     }
 }
 
-fn node_package_defaults_to_commonjs(path: &str) -> bool {
+/// Whether TypeScript compiles a file's `import` and `export` to CommonJS, which is how
+/// `nub <file>` runs it (`tsconfigEmitsCommonJs` in `transform-core.mjs`): a `.ts` or
+/// `.tsx` file whose tsconfig says `"module": "commonjs"`, outside a `"type": "module"`
+/// package, that holds nothing CommonJS can't express. `require`, `module`, `__filename`
+/// and `__dirname` are its own whatever statements it is written in.
+fn emits_commonjs(path: &str, program: &Program<'_>, tsconfig: Option<&Path>) -> bool {
+    let file = Path::new(clean_url(path));
+    let (Some("ts" | "tsx"), Some(dir)) = (
+        file.extension().and_then(|ext| ext.to_str()),
+        file.parent().and_then(Path::to_str),
+    ) else {
+        return false;
+    };
+    nub_tsconfig::load_tsconfig(dir, tsconfig.and_then(Path::to_str))
+        .compiler_options
+        .and_then(|options| options.module)
+        .is_some_and(|module| module.eq_ignore_ascii_case("commonjs"))
+        && package_type(path) != PackageType::Module
+        && !evaluates_as_esm(program)
+}
+
+/// The `"type"` of the package a file belongs to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackageType {
+    Module,
+    CommonJs,
+    Unsaid,
+}
+
+fn package_type(path: &str) -> PackageType {
     let mut dir = Path::new(clean_url(path)).parent();
     while let Some(current) = dir {
         let manifest = current.join("package.json");
         if let Ok(text) = std::fs::read_to_string(&manifest)
             && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
         {
-            return json.get("type").and_then(serde_json::Value::as_str) != Some("module");
+            return match json.get("type").and_then(serde_json::Value::as_str) {
+                Some("module") => PackageType::Module,
+                Some("commonjs") => PackageType::CommonJs,
+                _ => PackageType::Unsaid,
+            };
         }
         dir = current.parent();
     }
-    true
+    PackageType::Unsaid
 }
 
 /// Embeds the file a `new URL("./x", import.meta.url)` names, and repoints the
@@ -7559,14 +7642,14 @@ mod tests {
         // The generated text, so the offset is provably reaching the splice and not
         // merely computed. `dirname(__filename)` must equal `__dirname`.
         let src = "module.exports = () => [__dirname, __filename];\n";
-        let (_, decls) =
-            cjs_path_globals_edit("/p/sub/reader.js", src, &flat).expect("a CJS shim applies");
+        let (_, decls) = cjs_path_globals_edit("/p/sub/reader.js", src, &flat, None)
+            .expect("a CJS shim applies");
         assert!(
             decls.contains("__nubAt(\"sub\")") && decls.contains("__nubAt(\"sub/reader.js\")"),
             "the splice must carry the offset for both names, got:\n{decls}"
         );
         let (_, root) =
-            cjs_path_globals_edit("/p/index.js", src, &flat).expect("a CJS shim applies");
+            cjs_path_globals_edit("/p/index.js", src, &flat, None).expect("a CJS shim applies");
         assert!(
             !root.contains("__nubAt"),
             "an unmoved module must keep the plain destructuring, got:\n{root}"
@@ -7581,7 +7664,7 @@ mod tests {
     #[test]
     fn the_declarations_splice_after_a_directive_prologue_and_after_a_hashbang() {
         let splice = |src: &str| {
-            let (at, decls) = cjs_path_globals_edit("dep.js", src, &ModuleMirror::default())
+            let (at, decls) = cjs_path_globals_edit("dep.js", src, &ModuleMirror::default(), None)
                 .expect("a CJS shim applies");
             format!("{}{decls}{}", &src[..at], &src[at..])
         };
@@ -7661,8 +7744,13 @@ mod tests {
         ];
         for (tag, pkg_json, body, why) in cases {
             assert!(
-                cjs_path_globals_edit("node_modules/dep/index.js", body, &ModuleMirror::default())
-                    .is_none(),
+                cjs_path_globals_edit(
+                    "node_modules/dep/index.js",
+                    body,
+                    &ModuleMirror::default(),
+                    None
+                )
+                .is_none(),
                 "{why}"
             );
             // The real bundle is the second half of the assertion: a duplicate
@@ -8716,7 +8804,7 @@ mod tests {
         let source = "if (require.main === module) main();\n\
                       if (module == require.main) reverse();\n\
                       if (require.main !== module) notMain();\n";
-        let rewritten = rewrite_entry_main_checks("/tmp/entry.cjs", source)
+        let rewritten = rewrite_main_checks("/tmp/entry.cjs", source, true, None)
             .expect("the CommonJS entry guards must be rewritten");
         assert_eq!(rewritten.len(), source.len());
         assert_eq!(
@@ -8743,7 +8831,7 @@ mod tests {
     fn computed_commonjs_main_checks_keep_global_and_fixed_width_semantics() {
         let source = "if (require[\"main\"] === module) main();\n\
                       if (module !== require['main']) notMain();\n";
-        let rewritten = rewrite_entry_main_checks("/tmp/entry.cjs", source)
+        let rewritten = rewrite_main_checks("/tmp/entry.cjs", source, true, None)
             .expect("computed CommonJS root guards must be rewritten");
         assert_eq!(rewritten.len(), source.len());
         assert_eq!(
@@ -8761,7 +8849,7 @@ mod tests {
             "function check(module) { return require['main'] === module; }",
         ] {
             assert!(
-                rewrite_entry_main_checks("/tmp/entry.cjs", shadowed).is_none(),
+                rewrite_main_checks("/tmp/entry.cjs", shadowed, true, None).is_none(),
                 "a shadowed computed guard must retain its authored semantics: {shadowed}"
             );
         }
@@ -8775,7 +8863,7 @@ mod tests {
             "const require = makeRequire(); require.main === module;\n",
         ] {
             assert!(
-                rewrite_entry_main_checks("/tmp/entry.cjs", source).is_none(),
+                rewrite_main_checks("/tmp/entry.cjs", source, true, None).is_none(),
                 "a user binding owns the comparison and must stay untouched: {source}"
             );
         }
@@ -8788,159 +8876,258 @@ mod tests {
             ("/tmp/entry.js", "export {}; require.main === module;"),
         ] {
             assert!(
-                rewrite_entry_main_checks(path, source).is_none(),
+                rewrite_main_checks(path, source, true, None).is_none(),
                 "{path} must remain ESM: {source}"
             );
         }
     }
 
+    /// Which statement, if any, a file gets so that Rolldown reads it as Node does.
     #[test]
-    fn esm_roots_without_module_syntax_get_only_an_empty_export_marker() {
-        let source = "require.main === module;\n";
-        let marked = preserve_entry_esm_classification("/tmp/entry.mjs", source).expect(
-            "an .mjs root with only CommonJS-looking globals still needs ESM classification",
-        );
-        assert!(marked.starts_with(source));
-        assert!(marked.ends_with("export {};\n"));
-        assert!(
-            preserve_entry_esm_classification("/tmp/entry.cjs", source).is_none(),
-            "a CJS root must retain its CommonJS module format"
-        );
-        assert!(
-            preserve_entry_esm_classification("/tmp/entry.mjs", "export {};\n").is_none(),
-            "existing ESM syntax already classifies the module"
-        );
-    }
-
-    /// A dependency Node reads as ESM keeps that reading even when it mentions
-    /// `module` or `exports`; one that mentions neither, or already has ESM
-    /// syntax, is left alone.
-    #[test]
-    fn esm_dependencies_that_mention_module_or_exports_get_the_marker() {
-        let dir = fixture_dir("esm-dependency-marker");
-        let mjs = dir.join("dep.mjs");
-        let source = "try { module.exports = 1; } catch (e) { console.log(e.name); }\n";
-        let marked = preserve_dependency_esm_classification(&mjs.to_string_lossy(), source)
-            .expect("an .mjs that mentions module must stay ESM");
-        assert!(marked.starts_with(source) && marked.ends_with("export {};\n"));
-        assert!(
-            preserve_dependency_esm_classification(&mjs.to_string_lossy(), "console.log(1);\n")
-                .is_none(),
-            "no module/exports reference, nothing for Rolldown to misread"
-        );
-        assert!(
-            preserve_dependency_esm_classification(&mjs.to_string_lossy(), &marked).is_none(),
-            "the marker is applied once"
-        );
-        assert!(
-            preserve_dependency_esm_classification(
-                &mjs.to_string_lossy(),
-                "const module = {}; module.exports = 1;\n"
-            )
-            .is_none(),
-            "a local binding named module is not the CommonJS global"
-        );
-        let cjs = dir.join("dep.cjs");
-        assert!(
-            preserve_dependency_esm_classification(&cjs.to_string_lossy(), source).is_none(),
-            ".cjs is CommonJS to both"
-        );
-        let js = dir.join("dep.js");
-        assert!(
-            preserve_dependency_esm_classification(&js.to_string_lossy(), source).is_none(),
-            "a type-less package makes .js CommonJS under Node"
-        );
-        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
-        assert!(
-            preserve_dependency_esm_classification(&js.to_string_lossy(), source).is_some(),
-            "a type-module package makes the same .js ESM"
-        );
-        assert!(
-            preserve_dependency_esm_classification("\0nub:virtual", source).is_none(),
-            "virtual modules are the compiler's own"
-        );
+    fn a_file_gets_the_marker_that_makes_rolldown_agree_with_node() {
+        const ESM: Option<&str> = Some("\nexport {};\n");
+        const COMMONJS: Option<&str> = Some("\nvoid module;\n");
+        let probe = "try { module.exports = 1; } catch (e) { console.log(e.name); }";
+        let cases: &[(&str, &str, bool, &str, Option<&str>)] = &[
+            // (package "type", file, root, source, marker)
+            ("", "a.mjs", true, "require.main === module;", ESM),
+            ("", "a.mjs", false, probe, ESM),
+            ("module", "a.js", false, probe, ESM),
+            ("", "a.js", true, "await 1;", ESM),
+            ("", "a.js", false, "await 1;", ESM),
+            ("", "a.js", false, "import 'x'; typeof module;", ESM),
+            // The reference decides, not the spelling.
+            (
+                "module",
+                "a.js",
+                false,
+                "const module = {}; exports.b;",
+                ESM,
+            ),
+            ("", "a.js", true, "require('fs');", COMMONJS),
+            ("", "a.js", true, "true && main();", COMMONJS),
+            ("", "a.js", false, "require('fs');", COMMONJS),
+            ("", "a.js", false, "globalThis.a = this;", COMMONJS),
+            ("commonjs", "a.ts", true, "require('fs');", COMMONJS),
+            // Rolldown agrees already.
+            ("", "a.mjs", false, "console.log(1);", None),
+            ("module", "a.js", false, "console.log(1);", None),
+            (
+                "module",
+                "a.js",
+                false,
+                "const module = {}; module.b = 1;",
+                None,
+            ),
+            ("", "a.js", true, "module.exports = 1;", None),
+            ("", "a.js", true, "import x from 'x';", None),
+            ("", "a.js", true, "export {}; typeof module;", None),
+            ("", "a.cjs", true, "require('fs');", None),
+            (
+                "commonjs",
+                "a.ts",
+                false,
+                "import 'x'; module.exports;",
+                None,
+            ),
+            // Assigning the global outright is CommonJS whatever the package says.
+            ("module", "a.js", false, "module.exports = 1;", None),
+            ("module", "a.js", false, "exports.b = 1;", None),
+            // Not scripts: a native addon's shim, and a virtual module.
+            ("module", "a.node", false, "module.exports = 1;", None),
+            ("module", "\0virtual.js", false, probe, None),
+        ];
+        let dir = fixture_dir("module-kind-marker");
+        for &(kind, file, root, source, marker) in cases {
+            let package = if kind.is_empty() {
+                "{}".to_string()
+            } else {
+                format!(r#"{{"type":"{kind}"}}"#)
+            };
+            std::fs::write(dir.join("package.json"), package).unwrap();
+            let path = if file.starts_with('\0') {
+                file.to_string()
+            } else {
+                dir.join(file).to_string_lossy().into_owned()
+            };
+            let settled = settle_module_kind(&path, source, root, None);
+            assert_eq!(
+                settled.as_deref(),
+                marker.map(|marker| format!("{source}{marker}")).as_deref(),
+                "{file} in a {kind:?} package, root: {root}"
+            );
+            if let Some(settled) = settled {
+                assert_eq!(
+                    settle_module_kind(&path, &settled, root, None),
+                    None,
+                    "the marker is applied once: {source}"
+                );
+            }
+        }
+        // Type erasure would leave an empty export behind, which outweighs the marker.
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        for (source, settled) in [
+            (
+                "import type { A } from './b';\nexport type B = A;\nrequire('fs');",
+                "                             \n       type B = A;\nrequire('fs');\nvoid module;\n",
+            ),
+            (
+                "export default interface A {}\nrequire('fs');",
+                "               interface A {}\nrequire('fs');\nvoid module;\n",
+            ),
+            (
+                "export namespace A { export type B = 1 }\nrequire('fs');",
+                "       namespace A { export type B = 1 }\nrequire('fs');\nvoid module;\n",
+            ),
+        ] {
+            let path = dir.join("a.ts").to_string_lossy().into_owned();
+            assert_eq!(
+                settle_module_kind(&path, source, true, None).as_deref(),
+                Some(settled),
+                "{source}"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A module that assigns `module.exports` outright is CommonJS whatever its
-    /// package says, so the marker leaves it alone. The generated native-addon
-    /// shim is exactly that shape and is served under the `.node` id, whose
-    /// owning manifest is the APPLICATION's — so an app declaring
-    /// `"type": "module"` used to make the shim look like an ESM dependency,
-    /// and marking it left `module` unbound in every artifact carrying an addon.
+    /// What the bundle of `entry`, written to `out`, prints under Node.
+    fn run_bundled(entry: &Path, out: &Path, o: &BundleOptions) -> String {
+        std::fs::create_dir_all(out).unwrap();
+        let res = bundle(entry, o).unwrap();
+        for file in res
+            .files
+            .iter()
+            .chain(&res.root_support_files)
+            .chain(&res.support_files)
+        {
+            std::fs::write(out.join(&file.name), &file.bytes).unwrap();
+        }
+        let run = std::process::Command::new("node")
+            .arg(out.join(&res.entry))
+            .env(
+                "__NUB_COMPILED_BOOTSTRAP",
+                out.join(nub_core::compile::COMPILE_BOOTSTRAP_NAME),
+            )
+            .output()
+            .expect("Node is required by the compile test suite");
+        assert!(
+            run.status.success(),
+            "{}: {}",
+            entry.display(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        String::from_utf8(run.stdout).unwrap()
+    }
+
+    /// TypeScript compiles these files to CommonJS, and `nub <file>` runs that output, so
+    /// the wrapper's names are theirs beside an `import` or an `export`.
     #[test]
-    fn a_top_level_module_exports_assignment_keeps_its_commonjs_reading() {
-        let dir = fixture_dir("addon-shim-classification");
-        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
-        let addon = dir.join("watcher-a1b2c3d4.node");
-        let shim = crate::compile::native::addon_module("watcher-a1b2c3d4.node");
-        assert!(
-            preserve_dependency_esm_classification(&addon.to_string_lossy(), &shim).is_none(),
-            "the generated addon shim assigns module.exports and must stay CommonJS"
-        );
-        assert!(
-            preserve_dependency_esm_classification(
-                &dir.join("exports-member.mjs").to_string_lossy(),
-                "exports.answer = 42;\n"
-            )
-            .is_none(),
-            "assigning through `exports` is the same statement about the format"
-        );
-        assert!(
-            preserve_dependency_esm_classification(
-                &dir.join("probe.mjs").to_string_lossy(),
-                "try { module.exports = 1; } catch (e) { console.log(e.name); }\n"
-            )
-            .is_some(),
-            "a guarded probe is the shape the marker exists for and keeps it"
-        );
-        // The exemption follows the SEMANTIC reference, not the spelling. Here
-        // `module` is a local binding, so the assignment says nothing about the
-        // format — and the module still needs the marker for its separate
-        // unresolved `exports`, which is the reference Rolldown would misread.
-        assert!(
-            preserve_dependency_esm_classification(
-                &dir.join("shadowed.mjs").to_string_lossy(),
-                "const module = {};\nmodule.exports = 1;\n\
-                 try { exports.answer } catch (e) { console.log(e.name); }\n"
-            )
-            .is_some(),
-            "a local `module` must not suppress a marker another unresolved reference needs"
-        );
+    fn a_typescript_file_compiled_to_commonjs_has_the_wrappers_names() {
+        let dir = fixture_dir("tsconfig-commonjs");
+        let main = "if (require.main === module) console.log('main');\n";
+        for (file, source) in [
+            ("package.json", "{}".to_string()),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"module":"CommonJS"}}"#.to_string(),
+            ),
+            (
+                "imports.ts",
+                format!(
+                    "import {{ sep }} from 'node:path';\nimport {{ names }} from './exports';\n\
+                     import type {{ T }} from './exports';\n{main}\
+                     console.log(names, typeof sep, typeof __dirname, typeof module, \
+                     require('node:path').posix.sep);\n"
+                ),
+            ),
+            (
+                "exports.ts",
+                format!("export type T = 1;\nexport const names = typeof __filename;\n{main}"),
+            ),
+            (
+                "awaits.ts",
+                "import 'node:path';\nawait 1;\nconsole.log(typeof module);\n".to_string(),
+            ),
+        ] {
+            std::fs::write(dir.join(file), source).unwrap();
+        }
+        let mut o = opts();
+        o.target_node = host_node_version();
+        for (entry, prints) in [
+            ("imports.ts", "main\nstring string string object /\n"),
+            ("exports.ts", "main\n"),
+            // Nothing CommonJS can express, so an ES module.
+            ("awaits.ts", "undefined\n"),
+        ] {
+            assert_eq!(
+                run_bundled(&dir.join(entry), &dir.join("out").join(entry), &o),
+                prints,
+                "{entry}"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The CommonJS twin: a `.js` root under a type-less package that only calls
-    /// `require` gets the `module` marker Rolldown's scan needs; a root Rolldown
-    /// already reads as CommonJS, or Node reads as ESM, gets nothing.
+    /// A package with no `"type"` leaves the kind to the file's syntax. Each line is what
+    /// Node prints for the file, as the program and as a dependency.
     #[test]
-    fn commonjs_roots_without_module_markers_get_a_module_reference() {
-        let dir = fixture_dir("commonjs-root-marker");
-        let entry = dir.join("entry.js");
-        let source = "const path = require('node:path'); console.log(path.sep);\n";
-        std::fs::write(&entry, source).unwrap();
-        let path = entry.to_string_lossy();
-        let marked = preserve_entry_commonjs_classification(&path, source)
-            .expect("a type-less .js root that only calls require needs the marker");
-        assert!(marked.starts_with(source));
-        assert!(marked.ends_with("void module;\n"));
-        assert!(
-            preserve_entry_commonjs_classification(&path, &marked).is_none(),
-            "the marker is applied once"
-        );
-        assert!(
-            preserve_entry_commonjs_classification(&path, "import x from 'x';\n").is_none(),
-            "ESM syntax is ESM under Node's rules too"
-        );
-        assert!(
-            preserve_entry_commonjs_classification("/tmp/entry.cjs", source).is_none(),
-            "Rolldown reads .cjs as CommonJS by itself"
-        );
-        std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
-        assert!(
-            preserve_entry_commonjs_classification(&path, source).is_none(),
-            "a type-module package makes the same .js ESM"
-        );
+    fn a_compiled_file_runs_as_the_module_kind_node_gives_it() {
+        let kinds = "console.log(typeof module, typeof exports, typeof require)";
+        let cases = [
+            (
+                "await",
+                format!("await new Promise((done) => setTimeout(done, 20)); {kinds};"),
+                "undefined undefined undefined",
+            ),
+            (
+                "for-await",
+                "for await (const x of [1]) console.log(x);".to_string(),
+                "1",
+            ),
+            (
+                "meta",
+                format!("const at = () => import.meta.url; at(); {kinds};"),
+                "undefined undefined undefined",
+            ),
+            (
+                "own-names",
+                "const module = 'mine', __filename = ''; console.log(module);".to_string(),
+                "mine",
+            ),
+            (
+                "require",
+                "console.log(require('node:path').posix.sep);".to_string(),
+                "/",
+            ),
+            ("neither", "console.log(typeof this);".to_string(), "object"),
+            ("wrapper", format!("{kinds};"), "object object function"),
+        ];
+        let dir = fixture_dir("module-kind-run");
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        let mut o = opts();
+        o.target_node = host_node_version();
+
+        let mut imports = String::new();
+        let mut expected = String::new();
+        for (name, source, prints) in &cases {
+            let entry = dir.join(format!("{name}.js"));
+            std::fs::write(&entry, source).unwrap();
+            assert_eq!(
+                run_bundled(&entry, &dir.join("out").join(name), &o),
+                format!("{prints}\n"),
+                "{name}"
+            );
+
+            let package = dir.join("node_modules").join(name);
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("package.json"), "{}").unwrap();
+            std::fs::write(package.join("index.js"), source).unwrap();
+            imports.push_str(&format!("import '{name}';\n"));
+            expected.push_str(&format!("{prints}\n"));
+        }
+        let entry = dir.join("all.mjs");
+        std::fs::write(&entry, imports).unwrap();
+        assert_eq!(run_bundled(&entry, &dir.join("out/all"), &o), expected);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -9772,14 +9959,24 @@ mod tests {
         std::fs::write(&entry, "require.main === module;").unwrap();
         std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
         assert!(
-            rewrite_entry_main_checks(&entry.to_string_lossy(), "require.main === module;")
-                .is_none()
+            rewrite_main_checks(
+                &entry.to_string_lossy(),
+                "require.main === module;",
+                true,
+                None
+            )
+            .is_none()
         );
 
         std::fs::write(dir.join("package.json"), r#"{"type":"commonjs"}"#).unwrap();
         assert!(
-            rewrite_entry_main_checks(&entry.to_string_lossy(), "require.main === module;")
-                .is_some(),
+            rewrite_main_checks(
+                &entry.to_string_lossy(),
+                "require.main === module;",
+                true,
+                None
+            )
+            .is_some(),
             "a nearest type:commonjs boundary must restore the executable-root guard"
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -9790,7 +9987,7 @@ mod tests {
         let source = "if (require.main === module) top();\n\
                       function customRequire(require) { return require.main === module; }\n\
                       function customModule(module) { return require.main === module; }\n";
-        let rewritten = rewrite_entry_main_checks("/tmp/entry.cjs", source).unwrap();
+        let rewritten = rewrite_main_checks("/tmp/entry.cjs", source, true, None).unwrap();
         assert!(
             rewritten.contains("if (true"),
             "the real top-level guard must run: {rewritten}"
