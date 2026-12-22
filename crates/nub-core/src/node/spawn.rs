@@ -132,8 +132,6 @@ impl Eq for FileHandle {}
 /// real failure, and the retry count is small so a persistent shortage still
 /// fails fast rather than hanging.
 pub fn spawn_with_eagain_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
-    #[cfg(unix)]
-    super::unix_child::exit_if_ending();
     #[cfg(windows)]
     super::windows_child::stop_if_interrupted();
     use std::io::ErrorKind;

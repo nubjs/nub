@@ -11,7 +11,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -490,9 +490,9 @@ fn ctrl_c_ends_the_script_that_runs_nub() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A program that shuts down cleanly on Ctrl+C reads as a success.
+/// npm and pnpm go on too: a program that shuts down cleanly on Ctrl+C has succeeded.
 #[test]
-fn ctrl_c_skips_the_post_script() {
+fn a_handled_ctrl_c_is_followed_by_the_post_script() {
     let dir = project("post");
     std::fs::write(dir.join("tidy.js"), SERVER.replace("exit(7)", "exit(0)")).unwrap();
     std::fs::write(
@@ -507,7 +507,7 @@ fn ctrl_c_skips_the_post_script() {
     terminal.press("\x03");
     assert!(terminal.has_prompt(), "{}", terminal.screen());
     assert!(server.stops(), "the program outlived Ctrl+C");
-    assert!(!dir.join("post").exists(), "nub went on to postserve");
+    assert!(dir.join("post").exists(), "postserve did not run");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -531,31 +531,5 @@ fn stopping_nub_stops_the_program() {
             assert!(server.stops(), "{how}: still running after {name}");
         });
     }
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The first package exits cleanly on SIGTERM, which reads as a success.
-#[test]
-fn a_stopped_recursive_run_starts_nothing_else() {
-    let dir = project("recursive");
-    let server = dir.join("server.js");
-    let handled = format!("{SERVER}process.on('SIGTERM', () => process.exit(0));\n");
-    std::fs::write(&server, handled).unwrap();
-    let (first, second) = (Server::new(&dir, "left"), Server::new(&dir, "right"));
-    let mut nub = command("./nub", &dir)
-        .args(["run", "-r", "--workspace-concurrency", "1", "go"])
-        .stdin(Stdio::null())
-        .spawn()
-        .unwrap();
-    assert!(first.runs());
-    // SAFETY: a child this test has not reaped.
-    unsafe { libc::kill(nub.id() as i32, libc::SIGTERM) };
-    let status = nub.wait().unwrap();
-    assert_eq!(second.len("pid"), 0, "nub went on to the next package");
-    assert_eq!(
-        status.code().or(status.signal().map(|s| 128 + s)),
-        Some(128 + libc::SIGTERM),
-        "a stopped run must say so"
-    );
     let _ = std::fs::remove_dir_all(&dir);
 }

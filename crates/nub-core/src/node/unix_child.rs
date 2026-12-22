@@ -27,6 +27,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, Once};
 
 use libc::{
@@ -43,9 +44,11 @@ static JOB: Mutex<Job> = Mutex::new(Job {
     children: Vec::new(),
     holder: None,
     stopping: false,
-    ending: None,
     interrupted: false,
 });
+
+/// A SIGCONT has arrived since nub last stopped.
+static CONTINUED: AtomicBool = AtomicBool::new(false);
 
 struct Job {
     /// Several at once under `-r`. With a single slot, one Ctrl+C reached whichever
@@ -56,8 +59,6 @@ struct Job {
     holder: Option<pid_t>,
     /// The job got Ctrl+Z, and nub stops once its children have.
     stopping: bool,
-    /// The job was told to end, by this signal.
-    ending: Option<c_int>,
     /// The last child to end died of SIGINT.
     interrupted: bool,
 }
@@ -140,19 +141,6 @@ pub(super) fn offer_terminal(pid: u32) {
     }
 }
 
-/// Start nothing new once the job has been told to end. A child that shuts down
-/// cleanly on Ctrl+C or SIGTERM looks like a success, and nub would go on to the
-/// `post` script or the next package.
-pub(super) fn exit_if_ending() {
-    let Some(signal) = job().ending else { return };
-    while !job().children.is_empty() {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    super::spawn::cleanup_shim();
-    job().interrupted = signal == SIGINT;
-    exit(128 + signal);
-}
-
 /// Exit with `code`, or die of SIGINT if the program did. A shell ends its loop or its
 /// script on Ctrl+C only when the command died of it, and takes an exit code of 130
 /// for the command's own choice.
@@ -178,6 +166,9 @@ fn listen() {
         let Ok(mut signals) = signal_hook::iterator::Signals::new(HEARD) else {
             return;
         };
+        let continued = || CONTINUED.store(true, Ordering::SeqCst);
+        // SAFETY: an atomic store is async-signal-safe.
+        let _ = unsafe { signal_hook::low_level::register(SIGCONT, continued) };
         // `Builder::spawn` reports a thread that cannot start. `thread::spawn` panics.
         let _ = std::thread::Builder::new()
             .name("nub-signals".into())
@@ -200,8 +191,10 @@ impl Job {
                 for child in &self.children {
                     send(child.group, signal);
                 }
-                self.heard(signal);
-                self.settle();
+                if signal == SIGTSTP {
+                    self.stopping = true;
+                    self.settle();
+                }
             }
         }
     }
@@ -231,22 +224,14 @@ impl Job {
 
     /// Give the rest of the job a signal that only the child in `group` got.
     fn pass_on(&mut self, signal: c_int, group: pid_t) {
-        if signal == SIGTSTP {
-            // First, so that a nub above this one finds its own child in front too.
-            self.take_terminal_back();
-        }
         for child in self.children.iter().filter(|c| c.group != group) {
             send(child.group, signal);
         }
-        send_to_own_group(signal);
-        self.heard(signal);
-    }
-
-    fn heard(&mut self, signal: c_int) {
-        match signal {
-            SIGTSTP => self.stopping = true,
-            SIGINT | SIGTERM => self.ending = Some(signal),
-            _ => {}
+        if signal == SIGTSTP {
+            // Nub's own group stops when nub does.
+            self.stopping = true;
+        } else {
+            send_to_own_group(signal);
         }
     }
 
@@ -291,23 +276,20 @@ impl Job {
 
     /// Stop nub, and return once something resumes it.
     fn stop_with_children(&mut self, signal: c_int) {
-        self.take_terminal_back();
-        if signal != SIGTSTP {
-            // The kernel stops the whole group of a program that reaches for the
-            // terminal, and the child's was not nub's.
-            send_to_own_group(signal);
-        }
-        stop_self(signal);
+        let had_terminal = self.take_terminal_back();
+        // Ctrl+Z went to the child's group if that one had the terminal, and a program
+        // that reaches for the terminal has its own group stopped. The kernel would have
+        // stopped nub's too, had they been one.
+        let stopped = stop_self(signal, had_terminal || signal != SIGTSTP);
         self.stopping = false;
-        if signal == SIGTSTP {
-            // The kernel drops a stop no shell could undo (nub as a container's or a
-            // terminal's first process), and then nobody else resumes the child.
-            // SAFETY: nub has a handler for it.
-            unsafe { libc::raise(SIGCONT) };
+        if !stopped && signal == SIGTSTP {
+            // Nobody else resumes the children.
+            self.resume();
         }
     }
 
     fn resume(&mut self) {
+        self.stopping = false;
         if let Some(group) = self.holder
             && let Some(tty) = Tty::open()
             && tty.foreground() == own_group()
@@ -325,15 +307,18 @@ impl Job {
         tty.set_foreground(group);
     }
 
-    /// After `bg` the terminal is the shell's and stays there.
-    fn take_terminal_back(&self) {
+    /// Whether the terminal was a child's, and now is nub's. After `bg` it is the
+    /// shell's and stays there.
+    fn take_terminal_back(&self) -> bool {
         let (Some(group), Some(tty)) = (self.holder, Tty::open()) else {
-            return;
+            return false;
         };
         let foreground = tty.foreground();
-        if foreground != own_group() && (foreground == group || is_gone(foreground)) {
+        let held = foreground != own_group() && (foreground == group || is_gone(foreground));
+        if held {
             tty.set_foreground(own_group());
         }
+        held
     }
 }
 
@@ -353,13 +338,28 @@ fn stop_or_continue(pid: pid_t) -> Option<Option<c_int>> {
     }
 }
 
-/// Stop this process the way `signal` stops one with no handler.
-fn stop_self(signal: c_int) {
-    // Sent to this thread, so it cannot run on before the stop lands.
+/// Stop nub the way `signal` stops a program with no handler, along with the rest of its
+/// process group if `group`. Returns once something resumed it, or `false` if the kernel
+/// dropped the stop, as it does when no shell could undo it (nub as a container's or a
+/// terminal's first process).
+///
+/// The group and nub go in one call. A nub above this one resumes the group once it sees
+/// the group's shell stop, and a stop after that SIGCONT would last for good.
+fn stop_self(signal: c_int, group: bool) -> bool {
+    CONTINUED.store(false, Ordering::SeqCst);
     // SAFETY: a plain signal call.
     with_action(signal, libc::SIG_DFL, || unsafe {
-        libc::raise(signal);
+        libc::kill(if group { 0 } else { libc::getpid() }, signal);
+        // The stop may land a little later, and nothing reports one the kernel dropped.
+        // The wait also lets a nub further down finish stopping before it is resumed.
+        for _ in 0..10 {
+            if CONTINUED.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     });
+    CONTINUED.load(Ordering::SeqCst)
 }
 
 /// Nub itself misses it, or it would take it for a signal to relay.
@@ -618,7 +618,6 @@ pub(super) fn reset() {
     job.children.clear();
     job.holder = None;
     job.stopping = false;
-    job.ending = None;
     job.interrupted = false;
 }
 

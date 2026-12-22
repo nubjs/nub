@@ -115,7 +115,7 @@ A program gets a process group of its own, so Nub can signal everything it start
 
 The `node` a script runs is Nub as well, and it has nothing left to do once Node ends. It replaces itself with Node, so the script's shell and its program share a group and the terminal as they do without Nub.
 
-After SIGINT or SIGTERM Nub starts nothing else. A program that shuts down cleanly would otherwise count as a success, and Nub would go on to the `post` script or the next package.
+A program that handles Ctrl+C or SIGTERM and exits with 0 has succeeded. Its `post` script and the next package run after it, as with npm and pnpm.
 
 If Ctrl+C killed the program, Nub dies of SIGINT too instead of exiting with 130. A shell ends its loop or script only when the command died of the signal.
 
