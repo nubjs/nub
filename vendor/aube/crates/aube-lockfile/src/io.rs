@@ -418,33 +418,7 @@ fn lockfile_write_is_noop(
     let Ok(existing) = parse_one(path, kind, manifest, ParseOptions::default()) else {
         return false;
     };
-    // Under an enforcing embedder (nub), a differing `packageExtensionsChecksum`
-    // is a real config change that must be persisted — fold it into the no-op
-    // decision, exactly like the patch fingerprints below. Without this the
-    // guard suppresses the very write that would record the checksum whenever
-    // the resolved graph is otherwise unchanged (the mainline case: an existing
-    // lockfile that already applied the same extensions, just never stamped the
-    // checksum), leaving `--frozen-lockfile` permanently mismatched with no
-    // install-based remedy. Standalone aube never stamps the generic lock
-    // (posture off), so this is inert for it.
-    if aube_util::engine_context().enforce_package_extensions_checksum
-        && graph.package_extensions_checksum != existing.package_extensions_checksum
-    {
-        return false;
-    }
-    // Likewise a changed `pnpmfileChecksum`: an edited hook that resolves to
-    // the same graph still has to be recorded, or pnpm and our own frozen
-    // install refuse the lockfile. Only a pnpm-lock carries it.
-    if graph.pnpmfile_checksum != existing.pnpmfile_checksum {
-        return false;
-    }
-    // The `catalogs` block is recorded config too, and the identity hash
-    // never sees it: a widened catalog range that keeps the same pick
-    // would otherwise leave the old specifier on disk, which our own
-    // `--frozen-lockfile` and pnpm's (ERR_PNPM_LOCKFILE_CONFIG_MISMATCH)
-    // both reject. Compare only what each writer persists, so a format
-    // that records no catalogs never looks changed.
-    if !recorded_catalogs_equal(kind, graph, &existing) {
+    if !records_same_config(kind, graph, &existing) {
         return false;
     }
     // `allow_build` doesn't affect the engine-agnostic identity hash
@@ -497,24 +471,69 @@ fn lockfile_write_is_noop(
         )
 }
 
-/// Whether `a` and `b` would write the same catalog block in a `kind`
-/// lockfile: pnpm-shaped files record specifier and version, `bun.lock`
-/// only the specifier, and the npm and yarn formats record none.
-fn recorded_catalogs_equal(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph) -> bool {
+/// Whether `a` and `b` record the same config in a `kind` lockfile.
+///
+/// An override that changes no version, a catalog range that keeps its pick or
+/// an edited hook leaves the graph as it was. It still has to be written: the
+/// lockfile would otherwise fail every frozen install, pnpm's
+/// (`ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`) and our own, and no plain install would
+/// put it right. The patterns are exhaustive so that a field added to the graph
+/// is sorted here as well.
+fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph) -> bool {
+    let LockfileGraph {
+        settings,
+        overrides,
+        package_extensions_checksum,
+        pnpmfile_checksum,
+        ignored_optional_dependencies,
+        catalogs,
+        runtimes,
+        trusted_dependencies,
+        // The identity hash covers these, patches by the packages they change.
+        importers: _,
+        packages: _,
+        patched_dependencies: _,
+        patched_dependency_hashes: _,
+        // What a resolve finds out, or carries over from the file.
+        times: _,
+        skipped_optional_dependencies: _,
+        bun_config_version: _,
+        extra_fields: _,
+        workspace_extra_fields: _,
+    } = a;
     match kind {
-        LockfileKind::Aube | LockfileKind::Pnpm => a.catalogs == b.catalogs,
+        LockfileKind::Aube | LockfileKind::Pnpm => {
+            let crate::LockfileSettings {
+                auto_install_peers,
+                exclude_links_from_lockfile,
+                // Set by an install alone, along with the URLs it records.
+                lockfile_include_tarball_url: _,
+            } = settings;
+            *auto_install_peers == b.settings.auto_install_peers
+                && *exclude_links_from_lockfile == b.settings.exclude_links_from_lockfile
+                && *overrides == b.overrides
+                // Standalone aube never stamps this one.
+                && (!aube_util::engine_context().enforce_package_extensions_checksum
+                    || *package_extensions_checksum == b.package_extensions_checksum)
+                && *pnpmfile_checksum == b.pnpmfile_checksum
+                && *ignored_optional_dependencies == b.ignored_optional_dependencies
+                && *catalogs == b.catalogs
+                && *runtimes == b.runtimes
+        }
         LockfileKind::Bun => {
-            let specifiers = |g: &LockfileGraph| -> Vec<(String, String, String)> {
-                g.catalogs
-                    .iter()
-                    .flat_map(|(cat, entries)| {
-                        entries
-                            .iter()
-                            .map(|(pkg, e)| (cat.clone(), pkg.clone(), e.specifier.clone()))
-                    })
-                    .collect()
+            // `bun.lock` keeps a catalog's ranges, not the versions picked.
+            let ranges = |graph: &LockfileGraph| -> Vec<(String, String, String)> {
+                let entries = graph.catalogs.iter().flat_map(|(catalog, entries)| {
+                    entries
+                        .iter()
+                        .map(move |(name, entry)| (catalog, name, &entry.specifier))
+                });
+                let owned = entries.map(|(c, n, s)| (c.clone(), n.clone(), s.clone()));
+                owned.collect()
             };
-            specifiers(a) == specifiers(b)
+            *overrides == b.overrides
+                && *trusted_dependencies == b.trusted_dependencies
+                && ranges(a) == ranges(b)
         }
         LockfileKind::Npm
         | LockfileKind::NpmShrinkwrap
@@ -1178,6 +1197,67 @@ mod tests {
             let dep_path = source.dep_path(&name);
             prop_assert!(!dep_path_has_registry_version(&dep_path, &name));
         }
+    }
+
+    #[test]
+    fn a_config_change_that_moves_no_package_is_written() {
+        use crate::{CatalogEntry, LockfileGraph, LockfileKind, RuntimePin};
+        type Change = fn(&mut LockfileGraph);
+        let override_one: Change = |graph| {
+            graph.overrides.insert("foo".into(), "1.0.0".into());
+        };
+        let trust: Change = |graph| graph.trusted_dependencies.push("foo".into());
+        let catalog: Change = |graph| {
+            let entry = CatalogEntry {
+                specifier: "^1".into(),
+                version: "1.0.0".into(),
+            };
+            let named = graph.catalogs.entry("default".into()).or_default();
+            named.insert("foo".into(), entry);
+        };
+        let ignore: Change = |graph| {
+            graph.ignored_optional_dependencies.insert("foo".into());
+        };
+        let pin: Change = |graph| {
+            let pin = RuntimePin {
+                specifier: "^24".into(),
+                version: "24.1.0".into(),
+                dev: true,
+                ..Default::default()
+            };
+            graph.runtimes.insert("node".into(), pin);
+        };
+        let peers: Change = |graph| graph.settings.auto_install_peers = false;
+        let hook: Change = |graph| graph.pnpmfile_checksum = Some("sha256-a".into());
+        let pnpm = [override_one, catalog, ignore, pin, peers, hook];
+        let mut without = LockfileGraph::default();
+        without.importers.insert(".".into(), Vec::new());
+        let manifest = aube_manifest::PackageJson::default();
+        for (kind, changes) in [
+            (LockfileKind::Aube, &pnpm[..]),
+            (LockfileKind::Pnpm, &pnpm),
+            (LockfileKind::Bun, &[override_one, catalog, trust]),
+        ] {
+            for (index, change) in changes.iter().enumerate() {
+                let mut with = without.clone();
+                change(&mut with);
+                for (before, after) in [(&without, &with), (&with, &without)] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = super::rewrite_lockfile_as(dir.path(), before, &manifest, kind);
+                    let path = path.unwrap();
+                    let noop = |graph| super::lockfile_write_is_noop(&path, kind, graph, &manifest);
+                    assert!(noop(before), "{kind:?}, change {index}, as it is");
+                    assert!(!noop(after), "{kind:?}, change {index}");
+                }
+            }
+        }
+        // npm's format records none of it, so the file is left alone.
+        let dir = tempfile::tempdir().unwrap();
+        let kind = LockfileKind::Npm;
+        let path = super::rewrite_lockfile_as(dir.path(), &without, &manifest, kind).unwrap();
+        let mut with = without.clone();
+        override_one(&mut with);
+        assert!(super::lockfile_write_is_noop(&path, kind, &with, &manifest));
     }
 
     /// Windows refuses a rename over a lockfile another process holds open
