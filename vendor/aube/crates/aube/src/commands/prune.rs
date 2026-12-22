@@ -86,6 +86,11 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
             "failed to read lockfile — run `{}` first",
             aube_util::cmd("install")
         ))?;
+    // A root that has no `package.json` may have no lockfile, but its
+    // `node_modules` still holds what the projects hoist there.
+    if !cwd.join("package.json").exists() {
+        graph.importers.entry(".".to_string()).or_default();
+    }
 
     // Build the filtered graph via the existing BFS helper. A project left out
     // of the selection keeps every dependency, so what it shares stays.
