@@ -3346,6 +3346,41 @@ mod tests {
 
     use super::*;
 
+    /// A segment aligned past the target's largest page becomes padding in every
+    /// artifact, because the payload is placed above the last mapped address. The
+    /// linker decides it, so this reads the test binary: the same linker, and the
+    /// same flags from `build.rs`, produce the launcher.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn segments_are_aligned_to_no_more_than_the_largest_page() {
+        const LARGEST_PAGE: u64 = if cfg!(target_arch = "x86_64") {
+            4 << 10
+        } else {
+            64 << 10
+        };
+        const PT_LOAD: u32 = 1;
+
+        let image = fs::read("/proc/self/exe").unwrap();
+        let at = |offset: usize, len: usize| {
+            let mut word = [0u8; 8];
+            word[..len].copy_from_slice(&image[offset..offset + len]);
+            u64::from_le_bytes(word)
+        };
+        let table = at(0x20, 8) as usize;
+        let entry_size = at(0x36, 2) as usize;
+        let alignments: Vec<u64> = (0..at(0x38, 2) as usize)
+            .map(|index| table + index * entry_size)
+            .filter(|&header| at(header, 4) == u64::from(PT_LOAD))
+            .map(|header| at(header + 0x30, 8))
+            .collect();
+
+        assert!(!alignments.is_empty(), "no PT_LOAD segment was read");
+        assert!(
+            alignments.iter().all(|&align| align <= LARGEST_PAGE),
+            "PT_LOAD alignments {alignments:x?} exceed {LARGEST_PAGE:#x}"
+        );
+    }
+
     /// The version-manager table lists every manager twice — its environment
     /// variable and its default location — and on an ordinary machine those are the
     /// same directory, so the whole tree was scanned and ranked twice.
