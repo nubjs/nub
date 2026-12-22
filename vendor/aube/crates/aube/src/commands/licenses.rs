@@ -85,7 +85,7 @@ pub async fn run(args: LicensesArgs) -> miette::Result<()> {
     // `licenses ls` is pnpm-compat; it behaves identically to bare `licenses`.
     let _ = args.subcommand;
 
-    let project = crate::dirs::project_root()?;
+    let project = crate::dirs::project_or_workspace_root()?;
     let cwd = super::lockfile_project_dir(&project);
 
     let manifest = super::load_manifest_or_default(&cwd)?;

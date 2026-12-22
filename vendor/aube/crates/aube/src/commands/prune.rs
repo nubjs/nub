@@ -42,7 +42,7 @@ pub async fn run(
 ) -> miette::Result<()> {
     if filter.is_empty() {
         // In a project of a shared lockfile, every project, as pnpm does.
-        let project_dir = crate::dirs::project_root()?;
+        let project_dir = crate::dirs::project_or_workspace_root()?;
         return prune(&super::lockfile_project_dir(&project_dir), &args, None);
     }
     let cwd = crate::dirs::cwd()?;

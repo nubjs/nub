@@ -37,7 +37,7 @@ pub async fn run(
     if !filter.is_empty() {
         return run_filtered(&args, &filter).await;
     }
-    let project_dir = crate::dirs::project_root()?;
+    let project_dir = crate::dirs::project_or_workspace_root()?;
     let root = super::lockfile_project_dir(&project_dir);
     if root == project_dir {
         return rebuild_project(&root, &args.packages, None).await;

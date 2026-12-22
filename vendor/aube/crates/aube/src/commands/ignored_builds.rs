@@ -45,7 +45,7 @@ pub async fn run(args: IgnoredBuildsArgs) -> miette::Result<()> {
         return run_global();
     }
 
-    let cwd = super::lockfile_project_dir(&crate::dirs::project_root()?);
+    let cwd = super::lockfile_project_dir(&crate::dirs::project_or_workspace_root()?);
     let ignored = collect_ignored(&cwd)?;
 
     if ignored.is_empty() {
