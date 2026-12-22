@@ -1885,10 +1885,9 @@ impl Linker {
 /// "already in place", which silently leaves the project unresolvable.
 ///
 /// `sys::create_dir_link` produces a Unix symlink on Unix and an NTFS
-/// junction on Windows. A junction's `file_type().is_symlink()` is
-/// `false`, so we trust the `symlink_metadata().is_ok() && !exists()`
-/// pair to identify "something is at `path` but its target is gone",
-/// and use the same `remove_dir().or_else(remove_file())` fallback
+/// junction on Windows. The `symlink_metadata().is_ok() && !exists()`
+/// pair identifies "something is at `path` but its target is gone",
+/// and the removal uses the same `remove_dir().or_else(remove_file())` fallback
 /// used elsewhere in this file to unlink both shapes.
 /// Reconcile a top-level `node_modules/<name>` entry against the
 /// expected symlink target. Compares the link's *target* — a version
