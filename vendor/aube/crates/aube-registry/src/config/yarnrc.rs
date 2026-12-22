@@ -179,7 +179,7 @@ fn load_yarnrc_entries_from_path(path: &Path) -> Vec<(String, String)> {
 }
 
 /// `dir` is the file's own directory, which Yarn resolves its relative paths
-/// against.
+/// against. Yarn does not expand `~/`.
 pub(super) fn translate_yarnrc_content(content: &str, dir: &Path) -> Vec<(String, String)> {
     let Ok(mut config) =
         aube_manifest::parse_yaml::<YarnRc>(Path::new(".yarnrc.yml"), content.into())
@@ -199,7 +199,7 @@ pub(super) fn translate_yarnrc_content(content: &str, dir: &Path) -> Vec<(String
         ]
     });
     for path in paths.into_iter().chain(per_host) {
-        *path = path.take().map(|path| resolve_config_path(dir, path));
+        *path = path.take().map(|path| resolve_config_path(dir, path, None));
     }
     config.into_entries()
 }

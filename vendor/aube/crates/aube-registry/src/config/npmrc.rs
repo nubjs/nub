@@ -1,3 +1,4 @@
+use super::load::home_dir;
 use super::util::resolve_config_path;
 use std::path::Path;
 
@@ -23,6 +24,11 @@ pub(super) fn parse_npmrc_untrusted(path: &Path) -> Result<Vec<(String, String)>
 /// directory, as pnpm 11 resolves it. npm and pnpm 10 use the working directory,
 /// which finds the same file from the project root and nothing from anywhere
 /// else.
+///
+/// `~/` expands too, except for a client certificate or key named by an
+/// untrusted file: a cloned repository must not be able to say "the one in the
+/// caller's home" without knowing where that is. npm and pnpm never expand it
+/// there.
 fn parse_npmrc_inner(
     path: &Path,
     expand_env: bool,
@@ -38,24 +44,26 @@ fn parse_npmrc_inner(
             }
         })
         .map(|(key, value)| {
-            let value = match path.parent() {
-                Some(dir) if names_certificate_file(&key) => resolve_config_path(dir, value),
-                _ => value,
+            let (Some(dir), Some(field)) = (path.parent(), certificate_path_field(&key)) else {
+                return (key, value);
             };
+            let authority = matches!(field, "cafile" | "caFile");
+            let home = home_dir().filter(|_| expand_env || authority);
+            let value = resolve_config_path(dir, value, home.as_deref());
             (key, value)
         })
         .collect();
     Ok(aube_settings::values::fold_npmrc_lists(entries))
 }
 
-/// `cafile`, for every registry, or a per-registry `//host/:cafile`,
-/// `:certfile` or `:keyfile`.
-fn names_certificate_file(key: &str) -> bool {
+/// The field of a setting that names a certificate file: `cafile`, for every
+/// registry, or a per-registry `//host/:cafile`, `:certfile` or `:keyfile`.
+fn certificate_path_field(key: &str) -> Option<&str> {
     match key.rsplit_once(':') {
-        Some((uri, field)) => {
-            uri.starts_with("//") && matches!(field, "cafile" | "caFile" | "certfile" | "keyfile")
-        }
-        None => matches!(key, "cafile" | "caFile"),
+        Some((uri, field)) => (uri.starts_with("//")
+            && matches!(field, "cafile" | "caFile" | "certfile" | "keyfile"))
+        .then_some(field),
+        None => matches!(key, "cafile" | "caFile").then_some(key),
     }
 }
 

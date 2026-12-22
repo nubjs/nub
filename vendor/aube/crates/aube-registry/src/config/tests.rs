@@ -2159,6 +2159,64 @@ fn per_registry_client_cert_and_key_are_read_from_files() {
     assert_eq!(tls("https://mirror.example.com/").key, None);
 }
 
+/// `~/` in a cloned repository's `.npmrc` would name the caller's own identity
+/// without knowing where it is. It means the home directory for a certificate
+/// authority, and in the user's own file.
+#[test]
+fn a_project_npmrc_cannot_name_a_client_certificate_in_the_home_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let rc = dir.path().join(".npmrc");
+    std::fs::write(
+        &rc,
+        "cafile=~/ca.pem\n\
+         //registry.example.com/:certfile=~/client.pem\n\
+         //registry.example.com/:keyfile=~/client.key\n",
+    )
+    .unwrap();
+    let home = load::home_dir().unwrap();
+    let in_home = |name: &str| home.join(name).display().to_string();
+    let values = |entries: Vec<(String, String)>| {
+        entries
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        values(parse_npmrc_untrusted(&rc).unwrap()),
+        [
+            in_home("ca.pem"),
+            "~/client.pem".to_string(),
+            "~/client.key".to_string()
+        ]
+    );
+    assert_eq!(
+        values(parse_npmrc(&rc).unwrap()),
+        ["ca.pem", "client.pem", "client.key"].map(in_home)
+    );
+}
+
+/// A registry whose certificate is replaced by a file that can't be read has no
+/// identity. The one it replaced must not come back.
+#[test]
+fn an_unreadable_client_cert_file_overrides_the_earlier_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(".npmrc"),
+        "//registry.example.com/:cert=OLDCERT\n\
+         //registry.example.com/:key=OLDKEY\n\
+         //registry.example.com/:certfile=absent.pem\n\
+         //registry.example.com/:keyfile=absent.key\n",
+    )
+    .unwrap();
+    let config = NpmConfig::load_isolated(dir.path());
+    let tls = &config
+        .registry_config_for("https://registry.example.com/")
+        .unwrap()
+        .tls;
+    assert_eq!((&tls.cert, &tls.key), (&None, &None));
+}
+
 #[test]
 fn top_level_cafile_and_ca_are_parsed() {
     let dir = tempfile::tempdir().unwrap();

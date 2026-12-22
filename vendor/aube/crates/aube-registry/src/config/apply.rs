@@ -556,20 +556,21 @@ impl NpmConfig {
                             entry.tls.cafile = Some(PathBuf::from(value));
                         }
                         // npm reads only the file spelling, pnpm reads both.
+                        // A file that can't be read still overrides: falling
+                        // back would send an identity the config replaced.
                         "cert" | "certfile" => {
                             let pem = if suffix == "cert" {
                                 Some(pem_value(value))
                             } else {
                                 read_pem(&value)
                             };
-                            let Some(pem) = pem else { continue };
                             let entry = auth_entry_for_uri(
                                 &mut self.auth_by_uri,
                                 &mut self.scoped_auth_by_uri,
                                 &uri_key,
                                 scope,
                             );
-                            entry.tls.cert = Some(pem);
+                            entry.tls.cert = pem;
                             if scope.is_none() {
                                 explicit_uri_fields.insert((uri_key, "cert"));
                             }
@@ -580,14 +581,13 @@ impl NpmConfig {
                             } else {
                                 read_pem(&value)
                             };
-                            let Some(pem) = pem else { continue };
                             let entry = auth_entry_for_uri(
                                 &mut self.auth_by_uri,
                                 &mut self.scoped_auth_by_uri,
                                 &uri_key,
                                 scope,
                             );
-                            entry.tls.key = Some(pem);
+                            entry.tls.key = pem;
                             if scope.is_none() {
                                 explicit_uri_fields.insert((uri_key, "key"));
                             }

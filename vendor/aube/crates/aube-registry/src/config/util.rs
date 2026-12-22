@@ -1,4 +1,4 @@
-use super::load::{expand_userconfig_path, home_dir};
+use super::load::expand_userconfig_path;
 use std::path::Path;
 
 /// Map an empty string to `None` so a blank `.npmrc` value like
@@ -46,10 +46,11 @@ pub(super) fn read_pem(path: &str) -> Option<String> {
     None
 }
 
-/// Resolve a path written in a config file against that file's directory `dir`,
-/// expanding a leading `~/`. A rooted path is returned as written.
-pub(super) fn resolve_config_path(dir: &Path, value: String) -> String {
-    match expand_userconfig_path(&value, home_dir().as_deref()) {
+/// Resolve a path written in a config file against that file's directory `dir`.
+/// A rooted path is returned as written, and a leading `~/` expands to `home`
+/// when the caller gives one.
+pub(super) fn resolve_config_path(dir: &Path, value: String, home: Option<&Path>) -> String {
+    match expand_userconfig_path(&value, home) {
         Some(path) if path.has_root() => path.to_string_lossy().into_owned(),
         Some(path) => dir.join(path).to_string_lossy().into_owned(),
         None => value,
