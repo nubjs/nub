@@ -321,7 +321,9 @@ impl LockfileGraph {
             && let Some(reason) = self
                 .unasked_version(manifests, &effective_overrides, workspace_catalogs)
                 .or_else(|| {
-                    self.registry_copy_of_a_url(manifests, &effective_overrides, workspace_catalogs)
+                    let selection = aube_util::engine_context().override_selections[0];
+                    let overrides = &effective_overrides;
+                    self.registry_copy_of_a_url(manifests, overrides, workspace_catalogs, selection)
                 })
         {
             return DriftStatus::Stale { reason };
@@ -1297,8 +1299,13 @@ impl LockfileGraph {
         manifests: &[(String, aube_manifest::PackageJson)],
         overrides: &OverrideMap,
         catalogs: &BTreeMap<String, BTreeMap<String, String>>,
+        selection: aube_util::overrides::OverrideSelection,
     ) -> Option<String> {
         let rules = aube_util::overrides::compile(overrides);
+        let url_of = |owner: (&str, &str), name: &str, spec: &str| {
+            let range = catalog_range(spec, name, catalogs).unwrap_or(spec);
+            url_of_dependency(&rules, selection, owner, name, spec, range).map(str::to_string)
+        };
         let locked_version = |dep_path: &str| {
             let locked = self.packages.get(dep_path)?;
             // A plain override leaves an alias alone, and none reaches a package that
@@ -1319,13 +1326,13 @@ impl LockfileGraph {
                     &manifest.optional_dependencies,
                 ];
                 // The lockfile can have the package of any section with the name.
-                let urls: Option<Vec<&str>> = sections
+                let urls: Option<Vec<String>> = sections
                     .iter()
                     .filter_map(|section| section.get(name))
-                    .map(|spec| catalog_range(spec, name, catalogs).unwrap_or(spec))
-                    .map(|spec| url_of_dependency(&rules, owner, name, spec))
+                    .map(|spec| url_of(owner, name, spec))
                     .collect();
-                let (url, version) = (*urls?.first()?, locked_version(&dep.dep_path)?);
+                let urls = urls?;
+                let (url, version) = (urls.first()?, locked_version(&dep.dep_path)?);
                 let project = match path.as_str() {
                     "." => String::new(),
                     path => format!("{path}: "),
@@ -1340,7 +1347,7 @@ impl LockfileGraph {
                 pkg.dependencies.iter().find_map(|(name, tail)| {
                     let spec = pkg.declared_dependencies.get(name);
                     let spec = spec.or_else(|| pkg.peer_dependencies.get(name))?;
-                    let url = url_of_dependency(&rules, (&pkg.name, &pkg.version), name, spec)?;
+                    let url = url_of((&pkg.name, &pkg.version), name, spec)?;
                     let version = locked_version(&format!("{name}@{tail}"))?;
                     let parent = &pkg.name;
                     Some(format!(
@@ -1353,28 +1360,30 @@ impl LockfileGraph {
 }
 
 /// The `http(s)` URL that `owner`'s dependency on `name` comes from: by the override
-/// that applies, or else by its own `spec`. `None` as well where a rule names more
-/// parents than the one known here.
+/// that applies, or else by its own `range`: `spec`, or for a `catalog:` reference the
+/// catalog's range. `None` as well where a rule names more parents than the one known
+/// here.
 fn url_of_dependency<'a>(
     rules: &'a [aube_util::overrides::OverrideRule],
+    selection: aube_util::overrides::OverrideSelection,
     owner: (&str, &str),
     name: &str,
-    spec: &'a str,
+    spec: &str,
+    range: &'a str,
 ) -> Option<&'a str> {
     let mut about_name = rules
         .iter()
         .filter(|rule| rule.target.name == name)
         .peekable();
     let source = if about_name.peek().is_none() {
-        spec
+        range
     } else if about_name.any(|rule| rule.parents.len() > 1) {
         return None;
     } else {
-        let selection = aube_util::engine_context().override_selections[0];
         let owner = [(owner.0.to_string(), owner.1.to_string())];
         selection
-            .pick(rules, name, spec, spec, &owner)
-            .unwrap_or(spec)
+            .pick(rules, name, spec, range, &owner)
+            .unwrap_or(range)
     };
     LocalSource::looks_like_remote_tarball_url(source).then_some(source)
 }
@@ -4148,6 +4157,7 @@ mod required_entries_tests {
 mod unasked_version_tests {
     use super::*;
     use crate::LockedPackage;
+    use aube_util::overrides::OverrideSelection;
 
     /// Nub used to give every project of a `bun.lock` the root's version. A version is
     /// refused where the project's own range rules it out, and stands where something
@@ -4248,7 +4258,7 @@ mod unasked_version_tests {
             ..Default::default()
         };
         // `below` puts the dependency in a package, and not in the project itself.
-        let check = |below: bool, spec: &str, rules: &[(&str, &str)], leaf: &LockedPackage| {
+        let project = |below: bool, spec: &str, rules: &[(&str, &str)], leaf: &LockedPackage| {
             let (name, owner_deps) = match below {
                 true => ("host", map(&[("host", "^1.0.0")])),
                 false => ("leaf", map(&[("leaf", spec)])),
@@ -4287,8 +4297,11 @@ mod unasked_version_tests {
                 dependencies: owner_deps,
                 ..Default::default()
             };
-            let (manifests, catalogs) = ([(".".to_string(), manifest)], BTreeMap::new());
-            let kind = LockfileKind::Bun;
+            (graph, [(".".to_string(), manifest)], overrides)
+        };
+        let check = |below: bool, spec: &str, rules: &[(&str, &str)], leaf: &LockedPackage| {
+            let (graph, manifests, overrides) = project(below, spec, rules, leaf);
+            let (catalogs, kind) = (BTreeMap::new(), LockfileKind::Bun);
             graph.check_drift_workspace_for_kind(&manifests, &overrides, &[], &catalogs, true, kind)
         };
 
@@ -4318,6 +4331,24 @@ mod unasked_version_tests {
                 expected,
                 "{spec} {rules:?}"
             );
+        }
+
+        // Bun compares a ranged override with the reference, pnpm with the catalog's range.
+        let catalogs = BTreeMap::from([
+            ("default".to_string(), map(&[("leaf", "^7.0.0")])),
+            ("tarballs".to_string(), map(&[("leaf", URL)])),
+        ]);
+        let stale = format!("leaf comes from {URL}, lockfile has leaf@7.8.6");
+        let (bun, pnpm) = (OverrideSelection::BUN, OverrideSelection::CURRENT);
+        for (spec, rules, selection, expected) in [
+            ("catalog:", &[("leaf@^7.0.0", URL)][..], bun, None),
+            ("catalog:", &[("leaf@^7.0.0", URL)], pnpm, Some(&stale)),
+            ("catalog:", &[("leaf", URL)], bun, Some(&stale)),
+            ("catalog:tarballs", &[], bun, Some(&stale)),
+        ] {
+            let (graph, manifests, overrides) = project(false, spec, rules, &leaf);
+            let found = graph.registry_copy_of_a_url(&manifests, &overrides, &catalogs, selection);
+            assert_eq!(found.as_ref(), expected, "{spec} {rules:?} {selection:?}");
         }
 
         let from_url = LockedPackage {
