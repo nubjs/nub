@@ -67,16 +67,12 @@ pub async fn run(args: SbomArgs) -> miette::Result<()> {
                 "failed to load workspace config: {err}"
             )
         })?;
-        let (os, cpu, libc) =
-            aube_manifest::effective_supported_architectures(&manifest, &workspace);
-        let supported = aube_resolver::SupportedArchitectures {
-            os,
-            cpu,
-            libc,
-            ..Default::default()
-        };
-        let ignored = aube_manifest::effective_ignored_optional_dependencies(&manifest, &workspace);
-        aube_resolver::platform::filter_graph(&mut graph, &supported, &ignored);
+        let kind = aube_lockfile::detect_existing_lockfile_kind(&cwd)
+            .unwrap_or(aube_lockfile::LockfileKind::Aube);
+        let filter = super::with_settings_ctx(&cwd, |ctx| {
+            super::install::settings::optional_filter(&manifest, &workspace, ctx, kind)
+        });
+        aube_resolver::platform::filter_graph(&mut graph, &filter);
     }
 
     let filter = DepFilter::from_flags(args.prod, args.dev);

@@ -378,6 +378,20 @@ pub fn satisfies(version: &str, range: &str) -> bool {
     Range::parse(range).is_some_and(|r| r.satisfies_str(version))
 }
 
+/// Whether a tool at `version` meets an `engines` range, as npm and pnpm check
+/// it: prereleases count (`>=20` admits `27.0.0-nightly`), an empty range asks
+/// for nothing, and a range npm rejects is met by no version.
+///
+/// A `version` npm can't read passes. pnpm stops the install there instead, but
+/// it is the running binary's own report (a custom Node build), which says
+/// nothing about the package.
+pub fn meets_engine(version: &str, range: &str) -> bool {
+    let Some(version) = Version::parse(version) else {
+        return true;
+    };
+    range.is_empty() || Range::parse_for_engines(range).is_some_and(|r| r.satisfies(&version))
+}
+
 fn format_set(set: &[Comparator]) -> String {
     set.iter()
         .map(|c| c.to_string())

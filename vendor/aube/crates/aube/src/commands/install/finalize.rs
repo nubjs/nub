@@ -80,6 +80,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) workspace_selection: Option<std::collections::BTreeSet<String>>,
     /// See [`crate::state::InstallState::local_drift_accepted`].
     pub(super) local_drift_accepted: bool,
+    /// See [`crate::state::InstallState::skipped_engines`].
+    pub(super) skipped_engines: std::collections::BTreeSet<String>,
     /// See [`crate::state::InstallState::advisory_vetting_owed`].
     pub(super) advisory_vetting_owed: bool,
     pub(super) dep_selection: DepSelection,
@@ -289,6 +291,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         npm_link_lifecycle,
         workspace_selection,
         local_drift_accepted,
+        skipped_engines,
         advisory_vetting_owed,
         dep_selection,
         cli_flags,
@@ -828,6 +831,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 advisory_vetting_owed,
                 workspace_selection,
                 local_drift_accepted,
+                skipped_engines,
             },
         )
         .into_diagnostic()
@@ -1095,6 +1099,7 @@ mod tests {
                 advisory_vetting_owed: false,
                 workspace_selection: None,
                 local_drift_accepted: false,
+                skipped_engines: Default::default(),
             },
         )
         .expect("state should write");

@@ -164,21 +164,6 @@ fn probe_node_version(program: &std::path::Path) -> Option<String> {
     probed
 }
 
-/// Whether `version` meets an `engines.<key>` range, as npm and pnpm check it:
-/// prereleases count (`>=20` admits `27.0.0-nightly`), an empty range asks for
-/// nothing, and a range npm rejects is met by no version.
-///
-/// A `version` npm can't read passes. pnpm stops the install there instead, but
-/// it is the running binary's own report (a custom Node build), which says
-/// nothing about the package.
-fn version_satisfies(version: &str, range: &str) -> bool {
-    let Some(version) = aube_semver::Version::parse(version) else {
-        return true;
-    };
-    range.is_empty()
-        || aube_semver::Range::parse_for_engines(range).is_some_and(|r| r.satisfies(&version))
-}
-
 /// Check a single field in an `engines` map. Returns the declared range
 /// on mismatch, `None` when the field is absent or satisfied.
 fn check_engine_field(
@@ -187,7 +172,7 @@ fn check_engine_field(
     current_version: &str,
 ) -> Option<String> {
     let range = engines.get(field)?;
-    if version_satisfies(current_version, range) {
+    if aube_semver::meets_engine(current_version, range) {
         None
     } else {
         Some(range.clone())
@@ -373,7 +358,7 @@ pub fn collect_dep_mismatches(
             let Some(node_range) = engines.get("node").and_then(|v| v.as_str()) else {
                 return Ok(None);
             };
-            if version_satisfies(node_version, node_range) {
+            if aube_semver::meets_engine(node_version, node_range) {
                 Ok(None)
             } else {
                 Ok(Some(Mismatch {
@@ -525,25 +510,6 @@ mod tests {
     }
 
     #[test]
-    fn range_satisfied_basic() {
-        assert!(version_satisfies("18.0.0", ">=16"));
-        assert!(!version_satisfies("14.0.0", ">=16"));
-    }
-
-    #[test]
-    fn engines_ranges_are_checked_as_npm_and_pnpm_check_them() {
-        // A prerelease counts, unlike when a version is being picked.
-        assert!(version_satisfies("27.0.0-nightly20261221abcdef", ">=20"));
-        assert!(version_satisfies("22.0.0-rc.1", "22"));
-        assert!(!version_satisfies("22.0.0-rc.1", ">=22.0.0"));
-        // No version meets a range npm rejects; an empty one asks for nothing.
-        assert!(!version_satisfies("18.0.0", "this-is-not-a-range"));
-        assert!(version_satisfies("18.0.0", ""));
-        // A custom Node build's own version isn't the package's fault.
-        assert!(version_satisfies("my-node", ">=20"));
-    }
-
-    #[test]
     fn check_root_skips_when_no_engines() {
         let m = empty_manifest();
         assert!(check_root(&m, Some("18.0.0")).is_empty());
@@ -589,7 +555,7 @@ mod tests {
     fn check_root_aube_satisfied_when_range_matches() {
         // Pin to a range any aube release will satisfy. Regression
         // guard: a refactor that swaps current vs declared in
-        // `version_satisfies` would flip this assertion.
+        // `check_engine_field` would flip this assertion.
         let mut m = empty_manifest();
         m.engines.insert("aube".into(), ">=0.0.1".into());
         assert!(check_root(&m, Some("18.0.0")).is_empty());

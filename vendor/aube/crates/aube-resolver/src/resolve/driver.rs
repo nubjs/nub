@@ -1765,6 +1765,7 @@ impl<'a> ResolveDriver<'a> {
                     os: version_meta.os.iter().cloned().collect(),
                     cpu: version_meta.cpu.iter().cloned().collect(),
                     libc: version_meta.libc.iter().cloned().collect(),
+                    engines: version_meta.engines.clone(),
                     deprecated: deprecated_msg.clone(),
                     unpacked_size: version_meta.dist.as_ref().and_then(|d| d.unpacked_size),
                     pending,
@@ -2497,6 +2498,7 @@ impl<'a> ResolveDriver<'a> {
                         os,
                         cpu,
                         libc,
+                        engines: BTreeMap::new(),
                         deprecated: None,
                         unpacked_size: None,
                         pending,
@@ -3163,6 +3165,7 @@ impl<'a> ResolveDriver<'a> {
                         os: locked_pkg.os.clone(),
                         cpu: locked_pkg.cpu.clone(),
                         libc: locked_pkg.libc.clone(),
+                        engines: locked_pkg.engines.clone(),
                         // Lockfile reuse skips the packument fetch, so
                         // we have no deprecation message to forward
                         // here. `aube deprecations` re-queries

@@ -2268,10 +2268,11 @@ examples = []
 description = "Fail if a package is incompatible with the current Node version."
 type = "bool"
 default = "false"
-docs = "When on, an `engines.node` mismatch on the root project or any dependency fails the install. When off, mismatches are warnings only."
+docs = "When on, an `engines.node` mismatch on the root project or any required dependency fails the install. When off, mismatches are warnings only. An optional dependency that doesn't match is left out either way, as in npm and pnpm."
 sources.cli = []
 sources.env = ["npm_config_engine_strict", "NPM_CONFIG_ENGINE_STRICT", "AUBE_ENGINE_STRICT"]
 sources.npmrc = ["engine-strict", "engineStrict"]
+sources.workspaceYaml = ["engineStrict"]
 managedPolicy = "trueWins"
 examples = []
 npmShared = true
@@ -2634,7 +2635,7 @@ description = "Node.js version aube reports when evaluating `engines` checks."
 type = "string"
 default = "output of `node -v` with the leading `v` stripped"
 docs = """
-Paired with `engineStrict`. Set this in `.npmrc` to pin the Node version
+Paired with `engineStrict`. Set this to pin the Node version
 engines checks validate against, rather than probing `node --version`
 at install time.
 
@@ -2647,6 +2648,7 @@ resolved runtime unless `nodeVersion` overrides the reported version.
 sources.cli = []
 sources.env = ["npm_config_node_version", "NPM_CONFIG_NODE_VERSION", "AUBE_NODE_VERSION"]
 sources.npmrc = ["node-version", "nodeVersion"]
+sources.workspaceYaml = ["nodeVersion"]
 examples = []
 
 [nodeDownloadMirrors]

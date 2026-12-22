@@ -26,6 +26,8 @@ struct Package {
     optional: &'static [&'static str],
     /// The `os` list its manifest declares.
     os: &'static [&'static str],
+    /// The `engines.node` its manifest declares.
+    engine: &'static str,
     source: &'static str,
     /// Has a `postinstall` that writes a `built` file.
     builds: bool,
@@ -84,6 +86,9 @@ impl Registry {
             });
             if !pkg.os.is_empty() {
                 manifest["os"] = json!(pkg.os);
+            }
+            if !pkg.engine.is_empty() {
+                manifest["engines"] = json!({ "node": pkg.engine });
             }
             if pkg.builds {
                 manifest["scripts"] = json!({
@@ -1631,6 +1636,131 @@ fn a_binding_in_both_dependency_maps_with_no_matching_version_is_skipped() {
             locked,
             "{lockfile} must not change on a second resolve"
         );
+    }
+}
+
+/// npm and pnpm leave out an optional package whose `engines.node` the running
+/// Node doesn't meet, `engine-strict` or not, and lock it all the same. Bun
+/// installs it. `node-version` stands in for the running Node.
+#[test]
+fn an_optional_dependency_waits_for_a_node_it_runs_on() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "tool@1.0.0",
+            optional: &["binding@1.0.0"],
+            source: "try { module.exports = require('binding'); } catch { module.exports = 'no binding'; }",
+            ..Default::default()
+        },
+        Package {
+            spec: "binding@1.0.0",
+            dependencies: &["leaf@1.0.0"],
+            engine: ">=30.2.0",
+            source: "module.exports = 'binding ' + require('leaf');",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            source: "module.exports = 'leaf';",
+            ..Default::default()
+        },
+    ]);
+    let project = |manager: Option<&str>| {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": { "tool": "1.0.0" },
+            "optionalDependencies": { "binding": "1.0.0" },
+        });
+        if let Some(manager) = manager {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project
+    };
+    let run_on = |project: &Project, node: &str, strict: bool| {
+        let url = &registry.url;
+        project.write(
+            ".npmrc",
+            &format!(
+                "registry={url}\nfetch-retries=0\nengine-strict={strict}\nnode-version={node}\n"
+            ),
+        );
+    };
+
+    for (manager, lockfile) in [
+        (None, "nub.lock"),
+        (Some("pnpm@10.0.0"), "pnpm-lock.yaml"),
+        (Some("npm@10.0.0"), "package-lock.json"),
+    ] {
+        for shared_store in [false, true] {
+            let context = format!("{lockfile}, shared store {shared_store}");
+            let project = project(manager);
+            let nub = |args: &[&str]| match shared_store {
+                true => project.nub_shared_store(args),
+                false => drop(project.nub(args)),
+            };
+            let binding = project.dir.join("node_modules/binding");
+
+            run_on(&project, "30.1.0", true);
+            nub(&["install"]);
+            assert_eq!(project.load("tool"), "no binding", "{context}");
+            assert!(!binding.exists(), "{context}");
+            let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+            assert!(
+                locked.contains("binding") && locked.contains(">=30.2.0"),
+                "{locked}"
+            );
+
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(project.load("tool"), "no binding", "{context}, frozen");
+
+            // Nothing in the project changes with the Node but what fits it.
+            run_on(&project, "30.2.0", true);
+            nub(&["install"]);
+            assert_eq!(
+                project.load("tool"),
+                "binding leaf",
+                "{context}, on a newer Node"
+            );
+            assert!(binding.exists(), "{context}, on a newer Node");
+        }
+    }
+
+    let project = project(Some("bun@1.2.0"));
+    run_on(&project, "30.1.0", false);
+    project.nub(&["install"]);
+    assert_eq!(project.load("tool"), "binding leaf", "bun.lock");
+}
+
+/// pnpm 11 reads both settings from this file alone.
+#[test]
+fn engine_strict_is_read_from_the_workspace_yaml() {
+    let registry = Registry::start(&[Package {
+        spec: "tool@1.0.0",
+        engine: ">=30.2.0",
+        ..Default::default()
+    }]);
+    for manager in ["pnpm@10.34.10", "pnpm@11.29.1"] {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true, "packageManager": manager,
+            "dependencies": { "tool": "1.0.0" },
+        });
+        project.write("package.json", &manifest.to_string());
+        let run_on = |node: &str| {
+            let yaml = format!("engineStrict: true\nnodeVersion: {node}\n");
+            project.write("pnpm-workspace.yaml", &yaml);
+        };
+        run_on("30.1.0");
+        let stderr = project.nub_fails(&["install"]);
+        assert!(
+            stderr.contains("ERR_NUB_UNSUPPORTED_ENGINE"),
+            "{manager}: {stderr}"
+        );
+        assert!(stderr.contains("got 30.1.0"), "{manager}: {stderr}");
+        run_on("30.2.0");
+        project.nub(&["install"]);
     }
 }
 

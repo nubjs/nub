@@ -213,6 +213,10 @@ pub struct InstallState {
     /// for a local package. The next one must not warm-skip, so that it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_drift_accepted: bool,
+    /// The `engines.node` ranges that kept an optional dependency out. Under a
+    /// Node one of them admits, the tree is missing a package it should have.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub skipped_engines: BTreeSet<String>,
     /// `local_directory_hashes` covers `file:` tarballs. Older state covers
     /// only directories, so it cannot tell a rebuilt archive apart.
     #[serde(default)]
@@ -279,6 +283,9 @@ struct FreshnessState {
     workspace_selection_recorded: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_drift_accepted: bool,
+    /// See [`InstallState::skipped_engines`].
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    skipped_engines: BTreeSet<String>,
     #[serde(default)]
     local_archives_hashed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -430,6 +437,7 @@ impl From<&InstallState> for FreshnessState {
             workspace_selection: state.workspace_selection.clone(),
             workspace_selection_recorded: state.workspace_selection_recorded,
             local_drift_accepted: state.local_drift_accepted,
+            skipped_engines: state.skipped_engines.clone(),
             local_archives_hashed: state.local_archives_hashed,
             git_prepare_forced: state.git_prepare_forced,
         }
@@ -877,6 +885,11 @@ fn check_needs_install_compute(
         if current_settings_hash != state.settings_hash {
             return Some("install settings or the active Node version have changed".into());
         }
+        if let Some(range) = admitted_engine(project_dir, cli_flags, &state.skipped_engines) {
+            return Some(format!(
+                "the active Node version meets \"{range}\", which kept an optional dependency out"
+            ));
+        }
     }
 
     // No settings_hash check when cli_flags is None. That path feeds
@@ -940,6 +953,26 @@ fn check_needs_install_compute(
         );
     }
     None
+}
+
+/// The first of `skipped` ranges the Node an install would check against meets.
+/// The settings hash holds only that Node's major, and a range can turn on less.
+fn admitted_engine<'a>(
+    project_dir: &Path,
+    cli_flags: &[(String, String)],
+    skipped: &'a BTreeSet<String>,
+) -> Option<&'a String> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let node_version = crate::commands::with_settings_ctx_and_cli(project_dir, cli_flags, |ctx| {
+        crate::engines::effective_node_version(
+            aube_settings::resolved::node_version(ctx).as_deref(),
+        )
+    })?;
+    skipped
+        .iter()
+        .find(|range| aube_semver::meets_engine(&node_version, range))
 }
 
 fn package_jsons_stale(project_dir: &Path, state: &FreshnessState) -> Option<String> {
@@ -1275,6 +1308,8 @@ pub struct WriteStateInput<'a> {
     pub workspace_selection: Option<BTreeSet<String>>,
     /// See [`InstallState::local_drift_accepted`].
     pub local_drift_accepted: bool,
+    /// See [`InstallState::skipped_engines`].
+    pub skipped_engines: BTreeSet<String>,
 }
 
 pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(), std::io::Error> {
@@ -1292,6 +1327,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         advisory_vetting_owed,
         workspace_selection,
         local_drift_accepted,
+        skipped_engines,
     } = input;
 
     let state_path = state_dir(project_dir);
@@ -1368,6 +1404,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         workspace_selection,
         workspace_selection_recorded: true,
         local_drift_accepted,
+        skipped_engines,
         local_archives_hashed: true,
         git_prepare_forced,
     };
@@ -3215,6 +3252,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            skipped_engines: Default::default(),
             local_archives_hashed: true,
             git_prepare_forced: None,
         };
@@ -3782,6 +3820,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            skipped_engines: Default::default(),
             local_archives_hashed: true,
             git_prepare_forced: None,
         };
@@ -3841,6 +3880,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            skipped_engines: Default::default(),
             local_archives_hashed: true,
             git_prepare_forced: None,
         };
@@ -3895,6 +3935,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            skipped_engines: Default::default(),
             local_archives_hashed: true,
             git_prepare_forced: None,
         };
@@ -4188,6 +4229,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            skipped_engines: Default::default(),
             local_archives_hashed: true,
             git_prepare_forced: None,
         };
@@ -4258,6 +4300,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            skipped_engines: Default::default(),
             local_archives_hashed: true,
             git_prepare_forced: None,
         };
@@ -4343,6 +4386,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            skipped_engines: Default::default(),
             local_archives_hashed: true,
             git_prepare_forced: None,
         };
@@ -4407,6 +4451,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            skipped_engines: Default::default(),
             local_archives_hashed: true,
             git_prepare_forced: None,
         };
@@ -4615,6 +4660,7 @@ mod tests {
                     advisory_vetting_owed: false,
                     workspace_selection: None,
                     local_drift_accepted: false,
+                    skipped_engines: Default::default(),
                 },
             )
             .expect("state should write");
@@ -4729,6 +4775,7 @@ mod tests {
                 workspace_selection: None,
                 workspace_selection_recorded: true,
                 local_drift_accepted: false,
+                skipped_engines: Default::default(),
                 local_archives_hashed: true,
                 git_prepare_forced: None,
             }

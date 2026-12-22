@@ -670,6 +670,34 @@ pub(crate) fn effective_supported_architectures(
     (os, cpu, libc)
 }
 
+/// Which optional dependencies this host leaves out of a project whose lockfile
+/// is `kind`. Everything that trims a graph to what an install links takes its
+/// filter from here.
+pub(crate) fn optional_filter(
+    manifest: &aube_manifest::PackageJson,
+    ws_config: &aube_manifest::workspace::WorkspaceConfig,
+    ctx: &aube_settings::ResolveCtx<'_>,
+    kind: aube_lockfile::LockfileKind,
+) -> aube_resolver::OptionalFilter {
+    let (os, cpu, libc) = effective_supported_architectures(manifest, ws_config, ctx);
+    aube_resolver::OptionalFilter {
+        supported: aube_resolver::SupportedArchitectures {
+            os,
+            cpu,
+            libc,
+            ..Default::default()
+        },
+        ignored: aube_manifest::effective_ignored_optional_dependencies(manifest, ws_config),
+        node_version: kind
+            .skips_optional_by_engine()
+            .then(|| {
+                let node_version = aube_settings::resolved::node_version(ctx);
+                crate::engines::effective_node_version(node_version.as_deref())
+            })
+            .flatten(),
+    }
+}
+
 /// Stamp pnpm's `packageExtensionsChecksum` / `pnpmfileChecksum` onto
 /// `graph` so a written pnpm-lock.yaml matches what pnpm itself records,
 /// keeping config-drift detection in sync (a wrong/absent value makes

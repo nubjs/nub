@@ -109,6 +109,19 @@ impl LockfileKind {
         }
     }
 
+    /// Whether the format's own tool leaves an optional dependency out when the
+    /// running Node doesn't meet its `engines.node`. npm and pnpm do; Bun and
+    /// Yarn install it.
+    pub fn skips_optional_by_engine(self) -> bool {
+        match self {
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap => true,
+            LockfileKind::Yarn | LockfileKind::YarnBerry | LockfileKind::Bun => false,
+        }
+    }
+
     /// Whether the format's own tool binds a range its lockfile does not hold
     /// yet to the highest locked version that satisfies it, rather than asking
     /// the registry. pnpm takes it from the versions the lockfile prefers, and

@@ -1531,6 +1531,20 @@ fn an_engines_check_admits_what_npms_does() {
 }
 
 #[test]
+fn an_engine_is_met_by_what_the_range_says_and_nothing_else() {
+    assert!(meets_engine("18.0.0", ">=16"));
+    assert!(!meets_engine("14.0.0", ">=16"));
+    // A prerelease counts, unlike when a version is being picked.
+    assert!(meets_engine("27.0.0-nightly20261221abcdef", ">=20"));
+    assert!(!meets_engine("22.0.0-rc.1", ">=22.0.0"));
+    // No version meets a range npm rejects; an empty one asks for nothing.
+    assert!(!meets_engine("18.0.0", "this-is-not-a-range"));
+    assert!(meets_engine("18.0.0", ""));
+    // A custom Node build's own version isn't the package's fault.
+    assert!(meets_engine("my-node", ">=20"));
+}
+
+#[test]
 fn versions_order_as_npm_orders_them() {
     // Past 2^53 npm compares a numeric prerelease identifier as a float, so it
     // calls these two equal. Here every digit counts, and which of two published

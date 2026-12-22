@@ -513,7 +513,8 @@ pub(crate) fn parse_installed_graph(
         }
         super::resolve::resolve_lockfile_graph(graph, kind, root, ctx, |graph| {
             if host_only {
-                super::resolve::drop_unsupported_optionals(graph, manifest, &ws_config, ctx);
+                let filter = super::settings::optional_filter(manifest, &ws_config, ctx, kind);
+                aube_resolver::platform::filter_graph(graph, &filter);
             }
         })
     })

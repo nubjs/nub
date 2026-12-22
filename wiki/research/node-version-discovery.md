@@ -196,6 +196,7 @@ So `>= 20 < 23`, `20 - 22`, `~> 20.11` and `>=20 ||` all mean what npm says they
 - Picking a version follows npm's prerelease rule: a prerelease is picked only when the range names one of the same version. Checking the Node already active against `engines.node` admits any prerelease in the range, as npm and pnpm do, so `>=20` accepts a `27.0.0-nightly` build.
 - `devEngines.runtime` keeps the plain rule in both cases, as npm does.
 - Installs check a dependency's `engines.node` by the same rule, and an unreadable range is a mismatch.
+- An optional dependency that doesn't match is left out of `node_modules` without a warning and stays in the lockfile, as in npm and pnpm. A package something installed requires is kept, as in pnpm 11 and 12. Bun and Yarn install either kind, so in their projects Nub does too. The install records the ranges that kept a package out and runs again once the active Node meets one.
 
 `tests/reference-answers/semver.json` records npm's answers for the ranges and versions the tests compare.
 
@@ -292,3 +293,4 @@ Every revision to this document, with the date and what changed.
 - 2026-11-04 — Recorded how discovery bounds a `node` that leads back to Nub: probes run at the recursion bound and skip such a candidate, every Nub process counts itself into a 64-level bound, and launching a known real Node clears the count.
 - 2026-11-11 — `.nvmrc` and `.node-version` are read with `#` comments and blank lines dropped, as the conventions matrix describes for nvm. A file left with more than one line is not a pin.
 - 2026-12-21 — Ranges are read by npm's grammar everywhere, through one type; recorded the comma form and where a prerelease counts.
+- 2026-12-22 — Recorded that an install leaves out an optional dependency whose `engines.node` the active Node doesn't meet.

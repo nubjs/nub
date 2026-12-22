@@ -488,6 +488,14 @@ pub struct WorkspaceConfig {
     #[serde(default, rename = "sideEffectsCache")]
     pub side_effects_cache: Option<yaml_serde::Value>,
 
+    /// Fail an install on an `engines.node` mismatch, and the Node to check
+    /// against instead of the running one.
+    /// Same typed/raw duality as `child_concurrency`.
+    #[serde(default, rename = "engineStrict")]
+    pub engine_strict: Option<bool>,
+    #[serde(default, rename = "nodeVersion")]
+    pub node_version: Option<String>,
+
     /// Fail an install that skipped unapproved dependency build scripts.
     /// Same typed/raw duality as `child_concurrency`.
     #[serde(default, rename = "strictDepBuilds")]

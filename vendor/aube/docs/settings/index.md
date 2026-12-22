@@ -2193,9 +2193,10 @@ Fail if a package is incompatible with the current Node version.
 - Default: `false`
 - Environment: `npm_config_engine_strict`, `NPM_CONFIG_ENGINE_STRICT`, `AUBE_ENGINE_STRICT`
 - .npmrc keys: `engine-strict`, `engineStrict`
+- Workspace YAML keys: `engineStrict`
 - Managed policy: `trueWins`
 
-When on, an `engines.node` mismatch on the root project or any dependency fails the install. When off, mismatches are warnings only.
+When on, an `engines.node` mismatch on the root project or any required dependency fails the install. When off, mismatches are warnings only. An optional dependency that doesn't match is left out either way, as in npm and pnpm.
 
 ### `npmPath` {#setting-npmpath}
 
@@ -2528,8 +2529,9 @@ Node.js version aube reports when evaluating `engines` checks.
 - Default: `` output of `node -v` with the leading `v` stripped ``
 - Environment: `npm_config_node_version`, `NPM_CONFIG_NODE_VERSION`, `AUBE_NODE_VERSION`
 - .npmrc keys: `node-version`, `nodeVersion`
+- Workspace YAML keys: `nodeVersion`
 
-Paired with `engineStrict`. Set this in `.npmrc` to pin the Node version
+Paired with `engineStrict`. Set this to pin the Node version
 engines checks validate against, rather than probing `node --version`
 at install time.
 
