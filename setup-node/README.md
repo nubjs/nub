@@ -14,7 +14,7 @@ Two defaults differ from `actions/setup-node`:
 - **With no `node-version` input, the project's own pin wins.** Nub reads it: `package.json#devEngines.runtime`, `.node-version`, `.nvmrc`, `.tool-versions`, then `package.json#engines.node`. The runner's Node stays when it satisfies the pin, and when there is no pin. A pin the runner's Node does not satisfy is downloaded and put first on PATH for the rest of the job, with a notice in the job log naming the pin file; a pin that cannot be provisioned fails the action. `actions/setup-node` leaves the runner's Node in place unless given a version; `provision-node: false` restores that.
 - **The package manager the project pins is the one that runs.** `npm`, `npx`, `pnpm`, `pnpx`, `yarn` and `yarnpkg` in later steps resolve to Nub's shims. In a project with `packageManager` or `devEngines.packageManager`, they run that version, provisioned on demand, which is the job of `corepack enable` and `pnpm/action-setup`. In an unpinned project they fall through to the runner's own tool. The shims never route a command into Nub's own installer: `npm ci` runs npm. `shim: false` leaves the runner's tools alone.
 
-Everything else matches. An explicit `node-version` or `node-version-file` is provisioned and fronted on PATH for the rest of the job, so bare `node`, `npm` and `npx` are that version. `cache: npm` (any value, or none) caches Nub's store, keyed on the lockfile. `registry-url` and `scope` write the `.npmrc`, keeping the other lines of an existing one. The `tsc` and `eslint` problem matchers are registered. `check-latest`, `architecture`, `mirror` and `mirror-token` are accepted and ignored.
+Everything else matches. An explicit `node-version` or `node-version-file` is provisioned and fronted on PATH for the rest of the job, so bare `node`, `npm` and `npx` are that version. `cache: npm` (any value, or none) caches Nub's store, keyed on the lockfile. `registry-url` and `scope` write the `.npmrc`, keeping the other lines of an existing one. The `tsc` and `eslint` problem matchers are registered. The `check-latest`, `architecture`, `mirror`, `mirror-token`, and `token` inputs are accepted and ignored.
 
 `nub` is on PATH afterwards. `nub install` installs the lockfile the project already has (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`) from the cached store; `nub run <script>` and `nub <file.ts>` run on the resolved Node.
 
@@ -60,10 +60,9 @@ A workflow that omits `node-version` keeps running on the runner's Node when the
 | `registry-url` | — | Registry to configure auth for. |
 | `scope` | repo owner | Scope for a scoped registry (GitHub Packages). |
 | `always-auth` | `false` | Write `always-auth=true` into the `.npmrc`; an existing `always-auth` line is replaced either way. |
-| `token` | `github.token` | GitHub API rate-limit relief when resolving the `nub-version` range. |
 | `nub-version` | `latest` | Version of nub to install: any range npm understands. |
 
-Accepted and ignored: `check-latest`, `architecture`, `mirror`, `mirror-token`.
+Accepted and ignored: `check-latest`, `architecture`, `mirror`, `mirror-token`, `token`.
 
 ## Outputs
 
