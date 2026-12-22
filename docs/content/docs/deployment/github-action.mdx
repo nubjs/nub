@@ -173,15 +173,15 @@ Accepts `.node-version`, `.nvmrc`, and `package.json`, where it reads `devEngine
 
 ### `cache`
 
-Caching is on when the project has a lockfile or a `package.json` that declares `packageManager` or `devEngines`, as with setup-node. The cache key comes from the Node pin and the lockfile, detected in this order:
+Caching is on when the project has a lockfile or a `package.json` that declares `packageManager` or `devEngines`, as with setup-node. The cache key comes from the Node pin and every lockfile the project has:
 
-1. `nub.lock`
-2. `pnpm-lock.yaml`
-3. `npm-shrinkwrap.json`
-4. `package-lock.json`
-5. `bun.lock`
-6. `bun.lockb`
-7. `yarn.lock`
+- `nub.lock`
+- `pnpm-lock.yaml`
+- `npm-shrinkwrap.json`
+- `package-lock.json`
+- `bun.lock`
+- `bun.lockb`
+- `yarn.lock`
 
 ```yaml
 - uses: nubjs/setup-nub@v0

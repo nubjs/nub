@@ -257,14 +257,16 @@ runs:
         pmc="$(echo "${PMC_IN:-true}" | tr '[:upper:]' '[:lower:]')"
         dir="${WORKDIR:-.}"
 
-        # The lockfile turns caching on by itself (below) and is what the cache key
-        # hashes (the cachekey step), so both read this one lookup. Every name is a
-        # lockfile Nub reads; its own comes first, since only Nub writes one.
-        lockfile=""
+        # A lockfile turns caching on by itself (below) and is what the cache key
+        # hashes (the cachekey step), so both read this one lookup: every lockfile
+        # Nub reads that is here. Which one Nub installs from depends on more than
+        # its name (a declared package manager picks its own), so none stands for
+        # the rest.
+        lockfiles=""
         for f in nub.lock pnpm-lock.yaml npm-shrinkwrap.json package-lock.json bun.lock bun.lockb yarn.lock; do
-          [ -f "$dir/$f" ] && lockfile="$f" && break
+          [ -f "$dir/$f" ] && lockfiles="${lockfiles:+$lockfiles }$f"
         done
-        echo "lockfile=$lockfile" >> "$GITHUB_OUTPUT"
+        echo "lockfiles=$lockfiles" >> "$GITHUB_OUTPUT"
 
         if [ -n "$lc" ]; then
           # 1. explicit `cache` value wins.
@@ -281,7 +283,7 @@ runs:
           #    package.json that declares a packageManager or devEngines also opts
           #    in (setup-node enables when packageManager/devEngines is present).
           enabled=false
-          [ -n "$lockfile" ] && enabled=true
+          [ -n "$lockfiles" ] && enabled=true
           if [ "$enabled" = "false" ] && [ -f "$dir/package.json" ]; then
             # require() treats a bare path as a module lookup, so pass an absolute
             # path to read the package.json reliably for any working-directory.
@@ -308,9 +310,8 @@ runs:
         # A cache only saves time, so a nub that refuses here (a project config it
         # cannot read yet, before the install) costs the cache and not the job.
         # Its reason goes in the warning.
-        err="${RUNNER_TEMP:-/tmp}/nub-store-path.stderr"
-        if ! store="$(nub store path 2>"$err")" || [ -z "$store" ]; then
-          why="$(tr -d '\r' < "$err")"
+        if ! store="$(nub store path 2>/dev/null)" || [ -z "$store" ]; then
+          why="$(nub store path 2>&1 | tr -d '\r' || true)"
           why="${why//%/%25}"; why="${why//$'\n'/%0A}"
           echo "::warning::Caching is off for this run: 'nub store path' failed.%0A${why}"
           echo "enabled=false" >> "$GITHUB_OUTPUT"
@@ -334,7 +335,7 @@ runs:
       shell: bash
       env:
         DEP_PATH: ${{ inputs.cache-dependency-path }}
-        LOCKFILE: ${{ steps.cacheflag.outputs.lockfile }}
+        LOCKFILES: ${{ steps.cacheflag.outputs.lockfiles }}
         WORKDIR: ${{ inputs.working-directory }}
       run: |
         set -euo pipefail
@@ -344,10 +345,13 @@ runs:
         if [ -n "$DEP_PATH" ]; then
           dep_glob="$DEP_PATH"
         else
-          # auto-detect: the lockfile the caching state step found under the
-          # working directory. Emit a workspace-relative path so hashFiles()
-          # resolves it (hashFiles is rooted at GITHUB_WORKSPACE).
-          dep_glob="${prefix}${LOCKFILE:-package.json}"
+          # auto-detect: the lockfiles the caching state step found under the
+          # working directory. Emit workspace-relative paths so hashFiles()
+          # resolves them (hashFiles is rooted at GITHUB_WORKSPACE).
+          dep_glob=""
+          for f in ${LOCKFILES:-package.json}; do
+            dep_glob="${dep_glob:+$dep_glob$'\n'}${prefix}${f}"
+          done
         fi
         # A newline-delimited list needs the heredoc form, as pin-glob below.
         {
@@ -359,12 +363,20 @@ runs:
         # Fold the project's Node pin into the cache key so a Node-version bump
         # invalidates the toolchain cache (setup-node#1171). We hash the pin SOURCE
         # files rather than the installed version (provision runs later); any pin
-        # change busts the key, identical pins reuse it. Emitted as a newline-
-        # delimited glob list for hashFiles() (multiline GITHUB_OUTPUT value).
+        # change busts the key, identical pins reuse it. Nub takes a pin from any
+        # directory above the project too, so this looks from there up to the
+        # checkout root. Emitted as a newline-delimited glob list for hashFiles()
+        # (multiline GITHUB_OUTPUT value).
         {
           echo "pin-glob<<PINEOF"
-          for f in .node-version .nvmrc .tool-versions; do
-            [ -f "$dir/$f" ] && echo "${prefix}${f}"
+          up="$prefix"
+          while :; do
+            for f in .node-version .nvmrc .tool-versions; do
+              [ -f "$up$f" ] && echo "$up$f"
+            done
+            [ -n "$up" ] || break
+            up="${up%/}"
+            case "$up" in */*) up="${up%/*}/" ;; *) up="" ;; esac
           done
           echo "PINEOF"
         } >> "$GITHUB_OUTPUT"
