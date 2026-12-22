@@ -89,8 +89,8 @@ sources.cli = []
 sources.env = []
 sources.npmrc = ["overrides"]
 sources.workspaceYaml = ["overrides"]
-readBy.npmrc = { file = "aube/src/commands/install/settings.rs", code = 'merge_string_map_setting(settings_ctx, "overrides"' }
-readBy.workspaceYaml = { file = "aube/src/commands/install/settings.rs", code = 'merge_string_map_setting(settings_ctx, "overrides"' }
+readBy.npmrc = { file = "aube/src/commands/install/settings.rs", code = 'merge_string_map_setting(ctx, "overrides"' }
+readBy.workspaceYaml = { file = "aube/src/commands/install/settings.rs", code = 'merge_string_map_setting(ctx, "overrides"' }
 examples = []
 
 [packageExtensions]
