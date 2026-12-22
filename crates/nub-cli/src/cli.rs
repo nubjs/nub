@@ -11223,6 +11223,7 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     // names freeze on first read.
     crate::pm_engine::engine_brand_preflight();
     use_align::refuse_unconvertible(&root, name, &plan)?;
+    let from_bun = aube_util::engine_context().read_bun_config;
 
     let (version, write) = resolve_provision_declare(name, spec, cwd, true, berry, |pm| {
         // A tag with no major (`yarn@berry`) can land on Yarn 2+: plan again
@@ -11321,6 +11322,11 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     // `auditConfig` a pre-drop conversion may have left behind. No-op on a
     // project that never carried them.
     if name == "pnpm" {
+        if from_bun {
+            resolve::edit_root_manifest(&root, |obj| {
+                crate::pm_engine::use_nub::nest_bun_catalogs(obj);
+            })?;
+        }
         for line in crate::pm_engine::use_nub::regenerate_workspace_yaml(&root)? {
             println!("  {line}");
         }

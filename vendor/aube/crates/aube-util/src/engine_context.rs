@@ -298,6 +298,9 @@ pub struct EngineContext {
     /// `npm_config_token`. Only these two — the high-impact CI-credentials
     /// pair — are mapped; the wider `BUN_CONFIG_*` install-behavior family
     /// (retry counts, lockfile toggles, …) is not honored.
+    ///
+    /// It also gates a workspace's top-level `catalog` and `catalogs`, which
+    /// only Bun reads.
     pub read_bun_config: bool,
 
     /// Whether manifest-root map settings owned by an embedder whose

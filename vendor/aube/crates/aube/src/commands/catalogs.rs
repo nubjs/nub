@@ -301,15 +301,18 @@ fn update_manifest_catalog_entries(
     entries: &[CatalogUpdate],
 ) -> miette::Result<()> {
     super::update_manifest_json_object(manifest_path, |root| {
-        let config = root
-            .get_mut(namespace)
-            .and_then(serde_json::Value::as_object_mut)
-            .ok_or_else(|| {
-                miette::miette!(
-                    code = aube_codes::errors::ERR_AUBE_MANIFEST_PARSE,
-                    "`{namespace}` must be an object"
-                )
-            })?;
+        let config = match namespace {
+            "" => Some(root),
+            _ => root
+                .get_mut(namespace)
+                .and_then(serde_json::Value::as_object_mut),
+        };
+        let config = config.ok_or_else(|| {
+            miette::miette!(
+                code = aube_codes::errors::ERR_AUBE_MANIFEST_PARSE,
+                "`{namespace}` must be an object"
+            )
+        })?;
         for entry in entries {
             let entries = if entry.catalog == "default" {
                 config
@@ -400,8 +403,10 @@ pub(crate) enum CatalogWriteTarget {
     WorkspaceYaml(PathBuf),
     /// nub identity / non-pnpm incumbent: `workspaces.catalog(s)` in the
     /// workspace-root package.json — catalog-discovery source 1, the same
-    /// neutral field `nub pm use nub` migrates catalogs into.
-    Manifest(PathBuf),
+    /// neutral field `nub pm use nub` migrates catalogs into. A bun workspace
+    /// with top-level catalogs gets the entry there: one under `workspaces`
+    /// would make bun ignore all of them.
+    Manifest { path: PathBuf, top_level: bool },
 }
 
 /// Resolve (and validate) where queued catalog entries must land,
@@ -453,7 +458,10 @@ pub(crate) fn resolve_catalog_write_target(cwd: &Path) -> miette::Result<Catalog
              convert it to an array or object form to hold a `workspaces.catalog`"
         ));
     }
-    Ok(CatalogWriteTarget::Manifest(manifest_path))
+    Ok(CatalogWriteTarget::Manifest {
+        top_level: super::catalog_discovery::top_level_catalogs(&manifest).is_some(),
+        path: manifest_path,
+    })
 }
 
 /// Apply queued catalog entries to a pre-resolved [`CatalogWriteTarget`].
@@ -463,12 +471,15 @@ pub(crate) fn apply_catalog_upserts(
 ) -> miette::Result<()> {
     match target {
         CatalogWriteTarget::WorkspaceYaml(path) => upsert_catalog_entries(path, entries),
-        CatalogWriteTarget::Manifest(path) => upsert_catalog_entries_in_manifest(path, entries),
+        CatalogWriteTarget::Manifest { path, top_level } => {
+            upsert_catalog_entries_in_manifest(path, *top_level, entries)
+        }
     }
 }
 
 /// Insert-only upsert of catalog entries into the neutral
-/// `workspaces.catalog(s)` object of a package.json, preserving the
+/// `workspaces.catalog(s)` object of a package.json, or its `top_level`
+/// `catalog(s)` (see [`CatalogWriteTarget::Manifest`]), preserving the
 /// file's top-level key order via [`update_manifest_json_object`]
 /// (indentation is re-normalized, as with every aube manifest edit).
 /// Mirrors [`upsert_catalog_entries`]' never-overwrite semantics.
@@ -477,34 +488,17 @@ pub(crate) fn apply_catalog_upserts(
 /// nub` writes.
 fn upsert_catalog_entries_in_manifest(
     manifest_path: &Path,
+    top_level: bool,
     entries: &[CatalogUpsert],
 ) -> miette::Result<()> {
     if entries.is_empty() {
         return Ok(());
     }
     crate::commands::update_manifest_json_object(manifest_path, |obj| {
-        let ws = obj
-            .entry("workspaces")
-            .or_insert_with(|| serde_json::json!({ "packages": [] }));
-        match ws {
-            // Array (membership-only) form -> object form, packages kept.
-            serde_json::Value::Array(_) => {
-                let packages = std::mem::take(ws);
-                *ws = serde_json::json!({ "packages": packages });
-            }
-            // Guarded in resolve_catalog_write_target; keep the invariant
-            // local in case a caller reaches here by another path.
-            serde_json::Value::String(_) => {
-                return Err(miette::miette!(
-                    "package.json#workspaces is a bare string and cannot hold a catalog"
-                ));
-            }
-            _ => {}
-        }
-        let serde_json::Value::Object(ws_obj) = ws else {
-            return Err(miette::miette!(
-                "package.json#workspaces must be an object to hold a catalog"
-            ));
+        let holder = if top_level {
+            obj
+        } else {
+            workspaces_object(obj)?
         };
         for entry in entries {
             let CatalogUpsert {
@@ -513,9 +507,9 @@ fn upsert_catalog_entries_in_manifest(
                 range,
             } = entry;
             let submap = if catalog == "default" {
-                manifest_catalog_submap(ws_obj, "catalog")?
+                manifest_catalog_submap(holder, "catalog")?
             } else {
-                let catalogs = manifest_catalog_submap(ws_obj, "catalogs")?;
+                let catalogs = manifest_catalog_submap(holder, "catalogs")?;
                 manifest_catalog_submap(catalogs, catalog.as_str())?
             };
             submap
@@ -532,6 +526,34 @@ fn upsert_catalog_entries_in_manifest(
     })
 }
 
+/// The `workspaces` of a package.json in the object form, which alone can hold
+/// a catalog.
+fn workspaces_object(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) -> miette::Result<&mut serde_json::Map<String, serde_json::Value>> {
+    let ws = obj
+        .entry("workspaces")
+        .or_insert_with(|| serde_json::json!({ "packages": [] }));
+    match ws {
+        // Array (membership-only) form -> object form, packages kept.
+        serde_json::Value::Array(_) => {
+            let packages = std::mem::take(ws);
+            *ws = serde_json::json!({ "packages": packages });
+        }
+        // Guarded in resolve_catalog_write_target; keep the invariant
+        // local in case a caller reaches here by another path.
+        serde_json::Value::String(_) => {
+            return Err(miette::miette!(
+                "package.json#workspaces is a bare string and cannot hold a catalog"
+            ));
+        }
+        _ => {}
+    }
+    ws.as_object_mut().ok_or_else(|| {
+        miette::miette!("package.json#workspaces must be an object to hold a catalog")
+    })
+}
+
 /// Get-or-create a nested JSON object under `key`, erroring when an
 /// existing value is a non-object.
 fn manifest_catalog_submap<'a>(
@@ -544,7 +566,7 @@ fn manifest_catalog_submap<'a>(
     {
         serde_json::Value::Object(map) => Ok(map),
         _ => Err(miette::miette!(
-            "package.json#workspaces.{key} must be an object"
+            "the `{key}` of package.json must be an object"
         )),
     }
 }
@@ -859,8 +881,12 @@ catalog:
             dir.path(),
             r#"{"name":"root","workspaces":{"packages":["apps/*"]}}"#,
         );
-        upsert_catalog_entries_in_manifest(&path, &[upsert("default", "@types/node", "^26.1.0")])
-            .unwrap();
+        upsert_catalog_entries_in_manifest(
+            &path,
+            false,
+            &[upsert("default", "@types/node", "^26.1.0")],
+        )
+        .unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["workspaces"]["packages"], serde_json::json!(["apps/*"]));
@@ -871,12 +897,41 @@ catalog:
     fn manifest_upsert_normalizes_array_workspaces_to_object() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_pkg(dir.path(), r#"{"name":"root","workspaces":["apps/*"]}"#);
-        upsert_catalog_entries_in_manifest(&path, &[upsert("default", "left-pad", "^1.3.0")])
-            .unwrap();
+        upsert_catalog_entries_in_manifest(
+            &path,
+            false,
+            &[upsert("default", "left-pad", "^1.3.0")],
+        )
+        .unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["workspaces"]["packages"], serde_json::json!(["apps/*"]));
         assert_eq!(v["workspaces"]["catalog"]["left-pad"], "^1.3.0");
+    }
+
+    // One under `workspaces` would make bun ignore the top-level catalog.
+    #[test]
+    fn manifest_upsert_extends_a_top_level_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_pkg(
+            dir.path(),
+            r#"{"workspaces":["apps/*"],"catalog":{"react":"^18.2.0"}}"#,
+        );
+        let entries = [
+            upsert("default", "left-pad", "^1.3.0"),
+            upsert("types", "@types/node", "^26.1.0"),
+        ];
+        upsert_catalog_entries_in_manifest(&path, true, &entries).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "workspaces": ["apps/*"],
+                "catalog": { "react": "^18.2.0", "left-pad": "^1.3.0" },
+                "catalogs": { "types": { "@types/node": "^26.1.0" } }
+            })
+        );
     }
 
     // Insert-only: an existing entry is never overwritten, mirroring the
@@ -888,7 +943,7 @@ catalog:
             dir.path(),
             r#"{"workspaces":{"packages":["a/*"],"catalog":{"react":"^18.2.0"}}}"#,
         );
-        upsert_catalog_entries_in_manifest(&path, &[upsert("default", "react", "^19.0.0")])
+        upsert_catalog_entries_in_manifest(&path, false, &[upsert("default", "react", "^19.0.0")])
             .unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -899,8 +954,12 @@ catalog:
     fn manifest_upsert_named_catalog_nests_under_catalogs() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_pkg(dir.path(), r#"{"workspaces":{"packages":["a/*"]}}"#);
-        upsert_catalog_entries_in_manifest(&path, &[upsert("types", "@types/node", "^26.1.0")])
-            .unwrap();
+        upsert_catalog_entries_in_manifest(
+            &path,
+            false,
+            &[upsert("types", "@types/node", "^26.1.0")],
+        )
+        .unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(

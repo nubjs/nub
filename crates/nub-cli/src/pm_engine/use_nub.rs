@@ -895,6 +895,7 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
 
     // ── plan everything before writing anything (refuse-early) ──────────
     let plan = use_align::plan_alignment(root, "nub", false)?;
+    let from_bun = aube_util::engine_context().read_bun_config;
 
     let manifest_content = std::fs::read_to_string(root.join("package.json"))
         .with_context(|| format!("reading {}", root.join("package.json").display()))?;
@@ -947,7 +948,9 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
     // settings with no source left to migrate them from.
     let (appended, skipped) = append_npmrc(root, &migration.npmrc)?;
     let mut manifest_notes = Vec::new();
+    let mut nested = false;
     nub_core::pm::resolve::edit_root_manifest(root, |obj| {
+        nested = from_bun && nest_bun_catalogs(obj);
         manifest_notes = apply_manifest_edits(obj, &migration, exact_pin, range_version);
     })?;
 
@@ -962,6 +965,9 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
         println!(
             "  package.json: workspaces (packages + catalogs) migrated from pnpm-workspace.yaml"
         );
+    }
+    if nested {
+        println!("  package.json: top-level catalogs moved into workspaces");
     }
     for (key, present) in [
         ("overrides", migration.overrides.is_some()),
@@ -1157,6 +1163,31 @@ fn merge_root_allow_maps(legacy: Option<&Value>, current: Option<&Value>) -> Opt
         }
     }
     out.map(Value::Object)
+}
+
+/// Move a bun workspace's top-level `catalog` and `catalogs` into `workspaces`,
+/// the one of the two places that Nub reads outside a bun project.
+pub(crate) fn nest_bun_catalogs(obj: &mut Map<String, Value>) -> bool {
+    let manifest = serde_json::from_value(Value::Object(obj.clone()));
+    let nested = manifest
+        .is_ok_and(|manifest: aube_manifest::PackageJson| manifest.top_level_catalogs().is_some());
+    if !nested {
+        return false;
+    }
+    let mut workspaces = match obj.get_mut("workspaces").map(Value::take) {
+        Some(Value::Object(workspaces)) => workspaces,
+        Some(packages @ Value::Array(_)) => Map::from_iter([("packages".into(), packages)]),
+        // The bare string form is one pattern.
+        Some(pattern) => Map::from_iter([("packages".into(), json!([pattern]))]),
+        None => Map::new(),
+    };
+    for key in ["catalog", "catalogs"] {
+        if let Some(value) = obj.remove(key) {
+            workspaces.insert(key.into(), value);
+        }
+    }
+    obj.insert("workspaces".into(), Value::Object(workspaces));
+    true
 }
 
 /// The yaml-regeneration half of `nub pm use pnpm` — the exact reverse of
@@ -1638,6 +1669,35 @@ mod tests {
             utf16,
             "the existing .npmrc must be left byte-for-byte untouched"
         );
+    }
+
+    #[test]
+    fn a_bun_workspaces_top_level_catalogs_move_into_workspaces() {
+        let catalog = json!({ "react": "^19.0.0" });
+        for (workspaces, nested) in [
+            (
+                json!(["a"]),
+                json!({ "packages": ["a"], "catalog": catalog }),
+            ),
+            (json!("a"), json!({ "packages": ["a"], "catalog": catalog })),
+            (
+                json!({ "packages": ["a"], "nohoist": ["b"] }),
+                json!({ "packages": ["a"], "nohoist": ["b"], "catalog": catalog }),
+            ),
+        ] {
+            let mut obj = src(json!({ "workspaces": workspaces, "catalog": catalog }));
+            assert!(nest_bun_catalogs(&mut obj));
+            assert_eq!(Value::Object(obj), json!({ "workspaces": nested }));
+        }
+        // Bun reads neither of these.
+        for ignored in [
+            json!({ "catalog": catalog }),
+            json!({ "workspaces": { "packages": [], "catalogs": {} }, "catalog": catalog }),
+        ] {
+            let mut obj = src(ignored.clone());
+            assert!(!nest_bun_catalogs(&mut obj));
+            assert_eq!(Value::Object(obj), ignored);
+        }
     }
 
     #[test]
