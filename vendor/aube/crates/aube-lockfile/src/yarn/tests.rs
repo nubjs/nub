@@ -3416,6 +3416,15 @@ fn test_write_classic_git_dep_uses_declared_descriptor_and_codeload_resolved() {
         subpath: None,
     };
     let source = LocalSource::Git(git);
+    // The manifest declares the GitHub shorthand; the block header must
+    // reproduce it, not the expanded ssh url.
+    let declared = "vercel/ms#4ff48cec";
+    let ms = crate::DirectDep {
+        name: "ms".to_string(),
+        dep_path: source.dep_path("ms"),
+        dep_type: DepType::Production,
+        specifier: Some(declared.to_string()),
+    };
     let mut packages = BTreeMap::new();
     packages.insert(
         source.dep_path("ms"),
@@ -3428,13 +3437,11 @@ fn test_write_classic_git_dep_uses_declared_descriptor_and_codeload_resolved() {
         },
     );
     let graph = LockfileGraph {
-        importers: BTreeMap::from([(".".to_string(), vec![])]),
+        importers: BTreeMap::from([(".".to_string(), vec![ms])]),
         packages,
         ..Default::default()
     };
-    // The manifest declares the GitHub shorthand; the block header must
-    // reproduce it, not the expanded ssh url.
-    let manifest = make_manifest(&[("ms", "vercel/ms#4ff48cec")], &[]);
+    let manifest = make_manifest(&[("ms", declared)], &[]);
 
     let out = tempfile::NamedTempFile::new().unwrap();
     write_classic(out.path(), &graph, &manifest).unwrap();
@@ -3495,7 +3502,14 @@ fn test_write_classic_pins_a_git_dependency_to_its_commit() {
             local_source: Some(source),
             ..Default::default()
         };
+        let direct = crate::DirectDep {
+            name: "ms".to_string(),
+            dep_path: ms.dep_path.clone(),
+            dep_type: DepType::Production,
+            specifier: Some(declared.to_string()),
+        };
         let graph = LockfileGraph {
+            importers: BTreeMap::from([(".".to_string(), vec![direct])]),
             packages: BTreeMap::from([(ms.dep_path.clone(), ms)]),
             ..Default::default()
         };
@@ -3507,6 +3521,72 @@ fn test_write_classic_pins_a_git_dependency_to_its_commit() {
             "{declared} at {locked}:\n{written}"
         );
     }
+}
+
+/// Two projects on two refs of a repository keep the commit each has, and a third that
+/// spells the first ref as a shorthand gets that commit's archive.
+#[test]
+fn test_write_classic_gives_each_git_specifier_its_own_commit() {
+    let url = "https://github.com/acme/repo.git";
+    let (v1, v2) = ("a".repeat(40), "b".repeat(40));
+    let [first, second] = [&v1, &v2].map(|commit| {
+        let source = LocalSource::Git(crate::GitSource {
+            url: url.to_string(),
+            committish: None,
+            resolved: commit.clone(),
+            integrity: None,
+            subpath: None,
+        });
+        LockedPackage {
+            name: "repo".to_string(),
+            version: "1.0.0".to_string(),
+            dep_path: source.dep_path("repo"),
+            local_source: Some(source),
+            ..Default::default()
+        }
+    });
+    let importer = |package: &LockedPackage, range: &str| {
+        vec![crate::DirectDep {
+            name: "repo".to_string(),
+            dep_path: package.dep_path.clone(),
+            dep_type: DepType::Production,
+            specifier: Some(range.to_string()),
+        }]
+    };
+    let declared = format!("{url}#v1");
+    let graph = LockfileGraph {
+        importers: BTreeMap::from([
+            (".".to_string(), importer(&first, &declared)),
+            ("a".to_string(), importer(&second, &format!("{url}#v2"))),
+            ("b".to_string(), importer(&first, "acme/repo#v1")),
+        ]),
+        packages: [first, second].map(|p| (p.dep_path.clone(), p)).into(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write_classic(
+        out.path(),
+        &graph,
+        &make_manifest(&[("repo", &declared)], &[]),
+    )
+    .unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    let (_, entries) = written.split_once("\n\n\n").unwrap();
+    let expected = format!(
+        r#"repo@acme/repo#v1:
+  version "1.0.0"
+  resolved "https://codeload.github.com/acme/repo/tar.gz/{v1}"
+
+"repo@{url}#v1":
+  version "1.0.0"
+  resolved "{url}#{v1}"
+
+"repo@{url}#v2":
+  version "1.0.0"
+  resolved "{url}#{v2}"
+"#
+    );
+    assert_eq!(entries, expected);
 }
 
 /// yarn answers one pattern with one version, links a project itself unless it is asked
@@ -3689,6 +3769,15 @@ fn test_write_classic_git_hosted_tarball_echoes_declared_git_url_resolved() {
         integrity: String::new(),
         git_hosted: true,
     });
+    // The manifest declares the full git+https spec; the block header must
+    // reproduce it verbatim (what yarn matches against on a frozen install).
+    let declared = format!("git+https://github.com/vercel/ms.git#{sha}");
+    let ms = crate::DirectDep {
+        name: "ms".to_string(),
+        dep_path: source.dep_path("ms"),
+        dep_type: DepType::Production,
+        specifier: Some(declared.clone()),
+    };
     let mut packages = BTreeMap::new();
     packages.insert(
         source.dep_path("ms"),
@@ -3701,13 +3790,10 @@ fn test_write_classic_git_hosted_tarball_echoes_declared_git_url_resolved() {
         },
     );
     let graph = LockfileGraph {
-        importers: BTreeMap::from([(".".to_string(), vec![])]),
+        importers: BTreeMap::from([(".".to_string(), vec![ms])]),
         packages,
         ..Default::default()
     };
-    // The manifest declares the full git+https spec; the block header must
-    // reproduce it verbatim (what yarn matches against on a frozen install).
-    let declared = format!("git+https://github.com/vercel/ms.git#{sha}");
     let manifest = make_manifest(&[("ms", &declared)], &[]);
 
     let out = tempfile::NamedTempFile::new().unwrap();
