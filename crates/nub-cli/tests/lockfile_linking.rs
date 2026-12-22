@@ -1673,6 +1673,28 @@ fn a_bun_project_asks_the_registry_its_bun_asks() {
             let _ = std::fs::remove_file(users_bunfig);
         }
     }
+
+    // A bare token is for the registry its own file names, whichever one is asked.
+    let bare = "_authToken=secret\n";
+    let named = format!("registry={}\n{bare}", npmrcs.url);
+    for (bun, npmrc, pinned_to) in [
+        ("bun@1.5.0", named.as_str(), npmrcs.url.as_str()),
+        ("bun@1.3.14", bare, "https://registry.npmjs.org/"),
+    ] {
+        let project = npmrcs.project();
+        let manifest = json!({ "packageManager": bun, "dependencies": { "leaf": "*" } });
+        project.write("package.json", &manifest.to_string());
+        std::fs::remove_file(project.dir.join(".npmrc")).unwrap();
+        std::fs::write(project.home.join(".npmrc"), npmrc).unwrap();
+        std::fs::write(project.home.join("config/.bunfig.toml"), &bunfig).unwrap();
+        let out = project.run(&["install"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("_authToken from User was pinned to {pinned_to}")),
+            "{bun}: {stderr}"
+        );
+        assert_eq!(project.load("leaf"), "2.0.0", "{bun}");
+    }
 }
 
 /// Bun also reads a workspace's catalogs at the top level of its `package.json`.

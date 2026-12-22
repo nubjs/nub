@@ -24,6 +24,11 @@ pub(crate) enum NpmrcSource {
     Global,
     /// `~/.npmrc`. The developer's personal config. Trusted.
     User,
+    /// The embedder's
+    /// [`synthetic_user_npmrc_entries`](aube_util::EngineContext::synthetic_user_npmrc_entries),
+    /// read from another tool's user config. Trusted as `User` is, but another
+    /// file: an unscoped credential of the `.npmrc` must not follow its registry.
+    UserSynthetic,
     /// `~/.config/pnpm/auth.ini`. pnpm's global auth file. Trusted
     /// (same filesystem scope as the user `.npmrc`).
     PnpmAuth,
@@ -31,6 +36,10 @@ pub(crate) enum NpmrcSource {
     /// therefore attacker controlled when the project came from a
     /// hostile clone.
     Project,
+    /// The embedder's
+    /// [`synthetic_project_npmrc_entries`](aube_util::EngineContext::synthetic_project_npmrc_entries),
+    /// to `Project` what `UserSynthetic` is to `User`.
+    ProjectSynthetic,
     /// A file pointed at by a user/global `npmrc-auth-file` setting.
     /// Trusted because the user chose the file location.
     UserNpmrcAuthFile,
@@ -55,6 +64,7 @@ impl NpmrcSource {
             Self::Builtin
                 | Self::Global
                 | Self::User
+                | Self::UserSynthetic
                 | Self::PnpmAuth
                 | Self::UserNpmrcAuthFile
                 | Self::Env
@@ -62,7 +72,10 @@ impl NpmrcSource {
     }
 
     pub(super) fn is_project_controlled(self) -> bool {
-        matches!(self, Self::Project | Self::ProjectNpmrcAuthFile)
+        matches!(
+            self,
+            Self::Project | Self::ProjectSynthetic | Self::ProjectNpmrcAuthFile
+        )
     }
 }
 

@@ -244,11 +244,14 @@ pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
             NpmrcSource::Builtin
             | NpmrcSource::Global
             | NpmrcSource::User
+            | NpmrcSource::UserSynthetic
             | NpmrcSource::PnpmAuth
             | NpmrcSource::UserNpmrcAuthFile => {
                 split.user.push((k, v));
             }
-            NpmrcSource::Project | NpmrcSource::ProjectNpmrcAuthFile => split.project.push((k, v)),
+            NpmrcSource::Project
+            | NpmrcSource::ProjectSynthetic
+            | NpmrcSource::ProjectNpmrcAuthFile => split.project.push((k, v)),
             // Env-derived entries (npm_config_*) aren't loaded by the
             // tagged file walker, so this arm is unreachable here.
             NpmrcSource::Env => continue,
@@ -552,7 +555,7 @@ pub(super) fn load_npmrc_entries_tagged_with_globals(
                 .map(|(k, v)| (NpmrcSource::Global, k, v)),
         );
     }
-    let synthetic = [NpmrcSource::User, NpmrcSource::Project];
+    let synthetic = [NpmrcSource::UserSynthetic, NpmrcSource::ProjectSynthetic];
     out.extend(synthetic_entries(false, &synthetic));
     // User-level rc: explicit override (from `NPM_CONFIG_USERCONFIG`)
     // wins over `$HOME/.npmrc`. Keeps the `User` source tag either
@@ -622,7 +625,7 @@ fn synthetic_entries(above: bool, sources: &[NpmrcSource]) -> Vec<(NpmrcSource, 
     }
     let tagged = |&source: &NpmrcSource| {
         let entries = match source {
-            NpmrcSource::User => &ctx.synthetic_user_npmrc_entries,
+            NpmrcSource::UserSynthetic => &ctx.synthetic_user_npmrc_entries,
             _ => &ctx.synthetic_project_npmrc_entries,
         };
         let entries = entries.iter().cloned();
@@ -660,7 +663,7 @@ fn load_user_npmrc_entries_tagged(
                 .map(|(k, v)| (NpmrcSource::Global, k, v)),
         );
     }
-    out.extend(synthetic_entries(false, &[NpmrcSource::User]));
+    out.extend(synthetic_entries(false, &[NpmrcSource::UserSynthetic]));
     let user_rc = user_rc_override
         .map(PathBuf::from)
         .or_else(|| home.map(|h| h.join(".npmrc")));
@@ -691,7 +694,7 @@ fn load_user_npmrc_entries_tagged(
                 .map(|(k, v)| (NpmrcSource::UserNpmrcAuthFile, k, v)),
         );
     }
-    out.extend(synthetic_entries(true, &[NpmrcSource::User]));
+    out.extend(synthetic_entries(true, &[NpmrcSource::UserSynthetic]));
     out
 }
 
@@ -700,7 +703,7 @@ fn load_project_npmrc_entries_tagged(
     project_dir: &Path,
 ) -> Vec<(NpmrcSource, String, String)> {
     let mut out: Vec<(NpmrcSource, String, String)> = Vec::new();
-    out.extend(synthetic_entries(false, &[NpmrcSource::Project]));
+    out.extend(synthetic_entries(false, &[NpmrcSource::ProjectSynthetic]));
     let user_rc = resolve_user_rc_path(home);
     out.extend(
         read_project_npmrc_layers(project_dir, user_rc.as_deref())
@@ -718,7 +721,7 @@ fn load_project_npmrc_entries_tagged(
                 .map(|(k, v)| (NpmrcSource::ProjectNpmrcAuthFile, k, v)),
         );
     }
-    out.extend(synthetic_entries(true, &[NpmrcSource::Project]));
+    out.extend(synthetic_entries(true, &[NpmrcSource::ProjectSynthetic]));
     out
 }
 
