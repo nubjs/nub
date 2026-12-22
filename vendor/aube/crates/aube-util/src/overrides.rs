@@ -451,7 +451,7 @@ pub struct OverrideSelection {
 
 impl OverrideSelection {
     /// Every selection a pnpm still in use makes, the current one first.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self {
             order: SelectionOrder::Narrowest,
             catalog_ranges: true,
@@ -472,15 +472,25 @@ impl OverrideSelection {
             order: SelectionOrder::LastDeclared { node_26: true },
             catalog_ranges: false,
         },
+        Self {
+            order: SelectionOrder::LastDeclared { node_26: false },
+            catalog_ranges: true,
+        },
+        Self {
+            order: SelectionOrder::LastDeclared { node_26: true },
+            catalog_ranges: true,
+        },
     ];
 
-    /// The selections pnpm `major.minor` makes, by the Node that runs it.
-    pub fn of_pnpm(major: u64, minor: u64) -> &'static [Self] {
+    /// The selections the pnpm release `(major, minor, patch)` makes, by the
+    /// Node that runs it.
+    pub fn of_pnpm(release: (u64, u64, u64)) -> &'static [Self] {
         let all: &'static [Self] = &Self::ALL;
-        match (major, minor) {
-            (..=10, _) | (11, ..=28) => &all[3..],
-            (12, ..=19) => &all[2..3],
-            (12, 20..=21) => &all[1..2],
+        match release {
+            (..=10, ..) | (11, ..=27, _) | (11, 28, ..=11) => &all[3..5],
+            (11, 28, 12) => &all[5..],
+            (12, ..=19, _) => &all[2..3],
+            (12, 20..=21, _) => &all[1..2],
             _ => &all[..1],
         }
     }
@@ -776,8 +786,8 @@ mod tests {
         assert!(compile(&m).is_empty());
     }
 
-    /// What each pnpm installs, measured with 10.34.10, 11.28.10, 11.29.1,
-    /// 12.17.0, 12.21.0 and 12.30.1.
+    /// What each pnpm installs, measured with 10.34.10, 11.28.10 to 11.28.13,
+    /// 11.29.1, 12.17.0 to 12.22.0 and 12.30.1.
     #[test]
     fn each_pnpm_selects_its_own_way_among_overlapping_overrides() {
         const WIDE: (&str, &str) = ("semver@>=7.0.0 <8", "wide");
@@ -792,9 +802,10 @@ mod tests {
         const PARENT: (&str, &str) = ("make-dir>semver", "parent");
         const PARENT_RANGE: (&str, &str) = ("make-dir@^4>semver", "parent range");
         const CHILD_RANGE: (&str, &str) = ("make-dir>semver@^7.5.0", "child range");
-        type Row<'a> = (&'a str, &'a [(&'a str, &'a str)], [Option<&'a str>; 4]);
-        // Columns: through 11.28, 12.0 to 12.19, 12.20 to 12.21, 11.29 and 12.22 on.
-        let all = |last, first, narrowest| [Some(last), Some(first), Some(first), Some(narrowest)];
+        type Row<'a> = (&'a str, &'a [(&'a str, &'a str)], [Option<&'a str>; 5]);
+        // Columns: through 11.28.11, 11.28.12, 12.0 to 12.19, 12.20 to 12.21,
+        // 11.28.13 and 12.22 on.
+        let all = |last, first, narrowest| [last, last, first, first, narrowest].map(Some);
         let rows: &[Row] = &[
             ("^7", &[BARE, NARROW], all("narrow", "narrow", "narrow")),
             ("^7", &[NARROW, BARE], all("bare", "narrow", "narrow")),
@@ -843,31 +854,31 @@ mod tests {
             (
                 "catalog:",
                 &[WIDE],
-                [None, None, Some("wide"), Some("wide")],
+                [None, Some("wide"), None, Some("wide"), Some("wide")],
             ),
             (
                 "catalog:",
                 &[BARE, WIDE],
-                [Some("bare"), Some("bare"), Some("wide"), Some("wide")],
+                ["bare", "wide", "bare", "wide", "wide"].map(Some),
+            ),
+            (
+                "catalog:",
+                &[WIDE, BARE],
+                ["bare", "bare", "bare", "wide", "wide"].map(Some),
             ),
             // npm's `intersects` reads the declared range first.
-            ("*", &[EXACT], [Some("exact"); 4]),
-            ("7.6.0-rc.1", &[ANY], [None; 4]),
-            ("catalog:alias", &[WIDE], [None; 4]),
-            ("catalog:alias", &[WIDE, BARE], [Some("bare"); 4]),
+            ("*", &[EXACT], [Some("exact"); 5]),
+            ("7.6.0-rc.1", &[ANY], [None; 5]),
+            ("catalog:alias", &[WIDE], [None; 5]),
+            ("catalog:alias", &[WIDE, BARE], [Some("bare"); 5]),
             (
                 "catalog:",
                 &[REFERENCE, BARE],
-                [
-                    Some("reference"),
-                    Some("reference"),
-                    Some("bare"),
-                    Some("bare"),
-                ],
+                ["reference", "bare", "reference", "bare", "bare"].map(Some),
             ),
-            ("^7", &[TAG, WIDE], [Some("wide"); 4]),
-            ("latest", &[WIDE, TAG], [Some("tag"); 4]),
-            ("npm:other@7.6.0", &[WIDE], [None; 4]),
+            ("^7", &[TAG, WIDE], [Some("wide"); 5]),
+            ("latest", &[WIDE, TAG], [Some("tag"); 5]),
+            ("npm:other@7.6.0", &[WIDE], [None; 5]),
         ];
         let parent = [("make-dir".to_string(), "4.0.0".to_string())];
         for (spec, overrides, want) in rows {
@@ -881,19 +892,22 @@ mod tests {
                 "catalog:alias" => "npm:other@7.6.0",
                 spec => spec,
             };
-            for (column, (major, minor)) in [
-                (0, (10, 34)),
-                (0, (11, 28)),
-                (1, (12, 17)),
-                (2, (12, 21)),
-                (3, (11, 29)),
-                (3, (12, 30)),
+            for (column, release) in [
+                (0, (10, 34, 4)),
+                (0, (11, 28, 11)),
+                (1, (11, 28, 12)),
+                (2, (12, 19, 0)),
+                (3, (12, 20, 0)),
+                (3, (12, 21, 0)),
+                (4, (11, 28, 13)),
+                (4, (11, 29, 1)),
+                (4, (12, 22, 0)),
             ] {
                 assert_eq!(
-                    OverrideSelection::of_pnpm(major, minor)[0]
+                    OverrideSelection::of_pnpm(release)[0]
                         .pick(&rules, "semver", spec, range, &parent),
                     want[column],
-                    "pnpm {major}.{minor}, {spec}, {overrides:?}"
+                    "pnpm {release:?}, {spec}, {overrides:?}"
                 );
             }
         }
@@ -903,7 +917,7 @@ mod tests {
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .into(),
         );
-        let picks: Vec<_> = OverrideSelection::of_pnpm(10, 34)
+        let picks: Vec<_> = OverrideSelection::of_pnpm((10, 34, 4))
             .iter()
             .map(|selection| selection.pick(&rules, "semver", "^7", "^7", &[]))
             .collect();

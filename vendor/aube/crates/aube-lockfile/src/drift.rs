@@ -2462,7 +2462,7 @@ mod drift_tests {
             DriftStatus::Fresh
         );
         assert!(stale(drift(&bare, "6.3.1", "^7.0.0", &no_catalogs)));
-        // Declared before it, pnpm through 11.28 takes the bare rule.
+        // Declared before it, pnpm through 11.28.12 takes the bare rule.
         assert_eq!(
             drift(&[bare[1], bare[0]], "6.3.1", "^7.0.0", &no_catalogs),
             DriftStatus::Fresh
@@ -2489,9 +2489,9 @@ mod drift_tests {
             drift(&scoped, "7.7.0", "^7.0.0", &no_catalogs),
             DriftStatus::Fresh
         );
-        // For a `catalog:` dependency, resolution and pnpm through 11.28 take
-        // the bare rule's `6.3.1`. pnpm from 11.29 matches `semver@^6` to the
-        // catalog's own `6.3.1`, and writes `6.3.0`.
+        // For a `catalog:` dependency, resolution and pnpm through 11.28.11
+        // take the bare rule's `6.3.1`. pnpm from 11.28.12 matches `semver@^6`
+        // to the catalog's own `6.3.1`, and writes `6.3.0`.
         let catalogs = BTreeMap::from([(
             "default".to_string(),
             BTreeMap::from([("semver".to_string(), "6.3.1".to_string())]),

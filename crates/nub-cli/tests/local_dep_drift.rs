@@ -159,8 +159,8 @@ fn frozen_accepts_the_override_the_pinned_pnpm_selects() {
     let bare = ("dep", "file:./bare");
     let ranged = ("dep@^1", "file:./ranged");
     // Nub and every pnpm take the range-keyed override, but for pnpm through
-    // 11.28 when the bare one is declared last.
-    for (pin, bare_last_wins) in [("pnpm@11.28.10", true), ("pnpm@11.29.1", false)] {
+    // 11.28.12 when the bare one is declared last.
+    for (pin, bare_last_wins) in [("pnpm@11.28.12", true), ("pnpm@11.28.13", false)] {
         for [first, last] in [[bare, ranged], [ranged, bare]] {
             for (_, locked) in [bare, ranged] {
                 let fixture = Fixture::new();

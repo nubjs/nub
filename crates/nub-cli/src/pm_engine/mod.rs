@@ -1710,7 +1710,8 @@ fn predates_pnpm_11_28_7(version: &str) -> bool {
 /// `None` for a range, which pins no one release.
 fn override_selections_of(version: &str) -> Option<&'static [OverrideSelection]> {
     let version = node_semver::Version::parse(version).ok()?;
-    Some(OverrideSelection::of_pnpm(version.major, version.minor))
+    let release = (version.major, version.minor, version.patch);
+    Some(OverrideSelection::of_pnpm(release))
 }
 
 /// The declared incumbent pnpm major, or `None` when the project does not
@@ -3881,8 +3882,8 @@ mod tests {
     #[test]
     fn only_an_exact_pnpm_pin_names_an_override_selection() {
         assert_eq!(
-            override_selections_of("11.28.10"),
-            Some(OverrideSelection::of_pnpm(11, 28))
+            override_selections_of("11.28.12"),
+            Some(OverrideSelection::of_pnpm((11, 28, 12)))
         );
         for range in ["11.28.10 || 11.29.1", "^11.28.0", "11.28", "11"] {
             assert_eq!(override_selections_of(range), None, "{range}");
