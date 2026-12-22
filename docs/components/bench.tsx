@@ -17,7 +17,7 @@ export function Bench({
 }) {
   return (
     <div className="not-prose my-6">
-      <div className="nub-code-panel rounded-xl border p-6">
+      <div className="nub-code-panel p-6">
         <p className="nub-code-muted mb-5 font-mono text-[0.7rem] uppercase tracking-[0.14em]">
           {label}
         </p>
@@ -71,9 +71,9 @@ export function BenchBars({
               {r.label ? `  ·  ${r.label}` : r.ratio ? `  ·  ${r.ratio}× slower` : ''}
             </span>
           </div>
-          <div className="nub-code-track h-2.5 overflow-hidden rounded-full">
+          <div className="nub-code-track h-2.5">
             <div
-              className={`h-full rounded-full ${r.us ? barAccent : 'nub-code-bar-muted'}`}
+              className={`h-full ${r.us ? barAccent : 'nub-code-bar-muted'}`}
               style={{ width: `${Math.max((r.ms / max) * 100, 3)}%` }}
             />
           </div>

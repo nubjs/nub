@@ -5,8 +5,8 @@
    `Terminal` component convention exactly — the `$ ` prompt in `text-ember`
    (select-none, so copy skips it, matching `code.tsx`), nub's log lines dimmed
    in `text-fd-muted-foreground`, and the real command results at full
-   `text-fd-foreground` brightness — while keeping fumadocs' code-figure chrome
-   (`bg-fd-card` + border + rounded-xl, IBM Plex Mono at the same size/leading)
+   `text-fd-foreground` brightness — while keeping a code block's plate
+   (`.nub-code-panel` in `global.css`, mono at the same size/leading)
    so it sits among the page's other console fences indistinguishably. Plain
    text directly in the block — fully selectable, no inline-code pill. */
 
@@ -31,7 +31,7 @@ const lines: Line[] = [
 
 export function ShimDemo() {
   return (
-    <figure className="nub-code-panel not-prose my-4 overflow-hidden rounded-xl border">
+    <figure className="nub-code-panel not-prose my-4">
       <pre className="nub-code-fg overflow-x-auto px-5 py-4 font-mono text-[0.8rem] leading-[1.43]">
         {lines.map((line, i) => (
           <div key={i} className="whitespace-pre">
